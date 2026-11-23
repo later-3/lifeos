@@ -17,7 +17,7 @@ import { resolveHome } from "./home.ts";
 import { createAgentTools } from "./agent-tools.ts";
 import { createLifeOsWriteGuardExtension } from "./write-guard.ts";
 import { LIFEOS_TOOL_NAMES } from "./tool-names.ts";
-import { toolResultImages, toStreamEvent, type StreamEvent } from "./stream-events.ts";
+import { peerSessionIdOf, toolResultImages, toStreamEvent, type StreamEvent } from "./stream-events.ts";
 import { phaseOfStreamEvent, rowPatches } from "./row-patch.ts";
 import { displayTitleOf } from "./row-activity.ts";
 import { classifyFailure, type FailureKind } from "./failure.ts";
@@ -1961,11 +1961,14 @@ export function messagesOf(state: SessionState, options: { deferThinking?: boole
          * 不从结果文本里猜。`lifeos_ask` / `lifeos_send` 两条路径都把 sessionId 放进了 details
          *（`agent-tools.ts` 的 `details: { agent, sessionId, … }`）。
          */
-        const details = (message as { details?: unknown }).details;
-        if (typeof details === "object" && details !== null) {
-          const sessionId = (details as { sessionId?: unknown }).sessionId;
-          if (typeof sessionId === "string" && sessionId !== "") call.peerSessionId = sessionId;
-        }
+        /*
+         * 改用 `peerSessionIdOf()`（Task 0034 · P1）：同一个字段现在有两个消费者 ——
+         * `tool_execution_update`（运行中的进度）与这里（落盘后的历史）。
+         * 两处各写一遍 `typeof === "string" && !== ""` 就是"同一形状两个实现"，
+         * 迟早会漂（案例 C310 就是文案与解析两处口径不一致）。
+         */
+        const { peerSessionId } = peerSessionIdOf(message);
+        if (peerSessionId !== undefined) call.peerSessionId = peerSessionId;
         break;
       }
     }
