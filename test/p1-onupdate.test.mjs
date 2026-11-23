@@ -1,0 +1,126 @@
+// P1 · T-A1：ask / send 一拿到对端 sessionId 就 onUpdate 上报（不等工具返回）。
+//
+// 为什么这条测试必须存在（用户 2026-11-23 报"查看对话过程按钮又没了"）：
+// `lifeos_ask` 是阻塞的，一次可能跑 10–30 分钟（实测 `timeoutMs: 1800000`）。
+// 在那段时间里 `tool_result` 还没落地 → 前端拿不到 `peerSessionId` → 按钮不存在。
+// 修法：工具在 `runTurn` **之前**就调 `onUpdate({ details: { sessionId } })`。
+//
+// 打桩手法（`specs/code/testing/testing.md` 2.25）：
+// 把**对端会话**的 `session.prompt` 换成不 resolve 的 Promise 造"正在跑"；
+// 对端会话先手工建好（这样它已在内存里，可以打桩），再让 ask 用它。
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { installHome } from "../src/home.ts";
+import { createAgent } from "../src/agents.ts";
+import { createAgentTools } from "../src/agent-tools.ts";
+import { getSession, createSession } from "../src/agent-host.ts";
+import { peerConversation } from "../src/peer.ts";
+
+/** 起一个家目录 + 两个 Agent；返回发起方会话与"已经建好的对端会话"。 */
+const setup = async () => {
+  const home = await mkdtemp(join(tmpdir(), "lifeos-p1-onupdate-"));
+  process.env.LIFEOS_HOME = home;
+  await installHome(process.cwd(), home);
+  await createAgent({ id: "peer-a", name: "Peer A" });
+  await createAgent({ id: "peer-b", name: "Peer B" });
+  const sessionId = await createSession("peer-a", process.cwd(), "workspace");
+
+  // 先把对端会话建出来（这样它在内存里，下面才能给它的 prompt 打桩）
+  const peer = await peerConversation("peer-a", "peer-b", "workspace", home, { newSession: true });
+  assert.equal(peer.ok, true, "对端会话要能建出来");
+  const peerSessionId = peer.conversation.sessionId;
+
+  const peerState = await getSession("peer-b", peerSessionId, home);
+  assert.ok(peerState !== undefined, "对端会话要能拿到");
+
+  // 跳过鉴权守卫：runTurn 里 model !== undefined 会走 checkAuth，桩环境没有真凭据
+  Object.defineProperty(peerState.session, "model", { value: undefined, configurable: true });
+  return { home, sessionId, peerSessionId, peerState };
+};
+
+/** 让对端的这一轮永远不结束（模拟"ask 还在跑"），同时记录被叫了几次。 */
+const hangPeer = (peerState) => {
+  const calls = [];
+  peerState.session.prompt = async (text) => {
+    calls.push(text);
+    peerState.session.sessionManager.appendMessage({
+      role: "user", content: [{ type: "text", text }], timestamp: Date.now(),
+    });
+    await new Promise(() => {});   // 永不 resolve
+  };
+  return calls;
+};
+
+/** 让对端的这一轮立刻结束（send 用：它本来就不阻塞，但我们不想真跑模型）。 */
+const finishPeer = (peerState) => {
+  peerState.session.prompt = async (text) => {
+    peerState.session.sessionManager.appendMessage({
+      role: "user", content: [{ type: "text", text }], timestamp: Date.now(),
+    });
+  };
+};
+
+const toolNamed = (tools, name) => {
+  const hit = tools.find((tool) => tool.name === name);
+  assert.ok(hit !== undefined, `工具 ${name} 必须存在`);
+  return hit;
+};
+
+test("T-A1 ask：拿到 sessionId 后立刻 onUpdate（不等 runTurn 返回）", async () => {
+  const { sessionId, peerSessionId, peerState } = await setup();
+  const promptCalls = hangPeer(peerState);
+
+  const tools = createAgentTools({
+    agentId: "peer-a", projectId: "workspace", sessionId,
+    get taskId() { return undefined; },
+    onEnterTask: async () => {},
+  });
+
+  const updates = [];
+  const ask = toolNamed(tools, "lifeos_ask");
+  // execute 的第 4 个参数就是 onUpdate（pi/packages/agent/src/types.ts:487）
+  const running = ask.execute(
+    "call-1",
+    { agent: "peer-b", message: "在吗", sessionId: peerSessionId, timeoutMs: 80 },
+    undefined,
+    (partial) => { updates.push(partial); },
+  ).catch((error) => ({ error }));
+
+  // 等 onUpdate 出来（timeout 80ms 之前）
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  assert.equal(promptCalls.length, 1, "目标该被真的叫起来一次");
+  assert.ok(updates.length >= 1, "ask 必须在 runTurn 期间就调 onUpdate（现在一次都不调 → 必红）");
+
+  const withSession = updates.find((u) => u?.details?.sessionId === peerSessionId);
+  assert.ok(withSession !== undefined, "onUpdate 必须带 details.sessionId（结构化，不靠文案）");
+  assert.equal(withSession.details.agent, "peer-b", "details 里还要带目标 agent，界面要显示");
+
+  await running;
+});
+
+test("T-A1b send：同样在返回前 onUpdate（一致性，两条路径一个形状）", async () => {
+  const { sessionId, peerSessionId, peerState } = await setup();
+  finishPeer(peerState);
+
+  const tools = createAgentTools({
+    agentId: "peer-a", projectId: "workspace", sessionId,
+    get taskId() { return undefined; },
+    onEnterTask: async () => {},
+  });
+
+  const updates = [];
+  const send = toolNamed(tools, "lifeos_send");
+  await send.execute(
+    "call-2",
+    { agent: "peer-b", message: "派个活", sessionId: peerSessionId },
+    undefined,
+    (partial) => { updates.push(partial); },
+  ).catch(() => {});
+
+  const withSession = updates.find((u) => u?.details?.sessionId === peerSessionId);
+  assert.ok(withSession !== undefined, "send 也要带 details.sessionId（两条路径同一个形状）");
+});

@@ -465,7 +465,7 @@ export function createAgentTools(ctx: ToolContext) {
       sessionId: Type.Optional(Type.String({ description: "Continue this specific conversation. Omit to continue the most recent one for the current task." })),
       newSession: Type.Optional(Type.Boolean({ description: "Start a NEW conversation with this agent instead of continuing the current task's one." })),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, _signal, onUpdate) {
       const taskId = currentTaskId();
       const resolved = await resolvePeer(ctx.agentId, params.agent);
       if (!resolved.ok) throw new Error(peerErrorText(resolved.code, params.agent));
@@ -476,6 +476,18 @@ export function createAgentTools(ctx: ToolContext) {
       });
       if (!peer.ok) throw new Error(peerErrorText(peer.code, params.agent, peer.available, params.sessionId));
       const { sessionId } = peer.conversation;
+      /*
+       * 先报进度（Task 0034 · P1 · T-A1）：这是 sessionId 第一次可知的时刻，
+       * 比 `runTurn` 早。不报的话，前端要等 `tool_result` 落地才知道这条调用的对端会话 ——
+       * 而 ask 是阻塞的（实测一次跑了 30 分钟），那段时间「查看对话过程」**根本不存在**。
+       *
+       * 只给结构化字段（`details.sessionId`），不指望任何人去解析 `content` 文本
+       * （`specs/code/frontend/code.md` 2.37：人读的文案不算协议）。
+       */
+      onUpdate?.({
+        content: [{ type: "text", text: `正在与 ${params.agent} 对话（会话 ${sessionId}）` }],
+        details: { agent: params.agent, sessionId },
+      });
       // 同一 lane 里第几条 → 标题带序号（T3：同对端多条会话时列表能区分）
       const ordinal = await laneCount(ctx.agentId, peer.conversation.agentId, ctx.projectId, taskId)
         .catch(() => 1);
@@ -545,7 +557,7 @@ export function createAgentTools(ctx: ToolContext) {
       sessionId: Type.Optional(Type.String({ description: "Continue this specific conversation. Omit to continue the most recent one for the current task." })),
       newSession: Type.Optional(Type.Boolean({ description: "Start a NEW conversation with this agent instead of continuing the current task's one." })),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, _signal, onUpdate) {
       const taskId = currentTaskId();
       const resolved = await resolvePeer(ctx.agentId, params.agent);
       if (!resolved.ok) throw new Error(peerErrorText(resolved.code, params.agent));
@@ -556,6 +568,11 @@ export function createAgentTools(ctx: ToolContext) {
       });
       if (!peer.ok) throw new Error(peerErrorText(peer.code, params.agent, peer.available, params.sessionId));
       const { sessionId } = peer.conversation;
+      // send 与 ask 同一个形状（Task 0034 · P1）：拿到 sessionId 就报，理由见 ask 的注释。
+      onUpdate?.({
+        content: [{ type: "text", text: `已交给 ${params.agent}（会话 ${sessionId}）` }],
+        details: { agent: params.agent, sessionId },
+      });
       // 同一 lane 里第几条 → 标题带序号（T3：同对端多条会话时列表能区分）
       const ordinal = await laneCount(ctx.agentId, peer.conversation.agentId, ctx.projectId, taskId)
         .catch(() => 1);
