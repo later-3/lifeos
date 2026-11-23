@@ -1,4 +1,5 @@
 import type { Block } from "../views/Message.tsx";
+import { nonEmptyId } from "./peer-handle.ts";
 
 /**
  * 流式块归并（纯函数，供 App 的 SSE 处理与单测使用）。
@@ -210,12 +211,12 @@ export function applyStreamEvent(state: StreamState, event: StreamEvent): Stream
      *     以 `undefined` 存在，而前一条带值的 update 之后再收到不带值的 update 时，会把**已有的值冲掉**。
      *  2. 不能把空串当有值 —— 后端 `peerSessionIdOf()` 用的就是 `!== ""`，两边口径必须一致，
      *     否则 `canOpenPeer` 会为 `""` 变真，点开是一条不存在的会话（`404 entry_not_found` 那一族）。
+     *     这条口径现在只有一处：`peer-handle.ts` 的 `nonEmptyId()`（渲染层也调它）。
      */
-    const peer = event.peerSessionId;
-    const hasPeer = peer !== undefined && peer !== "";
+    const peer = nonEmptyId(event.peerSessionId);
     return {
       ...updateBlock(state, found.segment, found.slot, (block) => block.type === "toolCall"
-        ? { ...block, running: true, ...(hasPeer ? { peerSessionId: peer } : {}) }
+        ? { ...block, running: true, ...(peer !== undefined ? { peerSessionId: peer } : {}) }
         : block),
       phase: "tool",
     };
