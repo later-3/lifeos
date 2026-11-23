@@ -566,6 +566,13 @@ function ToolCallBlock({ block, live, onOpenPeer }: { block: Extract<Block, { ty
     ? undefined
     : block.peerSessionId
       ?? /session:?\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/.exec(String(block.result ?? ""))?.[1];
+  /*
+   * **刻意不看 running / result / busy**（Task 0034 · P1）：
+   * 工具运行期间就要能点开看对端在干什么 —— 而这恰恰是它最该有用的时候
+   * （`lifeos_ask` 是阻塞的，实测跑过 10–30 分钟）。
+   * 句柄现在由 `tool_update` 提前送到块上（`stream-blocks.ts`），所以这条判定在流式期间已经成立；
+   * 加任何"等结果回来"的条件都会把窗口重新关上。守卫：`frontend/test/peer-panel.mjs`。
+   */
   const canOpenPeer = peerTarget !== undefined && peerSessionId !== undefined && onOpenPeer !== undefined;
   const seconds = running ? undefined : block.durationMs !== undefined ? `${(block.durationMs / 1000).toFixed(1)}s` : undefined;
   const surface = state === "error" ? "bg-message-tool-error" : state === "done" ? "bg-message-tool-done" : "bg-message-tool";
