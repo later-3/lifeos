@@ -72,6 +72,13 @@ export type PeerProgressDetails = { agent: string; sessionId: string };
  * 为什么加上 `& Record<string, unknown>`：这样**任何**内联 `details` 字面量都必须至少带
  * `agent` 与 `sessionId` —— 直接写 `onUpdate?.({ details: { sessionid: 12345 } })` 会编译不过
  * （实测：不加这层时后端 tsc 仍 0 错，见 reviewer 的 `r2-tsc-inline-peerdetails.txt`）。
+ *
+ * ⚠️ **它挡不住什么**（reviewer 0005 · r3 · P2-s2，实测）：带对必填键但**额外拼错一个键**
+ * （`{ agent, sessionId, sessionid: 12345 }`）仍然编译得过 —— `Record<string, unknown>` 允许任意额外键。
+ * 要真封住得把字段列精确（去掉 `Record`），但那会牵动回执侧（`conversationCreated` / `timedOut` / 快照字段），
+ * 属于"P1 收口前不动"的范围。当前这一层的价值是**挡住最常见的错法**（只写进度、键名拼错），
+ * 不是完整封闭。**复核触发**：回执形状稳定下来（P6 回执瘦身之后）→ 那时把两个工具的 details 拆成
+ * `PeerProgressDetails`（onUpdate）与 `PeerReceiptDetails`（return）两个精确类型。
  */
 export type PeerToolDetails = PeerProgressDetails & Record<string, unknown>;
 

@@ -147,11 +147,17 @@ test("T-A17 补位不许覆盖 result：有 toolResult 时以它为准", async (
   assert.equal(call.peerSessionId, SESSION_ID, "result 与补位冲突时，以 result 为准");
 });
 
-test("T-A17c 条目与 result 一致时：值不变、且只写一个键（守卫没白留）", async () => {
+test("T-A17c 条目与 result 一致时：值就是那条会话（幂等，不额外改写）", async () => {
   /*
-   * 对称断言（reviewer 0005 · r2 建议）。"两者一致"时补位本来就不该动手；
-   * 判据落在**字段出现次数**上：一个块上只允许一个 `peerSessionId` 键
-   * （写两遍说明守卫没生效，只是恰好值相同，所以从值上看不出来）。
+   * 对称场景（reviewer 0005 · r2 建议；r3 · P2-s1 修正）。
+   *
+   * ⚠️ 先说清它**不能**锁什么：两者一致时，"补位改写"与"补位跳过"产出的结果**逐字节相同**，
+   * 所以这个场景在原理上无法区分"守卫在不在"。我原来写的 `occurrences === 1` 是不可证伪的断言
+   * （JS 对象连写两次同名键，序列化后仍然只有一个；reviewer 实测：把补位改成连写两次 → 本用例仍绿）。
+   * 已删掉那半句。
+   *
+   * 现在它只保留**值断言**（弱）：一致的时候拿到的就是那条会话。
+   * "result 优先"这条契约由 **T-A17**（冲突场景 + 真实父链）独家守住 —— 那一条删掉守卫会变红。
    */
   const home = await writeSession([
     RUNNING_ASSISTANT,
@@ -160,8 +166,6 @@ test("T-A17c 条目与 result 一致时：值不变、且只写一个键（守�
   ]);
   const call = await readToolCallBlock(home);
   assert.equal(call.peerSessionId, SESSION_ID, "两者一致 → 值就是那条会话");
-  const occurrences = JSON.stringify(call).split('"peerSessionId"').length - 1;
-  assert.equal(occurrences, 1, `块上只能有一个 peerSessionId 键（实测 ${occurrences} 个）`);
 });
 
 test("T-A17b toolCallId 对不上就不配（宁可没有，也不串到别的调用上）", async () => {
@@ -268,6 +272,10 @@ test("T-A20a ask 真的会落 lifeos_peer_call（与 send 是两段代码，要�
    *
    * 打桩：对端 prompt 永不 resolve（= ask 正在跑），用 `timeoutMs: 200` 让它及时返回；
    * 断言只看**副作用**（条目落没落），不看返回值。
+   *
+   * ⚠️ 注意这条走的是 **ask 的 timeout 分支**（r3 · P2-s3）：它证明的是"超时返回时条目也已经在了"，
+   * **不**代表"ask 跑到底"那条路径 —— 后者由下一条 T-A20a2 覆盖（两条都跑，才说明条目在
+   * `runTurn` 之前就写、与 ask 怎么结束无关）。
    */
   const home = await freshHome("lifeos-peer-call-ask-", true);
   const { tools, peerSessionId, initiatorState, peerState } = await peerTools(home);
@@ -287,6 +295,38 @@ test("T-A20a ask 真的会落 lifeos_peer_call（与 send 是两段代码，要�
   const calls = peerCallEntries(initiatorState);
   assert.equal(calls.length, 1, "ask 也要落一条 lifeos_peer_call（读路径的句柄来源）");
   assert.equal(calls[0].data.toolCallId, "call-ask", "必须带上 toolCallId，否则读侧配不上");
+  assert.equal(calls[0].data.sessionId, peerSessionId);
+});
+
+test("T-A20a2 ask 未超时（对端立即答完）也落同一条条目 —— 与结束方式无关", async () => {
+  /*
+   * r3 · P2-s3 的补充：T-A20a 只覆盖了 **timeout 分支**。这条让对端的 prompt 立刻返回，
+   * ask 走到"跑完"那条路 —— 条目仍然要在，因为它在 `runTurn` **之前**就写了。
+   * 只测一支的话，"条目依赖 ask 怎么结束"这类回归不会被发现。
+   */
+  const home = await freshHome("lifeos-peer-call-ask-done-", true);
+  const { tools, peerSessionId, initiatorState, peerState } = await peerTools(home);
+  peerState.session.prompt = async (text) => {
+    peerState.session.sessionManager.appendMessage({
+      role: "user", content: [{ type: "text", text }], timestamp: Date.now(),
+    });
+    peerState.session.sessionManager.appendMessage({
+      role: "assistant", content: [{ type: "text", text: "在的" }], stopReason: "stop", timestamp: Date.now(),
+    });
+  };
+  const ask = tools.find((tool) => tool.name === "lifeos_ask");
+  assert.ok(ask !== undefined);
+  const result = await ask.execute(
+    "call-ask-2",
+    { agent: "peer-b", message: "在吗", sessionId: peerSessionId, timeoutMs: 5000 },
+  );
+  // 先确认打的桩真的生效了（否则这条会在"没人跑"的空集上判，testing 2.26）
+  assert.equal(result.details.timedOut, false, "对端立即答完 → 这一轮不能是超时返回");
+  assert.equal(result.details.state, "idle", "答完之后快照应当是 idle（说明 ask 真的跑完了）");
+
+  const calls = peerCallEntries(initiatorState);
+  assert.equal(calls.length, 1, "未超时那条路径也要有那条条目");
+  assert.equal(calls[0].data.toolCallId, "call-ask-2");
   assert.equal(calls[0].data.sessionId, peerSessionId);
 });
 
