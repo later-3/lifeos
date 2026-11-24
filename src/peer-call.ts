@@ -62,6 +62,19 @@ export type SessionEntryWriter = Pick<SessionManager, "appendCustomEntry">;
  */
 export type PeerProgressDetails = { agent: string; sessionId: string };
 
+/**
+ * 两个 peer 工具的 `TDetails`（**同时约束进度与最终回执**，reviewer 0005 · r2 · P2-r3）。
+ *
+ * 为什么不是单纯的 `PeerProgressDetails`：Pi 的类型里 `onUpdate` 与 `execute` 的返回值**共用同一个
+ * `TDetails`**（`AgentToolUpdateCallback<TDetails>` 与 `Promise<AgentToolResult<TDetails>>`），
+ * 而最终回执还要带 `conversationCreated` / `timedOut` / 快照等字段。只给进度形状会让 result 编不过。
+ *
+ * 为什么加上 `& Record<string, unknown>`：这样**任何**内联 `details` 字面量都必须至少带
+ * `agent` 与 `sessionId` —— 直接写 `onUpdate?.({ details: { sessionid: 12345 } })` 会编译不过
+ * （实测：不加这层时后端 tsc 仍 0 错，见 reviewer 的 `r2-tsc-inline-peerdetails.txt`）。
+ */
+export type PeerToolDetails = PeerProgressDetails & Record<string, unknown>;
+
 export function peerProgressDetails(agent: string, sessionId: string): PeerProgressDetails {
   return { agent, sessionId };
 }

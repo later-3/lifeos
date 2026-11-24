@@ -35,6 +35,11 @@
  * 跑之前建议先按 `specs/code/testing/testing.md` 2.17 核一遍端口上是不是本分支的代码；
  * 本文件开头会自动核一次（见 `assertServedCodeIsThisBranch`）。
  *
+ * ⚠️ **只能对 dev server 跑，不能对构建产物跑**（reviewer 0005 · r2 的 P2）：上面那次自检靠
+ * `GET $APP_URL/src/api/stream-blocks.ts` 拿**源码文本**比对特征串，而 vite dev server 会带源码、
+ * `pnpm build` 后的静态服务不会（`/src/*.ts` 走 SPA 回退返回 HTML）。对产物跑会判红并打印
+ * "生产产物不带源码，属正常" —— 那是**设计如此**，不是缺陷。要验构建产物请用 `test:ui` 那一族。
+ *
  * 断言口径按 `specs/code/testing/testing.md` 2.15（命中 0 个 = 没测，必须断言几何）、
  * 2.20（注入假 WebSocket 推帧，不用 route.fulfill 流）、2.26（第一条断言先证明"被测对象存在"）。
  * 后续阶段（P1b/P2/P3/P6）会继续往这个文件加测试。

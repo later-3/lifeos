@@ -226,12 +226,13 @@ test("T-A19 appendPeerCall：只写能配对的条目，写失败不抛", () => 
     "缺 writer（老调用/测试 ctx）时跳过，不报错");
 });
 
-test("T-A20 ask / send 真的会落 lifeos_peer_call（与 onUpdate 同一处）", async () => {
-  /*
-   * T-A1 只断言"onUpdate 被调用了"（事件路径）。这条补读路径：
-   * 工具的**实际副作用**里必须有那条条目，否则 T-A16 的补位无源可补。
-   */
-  const home = await freshHome("lifeos-peer-call-tool-", true);
+/**
+ * 造一套"发起方 + 对端"的最小现场，返回可用的工具集与对端会话。
+ *
+ * 两个工具要各测一次（reviewer 0005 · r2 的 P2-r2）：`ask` 与 `send` 是**两段独立的代码**
+ * （`agent-tools.ts` 里两份 `appendPeerCall`），只测其中一个时删掉另一处**全量仍然全绿**。
+ */
+const peerTools = async (home) => {
   await createAgent({ id: "peer-a", name: "Peer A" });
   await createAgent({ id: "peer-b", name: "Peer B" });
   const initiatorSessionId = await createSession("peer-a", process.cwd(), "workspace");
@@ -242,7 +243,7 @@ test("T-A20 ask / send 真的会落 lifeos_peer_call（与 onUpdate 同一处）
   const peerState = await getSession("peer-b", peerSessionId, home);
   assert.ok(peerState !== undefined);
   Object.defineProperty(peerState.session, "model", { value: undefined, configurable: true });
-  peerState.session.prompt = async () => {};   // 不跑真模型；send 不阻塞
+  peerState.session.prompt = async () => {};   // 默认不跑真模型；需要造"在跑"的用例自己再换掉
 
   const initiatorState = await getSession("peer-a", initiatorSessionId, home);
   assert.ok(initiatorState !== undefined);
@@ -252,12 +253,55 @@ test("T-A20 ask / send 真的会落 lifeos_peer_call（与 onUpdate 同一处）
     onEnterTask: async () => {},
     sessionEntries: initiatorState.session.sessionManager,
   });
+  return { tools, peerSessionId, initiatorState, peerState };
+};
+
+/** 会话里落了几条 `lifeos_peer_call`（读路径的句柄来源）。 */
+const peerCallEntries = (initiatorState) =>
+  initiatorState.session.sessionManager.getBranch()
+    .filter((entry) => entry.type === "custom" && entry.customType === PEER_CALL_ENTRY);
+
+test("T-A20a ask 真的会落 lifeos_peer_call（与 send 是两段代码，要各测一次）", async () => {
+  /*
+   * reviewer 0005 · r2 · P2-r2：原 T-A20 名字写 "ask / send" 但只驱动了 send；
+   * 实测删掉 ask 那处 `appendPeerCall`（`src/agent-tools.ts:512`）后全量 1751/1751 仍全绿 —— ask 零覆盖。
+   *
+   * 打桩：对端 prompt 永不 resolve（= ask 正在跑），用 `timeoutMs: 200` 让它及时返回；
+   * 断言只看**副作用**（条目落没落），不看返回值。
+   */
+  const home = await freshHome("lifeos-peer-call-ask-", true);
+  const { tools, peerSessionId, initiatorState, peerState } = await peerTools(home);
+  peerState.session.prompt = async (text) => {
+    peerState.session.sessionManager.appendMessage({
+      role: "user", content: [{ type: "text", text }], timestamp: Date.now(),
+    });
+    await new Promise(() => {});   // 永不 resolve：模拟 ask 在跑
+  };
+  const ask = tools.find((tool) => tool.name === "lifeos_ask");
+  assert.ok(ask !== undefined);
+  await ask.execute(
+    "call-ask",
+    { agent: "peer-b", message: "在吗", sessionId: peerSessionId, timeoutMs: 200 },
+  ).catch(() => {});
+
+  const calls = peerCallEntries(initiatorState);
+  assert.equal(calls.length, 1, "ask 也要落一条 lifeos_peer_call（读路径的句柄来源）");
+  assert.equal(calls[0].data.toolCallId, "call-ask", "必须带上 toolCallId，否则读侧配不上");
+  assert.equal(calls[0].data.sessionId, peerSessionId);
+});
+
+test("T-A20c send 真的会落 lifeos_peer_call（ask 那条见 T-A20a）", async () => {
+  /*
+   * 与 T-A20a 对称（reviewer 0005 · r2 · P2-r2 要求"两条各测一次"）。
+   * send 不阻塞：对端 prompt 立即返回即可，断言只看副作用。
+   */
+  const home = await freshHome("lifeos-peer-call-tool-", true);
+  const { tools, peerSessionId, initiatorState } = await peerTools(home);
   const send = tools.find((tool) => tool.name === "lifeos_send");
   assert.ok(send !== undefined);
   await send.execute("call-2", { agent: "peer-b", message: "派个活", sessionId: peerSessionId }).catch(() => {});
 
-  const branch = initiatorState.session.sessionManager.getBranch();
-  const calls = branch.filter((entry) => entry.type === "custom" && entry.customType === PEER_CALL_ENTRY);
+  const calls = peerCallEntries(initiatorState);
   assert.equal(calls.length, 1, "send 要落一条 lifeos_peer_call（读路径的句柄来源）");
   assert.equal(calls[0].data.toolCallId, "call-2", "必须带上 toolCallId，否则读侧配不上");
   assert.equal(calls[0].data.sessionId, peerSessionId);

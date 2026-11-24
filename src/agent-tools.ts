@@ -27,7 +27,7 @@ import {
   peerSessionTitle, peerSnapshot, resolvePeer, snapshotText,
 } from "./peer.ts";
 import { registerPendingPeer } from "./peer-completion.ts";
-import { appendPeerCall, peerProgressDetails, type PeerProgressDetails, type SessionEntryWriter } from "./peer-call.ts";
+import { appendPeerCall, peerProgressDetails, type PeerToolDetails, type SessionEntryWriter } from "./peer-call.ts";
 import { getSession, queueSessionInput, reserveTurn, runTurn } from "./agent-host.ts";
 import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
@@ -452,7 +452,23 @@ export function createAgentTools(ctx: ToolContext) {
   /** 当前会话的 Task（lane 的 Task 维度）；读不到就 undefined（= 不按 Task 分）。 */
   const currentTaskId = (): string | undefined => ctx.taskId;
 
-  const ask = defineTool({
+  /*
+   * 参数抽成常量：`defineTool` 的泛型是 `<TParams, TDetails, TState>`，要把 `TDetails` 显式给出来
+   * 就必须同时给出 `TParams`（不能只给第二个）。抽出来之后 params 的类型推断保持不变。
+   */
+  const askParameters = Type.Object({
+    agent: Type.String({ description: "Target Life OS agent id (e.g. 'coder')." }),
+    message: Type.String({ description: "What to ask. Include the context the other agent cannot guess." }),
+    timeoutMs: Type.Optional(Type.Number({ description: "How long to wait before handing control back (default 10 minutes). Timing out does not cancel the target's turn." })),
+    sessionId: Type.Optional(Type.String({ description: "Continue this specific conversation. Omit to continue the most recent one for the current task." })),
+    newSession: Type.Optional(Type.Boolean({ description: "Start a NEW conversation with this agent instead of continuing the current task's one." })),
+  });
+
+  /*
+   * 显式泛型（reviewer 0005 · r2 · P2-r3）：`TDetails` 不传就默认 `unknown`，
+   * 于是任何拼错的 `details` 字面量都能过 tsc（只有运行时测试才抓得到）。见 `PeerToolDetails`。
+   */
+  const ask = defineTool<typeof askParameters, PeerToolDetails>({
     name: "lifeos_ask",
     label: "Ask another Life OS agent (waits for the answer)",
     description:
@@ -470,13 +486,7 @@ export function createAgentTools(ctx: ToolContext) {
       "Check `state` before using `lastReply`: only `idle` means it answered; `running` means it is still working.",
       "If the target replies that it needs clarification, decide yourself: answer it or ask the user — do not loop blindly.",
     ],
-    parameters: Type.Object({
-      agent: Type.String({ description: "Target Life OS agent id (e.g. 'coder')." }),
-      message: Type.String({ description: "What to ask. Include the context the other agent cannot guess." }),
-      timeoutMs: Type.Optional(Type.Number({ description: "How long to wait before handing control back (default 10 minutes). Timing out does not cancel the target's turn." })),
-      sessionId: Type.Optional(Type.String({ description: "Continue this specific conversation. Omit to continue the most recent one for the current task." })),
-      newSession: Type.Optional(Type.Boolean({ description: "Start a NEW conversation with this agent instead of continuing the current task's one." })),
-    }),
+    parameters: askParameters,
     async execute(toolCallId, params, _signal, onUpdate) {
       const taskId = currentTaskId();
       const resolved = await resolvePeer(ctx.agentId, params.agent);
@@ -499,7 +509,7 @@ export function createAgentTools(ctx: ToolContext) {
        */
       // 显式标注（P2-4）：`onUpdate` 的 `TDetails` 默认是 `unknown`，不标注的话
       // `details: { sessionid: 12345 }`（键名拼错 + 类型也错）也能过 tsc（实测过，0 错）。
-      const progress: AgentToolResult<PeerProgressDetails> = {
+      const progress: AgentToolResult<PeerToolDetails> = {
         content: [{ type: "text", text: `正在与 ${params.agent} 对话（会话 ${sessionId}）` }],
         details: peerProgressDetails(params.agent, sessionId),
       };
@@ -560,7 +570,15 @@ export function createAgentTools(ctx: ToolContext) {
     },
   });
 
-  const send = defineTool({
+  const sendParameters = Type.Object({
+    agent: Type.String({ description: "Target Life OS agent id (e.g. 'coder')." }),
+    message: Type.String({ description: "The task, with everything the other agent needs to start." }),
+    sessionId: Type.Optional(Type.String({ description: "Continue this specific conversation. Omit to continue the most recent one for the current task." })),
+    newSession: Type.Optional(Type.Boolean({ description: "Start a NEW conversation with this agent instead of continuing the current task's one." })),
+  });
+
+  // send 与 ask 同一条纪律（P2-r3）：`TDetails` 显式给出，拼错的 details 字面量编译不过。
+  const send = defineTool<typeof sendParameters, PeerToolDetails>({
     name: "lifeos_send",
     label: "Hand work to another Life OS agent (does not wait)",
     description:
@@ -573,12 +591,7 @@ export function createAgentTools(ctx: ToolContext) {
       "After lifeos_send, tell the user what you handed off and to whom — do not claim the work is done.",
       "Never sleep or poll for the result in the same turn; the completion arrives as a message in this conversation.",
     ],
-    parameters: Type.Object({
-      agent: Type.String({ description: "Target Life OS agent id (e.g. 'coder')." }),
-      message: Type.String({ description: "The task, with everything the other agent needs to start." }),
-      sessionId: Type.Optional(Type.String({ description: "Continue this specific conversation. Omit to continue the most recent one for the current task." })),
-      newSession: Type.Optional(Type.Boolean({ description: "Start a NEW conversation with this agent instead of continuing the current task's one." })),
-    }),
+    parameters: sendParameters,
     async execute(toolCallId, params, _signal, onUpdate) {
       const taskId = currentTaskId();
       const resolved = await resolvePeer(ctx.agentId, params.agent);
@@ -592,7 +605,7 @@ export function createAgentTools(ctx: ToolContext) {
       const { sessionId } = peer.conversation;
       // send 与 ask 同一个形状（Task 0034 · P1）：拿到 sessionId 就报 + 落盘，理由见 ask 的注释。
       // 显式标注（P2-4）：理由同 ask。
-      const progress: AgentToolResult<PeerProgressDetails> = {
+      const progress: AgentToolResult<PeerToolDetails> = {
         content: [{ type: "text", text: `已交给 ${params.agent}（会话 ${sessionId}）` }],
         details: peerProgressDetails(params.agent, sessionId),
       };
