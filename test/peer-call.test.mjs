@@ -84,8 +84,8 @@ const PEER_CALL_ENTRY_LINE = (sessionId, toolCallId = "c1") => ({
   data: { toolCallId, sessionId, peerAgentId: "coder", at: "2026-11-19T00:00:02.500Z" },
 });
 
-const TOOL_RESULT = (sessionId) => ({
-  type: "message", id: "r1", parentId: "a1", timestamp: "2026-11-19T00:00:03.000Z",
+const TOOL_RESULT = (sessionId, parentId = "a1") => ({
+  type: "message", id: "r1", parentId, timestamp: "2026-11-19T00:00:03.000Z",
   message: {
     role: "toolResult", toolCallId: "c1", toolName: "lifeos_ask", isError: false, timestamp: 3,
     content: [{ type: "text", text: `coder · state=idle\nsession: ${sessionId}\n` }],
@@ -131,15 +131,37 @@ test("T-A16 读路径（无 toolResult）：运行中的 ask 也能拿到 peerSe
 test("T-A17 补位不许覆盖 result：有 toolResult 时以它为准", async () => {
   /*
    * 权威始终是 `toolResult.details`（工具返回时决定的事实）。
-   * 两种冲突形态都要锁：条目先说了一个、result 说另一个；以及两者一致时不重复写。
+   *
+   * **父链必须是真的**（reviewer 0005 · P1-N1）：`buildSessionPath` 从叶子回溯，
+   * 兄弟节点不在路径上。所以条目要写成 `assistant → peer_call → toolResult` 一条链 ——
+   * 两者同挂 `a1` 时 peer_call 会被挤出投影，于是"补位 vs result"的冲突**根本不存在**，
+   * 那条守卫有没有都照样绿（实测删掉守卫全绿 = 假绿）。
+   * 活性：删掉 `agent-host.ts` 的 `block.peerSessionId !== undefined` 守卫 → 本条必须变红。
    */
   const home = await writeSession([
     RUNNING_ASSISTANT,
     PEER_CALL_ENTRY_LINE(OTHER_SESSION, "c1"),
-    TOOL_RESULT(SESSION_ID),
+    TOOL_RESULT(SESSION_ID, "pc-c1"),
   ]);
   const call = await readToolCallBlock(home);
   assert.equal(call.peerSessionId, SESSION_ID, "result 与补位冲突时，以 result 为准");
+});
+
+test("T-A17c 条目与 result 一致时：值不变、且只写一个键（守卫没白留）", async () => {
+  /*
+   * 对称断言（reviewer 0005 · r2 建议）。"两者一致"时补位本来就不该动手；
+   * 判据落在**字段出现次数**上：一个块上只允许一个 `peerSessionId` 键
+   * （写两遍说明守卫没生效，只是恰好值相同，所以从值上看不出来）。
+   */
+  const home = await writeSession([
+    RUNNING_ASSISTANT,
+    PEER_CALL_ENTRY_LINE(SESSION_ID, "c1"),
+    TOOL_RESULT(SESSION_ID, "pc-c1"),
+  ]);
+  const call = await readToolCallBlock(home);
+  assert.equal(call.peerSessionId, SESSION_ID, "两者一致 → 值就是那条会话");
+  const occurrences = JSON.stringify(call).split('"peerSessionId"').length - 1;
+  assert.equal(occurrences, 1, `块上只能有一个 peerSessionId 键（实测 ${occurrences} 个）`);
 });
 
 test("T-A17b toolCallId 对不上就不配（宁可没有，也不串到别的调用上）", async () => {

@@ -22,8 +22,16 @@ import { peerConversation } from "../src/peer.ts";
 /** 起一个家目录 + 两个 Agent；返回发起方会话与"已经建好的对端会话"。 */
 const setup = async () => {
   const home = await mkdtemp(join(tmpdir(), "lifeos-p1-onupdate-"));
+  /*
+   * **先安装、再设 env**（reviewer 0005 · P2-r1 / 本任务 cases/2026-11-24 C004）。
+   *
+   * 反过来写的话，`installHome` 之前那段窗口里，别的用例的异步尾巴会拿这个新家目录去写东西，
+   * `installHome` 于是看到目录"已存在"→ 返回 `exists` → 骨架模板缺失 → 本文件的用例随机红
+   * （reviewer 实测：10 个忙循环负载下 30 次里 2 次红）。
+   */
+  const installed = await installHome(process.cwd(), home);
+  if (installed.status !== "installed") throw new Error("夹具要求全新家目录");
   process.env.LIFEOS_HOME = home;
-  await installHome(process.cwd(), home);
   await createAgent({ id: "peer-a", name: "Peer A" });
   await createAgent({ id: "peer-b", name: "Peer B" });
   const sessionId = await createSession("peer-a", process.cwd(), "workspace");
