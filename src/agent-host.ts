@@ -17,7 +17,8 @@ import { resolveHome } from "./home.ts";
 import { createAgentTools } from "./agent-tools.ts";
 import { createLifeOsWriteGuardExtension } from "./write-guard.ts";
 import { LIFEOS_TOOL_NAMES } from "./tool-names.ts";
-import { toolResultImages, toStreamEvent, type StreamEvent } from "./stream-events.ts";
+import { peerSessionIdOf, toolResultImages, toStreamEvent, type StreamEvent } from "./stream-events.ts";
+import { peerCallsOf } from "./peer-call.ts";
 import { phaseOfStreamEvent, rowPatches } from "./row-patch.ts";
 import { displayTitleOf } from "./row-activity.ts";
 import { classifyFailure, type FailureKind } from "./failure.ts";
@@ -321,6 +322,9 @@ async function createHostedSession(
         return stateOf(agentId).sessions.get(sessionManager.getSessionId())?.taskId
           ?? activeTaskOf(sessionManager);
       },
+      // 本会话的条目写入器（Task 0034 · P1 · P0-1）：ask/send 要用它落 `lifeos_peer_call`，
+      // 否则刷新/切回后运行中的那条 ask 读不到句柄。
+      sessionEntries: sessionManager,
       // 建 Task 即进入它：会话指针指向新 Task（下一轮装配读取），与用户在界面里 /task 切换是同一件事
       // 进入即切换（协议 §7）：写会话指针，下一轮装配生效；校验与写指针共用 setSessionTask
       onEnterTask: async (taskId) => {
@@ -1814,6 +1818,14 @@ export function messagesOf(state: SessionState, options: { deferThinking?: boole
   // 所以按条目顺序走一遍：记住最近一条 origin，**用完即清**（一条 origin 只管紧接的那条 user）。
   // 不用“最后一条 origin”是因为历史里可能有多轮：那样整段历史都会变成同一个说话人。
   let pendingSpeaker: TurnOrigin | undefined;
+  /*
+   * 对端句柄的**读路径补位**（Task 0034 · P1 · P0-1，reviewer 0005）：
+   * `lifeos_peer_call` 是 ask/send 拿到对端会话 id 时落的 plain custom 条目，
+   * 位置在 assistant（含 toolCall）**之后**、toolResult **之前**。
+   * 先收集成 Map、循环结束后统一补 —— 因为 ask 的 result 可能 10–30 分钟才到，
+   * 甚至永远不到（刷新/切走/重启），不能靠"结果随后就来"。
+   */
+  const peerCalls = peerCallsOf(projection.entries);
   const items = projection.entries.flatMap((entry, entryIndex) => {
     const source = entry.sourceEntry as { type?: string; customType?: string; data?: unknown };
     if (source.type === "custom" && source.customType === TURN_ORIGIN_ENTRY) {
@@ -1961,12 +1973,26 @@ export function messagesOf(state: SessionState, options: { deferThinking?: boole
          * 不从结果文本里猜。`lifeos_ask` / `lifeos_send` 两条路径都把 sessionId 放进了 details
          *（`agent-tools.ts` 的 `details: { agent, sessionId, … }`）。
          */
-        const details = (message as { details?: unknown }).details;
-        if (typeof details === "object" && details !== null) {
-          const sessionId = (details as { sessionId?: unknown }).sessionId;
-          if (typeof sessionId === "string" && sessionId !== "") call.peerSessionId = sessionId;
-        }
+        /*
+         * 改用 `peerSessionIdOf()`（Task 0034 · P1）：同一个字段现在有两个消费者 ——
+         * `tool_execution_update`（运行中的进度）与这里（落盘后的历史）。
+         * 两处各写一遍 `typeof === "string" && !== ""` 就是"同一形状两个实现"，
+         * 迟早会漂（案例 C310 就是文案与解析两处口径不一致）。
+         */
+        const { peerSessionId } = peerSessionIdOf(message);
+        if (peerSessionId !== undefined) call.peerSessionId = peerSessionId;
         break;
+      }
+    }
+  }
+  // 读路径补位（P0-1）：**只补没有的**。`toolResult.details` 是权威，已写上就不改写（两者冲突时以 result 为准）。
+  if (peerCalls.size > 0) {
+    for (const item of out) {
+      if (item.role !== "assistant") continue;
+      for (const block of item.blocks) {
+        if (block.type !== "toolCall" || block.peerSessionId !== undefined || block.id === undefined) continue;
+        const fallback = peerCalls.get(block.id);
+        if (fallback !== undefined) block.peerSessionId = fallback;
       }
     }
   }

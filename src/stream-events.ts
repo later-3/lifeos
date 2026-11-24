@@ -22,7 +22,15 @@ export type StreamEvent =
   | { type: "tool_call"; index: number; id: string; name: string; arguments: unknown; segment?: string }
   // 工具的 running/done 由 tool_execution_* 驱动，不再用整轮 busy 推断。
   | { type: "tool_start"; id: string; name: string; arguments: unknown }
-  | { type: "tool_update"; id: string }
+  /**
+   * 工具执行中的进度。`peerSessionId` 只有 `lifeos_ask` / `lifeos_send` 会给：
+   * 它们在拿到对端会话 id 后调 `onUpdate({ details: { sessionId } })`，
+   * 这里把它搬出来——**不解析内容文本、不猜**（跨端传值必须结构化，`frontend/code.md` 2.37）。
+   *
+   * 为什么需要：`tool_result` 落地前，前端只能靠这个字段判断"这条调用产生了哪条对端会话"，
+   * 否则「查看对话过程」在工具运行期间**根本不存在**（实测 10–30 分钟，Task 0034 · P1）。
+   */
+  | { type: "tool_update"; id: string; peerSessionId?: string }
   | { type: "tool_result"; id: string; isError: boolean; text: string; truncated: boolean; durationMs?: number; images?: Array<{ data: string; mimeType: string }> }
   // Pi 的自动重试：让界面能显示"失败原因 + 第几次/共几次"（否则失败时界面一片空白）
   | { type: "retrying"; attempt: number; maxAttempts: number; delayMs: number; message: string }
@@ -56,6 +64,20 @@ export function toolResultImages(result: unknown): Array<{ data: string; mimeTyp
     images.push({ data: part.data, mimeType: part.mimeType });
   }
   return images;
+}
+
+/**
+ * 从工具结果/进度的 `details.sessionId` 取对端会话 id（**只认结构化字段**）。
+ *
+ * 为什么单独立成函数：`tool_execution_update`（进度）与 `agent-host.messagesOf()`（落盘后）
+ * 都要读同一个字段——两处各写一遍就会漂（本项目实测过这类漂移，案例 C310）。
+ * 取不到就返回空对象，调用方不需要判 undefined。
+ */
+export function peerSessionIdOf(result: unknown): { peerSessionId?: string } {
+  const details = (result as { details?: unknown } | undefined)?.details;
+  if (typeof details !== "object" || details === null) return {};
+  const sessionId = (details as { sessionId?: unknown }).sessionId;
+  return typeof sessionId === "string" && sessionId !== "" ? { peerSessionId: sessionId } : {};
 }
 
 /** 工具返回值取文本：与 Pi 自己的 `textOf()` 同义（只取 text 块，用换行连接）。 */
@@ -159,7 +181,8 @@ export function toStreamEvent(event: unknown): StreamEvent | undefined {
     return { type: "tool_start", id: input.toolCallId, name: input.toolName, arguments: input.args ?? {} };
   }
   if (input.type === "tool_execution_update") {
-    return typeof input.toolCallId === "string" ? { type: "tool_update", id: input.toolCallId } : undefined;
+    if (typeof input.toolCallId !== "string") return undefined;
+    return { type: "tool_update", id: input.toolCallId, ...peerSessionIdOf(input.partialResult) };
   }
 
   if (input.type === "tool_execution_end") {

@@ -1,46 +1,57 @@
 #!/usr/bin/env node
 /**
- * 「查看对话过程」入口的契约（Task 0034 · P1 前端部分）。
+ * 「查看对话过程」入口的**界面段**契约（Task 0034 · P1）。
  *
  * ## 用户报的现象（2026-11-23）
  *
  * > "这个 session 应该出现在可以点击到右边查看。好像有一段时间是可以的，但是现在好像又看不到了"
  * > "就是这里的工具调用，我记得之前是有一个按钮可以点击查看对话的，现在没有了？"
  *
- * ## 根因（实测，见 `coder/lifeos/0034` 的 `01-background.md` §2.1）
+ * ## 为什么这个文件只剩界面段（reviewer 0005 · P1-A）
  *
- * `lifeos_ask` 是**阻塞**的（实测跑过 30 分钟），而前端 `peerSessionId` 只从 `toolResult.details`
- * 取 —— 于是「工具在跑」这一段里按钮**不存在**，正好是这个功能最该有用的时候。
- * 后端 `779684c` 让 ask/send 一拿到对端会话 id 就 `onUpdate({details:{sessionId}})`，
- * `tool_update` 事件由此带上可选的 `peerSessionId`。
+ * 6 条"事件 → 块"的纯函数断言已搬到 `test/peer-blocks.test.mjs`（随 `pnpm test` 进主干门禁）。
+ * 这里保留**只有浏览器能证明**的部分：同一个块到了真页面上，按钮真的画出来、真的有几何。
  *
  * ## 本文件锁什么
  *
- * - **T-A3**（纯函数）：`tool_start` + `tool_update(peerSessionId)` → 块上有值；
- * - **T-A3-UI**（界面）：同一串事件推到真页面 → `[data-testid=open-peer]` **恰好 1 个**且几何 > 0×0；
- * - **T-A3b**（纯函数）：不带字段的 update 不塞 `undefined`、不冲掉已有的值；
- * - **T-A4'**（界面）：完整会话夹具里"已发起、未结束"的 ask，展开过程后按钮可见。
+ * - **T-A3-UI**：推 `tool_start` + `tool_update(peerSessionId)` → `[data-testid=open-peer]` 恰好 1 个且几何 > 0×0；
+ * - **T-A3-UI 反向**：不带字段的 update **不**造出按钮（不伪造句柄）；
+ * - **T-A4'**：完整会话夹具里"已发起、未结束"的 ask，展开过程后按钮可见。
+ *
+ * ## 运行方式（**必须**先起本分支的 dev server）
+ *
+ * ```bash
+ * # 1) 本 Task 的独立实例（端口从工具取，不要抄示例数字——见 tools/dev-port/AGENTS.md）
+ * node scripts/dev-port.mjs claim --task 0034
+ * LIFEOS_HOME=~/.lifeos-dev/0034 VITE_DEV_API=http://127.0.0.1:<backend> \
+ *   pnpm --dir frontend exec vite --port <web>
+ *
+ * # 2) 指到它再跑本文件
+ * APP_URL=http://localhost:<web> pnpm test:peer
+ * ```
+ *
+ * 默认端口是 **5173**（与 `ui-contract` / `mobile-contract` 等界面契约一致；此前默认 5185 ——
+ * 那个号当时跑的是**另一个 Task 的工作区**，等于"测的不是本分支"，见 reviewer 0005 · P1-A）。
+ * 跑之前建议先按 `specs/code/testing/testing.md` 2.17 核一遍端口上是不是本分支的代码；
+ * 本文件开头会自动核一次（见 `assertServedCodeIsThisBranch`）。
+ *
+ * ⚠️ **只能对 dev server 跑，不能对构建产物跑**（reviewer 0005 · r2 的 P2）：上面那次自检靠
+ * `GET $APP_URL/src/api/stream-blocks.ts` 拿**源码文本**比对特征串，而 vite dev server 会带源码、
+ * `pnpm build` 后的静态服务不会（`/src/*.ts` 走 SPA 回退返回 HTML）。对产物跑会判红并打印
+ * "生产产物不带源码，属正常" —— 那是**设计如此**，不是缺陷。要验构建产物请用 `test:ui` 那一族。
  *
  * 断言口径按 `specs/code/testing/testing.md` 2.15（命中 0 个 = 没测，必须断言几何）、
  * 2.20（注入假 WebSocket 推帧，不用 route.fulfill 流）、2.26（第一条断言先证明"被测对象存在"）。
- *
- * 用法：
- * ```bash
- * APP_URL=http://localhost:5185 node frontend/test/peer-panel.mjs
- * APP_URL=http://localhost:5185 node frontend/test/peer-panel.mjs --pure   # 只跑纯函数段
- * ```
  * 后续阶段（P1b/P2/P3/P6）会继续往这个文件加测试。
  */
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { EVENT_CHANNEL_STUB } from "./event-channel-stub.mjs";
-import { applyStreamEvent, blocksOfStream, createStreamState } from "../src/api/stream-blocks.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const APP_URL = process.env.APP_URL ?? "http://localhost:5185";
-const PURE_ONLY = process.argv.includes("--pure");
+const APP_URL = process.env.APP_URL ?? "http://localhost:5173";
 
 const results = [];
 const check = (name, ok, detail = "") => {
@@ -49,95 +60,46 @@ const check = (name, ok, detail = "") => {
 };
 
 const PEER_SESSION = "01a204ba-3c1e-7c4a-9d2f-2b6a1f5e8c31";
-
-// ===========================================================================
-// 纯函数段：事件 → 块（不需要浏览器）
-// ===========================================================================
-
-const run = (events) => events.reduce((state, event) => applyStreamEvent(state, event), createStreamState());
-const toolBlockOf = (state, id) => blocksOfStream(state).find((block) => block.type === "toolCall" && block.id === id);
-
 const ASK_ARGS = { agent: "coder", message: "帮我看一下 stream-blocks 的 tool_update 分支" };
 
-{
-  /*
-   * T-A3（纯函数）。今天的实现只置 `running: true`，块上**没有** `peerSessionId`
-   * → 这条必须先红（`testing.md` 2.4：门禁要能变红，否则它只是装饰）。
-   */
-  const state = run([
-    { type: "tool_call", index: 0, id: "call-1", name: "lifeos_ask", arguments: ASK_ARGS },
-    { type: "tool_start", id: "call-1", name: "lifeos_ask", arguments: ASK_ARGS },
-    // ask 拿到 lane 会话 id 后立刻推的一条进度（后端 779684c）
-    { type: "tool_update", id: "call-1", peerSessionId: PEER_SESSION },
-  ]);
-  const block = toolBlockOf(state, "call-1");
-  check("T-A3 纯函数：tool_update 带的 peerSessionId 落到工具块上",
-    block?.peerSessionId === PEER_SESSION,
-    `block.peerSessionId=${String(block?.peerSessionId)}`);
-  check("T-A3 纯函数：此时工具仍在运行（不是靠 tool_result 才有的值）",
-    block?.running === true && block?.result === undefined,
-    JSON.stringify({ running: block?.running, hasResult: block?.result !== undefined }));
+/*
+ * 测量通道自检（`specs/code/testing/testing.md` 2.17 第 2 问：下发的是不是最新代码）。
+ *
+ * 为什么写在跑之前：2026-11-24 实测，本文件的默认端口曾指向**另一个 Task 的工作区**，
+ * 两边 `frontend/src` 恰好一致才碰巧跑绿 —— 那种"绿"不算数。这里用"本分支源码里必须有
+ * `peerSessionId` 落字段那一段"来做一次低成本核对：拿不到（后端没起 / 跨域）就只警告，
+ * 因为 vite dev server 会带源码；生产产物不带。
+ */
+async function assertServedCodeIsThisBranch() {
+  const local = readFileSync(join(HERE, "../src/api/stream-blocks.ts"), "utf8");
+  const marker = "nonEmptyId(event.peerSessionId)";
+  if (!local.includes(marker)) {
+    check("测量通道：本分支源码里有 peerSessionId 落字段的逻辑", false, `本地 stream-blocks.ts 不含 \`${marker}\`（先看文件是否被改坏）`);
+    return false;
+  }
+  try {
+    const response = await fetch(`${APP_URL}/src/api/stream-blocks.ts`);
+    const text = await response.text();
+    const served = response.ok && text.includes(marker);
+    check("测量通道：该端口下发的是带 peerSessionId 的代码（testing 2.17 第 2 问）", served,
+      served ? APP_URL : `GET ${APP_URL}/src/api/stream-blocks.ts → ${response.status}（生产产物不带源码，属正常；dev server 则说明端口不对）`);
+    return served;
+  } catch (error) {
+    check("测量通道：能连上该端口", false, `${APP_URL} 不可达：${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
 }
 
-{
-  /*
-   * T-A3b ①：先有值，再来一条**不带字段**的 update（老后端 / 非 peer 工具的形状）。
-   * 值必须还在 —— 把落字段写成无条件 `peerSessionId: event.peerSessionId` 会把这里冲成 undefined。
-   */
-  const state = run([
-    { type: "tool_call", index: 0, id: "call-2", name: "lifeos_ask", arguments: ASK_ARGS },
-    { type: "tool_update", id: "call-2", peerSessionId: PEER_SESSION },
-    { type: "tool_update", id: "call-2" },
-  ]);
-  const block = toolBlockOf(state, "call-2");
-  check("T-A3b ①：后到的无字段 update 不冲掉已有的 peerSessionId",
-    block?.peerSessionId === PEER_SESSION,
-    `block.peerSessionId=${String(block?.peerSessionId)}`);
-}
-
-{
-  /*
-   * T-A3b ②：从头到尾没有该字段（老后端）。
-   * 要求：键**不存在**，而不是"存在且为 undefined"。用 `in` 判定，按 `testing.md` 2.15 的口径。
-   */
-  const state = run([
-    { type: "tool_call", index: 0, id: "call-3", name: "read", arguments: { path: "a.md" } },
-    { type: "tool_update", id: "call-3" },
-  ]);
-  const block = toolBlockOf(state, "call-3");
-  check("T-A3b ②：老事件（无 peerSessionId）不往块上塞 undefined 键",
-    block !== undefined && !("peerSessionId" in block),
-    `keys=${block === undefined ? "无块" : Object.keys(block).join(",")}`);
-}
-
-{
-  /*
-   * 空串也算"没有"（后端 `peerSessionIdOf()` 用 `!== ""` 过滤）。口径不一致的代价：
-   * `canOpenPeer` 为 `""` 变真 → 点开是一条不存在的会话（404 entry_not_found 那一族）。
-   * 这条**不是**任务书列的编号，是同一族的边界，一并锁住。
-   */
-  const state = run([
-    { type: "tool_call", index: 0, id: "call-4", name: "lifeos_ask", arguments: ASK_ARGS },
-    { type: "tool_update", id: "call-4", peerSessionId: "" },
-  ]);
-  const block = toolBlockOf(state, "call-4");
-  check("T-A3b ③：空串 peerSessionId 不算有值（与后端 `!== \"\"` 同口径）",
-    block !== undefined && !("peerSessionId" in block),
-    `keys=${block === undefined ? "无块" : Object.keys(block).join(",")}`);
-}
-
-{
-  /* 回归：`tool_update` 原有的语义不能丢 —— 它仍然是"这个工具在跑"。 */
-  const state = run([
-    { type: "tool_call", index: 0, id: "call-5", name: "read", arguments: { path: "a.md" } },
-    { type: "tool_update", id: "call-5" },
-  ]);
-  check("T-A3 回归：tool_update 仍然把块标成 running、把 phase 置 tool",
-    toolBlockOf(state, "call-5")?.running === true && state.phase === "tool",
-    JSON.stringify({ running: toolBlockOf(state, "call-5")?.running, phase: state.phase }));
-}
-
-if (PURE_ONLY) {
+/*
+ * 连不上就直接收工（不启 browser）：否则 Playwright 抛的是 `page.goto ERR_CONNECTION_REFUSED`
+ * 的原始异常栈，看起来像"测试脚本坏了"，而不是"你没起 dev server"（实测 2026-11-24）。
+ */
+const reachable = await assertServedCodeIsThisBranch();
+if (!reachable) {
+  console.log("\n先起本 Task 的 dev server（端口从 tools/dev-port 取，不要抄示例数字）：");
+  console.log("  node scripts/dev-port.mjs claim --task 0034");
+  console.log("  VITE_DEV_API=http://127.0.0.1:<backend> pnpm --dir frontend exec vite --port <web>");
+  console.log("  APP_URL=http://localhost:<web> pnpm test:peer");
   await finish();
 }
 
@@ -157,7 +119,14 @@ const row = () => ({
   activity: { state: "idle" }, isDefault: false,
 });
 
-/** 一条"已发起、未结束"的 ask：toolCall 有、toolResult **没有**（正是用户报问题时的现场）。 */
+/**
+ * 一条"已发起、未结束"的 ask：toolCall 有、toolResult **没有**（正是用户报问题时的现场）。
+ *
+ * ⚠️ 这是**渲染层契约的输入**，不是"服务端此刻的投影形状"（reviewer 0005 · P1-B 的更正）。
+ * 服务端在"运行中、还没 toolResult"时的块是 `type,id,name,arguments`（**没有** `peerSessionId`）——
+ * 那正是 P0-1 描述的缺陷。服务端那条路径的断言在 `test/peer-call.test.mjs`（T-A16/T-A17b），
+ * 那里造的是**真实**的服务端现场。本文件只回答"**如果**块上带着字段，界面会画出按钮吗"。
+ */
 const pendingAskHistory = () => [
   { id: "u1", role: "user", text: "去问一下 coder", blocks: [{ type: "text", text: "去问一下 coder" }] },
   {
@@ -296,11 +265,11 @@ async function openApp({ history = [], running = false } = {}) {
    * 这条对应任务书 T-A4'：**不点「查看过程」也能看到按钮**是 P3 的活（peer 工具行不进折叠）；
    * P1 阶段先写成"展开过程后可见"，P3 再加强成"不用展开就可见"。
    *
-   * 夹具刻意让 `toolCall` 带 `running: true` 且 `peerSessionId`（= 服务端投影形状），
-   * 而不是依赖推帧 —— 它测的是"服务端已经给出的块能不能渲染出入口"。
+   * 夹具见 `pendingAskHistory()` 的注释：它测的是**渲染层**（服务端给了字段就该画出来），
+   * 不是"服务端已经给出这个字段"。后者由 `test/peer-call.test.mjs` 的后端断言负责。
    */
   const app = await openApp({ history: pendingAskHistory(), running: true });
-  const { page, push, base } = app;
+  const { page, push } = app;
   await push("snapshot", { connectionId: "test", seq: 500, running: [{ agentId: AGENT.id, sessionId: "sess-1", projectId: "workspace", startedAt: 1 }], unread: [], aggregate: [] });
   await page.waitForTimeout(1200);
 

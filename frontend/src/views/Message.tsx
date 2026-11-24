@@ -5,6 +5,7 @@ import { ResponseBar } from "./response-bar";
 import { MarkBar } from "./mark-bar";
 import { formatTokens, type ProcessStats } from "../api/process-stats";
 import { argPreview } from "../api/stream-blocks";
+import { peerSessionIdFromBlock } from "../api/peer-handle";
 import { copyText } from "../api/clipboard";
 import { copyTextOf } from "../api/message-text";
 import type { Annotation } from "../api/annotations";
@@ -558,20 +559,20 @@ function ToolCallBlock({ block, live, onOpenPeer }: { block: Extract<Block, { ty
       ? String((block.arguments as Record<string, unknown>).agent) : undefined)
     : undefined;
   /*
-   * 对端会话 id：**优先用后端给的 `peerSessionId`**（结构化，不随文案变化）。
-   * 文本正则是**老会话兜底**（后端加字段之前落盘的历史），且要同时容忍 `session: <id>` 与
+   * 对端会话 id：**优先用后端给的 `peerSessionId`**（结构化，不随文案变化），空串算"没有"。
+   * 文本正则只是**老会话兜底**（后端加字段之前落盘的历史），且要同时容忍 `session: <id>` 与
    * `session <id>` 两种写法 —— 曾经只认后者，后端改成带冒号之后入口静默消失了 16 天。
+   * 两条规则都收在 `api/peer-handle.ts`（同一口径只有一份，reviewer 0005 · P2-5）。
    */
-  const peerSessionId = peerTarget === undefined
-    ? undefined
-    : block.peerSessionId
-      ?? /session:?\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/.exec(String(block.result ?? ""))?.[1];
+  const peerSessionId = peerTarget === undefined ? undefined : peerSessionIdFromBlock(block);
   /*
    * **刻意不看 running / result / busy**（Task 0034 · P1）：
    * 工具运行期间就要能点开看对端在干什么 —— 而这恰恰是它最该有用的时候
    * （`lifeos_ask` 是阻塞的，实测跑过 10–30 分钟）。
-   * 句柄现在由 `tool_update` 提前送到块上（`stream-blocks.ts`），所以这条判定在流式期间已经成立；
-   * 加任何"等结果回来"的条件都会把窗口重新关上。守卫：`frontend/test/peer-panel.mjs`。
+   * 句柄由两条路径提前送到块上：`tool_update`（流式，`stream-blocks.ts`）与
+   * `messagesOf` 的 `lifeos_peer_call` 补位（刷新/切回后的历史，`src/peer-call.ts`）。
+   * 加任何"等结果回来"的条件都会把窗口重新关上。
+   * 守卫：`test/peer-blocks.test.mjs`（纯函数）+ `frontend/test/peer-panel.mjs`（界面）。
    */
   const canOpenPeer = peerTarget !== undefined && peerSessionId !== undefined && onOpenPeer !== undefined;
   const seconds = running ? undefined : block.durationMs !== undefined ? `${(block.durationMs / 1000).toFixed(1)}s` : undefined;

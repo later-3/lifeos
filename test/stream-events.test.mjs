@@ -72,6 +72,39 @@ test("工具执行 start/update 映射 running；end 才映射结果", () => {
   );
 });
 
+/*
+ * Task 0034 · P1 · T-A2 / T-A2b：工具执行中的进度要带上"对端会话 id"。
+ *
+ * 为什么需要（用户 2026-11-23 报"查看对话过程按钮又没了"）：`lifeos_ask` 在跑的
+ * 那 10–30 分钟里，`tool_result` 还没落地 → 前端拿不到 `peerSessionId` → 按钮不存在。
+ * 工具在拿到 sessionId 后会调 `onUpdate({ details: { sessionId } })`，
+ * 这里把它从 `partialResult.details` 里搬出来（不解析内容文本、不猜）。
+ */
+test("T-A2 工具执行中的进度带对端会话 id（从 partialResult.details 搬，不猜）", () => {
+  assert.deepEqual(
+    toStreamEvent({
+      type: "tool_execution_update", toolCallId: "c1", toolName: "lifeos_ask",
+      partialResult: { content: [{ type: "text", text: "正在与 coder 对话" }], details: { agent: "coder", sessionId: "abc-123" } },
+    }),
+    { type: "tool_update", id: "c1", peerSessionId: "abc-123" },
+  );
+});
+
+test("T-A2b 没有 details / details 里没有 sessionId → 只给 {type,id}，不带字段也不报错", () => {
+  assert.deepEqual(
+    toStreamEvent({ type: "tool_execution_update", toolCallId: "c2", toolName: "read", partialResult: { text: "…" } }),
+    { type: "tool_update", id: "c2" },
+  );
+  assert.deepEqual(
+    toStreamEvent({ type: "tool_execution_update", toolCallId: "c3", toolName: "lifeos_ask", partialResult: { details: { agent: "coder" } } }),
+    { type: "tool_update", id: "c3" },
+  );
+  assert.deepEqual(
+    toStreamEvent({ type: "tool_execution_update", toolCallId: "c4", toolName: "lifeos_ask", partialResult: { details: { sessionId: "" } } }),
+    { type: "tool_update", id: "c4" },
+  );
+});
+
 test("不关心的事件一律 undefined（生命周期/压缩/队列都不该变成界面事件）", () => {
   for (const event of [
     { type: "agent_start" }, { type: "agent_end", messages: [] }, { type: "turn_start" },
