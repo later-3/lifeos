@@ -28,6 +28,7 @@ import {
   CHECK_MS,
   alreadyReported,
   freezeDurationOf,
+  looksLikeTabSuspend,
   IDB_KEEP,
   MODULE_FREEZE,
   MODULE_LONG_TASK,
@@ -261,13 +262,26 @@ async function flushPeriodic(): Promise<void> {
  */
 function checkFreeze(): void {
   const now = Date.now();
-  const gap = frozenFor(lastBeatAt, now);
+  /*
+   * visibility 来自最后一次 beat 的快照：隐藏标签页会被浏览器节流到 60 秒一次定时器，
+   * 若不区分，每分钟都会误报一条"冻结 60 秒"（2026-11-23 实测 7 条假阳性）。
+   * 阈值见 `THROTTLED_FROZEN_MS`。
+   */
+  const visible = lastKnown.snapshot?.visibility === "visible";
+  const gap = frozenFor(lastBeatAt, now, visible);
   if (gap === 0) return;                     // 没冻（恢复由 heartbeat 分支处理）
   if (alreadyReported(reportedThisFreeze)) return;   // 这一段已经报过
 
   reportedThisFreeze = gap;
   const snapshot = lastKnown.snapshot;
-  const freezeRow = row("error", MODULE_FREEZE, "主线程冻结", {
+  /*
+   * 超长间隔不是"主线程卡死"，是**标签页被浏览器挂起过**（Chrome Memory Saver / tab discard）。
+   * 实测 2026-11-23：206 条 durationMs≈36.5 天的记录、每秒一条连刷两小时，
+   * 把唯一一条真冻结淹掉。这类记录单独一种 msg + `level: "info"`，
+   * 既留痕又不冒充事故（判据见 `looksLikeTabSuspend`）。
+   */
+  const suspended = looksLikeTabSuspend(gap, snapshot?.visibility === "visible");
+  const freezeRow = row(suspended ? "info" : "error", MODULE_FREEZE, suspended ? "标签页被挂起过（非主线程冻结）" : "主线程冻结", {
     durationMs: gap,
     startedAt: new Date(lastBeatAt).toISOString(),
     detectedAt: new Date(now).toISOString(),

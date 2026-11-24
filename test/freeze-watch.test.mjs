@@ -15,6 +15,9 @@ import test from "node:test";
 import {
   FROZEN_MS,
   LONG_TASK_MS,
+  THROTTLED_FROZEN_MS,
+  TAB_SUSPEND_MS,
+  looksLikeTabSuspend,
   TRAIL_MAX,
   UPLOAD_BATCH_MAX,
   alreadyReported,
@@ -160,4 +163,54 @@ test("T33-13 恢复时长用「最后报活 → 恢复后首次报活」重算�
 test("T33-14 恢复时长的边界：时间倒流不产生负数", () => {
   // 系统时间被改 / 单调时钟与墙上时钟不一致时，不能出现 durationMs = -800 这种记录
   assert.equal(freezeDurationOf(5_000, 4_200), 0);
+});
+
+/* ───────── 隐藏标签页节流（2026-11-23 真实现场抓到的假阳性） ───────── */
+
+test("T33-23 隐藏标签页：60 秒不再算冻结（Chrome 节流周期 60s）", () => {
+  /*
+   * 实测现场：连续 7 条假记录，时长 53000/60012/59772/60000/59998/59999/44498ms，
+   * 全部 visibility:hidden。Chrome 把隐藏页定时器压到 60 秒一次，
+   * 主线程 beat(500ms) 与 Worker check(1s) 同时被压 → 每分钟误报一条"冻结 60 秒"。
+   */
+  assert.equal(frozenFor(1_000, 1_000 + 60_000, false), 0, "隐藏页 60 秒不该算冻结");
+  assert.equal(frozenFor(1_000, 1_000 + 89_000, false), 0, "隐藏页 89 秒仍不算（阈值 90s）");
+  // 活性：把 threshold 改成固定 FROZEN_MS → 本用例第一条变红
+});
+
+test("T33-24 隐藏标签页：超过 90 秒仍然要报（后台卡死不能漏）", () => {
+  assert.equal(frozenFor(1_000, 1_000 + THROTTLED_FROZEN_MS, false), THROTTLED_FROZEN_MS, "正好 90 秒要报");
+  assert.equal(frozenFor(1_000, 1_000 + 120_000, false), 120_000, "真实时长，不是阈值");
+  // 活性：把 hidden 分支删掉（永远用 FROZEN_MS）→ T33-23 红；把 threshold 改成 Infinity → 本用例红
+});
+
+test("T33-25 前台不受影响：3 秒就报", () => {
+  assert.equal(frozenFor(1_000, 1_000 + FROZEN_MS, true), FROZEN_MS);
+  assert.equal(frozenFor(1_000, 1_000 + 60_000, true), 60_000);
+  // 活性：把 visible 判断写反（visible 走 90s）→ 本用例变红
+});
+
+/* ───── 标签页挂起（2026-11-23 现场的第二类假阳性：206 条 36 天记录） ───── */
+
+test("T33-27 36 天的间隔不是冻结，是标签页被挂起", () => {
+  /*
+   * 实测现场：206 条 durationMs ≈ 3,153,xxx,xxx（36.5 天），startedAt=2026-10-18，
+   * 每秒一条连刷两小时，把唯一一条真冻结（3523ms）淹掉。
+   */
+  const thirtySixDays = 36 * 24 * 60 * 60 * 1000;
+  assert.equal(looksLikeTabSuspend(thirtySixDays, true), true);
+  assert.equal(looksLikeTabSuspend(TAB_SUSPEND_MS, true), true, "正好 1 小时算挂起");
+  assert.equal(looksLikeTabSuspend(TAB_SUSPEND_MS - 1, true), false, "差 1ms 不算");
+  // 活性：把 TAB_SUSPEND_MS 改大（如 10 小时）→ 第一条变红
+});
+
+test("T33-28 正常冻结（3–90 秒）不被误标成挂起", () => {
+  assert.equal(looksLikeTabSuspend(3_523, true), false, "真实冻结 3.5 秒必须照常报");
+  assert.equal(looksLikeTabSuspend(60_000, true), false, "前台 60 秒仍是冻结");
+  assert.equal(looksLikeTabSuspend(120_000, true), false, "前台 2 分钟仍是冻结");
+});
+
+test("T33-29 隐藏页：超过 90 秒算挂起/节流，不是冻结事故", () => {
+  assert.equal(looksLikeTabSuspend(60_000, false), false, "隐藏页 60 秒不够判据（90s）");
+  assert.equal(looksLikeTabSuspend(THROTTLED_FROZEN_MS, false), true);
 });
