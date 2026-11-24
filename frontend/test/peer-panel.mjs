@@ -111,13 +111,22 @@ const pw = await loadPlaywright();
 const browser = await pw.chromium.launch({ headless: true });
 
 const AGENT = { id: "lifeosagent", name: "Life Agent", description: "", defaultProjectId: "workspace", schemaVersion: 1, defaultSessionId: "sess-1" };
+/** 对端的 Agent（`lifeos_ask` 的目标）：面板与「打开会话」都要真的切到它。 */
+const PEER_AGENT = { id: "coder", name: "Coder", description: "", defaultProjectId: "workspace", schemaVersion: 1 };
 const PROJECT = { id: "workspace", name: "workspace", isDefault: true };
-const row = () => ({
-  sessionId: "sess-1", title: { raw: "peer 入口", display: "peer 入口" }, project: PROJECT, task: null, peer: null,
+const row = (sessionId = "sess-1", title = "peer 入口") => ({
+  sessionId, title: { raw: title, display: title }, project: PROJECT, task: null, peer: null,
   counts: { user: 1, assistant: 1, toolResult: 0, system: 0, total: 2 },
   time: { createdAt: "2026-11-23T00:00:00.000Z", lastActivityAt: "2026-11-23T00:00:00.000Z", fileModifiedAt: "2026-11-23T00:00:00.000Z" },
   activity: { state: "idle" }, isDefault: false,
 });
+
+/*
+ * 对端会话的正文标记（T-A11 用它量"推 delta 之后文本变长"）。
+ * 主会话的正文故意**不包含**这个串：否则 delta 落到主会话时长度也会变化，断言就抓不到"串会话"。
+ */
+const PEER_MARK = "对端会话正文：正在整理 100 条建议";
+const MAIN_MARK = "主会话正文";
 
 /**
  * 一条"已发起、未结束"的 ask：toolCall 有、toolResult **没有**（正是用户报问题时的现场）。
@@ -135,34 +144,67 @@ const pendingAskHistory = () => [
   },
 ];
 
-async function openApp({ history = [], running = false } = {}) {
-  const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+/**
+ * 打开一次页面（全打桩）。
+ *
+ * `peerMessages` / `peerRunning` 是对端会话（`PEER_AGENT` 的 `PEER_SESSION`）的详情响应 ——
+ * T-A10 靠它数面板里的消息行，T-A11 靠它量文本长度。
+ * `focusBodies` 收集每次 `PUT /api/events/focus` 的请求体：T-A11 要先证明"面板打开时上报了 watching"，
+ * 否则它推的那条 delta 本来就不该到（红得没有意义）。
+ *
+ * 视口默认 1400×900：1280 下右面板会被 `layout()` 判成放不下（`panelFits=false` → 自动收起），
+ * 面板根本不渲染（实测 2026-11-24）。这不是缺陷，是"窗口太窄"的既有降级。
+ */
+async function openApp({ history = [], running = false, peerMessages = [], peerRunning = true, viewport = { width: 1400, height: 900 } } = {}) {
+  const ctx = await browser.newContext({ viewport });
   const page = await ctx.newPage();
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e).slice(0, 300)));
   const json = (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  const focusBodies = [];
 
   await page.route(/\/api\/agents.*$/, async (route) => {
     const p = new URL(route.request().url()).pathname;
-    if (p === "/api/agents") return json(route, { items: [AGENT] });
+    if (p === "/api/agents") return json(route, { items: [AGENT, PEER_AGENT] });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(p)) return json(route, { items: [PROJECT] });
     /*
      * `/groups` 必须给（`testing.md` 2.26）：不给 → 分组为空 → 会话行不出现 → 推的帧全落到空页面。
      * 注意实际路径是 **`/api/agents/<id>/groups`**（不带 project 段）—— 写成项目级那个
      * （`…/projects/<pid>/groups`）会命中 0 次，回落成 `{}`，于是页面显示「还没有项目」。
+     *
+     * 两个 Agent 各一份：T-A12 点「打开会话」会切到 coder，那边也得有这条会话行可落。
      */
-    if (/^\/api\/agents\/[^/]+\/groups$/.test(p)) return json(route, { items: [{ project: PROJECT, sessions: [row()] }] });
+    const groups = /^\/api\/agents\/([^/]+)\/groups$/.exec(p);
+    if (groups !== null) {
+      const id = groups[1];
+      return json(route, { items: [{ project: PROJECT, sessions: id === PEER_AGENT.id ? [row(PEER_SESSION, "对端会话")] : [row()] }] });
+    }
     if (/^\/api\/agents\/[^/]+\/projects\/[^/]+\/sessions$/.test(p)) return json(route, { items: [row()] });
     if (/^\/api\/agents\/[^/]+\/config$/.test(p)) return json(route, { model: null, thinkingLevel: "medium" });
     if (/turns\/last$/.test(p)) return json(route, { turn: null });
     if (/\/annotations$/.test(p)) return json(route, { annotations: [] });
     if (/\/rail$/.test(p)) return json(route, { items: [] });
-    if (/^\/api\/agents\/[^/]+\/sessions\/[^/]+$/.test(p)) return json(route, { messages: history, meta: { running } });
+    /*
+     * 会话详情：**按 agentId + sessionId 分**（T-A10 的活性就靠这个"分不分"——
+     * 把取数换成主会话的作用域，面板就会拿到主会话的正文/空正文，消息行数与标记都对不上）。
+     */
+    const detail = /^\/api\/agents\/([^/]+)\/sessions\/([^/]+)$/.exec(p);
+    if (detail !== null) {
+      const agentId = detail[1];
+      const sid = detail[2];
+      if (agentId === PEER_AGENT.id && sid === PEER_SESSION) {
+        return json(route, { messages: peerMessages, meta: { running: peerRunning } });
+      }
+      return json(route, { messages: history, meta: { running } });
+    }
     return json(route, {});
   });
   await page.route("**/api/profile", (r) => json(r, { name: "me" }));
   await page.route("**/api/runtime", (r) => json(r, { running: [], draining: false }));
-  await page.route("**/api/events/focus", (r) => json(r, {}));
+  await page.route("**/api/events/focus", async (r) => {
+    try { focusBodies.push(JSON.parse(r.request().postData() ?? "{}")); } catch { /* 记不下来就不记 */ }
+    await json(r, { ok: true });
+  });
   await page.route("**/api/ui-prefs", (r) => json(r, {}));
   await page.route("**/api/media/catalog**", (r) => json(r, { items: [] }));
   await page.addInitScript(EVENT_CHANNEL_STUB);
@@ -176,7 +218,7 @@ async function openApp({ history = [], running = false } = {}) {
   await page.waitForFunction(() => typeof window.__ssePush === "function", null, { timeout: 25000 });
   await page.waitForTimeout(1400);
   await push("snapshot", { connectionId: "test", seq: seq++, running: [], unread: [], aggregate: [] });
-  return { page, push, base, errors, close: async () => { await ctx.close(); } };
+  return { page, push, base, errors, focusBodies, close: async () => { await ctx.close(); } };
 }
 
 // ---------------------------------------------------------------------------
@@ -312,6 +354,197 @@ async function openApp({ history = [], running = false } = {}) {
     after.box !== null && after.mounted && after.box.w > 0 && after.box.h >= 16,
     JSON.stringify({ box: after.box, mounted: after.mounted }));
   check("T-A4' 无页面异常", app.errors.length === 0, app.errors[0] ?? "");
+  await app.close();
+}
+
+// ===========================================================================
+// P1b：侧边栏本体（"能开 / 能实时 / 能跳转"）—— 验收句 V2
+// ===========================================================================
+//
+// 这三条**改之前就是绿的**：侧边栏功能是好的，缺的是守卫（`frontend/test/` 在 P1 之前
+// `ls | grep peer` 无输出，0028 三轮修的东西全靠人肉验）。所以正确性靠**活性**证明：
+// 把实现改坏 → 对应测试必须变红。三处活性定义在 Task 0024 的 `phases/P1b-侧边栏本体.md`。
+
+/** 对端那条会话的正文（面板要显示的就是它；`MAIN_MARK` 是主会话的，用来验证"取数没串作用域"）。 */
+const PEER_ROWS = 3;
+const peerHistory = () => [
+  { id: "pu1", role: "user", text: "请写建议", blocks: [{ type: "text", text: "请写建议" }] },
+  { id: "pa1", role: "assistant", text: "我先列前 50 条。", blocks: [{ type: "text", text: "我先列前 50 条。" }] },
+  { id: "pa2", role: "assistant", text: PEER_MARK, blocks: [{ type: "text", text: PEER_MARK }] },
+];
+
+/** 主会话：一条正文 + 一条**已发起、未结束**的 ask（带 peerSessionId）→ 页面上有「查看对话过程」。 */
+const mainHistoryWithAsk = () => [
+  { id: "u1", role: "user", text: "去问一下 coder", blocks: [{ type: "text", text: "去问一下 coder" }] },
+  {
+    id: "a1", role: "assistant", streaming: true, text: MAIN_MARK,
+    blocks: [
+      { type: "text", text: MAIN_MARK },
+      { type: "toolCall", id: "call-live", name: "lifeos_ask", arguments: ASK_ARGS, running: true, peerSessionId: PEER_SESSION },
+    ],
+  },
+];
+
+/** 点开「查看对话过程」并等面板出现。返回面板是否真的画出来了（不用断言，交给 check）。 */
+async function openPeerPanel(page) {
+  const clicked = await page.evaluate(() => {
+    const button = document.querySelector('[data-testid="open-peer"]');
+    if (button === null) return false;
+    button.click();
+    return true;
+  });
+  await page.waitForSelector('[data-testid="peer-panel"]', { timeout: 8000 }).catch(() => {});
+  await page.waitForTimeout(600);
+  return clicked;
+}
+
+// ---------------------------------------------------------------------------
+// T-A10：点开面板能看到对端消息（能开）
+// ---------------------------------------------------------------------------
+{
+  /*
+   * 抓什么缺陷：0028 P8 之前"取数用错作用域"（面板拿主会话的 agentId/sessionId 去取，
+   * 或者干脆取不到）→ 面板一片空白 → 消息行数 0。活性 1 就是把这行改回主会话的作用域。
+   */
+  const app = await openApp({ history: mainHistoryWithAsk(), running: true, peerMessages: peerHistory(), peerRunning: true });
+  const { page, errors } = app;
+  await page.waitForTimeout(1200);
+
+  const entry = await page.evaluate(() => document.querySelectorAll('[data-testid="open-peer"]').length);
+  check("T-A10 前置：「查看对话过程」入口在页面上（否则无从点开）", entry === 1, `${entry} 个入口`);
+
+  const clicked = await openPeerPanel(page);
+  const panel = await page.evaluate(([PEER_MARK_IN, MAIN_MARK_IN]) => {
+    const el = document.querySelector('[data-testid="peer-panel"]');
+    const box = el?.getBoundingClientRect();
+    const rows = document.querySelectorAll('[data-testid="peer-messages"] [data-testid="message"]');
+    const text = (document.querySelector('[data-testid="peer-messages"]')?.textContent ?? "");
+    return {
+      panel: el !== null,
+      box: box === undefined || box === null ? null : { w: Math.round(box.width), h: Math.round(box.height) },
+      mounted: el !== null && el.offsetParent !== null,
+      rows: rows.length,
+      hasPeerMark: text.includes(PEER_MARK_IN),
+      hasMainMark: text.includes(MAIN_MARK_IN),
+      header: (el?.querySelector("header")?.textContent ?? "").trim().slice(0, 40),
+    };
+  }, [PEER_MARK, MAIN_MARK]);
+
+  check("T-A10 前置：点到了入口且面板真的渲染出来", clicked && panel.panel, JSON.stringify({ clicked, panel: panel.panel }));
+  /*
+   * 行数断言**写死对端的条数**（不是" > 0"）：主会话自己也有消息，所以"面板里有消息"
+   * 在串作用域时同样成立（实测 2026-11-24：活性 1 施加后行数仍是 2 —— 那是主会话的）。
+   * 只判 > 0 挡不住这个缺陷，必须判"是不是对端那条会话的行数"。
+   */
+  check("T-A10 面板内的消息行数等于对端会话的条数", panel.rows === PEER_ROWS, `${panel.rows} 行（对端 ${PEER_ROWS} 条）`);
+  check("T-A10 面板几何 > 0×0 且已挂载",
+    panel.box !== null && panel.mounted && panel.box.w > 0 && panel.box.h > 0,
+    JSON.stringify({ box: panel.box, mounted: panel.mounted }));
+  check("T-A10 面板显示的是**对端**会话的正文（取数没串作用域）",
+    panel.hasPeerMark && !panel.hasMainMark,
+    JSON.stringify({ peer: panel.hasPeerMark, main: panel.hasMainMark, header: panel.header }));
+  check("T-A10 无页面异常", errors.length === 0, errors[0] ?? "");
+  await app.close();
+}
+
+// ---------------------------------------------------------------------------
+// T-A11：开着面板时对端继续输出能实时更新（能实时）
+// ---------------------------------------------------------------------------
+{
+  /*
+   * 抓什么缺陷：`watching` 没上报（或上报错）→ 对端会话的 delta 被服务端按焦点过滤丢掉
+   * → 面板文本不变。这是 watching 生效的**唯一自动化证据**。
+   *
+   * 打桩层面要模拟两件真事：
+   *  ① 服务端**只把 watching 命中的细节事件投给这个连接**（这里手动实现同一条规则，
+   *     即"只有 agentId+sessionId 都在 watching 里才推"）；
+   *  ② 所以必须用**页面自己上报的 focusBodies** 决定推不推 —— 不是在测试里写死"推给对端"，
+   *     否则 watching 那条线根本没被测到（活性 2 也就不会红）。
+   */
+  const app = await openApp({ history: mainHistoryWithAsk(), running: true, peerMessages: peerHistory(), peerRunning: true });
+  const { page, push, base, focusBodies, errors } = app;
+  await page.waitForTimeout(1200);
+  await openPeerPanel(page);
+
+  const before = await page.evaluate(() => ({
+    len: (document.querySelector('[data-testid="peer-messages"]')?.textContent ?? "").length,
+    text: (document.querySelector('[data-testid="peer-messages"]')?.textContent ?? "").slice(-90),
+  }));
+  check("T-A11 前置：面板已打开且有对端正文", before.len > 0, JSON.stringify({ len: before.len, text: before.text }));
+
+  /*
+   * 前置 ②：页面**确实**把对端会话上报进 watching 了。没有它，下面"推一条 delta 看文本变长"
+   * 是空跑（服务端本来就不投），红/绿都对不上账。
+   */
+  const watching = focusBodies
+    .map((body) => (body.watching ?? []).some((entry) => entry.agentId === PEER_AGENT.id && entry.sessionId === PEER_SESSION))
+    .filter(Boolean).length;
+  check("T-A11 前置：面板打开后 PUT /api/events/focus 里带上了 watching（对端 agent+session）",
+    watching > 0, `${watching} 次上报含 watching（共 ${focusBodies.length} 次上报）`);
+
+  /*
+   * 模拟服务端的两级投递：只有 watching 命中的会话细节事件才会到这个连接。
+   * 这里用**页面自己上报过的那一份**来判（不用常量），所以"没上报 watching"时这段就是死帧。
+   */
+  const watched = focusBodies.some((body) => (body.watching ?? []).some((entry) => entry.agentId === PEER_AGENT.id && entry.sessionId === PEER_SESSION));
+  const DELTA = "（实时推送的一段新内容）";
+  if (watched) {
+    await push("delta", {
+      ...base({ type: "delta", index: 0, text: DELTA, segment: "peer-seg" }),
+      agentId: PEER_AGENT.id,
+      sessionId: PEER_SESSION,
+    });
+    await page.waitForTimeout(900);
+  }
+  const after = await page.evaluate(() => ({
+    len: (document.querySelector('[data-testid="peer-messages"]')?.textContent ?? "").length,
+    text: (document.querySelector('[data-testid="peer-messages"]')?.textContent ?? "").slice(-90),
+  }));
+
+  check("T-A11 推一条对端 delta 之后，面板文本变长",
+    after.len > before.len,
+    `${before.len} → ${after.len}${watched ? "" : "（watching 没上报，这条 delta 按服务端规则不该投）"}`);
+  check("T-A11 面板里出现的就是那一段增量（不是别的文字变长）",
+    after.text.includes(DELTA), after.text);
+  check("T-A11 无页面异常", errors.length === 0, errors[0] ?? "");
+  await app.close();
+}
+
+// ---------------------------------------------------------------------------
+// T-A12：「打开会话」能跳到对端（能跳转）
+// ---------------------------------------------------------------------------
+{
+  /*
+   * 抓什么缺陷：0028 P10 的 footer 曾指向不存在的路径（"回到左侧列表点开它"——左侧只列当前 Agent 的会话）；
+   * 以及 `onOpen` 传丢 → 按钮不渲染（活性 3 就是把 `onOpen` 设成 undefined）。
+   */
+  const app = await openApp({ history: mainHistoryWithAsk(), running: true, peerMessages: peerHistory(), peerRunning: true });
+  const { page, errors } = app;
+  await page.waitForTimeout(1200);
+  await openPeerPanel(page);
+
+  const before = await page.evaluate(() => ({
+    buttons: document.querySelectorAll('[data-testid="peer-open-session"]').length,
+    href: location.search,
+  }));
+  check("T-A12 前置：面板里有「打开会话」按钮", before.buttons === 1, `${before.buttons} 个`);
+
+  if (before.buttons === 1) {
+    await page.click('[data-testid="peer-open-session"]');
+    await page.waitForTimeout(2500);
+  }
+  const url = await page.evaluate(() => ({ href: location.search, params: Object.fromEntries(new URLSearchParams(location.search)) }));
+
+  check("T-A12 跳转后 URL 的 agent 变成对端 Agent",
+    url.params.agent === PEER_AGENT.id,
+    JSON.stringify({ agent: url.params.agent, before: before.href }));
+  check("T-A12 跳转后 URL 的 session 变成对端会话",
+    url.params.session === PEER_SESSION,
+    JSON.stringify({ session: url.params.session }));
+  check("T-A12 跳转后面板已关闭（跳过去之后不该还挂着旁观层）",
+    await page.evaluate(() => document.querySelectorAll('[data-testid="peer-panel"]').length === 0),
+    "");
+  check("T-A12 无页面异常", errors.length === 0, errors[0] ?? "");
   await app.close();
 }
 
