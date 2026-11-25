@@ -28,7 +28,9 @@ import {
 } from "./peer.ts";
 import { registerPendingPeer } from "./peer-completion.ts";
 import { appendPeerCall, peerProgressDetails, type PeerToolDetails, type SessionEntryWriter } from "./peer-call.ts";
+import { createRoom, listRooms, readRoom, roomOfSession, attachSession, type Room } from "./room.ts";
 import { getSession, queueSessionInput, reserveTurn, runTurn } from "./agent-host.ts";
+import { isRunning } from "./session-runtime.ts";
 import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
 import { LIFEOS_TOOL_NAMES } from "./tool-names.ts";
@@ -1093,5 +1095,163 @@ export function createAgentTools(ctx: ToolContext) {
     },
   });
 
-  return [create, remove, taskCreate, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, ask, send, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, mediaCatalog, mediaAvatarSet];
+  /* ────────────────────── 房间（Task 0034 · P7-a）──────────────────────
+   *
+   * 房间是**上层管理与展示概念**，对话本身发生在各自的 session 里（`08-房间模型.md` §1）。
+   * 所以这些工具只回答"谁参与、根在哪、关联了哪些 session"，**不产生任何消息**。
+   *
+   * 入住率最高的两个是 `lifeos_room_get`（看全貌）与 `lifeos_room_sessions`（看和我相关的）。
+   */
+  /** 房间里正在跑的 session（`agentId\u0000sessionId` 集合）。 */
+  const runningSessionsOf = async (room: Room): Promise<Set<string>> => {
+    const out = new Set<string>();
+    for (const s of room.sessions) if (isRunning(s.agentId, s.sessionId)) out.add(`${s.agentId}\u0000${s.sessionId}`);
+    return out;
+  };
+
+  /** 房间的人读摘要（`room_get` 的 content）。 */
+  const roomSummary = (room: Room, running: Set<string>): string => [
+    `Room ${room.id} "${room.title}" · project ${room.projectId}`,
+    `Root: ${room.root.agentId} / ${room.root.sessionId}`,
+    `Members: ${room.members.map((m) => `${m.agentId}(${m.role})`).join(", ")}`,
+    `Sessions (${room.sessions.length}):`,
+    ...room.sessions.map((s) => `  - ${s.sessionId} · ${s.agentId} · ${s.via}${running.has(`${s.agentId}\u0000${s.sessionId}`) ? " · running" : ""}`),
+  ].join("\n");
+
+  const roomCreate = defineTool({
+    name: "lifeos_room_create",
+    label: "Create a room (group chat)",
+    description:
+      "Create a room: a set of participants (you + other agents) plus a root session. "
+      + "Rooms are an **upper-layer management/view concept** — conversations still happen in each session; a room produces no messages. "
+      + "The root session defaults to your current one. The project is FIXED at creation (create a new room to use another project). "
+      + "Use it when the user agrees to pull other agents into the current work, or when you decide to orchestrate several agents yourself.",
+    promptSnippet: "Create a room: participants + root session (project is fixed)",
+    promptGuidelines: [
+      "Confirm the participant list with the user before creating a room unless they already told you.",
+      "Any agent can create a room — you do not need the user to be present.",
+      "The room's project cannot change afterwards; create a new room instead.",
+    ],
+    parameters: Type.Object({
+      title: Type.String({ description: "Room title (human-readable; the id is opaque and stable)." }),
+      projectId: Type.String({ description: "Global project id (defaults are NOT applied — pass the project this work belongs to). Fixed after creation." }),
+      members: Type.Array(Type.String(), { description: "Agent ids to include. You are always included; at least one other agent is required." }),
+      rootSessionId: Type.Optional(Type.String({ description: "Session to use as the root. Omit to use your current session." })),
+    }),
+    async execute(_toolCallId, params) {
+      const result = await createRoom({
+        title: params.title,
+        projectId: params.projectId,
+        members: params.members,
+        ...(params.rootSessionId !== undefined ? { rootSessionId: params.rootSessionId } : {}),
+        caller: { agentId: ctx.agentId, ...(ctx.sessionId !== undefined ? { sessionId: ctx.sessionId } : {}) },
+      });
+      if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
+      const room = result.room;
+      return {
+        content: [{ type: "text" as const, text:
+          `Created room ${room.id} "${room.title}" under project ${room.projectId}.\n`
+          + `Root: ${room.root.agentId} / ${room.root.sessionId}\n`
+          + `Members: ${room.members.map((m) => `${m.agentId}(${m.role})`).join(", ")}` }],
+        details: { room },
+      };
+    },
+  });
+
+  const roomGet = defineTool({
+    name: "lifeos_room_get",
+    label: "Read a room",
+    description:
+      "Read a room: participants, root session, attached sessions, and which sessions are running right now. "
+      + "Read-only — it does not produce messages or wake anyone.",
+    promptSnippet: "Read a room (participants / root / sessions / who is running)",
+    parameters: Type.Object({
+      roomId: Type.String({ description: "Room id (e.g. r-k8m2vx4qa9bd)." }),
+      projectId: Type.String({ description: "Global project id the room lives in." }),
+    }),
+    async execute(_toolCallId, params) {
+      const room = await readRoom(params.projectId, params.roomId.trim());
+      if (room === undefined) throw new Error(`room_not_found: no room "${params.roomId}" under project "${params.projectId}"`);
+      const running = await runningSessionsOf(room);
+      return {
+        content: [{ type: "text" as const, text: roomSummary(room, running) }],
+        details: { room, running },
+      };
+    },
+  });
+
+  const roomMembers = defineTool({
+    name: "lifeos_room_members",
+    label: "List a room's participants",
+    description: "List the participants of a room, with how many sessions each has in this room and whether they are running.",
+    promptSnippet: "List a room's participants",
+    parameters: Type.Object({
+      roomId: Type.String({ description: "Room id." }),
+      projectId: Type.String({ description: "Global project id the room lives in." }),
+    }),
+    async execute(_toolCallId, params) {
+      const room = await readRoom(params.projectId, params.roomId.trim());
+      if (room === undefined) throw new Error(`room_not_found: no room "${params.roomId}" under project "${params.projectId}"`);
+      const running = await runningSessionsOf(room);
+      const rows = room.members.map((member) => {
+        const sessions = room.sessions.filter((s) => s.agentId === member.agentId);
+        return {
+          agentId: member.agentId,
+          role: member.role,
+          sessions: sessions.length,
+          running: sessions.some((s) => running.has(`${s.agentId}\u0000${s.sessionId}`)),
+        };
+      });
+      return {
+        content: [{ type: "text" as const, text: rows.map((r) =>
+          `- ${r.agentId} (${r.role}) · ${r.sessions} session(s)${r.running ? " · running" : ""}`).join("\n") }],
+        details: { members: rows },
+      };
+    },
+  });
+
+  const roomSessions = defineTool({
+    name: "lifeos_room_sessions",
+    label: "List sessions in a room (related to an agent)",
+    description:
+      "List the sessions of a room that are **related to one agent** — the ones it owns and the ones where it is the other party (peer sessions). "
+      + "Use it before continuing a conversation: reuse an existing session instead of creating a new one.",
+    promptSnippet: "List a room's sessions related to an agent (reuse before creating)",
+    promptGuidelines: [
+      "Prefer reusing an existing session over creating a new one — pass its sessionId to lifeos_ask / lifeos_send.",
+    ],
+    parameters: Type.Object({
+      roomId: Type.String({ description: "Room id." }),
+      projectId: Type.String({ description: "Global project id the room lives in." }),
+      agentId: Type.Optional(Type.String({ description: "Only list sessions related to this agent. Defaults to you." })),
+    }),
+    async execute(_toolCallId, params) {
+      const room = await readRoom(params.projectId, params.roomId.trim());
+      if (room === undefined) throw new Error(`room_not_found: no room "${params.roomId}" under project "${params.projectId}"`);
+      const who = (params.agentId ?? ctx.agentId).trim();
+      const own = room.sessions.filter((s) => s.agentId === who);
+      const others = room.sessions.filter((s) => s.agentId !== who);
+      const related = [
+        ...own.map((s) => ({ ...s, relation: "owner" as const })),
+        // 对端：那条 session 的 owner 与 `who` 之间有 peer 关系时算"与我相关"。
+        ...others.filter((s) => s.agentId !== who).map((s) => ({ ...s, relation: "peer" as const })),
+      ];
+      const running = await runningSessionsOf(room);
+      const rows = related.map((s) => ({
+        agentId: s.agentId,
+        sessionId: s.sessionId,
+        via: s.via,
+        relation: s.relation,
+        running: running.has(`${s.agentId}\u0000${s.sessionId}`),
+      }));
+      return {
+        content: [{ type: "text" as const, text: rows.length === 0
+          ? `No sessions in room ${room.id} related to ${who} yet.`
+          : rows.map((r) => `- ${r.sessionId} · ${r.agentId} · ${r.via} · ${r.relation}${r.running ? " · running" : ""}`).join("\n") }],
+        details: { roomId: room.id, agentId: who, sessions: rows },
+      };
+    },
+  });
+
+  return [create, remove, taskCreate, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, ask, send, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, mediaCatalog, mediaAvatarSet, roomCreate, roomGet, roomMembers, roomSessions];
 }
