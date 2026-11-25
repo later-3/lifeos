@@ -811,6 +811,16 @@ export default function App() {
   const restoreReviewFolds = useRef<{ nav: boolean; groups: boolean } | undefined>(undefined);
   /** 检视"放不下"只提示一次，避免 resize 时反复弹 toast */
   const reviewWarned = useRef(false);
+  /**
+   * peer 面板（「查看对话过程」）打开时临时收起的左列。
+   *
+   * **必须独立**（Task 0034 · P1b.1 缺陷 A）：它与 `restoreFolds` / `restoreReviewFolds` 的写入时机
+   * 会重叠（历史 + 检视 + peer 可以先后打开），共用一份 ref 时后打开的那个会盖掉前一个，
+   * 关闭时恢复的是**别人的**折叠状态。
+   */
+  const peerRestoreFolds = useRef<{ nav: boolean; groups: boolean } | undefined>(undefined);
+  /** peer 面板"放不下"只提示一次，避免 resize 时反复弹 toast（与 `reviewWarned` 同款） */
+  const peerWarned = useRef(false);
   const [showTree, setShowTree] = useFold("tree");
   /**
    * 分组折叠（Task 0015 · T15）：`{ [projectId]: true }` = 该组收起。
@@ -924,10 +934,25 @@ export default function App() {
   /** 打开对话抽屉之前右侧面板是否已经开着：关闭抽屉时还原，避免留下空面板。 */
   const panelWasOpenBeforePeer = useRef(false);
 
-  /** 关闭对话抽屉：还原"打开前"的右侧面板状态（用户本来没开面板就一并关掉）。 */
+  /** 关闭对话抽屉：还原"打开前"的右侧面板状态（用户本来没开面板就一并关掉），并恢复临时收起的左列。 */
   function closePeerPanel(): void {
     setPeerTarget(undefined);
     if (!panelWasOpenBeforePeer.current) setPanelOpen(false);
+    /*
+     * 把打开时为腾位置临时收起的左列还回去（与 `closeHistory` / `closeReview` 同构）。
+     *
+     * 为什么只在这里（和窗口变窄的兜底 effect）恢复，而不是按 `activePeer` 派生到一处：
+     * 恢复是**改折叠状态**，而折叠状态也是用户亲手在管的东西。其余 6 条关闭路径都是
+     * "用户开/关了别的东西把面板顶掉"（点左列开关、开历史、开文件面板…），在那里恢复会跟用户
+     * 刚做的动作相反 —— 用户点「助手」想展开那列，恢复又把它收回去，就是一次**死点击**
+     * （2026-11-25 实跑 T-A22 抓到的就是这个：`nav:false`）。
+     * `openPeerPanel` 每次打开都会重置这个 ref，所以其余路径留下的"没还"的记录不会泄到下一次。
+     */
+    const previous = peerRestoreFolds.current;
+    if (previous !== undefined) {
+      peerRestoreFolds.current = undefined;
+      setShowNav(previous.nav); setShowGroups(previous.groups);
+    }
   }
 
   /** 全局事件流的基线序号（快照时取得）：不超过它的事件是快照之前的重放，丢弃。 */
@@ -1472,8 +1497,49 @@ export default function App() {
     }
   }, [history, box.history, showNav, showGroups, setShowNav, setShowGroups]);
 
-  // 面板放不下就收起（视口挤压保护）
-  useEffect(() => { if (!isMobile && panelOpen && !box.panelFits) setPanelOpen(false); }, [isMobile, panelOpen, box.panelFits, setPanelOpen]);
+  /*
+   * 面板放不下就收起（视口挤压保护）。
+   *
+   * Task 0034 · P1b.1 缺陷 A 在这里只补两件事：**桌面才提示**、**提示一次**。
+   * 宽度不够时的“先收左列”不在这里做，而在 `openPeerPanel` 的 trial 里（`:4296-4320`）——
+   * 两个理由：
+   *  ① 用户点左列的「助手」开关想展开它时，若这里又把列收回去，就是一次**死点击**
+   *     （`layout.ts` 顶部注释里已经为这个坑写过一次："点图标展开变成死点击"）；
+   *  ② T-A22 的关闭路径正是“点列车把面板挤掉”，这里收列会让那条路径永远不成立。
+   * 所以：**点击时**尽力把面板开出来（收列）；**已经开着但窗口变窄**时，只关掉并告知原因。
+   *
+   * 改之前的写法是直接 `setPanelOpen(false)`：用户看到的是"点了没反应"（零解释，
+   * 与 `reviewOpen` 那一族同一个病）。
+   */
+  useEffect(() => {
+    // 复位“已提示”：与 `reviewWarned` 同款——提示只对**这一次**开不出来只发一次，
+    // 不能是整个会话只一次（2.6s 后 toast 消失，用户再点一次就真的没反应了）。
+    if (!panelOpen || box.panelFits) { peerWarned.current = false; return; }
+    if (isMobile) return;
+    const peer = peerTarget !== undefined;
+    /*
+     * 同时清 `peerTarget`（只当它在场时）：它是"用户意图"，没有面板承载时留着会变成一个阴的出口——
+     * 下次用户用头部按钮打开**文件**面板时，那个宽席会被这个残留的意图抢走
+     * （渲染条件先看 `activePeer`，而它的判据只是 `box.panel > 0`）。
+     */
+    if (peer) setPeerTarget(undefined);
+    setPanelOpen(false);
+    // 窗口变窄导致面板被强行关掉：临时收起的列也还回去（否则用户会发现列白收了一场）
+    const previous = peerRestoreFolds.current;
+    if (previous !== undefined) {
+      peerRestoreFolds.current = undefined;
+      setShowNav(previous.nav); setShowGroups(previous.groups);
+    }
+    /*
+     * 只在**桌面**弹（上面 `isMobile` 那条已拦）：手机上 peer 面板走全屏表面，
+     * 没有"右侧"这回事，"把窗口放宽"永远不成立——弹出来只会让人以为功能坏了
+     * （与检视那条 `!isMobile` 同理，`mobile-contract.mjs` 已经为那个坑写过一条断言）。
+     */
+    if (peer && !peerWarned.current) {
+      peerWarned.current = true;
+      toast("右侧放不下对话过程：把这个窗口放宽一些，或先关掉文件面板", "error");
+    }
+  }, [isMobile, panelOpen, box.panelFits, peerTarget, setShowNav, setShowGroups, setPanelOpen, setPeerTarget, toast]);
 
   // 输入框自适应：支持 field-sizing 的浏览器走 CSS（composer-autogrow，tokens 定义）；
   // 其余浏览器 JS 兜底，直到高度连续 20 帧稳定才停（避开冷启动时样式未注入的假测量）。
@@ -4249,9 +4315,46 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   const openPeerPanel = useCallback((target: { agentId: string; sessionId: string; agentName: string }) => {
     // 抽屉靠右侧面板承载（layout.ts：panel 宽度要求 panelOpen），所以必须一并打开
     panelWasOpenBeforePeer.current = panelOpen;
+    // 右面板互斥（frontend-spec §3）：完整历史与 peer 面板不能同屏
+    if (history !== undefined) closeHistory();
+    /*
+     * 每次打开先清掉上一轮的"临时折叠"记录：面板可能被别的路径（开历史/点列车/窗口变窄）关掉，
+     * 那些路径不还列（见 `closePeerPanel` 的注释）。不清就会把上一轮的记录应用到下一次的现场。
+     */
+    peerRestoreFolds.current = undefined;
+    /*
+     * 先"试算"一次：左列全展开时放不下就**临时收左列**，而不是默默把面板关掉。
+     *
+     * 为什么必须有这一步（Task 0034 · P1b.1 缺陷 A，实测 2026-11-24）：`panelFits=false` 有两段
+     * ——640–783（真没空间）与 **996–1315**（`overlayLeft` 在这一档翻成 false，左列重新占 576px，
+     * 面板立刻没位置）。995→996 一个像素就让"能开"变成"点了没反应"，而下面那个兜底 effect 只是
+     * `setPanelOpen(false)`，零解释。1280 是 13 寸笔记本的默认缩放宽，不是边缘场景。
+     *
+     * 做法与 `openHistory`（`:1321-1333`）/ 检视 effect（`:1440-1456`）**逐行同构**：先用纯函数
+     * `layout()` 试算"左列全展开"时的结果，放不下则收列并在关闭时恢复。
+     * **不改 `layout.ts`**：`overlayLeft` 只按"聊天不被压破"决定停靠，让它看右侧面板是布局语义问题。
+     *
+     * 两个参数的依据：
+     * - `historyOpen: false` 是"模拟我自己的写入之后"（上一行刚 `closeHistory()`），与 `openHistory`
+     *   传 `panelOpen: false` 同一个规矩（先算上自己的副作用）；
+     * - 手机上不 trial（`!isMobile`）：那里 peer 面板是**全屏**表面，收左列不会腾出任何宽度，
+     *   只会白改一次用户的折叠状态（与兜底 effect 里那条 `!isMobile` 同一个道理）。
+     *
+     * 为什么还要先算一次"收完之后"才决定收不收：像 760 那一档，收不收左列都放不下
+     * （`overlayLeft` 已经把左列算成只有图标轨 44px）。白收一次会让用户看到两列闪一下，
+     * 而它对结果没有任何帮助 —— 那一档留给兜底 effect 解释。
+     */
+    const trial = layout({ viewport, widths, requested: { nav: false, groups: false }, panelOpen: true, historyOpen: false });
+    if (!isMobile && !trial.panelFits && (showNav || showGroups)) {
+      const foldedTrial = layout({ viewport, widths, requested: { nav: true, groups: true }, panelOpen: true, historyOpen: false });
+      if (foldedTrial.panelFits) {
+        peerRestoreFolds.current = { nav: showNav, groups: showGroups };
+        setShowNav(false); setShowGroups(false);
+      }
+    }
     setPeerTarget(target);
     setPanelOpen(true);
-  }, [panelOpen]);
+  }, [panelOpen, history, closeHistory, isMobile, viewport, widths, showNav, showGroups, setShowNav, setShowGroups, setPanelOpen, setPeerTarget]);
 
   /** 当前项目下的对话条数（P1-S2 项目级空态用："有 11 条，去选一条"≠"还没有对话"）。 */
   const projectSessionCount = groups.find((group) => group.project.id === selectedProjectId)?.sessions.length ?? 0;

@@ -691,6 +691,224 @@ async function openPeerPanel(page) {
   await app.close();
 }
 
+/*
+ * ---------------------------------------------------------------------------
+ * T-A21：视口 1280（左列展开时放不下）→ 点开入口后**面板能开**，左列被临时收起
+ * ---------------------------------------------------------------------------
+ *
+ * 抓什么缺陷（Task 0034 · P1b.1 缺陷 A，`phases/P1b-1-窄窗口与残留订阅.md` §2.1/§2.2）：
+ * `layout()` 的 `panelFits=false` 有**两段**——640–783（真没空间）与 **996–1315**
+ * （`overlayLeft` 在这一档翻成 false，左列重新占 576px，面板立刻没位置）。
+ * 995→996 一个像素就让"能开"变成"点了没反应"，而当时 `App.tsx` 对 `!box.panelFits`
+ * 只有一句 `setPanelOpen(false)`：**零解释**。1280 是 13 寸笔记本的默认缩放宽，不是边缘场景。
+ *
+ * 修法（不改 `layout.ts`）：与 `openHistory` 逐行同构——用现成的纯函数 `layout()` trial 一次，
+ * 放不下就临时收左列（`peerRestoreFolds` 独立 ref），关闭时恢复。
+ *
+ * 断言口径按 `testing.md` 2.15/2.26：先证明"入口在页面上、左列真的展开了"（否则下面
+ * "左列变没了"在空集上判），再断言面板真的画出来了且有几何，最后断言左列确实被收起。
+ *
+ * 活性（实测）：把 `openPeerPanel` 里那段 trial 注释掉（回到"直接打开"）→
+ * `peer-panel` 命中 0 个、`group-header` 不变（两个都没有），三条断言同时红。
+ */
+{
+  const app = await openApp({
+    history: mainHistoryWithAsk(), running: true, peerMessages: peerHistory(), peerRunning: true,
+    viewport: { width: 1280, height: 900 },
+  });
+  const { page, errors } = app;
+  await page.waitForTimeout(1400);
+
+  const before = await page.evaluate(() => ({
+    entry: document.querySelectorAll('[data-testid="open-peer"]').length,
+    groupHeaders: document.querySelectorAll('[data-testid="group-header"]').length,
+    agentsColumn: document.querySelectorAll('[data-resize-key="c1"]').length,
+  }));
+  /*
+   * 前置①：入口在页面上（否则无从点开）。
+   * 前置②：**两列都展开**——这是 1280 下 `panelFits=false` 的前提，也是本用例要修的那个现场。
+   * 前置没成立时，下面"左列被收起"就会变成“本来就没展开”的假绿。
+   */
+  check("T-A21 前置：1280 下入口在页面上，且左两列都展开（这才是放不下的现场）",
+    before.entry === 1 && before.groupHeaders >= 1 && before.agentsColumn === 1,
+    JSON.stringify(before));
+
+  const clicked = await openPeerPanel(page);
+  const after = await page.evaluate(([PEER_MARK_IN]) => {
+    const el = document.querySelector('[data-testid="peer-panel"]');
+    const box = el?.getBoundingClientRect();
+    const text = el?.querySelector('[data-testid="peer-messages"]')?.textContent ?? "";
+    return {
+      panel: el !== null,
+      mounted: el !== null && el.offsetParent !== null,
+      box: box === undefined || box === null ? null : { w: Math.round(box.width), h: Math.round(box.height) },
+      hasPeerMark: text.includes(PEER_MARK_IN),
+      groupHeaders: document.querySelectorAll('[data-testid="group-header"]').length,
+      agentsColumn: document.querySelectorAll('[data-resize-key="c1"]').length,
+    };
+  }, [PEER_MARK]);
+
+  check("T-A21 点开入口后侧边栏真的画出来了（不是静默没反应）",
+    clicked && after.panel, JSON.stringify({ clicked, panel: after.panel }));
+  check("T-A21 侧边栏几何 > 0×0 且已挂载",
+    after.box !== null && after.mounted && after.box.w > 0 && after.box.h > 0,
+    JSON.stringify({ box: after.box, mounted: after.mounted }));
+  check("T-A21 侧边栏里有**对端**的正文（不是个空壳）",
+    after.hasPeerMark, String(after.hasPeerMark));
+  /*
+   * 这一条是修法的**直接证据**：面板能开不是因为它自己变宽了，而是因为左列让位了。
+   * 判 `group-header` 从「有」变「无」而不是判宽度数值——数值是 layout() 的实现细节，
+   * "那一列在不在场上"才是用户看到的事实（也是 `openHistory` 降级的同一个语义）。
+   * 同时断言 c1（助手列）也没了：只收一列放不下（实测 996–1315 两列都收才 532–600）。
+   */
+  check("T-A21 左两列被**临时收起**给面板腾位置（group-header 从有变无）",
+    before.groupHeaders >= 1 && after.groupHeaders === 0,
+    JSON.stringify({ before: before.groupHeaders, after: after.groupHeaders }));
+  check("T-A21 助手列也被收起（只收一列放不下）",
+    after.agentsColumn === 0, `${after.agentsColumn} 个 c1`);
+  check("T-A21 无页面异常", errors.length === 0, errors[0] ?? "");
+  await app.close();
+}
+
+/*
+ * ---------------------------------------------------------------------------
+ * T-A21b：视口 760（真放不下）→ 面板不开，但**有可见、可行动的提示**
+ * ---------------------------------------------------------------------------
+ *
+ * 760 属 640–783 那一段：左列已经转浮层（`leftCost=44`），但 `44 + MIN_PANEL(320) + MIN_CHAT(420)
+ * = 784` 仍放不下 —— 这一档是**真的没有空间**，不是布局 bug。所以正确行为不是"想办法开"，
+ * 而是"明确告诉用户为什么"（`review` 那一族同一个道理，2026-11-05 用户实测报过"点了没反应"）。
+ *
+ * 本用例锁三件：
+ *  ① 面板不开（`peer-panel` 0 个）；
+ *  ② **有可见提示**：`aria-live` 区里有文案且几何 > 0（`testing.md` 2.15：只看"元素在 DOM 里"
+ *     不够，`display:inline` 包空 span 也会渲染出 0×0）；
+ *  ③ 文案里有**可行动的字**（`放宽` / `关掉` 之一）—— 只断言"有个 toast"等于没断言它有用
+ *     （`testing.md` 2.15 的 2026-11-24 新补那半条）；
+ *  ④ `focus` 最后一次上报**不带** `watching`（面板没开就不该订阅对端）—— 缺陷 B 在这一档的守卫。
+ *
+ * 活性（实测）：把 `openPeerPanel` 的 trial 与兜底 effect 里的 toast 都去掉（回到旧写法）→
+ * ①③ 仍绿（面板本来就不开）而 ② 红（无提示）；再把缺陷 B 的 `activePeer` 改回 `peerTarget`
+ * → ④ 红。
+ */
+{
+  const app = await openApp({
+    history: mainHistoryWithAsk(), running: true, peerMessages: peerHistory(), peerRunning: true,
+    viewport: { width: 760, height: 900 },
+  });
+  const { page, focusBodies, errors } = app;
+  await page.waitForTimeout(1400);
+
+  /*
+   * 760 下左列已转浮层抽屉（`overlayLeft=true`）：`group-header` 可能不在页面上。
+   * 所以这里的前置只要求"入口在页面上"，不用 1280 那三条。
+   */
+  const entry = await page.evaluate(() => document.querySelectorAll('[data-testid="open-peer"]').length);
+  check("T-A21b 前置：760 下入口在页面上", entry === 1, `${entry} 个入口`);
+
+  /*
+   * **不能**用 `openPeerPanel()` 辅助函数：它会等 `peer-panel` 最多 8 秒，而提示只活 2.6 秒
+   * （`design/toast.tsx` 的 `PLAIN_TOAST_MS`）—— 等完再去量，量到的必然是两个都没有。
+   * 直接点、直接量（实测 2026-11-25 第一版就是这么写成假红的）。
+   */
+  const clicked = await page.evaluate(() => {
+    const button = document.querySelector('[data-testid="open-peer"]');
+    if (button === null) return false;
+    button.click();
+    return true;
+  });
+  await page.waitForTimeout(700);
+  const state = await page.evaluate(() => {
+    const live = [...document.querySelectorAll('[aria-live]')];
+    /*
+     * 只看**有文案**的 aria-live 区，并取它自己的矩形：容器本身可能 `position:fixed` 而高度是
+     * 由子元素撑的，所以同时也量一下子元素，两者任一有几何即算可见（保守写法，避免假红）。
+     */
+    const regions = live.map((el) => {
+      const box = el.getBoundingClientRect();
+      const child = el.firstElementChild?.getBoundingClientRect();
+      return {
+        text: (el.textContent ?? "").trim(),
+        w: Math.round(box.width), h: Math.round(box.height),
+        childW: child === undefined ? 0 : Math.round(child.width),
+        childH: child === undefined ? 0 : Math.round(child.height),
+      };
+    }).filter((region) => region.text !== "");
+    return {
+      panels: document.querySelectorAll('[data-testid="peer-panel"]').length,
+      regions,
+    };
+  });
+
+  const hint = state.regions.find((region) => /放不下|放宽|关掉/.test(region.text));
+  const visible = hint !== undefined
+    && (hint.h > 0 || hint.childH > 0) && (hint.w > 0 || hint.childW > 0);
+
+  check("T-A21b 760（真放不下）面板不开", clicked && state.panels === 0,
+    JSON.stringify({ clicked, panels: state.panels }));
+  /*
+   * 这一条是缺陷 A 的**兜底那半边**：不静默。没有它，用户看到的就是"点了没反应"。
+   */
+  check("T-A21b 有可见提示（aria-live 区里有文案且几何 > 0×0）", visible,
+    JSON.stringify({ regions: state.regions }));
+  /*
+   * "文案里有可行动的字"：只断言"有个 toast"时，切成"出错了"也照样绿——
+   * 那就不是提示，只是噪声。`放宽` / `关掉` 是用户能做的两件事。
+   */
+  check("T-A21b 提示文案里有可行动的字（放宽 / 关掉 之一）",
+    hint !== undefined && /放宽|关掉/.test(hint.text), JSON.stringify(hint?.text ?? null));
+
+  /*
+   * ④ 缺陷 B 在这一档的守卫：面板没开 → focus 上报不得带 watching。
+   *
+   * 必须先**主动抬一次重报**（visibilitychange）再量：只量"最后一次"是空绿——面板根本没开时
+   * 可能一次都不重报，那条"最后一次"还是点击前的老数据，改回 `peerTarget` 也照样绿
+   * （2026-11-25 实测：不加这一步时，把 `sendFocus` 与兜底都改回旧写法也全绿）。
+   */
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.waitForTimeout(600);
+  const afterClick = focusBodies.slice(1);
+  check("T-A21b 面板没开时，点完之后的上报**都不带** watching（对端不订阅）",
+    afterClick.length >= 1 && afterClick.every((body) => (body.watching ?? []).length === 0),
+    JSON.stringify({ total: focusBodies.length, after: afterClick.map((body) => body.watching ?? null) }));
+  /*
+   * ⑤ 残留的意图不得抢别人的宽席：面板没开时 `peerTarget` 必须被清掉。
+   *
+   * 真实路径：用户点了一下 → 看到提示（"把窗口放宽"）→ 按提示把窗口放宽 → 再去点头部的
+   * 「展开文件面板」。如果意图还留着，那个宽席会被对端面板抢走（渲染条件先看 `activePeer`），
+   * 用户点的是文件面板，出来的却是别人的对话。
+   *
+   * 为何先放宽再点：760 下连文件面板也开不出来（同一个 `panelFits=false`），在那个宽度下
+   * 量"文件面板没被抢"是两个恒真的空断言（实测 2026-11-25：`filePanel:0` 也绿）。
+   */
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await page.waitForTimeout(900);
+  /*
+   * 中间这一道量的是"放宽本身不该把面板凭空变出来"：用户没再点任何东西。
+   * 它与下一道分得开：这条抓的是"意图自己在有宽度时复活"，下一条抓的是"它去抢别人的宽席"。
+   */
+  const afterWiden = await page.evaluate(() =>
+    document.querySelectorAll('[data-testid="peer-panel"]').length);
+  await page.evaluate(() => {
+    const button = document.querySelector('[aria-label="展开文件面板"]');
+    if (button !== null) button.click();
+  });
+  await page.waitForTimeout(900);
+  const afterFilePanel = await page.evaluate((peerName) => ({
+    filePanel: document.querySelectorAll('[data-resize-key="c4"]').length,
+    peerPanels: document.querySelectorAll('[data-testid="peer-panel"]').length,
+    headerHasPeer: [...document.querySelectorAll("header")]
+      .some((node) => (node.textContent ?? "").includes(`与 ${peerName} 的对话`)),
+  }), PEER_AGENT.name);
+  check("T-A21b 把窗口放宽后对端面板**不会自己冒出来**（没开成就不留残留意图）",
+    afterWiden === 0, `${afterWiden} 个 peer-panel`);
+  check("T-A21b 放宽后点头部「展开文件面板」：出来的是文件面板，不是对端面板",
+    afterFilePanel.filePanel === 1 && afterFilePanel.peerPanels === 0 && !afterFilePanel.headerHasPeer,
+    JSON.stringify(afterFilePanel));
+  check("T-A21b 无页面异常", errors.length === 0, errors[0] ?? "");
+  await app.close();
+}
+
 await browser.close();
 await finish();
 
