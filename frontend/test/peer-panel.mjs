@@ -197,6 +197,16 @@ async function openApp({ history = [], running = false, peerMessages = [], peerR
       }
       return json(route, { messages: history, meta: { running } });
     }
+    /*
+     * 完整历史面板要这两条（T-A25 会把它真的打开）：
+     * - `GET …/sessions/:sid/entries` —— 不带夹具时页面抛 `TypeError: entries is not iterable`
+     *   （`SessionHistory.tsx:297` 直接 `body.entries`），一个**夹具缺失**伪装成页面异常；
+     * - `GET /api/models-config` —— 它用它算 contextWindow。
+     */
+    if (/^\/api\/agents\/[^/]+\/sessions\/[^/]+\/entries$/.test(p)) {
+      return json(route, { entries: [], total: 0, hasMore: false });
+    }
+    if (p === "/api/models-config") return json(route, { providers: [] });
     return json(route, {});
   });
   await page.route("**/api/profile", (r) => json(r, { name: "me" }));
@@ -906,6 +916,258 @@ async function openPeerPanel(page) {
     afterFilePanel.filePanel === 1 && afterFilePanel.peerPanels === 0 && !afterFilePanel.headerHasPeer,
     JSON.stringify(afterFilePanel));
   check("T-A21b 无页面异常", errors.length === 0, errors[0] ?? "");
+  await app.close();
+}
+
+/*
+ * ---------------------------------------------------------------------------
+ * T-A23【P0-1】文件面板这条路：收起再展开，出来的**必须是文件面板**，且不再 watching
+ * ---------------------------------------------------------------------------
+ *
+ * 抓什么缺陷（reviewer 0005 · P1b.1 r1 的 P0-1）：
+ * `activePeer` 上一版的判据是 `peerTarget !== undefined && (isMobile || box.panel > 0)`，
+ * 而 `box.panel` 的语义是"**右侧这一栏有多宽**"，不是"这一栏里画的是谁"。
+ * 于是：开 peer → 点「收起文件面板」（`toggleFilePanelAction` 不清 `peerTarget`）→
+ * 再点「展开文件面板」→ `box.panel > 0` 又成立 → **对端面板复活**、watching 也回来。
+ * 也就是说漏了第五种成因：**栏还在，里面换人了**。
+ *
+ * 活性：把 `activePeer` 那行的 `panelOpen &&` 去掉（退回只看宽度）→ 本条变红。
+ */
+{
+  const app = await openApp({
+    history: mainHistoryWithAsk(), running: true, peerMessages: peerHistory(), peerRunning: true,
+    viewport: { width: 1400, height: 900 },
+  });
+  const { page, focusBodies, errors } = app;
+  await page.waitForTimeout(1200);
+
+  const clicked = await openPeerPanel(page);
+  const opened = await page.evaluate(() => document.querySelectorAll('[data-testid="peer-panel"]').length);
+  // 前置：面板真的开过（否则下面"关了再开出来是文件面板"是在空集上判）
+  check("T-A23 前置：对端面板已打开", clicked && opened === 1, JSON.stringify({ clicked, opened }));
+
+  /** 点头部那两个文件面板按钮（它们的 aria-label 随状态变）。 */
+  const clickFileToggle = async (label) => page.evaluate((name) => {
+    const button = [...document.querySelectorAll("button")]
+      .find((node) => (node.getAttribute("aria-label") ?? "") === name || (node.textContent ?? "").trim() === name);
+    if (button === undefined) return false;
+    button.click();
+    return true;
+  }, label);
+
+  // 步骤 1：收起文件面板 —— 对端面板消失（这一帧本来是对的）
+  const hid = await clickFileToggle("收起文件面板");
+  await page.waitForTimeout(700);
+  const afterHide = await page.evaluate(() => ({
+    peer: document.querySelectorAll('[data-testid="peer-panel"]').length,
+    panelColumn: document.querySelectorAll('[data-testid="file-panel"]').length,
+  }));
+  check("T-A23 步骤1：点「收起文件面板」后对端面板消失（说明确实走的是这条关闭路径）",
+    hid && afterHide.peer === 0, JSON.stringify({ hid, ...afterHide }));
+
+  // 步骤 2：再展开文件面板 —— **必须**出来文件面板，绝不能是对端面板
+  const beforeExpand = focusBodies.length;
+  const shown = await clickFileToggle("展开文件面板");
+  await page.waitForTimeout(900);
+  const afterExpand = await page.evaluate(() => {
+    /*
+     * 桌面上的文件面板**没有 data-testid**（只有手机才挂 `aria-label="文件面板"`，
+     * `FilePanel.tsx:118`）。所以这里用三条**行为/内容**证据合成判据，不用猜的 testid：
+     * - `panelAside`：右侧那一栏在不在（`aside[aria-label="文件面板"]` 是 ResizeColumn 的 ariaLabel）；
+     * - `closeFile`：文件面板的「关闭」按钮（`aria-label="关闭文件面板"`，`FilePanel.tsx:148`）；
+     * - `tree`：「返回文件树」按钮 / 文件树容器（`aria-label="返回文件树"`）。
+     * 第一版断言 `[data-testid="file-panel"]` 命中 0 —— 那是**选择器不存在**，不是缺陷。
+     */
+    return {
+      peer: document.querySelectorAll('[data-testid="peer-panel"]').length,
+      panelAside: document.querySelectorAll('aside[aria-label="文件面板"]').length,
+      closeFile: [...document.querySelectorAll("button")].filter((n) => (n.getAttribute("aria-label") ?? "") === "关闭文件面板").length,
+      tree: [...document.querySelectorAll("button")].filter((n) => (n.getAttribute("aria-label") ?? "") === "返回文件树").length,
+      peerEntryRows: document.querySelectorAll('[data-testid="open-peer"]').length,
+    };
+  });
+  check("T-A23【P0-1】再展开文件面板：出来的是文件面板，不是对端面板",
+    shown && afterExpand.peer === 0 && afterExpand.panelAside >= 1 && afterExpand.closeFile >= 1,
+    JSON.stringify({ shown, ...afterExpand }));
+
+  const hasPeer = (body) => (body.watching ?? []).some(
+    (item) => item.agentId === PEER_AGENT.id && item.sessionId === PEER_SESSION);
+  const afterExpandFocus = focusBodies.slice(beforeExpand);
+  /*
+   * 展开是"清掉残留意图"，所以**不一定**产生一次新的 focus 上报（`activePeer` 本来就已经是
+   * undefined 了 → 那次 `sendFocus` 会把同样的空 watching 再发一次，也可能不发）。
+   * 断言写成"之后任何一次都不带 watching"，而不是"必须有一条"：
+   * 真正的风险是"想回来"，不是"少发一次空请求"。
+   * 若这段之后一条都没有，那也说明没有任何一次把对端塞回去 —— 同样满足要求。
+   */
+  check("T-A23【P0-1】展开文件面板之后：没有任何一次上报带 watching（对端不回订阅）",
+    afterExpandFocus.every((body) => !hasPeer(body)),
+    JSON.stringify(afterExpandFocus.map((body) => (body.watching ?? []).map((item) => item.agentId))));
+  check("T-A23 无页面异常", errors.length === 0, errors[0] ?? "");
+  await app.close();
+}
+
+/*
+ * ---------------------------------------------------------------------------
+ * T-A24【P1-1】1100 只开一列时：不收列也能开，面板 404 宽
+ * ---------------------------------------------------------------------------
+ *
+ * 抓什么缺陷（reviewer 0005 · P1b.1 r1 的 P1-1）：
+ * `openPeerPanel` 里那个 trial 固定传 `{nav:false, groups:false}`（= 假设两列都展开），
+ * 而它要回答的问题是"**现在**能不能开"。1100 这一档用户实际是（助手开、分组收）：
+ * 纯函数实算 `panelFits=true`、面板 404 宽 —— 不收也放得下，却被判"放不下"、
+ * 把用户刚展开的那列收掉了（实测 `1100 基线 navOpen=true → 开 peer 后 navOpen=false`）。
+ *
+ * 活性：把 trial 的 `requested` 改回 `{nav:false, groups:false}` → 本条变红。
+ */
+{
+  const app = await openApp({
+    history: mainHistoryWithAsk(), running: true, peerMessages: peerHistory(), peerRunning: true,
+    viewport: { width: 1100, height: 900 },
+  });
+  const { page, errors } = app;
+  await page.waitForTimeout(1200);
+  /*
+   * 先自证视口（`testing.md` 2.17 的第 3 问：页面真的按期望的尺寸渲染了吗）。
+   * 第一版这条用例没自证，实测面板宽 599 —— 那是**更宽的视口**才有的数，
+   * 说明 `innerWidth` 并不是我以为的 1100，断言的场景根本没造出来。
+   */
+  const innerWidth = await page.evaluate(() => window.innerWidth);
+
+  /** 左列「助手」当前是展开还是收起（按钮 label 反过来读）。 */
+  const navOpen = async () => await page.evaluate(() => [...document.querySelectorAll('nav[aria-label="左侧图标轨"] button')]
+    .some((node) => (node.getAttribute("aria-label") ?? "") === "收起助手"));
+
+  /*
+   * 先把「对话」列收起（= reviewer 说的"用户当前：助手开、分组收"）。
+   * 这一步是夹具的关键：**两列全开在 1100 下本来就放不下**（panelFits=false），
+   * 那种情况下收列是对的 —— 拿它去测"不该收"只会得到一条错的断言
+   * （第一版就是这样：基线两列都开 → 断言"不该收" → 红，但红的原因是场景造错了）。
+   */
+  const foldedGroups = await page.evaluate(() => {
+    const button = [...document.querySelectorAll('nav[aria-label="左侧图标轨"] button')]
+      .find((node) => (node.getAttribute("aria-label") ?? "") === "收起对话");
+    if (button === undefined) return false;
+    button.click();
+    return true;
+  });
+  await page.waitForTimeout(500);
+  const before = await navOpen();
+  const groupsFolded = await page.evaluate(() => [...document.querySelectorAll('nav[aria-label="左侧图标轨"] button')]
+    .some((node) => (node.getAttribute("aria-label") ?? "") === "展开对话"));
+  check("T-A24 前置：已把「对话」列收起（造出「助手开 + 分组收」这一档）",
+    foldedGroups && groupsFolded && before, JSON.stringify({ foldedGroups, groupsFolded, navOpen: before }));
+
+  const clicked = await openPeerPanel(page);
+  await page.waitForTimeout(900);
+  const snapshot = await page.evaluate(() => {
+    const panel = document.querySelector('[data-testid="peer-panel"]');
+    const box = panel?.getBoundingClientRect();
+    return {
+      peer: panel === null ? 0 : 1,
+      width: box === undefined || box === null ? 0 : Math.round(box.width),
+      navButtons: [...document.querySelectorAll('nav[aria-label="左侧图标轨"] button')]
+        .map((node) => node.getAttribute("aria-label") ?? ""),
+    };
+  });
+  const after = snapshot.navButtons.includes("收起助手");
+
+  /*
+   * 前置（testing 2.26）：先证明"面板真的开出来了"，否则"左列没收"可能只是因为压根没开。
+   */
+  check("T-A24 前置：视口确实是 1100（没造出场景的断言不算数）",
+    innerWidth === 1100, `window.innerWidth=${innerWidth}`);
+  check("T-A24 前置：1100 下对端面板已打开且有宽度",
+    clicked && snapshot.peer === 1 && snapshot.width > 0,
+    JSON.stringify({ clicked, peer: snapshot.peer, width: snapshot.width }));
+  check("T-A24【P1-1】1100 下只开一列时，不收用户的左列（不收也放得下）",
+    before && after,
+    JSON.stringify({ 基线助手展开: before, 开面板后助手展开: after, width: snapshot.width }));
+  check("T-A24 无页面异常", errors.length === 0, errors[0] ?? "");
+  await app.close();
+}
+
+/*
+ * ---------------------------------------------------------------------------
+ * T-A25【P1-2】历史开着时点「查看对话过程」：历史被关 + peer 开出来 + 左列收着（三者同时）
+ * ---------------------------------------------------------------------------
+ *
+ * 抓什么缺陷（reviewer 0005 · P1b.1 r1 的 P1-2）：
+ * 上一版 `openPeerPanel` 里用 `closeHistory()` 关历史，而它末尾会把"开历史时临时收起的左列"
+ * 还原（`setShowNav(previous.nav)`）。React 的状态更新是异步的 —— 紧接着那次 trial 读到的
+ * `showNav` 还是**旧值**（仍收着），判"放不下"、不收列；下一帧列被还原成展开，
+ * 宽度不够 → 兜底 effect 关掉面板 + 弹 toast。
+ *
+ * 实测现场（1280，历史开着点 peer）：
+ *   基线 peer=0 hist=0 nav=true gh=1 → 历史开 hist=1 nav=false gh=0
+ *   → 点 peer：hist=0 nav=true gh=1、面板没出来、toast「右侧放不下对话过程：…」
+ * **用户看到**：点的是「查看对话过程」，完整历史被关掉了、左列展开、面板没出来。
+ * 而 `2f1f791` 对照：历史**不会**被关、无 toast —— 这条副作用是 A 引入的，修完比修之前更糟。
+ *
+ * 修法：关历史时**不借用** `closeHistory()`，直接 `setHistory(undefined)`（不碰折叠）。
+ *
+ * 活性：把 `setHistory(undefined)` 换回 `closeHistory()` → 本条变红（面板开不出来 + toast）。
+ */
+{
+  const app = await openApp({
+    history: mainHistoryWithAsk(), running: true, peerMessages: peerHistory(), peerRunning: true,
+    viewport: { width: 1280, height: 900 },
+  });
+  const { page, errors } = app;
+  await page.waitForTimeout(1200);
+
+  const snapshot = async () => await page.evaluate(() => ({
+    peer: document.querySelectorAll('[data-testid="peer-panel"]').length,
+    history: document.querySelectorAll('aside[aria-label="完整历史"]').length,
+    navOpen: [...document.querySelectorAll('nav[aria-label="左侧图标轨"] button')]
+      .some((node) => (node.getAttribute("aria-label") ?? "") === "收起助手"),
+    groupsOpen: [...document.querySelectorAll('nav[aria-label="左侧图标轨"] button')]
+      .some((node) => (node.getAttribute("aria-label") ?? "") === "收起对话"),
+  }));
+  const clickLabel = async (label) => page.evaluate((name) => {
+    const button = [...document.querySelectorAll("button")]
+      .find((node) => (node.getAttribute("aria-label") ?? "") === name || (node.textContent ?? "").trim() === name);
+    if (button === undefined) return false;
+    button.click();
+    return true;
+  }, label);
+
+  // 基线：两列都开、历史没开
+  const base = await snapshot();
+  check("T-A25 前置：基线是两列都展开、无历史、无 peer",
+    base.peer === 0 && base.history === 0 && base.navOpen && base.groupsOpen,
+    JSON.stringify(base));
+
+  // 开完整历史（1280 下它会把左列收起来腾位置）
+  const openedHistory = await clickLabel("完整历史");
+  await page.waitForTimeout(800);
+  const withHistory = await snapshot();
+  check("T-A25 前置：完整历史已打开（这一步会顺手收起左列，正是本用例的现场）",
+    openedHistory && withHistory.history >= 1,
+    JSON.stringify(withHistory));
+
+  // 点「查看对话过程」
+  const clicked = await openPeerPanel(page);
+  await page.waitForTimeout(900);
+  const after = await snapshot();
+  const toastText = await page.evaluate(() => [...document.querySelectorAll('[role="status"], [data-testid="toast"]')]
+    .map((node) => (node.textContent ?? "").trim()).filter((text) => text !== "").join(" | "));
+
+  /*
+   * 三条断言分别对应 reviewer 指定的复审口径：
+   *   ① 历史被关（右面板互斥）；② peer 真的开出来（不许"点了没反应"）；
+   *   ③ 左列**仍收着**（trial 读到的是"关历史后"的状态，不是被还原的旧状态）。
+   * 三个必须同时成立 —— 少任何一个都是用户可见的坏结果。
+   */
+  check("T-A25【P1-2】① 历史开着点 peer：完整历史被关掉（右面板互斥）",
+    clicked && after.history === 0, JSON.stringify({ clicked, history: after.history }));
+  check("T-A25【P1-2】② 对端面板真的开出来了（不是「点了没反应」）",
+    after.peer === 1, JSON.stringify({ peer: after.peer, toast: toastText }));
+  check("T-A25【P1-2】③ 左列仍收着（trial 读的是关历史后的状态）",
+    after.navOpen === false, JSON.stringify({ navOpen: after.navOpen, groupsOpen: after.groupsOpen }));
+  check("T-A25 没有「放不下」的 toast（成功路径不该给用户看失败提示）",
+    !/放不下/.test(toastText), toastText);
+  check("T-A25 无页面异常", errors.length === 0, errors[0] ?? "");
   await app.close();
 }
 

@@ -918,11 +918,22 @@ export default function App() {
    * 而是把"到底在不在看"派生到这一处：**渲染条件与 `sendFocus` 的 `watching` 都只认它**，
    * 于是 7 条关闭路径自动正确。
    *
-   * 判据与渲染条件是**同一个**：桌面 = 这一栏有宽度（`box.panel > 0`）；手机 = 全屏浮层，不受列宽影响。
-   * `box.panel` 为 0 的各种成因（没开 / 放不下被自动收起 / 被完整历史挤掉 / 工作台覆盖整页）
-   * 都等价于"用户此刻看不见它"。
+   * 判据 = **承载 + 意图**，不是宽度（reviewer 0005 · P1b.1 r1 的 P0-1）：
+   * - 桌面：`panelOpen && box.panel > 0` —— 右栏**开着**且真有宽度；
+   * - 手机：`panelOpen` —— 全屏浮层，与列宽无关。
+   *
+   * 为什么不能只用 `box.panel > 0`（上一版就是这么写的，实测漏了第五种成因）：
+   * `box.panel` 的语义是"**右侧这一栏有多宽**"，不是"这一栏里画的是谁"。
+   * 实测路径（1400 视口）：开 peer → 点「收起文件面板」→ 对端面板消失（这帧对）→
+   * 再点「展开文件面板」→ `box.panel > 0` 又成立 → **对端面板复活**且 watching 也回来
+   * （`toggleFilePanelAction` 关面板时不清 `peerTarget`）。
+   * 也就是说：**栏还在，里面换人了** —— 而用户此刻看的是文件树。
+   *
+   * 反过来，`panelOpen` 单独也不够：窗口变窄到放不下时 `box.panel` 会变 0（面板被布局收掉），
+   * 那时 `panelOpen` 仍是 true，只看它就会给一个看不见的面板继续订阅（旧缺陷 B 的病）。
+   * 所以两者**都要**。
    */
-  const activePeer = peerTarget !== undefined && (isMobile || box.panel > 0) ? peerTarget : undefined;
+  const activePeer = peerTarget !== undefined && panelOpen && (isMobile || box.panel > 0) ? peerTarget : undefined;
   /*
    * `activePeer` 的即时值，供事件回调（快照/焦点上报）读取。
    *
@@ -4315,8 +4326,34 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   const openPeerPanel = useCallback((target: { agentId: string; sessionId: string; agentName: string }) => {
     // 抽屉靠右侧面板承载（layout.ts：panel 宽度要求 panelOpen），所以必须一并打开
     panelWasOpenBeforePeer.current = panelOpen;
-    // 右面板互斥（frontend-spec §3）：完整历史与 peer 面板不能同屏
-    if (history !== undefined) closeHistory();
+    /*
+     * 右面板互斥（frontend-spec §3）：完整历史与 peer 面板不能同屏。
+     *
+     * **直接 `setHistory(undefined)`，不调 `closeHistory()`**（reviewer 0005 · P1b.1 r1 的 P1-2）：
+     * `closeHistory()` 末尾会把"开历史时临时收起的左列"还原（`setShowNav(previous.nav)`），
+     * 而 React 的状态更新是异步的 —— 紧接着这次 `openPeerPanel` 里那句 trial 读到的
+     * `showNav` 还是**旧值**（仍收着），于是判"放不下"、不收列；下一帧列被还原成展开，
+     * 宽度不够 → 兜底 effect 关掉面板 + 弹 toast。
+     *
+     * 实测现场（1280，历史开着点「查看对话过程」）：
+     *   基线 peer=0 hist=0 nav=true gh=1 → 历史开 hist=1 nav=false gh=0
+     *   → 点 peer：hist=0 nav=true gh=1、面板没出来、toast「右侧放不下对话过程：…」
+     * **用户看到**：点的是「查看对话过程」，完整历史被关掉了、左列展开、面板没出来。
+     * 2f1f791 对照：历史不会被关、无 toast —— **这条副作用是 A 引入的，而且修完比修之前更糟**。
+     *
+     * 关历史时**不还原折叠**是对的：用户马上要开对端面板，那个面板自己会做 trial 决定收不收列；
+     * 让"关历史"顺手把列展开再让"开面板"收回去，等于两次改同一个状态、还顺序错乱。
+     */
+    if (history !== undefined) {
+      setHistory(undefined);
+      /*
+       * 历史自己的临时折叠记录到这里就没用了（列的去留由下面的 peer trial 决定）。
+       * 不清的话：用户之后关掉对端面板，`closePeerPanel` 不会读它（读的是 peerRestoreFolds），
+       * 但这份旧记录会在下一次 `openHistory` 被它自己的 `restoreFolds ??=` 语义覆盖 ——
+       * 清掉是为了不让两次面板的折叠记录串味。
+       */
+      restoreFolds.current = undefined;
+    }
     /*
      * 每次打开先清掉上一轮的"临时折叠"记录：面板可能被别的路径（开历史/点列车/窗口变窄）关掉，
      * 那些路径不还列（见 `closePeerPanel` 的注释）。不清就会把上一轮的记录应用到下一次的现场。
@@ -4335,16 +4372,22 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
      * **不改 `layout.ts`**：`overlayLeft` 只按"聊天不被压破"决定停靠，让它看右侧面板是布局语义问题。
      *
      * 两个参数的依据：
-     * - `historyOpen: false` 是"模拟我自己的写入之后"（上一行刚 `closeHistory()`），与 `openHistory`
+     * - `historyOpen: false` 是"模拟我自己的写入之后"（上面已经把 history 清掉了），与 `openHistory`
      *   传 `panelOpen: false` 同一个规矩（先算上自己的副作用）；
      * - 手机上不 trial（`!isMobile`）：那里 peer 面板是**全屏**表面，收左列不会腾出任何宽度，
      *   只会白改一次用户的折叠状态（与兜底 effect 里那条 `!isMobile` 同一个道理）。
      *
-     * 为什么还要先算一次"收完之后"才决定收不收：像 760 那一档，收不收左列都放不下
-     * （`overlayLeft` 已经把左列算成只有图标轨 44px）。白收一次会让用户看到两列闪一下，
-     * 而它对结果没有任何帮助 —— 那一档留给兜底 effect 解释。
+     * **trial 的 `requested` 必须是"用户当前状态"，不是"两列全展开"**（reviewer 0005 · P1b.1 r1 的 P1-1）：
+     * 这个 trial 要回答的问题是"**现在**能不能开"，而用户可能已经收起了一两列。
+     * 上一版固定传 `{nav:false,groups:false}`（= 假设两列都开着），于是 1100 这一档：
+     * 用户实际（助手开、分组收）算出来 `panelFits=true`、面板 404 宽 —— 不收也放得下，
+     * 却被判"放不下"、把用户刚展开的列收掉了（实测 `1100 基线 navOpen=true → 开 peer 后 navOpen=false`）。
+     * 我原来注释里"像 760 那一档，收不收都放不下"这句话推广过头了：1100 不是那一档。
+     *
+     * "先算一次收完之后"这一步仍然保留：760 那一档收不收都放不下，白收一次会让两列闪一下
+     * 而对结果没有帮助 —— 那一档留给兜底 effect 解释。
      */
-    const trial = layout({ viewport, widths, requested: { nav: false, groups: false }, panelOpen: true, historyOpen: false });
+    const trial = layout({ viewport, widths, requested: { nav: !showNav, groups: !showGroups }, panelOpen: true, historyOpen: false });
     if (!isMobile && !trial.panelFits && (showNav || showGroups)) {
       const foldedTrial = layout({ viewport, widths, requested: { nav: true, groups: true }, panelOpen: true, historyOpen: false });
       if (foldedTrial.panelFits) {
@@ -4354,7 +4397,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     }
     setPeerTarget(target);
     setPanelOpen(true);
-  }, [panelOpen, history, closeHistory, isMobile, viewport, widths, showNav, showGroups, setShowNav, setShowGroups, setPanelOpen, setPeerTarget]);
+  }, [panelOpen, history, isMobile, viewport, widths, showNav, showGroups, setShowNav, setShowGroups, setPanelOpen, setPeerTarget]);
 
   /** 当前项目下的对话条数（P1-S2 项目级空态用："有 11 条，去选一条"≠"还没有对话"）。 */
   const projectSessionCount = groups.find((group) => group.project.id === selectedProjectId)?.sessions.length ?? 0;
@@ -4406,12 +4449,32 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     })();
   }, [agent?.id, meta?.activeTaskId, projectDefaultTasks, currentGroup?.project.id, selectedProjectId, groups, reviewTaskPaths, reviewOpen, openReview, closeReview, toast]);
 
-  /** 文件面板开合（头部与手机动作层共用）。 */
+  /**
+   * 文件面板开合（头部与手机动作层共用）。
+   *
+   * **它必须对 `peerTarget` 表态**（reviewer 0005 · P1b.1 r1 的 P0-1）：
+   * 右栏是"文件面板 / 对端面板"二选一，用户点这个按钮的意思是"**我要看文件**"。
+   * 上一版：开 peer → 点「收起文件面板」（只 `setPanelOpen(false)`，`peerTarget` 留着）→
+   * 再点「展开文件面板」→ 右栏宽度回来了、`peerTarget` 还在 → **对端面板复活**，
+   * `watching` 也一起回来（实测最后一帧 `[["coder"]]`）。
+   *
+   * 所以：
+   * - 关（`panelOpen`）：当前画的是对端就交给 `closePeerPanel()` —— 它会清 `peerTarget`、
+   *   并在"用户本来没开面板"时一并关面板，语义正好就是"关掉右栏"；
+   * - 开（`!panelOpen`）：先清掉残留的 `peerTarget`（用户要的是文件面板，不是把对端叫回来）。
+   *
+   * 只改 `activePeer` 的判据（加 `panelOpen &&`）挡不住这条路径 —— 展开那一下 `panelOpen` 又是 true 了。
+   */
   const toggleFilePanelAction = useCallback(() => {
     if (!panelOpen && history !== undefined) closeHistory();
     if (!panelOpen && isMobile && fileTabs.length === 0) setShowTree(true);
-    if (panelOpen) closeFilePanel(); else setPanelOpen(true);
-  }, [panelOpen, history, isMobile, fileTabs.length, closeHistory, setShowTree, closeFilePanel, setPanelOpen]);
+    if (panelOpen) {
+      if (peerTarget !== undefined) closePeerPanel(); else closeFilePanel();
+      return;
+    }
+    if (peerTarget !== undefined) setPeerTarget(undefined);
+    setPanelOpen(true);
+  }, [panelOpen, history, isMobile, fileTabs.length, peerTarget, closeHistory, setShowTree, closeFilePanel, closePeerPanel, setPeerTarget, setPanelOpen]);
 
   /** 设置开合（头部与手机动作层共用）。 */
   const toggleSettingsAction = useCallback(() => { setSettingsOpen((open) => !open); }, []);
