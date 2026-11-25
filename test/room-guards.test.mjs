@@ -298,3 +298,115 @@ test("T-R19 工具层：不存在的 room → 可读的错误（room_not_found�
     },
   );
 });
+
+/* ══════════════════════ r2 复审补的两条 ══════════════════════ */
+
+test("T-R28【P2-A】坏 members/participants（元素形状不对）→ 整份当坏文件，不抛 TypeError", async () => {
+  /*
+   * reviewer 0005 · P7-a r2 的 P2-A：`readRoom` 只校验了 `root`，
+   * `members` / `participants` / `sessions` 还是"是数组就收"。
+   * 实测：`members: [{foo:1}, null, "x"]`（root 合法）→ `readRoom` 放行 →
+   * `lifeos_room_members` 在 `m.agentId` 上抛 `Cannot read properties of null`。
+   *
+   * 这是 P2-2 的同一类：「坏文件返回 undefined、不抛」覆盖的是**整个对象**，不是某一个字段。
+   * 判据：任一元素形状不对 → 整份当坏文件（宁可"读不到"，也不让 TypeError 冒到工具层）。
+   */
+  const { home, sessions } = await setup();
+  const roomId = "r-cccccccccccc";
+  const dir = join(home, "projects", "workspace", "rooms", roomId);
+  await mkdir(dir, { recursive: true });
+
+  const valid = {
+    id: roomId, title: "坏的成员表", projectId: "workspace",
+    root: { agentId: "arch", sessionId: sessions.arch },
+    members: [], sessions: [], participants: [],
+    createdAt: new Date().toISOString(), createdBy: { kind: "agent", id: "arch" },
+  };
+
+  // ① 成员表里混进 null / 非对象 / 缺 agentId
+  for (const badMembers of [[{ foo: 1 }], [null], ["x"], [{ agentId: "arch", role: "nope" }]]) {
+    await writeFile(join(dir, "room.json"), JSON.stringify({ ...valid, members: badMembers }));
+    assert.equal(await readRoom("workspace", roomId), undefined,
+      `坏 members（${JSON.stringify(badMembers)}）应整份当坏文件`);
+  }
+
+  // ② participants 里混进非法 kind
+  await writeFile(join(dir, "room.json"), JSON.stringify({ ...valid, participants: [{ kind: "robot", id: "x" }] }));
+  assert.equal(await readRoom("workspace", roomId), undefined, "非法 kind 也算坏文件");
+
+  // ③ sessions 里混进非法 via
+  await writeFile(join(dir, "room.json"), JSON.stringify({ ...valid, sessions: [{ agentId: "arch", sessionId: "s", via: "bogus" }] }));
+  assert.equal(await readRoom("workspace", roomId), undefined, "非法 via 也算坏文件");
+
+  // ④ createdBy 缺 → 坏文件（原来给 {kind:"agent", id:""} 兜底，那是在编数据）
+  await writeFile(join(dir, "room.json"), JSON.stringify({ ...valid, createdBy: undefined }));
+  assert.equal(await readRoom("workspace", roomId), undefined, "createdBy 缺失也算坏文件");
+
+  // ⑤ 合法文件仍然读得出来（防止校验写得太严把正常数据一刀切死）
+  await writeFile(join(dir, "room.json"), JSON.stringify(valid));
+  const ok = await readRoom("workspace", roomId);
+  assert.equal(ok?.id, roomId, "合法文件必须读得出来");
+  assert.deepEqual(ok?.members, [], "空数组合法");
+
+  // ⑥ 工具层：坏文件 → room_not_found，不许是 TypeError
+  await writeFile(join(dir, "room.json"), JSON.stringify({ ...valid, members: [null] }));
+  const tools = createAgentTools(toolCtx("arch", sessions.arch));
+  await assert.rejects(
+    () => callTool(tools, "lifeos_room_members", { roomId, projectId: "workspace" }),
+    (error) => {
+      assert.match(String(error.message), /room_not_found/);
+      assert.equal(/Cannot read properties/.test(String(error.message)), false, "不许抛原始 TypeError");
+      return true;
+    },
+  );
+});
+
+test("T-R29【P2-B】注释承诺与实现一致：assertWithinProjects 只防字符串穿越（软链明确不在范围）", async () => {
+  /*
+   * reviewer 0005 · P7-a r2 的 P2-B：`assertWithinProjects` 用 `resolve()`，**不能**防软链，
+   * 而原注释写着"防软链这类" —— 承诺与实现不一致。
+   *
+   * 两个可选修法（reviewer 说后者也行）：补 `realpath`，或把注释改成事实。
+   * 本期选**后者**：补 realpath 要牵连"用户/别的程序已放软链"这种前置，而模型侧造不出
+   * （`ln` 在 write-guard 的 WRITE_COMMANDS 里，实测被拦），且与"`lifeos_*` 纳入写边界"
+   * 是同一类架构级工作 → 登记 todo，不在这里夹带。
+   *
+   * 这条**锁的是注释与行为一致**：断言"软链确实不被拦"，且源码里不再出现"防软链"的承诺。
+   * 哪天有人补了 realpath，这条会红 —— 那时把断言反过来即可（这是它的用途，不是缺陷）。
+   */
+  const { readFile } = await import("node:fs/promises");
+  const source = await readFile(new URL("../src/room.ts", import.meta.url), "utf8");
+  /*
+   * 判据要精确：不能只 grep "防软链" —— 注释里**解释"原来那句做不到"**时也会出现这三个字
+   * （第一版就是这么假红的）。真正要禁的是**承诺句**：`（防软链…）` 这种括号补充、
+   * 或 `防软链与边界差一层` 这种并列。所以断言"没有把它当成能力来承诺"。
+   */
+  assert.equal(/（防软链/.test(source), false, "不许再用\"（防软链…）\"这种承诺句");
+  assert.equal(/防软链与/.test(source), false, "不许再把防软链与别的能力并列承诺");
+  assert.match(source, /只防字符串穿越/, "注释要写清它到底防什么");
+  assert.match(source, /不含软链/, "并明说软链不在范围（读者才不会以为挡住了）");
+
+  // 行为侧：造一个指向"家目录之外"的软链，确认它**不被拦**（= 注释说的是事实）
+  const base = await mkdtemp(join(tmpdir(), "lifeos-room-symlink-"));
+  const home = join(base, "home");
+  await mkdir(home, { recursive: true });
+  await installHome(process.cwd(), home);
+  process.env.LIFEOS_HOME = home;
+  await createAgent({ id: "arch", name: "arch" });
+  await createAgent({ id: "code", name: "code" });
+  const archSession = await createSession("arch", process.cwd(), "workspace");
+
+  const outside = join(base, "outside-target");
+  await mkdir(outside, { recursive: true });
+  const { symlink } = await import("node:fs/promises");
+  await symlink(outside, join(home, "projects", "linked"));
+  await writeFile(join(outside, "project.json"), JSON.stringify({ schemaVersion: 1, id: "linked", name: "linked", path: outside }));
+
+  const viaSymlink = await createRoom({
+    title: "软链", projectId: "linked", members: ["code"],
+    caller: { agentId: "arch", sessionId: archSession },
+  });
+  // 当前行为：软链**不被拦**（所以注释改成"只防字符串穿越"）。这条断言是"事实记录"，
+  // 不是"应该这样"—— 若将来补了 realpath，把它反过来即可。
+  assert.equal(viaSymlink.ok, true, "当前实现不解析软链，所以这条会成功（与注释一致）");
+});

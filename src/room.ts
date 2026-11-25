@@ -67,8 +67,8 @@ export function isSafeSegment(value: string): boolean {
 /**
  * 把 `projectId` / `roomId` 校成安全片段。
  *
- * 白名单挡"形态不对"；`assertWithinProjects` 再挡"形态对但拼出来跑偏"（软链这类
- * 靠字符串看不出来的情况）。两道都留着，与 `fs.ts` 的 `guardWithinRoots` 同一手法。
+ * 白名单挡"形态不对"；`assertWithinProjects` 再挡"形态对但拼出来跑偏"（字符串层面）。
+ * 两道都留着，与 `fs.ts` 的 `guardWithinRoots` 同一手法。
  */
 function safeSegment(kind: "projectId" | "roomId", value: string): { ok: true; value: string } | RoomError {
   const trimmed = value.trim();
@@ -82,11 +82,38 @@ function safeSegment(kind: "projectId" | "roomId", value: string): { ok: true; v
   return { ok: true, value: trimmed };
 }
 
-/** 拼完之后再断言"仍在家目录的 projects/ 之下"（防软链与边界差一层）。 */
+/** 拼完之后再断言"仍在家目录的 projects/ 之下"。
+ *
+ * ⚠️ **本函数只防字符串穿越，不含软链**（reviewer 0005 · P7-a r2 的 P2-B）：
+ * `resolve()` 只做字符串规范化，一个 `projects/linked -> <家目录外>` 的软链会让它以为路径还在里面。
+ * 原来这行注释写的是"防软链"，但代码做不到 —— 承诺与实现不一致，已改成事实。
+ *
+ * 为何暂不补 `realpath`：要补就得对 `projects/<projectId>` 做（它一定已存在），
+ * 而触发软链需要"用户或别的程序已经在 projects/ 下放了软链 + 还伪造了同名 project.json"，
+ * 模型侧造不出（`ln` 在 `write-guard` 的 `WRITE_COMMANDS` 里，实测 `ln -s` 被拦）。
+ * 真要做的话是独立一条（与其他 "`lifeos_*` 纳入写边界" 同属一类），见 `todo/todo.md`。
+ */
 function assertWithinProjects(path: string): boolean {
   const base = resolve(join(resolveHome(), "projects"));
   const target = resolve(path);
   return target === base || target.startsWith(base + sep);
+}
+
+/**
+ * 严格的列表校验：不是数组 → `undefined`；**任意一个元素**形状不对 → 也 `undefined`。
+ *
+ * 调用方（`readRoom`）用 `undefined` 表示"这份 room.json 当坏文件"。
+ * 空数组是合法的（`[]` 可能真的没有元素）。
+ */
+function strictList<T>(value: unknown, parse: (item: unknown) => T | undefined): T[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: T[] = [];
+  for (const item of value) {
+    const parsed = parse(item);
+    if (parsed === undefined) return undefined;
+    out.push(parsed);
+  }
+  return out;
 }
 
 /* ────────────────────────── ID ────────────────────────── */
@@ -201,25 +228,64 @@ export async function readRoom(projectId: string, roomId: string): Promise<Room 
     const raw = JSON.parse(text) as Partial<Room>;
     if (typeof raw.id !== "string" || typeof raw.projectId !== "string") return undefined;
     /*
-     * `root` 必须整形状校验（reviewer 0005 · P7-a 的 P2-2）：原来只 `as` 一下，
-     * 于是手写一个 `{id, projectId}` 的 room.json → `root = undefined` →
-     * `roomSummary` 在 `room_get` 里抛 TypeError（`Cannot read properties of undefined`）。
-     * 本函数的契约是"坏文件返回 undefined，不抛"，那就完整兑现它。
+     * `root` / `members` / `participants` / `sessions` / `createdBy` **逐元素** 校验
+     * （reviewer 0005 · P7-a r2 的 P2-A）。
+     *
+     * 为什么不能只 `Array.isArray` 就收：手写一个 `members: [{foo:1}, null, "x"]`
+     * （`root` 合法）→ `readRoom` 放行 → `room_members` 在 `m.agentId` 上抛
+     * `Cannot read properties of null`。与 P2-2 是同一类："坏文件返回 undefined、不抛"
+     * 覆盖的是**整个对象**，不是某一个字段。任何一个元素形状不对，整份就当坏文件
+     * （宁可"这个房间读不到"，也不让它把一个 TypeError 扔到工具层）。
      */
     const root = raw.root as { agentId?: unknown; sessionId?: unknown } | undefined;
     if (typeof root?.agentId !== "string" || root.agentId === "" || typeof root.sessionId !== "string" || root.sessionId === "") {
       return undefined;
     }
+    const isText = (value: unknown): value is string => typeof value === "string" && value !== "";
+    const memberOf = (value: unknown): RoomMember | undefined => {
+      if (typeof value !== "object" || value === null) return undefined;
+      const item = value as { agentId?: unknown; role?: unknown; joinedAt?: unknown };
+      if (!isText(item.agentId) || (item.role !== "host" && item.role !== "participant")) return undefined;
+      return { agentId: item.agentId, role: item.role, joinedAt: typeof item.joinedAt === "string" ? item.joinedAt : "" };
+    };
+    const sessionOf = (value: unknown): RoomSession | undefined => {
+      if (typeof value !== "object" || value === null) return undefined;
+      const item = value as Record<string, unknown>;
+      if (!isText(item.agentId) || !isText(item.sessionId)) return undefined;
+      if (item.via !== "root" && item.via !== "ask" && item.via !== "send" && item.via !== "manual") return undefined;
+      return {
+        agentId: item.agentId,
+        sessionId: item.sessionId,
+        via: item.via,
+        addedAt: typeof item.addedAt === "string" ? item.addedAt : "",
+        ...(isText(item.addedBy) ? { addedBy: item.addedBy } : {}),
+        ...(isText(item.peerAgentId) ? { peerAgentId: item.peerAgentId } : {}),
+      };
+    };
+    const participantOf = (value: unknown): RoomParticipant | undefined => {
+      if (typeof value !== "object" || value === null) return undefined;
+      const item = value as { kind?: unknown; id?: unknown };
+      if ((item.kind !== "user" && item.kind !== "agent") || !isText(item.id)) return undefined;
+      return { kind: item.kind, id: item.id };
+    };
+
+    const members = strictList(raw.members, memberOf);
+    const sessions = strictList(raw.sessions, sessionOf);
+    const participants = strictList(raw.participants, participantOf);
+    if (members === undefined || sessions === undefined || participants === undefined) return undefined;
+    const createdBy = participantOf(raw.createdBy);
+    if (createdBy === undefined) return undefined;
+
     return {
       id: raw.id,
       title: typeof raw.title === "string" ? raw.title : "",
       projectId: raw.projectId,
       root: { agentId: root.agentId, sessionId: root.sessionId },
-      members: Array.isArray(raw.members) ? raw.members : [],
-      sessions: Array.isArray(raw.sessions) ? raw.sessions : [],
-      participants: Array.isArray(raw.participants) ? raw.participants : [],
+      members,
+      sessions,
+      participants,
       createdAt: typeof raw.createdAt === "string" ? raw.createdAt : "",
-      createdBy: (raw.createdBy ?? { kind: "agent", id: "" }) as RoomParticipant,
+      createdBy,
     };
   } catch {
     return undefined;

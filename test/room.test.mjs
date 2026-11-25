@@ -317,41 +317,6 @@ test("T-R11 room_members 带 session 数（**真的调工具**）", async () => 
   assert.equal(codeRow.sessions, 2, `code 应有 2 条（实测 ${codeRow.sessions}）`);
 });
 
-test("T-R19 工具层：不存在的 room → 可读的错误（不是 TypeError）", async () => {
-  /*
-   * reviewer 0005 · P7-a 的 P2-2 的工具侧：坏 room.json 曾让 `room_get` 抛原始 TypeError。
-   * 修好之后：`readRoom` 对坏文件返回 undefined → 工具报 `room_not_found`（能行动）。
-   */
-  const { sessions } = await setup();
-  const tools = createAgentTools(toolCtx("arch", sessions.arch));
-  await assert.rejects(
-    () => callTool(tools, "lifeos_room_get", { roomId: "r-aaaaaaaaaaaa", projectId: "workspace" }),
-    (error) => {
-      assert.match(String(error.message), /room_not_found/, "必须是 room_not_found");
-      assert.equal(/Cannot read properties/.test(String(error.message)), false, "不许是原始 TypeError");
-      return true;
-    },
-  );
-});
-
-test("T-R20 工具层：坏 room.json（缺 root）→ room_not_found，不抛 TypeError", async () => {
-  const { home, sessions } = await setup();
-  const roomId = "r-bbbbbbbbbbbb";
-  const dir = join(home, "projects", "workspace", "rooms", roomId);
-  await mkdir(dir, { recursive: true });
-  await writeFile(join(dir, "room.json"), JSON.stringify({ id: roomId, projectId: "workspace" }));
-
-  const tools = createAgentTools(toolCtx("arch", sessions.arch));
-  await assert.rejects(
-    () => callTool(tools, "lifeos_room_get", { roomId, projectId: "workspace" }),
-    (error) => {
-      assert.match(String(error.message), /room_not_found/);
-      assert.equal(/Cannot read properties/.test(String(error.message)), false, "坏文件要当坏文件，不许抛原始 TypeError");
-      return true;
-    },
-  );
-});
-
 test("T-R12 反查：从 sessionId 找得到 roomId", async () => {
   const { sessions } = await setup();
   const result = await createRoom({
