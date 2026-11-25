@@ -14,7 +14,7 @@ import { Markdown } from "./message-markdown";
 import { MessageActionBar } from "./message-actions";
 import type { MessageAction } from "../api/action-bar";
 import { failureLabel, type FailureKind } from "../api/failure-text";
-import { toolState } from "../api/tool-state";
+import { toolBlockLive, toolState } from "../api/tool-state";
 import { thinkingRequestOf, type ThinkingOrigin } from "../api/thinking-origin";
 import { ImageTrigger } from "../design/image-viewer";
 import { AppIcon } from "../design/icons";
@@ -290,7 +290,9 @@ export function MessageView({ role, blocks, busy, error, failure, align = "end",
          `process.live` 是轮级（App 传的 replyLive），`busy` 是这条消息段级——
          折叠视图下容器可能挂着第一段（已结束）而后续段仍在跑，所以取轮级优先。 */
       turnLive={process?.live ?? busy}
-      live={block.type === "thinking" ? block.live === true : block.type === "toolCall" ? block.running === true : busy}
+      /* toolCall 的 live 走纯函数（Task 0034 · P2）：`block.running` 优先，缺省回落 `busy`。
+         只认 `block.running` 会让历史路径（后端此前不给该字段）把"正在跑"判成"未完成"。 */
+      live={block.type === "thinking" ? block.live === true : block.type === "toolCall" ? toolBlockLive(block, busy) : busy}
       forceOpen={failure !== undefined} />
   );
 

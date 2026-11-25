@@ -1727,6 +1727,17 @@ type ToolCallBlock = { type: "toolCall"; id?: string; name: string; arguments: u
    * 结构化字段不依赖文案格式：改文案不会再打断功能。
    */
   peerSessionId?: string;
+  /**
+   * 这个工具调用**此刻是否还在跑**（Task 0034 · P2）。
+   *
+   * 为什么由后端给：前端 `Message.tsx` 的 `live` 只认 `block.running`，
+   * 而历史全量加载走的正是 `messagesOf()` —— 后端不标，前端就把"正在跑"判成"未完成"
+   * （M1 真机实测：刷新后 `meta.running: true` 却显示「未完成」+「正在生成中（上一轮曾被中断）」）。
+   *
+   * **只在为 true 时出现**（与 `deferred?: true` 同一手法）：有 result 的块永远不标，
+   * 所以"已完成"不会被误标成"执行中"。
+   */
+  running?: true;
   /** 图片：`url` = 按需取回（P3-S1）；`data` = 老会话内联（D8 不迁移）。两者必有其一。 */
   images?: Array<{ url?: string; data?: string; mimeType: string }>;
   /** 工具结果的产生时刻（ms，= Pi `toolResult.timestamp`）。
@@ -1774,6 +1785,27 @@ export function sessionImageBytesOf(state: SessionState): number {
     }
   }
   return total;
+}
+
+/**
+ * 从会话状态反查它属于哪个 Agent。
+ *
+ * 为什么需要：`messagesOf(state)` 的参数只有 `state`，但"这一轮在不在跑"的判定是
+ * `isRunning(agentId, sessionId)`（`src/session-runtime.ts:29`）——必须知道 agentId。
+ * 反过来把 agentId 传进 `messagesOf` 要改 10+ 个调用点，不值得；在 store 里查一次是 O(agent 数)。
+ */
+function agentIdOfSession(target: SessionState, sessionId: string): string | undefined {
+  /*
+   * `agents` 的键是 `${home}\u0000${agentId}`（`stateKey`，见上），**不是裸 agentId**。
+   * 直接把 key 当 agentId 传进 `isRunning()` 会永远查不到（它按
+   * `resolveHome()\u0000agentId` 再拼一次）—— 这就是本函数第一版把 T-A5 测红的原因。
+   */
+  for (const [key, agentState] of agents) {
+    if (agentState.sessions.get(sessionId) !== target) continue;
+    const sep = key.indexOf("\u0000");
+    return sep === -1 ? key : key.slice(sep + 1);
+  }
+  return undefined;
 }
 
 /** 消息（含结构化块）：text/thinking/toolCall 按 Pi 真实内容块返回，toolResult 挂回对应调用
@@ -1993,6 +2025,27 @@ export function messagesOf(state: SessionState, options: { deferThinking?: boole
         if (block.type !== "toolCall" || block.peerSessionId !== undefined || block.id === undefined) continue;
         const fallback = peerCalls.get(block.id);
         if (fallback !== undefined) block.peerSessionId = fallback;
+      }
+    }
+  }
+  /*
+   * 工具块的"此刻在跑"（Task 0034 · P2）：给**没有 result** 的 toolCall 标 `running: true`。
+   *
+   * 判据用 `isRunning(agentId, sessionId)`，**不用** `sessionBusyOf`：后者含"已受理未开跑"的占位，
+   * 那一刻模型还没产出任何块，把上一轮的尾部工具块标成"执行中"会闪一下（实测）。
+   *
+   * 只在**整轮仍在跑**时标 —— 轮结束后没有 result 的块就是"未完成（被中断）"，
+   * 那是前端的 `toolState()` 该判 `missing` 的分支（`frontend/src/api/tool-state.ts`）。
+   */
+  const selfSessionId = state.session.sessionManager.getSessionId();
+  const selfAgentId = agentIdOfSession(state, selfSessionId);
+  if (selfAgentId !== undefined && isRunning(selfAgentId, selfSessionId)) {
+    for (const item of out) {
+      if (item.role !== "assistant") continue;
+      for (const block of item.blocks) {
+        if (block.type !== "toolCall") continue;
+        if (block.result !== undefined) continue;   // 有结果 = 已完成，绝不标 running
+        block.running = true;
       }
     }
   }
