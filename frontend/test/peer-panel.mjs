@@ -548,6 +548,149 @@ async function openPeerPanel(page) {
   await app.close();
 }
 
+// ---------------------------------------------------------------------------
+// T-A22：面板被**另一条路径**关掉之后，不许还在 watching（P1b.1 · 缺陷 B）
+// ---------------------------------------------------------------------------
+{
+  /*
+   * 抓什么缺陷（Task 0034 · P1b.1，`phases/P1b-1-窄窗口与残留订阅.md` §2.3）：
+   * `setPanelOpen(false)` 有 7 条路径，只有 `closePeerPanel` 一条顺手清了 `peerTarget`；
+   * 其余 6 条之后面板已经看不见了，`sendFocus()` 仍然按 `peerTarget` 把对端塞进 `focus.watching`
+   * → 服务端继续把**对端会话的所有细节事件**投给这个连接（`src/events.ts:113`），
+   * 与 `MAX_WATCHING` 的注释「细节只给在看的人」正好相反。
+   *
+   * 本用例故意走**最不起眼的那条路**：点左列图标轨的「助手」开关（`toggleRail`）。
+   * 它测的不是“窄窗口”（那是 T-A21/A21b 的活），而是“**任何**关闭路径”——
+   * 所以它守的是 B；换成 `closeFilePanel` / `openHistory` / 系统返回 也会是同一个结论。
+   *
+   * 为什么用 1280 而不是默认的 1400：1280 下**左列展开时面板放不下**（`panelFits=false`），
+   * 而这恰好让“点 nav 开关”变成一个真实的关闭动作（`toggleRail` 的 `else if (panelOpen) setPanelOpen(false)`）
+   * —— 用户真会这么做（想展开助手列、面板让位）。步骤因此是：先收起 nav 让面板有位置，
+   * 开面板，再点 nav 把它撑回来 → 面板被挤掉。
+   *
+   * 活性（怎么改坏必须红）：把 `sendFocus()` 的 `activePeerRef.current` 改回 `peerTarget`
+   * （即“只认用户意图”、不看面板在不在）→ 关闭后那条重报仍带 `watching` → T-A22 红。
+   * 同理把 `useEffect(…, [activePeer])` 的依赖改回 `[peerTarget]` → 关闭时压根不重报，
+   * 最后两次仍是带 `watching` 的那两条 → 同样红。
+   *
+   * 断言口径按 `testing.md` 2.15/2.26：先证明“面板真的开过、watching 真的上报过、面板真的没了”，
+   * 再断言“之后不再带 watching”。前置不成立时后面那条是在空集上判，红/绿都不算数。
+   */
+  const app = await openApp({
+    history: mainHistoryWithAsk(), running: true, peerMessages: peerHistory(), peerRunning: true,
+    viewport: { width: 1280, height: 900 },
+  });
+  const { page, focusBodies, errors } = app;
+  await page.waitForTimeout(1200);
+
+  /** 点左列图标轨上的一个“列开关”（`toggleRail`）；`aria-label` 会随状态在“收起/展开”之间变。 */
+  const clickRail = async (label) => page.evaluate((name) => {
+    const button = [...document.querySelectorAll('nav[aria-label="左侧图标轨"] button')]
+      .find((node) => (node.getAttribute("aria-label") ?? "").endsWith(name));
+    if (button === undefined) return false;
+    button.click();
+    return true;
+  }, label);
+
+  /*
+   * 步骤 1：1280 下左列展开时面板放不下（`panelFits=false`）——先把「助手」列收起，
+   * 给右侧腾出位置（这是真实用户动作：想看对端又不想挤掉聊天）。
+   */
+  const folded = await clickRail("助手");
+  await page.waitForTimeout(500);
+
+  const entry = await page.evaluate(() => document.querySelectorAll('[data-testid="open-peer"]').length);
+  check("T-A22 前置：1280 下收起「助手」列后，面板入口在页面上",
+    folded && entry === 1, JSON.stringify({ folded, entry }));
+
+  const clicked = await openPeerPanel(page);
+  const opened = await page.evaluate(() => {
+    const el = document.querySelector('[data-testid="peer-panel"]');
+    const box = el?.getBoundingClientRect();
+    return {
+      panel: el !== null,
+      mounted: el !== null && el.offsetParent !== null,
+      box: box === undefined || box === null ? null : { w: Math.round(box.width), h: Math.round(box.height) },
+    };
+  });
+  /*
+   * 前置 A：面板真的画出来了（否则下面“关掉之后不 watching”是在空集上判）。
+   * 注意这是**缺陷 A 的领域**（1280 能不能开）—— 本用例只把它当支撑条件：
+   * A 修好前，1280 下“先收起 nav 再开”是能开的（实测）；真开不出来时这里会明确报红，
+   * 不会让 T-A22 静默变成一条永远为真的断言。
+   */
+  check("T-A22 前置：面板真的打开且有布局盒",
+    clicked && opened.panel && opened.mounted && opened.box !== null && opened.box.w > 0 && opened.box.h > 0,
+    JSON.stringify({ clicked, ...opened }));
+
+  /* 前置 B：面板打开期间确实上报过 watching（否则“之后不带”没有任何退步可言）。 */
+  const hasPeer = (body) => (body.watching ?? []).some(
+    (item) => item.agentId === PEER_AGENT.id && item.sessionId === PEER_SESSION);
+  const watchedWhileOpen = focusBodies.filter(hasPeer).length;
+  check("T-A22 前置：面板打开后 PUT /api/events/focus 带上了 watching（对端 agent+session）",
+    watchedWhileOpen > 0, `${watchedWhileOpen}/${focusBodies.length} 次上报含 watching`);
+
+  /*
+   * 步骤 2：用**另一条路径**关掉面板 —— 点左列「助手」把那一列重新展开。
+   * `toggleRail` 里 `else if (panelOpen) setPanelOpen(false)`，**不清 `peerTarget`**（这正是缺陷 B 的现场）。
+   */
+  const beforeCount = focusBodies.length;
+  const reopened = await clickRail("助手");
+  await page.waitForTimeout(900);
+  const closed = await page.evaluate(() => ({
+    panels: document.querySelectorAll('[data-testid="peer-panel"]').length,
+    nav: [...document.querySelectorAll('nav[aria-label="左侧图标轨"] button')]
+      .some((node) => (node.getAttribute("aria-label") ?? "") === "收起助手"),
+  }));
+  /*
+   * 前置 C：面板真的没了、且左列真的展开了（说明确实走的是 toggleRail 那条路，而不是没点中）。
+   * 这两个都成立时，“之后不该有 watching”才是一个有意义的断言。
+   */
+  check("T-A22 前置：点「助手」开关后面板消失、左列展开（确认走的是 toggleRail 那条关闭路径）",
+    reopened && closed.panels === 0 && closed.nav, JSON.stringify({ reopened, ...closed }));
+
+  /**
+   * **关闭动作本身**产生的那次上报（在所有“额外探测”之前取）。
+   *
+   * 为什么要单独取这一截：另一个失效模式是**关闭时压根不重报**（`useEffect` 依赖只看
+   * `peerTarget` 时就是这种——关闭不改它，于是不发请求），服务端手里的那条 watching
+   * 就一直留着，直到某个**无关事件**（切会话/页面可见性/重连）才被掤掉。
+   * 如果只看“事后某次重报不带 watching”，这类缺陷会被一个后续的 visibilitychange 盖成绿的
+   * ——实测过：那样写时活性 2 不红。
+   */
+  const atClose = focusBodies.slice(beforeCount);
+
+  const show = (list) => list.map((body) => (body.watching ?? []).map((item) => `${item.agentId}/${item.sessionId.slice(0, 8)}`));
+
+  /*
+   * 验收 ①（关闭时必须重报）：这是“撤掤订阅”这件事发生的**时点**。
+   * 活性 2 打的就是它：依赖改回 `[peerTarget]` → 关闭不重报 → 这里是 0 条。
+   */
+  check("T-A22 关掉面板这件事本身触发一次焦点重报（不靠后续无关事件才掤）",
+    atClose.length >= 1, "关闭后立即 " + JSON.stringify({ count: atClose.length, total: focusBodies.length }));
+
+  /*
+   * 验收 ②（重报内容不带 watching）：活性 1 打的是它。
+   * 两种失效各红一条，失败信息能直接指向该修哪一处。
+   */
+  check("T-A22 关掉面板时那次上报不带 watching",
+    atClose.every((body) => !hasPeer(body)) && atClose.length > 0,
+    JSON.stringify({ atClose: show(atClose) }));
+
+  /*
+   * 验收 ③（之后任何重报也不带）：主动再触发一次 `visibilitychange` → `sendFocus`。
+   * 防的是“关闭那一次对了、下一次又按意图填回去”（比如有人给 `sendFocus` 加分支时漏了这一边）。
+   */
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.waitForTimeout(600);
+  const afterClose = focusBodies.slice(beforeCount);
+  check("T-A22 面板关掉之后每一次 PUT /api/events/focus 都不带 watching",
+    afterClose.length >= 2 && afterClose.every((body) => !hasPeer(body)),
+    JSON.stringify({ total: focusBodies.length, afterClose: show(afterClose) }));
+  check("T-A22 无页面异常", errors.length === 0, errors[0] ?? "");
+  await app.close();
+}
+
 await browser.close();
 await finish();
 

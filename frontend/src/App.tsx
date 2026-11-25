@@ -896,11 +896,33 @@ export default function App() {
 
 
   // 右侧"与其他 Agent 对话"抽屉：点开工具详情时打开（Task 0013 · M1）
-  /* peerTarget 的 state 已搬进 useOverlays（Task 0017 · P5）；ref 留在本文件（它服务于事件回调）。 */
-  const peerTargetRef = useRef<PeerTarget | undefined>(undefined);
+  /*
+   * `peerTarget` = 用户的**意图**（点了「查看对话过程」）；`activePeer` = **事实**（那一栏真的画出来了）。
+   *
+   * 为什么必须有这一层（Task 0034 · P1b.1 缺陷 B）：`setPanelOpen(false)` 共有 7 条路径，
+   * 只有 `closePeerPanel` 一条顺手清了 `peerTarget`。于是其余 6 条之后，**看不见的面板仍在
+   * `focus.watching` 里订阅对端会话的所有细节事件** —— 与 `MAX_WATCHING` 注释「细节只给在看的人」正相反。
+   *
+   * 修法**不是**在 7 处各补一行 `setPeerTarget(undefined)`（下一条新增的关闭路径必然再漏；
+   * 这一族在 Task 0017 吃过一次，见 `specs/code/frontend/code.md` 2.16「按归属清理必须一处」）。
+   * 而是把"到底在不在看"派生到这一处：**渲染条件与 `sendFocus` 的 `watching` 都只认它**，
+   * 于是 7 条关闭路径自动正确。
+   *
+   * 判据与渲染条件是**同一个**：桌面 = 这一栏有宽度（`box.panel > 0`）；手机 = 全屏浮层，不受列宽影响。
+   * `box.panel` 为 0 的各种成因（没开 / 放不下被自动收起 / 被完整历史挤掉 / 工作台覆盖整页）
+   * 都等价于"用户此刻看不见它"。
+   */
+  const activePeer = peerTarget !== undefined && (isMobile || box.panel > 0) ? peerTarget : undefined;
+  /*
+   * `activePeer` 的即时值，供事件回调（快照/焦点上报）读取。
+   *
+   * 为什么在渲染期赋值而不是 `useEffect`（与 `streamHandlers.current` 同一理由）：`sendFocus` 会被
+   * 事件通道回调触发，那里的闭包是建立连接那一次渲染的；只有渲染期写入的 ref 才是"此刻"。
+   */
+  const activePeerRef = useRef<PeerTarget | undefined>(undefined);
+  activePeerRef.current = activePeer;
   /** 打开对话抽屉之前右侧面板是否已经开着：关闭抽屉时还原，避免留下空面板。 */
   const panelWasOpenBeforePeer = useRef(false);
-  useEffect(() => { peerTargetRef.current = peerTarget; }, [peerTarget]);
 
   /** 关闭对话抽屉：还原"打开前"的右侧面板状态（用户本来没开面板就一并关掉）。 */
   function closePeerPanel(): void {
@@ -1136,8 +1158,13 @@ export default function App() {
   useEffect(() => { if (sessionId !== undefined) setRunFacts((f) => markViewed(f, sessionId)); }, [sessionId]);   // 成为焦点即清未读（协议 P1·1.4）
   // 焦点上报（任务 0007）：切会话/切 Agent/页面可见性变化 → 服务端据此路由细节流，并在可见时记已读
   useEffect(() => { sendFocus(); }, [agent?.id, sessionId]);
-  // 打开/关闭"与其他 Agent 对话"抽屉时也要重报：对端会话要加进/移出 watching
-  useEffect(() => { sendFocus(); }, [peerTarget]);
+  // 打开/关闭"与其他 Agent 对话"抽屉时也要重报：对端会话要加进/移出 watching。
+  //
+  // 依赖是 `activePeer` 而**不是** `peerTarget`（Task 0034 · P1b.1 缺陷 B）：面板被别的路径关掉时
+  // `peerTarget` 不变，只有 `activePeer` 变 undefined —— 靠 peerTarget 当依赖，关闭那一刻不会重报，
+  // 服务端就一直留着那条 watching（T-A22 守的就是这条）。
+  // `activePeer` 要么是同一个对象引用、要么是 undefined，所以这里不会每渲染重报。
+  useEffect(() => { sendFocus(); }, [activePeer]);
   useEffect(() => {
     const onVisibility = () => sendFocus();
     document.addEventListener("visibilitychange", onVisibility);
@@ -2528,9 +2555,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       method: "PUT", headers: { "content-type": "application/json" },
       body: JSON.stringify({
         connectionId, agentId: focus.agentId, sessionId: focus.sessionId, visible: focus.visible,
-        // 右侧正在看的对端会话：它的 delta/tool 事件也要投到这个连接（服务端 focus.watching）
-        ...(peerTargetRef.current !== undefined
-          ? { watching: [{ agentId: peerTargetRef.current.agentId, sessionId: peerTargetRef.current.sessionId }] }
+        // 右侧**看得见**的对端会话：它的 delta/tool 事件也要投到这个连接（服务端 focus.watching）。
+        // 用 `activePeerRef` 而不是 `peerTarget`：面板被任何一条路径关掉后就必须停止订阅（缺陷 B）。
+        ...(activePeerRef.current !== undefined
+          ? { watching: [{ agentId: activePeerRef.current.agentId, sessionId: activePeerRef.current.sessionId }] }
           : {}),
       }),
     }).catch(() => undefined);
@@ -5208,14 +5236,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       )}
 
       {/* 右侧面板：文件面板，或"与其他 Agent 对话"的详情（抽屉打开时强制显示） */}
-      {(panelOpen || peerTarget !== undefined) && (isMobile || box.panel > 0) && (
+      {(panelOpen || activePeer !== undefined) && (isMobile || box.panel > 0) && (
         <>
           <ResizeColumn resizeKey="c4" side={isMobile ? "right" : "left"} ariaLabel="文件面板" width={isMobile ? "100%" : box.panel}
             onStart={(event) => beginDrag("c4", event)}
             className={`border-l border-nav-line bg-surface ${isMobile ? `fixed inset-0 ${LAYER_CLASS.drawer}` : ""}`}>
-            {peerTarget !== undefined ? (
+            {activePeer !== undefined ? (
               <div className="min-w-0 flex-1 overflow-hidden">
-                <PeerPanel target={peerTarget} liveEvents={liveEvents} loadThinking={thinkingLoaderFor(peerTarget.agentId, peerTarget.sessionId)} onOpen={() => { closePeerPanel(); void openFromNotice(peerTarget.agentId, peerTarget.sessionId); }} onClose={closePeerPanel} />
+                <PeerPanel target={activePeer} liveEvents={liveEvents} loadThinking={thinkingLoaderFor(activePeer.agentId, activePeer.sessionId)} onOpen={() => { closePeerPanel(); void openFromNotice(activePeer.agentId, activePeer.sessionId); }} onClose={closePeerPanel} />
               </div>
             ) : isMobile ? (
               showTree ? (
@@ -5232,7 +5260,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               )
             ) : (
               /*
-               * 内层不再判 `peerTarget`：外层 `peerTarget !== undefined ? … : (isMobile ? … : …)` 已经把
+               * 内层不再判 `activePeer`：外层 `activePeer !== undefined ? … : (isMobile ? … : …)` 已经把
                * "有对端"这一支走完了，这里必然没有对端（再判一次 TS 会窄化成 never）。
                * 2026-11-19 自查：这里原本留着一份重复的 PeerPanel 分支，是死代码。
                */
