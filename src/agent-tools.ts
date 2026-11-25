@@ -28,7 +28,7 @@ import {
 } from "./peer.ts";
 import { registerPendingPeer } from "./peer-completion.ts";
 import { appendPeerCall, peerProgressDetails, type PeerToolDetails, type SessionEntryWriter } from "./peer-call.ts";
-import { createRoom, listRooms, readRoom, roomOfSession, attachSession, type Room } from "./room.ts";
+import { createRoom, readRoom, sessionsRelatedTo, type Room } from "./room.ts";
 import { getSession, queueSessionInput, reserveTurn, runTurn } from "./agent-host.ts";
 import { isRunning } from "./session-runtime.ts";
 import { resolveHome } from "./home.ts";
@@ -1102,21 +1102,31 @@ export function createAgentTools(ctx: ToolContext) {
    *
    * 入住率最高的两个是 `lifeos_room_get`（看全貌）与 `lifeos_room_sessions`（看和我相关的）。
    */
-  /** 房间里正在跑的 session（`agentId\u0000sessionId` 集合）。 */
-  const runningSessionsOf = async (room: Room): Promise<Set<string>> => {
-    const out = new Set<string>();
-    for (const s of room.sessions) if (isRunning(s.agentId, s.sessionId)) out.add(`${s.agentId}\u0000${s.sessionId}`);
+  /**
+   * 房间里正在跑的 session（`agentId\u0000sessionId`）。
+   *
+   * 返回**数组**而不是 Set（reviewer 0005 · P7-a 的 FYI-2）：Set 进 `details` 会被
+   * `JSON.stringify` 变成 `{}`（模型看 content 没问题，但任何消费 `details.running` 的下游拿到空对象）。
+   * 内部判定仍用 Set（`has()` 是 O(1)），只在出口转一次。
+   */
+  const runningSessionsOf = async (room: Room): Promise<string[]> => {
+    const out: string[] = [];
+    for (const s of room.sessions) if (isRunning(s.agentId, s.sessionId)) out.push(`${s.agentId}\u0000${s.sessionId}`);
     return out;
   };
+  const runningKeys = (running: readonly string[]): Set<string> => new Set(running);
 
   /** 房间的人读摘要（`room_get` 的 content）。 */
-  const roomSummary = (room: Room, running: Set<string>): string => [
-    `Room ${room.id} "${room.title}" · project ${room.projectId}`,
-    `Root: ${room.root.agentId} / ${room.root.sessionId}`,
-    `Members: ${room.members.map((m) => `${m.agentId}(${m.role})`).join(", ")}`,
-    `Sessions (${room.sessions.length}):`,
-    ...room.sessions.map((s) => `  - ${s.sessionId} · ${s.agentId} · ${s.via}${running.has(`${s.agentId}\u0000${s.sessionId}`) ? " · running" : ""}`),
-  ].join("\n");
+  const roomSummary = (room: Room, running: readonly string[]): string => {
+    const keys = runningKeys(running);
+    return [
+      `Room ${room.id} "${room.title}" · project ${room.projectId}`,
+      `Root: ${room.root.agentId} / ${room.root.sessionId}`,
+      `Members: ${room.members.map((m) => `${m.agentId}(${m.role})`).join(", ")}`,
+      `Sessions (${room.sessions.length}):`,
+      ...room.sessions.map((s) => `  - ${s.sessionId} · ${s.agentId} · ${s.via}${keys.has(`${s.agentId}\u0000${s.sessionId}`) ? " · running" : ""}`),
+    ].join("\n");
+  };
 
   const roomCreate = defineTool({
     name: "lifeos_room_create",
@@ -1192,7 +1202,7 @@ export function createAgentTools(ctx: ToolContext) {
     async execute(_toolCallId, params) {
       const room = await readRoom(params.projectId, params.roomId.trim());
       if (room === undefined) throw new Error(`room_not_found: no room "${params.roomId}" under project "${params.projectId}"`);
-      const running = await runningSessionsOf(room);
+      const running = runningKeys(await runningSessionsOf(room));
       const rows = room.members.map((member) => {
         const sessions = room.sessions.filter((s) => s.agentId === member.agentId);
         return {
@@ -1214,7 +1224,8 @@ export function createAgentTools(ctx: ToolContext) {
     name: "lifeos_room_sessions",
     label: "List sessions in a room (related to an agent)",
     description:
-      "List the sessions of a room that are **related to one agent** — the ones it owns and the ones where it is the other party (peer sessions). "
+      "List the sessions of a room that are **related to one agent** — the ones it owns (relation `owner`) and the ones whose peer is that agent "
+      + "(relation `peer`). Sessions between two other participants are **not** returned. "
       + "Use it before continuing a conversation: reuse an existing session instead of creating a new one.",
     promptSnippet: "List a room's sessions related to an agent (reuse before creating)",
     promptGuidelines: [
@@ -1229,14 +1240,16 @@ export function createAgentTools(ctx: ToolContext) {
       const room = await readRoom(params.projectId, params.roomId.trim());
       if (room === undefined) throw new Error(`room_not_found: no room "${params.roomId}" under project "${params.projectId}"`);
       const who = (params.agentId ?? ctx.agentId).trim();
-      const own = room.sessions.filter((s) => s.agentId === who);
-      const others = room.sessions.filter((s) => s.agentId !== who);
-      const related = [
-        ...own.map((s) => ({ ...s, relation: "owner" as const })),
-        // 对端：那条 session 的 owner 与 `who` 之间有 peer 关系时算"与我相关"。
-        ...others.filter((s) => s.agentId !== who).map((s) => ({ ...s, relation: "peer" as const })),
-      ];
-      const running = await runningSessionsOf(room);
+      /*
+       * 相关性的判定只有一处：`sessionsRelatedTo()`（`src/room.ts`）。
+       *
+       * 旧写法是 `others.filter((s) => s.agentId !== who)` —— 谓词在已过滤的 `others` 上**恒为真**，
+       * 于是房间里所有别人的 session 都被标成 peer（reviewer 0005 · P7-a 的 P1-1 实测：
+       * arch 视角拿到了 code↔test 那条完全无关的会话）。工具名与描述都承诺"只返回相关的"，
+       * 那就真去查 `peerAgentId`，查不到就**不返回**而不是猜成 peer。
+       */
+      const related = sessionsRelatedTo(room, who);
+      const running = runningKeys(await runningSessionsOf(room));
       const rows = related.map((s) => ({
         agentId: s.agentId,
         sessionId: s.sessionId,

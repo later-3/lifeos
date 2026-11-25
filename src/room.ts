@@ -19,7 +19,7 @@
 // 三家都**把 ID 与展示名分离**，没有一家把标题拼进 ID。
 // 我们在 `task` 那边已经付过"标题进目录名"的代价（重名/非法字符/改标题后不一致），不重复。
 import { mkdir, readdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { writeTextAtomic } from "./atomic-file.ts";
@@ -28,12 +28,66 @@ import { sessionExists } from "./agent-host.ts";
 import { listAgentProjects, bindProject } from "./projects.ts";
 import { readGlobalProject } from "./project-registry.ts";
 import { resolveHome } from "./home.ts";
+import { readProfile } from "./profile.ts";
 import { log } from "./logging.ts";
 
-/** 房间目录所在层：共享 project（`~/.lifeos/projects/<projectId>/rooms/`）。workspace 同一套。 */
+/**
+ * 房间目录所在层：共享 project（`<home>/projects/<projectId>/rooms/`）。workspace 同一套。
+ *
+ * ⚠️ **调用前必须已过 `safeSegment()`**：这两个参数都来自模型，直接拼进路径就能读/写到
+ * 别的 project，甚至到家目录之外（reviewer 0005 · P7-a 的 P0 实测）。
+ */
 const roomsRoot = (projectId: string): string => join(resolveHome(), "projects", projectId, "rooms");
 const roomDir = (projectId: string, roomId: string): string => join(roomsRoot(projectId), roomId);
 const roomFile = (projectId: string, roomId: string): string => join(roomDir(projectId, roomId), "room.json");
+
+/* ────────────────────────── 路径边界 ────────────────────────── */
+
+/**
+ * 路径片段的白名单：只认"一个正常的目录名"。
+ *
+ * 为什么必须有这一条（`api.md` 2.5 与 `fs.ts` 是同一个判据来源）：`projectId` / `roomId` 都是
+ * **模型参数**，而它们直接进 `join()`。没有这道判据时，`projectId = "../../outside/manifest"`
+ * 能让建房把 `rooms/<id>/`（room.json + AGENTS.md + log.md）**建到家目录之外**
+ * （reviewer 0005 · P7-a 实测，我也独立复现过）。
+ *
+ * 为什么不用"能读到 project.json"当合法性判据：`../../x/manifest` 恰好也能读到 ——
+ * 那是"路径恰好指向一个存在的目录"，不是"这个 id 合法"。
+ *
+ * 为什么带点号但仍挡 `..`：历史目录名里可能有 `.`（如 `0019-probe-repo`），
+ * 但 `..` 是唯一能让 join 跑出父目录的片段 —— 单独挡它。
+ */
+const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/** 这个片段能不能安全地当一级目录名（不含 `/`、不含 `..`、不以点开头）。 */
+export function isSafeSegment(value: string): boolean {
+  return SAFE_SEGMENT.test(value) && !value.includes("..") && !value.startsWith(".");
+}
+
+/**
+ * 把 `projectId` / `roomId` 校成安全片段。
+ *
+ * 白名单挡"形态不对"；`assertWithinProjects` 再挡"形态对但拼出来跑偏"（软链这类
+ * 靠字符串看不出来的情况）。两道都留着，与 `fs.ts` 的 `guardWithinRoots` 同一手法。
+ */
+function safeSegment(kind: "projectId" | "roomId", value: string): { ok: true; value: string } | RoomError {
+  const trimmed = value.trim();
+  if (!isSafeSegment(trimmed)) {
+    return {
+      ok: false,
+      code: "invalid_request",
+      message: `${kind} "${value}" 不是合法的 id（只允许字母数字与 . _ -，且不能以点开头、不能含 ..）`,
+    };
+  }
+  return { ok: true, value: trimmed };
+}
+
+/** 拼完之后再断言"仍在家目录的 projects/ 之下"（防软链与边界差一层）。 */
+function assertWithinProjects(path: string): boolean {
+  const base = resolve(join(resolveHome(), "projects"));
+  const target = resolve(path);
+  return target === base || target.startsWith(base + sep);
+}
 
 /* ────────────────────────── ID ────────────────────────── */
 
@@ -83,6 +137,18 @@ export type RoomSession = {
   addedAt: string;
   /** 谁把它带进来的（Agent id）。root 时等于 root 的 agentId。 */
   addedBy?: string;
+  /**
+   * 这条 session 的**对端**（只有 ask/send 产生的会话有）。
+   *
+   * 为什么存在（reviewer 0005 · P7-a 的 P1-1）：`room_sessions` 声称"只返回与该 Agent 相关的"，
+   * 而"相关"的判据就是"它自己 owner 的，或被 peer 关系指向的"。判据要一个能查的事实，
+   * 而这个事实在会话文件里（`lifeos_peer` 标记），不在 room.json 里 ——
+   * 两个选择：每次扫会话文件，或**关联时记一份**。选后者（P7-b 的 T8 反正会把 `ask`/`send` 的
+   * 结果落进房间，那时对端恰好已知，记下来是零成本的）。
+   *
+   * 义意：`peerAgentId = X` 读作"这条会话的对端是 X"（与 `peer.ts` 的 `PeerMarker.peerAgentId` 同义）。
+   */
+  peerAgentId?: string;
 };
 
 export type Room = {
@@ -116,18 +182,39 @@ export type RoomError = { ok: false; code: RoomErrorCode; message: string };
 
 /* ────────────────────────── 读 ────────────────────────── */
 
-/** 读一条 room；坏文件/字段缺失时返回 undefined（不抛，调用方决定怎么报）。 */
+/** 读一条 room；坏文件/字段缺失时返回 undefined（不抛，调用方决定怎么报）。
+ *
+ * 三个入参校验合计一件事：**读也不能跑出边界**。`projectId`/`roomId` 是模型参数，
+ * 不加白名单时 `roomId = "../../secretproj/rooms/<id>"` 能读到别的 project 的房间
+ * （reviewer 0005 · P7-a 实测）。
+ */
 export async function readRoom(projectId: string, roomId: string): Promise<Room | undefined> {
-  const text = await readFile(roomFile(projectId, roomId), "utf8").catch(() => undefined);
+  const safeProject = safeSegment("projectId", projectId);
+  if (!safeProject.ok) return undefined;
+  const safeRoom = safeSegment("roomId", roomId);
+  if (!safeRoom.ok) return undefined;
+  const path = roomFile(safeProject.value, safeRoom.value);
+  if (!assertWithinProjects(path)) return undefined;
+  const text = await readFile(path, "utf8").catch(() => undefined);
   if (text === undefined) return undefined;
   try {
     const raw = JSON.parse(text) as Partial<Room>;
     if (typeof raw.id !== "string" || typeof raw.projectId !== "string") return undefined;
+    /*
+     * `root` 必须整形状校验（reviewer 0005 · P7-a 的 P2-2）：原来只 `as` 一下，
+     * 于是手写一个 `{id, projectId}` 的 room.json → `root = undefined` →
+     * `roomSummary` 在 `room_get` 里抛 TypeError（`Cannot read properties of undefined`）。
+     * 本函数的契约是"坏文件返回 undefined，不抛"，那就完整兑现它。
+     */
+    const root = raw.root as { agentId?: unknown; sessionId?: unknown } | undefined;
+    if (typeof root?.agentId !== "string" || root.agentId === "" || typeof root.sessionId !== "string" || root.sessionId === "") {
+      return undefined;
+    }
     return {
       id: raw.id,
       title: typeof raw.title === "string" ? raw.title : "",
       projectId: raw.projectId,
-      root: raw.root as Room["root"],
+      root: { agentId: root.agentId, sessionId: root.sessionId },
       members: Array.isArray(raw.members) ? raw.members : [],
       sessions: Array.isArray(raw.sessions) ? raw.sessions : [],
       participants: Array.isArray(raw.participants) ? raw.participants : [],
@@ -139,13 +226,20 @@ export async function readRoom(projectId: string, roomId: string): Promise<Room 
   }
 }
 
-/** 列出某个 project 下所有 room（扫目录；按 createdAt 升序，稳定）。 */
+/** 列出某个 project 下所有 room（扫目录；按 createdAt 升序，稳定）。
+ *
+ * 当前的生产调用点只有 `roomOfSession`（反查）；工具层没直接用它 —— P7-b 的"房间列表"会。
+ */
 export async function listRooms(projectId: string): Promise<Room[]> {
-  const entries = await readdir(roomsRoot(projectId), { withFileTypes: true }).catch(() => []);
+  const safeProject = safeSegment("projectId", projectId);
+  if (!safeProject.ok) return [];
+  const root = roomsRoot(safeProject.value);
+  if (!assertWithinProjects(root)) return [];
+  const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
   const rooms: Room[] = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    const room = await readRoom(projectId, entry.name);
+    const room = await readRoom(safeProject.value, entry.name);
     if (room !== undefined) rooms.push(room);
   }
   return rooms.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -188,14 +282,24 @@ export type CreateRoomInput = {
 /**
  * 建房间（`phases/P7-a-建房与查询.md` §4 T1）。
  *
- * 顺序很重要：**先校验完再落盘**，避免落一半留下脏目录。
+ * 顺序很重要（reviewer 0005 · P7-a 的 P2-4）：校验（纯判定）→ 落盘前的一切副作用（成员绑定）→ 落盘。
+ * 原来的顺序把 `ensureMemberProject()`（会**真的** `bindProject`）放在 root 校验之前，
+ * 于是建房失败时也留下了"成员被永久绑进这个 project"的脏副作用。
  */
 export async function createRoom(input: CreateRoomInput): Promise<{ ok: true; room: Room } | RoomError> {
   const title = input.title.trim();
   if (title === "") return { ok: false, code: "invalid_request", message: "房间标题不能为空" };
 
-  const projectId = input.projectId.trim();
-  if (projectId === "") return { ok: false, code: "invalid_request", message: "必须指定 projectId（创建后不可更改）" };
+  /*
+   * `projectId` 是**模型参数**，先过白名单再拼路径（P0 的修法，reviewer 0005 · P7-a）。
+   * 不能拿"readGlobalProject 能读到"当合法性：`../../x/manifest` 恰好也能读到。
+   */
+  const safeProject = safeSegment("projectId", input.projectId);
+  if (!safeProject.ok) return safeProject;
+  const projectId = safeProject.value;
+  if (!assertWithinProjects(join(resolveHome(), "projects", projectId))) {
+    return { ok: false, code: "invalid_request", message: `projectId "${input.projectId}" 跑出了家目录的 projects/ 范围` };
+  }
   // workspace 是内置共享 project（`project.json` 只有 id 与名称），也允许建房。
   const project = projectId === "workspace" ? { id: "workspace" } : await readGlobalProject(projectId);
   if (project === undefined) {
@@ -213,20 +317,26 @@ export async function createRoom(input: CreateRoomInput): Promise<{ ok: true; ro
     if (agent.archivedAt !== undefined) return { ok: false, code: "member_archived", message: `Agent "${agentId}" 已归档，不能加入房间` };
   }
 
-  // 成员的项目绑定（`08-房间模型.md` §9.2）：缺就绑到同一目录；绑不上要报清是谁。
-  for (const agentId of memberIds) {
-    const bound = await ensureMemberProject(agentId, projectId);
-    if (!bound.ok) return bound;
-  }
-
   // root session 校验（§9.2）：省略 = 调用者当前 session；给了就要存在、且属于某个成员。
-  const rootAgentId = input.caller.agentId;
-  const rootSessionId = input.rootSessionId ?? input.caller.sessionId;
-  if (rootSessionId === undefined || rootSessionId.trim() === "") {
+  const rootSessionId = (input.rootSessionId ?? input.caller.sessionId)?.trim();
+  if (rootSessionId === undefined || rootSessionId === "") {
     return { ok: false, code: "invalid_request", message: "调用方没有当前 session，且未提供 rootSessionId" };
   }
-  const rootOwner = await findSessionOwner(memberIds, rootSessionId.trim());
+  const rootOwner = await findSessionOwner(memberIds, rootSessionId);
   if (rootOwner === undefined) {
+    /*
+     * 区分两种失败（reviewer 0005 · P7-a 的 5.1）：本函数原来全都报 `root_session_not_found`，
+     * 而 `root_not_member` 这个 code 从没被产生过 —— 阶段文档 §9.2 的表格是分开写的，实现要跟上。
+     * 两种失败都不会误放行，区别只在**错误信息能不能行动**（"不存在" vs "存在但不是我们的人"）。
+     */
+    const existsAnywhere = await findSessionOwnerAnywhere(rootSessionId);
+    if (existsAnywhere !== undefined) {
+      return {
+        ok: false,
+        code: "root_not_member",
+        message: `session "${rootSessionId}" 属于 Agent "${existsAnywhere}"，而它不在成员列表（${memberIds.join(" / ")}）里`,
+      };
+    }
     return {
       ok: false,
       code: "root_session_not_found",
@@ -234,21 +344,39 @@ export async function createRoom(input: CreateRoomInput): Promise<{ ok: true; ro
     };
   }
 
+  /*
+   * 成员的项目绑定（`08-房间模型.md` §9.2）：**放在所有纯校验之后**。
+   * 这一步会真的 `bindProject`（永久副作用），放在 root 校验之前的话，
+   * 建房失败也会把成员永久绑进去（reviewer 0005 · P7-a 的 P2-4 实测）。
+   */
+  for (const agentId of memberIds) {
+    const bound = await ensureMemberProject(agentId, projectId);
+    if (!bound.ok) return bound;
+  }
+
+  /*
+   * 用户参与者（reviewer 0005 · P7-a 的 P1-2）：`08-房间模型.md` §10.2 要求有
+   * `{kind:"user"}`，但生产路径（工具）**永远不传 userId**，于是建出来的房人里只有 Agent。
+   * 修法按"身份由宿主给"：`caller.userId` 给了就用，没给就读当前用户（单用户现实）。
+   * **不给工具加 userId 参数** —— 那等于让模型伪造参与者。
+   */
+  const userId = input.caller.userId ?? (await readProfile(resolveHome())).id;
+
   const now = new Date().toISOString();
   const roomId = newRoomId();
   const room: Room = {
     id: roomId,
     title,
     projectId,
-    root: { agentId: rootOwner, sessionId: rootSessionId.trim() },
+    root: { agentId: rootOwner, sessionId: rootSessionId },
     members: memberIds.map((agentId) => ({
       agentId,
       role: agentId === input.caller.agentId ? "host" : "participant",
       joinedAt: now,
     })),
-    sessions: [{ agentId: rootOwner, sessionId: rootSessionId.trim(), via: "root", addedAt: now, addedBy: input.caller.agentId }],
+    sessions: [{ agentId: rootOwner, sessionId: rootSessionId, via: "root", addedAt: now, addedBy: input.caller.agentId }],
     participants: [
-      ...(input.caller.userId !== undefined ? [{ kind: "user" as const, id: input.caller.userId }] : []),
+      ...(userId !== undefined && userId !== "" ? [{ kind: "user" as const, id: userId }] : []),
       ...memberIds.map((agentId) => ({ kind: "agent" as const, id: agentId })),
     ],
     createdAt: now,
@@ -264,13 +392,50 @@ export async function createRoom(input: CreateRoomInput): Promise<{ ok: true; ro
  *
  * - `room.json` 用 `writeTextAtomic`（tmp+rename，写到一半崩溃不留半截）；
  * - `AGENTS.md` / `log.md` 用 create-only（**不覆盖**已有内容 —— 那是用户/Agent 写的记录）。
+ * - `rooms/` 这一层也要写说明（reviewer 0005 · P7-a 的 P2-3）：协议 §5.2「建目录即写说明」，
+ *   而 `home:check` 已经覆盖"存在的目录都要有说明"—— 不写的话建房会把检查器从 0 错变成 1 错。
  */
 async function persistRoom(room: Room): Promise<void> {
+  const root = roomsRoot(room.projectId);
   const dir = roomDir(room.projectId, room.id);
   await mkdir(dir, { recursive: true, mode: 0o700 });
+  await writeIfMissing(join(root, "AGENTS.md"), roomsContainerNotes(room.projectId));
   await writeTextAtomic(roomFile(room.projectId, room.id), JSON.stringify(room, null, 2) + "\n");
   await writeIfMissing(join(dir, "AGENTS.md"), roomNotes(room));
-  await writeIfMissing(join(dir, "log.md"), `# ${room.title} · 房间日志\n\n> 这个房间发生过什么。只追加，不改写历史。\n\n- ${new Date().toISOString()} 建房（host: ${room.createdBy.kind === "agent" ? room.createdBy.id : room.createdBy.id}，成员 ${room.members.length} 个）\n`);
+  await writeIfMissing(join(dir, "log.md"), `# ${room.title} · 房间日志\n\n> 这个房间发生过什么。只追加，不改写历史。\n\n- ${new Date().toISOString()} 建房（host: ${room.createdBy.id}，成员 ${room.members.length} 个）\n`);
+}
+
+/** `rooms/` 容器层的说明（一个 project 一份，create-only）。 */
+function roomsContainerNotes(projectId: string): string {
+  return [
+    "# rooms · 房间",
+    "",
+    "> 角色：容器目录　类型：说明　状态：现行",
+    "",
+    "## 背景与目的",
+    "",
+    "每个房间一个子目录，里面是那个房间的 room.json 与 log.md。",
+    "房间是**上层管理与展示概念**：对话本身发生在各自的 session 里，房间不产生消息。",
+    "",
+    "## 里面有什么",
+    "",
+    "| 路径 | 是什么 |",
+    "|---|---|",
+    "| AGENTS.md | 本说明（你正在看） |",
+    "| 子目录 | 一个房间：room.json（事实源）+ log.md（只追加） |",
+    "",
+    "## 什么时候读",
+    "",
+    "- 需要知道某个项目下有哪些房间 → 列本目录；",
+    "- 需要知道某个房间的成员 / 根 session / 关联 session → 读对应 room.json。",
+    "",
+    "## 怎么用",
+    "",
+    "- **不要手改** room.json：用 lifeos_room_* 工具改（模型参数会先过 id 白名单）；",
+    "- log.md 可以追加；",
+    `- 本目录属于项目 ${projectId}。`,
+    "",
+  ].join("\n");
 }
 
 async function writeIfMissing(path: string, content: string): Promise<void> {
@@ -356,32 +521,142 @@ async function findSessionOwner(memberIds: string[], sessionId: string): Promise
   return undefined;
 }
 
-/** 所有 Agent 的 id（给"必须是已知 Agent"的校验用；当前 createRoom 走 readAgent 逐个校验）。 */
+/**
+ * 在所有**已存在的 Agent** 里找 session 的归属（不限于成员）。
+ *
+ * 只用来区分错误类型：这条 session 到底是不存在，还是存在但不是房间成员的人。
+ * 找不到就返回 undefined（交给调用方报 `root_session_not_found`）。
+ */
+async function findSessionOwnerAnywhere(sessionId: string): Promise<string | undefined> {
+  for (const agent of await listAgents()) {
+    if (await sessionExists(agent.id, sessionId).catch(() => false)) return agent.id;
+  }
+  return undefined;
+}
+
+/**
+ * 所有 Agent 的 id。
+ *
+ * 当前**没有调用点**（`createRoom` 走 `readAgent` 逐个校验，那样能同时拿到 `archivedAt`）。
+ * 留着是给 P7-b 的"成员增删向导"用（一次列出可加的人）。r1 检视的 FYI-3 提醒过
+ * 别把它当成漏接线 —— 这就是那句说明。
+ */
 export async function listKnownAgentIds(): Promise<string[]> {
   return (await listAgents()).map((agent) => agent.id);
+}
+
+/* ────────────────────── 房间内的 session 相关性 ────────────────────── */
+
+/** 一条关联 session 与某个 Agent 的关系。 */
+export type SessionRelation = "owner" | "peer" | "other";
+
+/**
+ * 这条 session 与 `who` 是什么关系（`room_sessions` 的**唯一判定处**）。
+ *
+ * - `owner`：它的主人就是 `who`；
+ * - `peer`：它的对端是 `who`（`peerAgentId === who`，即"我发起的、或有人发起指向我"）；
+ * - `other`：与本 Agent 无关（房间里与别人之间的对话）。
+ *
+ * 为什么之前是"假 peer"（reviewer 0005 · P7-a 的 P1-1）：
+ * 旧代码写的 `others.filter((s) => s.agentId !== who)` 在 `others`（已经滤过一遍）上**恒为真**，
+ * 于是房间里**所有别人的** session 都被标成 peer。工具名/描述声称"只返回与我相关的"，而实际全返回。
+ *
+ * `peerAgentId` 缺席时（老数据 / `manual` 关联）**不猜**：归 `other`。
+ * 宁可少列一条，也不把无关的漏当成相关的。
+ */
+export function relationOf(session: RoomSession, who: string): SessionRelation {
+  if (session.agentId === who) return "owner";
+  if (typeof session.peerAgentId === "string" && session.peerAgentId !== "" && session.peerAgentId === who) return "peer";
+  return "other";
+}
+
+/**
+ * 把 `peerAgentId` 补到房间内的关联 session 上（读旧数据时用）。
+ *
+ * 用途：P7-a 之前建的房没有 `peerAgentId` 字段，那时 `room_sessions` 会把所有 peer 看成 `other`。
+ * 这里给一个**只读的推算**（不改盘）：`ask`/`send` 产生的 session 自己在会话文件里记着对端，
+ * 但 room 不读会话文件（那是另一个模块的职责边界）。所以这里只做"`addedBy` 的反向推断"：
+ * ask 产生的 session 是 `addedBy` 发起的，所以对端 = `addedBy`。
+ *
+ * 这是**推断**，不是事实：`addedBy` 对 `manual` 关联也是凑巧。所以只在 `via` 是 ask/send 时用，
+ * 且只在字段缺席时用（新数据已有真值）。
+ */
+export function inferPeerAgentId(session: RoomSession): string | undefined {
+  if (typeof session.peerAgentId === "string" && session.peerAgentId !== "") return session.peerAgentId;
+  if ((session.via === "ask" || session.via === "send") && typeof session.addedBy === "string" && session.addedBy !== "") {
+    return session.addedBy;
+  }
+  return undefined;
+}
+
+/** 房间内与 `who` 相关的 session（含关系），供 `lifeos_room_sessions` 用。 */
+export function sessionsRelatedTo(room: Room, who: string): Array<RoomSession & { relation: SessionRelation }> {
+  const out: Array<RoomSession & { relation: SessionRelation }> = [];
+  for (const session of room.sessions) {
+    const peerAgentId = inferPeerAgentId(session);
+    const normalized: RoomSession = peerAgentId !== undefined ? { ...session, peerAgentId } : session;
+    const relation = relationOf(normalized, who);
+    if (relation === "other") continue;   // 与本 Agent 无关的不返回（工具名/描述的承诺）
+    out.push({ ...normalized, relation });
+  }
+  return out;
 }
 
 /** 把一条已存在的 session 关联进房间（P7-b 的 T6 会用；P7-a 只建 root 那一条）。 */
 export async function attachSession(
   projectId: string,
   roomId: string,
-  entry: { agentId: string; sessionId: string; via: RoomSession["via"]; addedBy?: string },
+  entry: { agentId: string; sessionId: string; via: RoomSession["via"]; addedBy?: string; peerAgentId?: string },
 ): Promise<{ ok: true; room: Room } | RoomError> {
-  const room = await readRoom(projectId, roomId);
-  if (room === undefined) return { ok: false, code: "room_not_found", message: `找不到房间 "${roomId}"` };
-  const exists = room.sessions.some((s) => s.agentId === entry.agentId && s.sessionId === entry.sessionId);
-  if (exists) return { ok: true, room };   // 幂等：重复关联不报错
-  const next: Room = {
-    ...room,
-    sessions: [...room.sessions, {
-      agentId: entry.agentId,
-      sessionId: entry.sessionId,
-      via: entry.via,
-      addedAt: new Date().toISOString(),
-      ...(entry.addedBy !== undefined ? { addedBy: entry.addedBy } : {}),
-    }],
-  };
-  await persistRoom(next);
-  void log.info("room", "attachSession", "session 关联进房间", { details: { roomId, agentId: entry.agentId, sessionId: entry.sessionId } });
-  return { ok: true, room: next };
+  const safeProject = safeSegment("projectId", projectId);
+  if (!safeProject.ok) return safeProject;
+  const safeRoom = safeSegment("roomId", roomId);
+  if (!safeRoom.ok) return safeRoom;
+  /*
+   * 同一房间串行（reviewer 0005 · P7-a 的 P2-1）：这是 read → 拼数组 → 整份写回，无锁。
+   * 实测 20/20 轮并发丢条目、10 条并发只落 2 条 —— 而 P7-b 的 T8 会让它变成**每次 ask/send 都走**的热路径。
+   * 手法与 `review-comments.ts:302-306` 同一套（进程内 chain；单机单进程足够，跨进程不在本期）。
+   */
+  return await serializeRoom(safeProject.value, safeRoom.value, async () => {
+    const room = await readRoom(safeProject.value, safeRoom.value);
+    if (room === undefined) return { ok: false, code: "room_not_found", message: `找不到房间 "${safeRoom.value}"` };
+    const exists = room.sessions.some((s) => s.agentId === entry.agentId && s.sessionId === entry.sessionId);
+    if (exists) return { ok: true, room };   // 幂等：重复关联不报错
+    const next: Room = {
+      ...room,
+      sessions: [...room.sessions, {
+        agentId: entry.agentId,
+        sessionId: entry.sessionId,
+        via: entry.via,
+        addedAt: new Date().toISOString(),
+        ...(entry.addedBy !== undefined ? { addedBy: entry.addedBy } : {}),
+        ...(entry.peerAgentId !== undefined && entry.peerAgentId !== "" ? { peerAgentId: entry.peerAgentId } : {}),
+      }],
+    };
+    await persistRoom(next);
+    void log.info("room", "attachSession", "session 关联进房间", { details: { roomId: safeRoom.value, agentId: entry.agentId, sessionId: entry.sessionId } });
+    return { ok: true, room: next };
+  });
+}
+
+/* ──────────────────────── 同一房间串行 ──────────────────────── */
+
+/**
+ * 进程内的"同一房间串行"链（key = `projectId/roomId`）。
+ *
+ * 为何不做跨进程：本产品的写入口全在同一个后端进程（HTTP 与工具都在这里），
+ * 跨进程并发不在本期（`review-comments.ts` 同判据）。
+ */
+const roomChains = new Map<string, Promise<unknown>>();
+
+function serializeRoom<T>(projectId: string, roomId: string, work: () => Promise<T>): Promise<T> {
+  const key = `${projectId}/${roomId}`;
+  const prev = roomChains.get(key) ?? Promise.resolve();
+  // `then(work, work)`：前一个失败也要继续跑下一个（否则一次 ENOENT 会永久卡住这个房间）
+  const next = prev.then(work, work).finally(() => {
+    // 最后一个人负责清理，避免 Map 无限长（房间数有界，但长跑的进程不该攒它）
+    if (roomChains.get(key) === next) roomChains.delete(key);
+  });
+  roomChains.set(key, next);
+  return next as Promise<T>;
 }

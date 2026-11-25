@@ -12,7 +12,8 @@ import { join } from "node:path";
 import { installHome } from "../src/home.ts";
 import { createAgent } from "../src/agents.ts";
 import { createSession } from "../src/agent-host.ts";
-import { attachSession, createRoom, listRooms, newRoomId, readRoom, roomOfSession } from "../src/room.ts";
+import { attachSession, createRoom, isSafeSegment, listRooms, newRoomId, readRoom, roomOfSession } from "../src/room.ts";
+import { createAgentTools } from "../src/agent-tools.ts";
 
 /** 全新家目录：先装、后设 env（C004 的纪律）。 */
 const freshHome = async (prefix) => {
@@ -35,6 +36,30 @@ const setup = async () => {
   const sessions = {};
   for (const id of ["arch", "code", "test"]) sessions[id] = await agentWithSession(id, home);
   return { home, sessions };
+};
+
+
+/* ────────────────────────── 工具层（reviewer 0005 · P7-a 的 P2-5） ──────────────────────────
+
+19 条旧测试**一条都没调工具**（`grep createAgentTools` = 0），所以工具层的问题
+（假 peer 过滤 P1-1、没有 userId P1-2）全靠人读才发现。下面这些真的调 `lifeos_room_*`。
+*/
+
+const toolCtx = (agentId, sessionId) => ({
+  agentId, projectId: "workspace", sessionId,
+  get taskId() { return undefined; },
+});
+
+const toolNamed = (tools, name) => {
+  const hit = tools.find((tool) => tool.name === name);
+  assert.ok(hit !== undefined, `工具 ${name} 必须存在`);
+  return hit;
+};
+
+/** 调工具并解析它返回的 details（工具把结构化结果放这里）。 */
+const callTool = async (tools, name, params) => {
+  const tool = toolNamed(tools, name);
+  return await tool.execute("call-1", params, undefined, undefined);
 };
 
 test("T-R1 建房：room.json 存在且字段齐全", async () => {
@@ -166,27 +191,40 @@ test("T-R8 成员未绑该 project → 自动绑（workspace 除外，它不需�
   assert.equal(result.ok, true, "workspace 是特例：不要求绑定");
 });
 
-test("T-R9 room_get 返回 running 标记", async () => {
+test("T-R9 room_get 返回 running 标记（**真的调工具**）", async () => {
+  /*
+   * reviewer 0005 · P7-a 的 P2-5：这条原来**没调 `room_get`**，只断言了 `isRunning()` ——
+   * 于是"工具把 running 带出来"这件事零覆盖（`details.running` 曾经是 Set，序列化后变 `{}`）。
+   * 现在真调工具 + 断言它是**数组**（FYI-2 的修法）。
+   */
   const { sessions } = await setup();
   const result = await createRoom({
     title: "运行态", projectId: "workspace", members: ["code"],
     caller: { agentId: "arch", sessionId: sessions.arch },
   });
   assert.equal(result.ok, true);
-  // 造"正在跑"：直接用 session-runtime 的内存登记
   const { markRunning, clearRunning } = await import("../src/session-runtime.ts");
   markRunning("arch", { sessionId: sessions.arch, startedAt: new Date().toISOString() });
   try {
-    const room = await readRoom("workspace", result.room.id);
-    const { isRunning } = await import("../src/session-runtime.ts");
-    assert.equal(isRunning("arch", sessions.arch), true, "夹具：arch 的 root session 正在跑");
-    assert.ok(room !== undefined);
+    const tools = createAgentTools(toolCtx("arch", sessions.arch));
+    const out = await callTool(tools, "lifeos_room_get", { roomId: result.room.id, projectId: "workspace" });
+    // 前置（testing 2.26）：先断言"被测对象存在"，再断言内容
+    assert.equal(out.details.room.id, result.room.id, "工具必须返回这个房间");
+    assert.ok(Array.isArray(out.details.running), `details.running 必须是数组（实测 ${typeof out.details.running}）`);
+    assert.ok(out.details.running.some((key) => key.endsWith(sessions.arch)), "arch 的 root session 应在 running 里");
+    assert.match(out.content[0].text, /running/, "人读摘要也要标出 running");
   } finally {
     clearRunning("arch", sessions.arch);
   }
 });
 
-test("T-R10 room_sessions 只返回与指定 Agent 相关的（3 条 session 交叉验证）", async () => {
+test("T-R10 room_sessions 只返回与指定 Agent 相关的（**真的调工具**）", async () => {
+  /*
+   * reviewer 0005 · P7-a 的 P1-1：这条是那条缺陷零覆盖的原因（它只数了数组，没调工具）。
+   *
+   * 场景（与 reviewer 探针一致）：arch 的 root + code 的(arch 发起) + test 的(code 发起)。
+   * 从 arch 视角：应只有 root + code 那条；**test 那条与 arch 无关，不该出现**。
+   */
   const { sessions } = await setup();
   const result = await createRoom({
     title: "相关性过滤", projectId: "workspace", members: ["code", "test"],
@@ -195,23 +233,70 @@ test("T-R10 room_sessions 只返回与指定 Agent 相关的（3 条 session 交
   assert.equal(result.ok, true);
   const roomId = result.room.id;
 
-  // 再加两条：arch↔code、code↔test（后者与 arch 无关）
-  await attachSession("workspace", roomId, { agentId: "code", sessionId: sessions.code, via: "ask", addedBy: "arch" });
-  await attachSession("workspace", roomId, { agentId: "test", sessionId: sessions.test, via: "ask", addedBy: "code" });
+  // arch → code 的会话（对端是 arch）；code → test 的会话（与 arch 无关）
+  await attachSession("workspace", roomId, { agentId: "code", sessionId: sessions.code, via: "ask", addedBy: "arch", peerAgentId: "arch" });
+  await attachSession("workspace", roomId, { agentId: "test", sessionId: sessions.test, via: "ask", addedBy: "code", peerAgentId: "code" });
 
+  const tools = createAgentTools(toolCtx("arch", sessions.arch));
+  const out = await callTool(tools, "lifeos_room_sessions", { roomId, projectId: "workspace" });
+
+  // 前置：房间里确实有 3 条（否则下面的"只返回 2 条"没有意义）
   const room = await readRoom("workspace", roomId);
-  assert.equal(room.sessions.length, 3, "三条 session 都在房间里");
+  assert.equal(room.sessions.length, 3, "夹具：三条 session 都在房间里");
 
-  // 与 arch 相关：own(root) + 其余（当前实现把"别人的 session"都算 peer，见 room 工具注释）
-  const ownForArch = room.sessions.filter((s) => s.agentId === "arch");
-  const ownForCode = room.sessions.filter((s) => s.agentId === "code");
-  const ownForTest = room.sessions.filter((s) => s.agentId === "test");
-  assert.equal(ownForArch.length, 1, "arch 自己只有 root 一条");
-  assert.equal(ownForCode.length, 1);
-  assert.equal(ownForTest.length, 1);
+  const ids = out.details.sessions.map((item) => item.sessionId);
+  assert.equal(ids.length, 2, `arch 视角只应看到 2 条（实测 ${ids.length}: ${ids.join(", ")}）`);
+  assert.ok(ids.includes(sessions.arch), "自己的 root 要在");
+  assert.ok(ids.includes(sessions.code), "arch 发起的那条要在");
+  assert.equal(ids.includes(sessions.test), false, "code↔test 那条与 arch 无关，不许出现");
+  assert.equal(out.details.sessions.find((item) => item.sessionId === sessions.arch).relation, "owner");
+  assert.equal(out.details.sessions.find((item) => item.sessionId === sessions.code).relation, "peer");
 });
 
-test("T-R11 room_members 带 session 数", async () => {
+test("T-R10b room_sessions：`peerAgentId` 缺席的老数据不猜成 peer（归 other、不返回）", async () => {
+  /*
+   * 老数据（P7-a 之前建的房）没有 `peerAgentId`。这时**不能**把别人的会话当成"与我相关"——
+   * 那正是 P1-1 的病。`manual` 关联没有对端概念，同样不该算 peer。
+   * 判据：宁可少列，也不把无关的漏当成相关的。
+   */
+  const { sessions } = await setup();
+  const result = await createRoom({
+    title: "老数据", projectId: "workspace", members: ["code", "test"],
+    caller: { agentId: "arch", sessionId: sessions.arch },
+  });
+  assert.equal(result.ok, true);
+  const roomId = result.room.id;
+  // 手工关联（无 peerAgentId，via=manual）
+  await attachSession("workspace", roomId, { agentId: "test", sessionId: sessions.test, via: "manual", addedBy: "code" });
+
+  const tools = createAgentTools(toolCtx("arch", sessions.arch));
+  const out = await callTool(tools, "lifeos_room_sessions", { roomId, projectId: "workspace" });
+  const ids = out.details.sessions.map((item) => item.sessionId);
+  assert.deepEqual(ids, [sessions.arch], `只应看到自己的 root（实测 ${ids.join(", ")}）`);
+});
+
+test("T-R10c room_sessions：`ask` 产生但没记 peerAgentId 时按 addedBy 推断（老数据兼容）", async () => {
+  /*
+   * `inferPeerAgentId()` 的推断路径：`via` 是 ask/send 时，`addedBy` 就是发起方 = 对端。
+   * 这**只在字段缺席时**生效（新数据已有真值），且只对 ask/send 生效（manual 不推，见上一条）。
+   */
+  const { sessions } = await setup();
+  const result = await createRoom({
+    title: "推断", projectId: "workspace", members: ["code", "test"],
+    caller: { agentId: "arch", sessionId: sessions.arch },
+  });
+  assert.equal(result.ok, true);
+  const roomId = result.room.id;
+  await attachSession("workspace", roomId, { agentId: "code", sessionId: sessions.code, via: "ask", addedBy: "arch" });
+
+  const tools = createAgentTools(toolCtx("arch", sessions.arch));
+  const out = await callTool(tools, "lifeos_room_sessions", { roomId, projectId: "workspace" });
+  const row = out.details.sessions.find((item) => item.sessionId === sessions.code);
+  assert.ok(row !== undefined, "ask 产生的会话要能按 addedBy 推断出对端");
+  assert.equal(row.relation, "peer");
+});
+
+test("T-R11 room_members 带 session 数（**真的调工具**）", async () => {
   const { sessions } = await setup();
   const result = await createRoom({
     title: "成员统计", projectId: "workspace", members: ["code"],
@@ -219,12 +304,52 @@ test("T-R11 room_members 带 session 数", async () => {
   });
   assert.equal(result.ok, true);
   const roomId = result.room.id;
-  // 给 code 挂 1 条（root 是 arch 的，不重复计给 code）
-  await attachSession("workspace", roomId, { agentId: "code", sessionId: sessions.code, via: "ask", addedBy: "arch" });
-  const room = await readRoom("workspace", roomId);
-  const codeSessions = room.sessions.filter((s) => s.agentId === "code");
-  assert.equal(codeSessions.length, 1, "code 有 1 条 session（root 是 arch 的，不算给 code）");
-  assert.equal(room.sessions.filter((s) => s.agentId === "arch").length, 1);
+  // 给 code 挂 2 条（root 是 arch 的，不重复计给 code）
+  await attachSession("workspace", roomId, { agentId: "code", sessionId: sessions.code, via: "ask", addedBy: "arch", peerAgentId: "arch" });
+  await attachSession("workspace", roomId, { agentId: "code", sessionId: `${sessions.code}-b`, via: "ask", addedBy: "arch", peerAgentId: "arch" });
+
+  const tools = createAgentTools(toolCtx("arch", sessions.arch));
+  const out = await callTool(tools, "lifeos_room_members", { roomId, projectId: "workspace" });
+  const archRow = out.details.members.find((m) => m.agentId === "arch");
+  const codeRow = out.details.members.find((m) => m.agentId === "code");
+  assert.ok(archRow !== undefined && codeRow !== undefined, "两个成员都要在");
+  assert.equal(archRow.sessions, 1, "arch 只有 root 一条");
+  assert.equal(codeRow.sessions, 2, `code 应有 2 条（实测 ${codeRow.sessions}）`);
+});
+
+test("T-R19 工具层：不存在的 room → 可读的错误（不是 TypeError）", async () => {
+  /*
+   * reviewer 0005 · P7-a 的 P2-2 的工具侧：坏 room.json 曾让 `room_get` 抛原始 TypeError。
+   * 修好之后：`readRoom` 对坏文件返回 undefined → 工具报 `room_not_found`（能行动）。
+   */
+  const { sessions } = await setup();
+  const tools = createAgentTools(toolCtx("arch", sessions.arch));
+  await assert.rejects(
+    () => callTool(tools, "lifeos_room_get", { roomId: "r-aaaaaaaaaaaa", projectId: "workspace" }),
+    (error) => {
+      assert.match(String(error.message), /room_not_found/, "必须是 room_not_found");
+      assert.equal(/Cannot read properties/.test(String(error.message)), false, "不许是原始 TypeError");
+      return true;
+    },
+  );
+});
+
+test("T-R20 工具层：坏 room.json（缺 root）→ room_not_found，不抛 TypeError", async () => {
+  const { home, sessions } = await setup();
+  const roomId = "r-bbbbbbbbbbbb";
+  const dir = join(home, "projects", "workspace", "rooms", roomId);
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "room.json"), JSON.stringify({ id: roomId, projectId: "workspace" }));
+
+  const tools = createAgentTools(toolCtx("arch", sessions.arch));
+  await assert.rejects(
+    () => callTool(tools, "lifeos_room_get", { roomId, projectId: "workspace" }),
+    (error) => {
+      assert.match(String(error.message), /room_not_found/);
+      assert.equal(/Cannot read properties/.test(String(error.message)), false, "坏文件要当坏文件，不许抛原始 TypeError");
+      return true;
+    },
+  );
 });
 
 test("T-R12 反查：从 sessionId 找得到 roomId", async () => {
