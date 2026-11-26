@@ -4347,18 +4347,28 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     if (history !== undefined) {
       setHistory(undefined);
       /*
-       * 历史自己的临时折叠记录到这里就没用了（列的去留由下面的 peer trial 决定）。
-       * 不清的话：用户之后关掉对端面板，`closePeerPanel` 不会读它（读的是 peerRestoreFolds），
-       * 但这份旧记录会在下一次 `openHistory` 被它自己的 `restoreFolds ??=` 语义覆盖 ——
-       * 清掉是为了不让两次面板的折叠记录串味。
+       * 把历史那一轮的"临时折叠凭据"**移交给 peer**，不是销毁（reviewer 0005 · P1b.1 r2 的 P1-N2）。
+       *
+       * 为什么不能直接清掉（上一版就是这么写的，实测出回归）：
+       * `restoreFolds` 是"这两列是我为了腾位置收起来的"的**唯一凭据**。
+       * 历史把它记下来，然后我们清掉 → 再加上下面 `peerRestoreFolds.current = undefined`，
+       * 紧接着的 trial 看到 `showNav/showGroups` **已经是收着的**（历史收的），判"放得下"、不写记录
+       * → 关掉 peer 时两列就永远收着了。
+       * 实测（1280）：基线 nav=1/groups=1 → 开历史 0/0 → 点 peer 0/0 → **关 peer 后仍是 0/0**；
+       * `e4441bf` 对照是 1/1。也就是说"修完比修之前更糟，而且更隐蔽"（要等下一步动作才发现）。
+       *
+       * 移交之后，关 peer 时由 `closePeerPanel` 按这份记录还原 —— 无论那两列是它自己收的还是历史收的。
        */
+      peerRestoreFolds.current = restoreFolds.current;
       restoreFolds.current = undefined;
     }
     /*
-     * 每次打开先清掉上一轮的"临时折叠"记录：面板可能被别的路径（开历史/点列车/窗口变窄）关掉，
+     * 没有历史要关时，才清上一轮的记录：面板可能被别的路径（点列车/窗口变窄）关掉，
      * 那些路径不还列（见 `closePeerPanel` 的注释）。不清就会把上一轮的记录应用到下一次的现场。
+     *
+     * 有历史的那一支**不能**清 —— 那会把上面刚接管的凭据又抹掉（就是 P1-N2 的病）。
      */
-    peerRestoreFolds.current = undefined;
+    if (history === undefined) peerRestoreFolds.current = undefined;
     /*
      * 先"试算"一次：左列全展开时放不下就**临时收左列**，而不是默默把面板关掉。
      *

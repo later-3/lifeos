@@ -1167,7 +1167,97 @@ async function openPeerPanel(page) {
     after.navOpen === false, JSON.stringify({ navOpen: after.navOpen, groupsOpen: after.groupsOpen }));
   check("T-A25 没有「放不下」的 toast（成功路径不该给用户看失败提示）",
     !/放不下/.test(toastText), toastText);
+
+  /*
+   * ④【P1-N2】关掉 peer 之后，左列要**回到基线**。
+   *
+   * 为什么必须有这半条（reviewer 0005 · P1b.1 r2）：前三项都只看"打开那一刻"，
+   * 于是"开了就回不去"完全可以穿过它们。上一版就出过这个回归：
+   * 关历史时把 `restoreFolds`（历史腾位置收列的唯一凭据）清掉了，
+   * 紧接着 trial 看到两列"已经收着"→ 判放得下 → 不写 peerRestoreFolds
+   * → 关掉 peer 时两列**永远收着**（实测 1280 基线 1/1 → 关 peer 后 0/0；`e4441bf` 对照是 1/1）。
+   *
+   * 活性：把 `peerRestoreFolds.current = restoreFolds.current`（移交）换回 `restoreFolds.current = undefined`
+   * 并把下面那句改回无条件清 → 本条变红。
+   */
+  const closed = await page.evaluate(() => {
+    const button = [...document.querySelectorAll("button")]
+      .find((node) => (node.textContent ?? "").trim() === "关闭" || (node.getAttribute("aria-label") ?? "") === "关闭对话过程");
+    if (button === undefined) return false;
+    button.click();
+    return true;
+  });
+  await page.waitForTimeout(800);
+  const afterClose = await snapshot();
+  check("T-A25【P1-N2】④ 关掉 peer 之后：左列回到基线（两列都展开、面板收起）",
+    closed && afterClose.peer === 0 && afterClose.navOpen === base.navOpen && afterClose.groupsOpen === base.groupsOpen,
+    JSON.stringify({ closed, 基线: { nav: base.navOpen, groups: base.groupsOpen },
+      关面板后: { peer: afterClose.peer, nav: afterClose.navOpen, groups: afterClose.groupsOpen } }));
   check("T-A25 无页面异常", errors.length === 0, errors[0] ?? "");
+  await app.close();
+}
+
+/*
+ * ---------------------------------------------------------------------------
+ * T-A25b【P1-N2 的另一档】1400：历史真的占宽时也一样（关掉 peer 后回到基线）
+ * ---------------------------------------------------------------------------
+ * 1280 下完整历史本来就开不出来（`history=0`，宽度不够），所以 T-A25 的"历史收了两列"
+ * 其实是历史**自己**判定放不下而收的，不是因为它占了宽。
+ * 1400 这一档历史真的能并排（`history=404`），是同一个机制更真实的现场 —— 两条一起守。
+ */
+{
+  const app = await openApp({
+    history: mainHistoryWithAsk(), running: true, peerMessages: peerHistory(), peerRunning: true,
+    viewport: { width: 1400, height: 900 },
+  });
+  const { page, errors } = app;
+  await page.waitForTimeout(1200);
+
+  const snapshot = async () => await page.evaluate(() => ({
+    peer: document.querySelectorAll('[data-testid="peer-panel"]').length,
+    history: document.querySelectorAll('aside[aria-label="完整历史"]').length,
+    navOpen: [...document.querySelectorAll('nav[aria-label="左侧图标轨"] button')]
+      .some((node) => (node.getAttribute("aria-label") ?? "") === "收起助手"),
+    groupsOpen: [...document.querySelectorAll('nav[aria-label="左侧图标轨"] button')]
+      .some((node) => (node.getAttribute("aria-label") ?? "") === "收起对话"),
+  }));
+  const clickLabel = async (label) => page.evaluate((name) => {
+    const button = [...document.querySelectorAll("button")]
+      .find((node) => (node.getAttribute("aria-label") ?? "") === name || (node.textContent ?? "").trim() === name);
+    if (button === undefined) return false;
+    button.click();
+    return true;
+  }, label);
+
+  const base = await snapshot();
+  const openedHistory = await clickLabel("完整历史");
+  await page.waitForTimeout(800);
+  const withHistory = await snapshot();
+  // 前置：1400 下历史真的并排出来了（否则这条与 T-A25 重复，没有额外价值）
+  check("T-A25b 前置：1400 下完整历史真的并排打开（history>0）",
+    openedHistory && withHistory.history >= 1, JSON.stringify(withHistory));
+
+  const clicked = await openPeerPanel(page);
+  await page.waitForTimeout(900);
+  const after = await snapshot();
+  check("T-A25b 1400：历史开着点 peer → 历史关、peer 开、左列收着",
+    clicked && after.history === 0 && after.peer === 1 && !after.navOpen && !after.groupsOpen,
+    JSON.stringify(after));
+
+  const closed = await page.evaluate(() => {
+    const button = [...document.querySelectorAll("button")]
+      .find((node) => (node.textContent ?? "").trim() === "关闭");
+    if (button === undefined) return false;
+    button.click();
+    return true;
+  });
+  await page.waitForTimeout(800);
+  const afterClose = await snapshot();
+  check("T-A25b【P1-N2】1400：关掉 peer 后左列回到基线",
+    closed && afterClose.peer === 0 && afterClose.navOpen === base.navOpen && afterClose.groupsOpen === base.groupsOpen,
+    JSON.stringify({ 基线: { nav: base.navOpen, groups: base.groupsOpen },
+      关面板后: { peer: afterClose.peer, nav: afterClose.navOpen, groups: afterClose.groupsOpen } }));
+  check("T-A25b 无页面异常", errors.length === 0, errors[0] ?? "");
   await app.close();
 }
 
