@@ -68,6 +68,17 @@ export type ToolContext = {
   sessionEntries?: SessionEntryWriter | undefined;
 };
 
+/**
+ * `room.log.md` 追加失败时给用户的一句话（为空串 = 没失败）。
+ *
+ * 为什么单独成一个函数：它出现在两个工具的**人读回执**里，文案必须一致；
+ * 而且"元数据失败不阻断主操作"这条语义（api.md 2.3）要在这里被说出来 ——
+ * 用户看到的应该是"操作成功、但日志没记上"，不是"操作失败"。
+ */
+function logFailureNote(failure: string | undefined): string {
+  return failure === undefined ? "" : `\n⚠️ 房间日志 log.md 没写上（${failure}）—— 成员已生效，但那条记录缺了。`;
+}
+
 export function createAgentTools(ctx: ToolContext) {
   const create = defineTool({
     name: "lifeos_agent_create",
@@ -475,9 +486,17 @@ export function createAgentTools(ctx: ToolContext) {
    * 返回值要告诉模型“记到哪个房间了”（排查时它是唯一线索），所以这里 await；
    * 但它内部的所有失败都被吃掉，所以 await 不会把失败传播出去。
    */
+  /*
+   * 把一条**新产生的**对端会话记进当前房间（P7-b 的 T8）。
+   *
+   * 参数名刻意叫 `ownerAgentId` 而不是 `peerAgentId`：它的语义是"这条会话的**主人**"，
+   * 即 `peerConversation` 用 `createSession(targetAgentId, …)` 建在名下那个 Agent（`src/peer.ts:281`）。
+   * 上一版这里叫 `peerAgentId`，结果三个字段填的时候被顺手换了位（reviewer 0005 · P7-b 的 P0-1）——
+   * 名字和 `RoomSession.peerAgentId`（对端）重名，就是那次填反的入口。**别改回这个名字。**
+   */
   const attachNewSessionToRoom = async (input: {
-    peerAgentId: string; sessionId: string; created: boolean; via: "ask" | "send";
-  }): Promise<{ roomId: string; projectId: string } | undefined> => {
+    ownerAgentId: string; sessionId: string; created: boolean; via: "ask" | "send";
+  }): Promise<{ roomId: string; projectId: string; alsoIn?: Array<{ roomId: string; projectId: string }> } | undefined> => {
     if (!input.created) return undefined;
     if (ctx.sessionId === undefined) return undefined;
     try {
@@ -486,12 +505,25 @@ export function createAgentTools(ctx: ToolContext) {
       // 命中多条：取最近加入的那条。其它命中的放进日志，方便事后回答“怎么只有这一条”。
       const [room] = rooms;
       if (room === undefined) return undefined;
+      /*
+       * 三个 Agent 字段各有各的语义，**不能互换**（reviewer 0005 · P7-b 的 P0-1，实测填反过）：
+       *
+       * | 字段 | 含义 | 这里填谁 |
+       * |---|---|---|
+       * | `agentId` | 这条会话的 **owner**（会话文件在谁名下） | **目标 Agent** —— `peerConversation` 用 `createSession(targetAgentId, …)` 建的，见 `src/peer.ts:281` |
+       * | `peerAgentId` | 这条会话的**对端** | **我**（发起方） |
+       * | `addedBy` | 谁把它带进房间的 | **我**（发起方） |
+       *
+       * 填反的后果（原实现就是反的）：`roomOfSession(owner)` 未命中、发起方视角把自己的会话
+       * 报成别人 owner 的、`lifeos_room_attach_session` 默认按调用者当 owner 会 `session_not_found`。
+       * 比"报错"更糟的是它把一个**错误的归属**当成事实写进了 room.json。
+       */
       const added = await attachSession(room.projectId, room.id, {
-        agentId: ctx.agentId,
+        agentId: input.ownerAgentId,
         sessionId: input.sessionId,
         via: input.via,
         addedBy: ctx.agentId,
-        peerAgentId: input.peerAgentId,
+        peerAgentId: ctx.agentId,
       });
       if (!added.ok) {
         void log.warn("agent-tools", input.via, "自动关联房间失败（不阻断对话）", {
@@ -499,12 +531,25 @@ export function createAgentTools(ctx: ToolContext) {
         });
         return undefined;
       }
-      if (rooms.length > 1) {
+      /*
+       * 命中多条时**把"还有哪些"放进回执**（reviewer 0005 · P7-b 的 P2-3）。
+       *
+       * 为什么不能只记日志：模型是回执的唯一读者 —— 它在决定"下一步去哪个房间接活"时
+       * 需要一个结构事实，而日志对它不可见。只给 `roomId` 等于让它以为这辈子只在一个房间里。
+       *
+       * `alsoIn` 只在真有第二条时才出现（不让每一条普通回执都多一个空数组）。
+       */
+      const alsoIn = rooms.slice(1).map((item) => ({ roomId: item.id, projectId: item.projectId }));
+      if (alsoIn.length > 0) {
         void log.info("agent-tools", input.via, "会话命中多个房间，已记入最近的那个", {
           details: { chosen: room.id, all: rooms.map((item) => item.id) },
         });
       }
-      return { roomId: added.room.id, projectId: added.room.projectId };
+      return {
+        roomId: added.room.id,
+        projectId: added.room.projectId,
+        ...(alsoIn.length > 0 ? { alsoIn } : {}),
+      };
     } catch (error: unknown) {
       void log.warn("agent-tools", input.via, "自动关联房间抱错（不阻断对话）", {
         details: { message: error instanceof Error ? error.message : String(error) },
@@ -590,12 +635,13 @@ export function createAgentTools(ctx: ToolContext) {
         peer.conversation.created ? ordinal : Math.max(1, ordinal),
       );
 
-      const hints = await attachNewSessionToRoom({
-        peerAgentId: peer.conversation.agentId,
-        sessionId,
-        created: peer.conversation.created,
-        via: "ask",
-      });
+      /*
+       * 自动关联房间**不放在这里**（reviewer 0005 · P7-b 的 P2-2 与我自己的补充）：
+       * 下面还有"目标正在跑 → 这条消息根本没发出去"的早退分支。放在它前面 = 把一条**没投递**的
+       * 会话记进房间（房间是"我们之间发生过什么"的记录，不该出现没发生的事）。
+       * 而且它要扫盘（600 房间实测冷启动 36ms），没有必要挡在起跑线上。
+       * 所以挪到 `runTurn` 真正开跑之后 —— 与 send 的分支对齐。
+       */
 
       // 重入守卫（T8）：目标正在跑 → 不投递，直接返回状态快照（不忙等、不谎报失败）。
       const before = await peerSnapshot(peer.conversation.agentId, sessionId, taskId);
@@ -622,6 +668,19 @@ export function createAgentTools(ctx: ToolContext) {
       } finally {
         if (timer !== undefined) clearTimeout(timer);
       }
+      /*
+       * 自动关联房间（P7-b · T8）：**放在真正投递之后**。
+       * - `runTurn` 已经起来了（没被上面的 `skipped` 早退挡掉），这条会话确实发生了；
+       * - 扫描（`roomsOfSession`）在热路径上，但不能挡在起跑线前（见上面那段注释）。
+       * 失败不阻断对话：`attachNewSessionToRoom` 内部 catch 并只记 warn。
+       */
+      const hints = await attachNewSessionToRoom({
+        ownerAgentId: peer.conversation.agentId,
+        sessionId,
+        created: peer.conversation.created,
+        via: "ask",
+      });
+
       // 不管超时还是跑完，都返回**状态快照**（超时不是失败：02-design §L2）。
       const snapshot = await peerSnapshot(peer.conversation.agentId, sessionId, taskId, messagesBeforeSend);
       // "我这条到底进没进去"：没进去要说清（否则调用方会以为在等，重复发送）
@@ -702,7 +761,7 @@ export function createAgentTools(ctx: ToolContext) {
 
       // 自动记进房间（P7-b · T-F2）：与 ask 共用同一处实现（backend 2.6：业务动作只在共享模块）
       const hints = await attachNewSessionToRoom({
-        peerAgentId: peer.conversation.agentId,
+        ownerAgentId: peer.conversation.agentId,
         sessionId,
         created: peer.conversation.created,
         via: "send",
@@ -1363,10 +1422,12 @@ export function createAgentTools(ctx: ToolContext) {
       if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
       const room = result.room;
       return {
-        content: [{ type: "text" as const, text: result.added
+        content: [{ type: "text" as const, text: (result.added
           ? `Added ${params.agentId} to room ${room.id} "${room.title}". Members (${room.members.length}): ${room.members.map((m) => m.agentId).join(", ")}`
-          : `${params.agentId} is already a member of room ${room.id} "${room.title}" (nothing changed).` }],
-        details: { room, added: result.added },
+          : `${params.agentId} is already a member of room ${room.id} "${room.title}" (nothing changed).`)
+          // 日志没写上是用户可见的事实（`log.md` 是他们要的东西），别只留在服务端日志里
+          + logFailureNote(result.logFailure) }],
+        details: { room, added: result.added, ...(result.logFailure !== undefined ? { logFailure: result.logFailure } : {}) },
       };
     },
   });
@@ -1391,8 +1452,9 @@ export function createAgentTools(ctx: ToolContext) {
       return {
         content: [{ type: "text" as const, text:
           `Removed ${params.agentId} from room ${room.id}. Its ${kept} session(s) stay in the room (history is not rewritten).\n`
-          + `Members (${room.members.length}): ${room.members.map((m) => m.agentId).join(", ")}` }],
-        details: { room, keptSessions: kept },
+          + `Members (${room.members.length}): ${room.members.map((m) => m.agentId).join(", ")}`
+          + logFailureNote(result.logFailure) }],
+        details: { room, keptSessions: kept, ...(result.logFailure !== undefined ? { logFailure: result.logFailure } : {}) },
       };
     },
   });

@@ -100,9 +100,20 @@ test("T-F2 【接线】房间里 send → 新会话自动进 room.sessions（via
   const hit = onDisk.sessions.find((s) => s.sessionId === newSessionId);
   assert.ok(hit !== undefined, `新会话必须自动进房间（实测 sessions=${onDisk.sessions.map((s) => s.sessionId).join(",")}）`);
   assert.equal(hit.via, "send", "via 要说清它是 send 产生的");
-  assert.equal(hit.agentId, "peer-a", "发起方是 peer-a");
-  assert.equal(hit.peerAgentId, "peer-b", "对端要记下来（P7-a 的 relation 判定靠它）");
-  assert.equal(hit.addedBy, "peer-a");
+  /*
+   * ⚠️ 三个 Agent 字段的期望值**必须按语义写，不能照实现反推**（reviewer 0005 · P7-b 的 P0-1）。
+   * 上一版这里写的是 `agentId: "peer-a"`（发起方）—— 那是照实现写的，于是把
+   * **"agentId 记成了发起方"这个错误行为固化成了期望**。修好实现后这两条立刻红。
+   *
+   * | 字段 | 语义 | 期望 |
+   * |---|---|---|
+   * | `agentId` | 会话的 **owner**（会话建在谁名下，`peer.ts:281`） | `peer-b`（目标） |
+   * | `peerAgentId` | 会话的**对端** | `peer-a`（发起方 = 我） |
+   * | `addedBy` | 谁带进房间的 | `peer-a` |
+   */
+  assert.equal(hit.agentId, "peer-b", "agentId = 会话 owner = 目标 Agent（不是发起方）");
+  assert.equal(hit.peerAgentId, "peer-a", "peerAgentId = 对端 = 发起方（P7-a 的 relation 判定靠它）");
+  assert.equal(hit.addedBy, "peer-a", "addedBy = 谁带进来的 = 发起方");
   assert.deepEqual(out.details.room?.roomId, room.id, "工具回执要告诉模型记进了哪个房间");
 });
 
@@ -123,7 +134,8 @@ test("T-F2 【接线】房间里 ask → 新会话自动进 room.sessions（via=
   const hit = onDisk.sessions.find((s) => s.sessionId === newSessionId);
   assert.ok(hit !== undefined, "ask 产生的会话也要自动进房间");
   assert.equal(hit.via, "ask");
-  assert.equal(hit.peerAgentId, "peer-b");
+  assert.equal(hit.agentId, "peer-b", "agentId = 会话 owner = 目标 Agent");
+  assert.equal(hit.peerAgentId, "peer-a", "peerAgentId = 对端 = 发起方");
 });
 
 test("T-F2b 【接线】复用房间**外**的已有会话 → 不把它搬进房间（复用 ≠ 新建）", async () => {
@@ -205,4 +217,139 @@ test("T-F2d 【接线】非 host 的成员发起 → 同样自动关联（任何
 
   const onDisk = await readRoom("workspace", room.id);
   assert.ok(onDisk.sessions.some((s) => s.sessionId === out.details.sessionId), "新会话要进房间");
+});
+
+/*
+ * ---------------------------------------------------------------------------
+ * T-F2g【跨层一致性】room.sessions[].agentId 必须等于**会话真的在谁名下**
+ * ---------------------------------------------------------------------------
+ *
+ * 为什么必须有这一层（reviewer 0005 · P7-b 的 P0-1，实测穿过了前两层）：
+ * - **纯底层**（`p7b-room-autolink` 的 18 条）直接调 `attachSession`，**手传了正确的 agentId**
+ *   → 底层对，测不到调用点；
+ * - **纯接线**（T-F2/A2）真调了工具，但它的期望值是**照实现反推**的（`agentId: "peer-a"`）
+ *   → 把错误行为固化成了期望，改实现才红。
+ *
+ * 只有"拿记录里的 agentId 去问底层：这条会话真的在它名下吗"这一层，能同时避开两个坑：
+ * 它不关心实现怎么传参，只关心**写进 room.json 的那个值对不对**。
+ *
+ * 活性：把 `attachNewSessionToRoom` 的 `agentId` 改回 `ctx.agentId`（上一版的错法）→ 本条红。
+ */
+test("T-F2g【跨层】room.sessions[].agentId 必须等于会话的真实 owner（不是发起方）", async () => {
+  const { sessionId, room } = await setup();
+  const tools = createAgentTools(ctxOf(sessionId));
+
+  const out = await toolNamed(tools, "lifeos_send").execute(
+    "call-f2g", { agent: "peer-b", message: "跨层一致性", newSession: true }, undefined, undefined,
+  );
+  assert.equal(out.details.conversationCreated, true, "前置：这次是真新建");
+  const newSessionId = out.details.sessionId;
+
+  const onDisk = await readRoom("workspace", room.id);
+  const hit = onDisk.sessions.find((s) => s.sessionId === newSessionId);
+  assert.ok(hit !== undefined, "前置：新会话已经进房间（否则下面是在空集上判）");
+
+  const { sessionExists } = await import("../src/agent-host.ts");
+  const ownerIsRecorded = await sessionExists(hit.agentId, newSessionId);
+  const ownerIsInitiator = await sessionExists("peer-a", newSessionId);
+  const ownerIsTarget = await sessionExists("peer-b", newSessionId);
+
+  // 先自证"这条会话确实只在一个 Agent 名下"（否则 ownerIsRecorded 可能因为两边都有而假绿）
+  assert.equal(ownerIsTarget, true, "会话应当建在目标 Agent（peer-b）名下");
+  assert.equal(ownerIsInitiator, false, "会话不该在发起方（peer-a）名下 —— 否则这条断言没有判别力");
+
+  assert.equal(ownerIsRecorded, true,
+    `room.json 记的 agentId="${hit.agentId}" 必须是真的持有这条会话的 Agent`
+    + `（实测 peer-b=${ownerIsTarget} / peer-a=${ownerIsInitiator}）`);
+  assert.equal(hit.agentId, "peer-b", "并且具体就是目标 Agent（不是碰巧为真）");
+});
+
+test("T-F2h【跨层】反查按真实 owner 命中；按发起方查不到（同一条会话不能两个视角都说有）", async () => {
+  /*
+   * P0-1 的另外两个可见后果（reviewer 实测的第 ②、③ 项）：
+   * - `roomOfSession(owner)` **未命中** —— 反查是 P7-b 自动带 roomId 的基础；
+   * - 发起方视角把自己那条别人的会话标成 `owner` —— P7-a 刚修好的 relation 判定被镜像着错回来。
+   *
+   * 这条用**反查**（而不是读 room.json）验，因为反查是真正被 ask/send 消费的那条路径。
+   */
+  const { sessionId, room } = await setup();
+  const tools = createAgentTools(ctxOf(sessionId));
+  const out = await toolNamed(tools, "lifeos_send").execute(
+    "call-f2h", { agent: "peer-b", message: "反查", newSession: true }, undefined, undefined,
+  );
+  const newSessionId = out.details.sessionId;
+  assert.equal(out.details.conversationCreated, true);
+
+  const { roomOfSession, roomsOfSession, sessionsRelatedTo } = await import("../src/room.ts");
+  const asOwner = await roomOfSession("peer-b", newSessionId);
+  assert.equal(asOwner?.id, room.id, "按 owner（peer-b）反查必须命中这个房间");
+
+  const asInitiator = await roomsOfSession("peer-a", newSessionId);
+  assert.equal(asInitiator.length, 0,
+    `按发起方（peer-a）反查不该命中 —— 那条会话不在它名下（实测 ${asInitiator.length} 条）`);
+
+  // 发起方视角用**它自己**的会话查 relation：应当看到 root(owner) + 目标那条(peer)
+  const onDisk = await readRoom("workspace", room.id);
+  const fromInitiator = sessionsRelatedTo(onDisk, "peer-a");
+  const rootRow = fromInitiator.find((s) => s.sessionId === sessionId);
+  const peerRow = fromInitiator.find((s) => s.sessionId === newSessionId);
+  assert.equal(rootRow?.relation, "owner", "发起方自己的 root 是 owner");
+  assert.equal(peerRow?.relation, "peer", "目标会话在发起方视角是 peer（不是 owner —— 那是别人的会话）");
+});
+
+/*
+ * ---------------------------------------------------------------------------
+ * T-F2i【P2-2】"目标正在跑 → 消息没发出去" 时，不许把会话记进房间
+ * ---------------------------------------------------------------------------
+ *
+ * 为什么（reviewer 0005 · P7-b 的 P2-2 的延伸）：自动关联原来在 `skipped: target_running`
+ * 早退分支**之前**。那条分支的意思是"这条消息**没有**发出去"，但会话已经先被记进房间了 ——
+ * 房间是"我们之间发生过什么"的记录，不该出现没发生的事。
+ *
+ * 这一步同时也回答了 P2-2 的性能问题：关联挪到 `runTurn` 之后，它不再挡在起跑线前。
+ *
+ * 活性：把 `attachNewSessionToRoom` 挪回早退分支之前 → 本条红。
+ */
+test("T-F2i【P2-2】自动关联发生在投递之后：早退分支（目标正在跑）不许留下房间条目", async () => {
+  /*
+   * 为什么（reviewer 0005 · P7-b 的 P2-2 的延伸）：自动关联原来写在 `skipped: target_running`
+   * **早退分支之前**。那条分支的意思是"这条消息**没有**发出去"，而会话已经先被记进房间了 ——
+   * 房间是"我们之间发生过什么"的记录，不该出现没发生的事。
+   *
+   * ## 这条用例的能力边界（必须写清，否则会以为它覆盖了更多）
+   *
+   * `attachNewSessionToRoom` 的第一行是 `if (!input.created) return`。而"`created=true` 且
+   * 目标正在跑"在实践中不可达：新建的会话刚建出来，不可能已经在跑。所以本用例走的是
+   * `created=false` 那一支 —— 它锁的是**回执与房间都不该出现"我记了"这件事**。
+   *
+   * 真正锁"关联必须在投递之后"的，是 T-F2g/F2h（它们要求投递成功后房间里有正确的一条）。
+   * 两者合起来才完整：一个管"没投递不许记"，一个管"投递了必须记对"。
+   */
+  const { sessionId, peerSessionId, room } = await setup();
+  const tools = createAgentTools(ctxOf(sessionId));
+
+  /*
+   * 造"目标正在跑"：用 session-runtime 的内存登记（与 `peerSnapshot` 读的是同一处）。
+   * 不走 prompt 打桩 —— `skipped` 分支在 `runTurn` 之前就返回，打桩根本不会被调用。
+   */
+  const { markRunning, clearRunning } = await import("../src/session-runtime.ts");
+  markRunning("peer-b", { sessionId: peerSessionId, startedAt: new Date().toISOString() });
+  try {
+    const out = await toolNamed(tools, "lifeos_ask").execute(
+      "call-f2i",
+      { agent: "peer-b", message: "这条发不出去", sessionId: peerSessionId },
+      undefined,
+      undefined,
+    );
+    // 前置：确实走了"没投递"这条分支（否则下面的断言没有判别力）
+    assert.equal(out.details.skipped, "target_running", "前置：应当命中 target_running 早退");
+    assert.equal(out.details.conversationCreated, false, "前置：这次不是新建（复用已有会话）");
+
+    const onDisk = await readRoom("workspace", room.id);
+    assert.equal(onDisk.sessions.some((s) => s.sessionId === peerSessionId), false,
+      `没投递的会话不该出现在房间里（实测 sessions=${onDisk.sessions.map((s) => s.sessionId).join(",")}）`);
+    assert.equal(out.details.room, undefined, "回执里也不该说记进了房间");
+  } finally {
+    clearRunning("peer-b", peerSessionId);
+  }
 });

@@ -348,14 +348,25 @@ const roomCacheKey = (agentId: string, sessionId: string): string =>
   `${resolveHome()}\u0000${agentId}\u0000${sessionId}`;
 
 /**
- * 让某个 session 的反查记忆失效。
+ * 让某条 session 的反查记忆失效 —— **按 sessionId 全清**，不只清"刚被写的那一格"。
  *
- * **只有三个地方会改变"这条 session 属于哪些房间"**：建房（root 那条）、关联（attach）、删房。
- * 成员增删**不需要**失效 —— `roomOfSession` 读的是 `sessions[]`，与 `members[]` 无关。
- * 所以失效粒度是"按 key"，不是"清全表"：清全表会让"多房间 + 频繁 ask"每次都退化成全扫。
+ * 为什么不按 `(agentId, sessionId)` 精确删（reviewer 0005 · P7-b 的 P1-1，实测过）：
+ * 失效的充分性要求"被写的 key == 被读的 key"，而这只在"自己关联自己的会话"时成立。
+ * 两条真实的错法：
+ * - `lifeos_room_attach_session` **支持传别人的 agentId**（工具描述里就写着）；
+ * - P0-1 修好之后，自动关联写的 `agentId` 是**目标 Agent**，而反查用的是**发起方**的 key —— 更不一致。
+ * 于是"先用 A 的会话查一次空 → 由 B 关联进房间 → A 再查"会给**永久**的错答案
+ * （没有 TTL、没有淘汰）。
+ *
+ * 为什么可以全清而不怕性能：会话归属是**会话自身的属性**，与从谁的视角查无关；
+ * 而"某个 sessionId 的缓存条目"最多 1–2 条（key 里的 agentId 只有 owner 与对端两种取值）。
+ * 全清一个 sessionId 的少量条目，与"清全表"（所有 session）完全不是一个量级。
  */
-export function forgetRoomOfSession(agentId: string, sessionId: string): void {
-  roomOfSessionCache.delete(roomCacheKey(agentId, sessionId));
+export function forgetRoomOfSession(sessionId: string): void {
+  const suffix = `\u0000${sessionId}`;
+  for (const key of roomOfSessionCache.keys()) {
+    if (key.endsWith(suffix)) roomOfSessionCache.delete(key);
+  }
 }
 
 /** 测试用：清空反查缓存（家目录在同一个进程内被换掉时）。 */
@@ -518,7 +529,7 @@ export async function createRoom(input: CreateRoomInput): Promise<{ ok: true; ro
 
   await persistRoom(room);
   // 新房间的 root 那条 session 现在属于它了（P7-b）：缓存里可能有"它不属于任何房间"的旧结果。
-  roomOfSessionCache.delete(roomCacheKey(room.root.agentId, room.root.sessionId));
+  forgetRoomOfSession(room.root.sessionId);
   return { ok: true, room };
 }
 
@@ -661,7 +672,7 @@ export type MemberInput = {
  * 3. 成员没绑 room 的 project 时**绑到同一目录**（`ensureMemberProject`，与建房同一套）——
  *    这一步有永久副作用，所以放在所有纯校验**之后**（reviewer 0005 · P7-a 的 P2-4 教会的那条）。
  */
-export async function addMember(input: MemberInput): Promise<{ ok: true; room: Room; added: boolean } | RoomError> {
+export async function addMember(input: MemberInput): Promise<{ ok: true; room: Room; added: boolean; logFailure?: string } | RoomError> {
   const safeRoom = safeSegment("roomId", input.roomId);
   if (!safeRoom.ok) return safeRoom;
   const safeProject = safeSegment("projectId", input.projectId);
@@ -686,9 +697,9 @@ export async function addMember(input: MemberInput): Promise<{ ok: true; room: R
       members: [...room.members, { agentId, role: "participant", joinedAt: new Date().toISOString() }],
     };
     await persistRoom(next);
-    await appendRoomLog(next, `加成员 ${agentId}`);
+    const logFailure = await appendRoomLog(next, `加成员 ${agentId}`);
     void log.info("room", "addMember", "成员加入房间", { details: { roomId: next.id, agentId } });
-    return { ok: true, room: next, added: true };
+    return { ok: true, room: next, added: true, ...(logFailure !== undefined ? { logFailure } : {}) };
   });
 }
 
@@ -700,7 +711,7 @@ export async function addMember(input: MemberInput): Promise<{ ok: true; room: R
  *    （M4：被删成员之前产生的 session 仍在房间里，历史不改写）；
  * 2. **host 不能删** —— host 是房间的锚，删了就没有主 Agent；要换就新建房间或换 root。
  */
-export async function removeMember(input: MemberInput): Promise<{ ok: true; room: Room } | RoomError> {
+export async function removeMember(input: MemberInput): Promise<{ ok: true; room: Room; logFailure?: string } | RoomError> {
   const safeRoom = safeSegment("roomId", input.roomId);
   if (!safeRoom.ok) return safeRoom;
   const safeProject = safeSegment("projectId", input.projectId);
@@ -716,6 +727,12 @@ export async function removeMember(input: MemberInput): Promise<{ ok: true; room
     if (member.role === "host") {
       return {
         ok: false,
+        /*
+         * 码用 `host_already_left` 是历史包袱（reviewer 0005 · P7-b 的 FYI）：它的语义更像
+         * "host 已经离开了"，而这里是"不能删 host"。**message 以人读为准**（那段话是对的）；
+         * 码留在原处是因为它已经被测试与工具层引用，改名会牵动调用方 —— 登记在 P7-c 的文案表里
+         * 单独处理（那时才会按 code 出文案）。
+         */
         code: "host_already_left",
         message: `"${agentId}" 是这个房间的 host（主 Agent），不能从成员里删掉 —— 要换主持方请新建房间`,
       };
@@ -723,21 +740,30 @@ export async function removeMember(input: MemberInput): Promise<{ ok: true; room
 
     const next: Room = { ...room, members: room.members.filter((item) => item.agentId !== agentId) };
     await persistRoom(next);
-    await appendRoomLog(next, `移除成员 ${agentId}（它的 session 保留在房间里）`);
+    const logFailure = await appendRoomLog(next, `移除成员 ${agentId}（它的 session 保留在房间里）`);
     void log.info("room", "removeMember", "成员离开房间", { details: { roomId: next.id, agentId } });
-    return { ok: true, room: next };
+    return { ok: true, room: next, ...(logFailure !== undefined ? { logFailure } : {}) };
   });
 }
 
-/** 往房间的 `log.md` 追一行（只追加，不改写历史）。失败不阻断工具成功。 */
-async function appendRoomLog(room: Room, line: string): Promise<void> {
+/**
+ * 往房间 `log.md` 追加一行（只追加，不改写历史）。
+ *
+ * **失败不阻断主操作**（元数据失败 ≠ 主操作失败，api.md 2.3），但**必须回到调用方**
+ * （reviewer 0005 · P7-b 的 FYI）：`log.md` 是用户明确要的东西（"房间发生过什么，只追加"），
+ * 只在服务端日志里 `warn` 一句，用户与模型都看不到"这次没记上"。
+ * 所以返回 `string | undefined`（失败原因），由工具层写进回执。
+ */
+async function appendRoomLog(room: Room, line: string): Promise<string | undefined> {
   const path = join(roomDir(room.projectId, room.id), "log.md");
-  await appendFile(path, `- ${new Date().toISOString()} ${line}\n`).catch((error: unknown) => {
-    // 日志缺失不该让成员变更失败（元数据失败 ≠ 主操作失败，api.md 2.3）
-    void log.warn("room", "appendRoomLog", "房间日志追加失败", {
-      details: { roomId: room.id, message: error instanceof Error ? error.message : String(error) },
-    });
-  });
+  try {
+    await appendFile(path, `- ${new Date().toISOString()} ${line}\n`);
+    return undefined;
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    void log.warn("room", "appendRoomLog", "房间日志追加失败", { details: { roomId: room.id, message } });
+    return message;
+  }
 }
 
 /**
@@ -872,11 +898,14 @@ export async function attachSession(
     };
     await persistRoom(next);
     /*
-     * 失效反查缓存（P7-b）：不失效的话，下一次`roomOfSession(agentId, sessionId)`会从缓存里
-     * 拿到"这条会话不属于任何房间"的旧结果，于是**自动关联只发生一次**——
+     * 失效反查缓存（P7-b）：不失效的话，下一次 `roomsOfSession(...)` 会从缓存里拿到
+     * "这条会话不属于任何房间"的旧结果，于是**自动关联只发生一次** ——
      * 而那是本阶段最重要的行为（T-F6 锁住它）。
+     *
+     * **按 sessionId 全清**（不是按 (agentId, sessionId) 精确删）：见 `forgetRoomOfSession` 的注释 ——
+     * 会话归属是会话自身的属性，从谁的视角查都该作废；漏清会造成"永久的错答案"。
      */
-    forgetRoomOfSession(entry.agentId, entry.sessionId);
+    forgetRoomOfSession(entry.sessionId);
     void log.info("room", "attachSession", "session 关联进房间", { details: { roomId: safeRoom.value, agentId: entry.agentId, sessionId: entry.sessionId } });
     return { ok: true, room: next, added: true };
   });

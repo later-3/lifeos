@@ -496,3 +496,68 @@ test("T-F7 三个新工具都在 LIFEOS_TOOL_NAMES 里", async () => {
     assert.ok(LIFEOS_TOOL_NAMES.includes(name), `${name} 必须在工具名录里（不在就不会被注册进 allowlist）`);
   }
 });
+
+/*
+ * ---------------------------------------------------------------------------
+ * T-F6f【缓存失效粒度】`forgetRoomOfSession(sessionId)` 必须清掉**所有** agentId 变体
+ * ---------------------------------------------------------------------------
+ *
+ * 为什么（reviewer 0005 · P7-b 的 P1-1）：
+ * 失效的充分性要求"被写的 key == 被读的 key"，而这只在"自己关联自己的会话"时成立。
+ * 反例都来自真实路径：`lifeos_room_attach_session` 支持传别人的 `agentId`；
+ * 而且 P0-1 修好之后，自动关联写的 `agentId` 是**目标 Agent**，与反查用的发起方 key 更不一致。
+ * 所以按 `(agentId, sessionId)` 精确删是不够的 —— 必须**按 sessionId 全清**。
+ *
+ * 这条怎么才可证伪（关键）：不能只断言"忘掉之后查到的还是对的"——那在缓存没清时也可能对。
+ * 所以分四步，每一步都让"缓存生效 / 失效生效"各自可观察：
+ *   ① 查一次 → 缓存住"空的"；
+ *   ② **直接改盘**（绕过 attach，不触发失效）把会话写进房间；
+ *   ③ 再查 → 仍是空的 = **缓存在生效**（这一步证明缓存不是摆设）；
+ *   ④ `forgetRoomOfSession(sid)` 之后再查 → 拿到了 = **失效生效**。
+ * 两个 agentId 变体各走一遍（那次修复正是"只清一个变体"漏掉的）。
+ *
+ * 活性：把 `forgetRoomOfSession` 改回"按 (agentId, sessionId) 精确删" → 换变的那个变体红。
+ */
+test("T-F6f 缓存失效按 sessionId 全清（不只清被写的那个 agentId 变体）", async () => {
+  const home = await freshHome("lifeos-p7b-cache-scope-");
+  await createAgent({ id: "peer-a", name: "Peer A" });
+  await createAgent({ id: "peer-b", name: "Peer B" });
+  const aSession = await createSession("peer-a", process.cwd(), "workspace");
+  const bSession = await createSession("peer-b", process.cwd(), "workspace");
+  const created = await createRoom({
+    title: "缓存粒度", projectId: "workspace", members: ["peer-b"],
+    caller: { agentId: "peer-a", sessionId: aSession },
+  });
+  assert.equal(created.ok, true);
+  const roomId = created.room.id;
+
+  const { roomsOfSession, forgetRoomOfSession, readRoom } = await import("../src/room.ts");
+  const { writeTextAtomic } = await import("../src/atomic-file.ts");
+  const roomPath = join(home, "projects", "workspace", "rooms", roomId, "room.json");
+
+  /** 绕过 attach 直接改盘（= 模拟"别人在另一个进程/另一条路径写进去了"）。 */
+  const patchOnDisk = async (agentId, sessionId) => {
+    const room = await readRoom("workspace", roomId);
+    const next = {
+      ...room,
+      sessions: [...room.sessions, { agentId, sessionId, via: "manual", addedAt: new Date().toISOString() }],
+    };
+    await writeTextAtomic(roomPath, JSON.stringify(next, null, 2) + "\n");
+  };
+
+  for (const [agentId, sessionId] of [["peer-a", bSession], ["peer-b", bSession]]) {
+    // ① 先查一次，把"空的"缓存住
+    assert.deepEqual(await roomsOfSession(agentId, sessionId), [], `① ${agentId} 视角先查应是空的`);
+    // ② 直接改盘
+    await patchOnDisk(agentId, sessionId);
+    // ③ 再查：仍是空的 → 证明缓存真的生效（否则这条测不到失效）
+    assert.deepEqual(await roomsOfSession(agentId, sessionId), [],
+      `③ ${agentId} 视角：缓存应当仍返回旧结果（这条用来证明缓存不是摆设）`);
+    // ④ 失效之后再查 → 必须拿到
+    forgetRoomOfSession(sessionId);
+    const after = await roomsOfSession(agentId, sessionId);
+    assert.equal(after.length, 1,
+      `④ forgetRoomOfSession(${sessionId.slice(0, 8)}…) 之后，${agentId} 视角必须拿到新结果`
+      + `（实测 ${after.length} 条 —— 若为 0，说明失效只清了别的 agentId 变体）`);
+  }
+});
