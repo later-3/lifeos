@@ -1,0 +1,249 @@
+// 房间消息端点：`POST /api/agents/:id/projects/:pid/rooms/:roomId/messages`（Task 0034 · P7-c）。
+//
+// ## 为什么单独一个模块而不是塞进 server.ts
+//
+// `server.ts` 已经有 35+ 条路由（`specs/review/review.md` §7 的存量缺口），且 1700+ 行。
+// 新功能不再往里堆；这里导出 `registerRoomRoutes(app)`，由 `server.ts` 调一行。
+//
+// ## 两条路（**这是本模块的核心判据**）
+//
+// ```
+// 不 @  → 只落一条房间消息；**不唤醒任何 Agent**（`08-房间模型` §5.3 R6）
+// @X    → 落一条房间消息（带 mention）+ 投递到 X 的某条会话跑一轮
+// ```
+//
+// 投递**复用**既有那段判定（`reserveTurn` + `runTurn`），不另写一条 —— backend 2.6：
+// 业务动作只在共享模块。本模块只回答"发到哪"，"怎么发"的两行与
+// `POST …/sessions/:sessionId/messages` 完全同一套语义（含 409 的三种出口）。
+import type { Hono } from "hono";
+import { readAgent } from "./agents.ts";
+import { createSession, nameSessionFromFirstMessage, reserveTurn, runTurn } from "./agent-host.ts";
+import { problem } from "./problem.ts";
+import { log } from "./logging.ts";
+import { appendRoomMessage, readRoomMessages } from "./room-messages.ts";
+import { parseMention, resolveMentionTarget, roomForMention } from "./room-mention.ts";
+import { ensurePeerProject } from "./peer.ts";
+import { readProfile } from "./profile.ts";
+import { resolveHome } from "./home.ts";
+import { attachSession } from "./room.ts";
+
+/** 房间消息端点要注入的上下文（`server.ts` 已有的能力，不重复实现）。 */
+export type RoomRoutesContext = {
+  /**
+   * 建会话时用的 cwd（与 `POST …/projects/:pid/sessions` 同一套推导）。
+   *
+   * 不给 `agentId + sessionId` 那种签名：新建会话时 sessionId 还不存在，
+   * 用"会话 → cwd"这种函数会逼调用方传一个假 id。
+   */
+  sessionCwd: (agentId: string, projectId: string) => Promise<string>;
+  /** 发一条消息前要过的那道闸（`isDraining()`）；交给调用方，避免本模块反向依赖 server 状态。 */
+  guard: () => { code: string; message: string; status: 503 } | undefined;
+};
+
+export function registerRoomRoutes(app: Hono, ctx: RoomRoutesContext): void {
+  /**
+   * 读房间消息。
+   *
+   * 查询参数 `limit`：只取最后 N 条（P7-d 的视图会用到；默认全量，房间消息目前都很小）。
+   */
+  app.get("/api/agents/:id/projects/:pid/rooms/:roomId/messages", async (c) => {
+    const agent = await readAgent(c.req.param("id"));
+    if (agent === undefined) {
+      const error = problem("agent_not_found", "找不到这个 Agent", 404);
+      return c.json(error.body, error.status);
+    }
+    const projectId = c.req.param("pid");
+    const roomId = c.req.param("roomId");
+    const found = await roomForMention({ projectId, roomId });
+    if (!found.ok) {
+      const error = problem(found.code, found.message, found.code === "room_not_found" ? 404 : 400);
+      return c.json(error.body, error.status);
+    }
+    const rawLimit = c.req.query("limit");
+    const limit = rawLimit === undefined ? undefined : Number(rawLimit);
+    const items = await readRoomMessages({
+      projectId,
+      roomId,
+      ...(limit !== undefined && Number.isFinite(limit) && limit > 0 ? { limit: Math.floor(limit) } : {}),
+    });
+    return c.json({ items });
+  });
+
+  /**
+   * 发一条房间消息。
+   *
+   * body: `{ text: string, mentionAgentId?: string }`
+   *
+   * 响应 202：`{ accepted: true, messageId, mention?: { agentId, sessionId, via, turnId } }`
+   */
+  app.post("/api/agents/:id/projects/:pid/rooms/:roomId/messages", async (c) => {
+    const blocked = ctx.guard();
+    if (blocked !== undefined) {
+      const error = problem(blocked.code, blocked.message, blocked.status);
+      return c.json(error.body, error.status);
+    }
+    const agent = await readAgent(c.req.param("id"));
+    if (agent === undefined) {
+      const error = problem("agent_not_found", "找不到这个 Agent", 404);
+      return c.json(error.body, error.status);
+    }
+    const projectId = c.req.param("pid");
+    const roomId = c.req.param("roomId");
+    const body = await c.req.json().catch(() => undefined) as { text?: unknown; mentionAgentId?: unknown } | undefined;
+    if (body === undefined || typeof body.text !== "string" || body.text.trim() === "") {
+      const error = problem("invalid_request", "需要 text 字段（非空字符串）", 400);
+      return c.json(error.body, error.status);
+    }
+    const text = body.text;
+
+    // ① 房间必须存在（不 @ 的路径也走这里：房间不存在就不能发）
+    const found = await roomForMention({ projectId, roomId });
+    if (!found.ok) {
+      const error = problem(found.code, found.message, found.code === "room_not_found" ? 404 : 400);
+      return c.json(error.body, error.status);
+    }
+    const room = found.room;
+
+    /*
+     * ② 决定 @ 谁 —— **两个来源，判定顺序固定**：
+     *    显式参数 `mentionAgentId` 优先（P7-e 点成员头像走这条），否则解析正文里的 `@<agentId>`。
+     *
+     * 为什么显式参数优先：前端插入的 `@X` 是**结构化信息**（它知道用户点了谁），
+     * 而正文解析是"从人读的文字里猜"（`specs/code/frontend/code.md` 2.37 的反面）。
+     * 两者冲突时以结构化的为准。
+     */
+    const explicit = typeof body.mentionAgentId === "string" ? body.mentionAgentId.trim() : "";
+    const memberIds = room.members.map((member) => member.agentId);
+    const mentionedAgentId = explicit !== ""
+      ? explicit
+      : parseMention(text, memberIds);
+
+    // 显式传了但不在成员里 → 报错（这是**结构化输入**的不合法，不是用户写错文字）
+    if (explicit !== "" && !memberIds.includes(explicit)) {
+      const error = problem("invalid_request",
+        `Agent "${explicit}" 不是房间 "${room.id}" 的成员（成员：${memberIds.join(" / ")}）`, 400);
+      return c.json(error.body, error.status);
+    }
+
+    // ③ 不 @ → 只落一条消息，**到此为止**（不唤醒任何人）
+    if (mentionedAgentId === undefined) {
+      const written = await appendRoomMessage({
+        projectId, roomId,
+        authorKind: "user",
+        /*
+         * 作者是**用户**，id 取真实用户 id（`readProfile`）。
+         *
+         * 为什么不是写死 `"user"`：`RoomParticipant` 里 user 的 id 就是真实 id（P7-a 建房时写的是
+         * `readProfile().id`）。写死会造出两个"用户"身份（房间成员叫 `xu`、消息作者叫 `user`），
+         * 而 P7-d 的视图要按 `authorId` 渲染发言人 —— 两个假 id 会变成两个头像。
+         */
+        authorId: (await readProfile(resolveHome())).id ?? "user",
+        body: text,
+      });
+      if (!written.ok) {
+        const error = problem(written.code, written.message, written.code === "room_not_found" ? 404 : 400);
+        return c.json(error.body, error.status);
+      }
+      return c.json({ accepted: true, messageId: written.message.id }, 202);
+    }
+
+    // ④ @ 了人 → 先决定落点（C1 自动选），再投递
+    const target = await resolveMentionTarget({ room, agentId: mentionedAgentId });
+    if (!target.ok) {
+      const error = problem(target.code, target.message, 400);
+      return c.json(error.body, error.status);
+    }
+
+    /*
+     * 目标 Agent 必须拥有与房间同名的 project（`08-房间模型` §9.2：room 的 project 是权威）。
+     * `ensurePeerProject` 是既有实现（`src/peer.ts:577`），P7-b 建房时也走过同一套。
+     * 这里失败要**报错而不是静默降级**：降级会让消息落进一个孤儿项目。
+     */
+    const bound = await ensurePeerProject(agent.id, mentionedAgentId, projectId);
+    if (!bound.ok) {
+      const error = problem("member_project_unbindable", bound.message, 400);
+      return c.json(error.body, error.status);
+    }
+
+    // ⑤ 会话：复用 或 新建
+    let sessionId = target.target.sessionId;
+    let via: "reuse" | "new" = target.target.via;
+    if (sessionId === "") {
+      const cwd = await ctx.sessionCwd(mentionedAgentId, projectId);
+      sessionId = await createSession(mentionedAgentId, cwd, projectId);
+      via = "new";
+    }
+
+    /*
+     * ⑥ 投递：先**同步占位**拿判决（202 / 409），再后台跑整轮。
+     * 与 `POST …/sessions/:sessionId/messages` 完全同一套（含 409 的三种出口文案），
+     * 差别只有：占位失败时**不写房间消息**（没发出去的事不该留痕，P7-b 的 P2-2 同一条原则）。
+     */
+    const slot = reserveTurn(mentionedAgentId, sessionId);
+    if (slot === undefined) {
+      const error = problem("session_running",
+        `"${mentionedAgentId}" 这一轮还没结束，消息没有发出：等它跑完再发 / 生成中按 Enter 插话（steer）/ 点停止（Esc）打断后重发`, 409);
+      return c.json(error.body, error.status);
+    }
+
+    /*
+     * 给会话命名（只在**这次新建**时）。与 `POST …/sessions/:sessionId/messages` 调的是同一个函数。
+     *
+     * 为什么必须有：新会话没有标题时，会话列表里显示的是空白/占位，用户看到"房间里 @ 了一个人，
+     * 列表里多出一条没名字的会话"。`nameSessionFromFirstMessage` 是同步写内存的，
+     * 所以在 202 返回之前标题就生效（backend 2.16）。
+     */
+    if (via === "new") nameSessionFromFirstMessage(mentionedAgentId, sessionId, text);
+
+    const turn = runTurn(mentionedAgentId, sessionId, text, { reserved: slot });
+    void turn.then((result) => {
+      if (result.ok) return;
+      slot.release();
+      void log.error("http", "room-messages", "占位成功但 runTurn 回报 busy", { details: { agentId: mentionedAgentId, sessionId } });
+    }).catch((error: unknown) => {
+      void log.error("http", "room-messages", "runTurn 抛出未捕获错误", {
+        details: { agentId: mentionedAgentId, sessionId, message: error instanceof Error ? error.message : String(error) },
+      });
+    });
+
+    // ⑦ 记房间消息（带 mention；含落点，用户能看见发到哪条）
+    const written = await appendRoomMessage({
+      projectId, roomId,
+      authorKind: "user",
+      authorId: (await readProfile(resolveHome())).id ?? "user",
+      body: text,
+      mention: { agentId: mentionedAgentId, sessionId, via },
+    });
+    if (!written.ok) {
+      // 消息已经投递出去了 —— 房间记账失败**不能**把这一轮说成失败（api 2.3 同一条道理）
+      void log.warn("http", "room-messages", "消息已投递但房间记账失败", {
+        details: { roomId, agentId: mentionedAgentId, sessionId, code: written.code, message: written.message },
+      });
+      return c.json({ accepted: true, messageId: null, mention: { agentId: mentionedAgentId, sessionId, via, turnId: slot.turnId }, recorded: false }, 202);
+    }
+
+    /*
+     * ⑧ 把这条新会话关联进房间（若是这次新建的）。
+     *
+     * 复用 `attachSession`（P7-a 实现、P7-b 已在 ask/send 上用过同一处）。
+     * 只对 `via === "new"` 生效：复用的那条可能属于别的上下文，不该因为这次 @ 就搬进房间
+     * （与 P7-b 的 T-F2b 同一条边界）。失败只 warn —— 对话已经发出去了。
+     */
+    if (via === "new") {
+      const attached = await attachSession(projectId, roomId, {
+        agentId: mentionedAgentId, sessionId, via: "manual", addedBy: agent.id ?? "user",
+      }).catch((error: unknown) => ({ ok: false as const, code: "invalid_request" as const, message: error instanceof Error ? error.message : String(error) }));
+      if (!attached.ok) {
+        void log.warn("http", "room-messages", "会话关联进房间失败（不阻断）", {
+          details: { roomId, agentId: mentionedAgentId, sessionId, code: attached.code },
+        });
+      }
+    }
+
+    return c.json({
+      accepted: true,
+      messageId: written.message.id,
+      mention: { agentId: mentionedAgentId, sessionId, via, turnId: slot.turnId },
+    }, 202);
+  });
+}

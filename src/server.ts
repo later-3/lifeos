@@ -149,9 +149,8 @@ async function readModelsProviders(): Promise<Record<string, string[]>> {
 }
 const agentConfigPath = (id: string) => join(agentsRoot(), id, "projects", "workspace", "config.json");
 
-function problem(code: string, message: string, status: 400 | 403 | 404 | 409 | 413 | 422 | 503) {
-  return { body: { error: { code, message } }, status } as const;
-}
+import { problem } from "./problem.ts";
+import { registerRoomRoutes } from "./room-routes.ts";
 
 /** 某 project 的会话目录：结构即事实（`agents/<id>/projects/<pid>/sessions/`，协议 §12.1）。 */
 function projectSessionsDir(agentId: string, projectId: string): string {
@@ -1769,6 +1768,30 @@ app.use(async (c, next) => {
     },
   };
   app.use("/*", serveStatic(distOptions));
+  /*
+   * 房间消息（P7-c）：`/rooms/:roomId/messages` 的 GET / POST。
+   *
+   * 单独一个模块（`src/room-routes.ts`）而不是又往这个文件里堆 —— `server.ts` 已经 1700+ 行、
+   * 35+ 条路由（`specs/review/review.md` §7 的存量缺口），新功能不再加进来。
+   *
+   * ctx 只注入两件本文件已有的能力：开跑的闸（draining）与建会话的 cwd 推导 ——
+   * 房间模块不反向依赖 server 的状态。
+   */
+  registerRoomRoutes(app, {
+    guard: () => (isDraining()
+      ? { code: "backend_draining", message: "后端正在等待重启（开发热更新）：正在跑的回合结束后会自动重启，请稍后再发", status: 503 as const }
+      : undefined),
+    sessionCwd: async (agentId, projectId) => {
+      if (projectId === "workspace") return resolveHome();
+      const manifest = await readProjectManifest(agentId, projectId);
+      if (manifest?.path !== undefined) return manifest.path;
+      // 没绑到该 project（房间的成员可能还没绑）→ 交给 ensurePeerProject 之前的调用点报错；
+      // 这里回落家目录是**安全的**（`createSession` 会用 projectId 归到正确的 sessions 目录，
+      // cwd 只决定「工具在哪个目录跑」，而绑不上的情况已经在调用点被拦住了）。
+      return resolveHome();
+    },
+  });
+
   // 页面回退只给**看起来不是文件**的路径（前端状态全在 query 里，没有路径路由）。
   app.get("/*", async (c, next) => {
     if (looksLikeFile(c.req.path)) return next();

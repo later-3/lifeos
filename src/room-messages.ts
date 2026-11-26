@@ -1,0 +1,185 @@
+// 房间消息（Room messages）：房间里"人说的话"（Task 0034 · P7-c）。
+//
+// ## 与 session 的分工（这是本模块最重要的一条边界）
+//
+// ```
+// 用户在房间 @X 发一条
+//   ├─ 写一条房间消息（authorKind=user, mention={agentId, sessionId, via}）
+//   └─ 投递到 X 的会话（由路由层做）
+//
+// X 回复
+//   └─ 只在**它自己的会话**里（不进房间消息）
+// ```
+//
+// **Agent 的回复不写进这里。** 理由：同一内容存两处 → 必然出现"会话里改了、房间还是旧的"。
+// 房间视图（P7-d）靠 `room.sessions[]` + 各会话的消息时间**合并**出来，不复制内容。
+//
+// 所以 `08-房间模型.md` §1 那句「room 不产生任何消息」需要打一个补丁并标注：
+// 它说的是**对话**都在 session 里；而 R6「不 @ 只说话」这条场景本身需要一个地方存，
+// 且它不属于任何会话 —— 那一条落在这里。
+//
+// ## 为什么 jsonl 而不是塞进 room.json
+//
+// `room.json` 是**每次成员变更都整份读写**的（`persistRoom`）。把持续增长的消息放进去，
+// 成员操作会随消息数越来越慢。这里只追加，与 `log.md` 同一手法。
+//
+// ## 为什么按房间串行
+//
+// 同 P7-a 的 `serializeRoom`：本文件与 `room.json` 的写入是两处，但它们属于同一个"房间"这个对象，
+// 共用一个 chain 才不会出现"消息写完了、成员改的是旧快照"。reviewer 0005 在 P7-b r3 点过这条纪律。
+import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { resolveHome } from "./home.ts";
+import { log } from "./logging.ts";
+import { isSafeSegment } from "./room.ts";
+
+/** 一条房间消息。 */
+export type RoomMessage = {
+  id: string;
+  at: string;
+  authorKind: "user" | "agent";
+  authorId: string;
+  body: string;
+  /**
+   * 这条消息 @ 了谁、落到了哪条会话。**不 @ 时整个字段缺席**（不是 `null`）。
+   *
+   * 用"缺席"而不是 `null`：与 `ToolCallBlock.running` / `deferred` 同一手法 —— 字段存在即事实。
+   */
+  mention?: {
+    agentId: string;
+    sessionId: string;
+    /** `reuse` = 复用了已有会话；`new` = 这次新建的。 */
+    via: "reuse" | "new";
+  };
+};
+
+export type RoomMessageErrorCode = "room_not_found" | "invalid_request";
+export type RoomMessageError = { ok: false; code: RoomMessageErrorCode; message: string };
+
+const MESSAGE_ID_CHARS = 10;
+const ZBASE32 = "ybndrfg8ejkmcpqxot1uwisza345h769";
+
+/** 消息 id：不透明随机串（与 `newRoomId()` 同一手法，不把内容编码进 id）。 */
+export function newMessageId(): string {
+  const bytes = randomBytes(MESSAGE_ID_CHARS);
+  let out = "m-";
+  for (const byte of bytes) out += ZBASE32[byte % ZBASE32.length];
+  return out;
+}
+
+const roomDirOf = (projectId: string, roomId: string): string =>
+  join(resolveHome(), "projects", projectId, "rooms", roomId);
+const messagesFileOf = (projectId: string, roomId: string): string =>
+  join(roomDirOf(projectId, roomId), "messages.jsonl");
+
+/**
+ * 追加一条房间消息。
+ *
+ * 调用方（路由层）负责：房间存在性、mention 是否成员、投递到会话。
+ * 这里只做**存储**与**形状校验** —— 一个模块一件事（backend 2.6 的反面：不要把业务判定塞进存储层）。
+ */
+export async function appendRoomMessage(input: {
+  projectId: string;
+  roomId: string;
+  authorKind: RoomMessage["authorKind"];
+  authorId: string;
+  body: string;
+  mention?: RoomMessage["mention"];
+}): Promise<{ ok: true; message: RoomMessage } | RoomMessageError> {
+  const projectId = input.projectId.trim();
+  const roomId = input.roomId.trim();
+  // 与 `room.ts` 同一个白名单：这两个参数都来自模型/用户，直接拼路径就能读到别的 project
+  if (!isSafeSegment(projectId)) return { ok: false, code: "invalid_request", message: `projectId "${projectId}" 不是合法的 id` };
+  if (!isSafeSegment(roomId)) return { ok: false, code: "invalid_request", message: `roomId "${roomId}" 不是合法的 id` };
+  const body = input.body.trim();
+  if (body === "") return { ok: false, code: "invalid_request", message: "消息正文不能为空" };
+  const authorId = input.authorId.trim();
+  if (authorId === "") return { ok: false, code: "invalid_request", message: "消息作者不能为空" };
+
+  const message: RoomMessage = {
+    id: newMessageId(),
+    at: new Date().toISOString(),
+    authorKind: input.authorKind,
+    authorId,
+    body,
+    ...(input.mention !== undefined ? { mention: input.mention } : {}),
+  };
+
+  const dir = roomDirOf(projectId, roomId);
+  try {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await appendFile(messagesFileOf(projectId, roomId), `${JSON.stringify(message)}\n`, { mode: 0o600 });
+  } catch (error: unknown) {
+    const detail = error instanceof Error ? error.message : String(error);
+    void log.error("room", "appendRoomMessage", "房间消息写入失败", { details: { projectId, roomId, message: detail } });
+    return { ok: false, code: "room_not_found", message: `房间 "${roomId}" 的消息写不进去：${detail}` };
+  }
+  return { ok: true, message };
+}
+
+/**
+ * 读房间消息（按写入顺序 = 时间顺序）。
+ *
+ * 坏行**跳过而不报错**：一行写坏了不该让整个房间打不开。
+ * 这与 `readRoom`（坏就整份 undefined）不同，因为这里的单位是"一条"，坏一条丢一条是正确粒度。
+ */
+export async function readRoomMessages(input: {
+  projectId: string;
+  roomId: string;
+  limit?: number;
+}): Promise<RoomMessage[]> {
+  const projectId = input.projectId.trim();
+  const roomId = input.roomId.trim();
+  if (!isSafeSegment(projectId) || !isSafeSegment(roomId)) return [];
+
+  const text = await readFile(messagesFileOf(projectId, roomId), "utf8").catch(() => undefined);
+  if (text === undefined) return [];
+
+  const out: RoomMessage[] = [];
+  for (const line of text.split("\n")) {
+    if (line.trim() === "") continue;
+    const parsed = parseMessage(line);
+    if (parsed !== undefined) out.push(parsed);
+  }
+  // `limit` 取**最后** N 条（最近的消息），与聊天的直觉一致
+  if (input.limit !== undefined && input.limit > 0 && out.length > input.limit) return out.slice(-input.limit);
+  return out;
+}
+
+/** 解析一行；形状不对返回 undefined（跳过）。 */
+function parseMessage(line: string): RoomMessage | undefined {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const item = raw as Record<string, unknown>;
+  if (typeof item.id !== "string" || item.id === "") return undefined;
+  if (typeof item.at !== "string" || item.at === "") return undefined;
+  if (item.authorKind !== "user" && item.authorKind !== "agent") return undefined;
+  if (typeof item.authorId !== "string" || item.authorId === "") return undefined;
+  if (typeof item.body !== "string") return undefined;
+
+  let mention: RoomMessage["mention"];
+  if (item.mention !== undefined) {
+    const rawMention = item.mention as Record<string, unknown> | null;
+    if (typeof rawMention !== "object" || rawMention === null) return undefined;
+    const { agentId, sessionId, via } = rawMention;
+    if (typeof agentId !== "string" || agentId === "") return undefined;
+    if (typeof sessionId !== "string" || sessionId === "") return undefined;
+    if (via !== "reuse" && via !== "new") return undefined;
+    mention = { agentId, sessionId, via };
+  }
+
+  return {
+    id: item.id,
+    at: item.at,
+    authorKind: item.authorKind,
+    authorId: item.authorId,
+    body: item.body,
+    ...(mention !== undefined ? { mention } : {}),
+  };
+}
