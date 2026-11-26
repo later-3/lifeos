@@ -27,20 +27,32 @@ export type MentionError = { ok: false; code: "room_not_found" | "invalid_reques
 /**
  * 给定房间 + 要 @ 的 Agent，决定这条消息落到哪条会话（**C1：自动选**）。
  *
- * ## 选择规则（只有一条，明确写出来）
+ * ## 选择规则（两条，按优先级）
  *
- * 1. 取该 Agent 在该 project 下**最近活跃**的一条会话（`sessionRowsOf` 已按 `lastActivityAt` 降序，
- *    就是会话列表用的那个函数 —— `specs/code/api/api.md` 2.7：同一个对象只有一个形状、一处实现）；
- * 2. 一条都没有 → `sessionId: ""` + `via: "new"`，由路由层建会话。
+ * 1. **优先 `peer === null` 的会话**（用户↔X 那条），其中取最近活跃的；
+ * 2. 没有用户↔X 的会话时，**退而取任意最近活跃的一条**（可能是 A↔X 的 peer 会话）；
+ * 3. 一条都没有 → `sessionId: ""` + `via: "new"`，由路由层建会话。
  *    **给空串而不是 undefined**：调用方必须显式处理"要建"这条分支，
  *    不能被 `undefined` 静默当成"没找到就跳过"。
  *
- * ## 为什么复用判据是"最近活跃"，而不是"只挑没有 peer 标记的会话"
+ * `sessionRowsOf` 已按 `lastActivityAt` 降序，就是会话列表用的那个函数
+ * （`specs/code/api/api.md` 2.7：同一个对象只有一个形状、一处实现）。
  *
- * 目录结构里，用户↔X 与 A↔X 用的是**同一类会话文件**（只有 `peerMarkerOf` 能区分）。
- * 只挑"没有 peer 标记的"会漏掉一类：用户在 1:1 里接过 Agent 发起的对话继续聊。
- * 所以判据取"最近活跃"这一条物理事实，不做语义推断 —— 选错时用户在房间消息上能看见落点
- * （`mention.sessionId`），这是**可恢复**的。
+ * ## 为什么第 1 条要优先"没有 peer 标记的"（reviewer 0005 · P7-c 的 P2-2）
+ *
+ * 上一版只取"最近活跃"，于是实测出现过：code 名下最近活跃的是 **arch↔code 的 peer 会话** →
+ * 用户 @code 的话**落进了 arch↔code 的对话**，而不是用户↔code 那条。
+ *
+ * 上一版注释的论据是「只有 `peerMarkerOf` 能区分」——**前半句对，后半句不准确**：
+ * `sessionRowsOf` 返回的 row 里**已经有 `peer: RowPeer | null`**（`session-rows.ts:53`），
+ * 不用去扫会话文件。
+ *
+ * ## 为什么会保留第 2 条（退化分支）
+ *
+ * 与 Agent 的会话可能**只有 peer 会话**（例如它从没被用户单独 @ 过，只在 A↔X 里出现过）。
+ * 那时"没有候选"比"复用一条可能不完全对口的会话"更糟 —— 后者至少能送达，且用户在房间消息上
+ * 能看见 `mention.sessionId` 这个落点。**这条退化是有意的，代价是"落错上下文"**；
+ * 判据是"用户发起的动作要送达"，不是"必须挑到语义最对口的那条"。
  *
  * ## 不 @ 时**不调用**本函数
  *
@@ -53,11 +65,33 @@ export async function resolveMentionTarget(input: {
   const agentId = input.agentId.trim();
   if (agentId === "") return { ok: false, code: "invalid_request", message: "agentId 不能为空" };
 
+  /*
+   * **自己判成员，不靠调用方先判**（reviewer 0005 · P7-c 的 P2-3）。
+   *
+   * 现在唯一的调用方（`room-routes.ts`）确实在它之前就判过成员，于是这一道看起来是重复的。
+   * 但那个判定的位置在**调用方**里，第二个调用方（P7-e 的"指定 session 发送"、
+   * P7-f 的多路同屏）就会照抄"先判再调"而漏掉一次 —— 而漏掉的后果是**给非成员发消息**。
+   * 判据放回函数内部，调用方就不可能绕过（`api.md` 2.7：同一个判定只有一处实现）。
+   */
+  if (!input.room.members.some((member) => member.agentId === agentId)) {
+    return {
+      ok: false,
+      code: "invalid_request",
+      message: `Agent "${agentId}" 不是房间 "${input.room.id}" 的成员（成员：${input.room.members.map((m) => m.agentId).join(" / ")}）`,
+    };
+  }
+
   const rows = await sessionRowsOf(agentId, input.room.projectId);
   // `sessionRowsOf` 已按 `lastActivityAt` 降序（`session-rows.ts` 末尾的 sort）
-  const newest = rows[0];
-  if (newest === undefined) return { ok: true, target: { agentId, sessionId: "", via: "new" } };
-  return { ok: true, target: { agentId, sessionId: newest.sessionId, via: "reuse" } };
+  if (rows.length === 0) return { ok: true, target: { agentId, sessionId: "", via: "new" } };
+  /*
+   * 优先用户↔X 的会话（`peer === null`），其次才退化到任意最近活跃的那条。
+   * 两行都要能单独证伪：去掉前半句 → U-M3 红（落进 peer 会话）；
+   * 去掉 `?? rows[0]` → 只有 peer 会话时变成"新建"（U-M4 红）。
+   */
+  const candidate = rows.find((row) => row.peer === null) ?? rows[0];
+  if (candidate === undefined) return { ok: true, target: { agentId, sessionId: "", via: "new" } };
+  return { ok: true, target: { agentId, sessionId: candidate.sessionId, via: "reuse" } };
 }
 
 /**
@@ -73,7 +107,14 @@ export async function resolveMentionTarget(input: {
  *   语义上更靠近他刚写完的那个名字；而且这一层不做多 @ 解析（P7-f 的多路同屏才需要）。
  */
 export function parseMention(body: string, memberIds: readonly string[]): string | undefined {
-  const hits = [...body.matchAll(/@([A-Za-z0-9][A-Za-z0-9._-]*)/g)];
+  /*
+   * token 里**不含点**（reviewer 0005 · P7-c 的 P2-1）：真实 agentId 的形态是
+   * `^[a-z0-9][a-z0-9-]{0,63}$`（`segments.ts:31` 的 `URL_ID`），没有点。
+   * 而上一版把 `.` 也算进 token，于是「@code. 你看一下」（句号收尾）**不唤醒** ——
+   * 实测 `@code，` / `@code!` / `@code(` 都正常，只有 `.` 这一种被吃掉。
+   * 那是**用户在正常打字**时的常见写法，不该因为标点丢掉一次 @。
+   */
+  const hits = [...body.matchAll(/@([A-Za-z0-9][A-Za-z0-9_-]*)/g)];
   for (let i = hits.length - 1; i >= 0; i -= 1) {
     const candidate = hits[i]?.[1];
     if (candidate !== undefined && memberIds.includes(candidate)) return candidate;

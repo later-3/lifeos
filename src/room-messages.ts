@@ -23,10 +23,19 @@
 // `room.json` 是**每次成员变更都整份读写**的（`persistRoom`）。把持续增长的消息放进去，
 // 成员操作会随消息数越来越慢。这里只追加，与 `log.md` 同一手法。
 //
-// ## 为什么按房间串行
+// ## 为什么这里**不需要**串行（上一版这段注释是错的，reviewer 0005 · P7-c 的 P1-3）
 //
-// 同 P7-a 的 `serializeRoom`：本文件与 `room.json` 的写入是两处，但它们属于同一个"房间"这个对象，
-// 共用一个 chain 才不会出现"消息写完了、成员改的是旧快照"。reviewer 0005 在 P7-b r3 点过这条纪律。
+// 上一版写的是"同 P7-a 的 `serializeRoom`，共用一个 chain 才安全"，但：
+// ① `grep serializeRoom src/room-messages.ts` = 0 命中 —— 那段承诺**从未兑现**；
+// ② 更要紧的是，**它声称要防的风险在这里不存在**：
+//    - `room.json` 走 `writeTextAtomic`（整份写临时文件再 rename 到 `room.json`）；
+//    - `messages.jsonl` 走 `appendFile`（O_APPEND 单行追加）；
+//    - 两者是**不同文件**，本来就不会互相覆盖。
+//    `serializeRoom` 保护的是"`room.json` 的 read-modify-write"，而本文件不读改写 `room.json`。
+//
+// 所以这里保持"只有 appendFile"，把注释改成事实。**要加串行时先问"要防哪个竞态"**：
+// 本项目实测过的竞态只有三类（读改写丢更新、固定 tmp 名互抢、同 key 覆盖），
+// 本文件三类都不占。
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";

@@ -15,6 +15,15 @@
 // 投递**复用**既有那段判定（`reserveTurn` + `runTurn`），不另写一条 —— backend 2.6：
 // 业务动作只在共享模块。本模块只回答"发到哪"，"怎么发"的两行与
 // `POST …/sessions/:sessionId/messages` 完全同一套语义（含 409 的三种出口）。
+//
+// ## 已知待收敛点：11 处 `problem(…) + c.json(…)`（reviewer 0005 · P7-c 的 P2-4）
+//
+// 本文件每条失败路径都是同一形状：`const error = problem(…)` 再 `return c.json(error.body, error.status)`。
+// 那是 `specs/code/api/api.md` 2.7（同一个形状一处实现）的**待收敛点** —— 应该抽一个
+// `fail(c, code, message, status)` 让每个调用点只写一行。**本轮没做**，理由是它属于全仓收敛
+// （`server.ts` 里同族更多），夹在这个阶段会让 diff 混进与本阶段无关的重构。
+//
+// 已登记 `todo/todo.md`。**改这个文件时不要再复制第 12 处**：优先把 `fail()` 抽出来。
 import type { Hono } from "hono";
 import { readAgent } from "./agents.ts";
 import { createSession, nameSessionFromFirstMessage, reserveTurn, runTurn } from "./agent-host.ts";
@@ -223,21 +232,34 @@ export function registerRoomRoutes(app: Hono, ctx: RoomRoutesContext): void {
     }
 
     /*
-     * ⑧ 把这条新会话关联进房间（若是这次新建的）。
+     * ⑧ 把这条会话关联进房间 —— **新建与复用都要**（reviewer 0005 · P7-c 的 P1-2）。
      *
-     * 复用 `attachSession`（P7-a 实现、P7-b 已在 ask/send 上用过同一处）。
-     * 只对 `via === "new"` 生效：复用的那条可能属于别的上下文，不该因为这次 @ 就搬进房间
-     * （与 P7-b 的 T-F2b 同一条边界）。失败只 warn —— 对话已经发出去了。
+     * 上一版只对 `via === "new"` 生效，理由是"复用的那条可能属于别的上下文，不该因为这次 @
+     * 就搬进房间（与 P7-b 的 T-F2b 同一条边界）"。**那个类比是错的** ——
+     * 两条边界的主体不同：
+     *
+     * | 动作 | 谁决定的 | 该不该进房间 |
+     * |---|---|---|
+     * | `ask`/`send` 复用一条会话 | **Agent 自己**（复用是它的内部优化） | 不自动（否则 Agent 顺手把旧会话全收编） |
+     * | 用户在房间里 `@X` | **用户**明确做的 | **要**（否则他刚说的那句话的回复**回不到房间**） |
+     *
+     * 判据是"**谁发起的、他期望看到什么**"，不是"复用 vs 新建"。
+     * 实测代价（reviewer 的探针）：复用一条不在房间里的会话 → `room.sessions` 不变 →
+     * P7-d 按 `room.sessions` 合并时间线时，**X 的回复不会出现在房间里**。
+     *
+     * 另外这一条**不会**发生"搬进房间"那种改写：`attachSession` 只往 `room.json` 的 `sessions[]`
+     * 加一条 `via: "manual"` 记录，**那条会话文件本身一个字都不动**（P7-a 的硬约束）。
+     *
+     * `via` 记 `manual` 而不是 `ask`/`send`：它是"被 @ 带进来的"，不是工具发起的。
+     * 失败只 warn —— 对话已经发出去了（api 2.3：元数据失败 ≠ 主操作失败）。
      */
-    if (via === "new") {
-      const attached = await attachSession(projectId, roomId, {
-        agentId: mentionedAgentId, sessionId, via: "manual", addedBy: agent.id ?? "user",
-      }).catch((error: unknown) => ({ ok: false as const, code: "invalid_request" as const, message: error instanceof Error ? error.message : String(error) }));
-      if (!attached.ok) {
-        void log.warn("http", "room-messages", "会话关联进房间失败（不阻断）", {
-          details: { roomId, agentId: mentionedAgentId, sessionId, code: attached.code },
-        });
-      }
+    const attached = await attachSession(projectId, roomId, {
+      agentId: mentionedAgentId, sessionId, via: "manual", addedBy: agent.id ?? "user",
+    }).catch((error: unknown) => ({ ok: false as const, code: "invalid_request" as const, message: error instanceof Error ? error.message : String(error) }));
+    if (!attached.ok) {
+      void log.warn("http", "room-messages", "会话关联进房间失败（不阻断）", {
+        details: { roomId, agentId: mentionedAgentId, sessionId, code: attached.code },
+      });
     }
 
     return c.json({

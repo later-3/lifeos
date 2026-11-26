@@ -20,9 +20,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installHome } from "../src/home.ts";
 import { createAgent } from "../src/agents.ts";
-import { createSession, getSession, sessionBusyOf } from "../src/agent-host.ts";
+import { createSession, getSession, nameSessionFromFirstMessage, sessionBusyOf } from "../src/agent-host.ts";
 import { createRoom, readRoom } from "../src/room.ts";
 import { readRoomMessages } from "../src/room-messages.ts";
+import { sessionRowsOf } from "../src/session-rows.ts";
 import { startOn } from "./server-harness.mjs";
 
 /**
@@ -372,5 +373,168 @@ test("T-M13 GET：按 limit 取最后 N 条", async () => {
     assert.equal(all.items.length, 5);
     const tail = await (await fetch(`${base}/api/agents/peer-a/projects/${room.projectId}/rooms/${room.id}/messages?limit=2`)).json();
     assert.deepEqual(tail.items.map((item) => item.body), ["第 3 条", "第 4 条"], "limit 取的是**最后** N 条");
+  } finally { await cleanup(); }
+});
+
+/* ══════════════════ P7-c 检视 r1 补的四条（reviewer 0005） ══════════════════ */
+
+/**
+ * 让一条会话**出现在 `sessionRowsOf` 里**（"用户已经有会话"的真实样子）。
+ *
+ * 两件事都得做，缺一样它就不在候选集里（实测，见 `evidence/p7c/dbg-m14.mjs`）：
+ * ① **起名**：`pendingSessions` 会跳过没名字的待落盘会话（草稿不进列表）；
+ * ② **追加一条消息**：Pi 要等第一条 user/assistant 才落盘，而 `scanSessionFile` 要求文件里
+ *    有 `type:"session"` 头 —— 只有 `lifeos_peer` 标记的裸文件**没有头**，会被整份跳过。
+ *
+ * 这两步是夹具在复刻真实路径，不是被测逻辑的一部分。
+ */
+const makeVisibleSession = async (home, agentId, sessionId, text) => {
+  nameSessionFromFirstMessage(agentId, sessionId, text);
+  const state = await getSession(agentId, sessionId, home);
+  assert.ok(state !== undefined, "前置：能拿到会话实例");
+  state.session.sessionManager.appendMessage({
+    role: "user", content: [{ type: "text", text }], timestamp: Date.now(),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+};
+
+test("T-M14【P1-2】@ 复用一条**不在房间里**的会话 → 也要把它关联进房间（否则回复回不到房间）", async () => {
+  /*
+   * 抓什么缺陷（reviewer 0005 · P7-c 的 P1-2）：
+   * 上一版只对 `via === "new"` 做 `attachSession`，理由是"复用的那条可能属于别的上下文、
+   * 不该因为这次 @ 就搬进房间（与 P7-b 的 T-F2b 同一条边界）"。
+   * **那个类比是错的**：两条边界的主体不同 ——
+   *
+   * | 动作 | 谁决定的 | 该不该进房间 |
+   * |---|---|---|
+   * | `ask`/`send` 复用 | Agent 自己（内部优化） | 不自动 |
+   * | 用户在房间 `@X` | 用户明确做的 | **要**（否则他刚说的那句话的回复回不到房间） |
+   *
+   * 实测代价：复用一条不在房间里的会话 → `room.sessions` 不变 → P7-d 按 `room.sessions` 合并
+   * 时间线时，X 的回复**不会**出现在房间里。
+   *
+   * 活性：把 `attachSession` 那段改回 `if (via === "new") { … }` → 本条红。
+   */
+  const { home, base, room, cleanup, releaseAll } = await setup();
+  try {
+    // 在房间**之外**建一条 peer-b 的会话（模拟"它之前跟用户聊过，但没进过这个房间"）
+    const outside = await createSession("peer-b", process.cwd(), "workspace");
+    await makeVisibleSession(home, "peer-b", outside, "之前跟用户聊过");
+    const before = await readRoom(room.projectId, room.id);
+    assert.equal(before.sessions.some((s) => s.sessionId === outside), false,
+      "前置：这条会话确实**不在**房间里（否则这条用例测不到 attach 那一步）");
+
+    const body = await (await postRoomMessage(base, room, { text: "@peer-b 你也在" })).json();
+    assert.equal(body.mention.sessionId, outside, "前置：应当复用到那条房间外的会话");
+    assert.equal(body.mention.via, "reuse", "前置：这条走的是复用分支");
+
+    const after = await readRoom(room.projectId, room.id);
+    const hit = after.sessions.find((s) => s.sessionId === outside);
+    assert.ok(hit !== undefined,
+      `复用之后必须把它关联进房间（实测 room.sessions=${after.sessions.map((s) => s.sessionId.slice(0, 8)).join(",")}）`
+      + " —— 否则 P7-d 按 room.sessions 合并时间线时看不到这条回复");
+    assert.equal(hit.via, "manual", "via 记 manual：它是被 @ 带进来的，不是工具发起的");
+    assert.equal(hit.agentId, "peer-b", "owner 仍是 peer-b");
+    releaseAll();
+  } finally { await cleanup(); }
+});
+
+test("T-M15【P2-2】@X 优先落到用户↔X 的会话，不落到 A↔X 的 peer 会话", async () => {
+  /*
+   * 抓什么缺陷（reviewer 0005 · P7-c 的 P2-2）：
+   * 上一版只取"最近活跃那条"。实测出现过：code 名下最近活跃的是 **arch↔code 的 peer 会话** →
+   * 用户 @code 的话**落进了 arch↔code 的对话**，而不是用户↔code 那条。
+   *
+   * 而"能区分"这件事代码里早就有了：`sessionRowsOf` 返回的 row 里有 `peer: RowPeer | null`
+   * （`session-rows.ts:53`），不用去扫会话文件。
+   *
+   * 活性：去掉 `rows.find((row) => row.peer === null)` 那半句 → 本条红（落到 peer 会话）。
+   */
+  const { home, base, room, cleanup, releaseAll } = await setup();
+  try {
+    const { peerConversation } = await import("../src/peer.ts");
+
+    // ① 用户↔peer-b（较老）
+    const userSide = await createSession("peer-b", process.cwd(), "workspace");
+    await makeVisibleSession(home, "peer-b", userSide, "用户与 peer-b 的旧对话");
+    // ② peer-a↔peer-b（较新 —— 让它的 lastActivityAt 更大，成为"最近活跃那条"）
+    const peerCall = await peerConversation("peer-a", "peer-b", "workspace", home, { newSession: true });
+    assert.equal(peerCall.ok, true, "前置：peer 会话要能建出来");
+    await makeVisibleSession(home, "peer-b", peerCall.conversation.sessionId, "arch 与 code 的旧对话");
+
+    // 前置自检：此刻"最近活跃那条"确实是一条 peer 会话，否则这条用例测不到优先级
+    const rows = await sessionRowsOf("peer-b", "workspace");
+    assert.equal(rows[0]?.peer?.id, "peer-a",
+      "前置：最近活跃那条应当是有 peer 标记的（没有这条前置，本条会因为'本来就选对'而假绿）");
+
+    const body = await (await postRoomMessage(base, room, { text: "@peer-b 你看看" })).json();
+    assert.equal(body.mention.sessionId, userSide,
+      `必须落到用户↔peer-b 那条（实测落到 ${String(body.mention.sessionId).slice(0, 8)}，`
+      + `userSide=${userSide.slice(0, 8)} / peer=${peerCall.conversation.sessionId.slice(0, 8)}）`);
+    releaseAll();
+  } finally { await cleanup(); }
+});
+
+test("T-M16【P2-2 退化分支】只有 A↔X 的会话时，@X 复用那条（不强行新建）", async () => {
+  /*
+   * reviewer 明确说"退化分支我不反对，但要写明"。这条把那段退化**钉成契约**：
+   * 与 peer-b 的会话**只剩** peer 会话时，@ 它仍然复用（送达优先），
+   * 而不是因为"挑不到用户↔X 的"就新建一条 —— 后者会让同一个 Agent 在房间里出现两条互不相干的会话。
+   *
+   * 活性：把 `?? rows[0]` 去掉（只保留 `find(peer === null)`）→ 本条红（via 变成 new）。
+   */
+  const { home, base, room, cleanup, releaseAll } = await setup();
+  try {
+    const { peerConversation } = await import("../src/peer.ts");
+    const peerCall = await peerConversation("peer-a", "peer-b", "workspace", home, { newSession: true });
+    assert.equal(peerCall.ok, true);
+    await makeVisibleSession(home, "peer-b", peerCall.conversation.sessionId, "只有这条 peer 会话");
+
+    const body = await (await postRoomMessage(base, room, { text: "@peer-b 在吗" })).json();
+    assert.equal(body.mention.via, "reuse", "只有 peer 会话时也该复用（送达优先），不强行新建");
+    assert.equal(body.mention.sessionId, peerCall.conversation.sessionId);
+    releaseAll();
+  } finally { await cleanup(); }
+});
+
+test("T-M17【P2-1】`@peer-b.`（句号收尾）也要唤醒 —— token 不含点", async () => {
+  /*
+   * 抓什么（reviewer 0005 · P7-c 的 P2-1）：真实 agentId 的形态是 `^[a-z0-9][a-z0-9-]{0,63}$`
+   * （`segments.ts:31`），**没有点**。而上一版把 `.` 也算进 token，于是「@code. 你看一下」
+   * 这种句号收尾**不唤醒**（实测 `@code，` / `@code!` / `@code(` 都正常，只有 `.` 被吃掉）。
+   * 那是用户在正常打字时的常见写法。
+   *
+   * 活性：把 token 正则改回 `[A-Za-z0-9._-]*` → 本条红。
+   */
+  const { base, room, cleanup, releaseAll } = await setup();
+  try {
+    const body = await (await postRoomMessage(base, room, { text: "@peer-b. 你看一下" })).json();
+    assert.equal(body.mention?.agentId, "peer-b", "句号收尾的 @ 也要认（实测上一版它是普通文本）");
+    releaseAll();
+  } finally { await cleanup(); }
+});
+
+test("T-M18【P2-3】`resolveMentionTarget` 自己判成员（不靠调用方先判）", async () => {
+  /*
+   * 抓什么（reviewer 0005 · P7-c 的 P2-3）：
+   * 上一版把"是不是成员"的判定放在**调用方**（`room-routes.ts`）里，函数自己不看。
+   * 现在唯一调用方确实先判过，于是这道看起来重复；但第二个调用方（P7-e 的"指定 session 发送"、
+   * P7-f 的多路同屏）会照抄"先判再调"而漏掉一次，后果是**给非成员发消息**。
+   *
+   * 这条**直接调函数**，不过 HTTP —— 它测的是"函数自己会不会拒绝"，
+   * 走接口的话只能测到调用方那道闸（那是另一条，T-M12）。
+   *
+   * 活性：把函数里那段成员判定删掉 → 本条红（返回 ok:true 并给出一条 session 或 new）。
+   */
+  const { room, cleanup } = await setup();
+  try {
+    const { resolveMentionTarget } = await import("../src/room-mention.ts");
+    const outsider = await resolveMentionTarget({ room, agentId: "peer-zzz" });
+    assert.equal(outsider.ok, false, "非成员必须被函数自己拒绝（不能返回一个可用的 target）");
+    assert.equal(outsider.code, "invalid_request");
+
+    // 反面对照：真成员要能通过（否则上面那条会因为"谁都拒绝"而假绿）
+    const insider = await resolveMentionTarget({ room, agentId: "peer-b" });
+    assert.equal(insider.ok, true, "成员必须能通过：本条断言不能变成'函数拒绝一切'");
   } finally { await cleanup(); }
 });
