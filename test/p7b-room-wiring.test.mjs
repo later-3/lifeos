@@ -371,19 +371,19 @@ test("T-F2i 早退分支（目标正在跑）不许留下房间条目 —— **�
  * （`created=false` 不加条目），跟"何时可见"无关。名字与内容不符比没写更糟：
  * 后来的人会以为 P1-N1 有行为断言覆盖，而实际上只有 T-F2k 的源码结构断言。
  *
- * ## 为什么 P1-N1 造不出行为断言（reviewer 试了四种，我核了代码，结论一致）
+ * ## P1-N1 的正面覆盖见 T-F2m（行为）+ T-F2k（结构）
  *
- * 要证明"运行期间可见"必须同时满足：
- *  - `created=true`（只有新建才写房间）→ 必须是 `peerConversation` 内部新建的那条；
- *  - 那条会话的 `prompt` 要能被换成"永不 resolve"，才会真的挂着跑。
+ * **这里原先写的是"已知覆盖缺口：造不出行为断言"，那句在 r3 被推翻了 —— 我错了。**
  *
- * 但新建发生在 `createPeerConversation()` 内部（`src/peer.ts:269` `createSession`），
- * `runTurn` 紧接着就 `prompt` —— 两者在同一个 await 链里，测试拿不到"创建后、prompt 前"的窗口。
- * reviewer 说"新建的对端会话拿不到可用 model，`runTurn` 在 prompt 之前就 state: error"，
- * 我核了 `createHostedSession` 的路径，成立。
+ * 我当时试了四个方案都失败，共同前提都是**实例打桩**：新建发生在 `createPeerConversation()`
+ * 内部（`src/peer.ts:269`）、`runTurn` 紧接着 `prompt`，同一个 await 链拿不到"创建后、prompt 前"。
  *
- * 所以 P1-N1 的位置**只由 T-F2k（源码结构断言）锁**。这一档是**已知的覆盖缺口**，
- * 记在 `phases/P7-b` §8.3，不假装有行为证据。
+ * reviewer 指出 **`prompt` 是 `AgentSession` 的原型方法** —— 打在原型上，对之后新建的会话同样生效；
+ * 同一个动作还能把 `model` 定义成 undefined 解掉 auth 守卫（新建会话的 model 是真值，
+ * `runTurn` 会在 prompt 之前就 error）。T-F2m 就是这么写的，行为实测两版本 1 条 / 0 条。
+ *
+ * **教训**：*"我试过 N 种都不行"不等于"不可行"，只等于"我没找到"*；
+ * 写 N 种时要说清这 N 种**共同的前提**（这里 = 实例打桩），否则会把一条探索性结论写成上限。
  */
 test("T-F2j 复用已有会话（created=false）时，ask 运行期间也不写房间", async () => {
   const { sessionId, room, peerSessionId, peerState } = await setup();
@@ -485,4 +485,118 @@ test("T-F2l【P2-N1】send 的自动关联在排队/占位判定之后（失败�
   assert.ok(attachAt > firstQueueOrReserve,
     `send 的关联必须在排队/占位之后（实测 attachAt=${attachAt} / 判定点=${firstQueueOrReserve}）`
     + " —— 放在之前，`queueSessionInput` 一 throw 就是「房间已记、消息没发」");
+});
+
+/*
+ * ---------------------------------------------------------------------------
+ * T-F2m【P1-N1 的行为断言】ask 还在跑的时候，房间就该看得到这条会话
+ * ---------------------------------------------------------------------------
+ *
+ * ## 这条为什么上一轮没写成（reviewer 0005 · P7-b r3 的 P2-N3）
+ *
+ * 我上一轮写的是"行为夹具造不出来，只能结构断言"，并给了一个"已知覆盖缺口"。
+ * **那个结论是错的** —— reviewer 造出来了。错在我的四个方案**共同前提都是"实例打桩"**：
+ *
+ * - 要 `created=true` → 必须让 `peerConversation` **新建**一条会话；
+ * - 要"长时间运行" → 必须给那条会话的 `prompt` 打桩；
+ * - 但新建发生在 `peerConversation` 内部、`prompt` 紧接着调用 —— 同一个 await 链，
+ *   实例打桩永远拿不到"创建后、prompt 前"那个窗口。
+ *
+ * **`prompt` 是 `AgentSession` 的原型方法**：打在原型上，对**之后新建出来的**会话同样生效。
+ * 同一个动作还顺带解掉另一个坑 —— 新建会话的 `model` 是真值，`runTurn` 会在 auth 守卫处
+ * 立刻 error；原型上同时把 `model` 定义成 undefined 就行。
+ *
+ * ## 它的价值（相对 T-F2k 结构断言）
+ *
+ * | | T-F2m（本条） | T-F2k（结构） |
+ * |---|---|---|
+ * | 锁什么 | "运行期间房间里有这一条"这个**事实** | 关联调用与 `Promise.race` 的**先后** |
+ * | 换实现写法 | 不误红 | **会误红**（reviewer 实测：`Promise.resolve(attach…())` 位置没变但 T-F2k 红） |
+ * | 被"跑得快"掩盖 | 不会（这一轮被 gate 挂住） | 不会（不看时序） |
+ *
+ * 两条并存：行为断言是主证据，结构断言锁根因。
+ *
+ * 活性：把 `hintsPromise` 挪回 `Promise.race` 之后 → 本条红（房间里 0 条），T-F2k 也红。
+ */
+test("T-F2m【P1-N1】ask 运行期间房间里就有这条会话（行为断言）", async () => {
+  const { home, sessionId } = await setup({ room: false });
+  const { getSession } = await import("../src/agent-host.ts");
+  const { peerConversation } = await import("../src/peer.ts");
+
+  /*
+   * 先建一条会话并拿到 `AgentSession` 的**原型** —— 之后 `peerConversation` 新建的会话共享它。
+   * 这条 seed 会话本身不参与断言（它只是原型的来源）。
+   */
+  const seed = await peerConversation("peer-a", "peer-b", "workspace", home, { newSession: true });
+  assert.equal(seed.ok, true);
+  const seedState = await getSession("peer-b", seed.conversation.sessionId, home);
+  assert.ok(seedState !== undefined, "前置：能拿到会话实例（原型从它取）");
+  const proto = Object.getPrototypeOf(seedState.session);
+  const realPrompt = proto.prompt;
+  const realModel = Object.getOwnPropertyDescriptor(proto, "model");
+
+  let promptCalls = 0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  proto.prompt = async function patched(text) {
+    promptCalls += 1;
+    // 复刻 Pi 的真实副作用（`testing.md` 2.25：不模拟就等于"测了打桩、没测配对"）
+    this.sessionManager.appendMessage({
+      role: "user", content: [{ type: "text", text }], timestamp: Date.now(),
+    });
+    await gate;   // 挂住这一轮，直到测试放行
+  };
+  Object.defineProperty(proto, "model", { get() { return undefined; }, configurable: true });
+
+  try {
+    const created = await createRoom({
+      title: "p1n1 行为", projectId: "workspace", members: ["peer-b"],
+      caller: { agentId: "peer-a", sessionId },
+    });
+    assert.equal(created.ok, true, created.ok ? "" : `${created.code}: ${created.message}`);
+    const roomId = created.room.id;
+
+    const tools = createAgentTools(ctxOf(sessionId));
+    let askReturned = false;
+    const running = toolNamed(tools, "lifeos_ask").execute(
+      "call-f2m",
+      { agent: "peer-b", message: "慢慢做", newSession: true, timeoutMs: 90000 },
+      undefined,
+      undefined,
+    ).then((out) => { askReturned = true; return out; }, (error) => { askReturned = true; return { error }; });
+
+    /*
+     * 轮询到"房间里有这条对端会话"（不固定 sleep：慢机器上会假红）。
+     * 同时断言 ask 此刻**还没返回** —— 否则这条测的是"跑完就记"，正是 P1-N1 要否掉的那件事。
+     */
+    const startedAt = Date.now();
+    let seen;
+    let askedWhileRunning = true;
+    while (Date.now() - startedAt < 5000) {
+      const onDisk = await readRoom("workspace", roomId);
+      seen = onDisk.sessions.find((s) => s.agentId === "peer-b" && s.via === "ask");
+      if (seen !== undefined) break;
+      if (askReturned) { askedWhileRunning = false; break; }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+
+    // 前置（testing 2.26）：这一轮真的被挂住了（prompt 被调用过、ask 还没返回）
+    assert.equal(promptCalls, 1, "前置：对端的 prompt 真的被调用了一次（这一轮确实起了）");
+    assert.equal(askReturned, false, "前置：此刻 ask 还没返回（否则测的不是「运行期间」）");
+
+    assert.ok(seen !== undefined,
+      "ask 还挂在跑的时候，房间就该已经有这条会话"
+      + "（等到 5s 都没有 = 关联被推迟到整轮结束，就是 P1-N1）");
+    assert.equal(seen.agentId, "peer-b", "记进去的是真实 owner（P0-1 不能因这次改动回退）");
+    assert.equal(askedWhileRunning, true, "发现它时 ask 必须仍在跑");
+
+    release();
+    await running;
+  } finally {
+    // 恢复原型（同一个进程里还有别的用例）
+    proto.prompt = realPrompt;
+    if (realModel === undefined) delete proto.model;
+    else Object.defineProperty(proto, "model", realModel);
+    release();
+  }
 });
