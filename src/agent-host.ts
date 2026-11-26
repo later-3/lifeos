@@ -8,7 +8,7 @@ import { readLimits, recordObservedToFile, resolveBudget, type Budget } from "./
 import { buildPromptParts, createLifeOsImageBudgetExtension, createLifeOsPromptExtension, createLifeOsReadPathExtension, resolveModelChoice } from "./assembly.ts";
 import type { ImageAttachment } from "./image-input.ts";
 import { ensureDailyShard, ensureDefaultTask, listTasks } from "./tasks.ts";
-import { readProjectManifests } from "./projects.ts";
+import { cwdOfProject, readProjectManifests } from "./projects.ts";
 import { ensureAgentProjectLayer } from "./project-skeleton.ts";
 import { log } from "./logging.ts";
 import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
@@ -468,6 +468,23 @@ export function sessionCwd(agentId: string, sessionId: string): string | undefin
   return stateOf(agentId).sessions.get(sessionId)?.session.sessionManager.getCwd();
 }
 
+/**
+ * 这条会话的工具根（cwd）—— **唯一实现**。
+ *
+ * 判据与 `cwdOfProject()` 同一套：会话落在哪个 project 由**文件位置**决定（`projectIdOfSession`），
+ * 那个 project 的 cwd 由它自己的身份决定。
+ *
+ * 算不出来时返回 `undefined`，**不猜家目录** —— 猜错的代价是"Agent 在错的目录里读写用户文件"
+ * （reviewer 0005 · P7-c 的 P1-N1）。调用方拿到 `undefined` 时交给 Pi 读会话文件头
+ * （`SessionManager.open(path, dir, undefined)` 会用 header 的 cwd），那是"当时真的用过哪个目录"的事实。
+ */
+export async function resolveSessionCwd(agentId: string, sessionId: string): Promise<string | undefined> {
+  const pid = await projectIdOfSession(agentId, sessionId);
+  if (pid === undefined) return undefined;
+  const verdict = await cwdOfProject(agentId, pid);
+  return verdict.ok ? verdict.cwd : undefined;
+}
+
 /** 会话所属项目：由会话文件所在目录决定（`agents/<id>/projects/<pid>/sessions/*.jsonl`）—— 文件位置即事实。 */
 export async function projectIdOfSession(agentId: string, sessionId: string): Promise<string | undefined> {
   // 先看内存：**新会话还没落盘时**（Pi 要等助手回复才写文件），`findSessionFile` 找不到它，
@@ -657,7 +674,7 @@ export function activeTaskOf(manager: ReturnType<typeof SessionManager.open>): s
 /** 取会话：内存没有就从会话文件恢复（重启后也能续接；出厂默认会话也走这条路）。
  * 按文件名 `<ts>_<id>.jsonl` 匹配而不是 findById：出厂文件 header 的 cwd 为空，
  * findById 的 cwd 过滤会把它拒掉（换机器/换目录就 404）；open() 带 cwdOverride 即可绕开。 */
-export async function getSession(agentId: string, sessionId: string, cwd: string) {
+export async function getSession(agentId: string, sessionId: string, cwd?: string) {
   const state = stateOf(agentId);
   const existing = state.sessions.get(sessionId);
   if (existing !== undefined) return existing;

@@ -43,8 +43,12 @@ export type RoomRoutesContext = {
    *
    * 不给 `agentId + sessionId` 那种签名：新建会话时 sessionId 还不存在，
    * 用"会话 → cwd"这种函数会逼调用方传一个假 id。
+   *
+   * **返回一个判决而不是裸字符串**（reviewer 0005 · P7-c 的 P1-N1）：
+   * cwd 是 Agent 的 `read`/`bash`/`edit` 的根，猜错就等于"让它在错的目录里读写用户文件"。
+   * 所以"算不出来"必须是调用方**处理得了的结果**，不能用一个兜底值演成"算出来了"。
    */
-  sessionCwd: (agentId: string, projectId: string) => Promise<string>;
+  sessionCwd: (agentId: string, projectId: string) => Promise<{ ok: true; cwd: string } | { ok: false; code: "project_not_found" | "project_path_missing"; message: string }>;
   /** 发一条消息前要过的那道闸（`isDraining()`）；交给调用方，避免本模块反向依赖 server 状态。 */
   guard: () => { code: string; message: string; status: 503 } | undefined;
 };
@@ -178,8 +182,13 @@ export function registerRoomRoutes(app: Hono, ctx: RoomRoutesContext): void {
     let sessionId = target.target.sessionId;
     let via: "reuse" | "new" = target.target.via;
     if (sessionId === "") {
-      const cwd = await ctx.sessionCwd(mentionedAgentId, projectId);
-      sessionId = await createSession(mentionedAgentId, cwd, projectId);
+      const resolved = await ctx.sessionCwd(mentionedAgentId, projectId);
+      if (!resolved.ok) {
+        // 算不出 cwd 就不发（reviewer 0005 · P7-c 的 P1-N1）：静默落到家目录会让 Agent 在错目录里读写。
+        const error = problem(resolved.code, resolved.message, resolved.code === "project_not_found" ? 404 : 400);
+        return c.json(error.body, error.status);
+      }
+      sessionId = await createSession(mentionedAgentId, resolved.cwd, projectId);
       via = "new";
     }
 

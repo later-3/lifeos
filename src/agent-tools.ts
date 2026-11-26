@@ -18,7 +18,7 @@ import { createTask, listTasks, resolveTaskDir } from "./tasks.ts";
 import { addReply, pendingFor, readComments, setCommentState, upsertComment } from "./review-comments.ts";
 import { broadcast } from "./events.ts";
 import { formatReviewOverview, reviewOverviewOf } from "./review-overview.ts";
-import { bindProject, listAgentProjects, unbindProject } from "./projects.ts";
+import { bindProject, cwdOfProject, listAgentProjects, unbindProject } from "./projects.ts";
 import { deleteMemory, recordMemory, searchMemory, searchMemoryScopes } from "./memory/index.ts";
 import { defaultReadOrder, roleLabel, type MemoryRole } from "./memory/roles.ts";
 import { resolveMemoryRole, type MemoryScope } from "./memory/resolve.ts";
@@ -29,7 +29,7 @@ import {
 import { registerPendingPeer } from "./peer-completion.ts";
 import { appendPeerCall, peerProgressDetails, type PeerToolDetails, type SessionEntryWriter } from "./peer-call.ts";
 import { addMember, attachSession, createRoom, readRoom, removeMember, roomOfSession, roomsOfSession, sessionsRelatedTo, type Room } from "./room.ts";
-import { getSession, queueSessionInput, reserveTurn, runTurn, sessionExists } from "./agent-host.ts";
+import { getSession, queueSessionInput, reserveTurn, resolveSessionCwd, runTurn, sessionExists } from "./agent-host.ts";
 import { isRunning } from "./session-runtime.ts";
 import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
@@ -449,8 +449,15 @@ export function createAgentTools(ctx: ToolContext) {
   // ── 与其他 Agent 对话（Task 0013 · M1 → Task 0015 · lane 升级）─────────────
   // 目标 Agent 的会话就是一条普通会话：建在它自己的项目里，出现在列表、有 Task、有未读。
   // lane = (发起方, 目标, 项目, 发起方 taskId)：同一 Task 内复用一个会话，不同 Task 各自一条。
-  const peerErrorText = (code: string, target: string, available?: string[], sessionId?: string): string => {
+  const peerErrorText = (code: string, target: string, available?: string[], sessionId?: string, detail?: string): string => {
     if (code === "self") return "You cannot message yourself. Pick another Life OS agent.";
+    /*
+     * 项目身份坏了（reviewer 0005 · P7-c 的 P1-N1）：**不要**说成"没有这个 agent"。
+     * `detail` 来自 `ensurePeerProject`，已经写明是哪一环坏了、下一步做什么。
+     */
+    if (code === "project_unusable") {
+      return `Cannot start a conversation with "${target}" in this project: ${detail ?? "the project is not usable"}`;
+    }
     if (code === "archived") return `Agent "${target}" is archived; unarchive it first or pick another agent.`;
     if (code === "session_not_found") {
       return `No peer conversation with session id "${sessionId ?? "(unknown)"}"`
@@ -597,12 +604,25 @@ export function createAgentTools(ctx: ToolContext) {
       const taskId = currentTaskId();
       const resolved = await resolvePeer(ctx.agentId, params.agent);
       if (!resolved.ok) throw new Error(peerErrorText(resolved.code, params.agent));
-      const peer = await peerConversation(ctx.agentId, params.agent, ctx.projectId, resolveHome(), {
+      /*
+       * cwd 必须由**目标项目**决定（reviewer 0005 · P7-c 的 P1-N1）。
+       *
+       * 上一版这里写死 `resolveHome()`，理由是"这条会话建在目标 Agent 名下，用哪个目录不重要"。
+       * **cwd 就是它的 `read` / `bash` / `edit` 的根**：写死家目录 = 目标 Agent 在 `.lifeos` 里
+       * 干本该在项目目录里干的事。实测依据 `evidence/p7c/dbg-peer-cwd-realhome.mjs`：
+       * 真实家目录 141 条 peer 会话里 **52 条** cwd = `~/.lifeos`。
+       *
+       * 算不出 cwd 就**不发**（与房间 @ 同一条）：宁可说清"项目身份坏了"，
+       * 也不让它在错的目录里静默干活。
+       */
+      const cwd = await cwdOfProject(ctx.agentId, ctx.projectId);
+      if (!cwd.ok) throw new Error(`Cannot start a conversation: ${cwd.message}`);
+      const peer = await peerConversation(ctx.agentId, params.agent, ctx.projectId, cwd.cwd, {
         ...(taskId !== undefined ? { taskId } : {}),
         ...(params.sessionId !== undefined ? { sessionId: params.sessionId } : {}),
         ...(params.newSession === true ? { newSession: true } : {}),
       });
-      if (!peer.ok) throw new Error(peerErrorText(peer.code, params.agent, peer.available, params.sessionId));
+      if (!peer.ok) throw new Error(peerErrorText(peer.code, params.agent, peer.available, params.sessionId, peer.message));
       const { sessionId } = peer.conversation;
       /*
        * 先报进度（Task 0034 · P1 · T-A1）：这是 sessionId 第一次可知的时刻，
@@ -630,7 +650,7 @@ export function createAgentTools(ctx: ToolContext) {
       const ordinal = await laneCount(ctx.agentId, peer.conversation.agentId, ctx.projectId, taskId)
         .catch(() => 1);
       namePeerSession(
-        await getSession(peer.conversation.agentId, sessionId, resolveHome()),
+        await getSession(peer.conversation.agentId, sessionId, await resolveSessionCwd(peer.conversation.agentId, sessionId)),
         resolved.name,
         peer.conversation.created ? ordinal : Math.max(1, ordinal),
       );
@@ -732,12 +752,15 @@ export function createAgentTools(ctx: ToolContext) {
       const taskId = currentTaskId();
       const resolved = await resolvePeer(ctx.agentId, params.agent);
       if (!resolved.ok) throw new Error(peerErrorText(resolved.code, params.agent));
-      const peer = await peerConversation(ctx.agentId, params.agent, ctx.projectId, resolveHome(), {
+      // cwd 与 ask **同一处实现**（`cwdOfProject()`）：理由与实测依据见 ask 那段注释。
+      const cwd = await cwdOfProject(ctx.agentId, ctx.projectId);
+      if (!cwd.ok) throw new Error(`Cannot start a conversation: ${cwd.message}`);
+      const peer = await peerConversation(ctx.agentId, params.agent, ctx.projectId, cwd.cwd, {
         ...(taskId !== undefined ? { taskId } : {}),
         ...(params.sessionId !== undefined ? { sessionId: params.sessionId } : {}),
         ...(params.newSession === true ? { newSession: true } : {}),
       });
-      if (!peer.ok) throw new Error(peerErrorText(peer.code, params.agent, peer.available, params.sessionId));
+      if (!peer.ok) throw new Error(peerErrorText(peer.code, params.agent, peer.available, params.sessionId, peer.message));
       const { sessionId } = peer.conversation;
       // send 与 ask 同一个形状（Task 0034 · P1）：拿到 sessionId 就报 + 落盘，理由见 ask 的注释。
       // 显式标注（P2-4）：理由同 ask。
@@ -751,7 +774,7 @@ export function createAgentTools(ctx: ToolContext) {
       const ordinal = await laneCount(ctx.agentId, peer.conversation.agentId, ctx.projectId, taskId)
         .catch(() => 1);
       namePeerSession(
-        await getSession(peer.conversation.agentId, sessionId, resolveHome()),
+        await getSession(peer.conversation.agentId, sessionId, await resolveSessionCwd(peer.conversation.agentId, sessionId)),
         resolved.name,
         peer.conversation.created ? ordinal : Math.max(1, ordinal),
       );
