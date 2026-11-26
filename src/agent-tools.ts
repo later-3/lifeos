@@ -670,11 +670,6 @@ export function createAgentTools(ctx: ToolContext) {
        * 于是不必等它结束才记；而 36ms 的扫盘交给事件循环并发，不挡起跑线。
        * 失败不阻断对话（`attachNewSessionToRoom` 内部 catch）。
        */
-      /*
-       * 与这一轮**并行**发起（见上面那段注释的②③）：`runTurn` 已在跑 → 这条会话确实发生了，
-       * 于是不必等它结束才记；而 36ms 的扫盘交给事件循环并发，不挡起跑线。
-       * 失败不阻断对话（`attachNewSessionToRoom` 内部 catch）。
-       */
       const hintsPromise = attachNewSessionToRoom({
         ownerAgentId: peer.conversation.agentId,
         sessionId,

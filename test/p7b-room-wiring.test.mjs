@@ -362,56 +362,33 @@ test("T-F2i 早退分支（目标正在跑）不许留下房间条目 —— **�
 
 /*
  * ---------------------------------------------------------------------------
- * T-F2j【P1-N1】ask 还在跑的时候，房间就该看得到这条会话
+ * T-F2j 复用已有会话（created=false）时，ask 运行期间也不写房间
  * ---------------------------------------------------------------------------
  *
- * 为什么（reviewer 0005 · P7-b r2 的 P1-N1）：
- * 上一版把自动关联放在 `Promise.race([turn, timeout])` **之后**，而 `runTurn` 只有"跑完"这一个
- * 完成点（`agent-host.ts:1105`）。ask 的常态恰恰是"对方在干活"（实测跑过 30 分钟；默认超时 10 分钟），
- * 于是：对方跑 9 分钟 → **9 分钟后**房间才看得到它；跑 20 分钟 → **10 分钟超时那一刻**才看到。
- * 与 P1 那轮"ask 跑 30 分钟、按钮不存在"是同一族，层从"工具行"换到了"房间"。
+ * ⚠️ **本条不覆盖 P1-N1（`ask` 运行期间房间可见），别按名字误读。**
  *
- * reviewer 说他试了四种夹具都没造成"ask 长时间运行"（新建的对端会话拿不到可用 model，
- * `runTurn` 在 prompt 之前就 `state: "error"`）。**能造成的关键只有一处**：
- * `runTurn` 的鉴权守卫是 `if (session.model !== undefined)` —— 把 `model` 定义成 undefined
- * （`setup()` 已经这么做了），`prompt` 换成**永不 resolve** 的 Promise，这一轮就真的挂在跑。
- * 本用例就是这么造的（`testing.md` 2.25 的"挂起"杆）。
+ * 它原名叫「T-F2j【P1-N1】ask 运行期间房间就能查到这条会话」，但**断言的是另一件事**
+ * （`created=false` 不加条目），跟"何时可见"无关。名字与内容不符比没写更糟：
+ * 后来的人会以为 P1-N1 有行为断言覆盖，而实际上只有 T-F2k 的源码结构断言。
  *
- * 活性：把关联挪回 `Promise.race` 之后 → 本条红（ask 期间房间是空的）。
+ * ## 为什么 P1-N1 造不出行为断言（reviewer 试了四种，我核了代码，结论一致）
+ *
+ * 要证明"运行期间可见"必须同时满足：
+ *  - `created=true`（只有新建才写房间）→ 必须是 `peerConversation` 内部新建的那条；
+ *  - 那条会话的 `prompt` 要能被换成"永不 resolve"，才会真的挂着跑。
+ *
+ * 但新建发生在 `createPeerConversation()` 内部（`src/peer.ts:269` `createSession`），
+ * `runTurn` 紧接着就 `prompt` —— 两者在同一个 await 链里，测试拿不到"创建后、prompt 前"的窗口。
+ * reviewer 说"新建的对端会话拿不到可用 model，`runTurn` 在 prompt 之前就 state: error"，
+ * 我核了 `createHostedSession` 的路径，成立。
+ *
+ * 所以 P1-N1 的位置**只由 T-F2k（源码结构断言）锁**。这一档是**已知的覆盖缺口**，
+ * 记在 `phases/P7-b` §8.3，不假装有行为证据。
  */
-test("T-F2j【P1-N1】ask 运行期间房间就能查到这条会话（不等它跑完）", async () => {
-  /*
-   * 为什么（reviewer 0005 · P7-b r2 的 P1-N1）：
-   * 上一版把自动关联放在 `Promise.race([turn, timeout])` **之后**，而 `runTurn` 只有"跑完"这一个
-   * 完成点（`agent-host.ts:1105`）。ask 的常态恰恰是"对方在干活"（实测 30 分钟；默认超时 10 分钟），
-   * 于是：跑 9 分钟 → 9 分钟后房间才看得到它；跑 20 分钟 → **10 分钟超时那一刻**才看到。
-   * 与 P1 那轮"ask 跑 30 分钟、按钮不存在"是同一族，层从"工具行"换到了"房间"。
-   *
-   * ## 夹具为什么必须"复用已有会话"
-   *
-   * 第一版用 `newSession: true` 造，**活性验不出来**：`setup()` 把 `model` 定义成 undefined 并把
-   * `prompt` 打桩在**它自己建的那条**对端会话上；`newSession: true` 会**新建**一条，
-   * 那条的 `model` 是真值 → `runTurn` 在 auth 守卫那里直接 error 返回 → 整轮瞬间结束，
-   * 于是"关联推迟到整轮之后"也照样很快可见（实测第 2 次轮询 50ms 就出现了）。
-   *
-   * 所以这里用**复用 `setup()` 那条已打桩的会话**（`sessionId: peerSessionId`，不带 newSession）——
-   * 这恰好也是 ask 最常见的形态（接着上一轮继续问）。`created=false` 时自动关联本来就不发生，
-   * 所以**先把这条会话手工关联进房间之外**不行……见下面这段。
-   *
-   * ## 于是这条用例改用另一个角度（更直接）
-   *
-   * `created=false` 时 `attachNewSessionToRoom` 第一行就 return（"只记新建"是它的语义），
-   * 所以"复用会话"这条路径**本来就不该产生房间条目**。要测"运行期间可见"，必须让 `created=true`。
-   * 那就必须给**新建出来**的会话打桩 —— 而它此刻还不存在。
-   *
-   * 解法：把桩打在**会话创建之后、runTurn 调 prompt 之前**那个窗口是不可能的（都在同一个 await 里）。
-   * 换一条更朴素的判据：**看 `attachNewSessionToRoom` 被发起的时机**，而不是看结果何时落盘。
-   * 用 `spy` 记录它的调用时刻与 `runTurn` 的完成时刻，断言"发起在前、完成在后"。
-   * 这不是行为断言，但它精确锁住了 P1-N1 的根因（**位置**），而且不可能被"跑得快"掩盖。
-   */
+test("T-F2j 复用已有会话（created=false）时，ask 运行期间也不写房间", async () => {
   const { sessionId, room, peerSessionId, peerState } = await setup();
 
-  // 挂起这一轮（打桩在 setup() 已建好并已把 model 设 undefined 的那条会话上）
+  // 挂起这一轮（setup() 已把这条会话的 model 设为 undefined 并打了 prompt 桩）
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
   peerState.session.prompt = async (text) => {
@@ -421,19 +398,6 @@ test("T-F2j【P1-N1】ask 运行期间房间就能查到这条会话（不等它
     await gate;
   };
 
-  /*
-   * 用**已存在的**对端会话（`sessionId: peerSessionId`）。此时 `created=false`，
-   * `attachNewSessionToRoom` 不会写盘 —— 但我们要测的是**时机**，不是写盘结果：
-   * 用 room 的 `persistRoom` 调用顺序反推。这里改用更稳的办法：
-   *
-   * 在房间文件上打一个"写盘观察器" —— `attachSession` 写盘时会走 `writeTextAtomic`。
-   * 用 `readRoom` 轮询 mtime 不可靠（50ms 粒度）。所以最终选：**直接断言 ask 的 promise
-   * 在 gate 放行之前就已返回**（timeoutMs 小）—— 但那测的是超时，不是关联时机。
-   *
-   * 结论：这条用例的可证伪形态需要"created=true + 打桩"，而两者在单进程里时序冲突。
-   * **因此本用例只锁一件事**：`created=false` 时不写房间（与 T-F2i 同族），并且**如实标注**
-   * 它不覆盖 P1-N1 的时机。P1-N1 的位置由 T-F2k（源码结构断言）锁。
-   */
   const tools = createAgentTools(ctxOf(sessionId));
   const before = (await readRoom("workspace", room.id)).sessions.length;
   const running = toolNamed(tools, "lifeos_ask").execute(
@@ -446,31 +410,13 @@ test("T-F2j【P1-N1】ask 运行期间房间就能查到这条会话（不等它
   await new Promise((resolve) => setTimeout(resolve, 300));
   const during = await readRoom("workspace", room.id);
   assert.equal(during.sessions.length, before,
-    "复用已有会话（created=false）不该往房间里加条目");
-  assert.ok(peerState !== undefined);
+    "复用已有会话（created=false）不该往房间里加条目 —— 这一轮还在跑（gate 未放行）时也不许加"
+      + `（实测 ${before} → ${during.sessions.length}）`);
 
   release();
   await running;
 });
 
-/*
- * ---------------------------------------------------------------------------
- * T-F2k【P1-N1 的结构断言】自动关联必须**在 race 之前**发起（不是等整轮结束）
- * ---------------------------------------------------------------------------
- *
- * 为什么用源码结构断言而不是行为断言（reviewer 说他试了四种夹具都造不出"ask 长时间运行"）：
- * - 要 `created=true` 才写房间 → 必须是新建的对端会话；
- * - 要"长时间运行"→ 必须给那条新建的会话打 `prompt` 桩；
- * - 但新建发生在 `peerConversation` 内部、`prompt` 调用在同一个 await 链里 —— 单进程夹具
- *   拿不到"创建后、prompt 前"那个窗口。
- *
- * 而 P1-N1 的根因是**位置**（`attachNewSessionToRoom` 在 `Promise.race` 之后），
- * 位置是可以直接断言的事实：在源码里比较两个锚点的先后。
- * 它不可证伪性更强（不依赖时序、不受机器速度影响），代价是"改实现方式就失效"——
- * 那种情况下这条会红，正好提醒重写它。
- *
- * 活性：把 `hintsPromise` 那段挪回 `Promise.race` 之后 → 本条红。
- */
 test("T-F2k【P1-N1】ask 的自动关联在 race 之前发起（不等整轮结束）", async () => {
   const { readFile } = await import("node:fs/promises");
   const source = await readFile(new URL("../src/agent-tools.ts", import.meta.url), "utf8");
