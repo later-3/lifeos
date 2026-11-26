@@ -28,8 +28,8 @@ import {
 } from "./peer.ts";
 import { registerPendingPeer } from "./peer-completion.ts";
 import { appendPeerCall, peerProgressDetails, type PeerToolDetails, type SessionEntryWriter } from "./peer-call.ts";
-import { createRoom, readRoom, sessionsRelatedTo, type Room } from "./room.ts";
-import { getSession, queueSessionInput, reserveTurn, runTurn } from "./agent-host.ts";
+import { addMember, attachSession, createRoom, readRoom, removeMember, roomOfSession, roomsOfSession, sessionsRelatedTo, type Room } from "./room.ts";
+import { getSession, queueSessionInput, reserveTurn, runTurn, sessionExists } from "./agent-host.ts";
 import { isRunning } from "./session-runtime.ts";
 import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
@@ -454,6 +454,65 @@ export function createAgentTools(ctx: ToolContext) {
   /** 当前会话的 Task（lane 的 Task 维度）；读不到就 undefined（= 不按 Task 分）。 */
   const currentTaskId = (): string | undefined => ctx.taskId;
 
+  /**
+   * `ask`/`send` 新建会话后，把它自动记进“我所在的房间”（P7-b · T-F2）。
+   *
+   * ## 三条边界（`phases/P7-b` § 3，每条都有测试）
+   *
+   * 1. **只对新建会话生效**：`created === false` 意味着“接着上次聊”，那条会话已经属于某个上下文，
+   *    不该因为“这次从房间里发起的”就顺手搬进来（T-F2b）；
+   * 2. **不在任何房间 → 什么都不做**（T-F2c）：私聊行为零变化（`08-房间模型` §6.1）；
+   * 3. **失败不阻断**（T-F2f）：`ask`/`send` 的成功语义是“话已经交给对端了”，
+   *    room 记账失败是**元数据失败**，不该把一整轮对话说成失败（api.md 2.3）。
+   *
+   * ## 为什么先反查“我自己”的 session
+   *
+   * 房间关系是 `room → session`（`08-房间模型` §3：session 不动）。所以我属于哪些房间，
+   * 要看**我自己这条会话**被哪些 room 关联过。命中多条时取最近加入的那条（`roomsOfSession` 已排好序）。
+   *
+   * ## 为什么不直接 await 完再返回
+   *
+   * 返回值要告诉模型“记到哪个房间了”（排查时它是唯一线索），所以这里 await；
+   * 但它内部的所有失败都被吃掉，所以 await 不会把失败传播出去。
+   */
+  const attachNewSessionToRoom = async (input: {
+    peerAgentId: string; sessionId: string; created: boolean; via: "ask" | "send";
+  }): Promise<{ roomId: string; projectId: string } | undefined> => {
+    if (!input.created) return undefined;
+    if (ctx.sessionId === undefined) return undefined;
+    try {
+      const rooms = await roomsOfSession(ctx.agentId, ctx.sessionId);
+      if (rooms.length === 0) return undefined;
+      // 命中多条：取最近加入的那条。其它命中的放进日志，方便事后回答“怎么只有这一条”。
+      const [room] = rooms;
+      if (room === undefined) return undefined;
+      const added = await attachSession(room.projectId, room.id, {
+        agentId: ctx.agentId,
+        sessionId: input.sessionId,
+        via: input.via,
+        addedBy: ctx.agentId,
+        peerAgentId: input.peerAgentId,
+      });
+      if (!added.ok) {
+        void log.warn("agent-tools", input.via, "自动关联房间失败（不阻断对话）", {
+          details: { roomId: room.id, code: added.code, message: added.message },
+        });
+        return undefined;
+      }
+      if (rooms.length > 1) {
+        void log.info("agent-tools", input.via, "会话命中多个房间，已记入最近的那个", {
+          details: { chosen: room.id, all: rooms.map((item) => item.id) },
+        });
+      }
+      return { roomId: added.room.id, projectId: added.room.projectId };
+    } catch (error: unknown) {
+      void log.warn("agent-tools", input.via, "自动关联房间抱错（不阻断对话）", {
+        details: { message: error instanceof Error ? error.message : String(error) },
+      });
+      return undefined;
+    }
+  };
+
   /*
    * 参数抽成常量：`defineTool` 的泛型是 `<TParams, TDetails, TState>`，要把 `TDetails` 显式给出来
    * 就必须同时给出 `TParams`（不能只给第二个）。抽出来之后 params 的类型推断保持不变。
@@ -531,6 +590,13 @@ export function createAgentTools(ctx: ToolContext) {
         peer.conversation.created ? ordinal : Math.max(1, ordinal),
       );
 
+      const hints = await attachNewSessionToRoom({
+        peerAgentId: peer.conversation.agentId,
+        sessionId,
+        created: peer.conversation.created,
+        via: "ask",
+      });
+
       // 重入守卫（T8）：目标正在跑 → 不投递，直接返回状态快照（不忙等、不谎报失败）。
       const before = await peerSnapshot(peer.conversation.agentId, sessionId, taskId);
       if (before.state === "running") {
@@ -567,7 +633,7 @@ export function createAgentTools(ctx: ToolContext) {
         : undefined);
       return {
         content: [{ type: "text" as const, text: snapshotText(params.agent, snapshot, hint) }],
-        details: { agent: params.agent, conversationCreated: peer.conversation.created, timedOut, ...snapshot },
+        details: { agent: params.agent, conversationCreated: peer.conversation.created, timedOut, ...snapshot, ...(hints !== undefined ? { room: hints } : {}) },
       };
     },
   });
@@ -634,6 +700,14 @@ export function createAgentTools(ctx: ToolContext) {
         });
       }
 
+      // 自动记进房间（P7-b · T-F2）：与 ask 共用同一处实现（backend 2.6：业务动作只在共享模块）
+      const hints = await attachNewSessionToRoom({
+        peerAgentId: peer.conversation.agentId,
+        sessionId,
+        created: peer.conversation.created,
+        via: "send",
+      });
+
       // 重入守卫（T8）：目标正在跑 → 用 Pi 原生的 followUp 排队（不自造队列、不并发 prompt）。
       const before = await peerSnapshot(peer.conversation.agentId, sessionId, taskId);
       const queued = before.state === "running";
@@ -680,6 +754,7 @@ export function createAgentTools(ctx: ToolContext) {
           agent: params.agent, sessionId, conversationCreated: peer.conversation.created, queued: queuedNow,
           completionWillArriveIn: initiatorSessionId ?? null,
           ...(taskId !== undefined ? { taskId } : {}),
+          ...(hints !== undefined ? { room: hints } : {}),
         },
       };
     },
@@ -1266,5 +1341,104 @@ export function createAgentTools(ctx: ToolContext) {
     },
   });
 
-  return [create, remove, taskCreate, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, ask, send, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, mediaCatalog, mediaAvatarSet, roomCreate, roomGet, roomMembers, roomSessions];
+  const roomAddMember = defineTool({
+    name: "lifeos_room_add_member",
+    label: "Add a member to a room",
+    description:
+      "Add an agent to a room's participant list. Only the member list changes — its existing sessions are NOT attached "
+      + "(the agent can already find them itself). Idempotent: adding an existing member succeeds without duplicating. "
+      + "If the agent is not bound to the room's project, it gets bound to the same directory (workspace needs no binding).",
+    promptSnippet: "Add an agent to a room (member list only, no session attach)",
+    promptGuidelines: [
+      "Confirm with the user before adding members to a room you did not create.",
+      "Adding a member does not pull in that agent's older sessions — use lifeos_room_attach_session for a specific one.",
+    ],
+    parameters: Type.Object({
+      roomId: Type.String({ description: "Room id." }),
+      projectId: Type.String({ description: "Global project id the room lives in." }),
+      agentId: Type.String({ description: "Agent id to add." }),
+    }),
+    async execute(_toolCallId, params) {
+      const result = await addMember({ roomId: params.roomId.trim(), projectId: params.projectId.trim(), agentId: params.agentId.trim() });
+      if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
+      const room = result.room;
+      return {
+        content: [{ type: "text" as const, text: result.added
+          ? `Added ${params.agentId} to room ${room.id} "${room.title}". Members (${room.members.length}): ${room.members.map((m) => m.agentId).join(", ")}`
+          : `${params.agentId} is already a member of room ${room.id} "${room.title}" (nothing changed).` }],
+        details: { room, added: result.added },
+      };
+    },
+  });
+
+  const roomRemoveMember = defineTool({
+    name: "lifeos_room_remove_member",
+    label: "Remove a member from a room",
+    description:
+      "Remove an agent from a room's participant list. **Its sessions are kept** — a room is an upper-layer concept; "
+      + "removing a member does not touch the conversations underneath. The host cannot be removed (a room needs its host).",
+    promptSnippet: "Remove an agent from a room (its sessions stay in the room)",
+    parameters: Type.Object({
+      roomId: Type.String({ description: "Room id." }),
+      projectId: Type.String({ description: "Global project id the room lives in." }),
+      agentId: Type.String({ description: "Agent id to remove." }),
+    }),
+    async execute(_toolCallId, params) {
+      const result = await removeMember({ roomId: params.roomId.trim(), projectId: params.projectId.trim(), agentId: params.agentId.trim() });
+      if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
+      const room = result.room;
+      const kept = room.sessions.filter((s) => s.agentId === params.agentId).length;
+      return {
+        content: [{ type: "text" as const, text:
+          `Removed ${params.agentId} from room ${room.id}. Its ${kept} session(s) stay in the room (history is not rewritten).\n`
+          + `Members (${room.members.length}): ${room.members.map((m) => m.agentId).join(", ")}` }],
+        details: { room, keptSessions: kept },
+      };
+    },
+  });
+
+  const roomAttachSession = defineTool({
+    name: "lifeos_room_attach_session",
+    label: "Attach an existing session to a room",
+    description:
+      "Attach an existing session to a room so it shows up there (via `manual`). Idempotent — attaching the same session twice is a no-op. "
+      + "Use it when the user wants a conversation that already happened to be part of this room. "
+      + "Sessions produced by lifeos_ask / lifeos_send inside a room are attached automatically — do not duplicate those.",
+    promptSnippet: "Attach an existing session to a room (manual)",
+    promptGuidelines: [
+      "Prefer this over re-sending a message just to get a session into the room.",
+    ],
+    parameters: Type.Object({
+      roomId: Type.String({ description: "Room id." }),
+      projectId: Type.String({ description: "Global project id the room lives in." }),
+      sessionId: Type.String({ description: "Session id to attach." }),
+      agentId: Type.Optional(Type.String({ description: "Which agent owns the session. Defaults to you." })),
+    }),
+    async execute(_toolCallId, params) {
+      const projectId = params.projectId.trim();
+      const roomId = params.roomId.trim();
+      const agentId = (params.agentId ?? ctx.agentId).trim();
+      const sessionId = params.sessionId.trim();
+      const room = await readRoom(projectId, roomId);
+      if (room === undefined) throw new Error(`room_not_found: no room "${roomId}" under project "${projectId}"`);
+      /*
+       * 先验存（T-F5b）：把一条不存在的会话记进房间，会让以后每次读都拿到一个永远读不到的对象。
+       * “错要错在写入时，不要让它变成长期脏数据”。
+       */
+      if (!await sessionExists(agentId, sessionId).catch(() => false)) {
+        throw new Error(`session_not_found: no session "${sessionId}" under agent "${agentId}"`);
+      }
+      const result = await attachSession(projectId, roomId, { agentId, sessionId, via: "manual", addedBy: ctx.agentId });
+      if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
+      const current = result.room;
+      return {
+        content: [{ type: "text" as const, text: result.added
+          ? `Attached session ${sessionId} (${agentId}) to room ${current.id} "${current.title}".`
+          : `Session ${sessionId} was already in room ${current.id} (nothing changed).` }],
+        details: { room: current, added: result.added, sessionId, agentId },
+      };
+    },
+  });
+
+  return [create, remove, taskCreate, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, ask, send, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, mediaCatalog, mediaAvatarSet, roomCreate, roomGet, roomMembers, roomSessions, roomAddMember, roomRemoveMember, roomAttachSession];
 }

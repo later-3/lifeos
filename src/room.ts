@@ -18,7 +18,7 @@
 // mattermost（UUID→z-base-32）、Rocket.Chat（不透明 `_id`）、zulip（自增 int + 独立 name）
 // 三家都**把 ID 与展示名分离**，没有一家把标题拼进 ID。
 // 我们在 `task` 那边已经付过"标题进目录名"的代价（重名/非法字符/改标题后不一致），不重复。
-import { mkdir, readdir, readFile } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
@@ -203,7 +203,10 @@ export type RoomErrorCode =
   | "member_project_unbindable"
   | "root_session_not_found"
   | "root_not_member"
-  | "host_already_left";
+  | "host_already_left"
+  /** `attach_session` 的入参 session 不存在（P7-b）。与 `root_session_not_found` 分开：
+   *  一个是"当根那条不存在"，一个是"要关联的那条不存在"，报错要能行动（api.md 2.3）。 */
+  | "session_not_found";
 
 export type RoomError = { ok: false; code: RoomErrorCode; message: string };
 
@@ -321,16 +324,80 @@ export async function listRooms(projectId: string): Promise<Room[]> {
  *
  * 同名 sessionId 理论上可能在不同 Agent 下重号（UUID 实际不会），所以用 `(agentId, sessionId)` 配对。
  */
-export async function roomOfSession(agentId: string, sessionId: string): Promise<Room | undefined> {
+/* ───────────────── session → room 反查（带进程内缓存） ───────────────── */
+
+/**
+ * 反查缓存：key = `${home}\u0000${agentId}\u0000${sessionId}`，值 = 命中的房间（按加入时间新→旧）。
+ *
+ * 为什么现在才加（P7-a 时明确说"不加"，`todo/` 第 2 条）：P7-a 的反查是**偶发调用**
+ * （只有显式查房间时）；P7-b 的 T-F2 让它变成**每次 `ask`/`send` 都走**的热路径。
+ * 实测依据（reviewer 0005 · P7-a §5.2）：600 个 room / 20 个项目时，最坏未命中 31ms、
+ * 命中第一个项目 2.4ms —— 不加缓存就落到每个回合上。
+ *
+ * 键里**必须**带 `home`：测试与引导会切 `LIFEOS_HOME`，只按 agent+session 记会让两个家串味。
+ * 这不是预防性设计 —— `agent-host.ts` 的 `stateKey()` 正是同一个坑，2026-11-26 的 P2 实测过
+ * 一次（`agents` 的键是 `${home}\u0000${agentId}`，第一版把裸 agentId 传进 `isRunning()`，
+ * 于是永远查不到，T-A5 直接红）。
+ *
+ * **不做容量上限**：条目数 = "这个进程里被反查过的 session 数"，每个值是一个小数组。
+ * 没有实测到规模问题就不加限制（协议 §3.13：禁止自创约束）。
+ */
+const roomOfSessionCache = new Map<string, Room[]>();
+
+const roomCacheKey = (agentId: string, sessionId: string): string =>
+  `${resolveHome()}\u0000${agentId}\u0000${sessionId}`;
+
+/**
+ * 让某个 session 的反查记忆失效。
+ *
+ * **只有三个地方会改变"这条 session 属于哪些房间"**：建房（root 那条）、关联（attach）、删房。
+ * 成员增删**不需要**失效 —— `roomOfSession` 读的是 `sessions[]`，与 `members[]` 无关。
+ * 所以失效粒度是"按 key"，不是"清全表"：清全表会让"多房间 + 频繁 ask"每次都退化成全扫。
+ */
+export function forgetRoomOfSession(agentId: string, sessionId: string): void {
+  roomOfSessionCache.delete(roomCacheKey(agentId, sessionId));
+}
+
+/** 测试用：清空反查缓存（家目录在同一个进程内被换掉时）。 */
+export function clearRoomOfSessionCache(): void {
+  roomOfSessionCache.clear();
+}
+
+/**
+ * 一条 session 属于**哪些**房间（按"它加入那个房间的时间"新→旧）。
+ *
+ * 为什么返回数组而不是一条（P7-b §2.1）：用户裁决"一个 session 可以属于多个 room"，
+ * 所以命中多条是正常状态，不是异常。取哪一条由调用方定（`ask`/`send` 取最近那条）。
+ */
+export async function roomsOfSession(agentId: string, sessionId: string): Promise<Room[]> {
+  const key = roomCacheKey(agentId, sessionId);
+  const cached = roomOfSessionCache.get(key);
+  if (cached !== undefined) return cached;
+
   const projects = await readdir(join(resolveHome(), "projects"), { withFileTypes: true }).catch(() => []);
+  const hits: Array<{ room: Room; addedAt: string }> = [];
   for (const project of projects) {
     if (!project.isDirectory()) continue;
     const rooms = await listRooms(project.name);
     for (const room of rooms) {
-      if (room.sessions.some((s) => s.agentId === agentId && s.sessionId === sessionId)) return room;
+      const hit = room.sessions.find((s) => s.agentId === agentId && s.sessionId === sessionId);
+      if (hit !== undefined) hits.push({ room, addedAt: hit.addedAt });
     }
   }
-  return undefined;
+  // 新→旧；`addedAt` 缺失时（坏数据）排最后，不让它冒充"最近的"
+  hits.sort((a, b) => (b.addedAt ?? "").localeCompare(a.addedAt ?? ""));
+  const result = hits.map((hit) => hit.room);
+  roomOfSessionCache.set(key, result);
+  return result;
+}
+
+/**
+ * 这条 session 属于哪个房间（P7-a 起就有的反查；P7-b 加了缓存）。
+ *
+ * 命中多条时返回**最近加入**的那条；要全部命中用 `roomsOfSession()`。
+ */
+export async function roomOfSession(agentId: string, sessionId: string): Promise<Room | undefined> {
+  return (await roomsOfSession(agentId, sessionId))[0];
 }
 
 /* ────────────────────────── 建房 ────────────────────────── */
@@ -450,6 +517,8 @@ export async function createRoom(input: CreateRoomInput): Promise<{ ok: true; ro
   };
 
   await persistRoom(room);
+  // 新房间的 root 那条 session 现在属于它了（P7-b）：缓存里可能有"它不属于任何房间"的旧结果。
+  roomOfSessionCache.delete(roomCacheKey(room.root.agentId, room.root.sessionId));
   return { ok: true, room };
 }
 
@@ -574,6 +643,103 @@ async function ensureMemberProject(agentId: string, projectId: string): Promise<
   return { ok: true };
 }
 
+/* ────────────────────────── 成员增删（P7-b） ────────────────────────── */
+
+export type MemberInput = {
+  projectId: string;
+  roomId: string;
+  /** 要加/删的那个 Agent。 */
+  agentId: string;
+};
+
+/**
+ * 加一个成员（`08-房间模型.md` §5.4 的 M1/M2）。
+ *
+ * 三条行为约束：
+ * 1. **幂等**：已经在成员里就直接返回成功（协议 §2.3 create-or-return，与 `attachSession` 同一精神）；
+ * 2. **不关联它已有的 session**（用户裁决 §6.2：「Agent 本来就能查自己的 session，与 room 无关」）；
+ * 3. 成员没绑 room 的 project 时**绑到同一目录**（`ensureMemberProject`，与建房同一套）——
+ *    这一步有永久副作用，所以放在所有纯校验**之后**（reviewer 0005 · P7-a 的 P2-4 教会的那条）。
+ */
+export async function addMember(input: MemberInput): Promise<{ ok: true; room: Room; added: boolean } | RoomError> {
+  const safeRoom = safeSegment("roomId", input.roomId);
+  if (!safeRoom.ok) return safeRoom;
+  const safeProject = safeSegment("projectId", input.projectId);
+  if (!safeProject.ok) return safeProject;
+  const agentId = input.agentId.trim();
+  if (agentId === "") return { ok: false, code: "invalid_request", message: "agentId 不能为空" };
+
+  return await serializeRoom(safeProject.value, safeRoom.value, async () => {
+    const room = await readRoom(safeProject.value, safeRoom.value);
+    if (room === undefined) return { ok: false, code: "room_not_found", message: `找不到房间 "${safeRoom.value}"` };
+    const agent = await readAgent(agentId);
+    if (agent === undefined) return { ok: false, code: "member_not_found", message: `找不到 Agent "${agentId}"` };
+    if (agent.archivedAt !== undefined) return { ok: false, code: "member_archived", message: `Agent "${agentId}" 已归档，不能加入房间` };
+    if (room.members.some((member) => member.agentId === agentId)) return { ok: true, room, added: false };
+
+    // 有副作用的绑定放在纯校验之后
+    const bound = await ensureMemberProject(agentId, safeProject.value);
+    if (!bound.ok) return bound;
+
+    const next: Room = {
+      ...room,
+      members: [...room.members, { agentId, role: "participant", joinedAt: new Date().toISOString() }],
+    };
+    await persistRoom(next);
+    await appendRoomLog(next, `加成员 ${agentId}`);
+    void log.info("room", "addMember", "成员加入房间", { details: { roomId: next.id, agentId } });
+    return { ok: true, room: next, added: true };
+  });
+}
+
+/**
+ * 删一个成员（`08-房间模型.md` §5.4 的 M3/M4）。
+ *
+ * 两条硬约束（都是用户原话）：
+ * 1. **`sessions[]` 一条都不动** ——「删除了一个上层概念里面的东西，为什么要动底层 session 的东西？」
+ *    （M4：被删成员之前产生的 session 仍在房间里，历史不改写）；
+ * 2. **host 不能删** —— host 是房间的锚，删了就没有主 Agent；要换就新建房间或换 root。
+ */
+export async function removeMember(input: MemberInput): Promise<{ ok: true; room: Room } | RoomError> {
+  const safeRoom = safeSegment("roomId", input.roomId);
+  if (!safeRoom.ok) return safeRoom;
+  const safeProject = safeSegment("projectId", input.projectId);
+  if (!safeProject.ok) return safeProject;
+  const agentId = input.agentId.trim();
+  if (agentId === "") return { ok: false, code: "invalid_request", message: "agentId 不能为空" };
+
+  return await serializeRoom(safeProject.value, safeRoom.value, async () => {
+    const room = await readRoom(safeProject.value, safeRoom.value);
+    if (room === undefined) return { ok: false, code: "room_not_found", message: `找不到房间 "${safeRoom.value}"` };
+    const member = room.members.find((item) => item.agentId === agentId);
+    if (member === undefined) return { ok: false, code: "member_not_found", message: `Agent "${agentId}" 不在房间成员里` };
+    if (member.role === "host") {
+      return {
+        ok: false,
+        code: "host_already_left",
+        message: `"${agentId}" 是这个房间的 host（主 Agent），不能从成员里删掉 —— 要换主持方请新建房间`,
+      };
+    }
+
+    const next: Room = { ...room, members: room.members.filter((item) => item.agentId !== agentId) };
+    await persistRoom(next);
+    await appendRoomLog(next, `移除成员 ${agentId}（它的 session 保留在房间里）`);
+    void log.info("room", "removeMember", "成员离开房间", { details: { roomId: next.id, agentId } });
+    return { ok: true, room: next };
+  });
+}
+
+/** 往房间的 `log.md` 追一行（只追加，不改写历史）。失败不阻断工具成功。 */
+async function appendRoomLog(room: Room, line: string): Promise<void> {
+  const path = join(roomDir(room.projectId, room.id), "log.md");
+  await appendFile(path, `- ${new Date().toISOString()} ${line}\n`).catch((error: unknown) => {
+    // 日志缺失不该让成员变更失败（元数据失败 ≠ 主操作失败，api.md 2.3）
+    void log.warn("room", "appendRoomLog", "房间日志追加失败", {
+      details: { roomId: room.id, message: error instanceof Error ? error.message : String(error) },
+    });
+  });
+}
+
 /**
  * 在给定成员里找 session 的归属 Agent（`session_not_found` 的对立面）。
  *
@@ -673,7 +839,7 @@ export async function attachSession(
   projectId: string,
   roomId: string,
   entry: { agentId: string; sessionId: string; via: RoomSession["via"]; addedBy?: string; peerAgentId?: string },
-): Promise<{ ok: true; room: Room } | RoomError> {
+): Promise<{ ok: true; room: Room; added: boolean } | RoomError> {
   const safeProject = safeSegment("projectId", projectId);
   if (!safeProject.ok) return safeProject;
   const safeRoom = safeSegment("roomId", roomId);
@@ -687,7 +853,12 @@ export async function attachSession(
     const room = await readRoom(safeProject.value, safeRoom.value);
     if (room === undefined) return { ok: false, code: "room_not_found", message: `找不到房间 "${safeRoom.value}"` };
     const exists = room.sessions.some((s) => s.agentId === entry.agentId && s.sessionId === entry.sessionId);
-    if (exists) return { ok: true, room };   // 幂等：重复关联不报错
+    /*
+     * 幂等：重复关联不报错，但要报告`added: false`（P7-b）。
+     * 为什么需要这个区分：`ask`/`send` 只在**新建**会话时自动关联，而`attachSession`幂等；
+     * 没有`added`的话，调用方只能先查一遍再写（两次扫盘），或者干脆盲写。
+     */
+    if (exists) return { ok: true, room, added: false };
     const next: Room = {
       ...room,
       sessions: [...room.sessions, {
@@ -700,8 +871,14 @@ export async function attachSession(
       }],
     };
     await persistRoom(next);
+    /*
+     * 失效反查缓存（P7-b）：不失效的话，下一次`roomOfSession(agentId, sessionId)`会从缓存里
+     * 拿到"这条会话不属于任何房间"的旧结果，于是**自动关联只发生一次**——
+     * 而那是本阶段最重要的行为（T-F6 锁住它）。
+     */
+    forgetRoomOfSession(entry.agentId, entry.sessionId);
     void log.info("room", "attachSession", "session 关联进房间", { details: { roomId: safeRoom.value, agentId: entry.agentId, sessionId: entry.sessionId } });
-    return { ok: true, room: next };
+    return { ok: true, room: next, added: true };
   });
 }
 
