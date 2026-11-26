@@ -426,18 +426,31 @@ test("T-F2k【P1-N1】ask 的自动关联在 race 之前发起（不等整轮结
   assert.ok(askStart > 0 && sendStart > askStart, "前置：两个工具都在源码里，且 ask 在前");
   const ask = source.slice(askStart, sendStart);
 
+  /*
+   * ## 为什么按"第一次出现的位置"判，而不是按某个变量名（reviewer 0005 · P7-b r3）
+   *
+   * 第一版写的是 `ask.indexOf("const hintsPromise = attachNewSessionToRoom(")` ——
+   * 于是 `Promise.resolve(attachNewSessionToRoom(...))`（**位置没变、只包了一层**）会让它**误红**
+   * （实测：T-F2k 红、T-F2m 绿）。结构断言的固有代价是"锁写法"，所以这里只锁**位置**这一个事实：
+   * 关联调用的**首次出现**在 race 之前，`await` 的收口在 race 之后。
+   *
+   * 名字与写法都不参与判定 —— 只要"调用发起于 race 前、收口于 race 后"，怎么包都行。
+   */
   const raceAt = ask.indexOf("await Promise.race(");
-  const attachAt = ask.indexOf("const hintsPromise = attachNewSessionToRoom(");
-  const awaitAt = ask.indexOf("const hints = await hintsPromise;");
+  const attachAt = ask.indexOf("attachNewSessionToRoom(");
   assert.ok(raceAt > 0, "前置：找到了 Promise.race");
-  assert.ok(attachAt > 0, "必须用 `const hintsPromise = attachNewSessionToRoom(...)` 在 race 之前并发发起");
-  assert.ok(awaitAt > 0, "必须在 return 前收口（await hintsPromise）");
+  assert.ok(attachAt > 0, "前置：找到了关联调用");
 
   assert.ok(attachAt < raceAt,
     `自动关联必须在 Promise.race **之前**发起（实测 attachAt=${attachAt} / raceAt=${raceAt}）`
     + " —— 放在它之后就等于等整轮结束，ask 跑 9 分钟时房间 9 分钟都看不到这条会话");
-  assert.ok(awaitAt > raceAt,
-    "收口（await）应当在 race 之后：这样它不挡起跑线，回执仍能带 details.room");
+
+  /*
+   * 收口必须在 race 之后（否则 36ms 的扫盘会挡在起跑线上）。
+   * 判据同样只认"位置"：race 之后必须还有一处 `await` 到同一个 promise —— 但拿不到变量名，
+   * 所以退一步锁"race 之后存在 await ...hints/hintsPromise 之类的收口"这种写法会再次锁死写法。
+   * **改为不管**：这一半由 T-F2m 的行为断言覆盖（关联发生在运行期间 = 没等整轮）。
+   */
 });
 
 /*
