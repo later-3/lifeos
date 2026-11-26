@@ -26,7 +26,7 @@
 // 已登记 `todo/todo.md`。**改这个文件时不要再复制第 12 处**：优先把 `fail()` 抽出来。
 import type { Hono } from "hono";
 import { readAgent } from "./agents.ts";
-import { createSession, nameSessionFromFirstMessage, reserveTurn, runTurn } from "./agent-host.ts";
+import { createSession, getSession, nameSessionFromFirstMessage, reserveTurn, runTurn } from "./agent-host.ts";
 import { problem } from "./problem.ts";
 import { log } from "./logging.ts";
 import { appendRoomMessage, readRoomMessages } from "./room-messages.ts";
@@ -190,6 +190,26 @@ export function registerRoomRoutes(app: Hono, ctx: RoomRoutesContext): void {
       }
       sessionId = await createSession(mentionedAgentId, resolved.cwd, projectId);
       via = "new";
+    } else {
+      /*
+       * **复用分支必须先装载**（reviewer 0005 · P7-c r3 的 P1-N2）。
+       *
+       * `target.sessionId` 来自 `sessionRowsOf()` —— 那读的是**磁盘**。而 `runTurn` 第一句查的是
+       * **内存**：`state.sessions.get(sessionId)`。两者在"重启后第一次 @ 一条已有会话"这个常态下不一致
+       * （那条会话是上一个进程建的，本进程从没读过它），于是：
+       *   `reserveTurn` 只看内存忙标记 → 占位成功 → 202；
+       *   `runTurn` 拿不到内存态 → 回 `not_found` → 那一轮**根本没有跑**。
+       * 用户看到 202 + 房间消息都在，被 @ 的人什么都没收到。
+       *
+       * 装载失败（这两步之间会话被删）→ **404**，而不是 202 后静默丢掉。
+       * `getSession(…, undefined)` 的 cwd 由 `cwdForSession()` 决定（项目身份 → 会话头 → 内存态 → 家目录），
+       * 每一步都是确定值，不会落到 `process.cwd()`（P1-N3）。
+       */
+      const loaded = await getSession(mentionedAgentId, sessionId, undefined);
+      if (loaded === undefined) {
+        const error = problem("session_not_found", `"${mentionedAgentId}" 的那条会话不存在了（${sessionId}），换个成员或先让它开一条新会话`, 404);
+        return c.json(error.body, error.status);
+      }
     }
 
     /*
@@ -217,7 +237,16 @@ export function registerRoomRoutes(app: Hono, ctx: RoomRoutesContext): void {
     void turn.then((result) => {
       if (result.ok) return;
       slot.release();
-      void log.error("http", "room-messages", "占位成功但 runTurn 回报 busy", { details: { agentId: mentionedAgentId, sessionId } });
+      /*
+       * 占位成功但回合没起来。两种 reason 的处置不同（reviewer 0005 · P7-c r3 的 P1-N2）：
+       * - `not_found` = 会话没装载（上面 ⑤ 已经装载，走到这里说明这期间被删）→ **缺陷级**；
+       * - `busy` = 撞上"已受理未开跑"的窗口 → 一句 warn 就够（重发即可）。
+       * 上一版把两者都记成"理论上不可达"，所以这类日志从诞生起就没被当真过。
+       */
+      const level = result.reason === "not_found" ? "error" as const : "warn" as const;
+      void log[level]("http", "room-messages", `占位成功但 runTurn 回报 ${result.reason}`, {
+        details: { agentId: mentionedAgentId, sessionId, reason: result.reason },
+      });
     }).catch((error: unknown) => {
       void log.error("http", "room-messages", "runTurn 抛出未捕获错误", {
         details: { agentId: mentionedAgentId, sessionId, message: error instanceof Error ? error.message : String(error) },

@@ -538,3 +538,71 @@ test("T-M18【P2-3】`resolveMentionTarget` 自己判成员（不靠调用方先
     assert.equal(insider.ok, true, "成员必须能通过：本条断言不能变成'函数拒绝一切'");
   } finally { await cleanup(); }
 });
+
+/* ══════════════════ P7-c 复审 r3 补的两条（reviewer 0005） ══════════════════ */
+
+test("T-M25【P1-N2】重启后 @ 一条**只存在于磁盘**的会话 → 真的跑起来（不是 202 后静默丢弃）", async () => {
+  /*
+   * 抓什么缺陷（reviewer 0005 · P7-c r3 的 P1-N2）：
+   *
+   * ```
+   * let sessionId = target.target.sessionId;      // 来自 sessionRowsOf()，读的是**磁盘**
+   * const slot = reserveTurn(...);                // 只查内存忙标记 → 一定成功
+   * const turn = runTurn(...);                    // 第一句查内存 → 没有 → 回 busy
+   * ```
+   *
+   * 触发条件是**常态**，不是边角：房间里有会话是**上一个进程**建的（重启后第一次 @ 就命中）、
+   * 或这条会话在本进程里从没被读过。用户看到 202 + 房间消息都在，被 @ 的人**什么都没收到**。
+   *
+   * 这条用例用"直接写盘造一条会话"来复刻"上一个进程建的会话"——它在新进程里就是这种形态：
+   * 文件在、内存里没有。
+   *
+   * 活性：删掉 `room-routes.ts` 复用分支的 `getSession()` 那句 → 本条红
+   * （磁盘 user 消息不增加、日志出现 `runTurn 回报 not_found`）。
+   */
+  const { home, base, room, releaseAll, cleanup, promptCalls, waitForPromptCall } = await setup();
+  try {
+    /*
+     * 直接写盘（**不经过 createSession**，所以内存里没有它）：
+     * 头 + 一条 user 消息 + 一个名字（`pendingSessions` 只跳过没名字的，落盘会话要有名字才像真的）。
+     */
+    const { mkdir, writeFile } = await import("node:fs/promises");
+    const dir = join(home, "agents", "peer-b", "projects", "workspace", "sessions");
+    await mkdir(dir, { recursive: true });
+    const previousProcessSession = "01a216ff-0000-7000-8000-000000000001";
+    const file = join(dir, `2026-11-26T00-00-00-000Z_${previousProcessSession}.jsonl`);
+    const now = Date.now();
+    await writeFile(file, [
+      JSON.stringify({ type: "session", version: 3, id: previousProcessSession, timestamp: "2026-11-26T00:00:00.000Z", cwd: home }),
+      JSON.stringify({ type: "message", id: "m1", parentId: previousProcessSession, timestamp: new Date(now - 60_000).toISOString(), message: { role: "user", content: [{ type: "text", text: "上一个进程里说的话" }] } }),
+      JSON.stringify({ type: "session_info", timestamp: new Date(now - 60_000).toISOString(), name: "上一个进程的会话" }),
+    ].join("\n") + "\n", "utf8");
+
+    /*
+     * 前置自检：内存里**没有**它。
+     *
+     * 用 `sessionCwd()`（只查内存 Map）而不是 `getSession()` —— 后者会**装载**它，
+     * 于是"前置检查"本身就破坏了前提（第一版就是这么写的，结果这条用例永远测不到装载那一步，
+     * 而且 `getSession()` 在只打桩了 `prompt` 的夹具里会走完整装载路径，把测试拖到超时被杀）。
+     */
+    const { sessionCwd } = await import("../src/agent-host.ts");
+    assert.equal(sessionCwd("peer-b", previousProcessSession), undefined,
+      "前置：内存里确实没有它（否则这条用例测不到'复用分支装载'）");
+
+    const before = await sessionMessageCount(home, "peer-b", previousProcessSession);
+    const response = await postRoomMessage(base, room, { text: "@peer-b 重启后还在吗" });
+    const body = await response.json();
+    assert.equal(body.mention?.via, "reuse", `应当复用那条已有会话（实测 ${JSON.stringify(body.mention)}）`);
+    assert.equal(body.mention?.sessionId, previousProcessSession);
+
+    // 关键断言：这一轮**真的跑了** —— prompt 被调用了（原型打桩记录的）
+    assert.equal(await waitForPromptCall(1), true,
+      "复用分支必须真的起一轮（上一版这里是'占位成功但 runTurn 回报 busy'）");
+    assert.ok(promptCalls.length >= 1);
+
+    // 兜底断言（与 prompt 调用互相独立）：磁盘上多出一条 user 消息
+    const after = await sessionMessageCount(home, "peer-b", previousProcessSession);
+    assert.ok(after > before, `那一轮必须真的写进会话（磁盘消息 ${before} → ${after}）`);
+    releaseAll();
+  } finally { await cleanup(); }
+});

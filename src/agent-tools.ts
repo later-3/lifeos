@@ -671,6 +671,17 @@ export function createAgentTools(ctx: ToolContext) {
        * 所以：`runTurn` 起来之后立刻**并行**发起关联，`return` 前收口（回执里仍带 `details.room`）。
        */
 
+      /*
+       * **复用分支必须先装载**（reviewer 0005 · P7-c r3 的 P1-N2）：
+       * `peerConversation()` 复用时会扫盘找一个 sessionId，但那条会话可能**没有装载进本进程内存**
+       * （上一个进程建的）。`runTurn` 查的是内存，于是会出现"占位成功、回合没跑"。
+       * 这里先 `getSession()`（cwd 由 `cwdForSession()` 决定），装载失败报错而不是谎报已投递。
+       */
+      if (!peer.conversation.created) {
+        const loaded = await getSession(peer.conversation.agentId, sessionId, undefined);
+        if (loaded === undefined) throw new Error(`The conversation with ${params.agent} no longer exists (${sessionId}). Start a new one.`);
+      }
+
       // 重入守卫（T8）：目标正在跑 → 不投递，直接返回状态快照（不忙等、不谎报失败）。
       const before = await peerSnapshot(peer.conversation.agentId, sessionId, taskId);
       if (before.state === "running") {
@@ -702,8 +713,16 @@ export function createAgentTools(ctx: ToolContext) {
       try {
         // `busy` = 刚好撞上“已受理但还没开跑”的窗口（技术细节见 02-design L1/L2）：
         // 不新起一轮、不谎报成功，交给下面的快照统一回执。
-        const outcome = await Promise.race([turn.then((result) => (result.ok ? "done" as const : "busy" as const)), timeout]);
+        /*
+         * 三种结局分开记（reviewer 0005 · P7-c r3 的 P1-N2）：`busy` 与 `not_found` 对调用方意思不同，
+         * 上一版统一当 busy（而"没装载"其实是另一个病：上面已经装载过，走到这里说明这期间被删）。
+         */
+        const outcome = await Promise.race([
+          turn.then((result) => (result.ok ? "done" as const : result.reason)),
+          timeout,
+        ]);
         timedOut = outcome === "timeout";
+        if (outcome === "not_found") throw new Error(`The conversation with ${params.agent} disappeared before the turn started (${sessionId}).`);
       } finally {
         if (timer !== undefined) clearTimeout(timer);
       }
@@ -798,6 +817,12 @@ export function createAgentTools(ctx: ToolContext) {
        * （两条路径的语义必须对称；ask 那边已经挪到"确认投递之后"）。
        */
 
+      // 复用分支先装载（理由见 ask 那段；reviewer 0005 · P7-c r3 的 P1-N2）。
+      if (!peer.conversation.created) {
+        const loaded = await getSession(peer.conversation.agentId, sessionId, undefined);
+        if (loaded === undefined) throw new Error(`The conversation with ${params.agent} no longer exists (${sessionId}). Start a new one.`);
+      }
+
       // 重入守卫（T8）：目标正在跑 → 用 Pi 原生的 followUp 排队（不自造队列、不并发 prompt）。
       const before = await peerSnapshot(peer.conversation.agentId, sessionId, taskId);
       const queued = before.state === "running";
@@ -824,8 +849,14 @@ export function createAgentTools(ctx: ToolContext) {
           const turn = runTurn(peer.conversation.agentId, sessionId, params.message, { origin, reserved: slot });
           void turn.then((result) => {
             if (result.ok) return;
-            slot.release();   // 占位成功却 busy：理论上不可达；交还并不静默（抛给日志）
-            throw new Error(`runTurn reported busy after a successful reservation (${params.agent} / ${sessionId})`);
+            slot.release();
+            /*
+             * 两种 reason 分开报（reviewer 0005 · P7-c r3 的 P1-N2）：上一版把"没装载"也当 busy，
+             * 日志写"理论上不可达"——于是这类事故从诞生起就没被当真过。
+             */
+            void log.error("agent-tools", "lifeos_send", `后台回合没有起来（${result.reason}）`, {
+              details: { agent: peer.conversation.agentId, sessionId, reason: result.reason },
+            });
           }).catch((error: unknown) => {
             void log.error("agent-tools", "lifeos_send", "后台回合启动失败", {
               details: { agent: peer.conversation.agentId, sessionId, message: error instanceof Error ? error.message : String(error) },

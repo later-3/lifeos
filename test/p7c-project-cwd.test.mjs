@@ -262,3 +262,111 @@ test("T-M24【P1-N1 行为】identity 残缺时房间 @ **报错**，不建会�
     assert.equal((sessions.items ?? []).length, 0, "不许在 identity 残缺的项目里建出会话");
   } finally { server.close(); }
 });
+
+/* ══════════════════ 会话 cwd 的四步（P1-N3） ══════════════════ */
+
+test("T-M26【P1-N3】项目身份残缺时：cwd 用**会话头里的**，不是家目录、也不是 `process.cwd()`", async () => {
+  /*
+   * 抓什么（reviewer 0005 · P7-c r3 的 P1-N3）：
+   * `cwdOfSession()` 的头注写着"这是读路径的兜底，不参与决定工具根"——**那句是假的**：
+   * HTTP 发消息那条路由就是用它 `getSession()` 装会话的，`runTurn` 用的正是内存里那条。
+   * 上一版两条错法方向相反：旧版兜到**绑定目录**（猜），新版兜到**家目录**（也是猜），
+   * 而**会话文件头里写着正确答案**（`cwd = <ext>`，那是这条会话当时真的用过的目录）。
+   *
+   * 活性：把 `cwdForSession()` 的第二步（`sessionHeaderCwdOf`）删掉 → 本条红（拿到家目录）。
+   */
+  const { home, ext, projectId, root } = await setup();
+  const { cwdForSession, sessionHeaderCwdOf, getSession } = await import("../src/agent-host.ts");
+
+  // 造一条"当时在项目目录里跑过"的会话（头里 cwd = ext）
+  const { mkdir, writeFile } = await import("node:fs/promises");
+  const dir = join(home, "agents", "peer-b", "projects", projectId, "sessions");
+  await mkdir(dir, { recursive: true });
+  const sid = "01a216ff-0000-7000-8000-000000000002";
+  await writeFile(join(dir, `2026-11-26T00-00-00-000Z_${sid}.jsonl`),
+    JSON.stringify({ type: "session", version: 3, id: sid, timestamp: "2026-11-26T00:00:00.000Z", cwd: ext }) + "\n", "utf8");
+
+  // 正常：项目身份好 → 用项目 path（与头一致，两条判据在这个场景里给同一个答案）
+  assert.equal(await cwdForSession("peer-b", sid), ext, "前置：身份好时 cwd = 项目 path");
+
+    // 让共享身份残缺
+  await dropSharedPath(home, projectId);
+  assert.equal(await sessionHeaderCwdOf("peer-b", sid), ext, "前置：会话头里确实写着 ext");
+
+  const cwd = await cwdForSession("peer-b", sid);
+  assert.equal(cwd, ext, "身份残缺时必须用会话头里的 cwd（那是事实）");
+  assert.notEqual(cwd, home, "不许兜到家目录");
+  assert.notEqual(cwd, process.cwd(), "也不许落到后端启动目录");
+
+  // 端到端：GET 一次详情（会 `getSession()` 装载）之后，内存里的工具根就是这个值
+  const { server, base } = await startOn(home);
+  try {
+    const detail = await fetch(`${base}/api/agents/peer-b/sessions/${sid}`);
+    assert.equal(detail.status, 200, "会话能被读到");
+    const state = await getSession("peer-b", sid, ext);
+    assert.equal(state?.session.sessionManager.getCwd(), ext, "装载后的工具根 = 会话头里的 ext");
+    void root;
+  } finally { server.close(); }
+});
+
+test("T-M27【P1-N3】会话头 cwd 为空串（出厂预置那类）→ 兜到家目录，**不落 `process.cwd()`**", async () => {
+  /*
+   * 这是 P1-N3 的第 ④ 档，reviewer 说"要不要管取决于产品事实"，并建议写成**显式的一条**。
+   *
+   * 结论（写在这里就是那条显式说明）：**兜家目录**。理由有两条事实：
+   * ① 出厂预置会话在 `workspace` 项目里 → 第 1 步（项目身份）就已经给出家目录，
+   *    所以这条兜底在真实数据里走不到；
+   * ② 走不到也必须写出来：`SessionManager.open(path, dir, undefined)` 在头 cwd 为空时会退到
+   *    `process.cwd()`，那等于把工具根交给"后端从哪个目录启动"—— 这是 2026-10（C166 同族）
+   *    被修掉的缺陷，不能在换了个函数之后复活。
+   *
+   * 活性：把 `cwdForSession()` 的最后一步改成 `return undefined`（交给 Pi 读头）→ 本条红。
+   */
+  const { home, ext, projectId } = await setup();
+  const { cwdForSession, getSession } = await import("../src/agent-host.ts");
+  const { mkdir, writeFile } = await import("node:fs/promises");
+
+  const dir = join(home, "agents", "peer-b", "projects", projectId, "sessions");
+  await mkdir(dir, { recursive: true });
+  const sid = "01a216ff-0000-7000-8000-000000000003";
+  await writeFile(join(dir, `2026-11-26T00-00-00-000Z_${sid}.jsonl`),
+    JSON.stringify({ type: "session", version: 3, id: sid, timestamp: "2026-11-26T00:00:00.000Z", cwd: "" }) + "\n", "utf8");
+
+  await dropSharedPath(home, projectId);
+  const cwd = await cwdForSession("peer-b", sid);
+  assert.equal(cwd, home, `头里是空串 → 兜家目录（实测 ${cwd}）`);
+  assert.notEqual(cwd, process.cwd(), "绝不许落到后端启动目录");
+
+  // 端到端：装载之后内存里的工具根也是家目录（不是 process.cwd()）
+  const state = await getSession("peer-b", sid, undefined);
+  assert.equal(state?.session.sessionManager.getCwd(), home, "装载后的工具根 = 家目录");
+  assert.notEqual(state?.session.sessionManager.getCwd(), process.cwd(), "不是后端启动目录");
+  void ext;
+});
+
+test("T-M28【P2】内部项目不会把家目录内部路径注册成外部项目", async () => {
+  /*
+   * 抓什么（reviewer 0005 · P7-c r3 的 P2）：`ensurePeerProject` 原来无条件下走
+   * `bindProject(target, source.cwd)`。对**内部项目**（没有全局身份、只有绑定目录）来说，
+   * `source.cwd` 是发起方的 Agent×项目层目录 —— 一个家目录内部路径。
+   * 于是目标 Agent 那边被注册成"外部项目"，全局项目表里多出一条 path 指向家目录内部的条目。
+   *
+   * 危害目前为 0，但会后患：以后若有"按 path 清理孤儿项目"的逻辑，会把房间的内部绑定当用户项目。
+   *
+   * 活性：把内部项目那一支去掉（改成直接 `bindProject`）→ 本条红。
+   */
+  const { home } = await setup();
+  const { ensurePeerProject } = await import("../src/peer.ts");
+  const { readGlobalProject } = await import("../src/project-registry.ts");
+
+  // 造一个内部项目：只在发起方的 Agent×项目层里有目录，没有共享层 project.json
+  const innerId = "inner-only";
+  await mkdir(join(home, "agents", "peer-a", "projects", innerId), { recursive: true });
+  assert.equal(await readGlobalProject(innerId).catch(() => undefined), undefined, "前置：它没有全局身份");
+
+  const ensured = await ensurePeerProject("peer-a", "peer-b", innerId);
+  assert.equal(ensured.ok, true, "内部项目也要能用（房间的权威是 projectId）");
+  assert.equal(ensured.ok ? ensured.bound : undefined, true, "目标 Agent 那边要建出同名层");
+  assert.equal(await readGlobalProject(innerId).catch(() => undefined), undefined,
+    "**不许**把家目录内部的绑定目录注册成全局项目");
+});

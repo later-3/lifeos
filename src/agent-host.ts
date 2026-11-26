@@ -11,7 +11,7 @@ import { ensureDailyShard, ensureDefaultTask, listTasks } from "./tasks.ts";
 import { cwdOfProject, readProjectManifests } from "./projects.ts";
 import { ensureAgentProjectLayer } from "./project-skeleton.ts";
 import { log } from "./logging.ts";
-import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { resolveHome } from "./home.ts";
 import { createAgentTools } from "./agent-tools.ts";
@@ -485,6 +485,64 @@ export async function resolveSessionCwd(agentId: string, sessionId: string): Pro
   return verdict.ok ? verdict.cwd : undefined;
 }
 
+/**
+ * 会话文件**头**里的 cwd（原样返回；出厂预置那类会话写的是空串）。
+ *
+ * 为什么需要它：项目身份算不出 cwd 时，唯一的事实来源就是这条会话**当时真的用过**哪个目录
+ * （reviewer 0005 · P7-c r3 的 P1-N3：那时 Pi 的 `SessionManager.open(path, dir, undefined)`
+ * 会读头 —— 头里是空串时它会退到 `process.cwd()`，等于把工具根交给"后端从哪个目录启动"）。
+ *
+ * 只读前 64KB：我们自己的会话文件头永远是**第一行**。
+ */
+const SESSION_HEADER_SCAN_BYTES = 64 * 1024;
+
+export async function sessionHeaderCwdOf(agentId: string, sessionId: string): Promise<string | undefined> {
+  const found = await findSessionFile(agentId, sessionId);
+  if (found === undefined) return undefined;
+  const handle = await open(found.path, "r").catch(() => undefined);
+  if (handle === undefined) return undefined;
+  try {
+    const buffer = Buffer.alloc(SESSION_HEADER_SCAN_BYTES);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    for (const line of buffer.subarray(0, bytesRead).toString("utf8").split("\n")) {
+      if (line.trim() === "") continue;
+      let entry: { type?: unknown; cwd?: unknown };
+      try { entry = JSON.parse(line) as { type?: unknown; cwd?: unknown }; } catch { return undefined; }
+      if (entry.type !== "session") return undefined;
+      return typeof entry.cwd === "string" ? entry.cwd : undefined;
+    }
+    return undefined;
+  } finally { await handle.close(); }
+}
+
+/**
+ * 这条会话的 cwd：**项目身份 → 会话头 → 内存态 → 家目录**，四步都是确定值，永不落到 `process.cwd()`。
+ *
+ * ## 为什么要分四步（reviewer 0005 · P7-c r3 的 P1-N3）
+ *
+ * 上一版写的是 `resolveSessionCwd() ?? sessionCwd() ?? resolveHome()`，头注却说"这是读路径的兜底、
+ * 不参与决定工具根"—— **那句话是假的**：HTTP 发消息那条路由就是用它 `getSession()` 装会话的，
+ * 而 `runTurn` 用的正是内存里那条会话的 cwd。两条错法：
+ * - 身份残缺时 `resolveSessionCwd()` 返回 `undefined` → 旧代码兜到了**家目录**；
+ * - 什么都不给、让 Pi 自己读头 → 头里 `cwd` 为空串时 Pi 退到 `process.cwd()`（后端启动目录）。
+ *
+ * 所以这里把每步都写出来，且**最后一步兜到一个确定值**（家目录），不让任何一条路落到启动目录：
+ * 1. 项目身份给出 cwd（正常路径，`workspace` 也是这一步 → 家目录）；
+ * 2. 身份残缺 → **会话文件头里的 cwd**（那是"当时真的用过哪个目录"的事实）；
+ * 3. 还没落盘（新建、内存里才有）→ 内存态（`sessionCwd`）；
+ * 4. 会话头 cwd 为空串（**只有出厂预置的欢迎会话**，模板里写的就是 `""`）→ 家目录。
+ *
+ * 第 4 步是**显式的一条**，不是"应该不会发生"：预置会话在 `workspace` 项目里，而第 1 步
+ * 就能给出家目录，所以真实数据里第 4 步实际上走不到 —— 但写出来才能在下次改动时不被静默改错。
+ */
+export async function cwdForSession(agentId: string, sessionId: string): Promise<string> {
+  const fromProject = await resolveSessionCwd(agentId, sessionId);
+  if (fromProject !== undefined) return fromProject;
+  const fromHeader = await sessionHeaderCwdOf(agentId, sessionId);
+  if (fromHeader !== undefined && fromHeader !== "") return fromHeader;
+  return sessionCwd(agentId, sessionId) ?? resolveHome();
+}
+
 /** 会话所属项目：由会话文件所在目录决定（`agents/<id>/projects/<pid>/sessions/*.jsonl`）—— 文件位置即事实。 */
 export async function projectIdOfSession(agentId: string, sessionId: string): Promise<string | undefined> {
   // 先看内存：**新会话还没落盘时**（Pi 要等助手回复才写文件），`findSessionFile` 找不到它，
@@ -680,7 +738,14 @@ export async function getSession(agentId: string, sessionId: string, cwd?: strin
   if (existing !== undefined) return existing;
   const found = await findSessionFile(agentId, sessionId);
   if (found === undefined) return undefined;
-  const manager = SessionManager.open(found.path, found.dir, cwd);
+  /*
+   * **不传 cwd 时由这里决定**，且绝不把 `undefined` 交给 Pi（reviewer 0005 · P7-c r3 的 P1-N3）：
+   * `SessionManager.open(path, dir, undefined)` 会读会话头，而头里 `cwd` 为空串时它退到
+   * `process.cwd()` —— 那等于把工具根交给"后端从哪个目录启动"。
+   * `cwdForSession()` 的四步每一步都是确定值（详见它的头注）。
+   */
+  const effectiveCwd = cwd ?? await cwdForSession(agentId, sessionId);
+  const manager = SessionManager.open(found.path, found.dir, effectiveCwd);
   const projectId = projectOfSessionDir(found.dir);
   let taskId = activeTaskOf(manager);
   if (taskId === undefined) {
@@ -896,7 +961,15 @@ export function sessionBusyOf(agentId: string, sessionId: string): boolean {
 }
 
 /** `runTurn` 的受理结果：`busy` 表示这一轮**没有**开始（调用方负责给出可行动的拒绝）。 */
-export type RunTurnResult = { ok: true; turnId: string } | { ok: false; reason: "busy" };
+/**
+ * `runTurn` 的受理结果。
+ *
+ * `busy` 与 `not_found` **必须分开**（reviewer 0005 · P7-c r3 的 P1-N2）：上一版把
+ * "会话不在内存里"也报成 `busy`，于是三个调用点都在日志里写"理论上不可达"——
+ * 而在"重启后第一次 @ 一条已有会话"这个**常态**下，它是必然发生的。
+ * 两者对调用方的意思完全不同：`busy` = 等一下再发就能成；`not_found` = 重发也没用，得换会话。
+ */
+export type RunTurnResult = { ok: true; turnId: string } | { ok: false; reason: "busy" | "not_found" };
 
 /**
  * 准入占位（Task 0014 · L1/L2）。
@@ -970,9 +1043,20 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
   const state = stateOf(agentId);
   const target = state.sessions.get(sessionId);
   if (target === undefined) {
-    // 会话不在内存里：调用方按 session_not_found 处理。已占位的话要交还，否则会话永远"在跑"。
+    /*
+     * 会话**没有装载进内存**（不是"正在跑"）。
+     *
+     * 上一版这里也返回 `busy`，于是三个调用点的日志都写着"占位成功但 runTurn 回报 busy：
+     * 理论上不可达"—— 而它其实是**必然**的：`reserveTurn` 只查内存忙标记，
+     * 而一条"上一次进程建的、本进程还没读过"的会话对它来说永远是空闲的。
+     *
+     * 现在如实报 `not_found`；**装载的责任在调用方**（谁要跑一轮，谁先 `getSession()` 装载）。
+     * 这里不自己装载：本函数必须在**第一个 await 之前**同步完成准入判定，
+     * 中间插一个磁盘读就破坏了那条纪律（两个并发请求会同时通过）。
+     * 已占位的话要交还，否则会话永远"在跑"。
+     */
     options.reserved?.release();
-    return { ok: false, reason: "busy" };
+    return { ok: false, reason: "not_found" };
   }
   // 准入：必须在**第一个 await 之前**同步占位，否则两个并发请求都会通过检查。
   // 调用方已占位（HTTP：先 `reserveTurn()` 拿到 202/409 的判决）时不重复检查，只负责在 finally 释放。
@@ -1706,7 +1790,7 @@ export async function deleteSession(agentId: string, sessionId: string): Promise
 }
 
 /** 重命名会话：写 Pi 的 `session_info` 展示名（列表标题优先用它，否则回退首句）。 */
-export async function renameSession(agentId: string, sessionId: string, name: string, cwd: string): Promise<boolean> {
+export async function renameSession(agentId: string, sessionId: string, name: string, cwd?: string): Promise<boolean> {
   const loaded = stateOf(agentId).sessions.get(sessionId);
   if (loaded !== undefined) {
     loaded.session.sessionManager.appendSessionInfo(name);

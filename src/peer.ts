@@ -11,6 +11,8 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { readAgent } from "./agents.ts";
 import { bindProject, cwdOfProject } from "./projects.ts";
+import { readGlobalProject } from "./project-registry.ts";
+import { ensureAgentProjectLayer } from "./project-skeleton.ts";
 import { createSession, getSession, messagesOf, readSessionEntries, resolveSessionCwd, runTurn, turnLastOf } from "./agent-host.ts";
 import { isRunning } from "./session-runtime.ts";
 import { addTaskParticipant } from "./tasks.ts";
@@ -604,6 +606,27 @@ export async function ensurePeerProject(
 
   const source = await cwdOfProject(sourceAgentId, projectId);
   if (!source.ok) return { ok: false, message: `发起方没有可用的项目 "${projectId}"：${source.message}` };
+
+  /*
+   * **内部项目不要 `bindProject`**（reviewer 0005 · P7-c r3 的 P2）。
+   *
+   * 上一版无条件下走 `bindProject(target, source.cwd)`。对**内部项目**（没有全局身份、
+   * 只有绑定目录）来说，`source.cwd` 是一个**家目录内部**路径（发起方的 Agent×项目层目录）。
+   * 于是目标 Agent 那边会被注册成一个"外部项目"，全局项目表里多出一条 path 指向家目录内部的条目。
+   * 实测：`{"id":"inner-only","path":"<home>/agents/arch/projects/inner-only"}`。
+   *
+   * 危害目前为 0（`home:check` 不查、显示正常），但会后患：以后若有"按 path 清理孤儿项目"的逻辑，
+   * 会把房间的内部绑定当成用户项目处理。
+   *
+   * 正确做法：内部项目在两边**本来就同名**（room 的权威是 `projectId`），目标 Agent 只需要一个
+   * 同名的 Agent×项目层目录 —— 用 `ensureAgentProjectLayer()`（create-only，不碰全局注册表）。
+   */
+  const globalIdentity = await readGlobalProject(projectId).catch(() => undefined);
+  if (globalIdentity === undefined) {
+    await ensureAgentProjectLayer(join(resolveHome(), "agents", targetAgentId, "projects", projectId));
+    return { ok: true, projectId, bound: true };
+  }
+
   const bound = await bindProject(targetAgentId, source.cwd);
   if ("code" in bound) return { ok: false, message: `无法把项目 "${projectId}" 绑定到目标 Agent：${bound.message}` };
   return { ok: true, projectId: bound.project.id, bound: true };

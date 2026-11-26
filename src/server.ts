@@ -20,7 +20,7 @@ import { resolveTaskDir } from "./tasks.ts";
 import {
   abortRetryOf, abortSession, annotationsOf, appendAnnotation, consumeAnnotations, toStoredAnnotation,
   applyAgentDefaultModel, broadcast, compactSession, createSession, deleteSession, getSession, messagesOf, sessionImageBytesOf, pendingSessions,
-  applyAgentDefaultThinking, nameSessionFromFirstMessage, pruneSessionViewsOnce, reserveTurn, resolveSessionCwd, sessionExists, sessionIntegrity, turnLastOf, queueSessionInput, readSessionEntries, renameSession, runTurn, sessionCwd, sessionMeta, payloadMetaOf,
+  applyAgentDefaultThinking, cwdForSession, nameSessionFromFirstMessage, pruneSessionViewsOnce, reserveTurn, sessionExists, sessionIntegrity, turnLastOf, queueSessionInput, readSessionEntries, renameSession, runTurn, sessionCwd, sessionMeta, payloadMetaOf,
   setSessionModel, setSessionThinking, globalSnapshot, THINKING_LEVELS, markSessionViewed, projectIdOfSession,
 } from "./agent-host.ts";
 import { browse, listTree, readContent, readRoots, registerRoot } from "./fs.ts";
@@ -65,14 +65,17 @@ const agentsRoot = () => join(resolveHome(), "agents");
  */
 export async function cwdOfSession(agent: AgentDefinition, sessionId: string): Promise<string> {
   /*
-   * 与建会话**同一套判据**（`resolveSessionCwd` → `cwdOfProject`）：会话在哪个 project
-   * 由文件位置决定，那个 project 的 cwd 由它自己的身份决定。
+   * **唯一实现在 `agent-host.ts` 的 `cwdForSession()`**（api 2.7）。
    *
-   * 这里的 `?? sessionCwd` / `?? resolveHome()` 是**读路径**的兜底（本函数只用于读会话、改名等），
-   * 不参与"决定工具在哪个目录跑"。真正起跑的那条路（HTTP 发消息 / 房间 @ / ask / send）
-   * 都用 `cwdOfProject()`，算不出来就**报错**，不兜底（reviewer 0005 · P7-c 的 P1-N1）。
+   * 上一版这里是 `resolveSessionCwd() ?? sessionCwd() ?? resolveHome()`，头注却说
+   * "这是读路径的兜底、不参与决定工具根" —— **那句话是假的**（reviewer 0005 · P7-c r3 的 P1-N3）：
+   * `POST …/sessions/:sessionId/messages` 就是用它 `getSession()` 把会话装进内存的，
+   * 而 `runTurn` 用的正是内存里那条会话的 cwd。所以这个函数**就是**决定工具根的地方。
+   *
+   * 现在四步都写在 `cwdForSession()` 里（项目身份 → 会话头 → 内存态 → 家目录），
+   * 每一步都是确定值，**不会落到 `process.cwd()`**。
    */
-  return (await resolveSessionCwd(agent.id, sessionId)) ?? sessionCwd(agent.id, sessionId) ?? resolveHome();
+  return await cwdForSession(agent.id, sessionId);
 }
 
 /**
@@ -781,9 +784,15 @@ app.use(async (c, next) => {
     const turn = runTurn(agent.id, sessionId, body.text, { images: images.images, reserved: slot });
     void turn.then((result) => {
       if (result.ok) return;
-      // 占位成功却拿到 busy：理论上不可达（占位就是判据）。释放占位并记日志，不静默吞。
+      /*
+       * 占位成功但回合没起来。两种 reason 分开（reviewer 0005 · P7-c r3 的 P1-N2）：
+       * `busy` = 撞上"已受理未开跑"的窗口（warn，重发即可）；
+       * `not_found` = 会话没装载（**这里不可能**：上面 `getSession()` 刚装载过，
+       * 除非这期间被删 —— 那属于缺陷级，记 error）。
+       */
       slot.release();
-      void log.error("http", "messages", "占位成功但 runTurn 回报 busy", { sessionId, agentId: agent.id });
+      const level = result.reason === "not_found" ? "error" as const : "warn" as const;
+      void log[level]("http", "messages", `占位成功但 runTurn 回报 ${result.reason}`, { sessionId, agentId: agent.id });
     }).catch((error: unknown) => {
       void log.error("http", "messages", "runTurn 抛出未捕获错误", {
         sessionId, agentId: agent.id, details: { message: error instanceof Error ? error.message : String(error) },
