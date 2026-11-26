@@ -636,11 +636,19 @@ export function createAgentTools(ctx: ToolContext) {
       );
 
       /*
-       * 自动关联房间**不放在这里**（reviewer 0005 · P7-b 的 P2-2 与我自己的补充）：
-       * 下面还有"目标正在跑 → 这条消息根本没发出去"的早退分支。放在它前面 = 把一条**没投递**的
-       * 会话记进房间（房间是"我们之间发生过什么"的记录，不该出现没发生的事）。
-       * 而且它要扫盘（600 房间实测冷启动 36ms），没有必要挡在起跑线上。
-       * 所以挪到 `runTurn` 真正开跑之后 —— 与 send 的分支对齐。
+       * 自动关联房间的位置：**早退之后、`runTurn` 起跑之后、与这一轮并行**。
+       *
+       * 三个条件同时要满足（reviewer 0005 · P7-b 的 P2-2 与 r2 的 P1-N1，前后两轮各抓到一半）：
+       * ① **不能放在早退分支之前** —— 下面那条 `skipped: target_running` 表示"消息**没有**发出去"，
+       *    放在它前面就是把一条没投递的会话记进房间（房间是"我们之间发生过什么"的记录）；
+       * ② **不能等整轮结束再关联** —— `runTurn` 只有"跑完"这一个完成点（`agent-host.ts:1105`），
+       *    而 ask 的常态就是对方在干活（实测跑过 30 分钟；`ASK_DEFAULT_TIMEOUT_MS` 是 10 分钟）。
+       *    上一版把它放在 `Promise.race` **之后**，于是：对方跑 9 分钟 → **9 分钟后**房间才看得到它；
+       *    对方跑 20 分钟 → **10 分钟超时那一刻**才看得到。这与 P1 那轮"ask 跑 30 分钟、按钮不存在"
+       *    是同一族，只是层从"工具行"换到了"房间"。**发生了的事要及时出现**（与①同一条原则的两面）；
+       * ③ **不能挡在起跑线上** —— 它要扫盘（600 房间实测冷启动 36ms）。
+       *
+       * 所以：`runTurn` 起来之后立刻**并行**发起关联，`return` 前收口（回执里仍带 `details.room`）。
        */
 
       // 重入守卫（T8）：目标正在跑 → 不投递，直接返回状态快照（不忙等、不谎报失败）。
@@ -657,6 +665,22 @@ export function createAgentTools(ctx: ToolContext) {
       const turn = runTurn(peer.conversation.agentId, sessionId, params.message, {
         origin: { kind: "agent", agentId: ctx.agentId, name: resolved.name, via: "lifeos_ask" },
       });
+      /*
+       * 与这一轮**并行**发起（见上面那段注释的②③）：`runTurn` 已在跑 → 这条会话确实发生了，
+       * 于是不必等它结束才记；而 36ms 的扫盘交给事件循环并发，不挡起跑线。
+       * 失败不阻断对话（`attachNewSessionToRoom` 内部 catch）。
+       */
+      /*
+       * 与这一轮**并行**发起（见上面那段注释的②③）：`runTurn` 已在跑 → 这条会话确实发生了，
+       * 于是不必等它结束才记；而 36ms 的扫盘交给事件循环并发，不挡起跑线。
+       * 失败不阻断对话（`attachNewSessionToRoom` 内部 catch）。
+       */
+      const hintsPromise = attachNewSessionToRoom({
+        ownerAgentId: peer.conversation.agentId,
+        sessionId,
+        created: peer.conversation.created,
+        via: "ask",
+      });
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timeout = new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), timeoutMs); });
       let timedOut = false;
@@ -668,18 +692,8 @@ export function createAgentTools(ctx: ToolContext) {
       } finally {
         if (timer !== undefined) clearTimeout(timer);
       }
-      /*
-       * 自动关联房间（P7-b · T8）：**放在真正投递之后**。
-       * - `runTurn` 已经起来了（没被上面的 `skipped` 早退挡掉），这条会话确实发生了；
-       * - 扫描（`roomsOfSession`）在热路径上，但不能挡在起跑线前（见上面那段注释）。
-       * 失败不阻断对话：`attachNewSessionToRoom` 内部 catch 并只记 warn。
-       */
-      const hints = await attachNewSessionToRoom({
-        ownerAgentId: peer.conversation.agentId,
-        sessionId,
-        created: peer.conversation.created,
-        via: "ask",
-      });
+      // 收口（回执要带 `details.room`）：关联早已并行发起，这里只是等它落地，不需要额外时间。
+      const hints = await hintsPromise;
 
       // 不管超时还是跑完，都返回**状态快照**（超时不是失败：02-design §L2）。
       const snapshot = await peerSnapshot(peer.conversation.agentId, sessionId, taskId, messagesBeforeSend);
@@ -759,13 +773,12 @@ export function createAgentTools(ctx: ToolContext) {
         });
       }
 
-      // 自动记进房间（P7-b · T-F2）：与 ask 共用同一处实现（backend 2.6：业务动作只在共享模块）
-      const hints = await attachNewSessionToRoom({
-        ownerAgentId: peer.conversation.agentId,
-        sessionId,
-        created: peer.conversation.created,
-        via: "send",
-      });
+      /*
+       * 自动记进房间（P7-b · T-F2）**不放在这里**（reviewer 0005 · P7-b r2 的 P2-N1）：
+       * 下面还有排队与占位两条路径，其中 `queueSessionInput` 失败会 `throw`。
+       * 放在它们之前 = 那一刻**房间已记、消息没发** —— 正是 ask 那轮 P2-2 要避免的情形
+       * （两条路径的语义必须对称；ask 那边已经挪到"确认投递之后"）。
+       */
 
       // 重入守卫（T8）：目标正在跑 → 用 Pi 原生的 followUp 排队（不自造队列、不并发 prompt）。
       const before = await peerSnapshot(peer.conversation.agentId, sessionId, taskId);
@@ -802,6 +815,18 @@ export function createAgentTools(ctx: ToolContext) {
           });
         }
       }
+
+      /*
+       * 到这里消息**确实投递了**（已排队 或 已占位起跑），才记进房间。
+       * send 不像 ask 那样等整轮（它本来就是"发出去就返回"），所以这里 await 扫盘
+       * 不引入"等到回合结束"的问题 —— 但仍在 `return` 前留出 `details.room`。
+       */
+      const hints = await attachNewSessionToRoom({
+        ownerAgentId: peer.conversation.agentId,
+        sessionId,
+        created: peer.conversation.created,
+        via: "send",
+      });
 
       return {
         content: [{

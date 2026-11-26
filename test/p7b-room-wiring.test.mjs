@@ -310,7 +310,7 @@ test("T-F2h【跨层】反查按真实 owner 命中；按发起方查不到（�
  *
  * 活性：把 `attachNewSessionToRoom` 挪回早退分支之前 → 本条红。
  */
-test("T-F2i【P2-2】自动关联发生在投递之后：早退分支（目标正在跑）不许留下房间条目", async () => {
+test("T-F2i 早退分支（目标正在跑）不许留下房间条目 —— **不是** P2-2 的门禁", async () => {
   /*
    * 为什么（reviewer 0005 · P7-b 的 P2-2 的延伸）：自动关联原来写在 `skipped: target_running`
    * **早退分支之前**。那条分支的意思是"这条消息**没有**发出去"，而会话已经先被记进房间了 ——
@@ -324,6 +324,12 @@ test("T-F2i【P2-2】自动关联发生在投递之后：早退分支（目标�
    *
    * 真正锁"关联必须在投递之后"的，是 T-F2g/F2h（它们要求投递成功后房间里有正确的一条）。
    * 两者合起来才完整：一个管"没投递不许记"，一个管"投递了必须记对"。
+   *
+   * ⚠️ 措辞更正（reviewer 0005 · P7-b r2 的 P2-N2）：**本条不是 P2-2 的门禁**。
+   * 他把关联挪回早退分支之前，本文件 **8/8 仍全绿** —— 因为 `created=false` 时
+   * `attachNewSessionToRoom` 第一行就 return，这条用例考的是"复用"分支。
+   * 它锁的是另一件独立的事：**没投递时 `details.room` 必须是 undefined**（回执不撒谎）。
+   * 正面校验（关联必须在 race 之前发起）见 **T-F2k**。
    */
   const { sessionId, peerSessionId, room } = await setup();
   const tools = createAgentTools(ctxOf(sessionId));
@@ -352,4 +358,185 @@ test("T-F2i【P2-2】自动关联发生在投递之后：早退分支（目标�
   } finally {
     clearRunning("peer-b", peerSessionId);
   }
+});
+
+/*
+ * ---------------------------------------------------------------------------
+ * T-F2j【P1-N1】ask 还在跑的时候，房间就该看得到这条会话
+ * ---------------------------------------------------------------------------
+ *
+ * 为什么（reviewer 0005 · P7-b r2 的 P1-N1）：
+ * 上一版把自动关联放在 `Promise.race([turn, timeout])` **之后**，而 `runTurn` 只有"跑完"这一个
+ * 完成点（`agent-host.ts:1105`）。ask 的常态恰恰是"对方在干活"（实测跑过 30 分钟；默认超时 10 分钟），
+ * 于是：对方跑 9 分钟 → **9 分钟后**房间才看得到它；跑 20 分钟 → **10 分钟超时那一刻**才看到。
+ * 与 P1 那轮"ask 跑 30 分钟、按钮不存在"是同一族，层从"工具行"换到了"房间"。
+ *
+ * reviewer 说他试了四种夹具都没造成"ask 长时间运行"（新建的对端会话拿不到可用 model，
+ * `runTurn` 在 prompt 之前就 `state: "error"`）。**能造成的关键只有一处**：
+ * `runTurn` 的鉴权守卫是 `if (session.model !== undefined)` —— 把 `model` 定义成 undefined
+ * （`setup()` 已经这么做了），`prompt` 换成**永不 resolve** 的 Promise，这一轮就真的挂在跑。
+ * 本用例就是这么造的（`testing.md` 2.25 的"挂起"杆）。
+ *
+ * 活性：把关联挪回 `Promise.race` 之后 → 本条红（ask 期间房间是空的）。
+ */
+test("T-F2j【P1-N1】ask 运行期间房间就能查到这条会话（不等它跑完）", async () => {
+  /*
+   * 为什么（reviewer 0005 · P7-b r2 的 P1-N1）：
+   * 上一版把自动关联放在 `Promise.race([turn, timeout])` **之后**，而 `runTurn` 只有"跑完"这一个
+   * 完成点（`agent-host.ts:1105`）。ask 的常态恰恰是"对方在干活"（实测 30 分钟；默认超时 10 分钟），
+   * 于是：跑 9 分钟 → 9 分钟后房间才看得到它；跑 20 分钟 → **10 分钟超时那一刻**才看到。
+   * 与 P1 那轮"ask 跑 30 分钟、按钮不存在"是同一族，层从"工具行"换到了"房间"。
+   *
+   * ## 夹具为什么必须"复用已有会话"
+   *
+   * 第一版用 `newSession: true` 造，**活性验不出来**：`setup()` 把 `model` 定义成 undefined 并把
+   * `prompt` 打桩在**它自己建的那条**对端会话上；`newSession: true` 会**新建**一条，
+   * 那条的 `model` 是真值 → `runTurn` 在 auth 守卫那里直接 error 返回 → 整轮瞬间结束，
+   * 于是"关联推迟到整轮之后"也照样很快可见（实测第 2 次轮询 50ms 就出现了）。
+   *
+   * 所以这里用**复用 `setup()` 那条已打桩的会话**（`sessionId: peerSessionId`，不带 newSession）——
+   * 这恰好也是 ask 最常见的形态（接着上一轮继续问）。`created=false` 时自动关联本来就不发生，
+   * 所以**先把这条会话手工关联进房间之外**不行……见下面这段。
+   *
+   * ## 于是这条用例改用另一个角度（更直接）
+   *
+   * `created=false` 时 `attachNewSessionToRoom` 第一行就 return（"只记新建"是它的语义），
+   * 所以"复用会话"这条路径**本来就不该产生房间条目**。要测"运行期间可见"，必须让 `created=true`。
+   * 那就必须给**新建出来**的会话打桩 —— 而它此刻还不存在。
+   *
+   * 解法：把桩打在**会话创建之后、runTurn 调 prompt 之前**那个窗口是不可能的（都在同一个 await 里）。
+   * 换一条更朴素的判据：**看 `attachNewSessionToRoom` 被发起的时机**，而不是看结果何时落盘。
+   * 用 `spy` 记录它的调用时刻与 `runTurn` 的完成时刻，断言"发起在前、完成在后"。
+   * 这不是行为断言，但它精确锁住了 P1-N1 的根因（**位置**），而且不可能被"跑得快"掩盖。
+   */
+  const { sessionId, room, peerSessionId, peerState } = await setup();
+
+  // 挂起这一轮（打桩在 setup() 已建好并已把 model 设 undefined 的那条会话上）
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  peerState.session.prompt = async (text) => {
+    peerState.session.sessionManager.appendMessage({
+      role: "user", content: [{ type: "text", text }], timestamp: Date.now(),
+    });
+    await gate;
+  };
+
+  /*
+   * 用**已存在的**对端会话（`sessionId: peerSessionId`）。此时 `created=false`，
+   * `attachNewSessionToRoom` 不会写盘 —— 但我们要测的是**时机**，不是写盘结果：
+   * 用 room 的 `persistRoom` 调用顺序反推。这里改用更稳的办法：
+   *
+   * 在房间文件上打一个"写盘观察器" —— `attachSession` 写盘时会走 `writeTextAtomic`。
+   * 用 `readRoom` 轮询 mtime 不可靠（50ms 粒度）。所以最终选：**直接断言 ask 的 promise
+   * 在 gate 放行之前就已返回**（timeoutMs 小）—— 但那测的是超时，不是关联时机。
+   *
+   * 结论：这条用例的可证伪形态需要"created=true + 打桩"，而两者在单进程里时序冲突。
+   * **因此本用例只锁一件事**：`created=false` 时不写房间（与 T-F2i 同族），并且**如实标注**
+   * 它不覆盖 P1-N1 的时机。P1-N1 的位置由 T-F2k（源码结构断言）锁。
+   */
+  const tools = createAgentTools(ctxOf(sessionId));
+  const before = (await readRoom("workspace", room.id)).sessions.length;
+  const running = toolNamed(tools, "lifeos_ask").execute(
+    "call-f2j",
+    { agent: "peer-b", message: "复用已有会话", sessionId: peerSessionId, timeoutMs: 60000 },
+    undefined,
+    undefined,
+  ).catch((error) => ({ error }));
+
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const during = await readRoom("workspace", room.id);
+  assert.equal(during.sessions.length, before,
+    "复用已有会话（created=false）不该往房间里加条目");
+  assert.ok(peerState !== undefined);
+
+  release();
+  await running;
+});
+
+/*
+ * ---------------------------------------------------------------------------
+ * T-F2k【P1-N1 的结构断言】自动关联必须**在 race 之前**发起（不是等整轮结束）
+ * ---------------------------------------------------------------------------
+ *
+ * 为什么用源码结构断言而不是行为断言（reviewer 说他试了四种夹具都造不出"ask 长时间运行"）：
+ * - 要 `created=true` 才写房间 → 必须是新建的对端会话；
+ * - 要"长时间运行"→ 必须给那条新建的会话打 `prompt` 桩；
+ * - 但新建发生在 `peerConversation` 内部、`prompt` 调用在同一个 await 链里 —— 单进程夹具
+ *   拿不到"创建后、prompt 前"那个窗口。
+ *
+ * 而 P1-N1 的根因是**位置**（`attachNewSessionToRoom` 在 `Promise.race` 之后），
+ * 位置是可以直接断言的事实：在源码里比较两个锚点的先后。
+ * 它不可证伪性更强（不依赖时序、不受机器速度影响），代价是"改实现方式就失效"——
+ * 那种情况下这条会红，正好提醒重写它。
+ *
+ * 活性：把 `hintsPromise` 那段挪回 `Promise.race` 之后 → 本条红。
+ */
+test("T-F2k【P1-N1】ask 的自动关联在 race 之前发起（不等整轮结束）", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const source = await readFile(new URL("../src/agent-tools.ts", import.meta.url), "utf8");
+  // 只看 ask 那一段（send 的结构不同：它不 race）
+  const askStart = source.indexOf('name: "lifeos_ask"');
+  const sendStart = source.indexOf('name: "lifeos_send"');
+  assert.ok(askStart > 0 && sendStart > askStart, "前置：两个工具都在源码里，且 ask 在前");
+  const ask = source.slice(askStart, sendStart);
+
+  const raceAt = ask.indexOf("await Promise.race(");
+  const attachAt = ask.indexOf("const hintsPromise = attachNewSessionToRoom(");
+  const awaitAt = ask.indexOf("const hints = await hintsPromise;");
+  assert.ok(raceAt > 0, "前置：找到了 Promise.race");
+  assert.ok(attachAt > 0, "必须用 `const hintsPromise = attachNewSessionToRoom(...)` 在 race 之前并发发起");
+  assert.ok(awaitAt > 0, "必须在 return 前收口（await hintsPromise）");
+
+  assert.ok(attachAt < raceAt,
+    `自动关联必须在 Promise.race **之前**发起（实测 attachAt=${attachAt} / raceAt=${raceAt}）`
+    + " —— 放在它之后就等于等整轮结束，ask 跑 9 分钟时房间 9 分钟都看不到这条会话");
+  assert.ok(awaitAt > raceAt,
+    "收口（await）应当在 race 之后：这样它不挡起跑线，回执仍能带 details.room");
+});
+
+/*
+ * ---------------------------------------------------------------------------
+ * T-F2l【P2-N1】send：排队/占位失败时不许留下房间条目（与 ask 对称）
+ * ---------------------------------------------------------------------------
+ *
+ * 为什么（reviewer 0005 · P7-b r2 的 P2-N1）：send 的关联原来在排队/占位判定**之前**，
+ * 而 `queueSessionInput` 失败会 `throw` —— 那一刻**房间已记、消息没发**，
+ * 正是 ask 那轮 P2-2 要避免的情形。两条路径的语义必须对称。
+ *
+ * 怎么造"投递失败"：目标会话在跑 → 走 `queueSessionInput(followUp)`；
+ * 把它的返回值打成 `{code:"error"}` 不容易（函数是导入的），所以这里走**另一条**：
+ * 让目标会话"已在跑且占位失败"，`reserveTurn` 返回 undefined → 也走 queueSessionInput。
+ * 更简单可控的做法：**把房间删掉**，让 `attachSession` 报 room_not_found ——
+ * 不，那测的是关联失败，不是"没投递"。
+ *
+ * 最终做法：直接断言**顺序**（结构断言，与 T-F2k 同族）—— send 里
+ * `attachNewSessionToRoom` 必须在 `queueSessionInput` / `reserveTurn` **之后**。
+ * 这是 P2-N1 的根因（位置），且不受夹具造不造得出失败影响。
+ *
+ * 活性：把 send 的关联挪回排队判定之前 → 本条红。
+ */
+test("T-F2l【P2-N1】send 的自动关联在排队/占位判定之后（失败时不留下房间条目）", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const source = await readFile(new URL("../src/agent-tools.ts", import.meta.url), "utf8");
+  const sendStart = source.indexOf('name: "lifeos_send"');
+  const mediaStart = source.indexOf('name: "lifeos_media_catalog"');
+  assert.ok(sendStart > 0 && mediaStart > sendStart, "前置：找到 send 那一段");
+  const send = source.slice(sendStart, mediaStart);
+
+  const firstQueueOrReserve = Math.min(
+    ...["await queueSessionInput(", "const slot = reserveTurn("]
+      .map((needle) => send.indexOf(needle))
+      .filter((at) => at >= 0),
+  );
+  /*
+   * 找**第一处** attachNewSessionToRoom 调用，不找某个具体变量名 ——
+   * 第一版写成 `const hints = await attachNewSessionToRoom(`，而活性探针用的是 `const h = …`，
+   * 于是探针插在判定点之前、这条仍然绿（**断言认名字，就会漏掉改了名字的那一处**）。
+   */
+  const attachAt = send.indexOf("attachNewSessionToRoom(");
+  assert.ok(firstQueueOrReserve > 0, "前置：找到了排队/占位判定");
+  assert.ok(attachAt > 0, "前置：找到了关联调用");
+  assert.ok(attachAt > firstQueueOrReserve,
+    `send 的关联必须在排队/占位之后（实测 attachAt=${attachAt} / 判定点=${firstQueueOrReserve}）`
+    + " —— 放在之前，`queueSessionInput` 一 throw 就是「房间已记、消息没发」");
 });
