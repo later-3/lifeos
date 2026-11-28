@@ -198,7 +198,7 @@ export async function checkHome(home: string): Promise<HomeCheckReport> {
     if (!await isFile(join(harness, "task-types", type, "template.json"))) errors.push(`协议默认任务类型缺少模板：task-types/${type}/template.json`);
     if (!await isFile(join(harness, "task-types", type, "AGENTS.md"))) errors.push(`协议默认任务类型缺少规则：task-types/${type}/AGENTS.md`);
   }
-  for (const name of ["layer-shared", "layer-agent", "layer-project", "task", "specs", "concept-space", "flywheel"]) {
+  for (const name of ["layer-shared", "layer-agent", "layer-project", "task", "specs", "concept-space", "flywheel", "feature", "docs"]) {
     if (!await isFile(join(harness, "skeleton", `${name}.md`))) errors.push(`协议目录缺少骨架模板：skeleton/${name}.md`);
   }
   for (const legacy of LEGACY_HARNESS) {
@@ -252,24 +252,44 @@ export async function checkHome(home: string): Promise<HomeCheckReport> {
       for (const file of ["AGENTS.md", "flywheel.md", "concept-space.md"]) {
         if (!await isFile(join(pdir, file))) errors.push(`Agent × 项目缺少 ${file}：${rel}/`);
       }
-      for (const sub of ["specs", "cases", "knowledge", "tools", "todo", "memory", "task-types", "sessions", "tasks"]) {
+      for (const sub of ["specs", "cases", "knowledge", "tools", "todo", "memory", "task-types", "sessions"]) {
         if (!await isDir(join(pdir, sub))) errors.push(`Agent × 项目缺少 ${sub}/：${rel}/`);
       }
       await checkSpecIndex(home, pdir, errors);
       // 任务：编号连续、类型合法、默认 Task 恰好一个。Task 目录由 checkTask 负责，
       // 所以 `requireNotes` 那趟要把它们整棵跳过（否则同一个 Task 会被查两遍、报两遍）。
-      const tasksDir = join(pdir, "tasks");
+      //
+      // 两个位置都算（协议 §6.5 + 迁移窗口）：
+      // - 正式：`feature/<fid>/tasks/<NNNN-*>`
+      // - 旧位置：`tasks/<NNNN-*>`（未搬走的存量 Task）
       const scope: TaskScope = { agentId: id, projectId: pid };
       const taskDirs = new Set<string>();
       let defaults = 0;
-      for (const name of await subdirs(tasksDir)) {
-        if (!TASK_DIR.test(name)) { errors.push(`Task 目录名应为 NNNN-标题：${rel}/tasks/${name}`); continue; }
-        taskDirs.add(join(tasksDir, name));
-        const info = await checkTask(home, join(tasksDir, name), scope, errors, warnings, counter);
-        if (info?.isDefault) defaults += 1;
+      const scanTasks = async (tasksDir: string, where: string): Promise<void> => {
+        for (const name of await subdirs(tasksDir)) {
+          if (!TASK_DIR.test(name)) { errors.push(`Task 目录名应为 NNNN-标题：${where}/${name}`); continue; }
+          taskDirs.add(join(tasksDir, name));
+          const info = await checkTask(home, join(tasksDir, name), scope, errors, warnings, counter);
+          if (info?.isDefault) defaults += 1;
+        }
+      };
+      const hasFeatureLayer = await isDir(join(pdir, "feature"));
+      if (hasFeatureLayer) {
+        for (const fid of await subdirs(join(pdir, "feature"))) {
+          const fdir = join(pdir, "feature", fid);
+          const fret = `agents/${id}/projects/${pid}/feature/${fid}`;
+          if (!await isFile(join(fdir, "feature.json"))) errors.push(`feature 缺少 feature.json：${fret}/`);
+          taskDirs.add(fdir);
+          await scanTasks(join(fdir, "tasks"), `${fret}/tasks`);
+        }
       }
-      if (defaults === 0) errors.push(`Agent × 项目缺少默认 Task（类型 daily）：${rel}/tasks/`);
-      if (defaults > 1) errors.push(`默认 Task 应只有一个，现在有 ${defaults} 个：${rel}/tasks/`);
+      const legacyTasksDir = join(pdir, "tasks");
+      const hasLegacy = await isDir(legacyTasksDir);
+      if (hasLegacy) await scanTasks(legacyTasksDir, `${rel}/tasks`);
+      // 默认 Task 的判定：有 feature 层时允许在 `f-default/tasks/` 里；否则仍在旧位置。
+      if (!hasFeatureLayer && !hasLegacy) errors.push(`Agent × 项目缺少 tasks/（或 feature/<fid>/tasks/）：${rel}/`);
+      if (defaults === 0) errors.push(`Agent × 项目缺少默认 Task（类型 daily）：${rel}/`);
+      if (defaults > 1) errors.push(`默认 Task 应只有一个，现在有 ${defaults} 个：${rel}/`);
       await requireNotes(home, pdir, errors, counter, taskDirs);
     }
   }

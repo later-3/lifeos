@@ -18,6 +18,7 @@ import { mkdir, readdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { resolveHome } from "./home.ts";
+import { featureDirNameOf } from "./feature.ts";
 import { applyWorktreeIdentity } from "./worktree-identity.ts";
 import { worktreeProfileOf } from "./worktree-profile.ts";
 
@@ -159,7 +160,11 @@ export async function createHomeWorktree(input: {
       agentId: input.agentId,
       boundProjects: input.boundProjects,
       ...(input.taskDirName !== undefined
-        ? { taskDirName: input.taskDirName, projectId: input.projectId }
+        ? {
+          taskDirName: input.taskDirName,
+          projectId: input.projectId,
+          ...(featureDirNameOf(input.taskDir) !== undefined ? { featureId: featureDirNameOf(input.taskDir) as string } : {}),
+        }
         : {}),
     });
     await git(path, ["sparse-checkout", "set", "--no-cone", ...profile]);
@@ -250,7 +255,13 @@ export async function createTaskWorktrees(input: {
 
   const docRoot = created.home === undefined
     ? input.taskDir
-    : join(created.home, "agents", input.agentId, "projects", input.projectId, "tasks", input.taskDir.split("/").pop() ?? "");
+    : join(
+      created.home, "agents", input.agentId, "projects", input.projectId,
+      ...(featureDirNameOf(input.taskDir) !== undefined
+        ? ["feature", featureDirNameOf(input.taskDir) as string]
+        : []),
+      "tasks", input.taskDir.split("/").pop() ?? "",
+    );
   if (created.home !== undefined) await mkdir(docRoot, { recursive: true, mode: 0o700 });
   return { docRoot, created, skipped };
 }

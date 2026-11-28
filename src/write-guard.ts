@@ -118,13 +118,18 @@ export function worktreeScopeOf(target: string): { mount: string; reason?: strin
     if (agent !== owner.agentId) {
       return { mount: mount.path, reason: `这里是「${owner.agentId}」的工作区，不含 Agent「${agent}」的文件` };
     }
-    // agents/<owner>/projects/<pid>/tasks/<dir>/…
+    // 两种形状都判：agents/<owner>/projects/<pid>/[feature/<fid>/]tasks/<dir>/…
     const tasksAt = rel.indexOf("tasks");
     if (rel[2] === "projects" && tasksAt !== -1) {
       const pid = rel[3];
       const dir = rel[tasksAt + 1];
+      // feature 段：tasks 前面紧邻 feature/<fid> 时，那个 fid 也必须对得上
+      const featureAt = tasksAt >= 2 && rel[tasksAt - 2] === "feature" ? tasksAt - 1 : -1;
       if (pid !== undefined && pid !== owner.projectId) {
         return { mount: mount.path, reason: `这里只检出「${owner.projectId}」的 Task，不含其它 project` };
+      }
+      if (featureAt !== -1 && owner.featureId !== undefined && rel[featureAt] !== owner.featureId) {
+        return { mount: mount.path, reason: `这里只检出 feature「${owner.featureId}」的 Task，不含「${rel[featureAt]}」` };
       }
       if (dir !== undefined && dir !== owner.dirName) {
         return { mount: mount.path, reason: `本 Task 的工作区不含其他 Task（「${dir}」）；要改它请在该 Task 里做` };
@@ -141,16 +146,26 @@ function scopeReasonOf(target: string, reason: string): string {
     + `看起来写成功了，合并后却是旧值。要改别的 Task，请在那个 Task 里做。`;
 }
 
-/** 从 `<taskDir>/home` 反推 owner（`agents/<a>/projects/<p>/tasks/<dir>`）。形状不认识 → undefined。 */
-function ownerOfHomeMount(mount: string): { agentId: string; projectId: string; dirName: string } | undefined {
+/** 从 `<taskDir>/home` 反推 owner。两种形状都认（协议 §6.5 + 迁移窗口）：`agents/<a>/projects/<p>/feature/<fid>/tasks/<dir>` 与 `agents/<a>/projects/<p>/tasks/<dir>`。形状不认识 → undefined。 */
+function ownerOfHomeMount(mount: string): { agentId: string; projectId: string; dirName: string; featureId?: string } | undefined {
   const parts = dirname(mount).split(sep);
   const n = parts.length;
   if (n < 5) return undefined;
-  if (parts[n - 2] !== "tasks" || parts[n - 4] !== "projects") return undefined;
-  const dirName = parts[n - 1];
-  const projectId = parts[n - 3];
-  const agentId = parts[n - 5];
-  if (dirName === undefined || projectId === undefined || agentId === undefined) return undefined;
+  if (parts[n - 2] !== "tasks") return undefined;
+  const dirName = parts[n - 1] ?? "";
+  // 正式位置：.../feature/<fid>/tasks/<dir>
+  if (n >= 8 && parts[n - 4] === "feature" && parts[n - 6] === "projects") {
+    const featureId = parts[n - 3] ?? "";
+    const projectId = parts[n - 5] ?? "";
+    const agentId = parts[n - 7] ?? "";
+    if (dirName === "" || featureId === "" || projectId === "" || agentId === "") return undefined;
+    return { agentId, projectId, dirName, featureId };
+  }
+  // 迁移窗口的旧位置：.../projects/<pid>/tasks/<dir>
+  if (parts[n - 4] !== "projects") return undefined;
+  const projectId = parts[n - 3] ?? "";
+  const agentId = parts[n - 5] ?? "";
+  if (dirName === "" || projectId === "" || agentId === "") return undefined;
   return { agentId, projectId, dirName };
 }
 

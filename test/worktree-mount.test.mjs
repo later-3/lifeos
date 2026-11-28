@@ -125,7 +125,7 @@ test("T6 活性（home-check）：挂载点内部缺说明文件仍必须报—�
   const task = created.task;
 
   // 工作区形态：文档在 <taskDir>/home/agents/<a>/projects/<p>/tasks/<dir>/
-  const doc = join(task.path, "home", "agents", agentId, "projects", projectId, "tasks", task.dirName);
+  const doc = join(task.path, "home", "agents", agentId, "projects", projectId, "feature", "f-default", "tasks", task.dirName);
   await mkdir(doc, { recursive: true });
   for (const file of ["task.md", "AGENTS.md", "concept-space.md", "flywheel.md", "01-background.md", "02-plan.md"]) {
     await writeFile(join(doc, file), file === "task.md" ? `# 活性检查\n\nID: ${task.id}\n类型：general\n类别：G 普通任务\n状态：进行中\n` : `# ${file}\n`);

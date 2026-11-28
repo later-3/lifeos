@@ -175,10 +175,16 @@ export async function docChangesByTask(): Promise<Map<string, { count: number; o
     const xy = entry.slice(0, 2);
     const path = entry.slice(3);
     if (xy.includes("R") || xy.includes("C")) i += 1;   // 跳过旧路径
-    const match = /^agents\/([^/]+)\/projects\/([^/]+)\/tasks\/(\d{4})-(.+?)\//.exec(path);
+    // 两种形状都认（协议 §6.5 + 迁移窗口）：
+    //   agents/<a>/projects/<p>/feature/<fid>/tasks/<NNNN-标题>/…
+    //   agents/<a>/projects/<p>/tasks/<NNNN-标题>/…
+    // key 只到 `agent/project/编号`：检视候选是按 Task 汇总的，带上 feature 会让同一个 Task 对不上。
+    const withFeature = /^agents\/([^/]+)\/projects\/([^/]+)\/feature\/[^/]+\/tasks\/(\d{4})-(.+?)\//.exec(path);
+    const legacy = withFeature === null ? /^agents\/([^/]+)\/projects\/([^/]+)\/tasks\/(\d{4})-(.+?)\//.exec(path) : null;
+    const match = withFeature ?? legacy;
     if (match === null) continue;
     const key = `${match[1]}/${match[2]}/${match[3]}`;
-    const afterTask = path.slice(`agents/${match[1]}/projects/${match[2]}/tasks/${match[3]}-${match[4]}/`.length);
+    const afterTask = path.slice(match[0].length);
     const isDaily = afterTask.startsWith("daily/");
     const current = out.get(key);
     if (current === undefined) {

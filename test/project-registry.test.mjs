@@ -73,18 +73,20 @@ test("项目绑定目录带结构骨架与默认 Task；老绑定在列出时补
   const { project } = await registerProject("lifeosagent", dir);
   const bindDir = join(home, "agents", "lifeosagent", "projects", project.id);
 
-  for (const file of ["AGENTS.md", "concept-space.md", "flywheel.md", "specs/index.json", "tasks/AGENTS.md", "sessions/AGENTS.md"]) {
+  for (const file of ["AGENTS.md", "concept-space.md", "flywheel.md", "specs/index.json", "sessions/AGENTS.md"]) {
     assert.ok((await stat(join(bindDir, file))).isFile(), `${file} 应存在`);
   }
-  for (const sub of ["cases", "knowledge", "tools", "todo", "memory", "task-types", "specs", "sessions", "tasks"]) {
+  for (const sub of ["cases", "knowledge", "tools", "todo", "memory", "task-types", "specs", "sessions"]) {
     assert.ok((await stat(join(bindDir, sub))).isDirectory(), `${sub}/ 应存在`);
     assert.ok((await stat(join(bindDir, sub, "AGENTS.md"))).isFile(), `${sub}/AGENTS.md 应存在`);
   }
   await assert.rejects(stat(join(bindDir, "daily")), "项目层不建 daily/（日志在默认 Task 里）");
   await assert.rejects(stat(join(bindDir, "project.json")), "绑定目录不写 project.json");
-  const defaults = (await readdir(join(bindDir, "tasks"))).filter((name) => name.endsWith("-default"));
+  // 协议 §6.5：Task 在 feature 下的 tasks/ 里；项目层不再预建那个目录。
+  const defaultTasksRoot = join(bindDir, "feature", "f-default", "tasks");
+  const defaults = (await readdir(defaultTasksRoot)).filter((name) => name.endsWith("-default"));
   assert.deepEqual(defaults, ["0001-default"], "每个 Agent × 项目一个默认 Task");
-  assert.match(await readFile(join(bindDir, "tasks", "0001-default", "task.md"), "utf8"), /^类型：daily$/m);
+  assert.match(await readFile(join(defaultTasksRoot, "0001-default", "task.md"), "utf8"), /^类型：daily$/m);
 
   await writeFile(join(bindDir, "AGENTS.md"), "自定义内容\n");
   await listAgentProjects("lifeosagent");

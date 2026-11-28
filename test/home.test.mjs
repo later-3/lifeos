@@ -29,9 +29,10 @@ test("家目录不存在 → 从 .lifeos 模板整树复制并写收据", async 
     "agents/lifeosagent/projects/workspace/concept-space.md",
     "agents/lifeosagent/projects/workspace/sessions",
     "agents/lifeosagent/projects/workspace/specs/index.json",
-    "agents/lifeosagent/projects/workspace/tasks/0001-default/task.md",
-    "agents/lifeosagent/projects/workspace/tasks/0001-default/daily/AGENTS.md",
-    "agents/lifeosagent/projects/lifeos/tasks/0001-default/task.md",
+    "agents/lifeosagent/projects/workspace/feature/f-default/feature.json",
+    "agents/lifeosagent/projects/workspace/feature/f-default/tasks/0001-default/task.md",
+    "agents/lifeosagent/projects/workspace/feature/f-default/tasks/0001-default/daily/AGENTS.md",
+    "agents/lifeosagent/projects/lifeos/feature/f-default/tasks/0001-default/task.md",
     "projects/workspace/project.json",
     "projects/workspace/flywheel.md",
     "projects/workspace/specs/index.json",
@@ -91,7 +92,7 @@ test("安装后：默认 Task 与 LifeOS 项目身份（仓库路径占位已替
   await installHome(process.cwd(), home);
   const project = JSON.parse(await readFile(join(home, "projects", "lifeos", "project.json"), "utf8"));
   assert.equal(project.path, process.cwd(), "project.json 的 path 应为安装时的仓库根");
-  const task = await readFile(join(home, "agents", "lifeosagent", "projects", "workspace", "tasks", "0001-default", "task.md"), "utf8");
+  const task = await readFile(join(home, "agents", "lifeosagent", "projects", "workspace", "feature", "f-default", "tasks", "0001-default", "task.md"), "utf8");
   assert.match(task, /^ID: 0001$/m);
   assert.match(task, /^类型：daily$/m);
 });

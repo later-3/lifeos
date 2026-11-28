@@ -111,7 +111,7 @@ test("S1-9 /api/tasks **必须**看到只存在于工作区文档里的 Task（�
   const task = created.task;
 
   // 真实形态：文档在工作区（`<taskDir>/home/agents/.../tasks/<dir>/`），主区只有 `home/` 挂载点。
-  const worktreeDoc = join(task.path, "home", "agents", "lifeosagent", "projects", "workspace", "tasks", task.dirName);
+  const worktreeDoc = join(task.path, "home", "agents", "lifeosagent", "projects", "workspace", "feature", "f-default", "tasks", task.dirName);
   await mkdir(worktreeDoc, { recursive: true });
   const { readFile, rename } = await import("node:fs/promises");
   await writeFile(join(worktreeDoc, "task.md"), await readFile(join(task.docPath, "task.md"), "utf8"), "utf8");

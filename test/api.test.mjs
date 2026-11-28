@@ -389,7 +389,7 @@ test("会话切换 Task：只更新 activeTaskId 与下一轮装配，校验项�
     const parts = await buildPromptParts("lifeosagent", "workspace", task.task.id);
     assert.match(parts.harnessSection, /当前 Task · 000[0-9]-switch-probe\/task\.md/);
     assert.match(parts.harnessSection, /switch-probe/);
-    await import("node:fs/promises").then(({ access }) => access(join(home, "agents", "lifeosagent", "projects", "workspace", "tasks", task.task.dirName, "task.md")));
+    await import("node:fs/promises").then(({ access }) => access(join(home, "agents", "lifeosagent", "projects", "workspace", "feature", "f-default", "tasks", task.task.dirName, "task.md")));
   } finally { server.close(); }
 });
 
@@ -634,7 +634,7 @@ test("Agent 生命周期：创建（slug id/骨架/无预置会话）与归档�
     assert.equal(record.description, "评审助手");
     assert.equal("defaultSessionId" in record, false, "新 Agent 不写预置会话（只随出厂模板）");
     await access(join(home, "agents", "code-reviewer", "identity.md"));
-    await access(join(home, "agents", "code-reviewer", "projects", "workspace", "tasks", "0001-default", "daily"));
+    await access(join(home, "agents", "code-reviewer", "projects", "workspace", "feature", "f-default", "tasks", "0001-default", "daily"));
 
     // 同名再建 → 200 + 同一个 id（幂等，不产生第二个实体）；缺 name → 400
     const sameAgain = await fetch(`${base}/api/agents`, {
@@ -670,7 +670,7 @@ test("Agent 生命周期：创建（slug id/骨架/无预置会话）与归档�
     const archived = JSON.parse(await readFile(join(home, "agents", "code-reviewer", "agent.json"), "utf8"));
     assert.ok(typeof archived.archivedAt === "string", "归档 = 写 archivedAt（可恢复）");
     await access(join(home, "agents", "code-reviewer", "identity.md"));           // identity 保留
-    await access(join(home, "agents", "code-reviewer", "projects", "workspace", "tasks", "0001-default", "daily"));   // 记录目录保留
+    await access(join(home, "agents", "code-reviewer", "projects", "workspace", "feature", "f-default", "tasks", "0001-default", "daily"));   // 记录目录保留
 
     // 重复归档 404；不存在 404
     assert.equal((await fetch(`${base}/api/agents/code-reviewer`, { method: "DELETE" })).status, 404);

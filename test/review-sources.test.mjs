@@ -73,7 +73,7 @@ test("共享层文档改动进文档源（Task 目录之外的改动不再看不
 
 test("老 Task（没有 home/）退回历史形态：文档源 = Task 目录", async () => {
   const home = await mkdtemp(join(tmpdir(), "lifeos-legacy-"));
-  const taskDir = join(home, "agents", "a", "projects", "p", "tasks", "0001-old");
+  const taskDir = join(home, "agents", "a", "projects", "p", "feature", "f-default", "tasks", "0001-old");
   await mkdir(taskDir, { recursive: true });
   await writeFile(join(taskDir, "task.md"), "# old\n\nID: 0001\n");
   process.env.LIFEOS_HOME = home;
@@ -105,7 +105,7 @@ test("HTTP：GET review-sources 响应带 taskDir（前端手点按钮用它开�
   // 等于对着 worktree 根算 diff → 0 文件 / "不是 git 仓库"（用户实测）。响应现在显式回 taskDir。
   const { server, base, home } = await start();
   try {
-    const taskDir = join(home, "agents", "lifeosagent", "projects", "workspace", "tasks", "0099-x");
+    const taskDir = join(home, "agents", "lifeosagent", "projects", "workspace", "feature", "f-default", "tasks", "0099-x");
     await mkdir(join(taskDir, "home"), { recursive: true });
     const response = await fetch(`${base}/api/agents/lifeosagent/projects/workspace/tasks/0099-x/review-sources`);
     assert.equal(response.status, 200);
@@ -122,7 +122,7 @@ test("HTTP：GET review-sources 响应带 taskDir（前端手点按钮用它开�
 test("skip-worktree 的路径不得进 worktree diff 快照（0018：submodule→软链的 typechange 噪声）", async () => {
   const { home } = await installedGitHome();
   process.env.LIFEOS_HOME = home;
-  const taskDir = join(home, "agents", "a", "projects", "p", "tasks", "0001-x");
+  const taskDir = join(home, "agents", "a", "projects", "p", "feature", "f-default", "tasks", "0001-x");
   const worktree = join(taskDir, "repo");
   await mkdir(worktree, { recursive: true });
   await git(worktree, ["init", "-q", "-b", "main"]);
