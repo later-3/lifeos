@@ -20,14 +20,14 @@ import { resolveTaskDir } from "./tasks.ts";
 import {
   abortRetryOf, abortSession, annotationsOf, appendAnnotation, consumeAnnotations, toStoredAnnotation,
   applyAgentDefaultModel, broadcast, compactSession, createSession, deleteSession, getSession, messagesOf, sessionImageBytesOf, pendingSessions,
-  applyAgentDefaultThinking, nameSessionFromFirstMessage, pruneSessionViewsOnce, reserveTurn, sessionExists, sessionIntegrity, turnLastOf, queueSessionInput, readSessionEntries, renameSession, runTurn, sessionCwd, sessionMeta, payloadMetaOf,
+  applyAgentDefaultThinking, cwdForSession, nameSessionFromFirstMessage, pruneSessionViewsOnce, reserveTurn, sessionExists, sessionIntegrity, turnLastOf, queueSessionInput, readSessionEntries, renameSession, runTurn, sessionCwd, sessionMeta, payloadMetaOf,
   setSessionModel, setSessionThinking, globalSnapshot, THINKING_LEVELS, markSessionViewed, projectIdOfSession,
 } from "./agent-host.ts";
 import { browse, listTree, readContent, readRoots, registerRoot } from "./fs.ts";
 import { loadAttachmentForServe } from "./attachment-serve.ts";
 import { referencedImagePaths } from "./attachment-references.ts";
 import { railTicksOf } from "./rail-ticks.ts";
-import { bindProject, listAgentProjects, projectOverview, readProjectManifest, readProjectManifests, unbindProject } from "./projects.ts";
+import { bindProject, cwdOfProject, listAgentProjects, projectOverview, readProjectManifest, readProjectManifests, resolveProjectTarget, unbindProject, type ProjectTarget } from "./projects.ts";
 import { archiveAgent, createAgent, listAgents, readAgent, writeAgent, type AgentDefinition } from "./agents.ts";
 import {
   MAX_AVATAR_BYTES, avatarExists, normalizeName, readProfile, readProfileAvatar, storeProfileAvatar, writeProfile,
@@ -58,20 +58,24 @@ const STREAM_PING_MS = 10_000;
 // boundProjectIds 是旧设计的死字段（写而不读），已删；旧文件里的同名键在写回时被剥掉。
 const agentsRoot = () => join(resolveHome(), "agents");
 
-type ResolvedProject = { id: string; name: string; path?: string };
-
 /**
  * 会话的 cwd：**由它所属项目决定**，与后端进程的启动目录无关。
  * 修过的 bug：曾经用 `process.cwd()`（后端从哪儿启动就是哪儿）当 cwd →
  * 恢复旧会话时工具作用域跑偏（还会顺带把用户仓库的 AGENTS.md 注入 project_context）。
  */
 export async function cwdOfSession(agent: AgentDefinition, sessionId: string): Promise<string> {
-  const pid = await projectIdOfSession(agent.id, sessionId);
-  if (pid !== undefined) {
-    const project = await resolveProject(agent, pid);
-    return project === undefined || project.id === "workspace" ? resolveHome() : project.path ?? resolveHome();
-  }
-  return sessionCwd(agent.id, sessionId) ?? resolveHome();     // 刚建、还没落盘：用内存态；都没有 → 家目录
+  /*
+   * **唯一实现在 `agent-host.ts` 的 `cwdForSession()`**（api 2.7）。
+   *
+   * 上一版这里是 `resolveSessionCwd() ?? sessionCwd() ?? resolveHome()`，头注却说
+   * "这是读路径的兜底、不参与决定工具根" —— **那句话是假的**（reviewer 0005 · P7-c r3 的 P1-N3）：
+   * `POST …/sessions/:sessionId/messages` 就是用它 `getSession()` 把会话装进内存的，
+   * 而 `runTurn` 用的正是内存里那条会话的 cwd。所以这个函数**就是**决定工具根的地方。
+   *
+   * 现在四步都写在 `cwdForSession()` 里（项目身份 → 会话头 → 内存态 → 家目录），
+   * 每一步都是确定值，**不会落到 `process.cwd()`**。
+   */
+  return await cwdForSession(agent.id, sessionId);
 }
 
 /**
@@ -82,23 +86,13 @@ export async function cwdOfSession(agent: AgentDefinition, sessionId: string): P
 const agentProjectsRoot = (agentId: string) => join(agentsRoot(), agentId, "projects");
 
 /**
- * 解析项目（名称一律取真实目录名）：
- * - workspace：内置默认项目（cwd = 家目录）；
- * - 外部项目：该 Agent 私有层有 manifest → cwd = manifest.path；
- * - 内部项目：projects/<pid> 目录存在即可用（cwd = 该目录）——「结构即事实」，不要求先注册。
+ * 项目 → 运行目标。**唯一实现在 `src/projects.ts` 的 `resolveProjectTarget()`**。
+ *
+ * 本文件原来自己有一份逐字相同的实现；P7-c 复审（reviewer 0005 · P1-N1）查出
+ * 「同一个项目、三条建会话路径三个 cwd」的根因就是这种"各处一套"。搬走后下面是薄包装，
+ * 只是为了让下方 8 个调用点不用跟着改（它们关心的都是"能不能用、叫什么"）。
  */
-async function resolveProject(agent: AgentDefinition, pid: string): Promise<ResolvedProject | undefined> {
-  if (pid === "workspace") return { id: "workspace", name: "workspace" };
-  const manifest = await readProjectManifest(agent.id, pid);
-  if (manifest !== undefined) return { id: manifest.id, name: basename(manifest.path) || manifest.name, path: manifest.path };
-  // 旧 URL（?project=<uuid>）兼容：目录名已迁移为可读名，按 legacyId/id 反查
-  for (const entry of (await readProjectManifests(agent.id)).values()) {
-    if (entry.id === pid || entry.legacyId === pid) return { id: entry.id, name: basename(entry.path) || entry.name, path: entry.path };
-  }
-  const info = await stat(join(agentProjectsRoot(agent.id), pid)).catch(() => undefined);
-  if (info?.isDirectory() === true) return { id: pid, name: pid, path: join(agentProjectsRoot(agent.id), pid) };
-  return undefined;
-}
+const resolveProject = async (agent: AgentDefinition, pid: string): Promise<ProjectTarget | undefined> => await resolveProjectTarget(agent.id, pid);
 
 // —— Agent 配置工具（2026-10-18）——
 const SENSITIVE_KEY = /^(api[-_]?key|authorization|access[-_]?token|secret|password)$/i;
@@ -149,9 +143,8 @@ async function readModelsProviders(): Promise<Record<string, string[]>> {
 }
 const agentConfigPath = (id: string) => join(agentsRoot(), id, "projects", "workspace", "config.json");
 
-function problem(code: string, message: string, status: 400 | 403 | 404 | 409 | 413 | 422 | 503) {
-  return { body: { error: { code, message } }, status } as const;
-}
+import { problem } from "./problem.ts";
+import { registerRoomRoutes } from "./room-routes.ts";
 
 /** 某 project 的会话目录：结构即事实（`agents/<id>/projects/<pid>/sessions/`，协议 §12.1）。 */
 function projectSessionsDir(agentId: string, projectId: string): string {
@@ -410,12 +403,19 @@ app.use(async (c, next) => {
     const agent = await readAgent(c.req.param("id"));
     if (agent === undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
     const pid = c.req.param("pid");
-    const project = await resolveProject(agent, pid);
-    if (project === undefined) {
-      const error = problem("project_not_found", "找不到这个 project（未注册或未绑定）", 404); return c.json(error.body, error.status);
+    /*
+     * cwd 走 `cwdOfProject()`（唯一实现，与房间 @ / ask / send 共用）。
+     *
+     * 上一版这里是 `project.id === "workspace" ? home : project.path!` —— 那句 `!` 是谎：
+     * `resolveProject` 的第 4 条分支（内部项目）**不给 path**，于是 cwd = `undefined`，
+     * 而 `createSession` 只用它当工具根，不报错（reviewer 0005 · P7-c 的 P1-N1 同族）。
+     */
+    const cwd = await cwdOfProject(agent.id, pid);
+    if (!cwd.ok) {
+      const error = problem(cwd.code, cwd.message, cwd.code === "project_not_found" ? 404 : 400);
+      return c.json(error.body, error.status);
     }
-    const sessionCwd = project.id === "workspace" ? resolveHome() : project.path!;
-    return c.json({ sessionId: await createSession(agent.id, sessionCwd, pid) });
+    return c.json({ sessionId: await createSession(agent.id, cwd.cwd, pid) });
   });
 
   // 当前项目的任务清单（UI 的 /task 切换器读取；不产生文件、不建索引）。
@@ -784,9 +784,15 @@ app.use(async (c, next) => {
     const turn = runTurn(agent.id, sessionId, body.text, { images: images.images, reserved: slot });
     void turn.then((result) => {
       if (result.ok) return;
-      // 占位成功却拿到 busy：理论上不可达（占位就是判据）。释放占位并记日志，不静默吞。
+      /*
+       * 占位成功但回合没起来。两种 reason 分开（reviewer 0005 · P7-c r3 的 P1-N2）：
+       * `busy` = 撞上"已受理未开跑"的窗口（warn，重发即可）；
+       * `not_found` = 会话没装载（**这里不可能**：上面 `getSession()` 刚装载过，
+       * 除非这期间被删 —— 那属于缺陷级，记 error）。
+       */
       slot.release();
-      void log.error("http", "messages", "占位成功但 runTurn 回报 busy", { sessionId, agentId: agent.id });
+      const level = result.reason === "not_found" ? "error" as const : "warn" as const;
+      void log[level]("http", "messages", `占位成功但 runTurn 回报 ${result.reason}`, { sessionId, agentId: agent.id });
     }).catch((error: unknown) => {
       void log.error("http", "messages", "runTurn 抛出未捕获错误", {
         sessionId, agentId: agent.id, details: { message: error instanceof Error ? error.message : String(error) },
@@ -1769,6 +1775,36 @@ app.use(async (c, next) => {
     },
   };
   app.use("/*", serveStatic(distOptions));
+  /*
+   * 房间消息（P7-c）：`/rooms/:roomId/messages` 的 GET / POST。
+   *
+   * 单独一个模块（`src/room-routes.ts`）而不是又往这个文件里堆 —— `server.ts` 已经 1700+ 行、
+   * 35+ 条路由（`specs/review/review.md` §7 的存量缺口），新功能不再加进来。
+   *
+   * ctx 只注入两件本文件已有的能力：开跑的闸（draining）与建会话的 cwd 推导 ——
+   * 房间模块不反向依赖 server 的状态。
+   */
+  registerRoomRoutes(app, {
+    guard: () => (isDraining()
+      ? { code: "backend_draining", message: "后端正在等待重启（开发热更新）：正在跑的回合结束后会自动重启，请稍后再发", status: 503 as const }
+      : undefined),
+    /*
+     * cwd 与普通建会话**同一处实现**（`cwdOfProject()`）。
+     *
+     * 上一版这里是本地闭包 + `return resolveHome()` 兜底，注释写"回落家目录是安全的"，
+     * 理由是"cwd 只决定工具在哪个目录跑"。**那一句恰好把最要紧的部分说轻了** ——
+     * cwd 就是 Agent 的 `read`/`bash`/`edit` 的根。
+     * 实测（reviewer 0005 · P7-c 的 P1-N1 / `evidence/p7c/complaint-p1n1.mjs`）：
+     * 共享层 `project.json` 丢 `path` 时，`ensurePeerProject` 说"已经绑了"、这里说"查不到"，
+     * 两条判据分叉 → 新会话落在**家目录**里跑，无 warn、无日志、接口照样 202。
+     */
+    sessionCwd: async (agentId, projectId) => {
+      const verdict = await cwdOfProject(agentId, projectId);
+      if (!verdict.ok) return { ok: false, code: verdict.code, message: verdict.message };
+      return { ok: true, cwd: verdict.cwd };
+    },
+  });
+
   // 页面回退只给**看起来不是文件**的路径（前端状态全在 query 里，没有路径路由）。
   app.get("/*", async (c, next) => {
     if (looksLikeFile(c.req.path)) return next();

@@ -241,9 +241,9 @@ test("T0016-12 home:check 不把 evidence/ 里的外部仓库当成协作层（�
   const home = await mkdtemp(join(tmpdir(), "home-check-"));
   try {
     await writeFile(join(home, "AGENTS.md"), "# 根\n", "utf8");
-    const repo = join(home, "agents", "a", "projects", "p", "tasks", "0001-t", "evidence", "repos", "x", "packages", "ai", "src");
+    const repo = join(home, "agents", "a", "projects", "p", "feature", "f-default", "tasks", "0001-t", "evidence", "repos", "x", "packages", "ai", "src");
     await mkdir(repo, { recursive: true });
-    await writeFile(join(home, "agents", "a", "projects", "p", "tasks", "0001-t", "evidence", "AGENTS.md"), "# evidence\n", "utf8");
+    await writeFile(join(home, "agents", "a", "projects", "p", "feature", "f-default", "tasks", "0001-t", "evidence", "AGENTS.md"), "# evidence\n", "utf8");
     const report = await checkHome(home);
     const falseErrors = report.errors.filter((line) => line.includes("evidence/repos"));
     assert.deepEqual(falseErrors, [], "evidence/ 内部不应被要求 AGENTS.md");

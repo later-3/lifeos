@@ -15,14 +15,15 @@
 | 知识库 | 可复用的领域知识，带出处 | 按主题组织的文档，放在 `knowledge/` | 不按时间组织 |
 | 工具 | 反复做的操作，做成可以直接用的东西 | 放在归属层的 `tools/<工具>/`，配说明书 | 注册给运行时是可选的，不是工具的定义 |
 | 待办 | 还没成为任务的一句话 | 放在所在层的 `todo/` | 不是任务，没有目录与类型 |
-| 任务（Task） | 有目标、需要落盘、可追溯的工作单元；Agent 与用户的交互以它为粒度 | 目录 `tasks/<NNNN>-<标题>/`，`task.md` 为唯一状态源 | 不是待办；不是一次会话 |
+| **feature（需求）** | **一个需求，跨 Agent；是 Task 的上一级** | 目录 `projects/<pid>/feature/<fid>/`（共享层权威，Agent 层只指针）；`feature.json.tasks[]` 是成员关系的唯一权威；`docs/` 是需求文档 | 不是 room（room 管会话，feature 管需求）；不是 project；不是 Task（它跨 Agent、无状态）；**不是工具**——文件就是接口，Agent 用 `ls`/`read` 自己看 |
+| 任务（Task） | 有目标、需要落盘、可追溯的工作单元；Agent 与用户的交互以它为粒度；**归属 1 个 Agent + 1 个 feature** | 目录 `feature/<fid>/tasks/<NNNN>-<标题>/`，`task.md` 为唯一状态源；完整坐标是四元组 `{agentId, projectId, featureId, taskId}` | 不是待办；不是一次会话；**不是只属于 Agent × 项目**（feature 是归属的一部分） |
 | 任务类型 | 同一类 Task 的规则与文件骨架 | `task-types/<类型>/`：`template.json`、`TEMPLATE.md`、`AGENTS.md` | 不是 Task 本身 |
-| 默认 Task（日常） | 每个 Agent × 项目一个，承载日常对话，按天分片 | 类型 `daily`，`tasks/0001-default/`，内容在 `daily/` | 不是某件具体工作，不会完成或删除 |
+| 默认 Task（日常） | 每个 Agent × 项目一个，承载日常对话，按天分片 | 类型 `daily`，`feature/f-default/tasks/0001-default/`，内容在 `daily/` | 不是某件具体工作，不会完成或删除 |
 | 普通 Task | 用户下达的具体工作 | 类型由模板定义（如 `development`、`general`，可扩展）；状态是记录，可随时改回进行中 | 不是日常对话的落点 |
-| Task ID | Task 在所属层内的稳定编号 | 四位连续编号 `NNNN`，目录名 `NNNN-标题`，`task.md` 写 `ID:` | 标题可以改，ID 不变 |
-| 指针（activeTaskId） | 会话当前引用的 Task | 会话里的一条记录；每轮开始读取 | 不是绑定；不会把内容复制进会话 |
+| Task ID | Task 在所属层内的稳定编号 | 四位连续编号 `NNNN`，在**该 feature 的** `tasks/` 内连续；目录名 `NNNN-标题`，`task.md` 写 `ID:` | 标题可以改，ID 不变；**不能只写 `0038`**，必须带 `featureId` |
+| 指针（activeTaskId） | 会话当前引用的 Task 与 feature | 会话里两条记录，**成对写**（`activeTaskId` + `activeFeatureId`）；每轮开始读取 | 不是绑定；不会把内容复制进会话；**不得只写一个** |
 | 说明文件（AGENTS.md） | 目录的说明：里面有什么、怎么用 | 每个目录都有一份；外层说明子项，内层说明自己 | 不是规则本身（规则在规范里） |
-| 协作层级 | 内容属于谁、谁必须遵守的层 | 共享 workspace、共享项目、Agent × 项目、Task、会话、轮次 | 不是目录深度 |
+| 协作层级 | 内容属于谁、谁必须遵守的层 | 共享 workspace、共享项目、**feature**、Agent × 项目（Task / 会话）、轮次 | 不是目录深度 |
 | Agent 本身 | Agent 的配置、身份、独有的工具与记忆 | `agents/<id>/` 根目录 | 不是协作层级，不设飞轮与案例 |
 | workspace | 默认项目：共享 workspace 与 Agent 的默认项目同名、不同层 | 共享的 `projects/workspace/`；每个 Agent 的 `projects/workspace/` | 默认项目的结构与其他项目相同 |
 | 会话 | 一次连续对话的原始记录（JSONL） | 属于 Agent × 项目的 `sessions/` | 不是日志，也不是沉淀 |
@@ -31,3 +32,6 @@
 | 作用域 | 谁必须遵守某条内容 | 与协作层级一致，加载时从外到内逐层追加 | 不是覆盖关系 |
 | 提升 | 把低层内容升到更高层 | 移动正文，原处留指针；不复制 | 不是复制一份 |
 | 内容要求 | 某目录的产物"必须包含什么"的条款 | 写在协议目录 skeleton 的 dir-*.md 里，由 AGENTS.md 生成引用 | 不是格式模板；也不是任务内容 |
+| 假写（silent no-op write） | 接口返回成功但配置不落盘的产品行为；多见于免费版锁定功能 | 出现在"改配置"场景：写完必须读回验证 | 不等于写失败（报错）；不等于写延迟 |
+| API 令牌（personal access token） | 长期有效的 API 认证凭据，替代会话登录 | 路由器/云服务的 API 认证；存在固定路径 + 收紧权限，不入文档 | 不是密码本身；不是会话 cookie |
+| UI 代点 | Agent 用无头浏览器替用户操作 Web 界面 | 当 API 层被产品封锁时的最后操控通道 | 不是"让用户去点"；不是爬虫抓数据 |

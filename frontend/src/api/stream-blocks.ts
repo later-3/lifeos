@@ -1,4 +1,5 @@
 import type { Block } from "../views/Message.tsx";
+import { nonEmptyId } from "./peer-handle.ts";
 
 /**
  * 流式块归并（纯函数，供 App 的 SSE 处理与单测使用）。
@@ -16,7 +17,15 @@ export type StreamEvent =
   | { type: "delta"; index: number; text: string; segment?: string }
   | { type: "tool_call"; index: number; id: string; name: string; arguments: unknown; segment?: string }
   | { type: "tool_start"; id: string; name: string; arguments: unknown }
-  | { type: "tool_update"; id: string }
+  /**
+   * 工具执行中的进度。`peerSessionId` 只有 `lifeos_ask` / `lifeos_send` 会给。
+   *
+   * 后端在 ask/send **拿到对端会话 id 之后、`runTurn` 之前**调一次 `onUpdate({ details: { sessionId } })`，
+   * `tool_execution_update` 就带着它下来了（`src/stream-events.ts` 的 `peerSessionIdOf()`）。
+   * 这是「查看对话过程」能在工具运行期间就出现的**唯一**依据：`tool_result` 落地之前，
+   * 前端本来没有任何办法知道这条调用产生了哪条对端会话（实测 ask 阻塞 10–30 分钟，Task 0034 · P1）。
+   */
+  | { type: "tool_update"; id: string; peerSessionId?: string }
   | { type: "tool_result"; id: string; isError: boolean; text: string; truncated: boolean; durationMs?: number; images?: Array<{ data: string; mimeType: string }> }
   | { type: "retrying"; attempt: number; maxAttempts: number; delayMs: number; message: string }
   | { type: "retry_end"; success: boolean; attempt?: number; finalError?: string }
@@ -202,8 +211,20 @@ export function applyStreamEvent(state: StreamState, event: StreamEvent): Stream
   if (event.type === "tool_update") {
     const found = findTool(state, event.id);
     if (found === undefined) return state;
+    /*
+     * 对端会话句柄：**只在有值时写**。两件不能做的事：
+     *
+     *  1. 不能写 `{ ...block, peerSessionId: event.peerSessionId }` —— 老事件（没有该字段）会让这个键
+     *     以 `undefined` 存在，而前一条带值的 update 之后再收到不带值的 update 时，会把**已有的值冲掉**。
+     *  2. 不能把空串当有值 —— 后端 `peerSessionIdOf()` 用的就是 `!== ""`，两边口径必须一致，
+     *     否则 `canOpenPeer` 会为 `""` 变真，点开是一条不存在的会话（`404 entry_not_found` 那一族）。
+     *     这条口径现在只有一处：`peer-handle.ts` 的 `nonEmptyId()`（渲染层也调它）。
+     */
+    const peer = nonEmptyId(event.peerSessionId);
     return {
-      ...updateBlock(state, found.segment, found.slot, (block) => block.type === "toolCall" ? { ...block, running: true } : block),
+      ...updateBlock(state, found.segment, found.slot, (block) => block.type === "toolCall"
+        ? { ...block, running: true, ...(peer !== undefined ? { peerSessionId: peer } : {}) }
+        : block),
       phase: "tool",
     };
   }

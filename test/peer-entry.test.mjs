@@ -20,12 +20,12 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installHome } from "../src/home.ts";
 import { startOn } from "./server-harness.mjs";
+import { peerSessionIdFromBlock } from "../frontend/src/api/peer-handle.ts";
 
 const SESSION_ID = "01a1f269-86eb-722c-951d-1d2806dba88e";
 
@@ -66,11 +66,25 @@ test("T28-23 后端把 toolResult 的 details.sessionId 搬成结构化 peerSess
   } finally { server.close(); }
 });
 
-test("T28-23b 前端优先读 peerSessionId，文本正则只作老会话兜底且容忍冒号", async () => {
-  const source = await readFile(new URL("../frontend/src/views/Message.tsx", import.meta.url), "utf8");
-  const block = /const peerSessionId = peerTarget === undefined[\s\S]*?;/.exec(source);
-  assert.ok(block, "找不到 peerSessionId 的取值处");
-  const text = block[0];
-  assert.match(text, /block\.peerSessionId/, "必须优先用后端给的结构化字段");
-  assert.match(text, /session:\?\\s\+|session:\?/, "兜底正则必须容忍 `session: <id>` 与 `session <id>` 两种写法");
+test("T28-23b 前端优先读结构化字段；文本正则只作老会话兜底且容忍冒号", async () => {
+  /*
+   * 2026-11-24 改写（reviewer 0005 · P2-5 + FYI）：原来这条是**读源码文本用正则断言**（
+   * `assert.match(source, /block\.peerSessionId/)`），属于"断言实现细节"（testing 2.5）：
+   * 把取值搬进纯函数之后它就红了 —— 而产品行为完全没变。
+   * 现在改成直接断言**那段行为**：`peerSessionIdFromBlock()` 的优先级与容错。
+   */
+  const UNIFIED = "01a1f269-86eb-722c-951d-1d2806dba88e";
+  // ① 结构化字段优先（哪怕结果里写的是另一条）
+  assert.equal(
+    peerSessionIdFromBlock({ peerSessionId: UNIFIED, result: `session: 01a20000-0000-7000-8000-000000000000` }),
+    UNIFIED,
+    "必须优先用后端给的结构化字段",
+  );
+  // ② 两种写法都能容（曾经只认后者，后端改成带冒号之后入口静默消失 16 天）
+  assert.equal(peerSessionIdFromBlock({ result: `session: ${UNIFIED}` }), UNIFIED, "带冒号的写法要能认");
+  assert.equal(peerSessionIdFromBlock({ result: `session ${UNIFIED}` }), UNIFIED, "空格的写法也要能认");
+  // ③ 「空串 = 没有」（reviewer 0005 · P2-5 要求渲染层也判一次）
+  assert.equal(peerSessionIdFromBlock({ peerSessionId: "" }), undefined, "空串不算有值");
+  assert.equal(peerSessionIdFromBlock({ peerSessionId: "", result: `session: ${UNIFIED}` }), UNIFIED, "空串时回落文本兜底");
+  assert.equal(peerSessionIdFromBlock({}), undefined, "什么都没有 → undefined");
 });

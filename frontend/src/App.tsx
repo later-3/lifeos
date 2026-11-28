@@ -825,6 +825,16 @@ export default function App() {
   const restoreReviewFolds = useRef<{ nav: boolean; groups: boolean } | undefined>(undefined);
   /** 检视"放不下"只提示一次，避免 resize 时反复弹 toast */
   const reviewWarned = useRef(false);
+  /**
+   * peer 面板（「查看对话过程」）打开时临时收起的左列。
+   *
+   * **必须独立**（Task 0034 · P1b.1 缺陷 A）：它与 `restoreFolds` / `restoreReviewFolds` 的写入时机
+   * 会重叠（历史 + 检视 + peer 可以先后打开），共用一份 ref 时后打开的那个会盖掉前一个，
+   * 关闭时恢复的是**别人的**折叠状态。
+   */
+  const peerRestoreFolds = useRef<{ nav: boolean; groups: boolean } | undefined>(undefined);
+  /** peer 面板"放不下"只提示一次，避免 resize 时反复弹 toast（与 `reviewWarned` 同款） */
+  const peerWarned = useRef(false);
   const [showTree, setShowTree] = useFold("tree");
   /**
    * 分组折叠（Task 0015 · T15）：`{ [projectId]: true }` = 该组收起。
@@ -910,16 +920,64 @@ export default function App() {
 
 
   // 右侧"与其他 Agent 对话"抽屉：点开工具详情时打开（Task 0013 · M1）
-  /* peerTarget 的 state 已搬进 useOverlays（Task 0017 · P5）；ref 留在本文件（它服务于事件回调）。 */
-  const peerTargetRef = useRef<PeerTarget | undefined>(undefined);
+  /*
+   * `peerTarget` = 用户的**意图**（点了「查看对话过程」）；`activePeer` = **事实**（那一栏真的画出来了）。
+   *
+   * 为什么必须有这一层（Task 0034 · P1b.1 缺陷 B）：`setPanelOpen(false)` 共有 7 条路径，
+   * 只有 `closePeerPanel` 一条顺手清了 `peerTarget`。于是其余 6 条之后，**看不见的面板仍在
+   * `focus.watching` 里订阅对端会话的所有细节事件** —— 与 `MAX_WATCHING` 注释「细节只给在看的人」正相反。
+   *
+   * 修法**不是**在 7 处各补一行 `setPeerTarget(undefined)`（下一条新增的关闭路径必然再漏；
+   * 这一族在 Task 0017 吃过一次，见 `specs/code/frontend/code.md` 2.16「按归属清理必须一处」）。
+   * 而是把"到底在不在看"派生到这一处：**渲染条件与 `sendFocus` 的 `watching` 都只认它**，
+   * 于是 7 条关闭路径自动正确。
+   *
+   * 判据 = **承载 + 意图**，不是宽度（reviewer 0005 · P1b.1 r1 的 P0-1）：
+   * - 桌面：`panelOpen && box.panel > 0` —— 右栏**开着**且真有宽度；
+   * - 手机：`panelOpen` —— 全屏浮层，与列宽无关。
+   *
+   * 为什么不能只用 `box.panel > 0`（上一版就是这么写的，实测漏了第五种成因）：
+   * `box.panel` 的语义是"**右侧这一栏有多宽**"，不是"这一栏里画的是谁"。
+   * 实测路径（1400 视口）：开 peer → 点「收起文件面板」→ 对端面板消失（这帧对）→
+   * 再点「展开文件面板」→ `box.panel > 0` 又成立 → **对端面板复活**且 watching 也回来
+   * （`toggleFilePanelAction` 关面板时不清 `peerTarget`）。
+   * 也就是说：**栏还在，里面换人了** —— 而用户此刻看的是文件树。
+   *
+   * 反过来，`panelOpen` 单独也不够：窗口变窄到放不下时 `box.panel` 会变 0（面板被布局收掉），
+   * 那时 `panelOpen` 仍是 true，只看它就会给一个看不见的面板继续订阅（旧缺陷 B 的病）。
+   * 所以两者**都要**。
+   */
+  const activePeer = peerTarget !== undefined && panelOpen && (isMobile || box.panel > 0) ? peerTarget : undefined;
+  /*
+   * `activePeer` 的即时值，供事件回调（快照/焦点上报）读取。
+   *
+   * 为什么在渲染期赋值而不是 `useEffect`（与 `streamHandlers.current` 同一理由）：`sendFocus` 会被
+   * 事件通道回调触发，那里的闭包是建立连接那一次渲染的；只有渲染期写入的 ref 才是"此刻"。
+   */
+  const activePeerRef = useRef<PeerTarget | undefined>(undefined);
+  activePeerRef.current = activePeer;
   /** 打开对话抽屉之前右侧面板是否已经开着：关闭抽屉时还原，避免留下空面板。 */
   const panelWasOpenBeforePeer = useRef(false);
-  useEffect(() => { peerTargetRef.current = peerTarget; }, [peerTarget]);
 
-  /** 关闭对话抽屉：还原"打开前"的右侧面板状态（用户本来没开面板就一并关掉）。 */
+  /** 关闭对话抽屉：还原"打开前"的右侧面板状态（用户本来没开面板就一并关掉），并恢复临时收起的左列。 */
   function closePeerPanel(): void {
     setPeerTarget(undefined);
     if (!panelWasOpenBeforePeer.current) setPanelOpen(false);
+    /*
+     * 把打开时为腾位置临时收起的左列还回去（与 `closeHistory` / `closeReview` 同构）。
+     *
+     * 为什么只在这里（和窗口变窄的兜底 effect）恢复，而不是按 `activePeer` 派生到一处：
+     * 恢复是**改折叠状态**，而折叠状态也是用户亲手在管的东西。其余 6 条关闭路径都是
+     * "用户开/关了别的东西把面板顶掉"（点左列开关、开历史、开文件面板…），在那里恢复会跟用户
+     * 刚做的动作相反 —— 用户点「助手」想展开那列，恢复又把它收回去，就是一次**死点击**
+     * （2026-11-25 实跑 T-A22 抓到的就是这个：`nav:false`）。
+     * `openPeerPanel` 每次打开都会重置这个 ref，所以其余路径留下的"没还"的记录不会泄到下一次。
+     */
+    const previous = peerRestoreFolds.current;
+    if (previous !== undefined) {
+      peerRestoreFolds.current = undefined;
+      setShowNav(previous.nav); setShowGroups(previous.groups);
+    }
   }
 
   /** 全局事件流的基线序号（快照时取得）：不超过它的事件是快照之前的重放，丢弃。 */
@@ -1150,8 +1208,13 @@ export default function App() {
   useEffect(() => { if (sessionId !== undefined) setRunFacts((f) => markViewed(f, sessionId)); }, [sessionId]);   // 成为焦点即清未读（协议 P1·1.4）
   // 焦点上报（任务 0007）：切会话/切 Agent/页面可见性变化 → 服务端据此路由细节流，并在可见时记已读
   useEffect(() => { sendFocus(); }, [agent?.id, sessionId]);
-  // 打开/关闭"与其他 Agent 对话"抽屉时也要重报：对端会话要加进/移出 watching
-  useEffect(() => { sendFocus(); }, [peerTarget]);
+  // 打开/关闭"与其他 Agent 对话"抽屉时也要重报：对端会话要加进/移出 watching。
+  //
+  // 依赖是 `activePeer` 而**不是** `peerTarget`（Task 0034 · P1b.1 缺陷 B）：面板被别的路径关掉时
+  // `peerTarget` 不变，只有 `activePeer` 变 undefined —— 靠 peerTarget 当依赖，关闭那一刻不会重报，
+  // 服务端就一直留着那条 watching（T-A22 守的就是这条）。
+  // `activePeer` 要么是同一个对象引用、要么是 undefined，所以这里不会每渲染重报。
+  useEffect(() => { sendFocus(); }, [activePeer]);
   useEffect(() => {
     const onVisibility = () => sendFocus();
     document.addEventListener("visibilitychange", onVisibility);
@@ -1459,8 +1522,49 @@ export default function App() {
     }
   }, [history, box.history, showNav, showGroups, setShowNav, setShowGroups]);
 
-  // 面板放不下就收起（视口挤压保护）
-  useEffect(() => { if (!isMobile && panelOpen && !box.panelFits) setPanelOpen(false); }, [isMobile, panelOpen, box.panelFits, setPanelOpen]);
+  /*
+   * 面板放不下就收起（视口挤压保护）。
+   *
+   * Task 0034 · P1b.1 缺陷 A 在这里只补两件事：**桌面才提示**、**提示一次**。
+   * 宽度不够时的“先收左列”不在这里做，而在 `openPeerPanel` 的 trial 里（`:4296-4320`）——
+   * 两个理由：
+   *  ① 用户点左列的「助手」开关想展开它时，若这里又把列收回去，就是一次**死点击**
+   *     （`layout.ts` 顶部注释里已经为这个坑写过一次："点图标展开变成死点击"）；
+   *  ② T-A22 的关闭路径正是“点列车把面板挤掉”，这里收列会让那条路径永远不成立。
+   * 所以：**点击时**尽力把面板开出来（收列）；**已经开着但窗口变窄**时，只关掉并告知原因。
+   *
+   * 改之前的写法是直接 `setPanelOpen(false)`：用户看到的是"点了没反应"（零解释，
+   * 与 `reviewOpen` 那一族同一个病）。
+   */
+  useEffect(() => {
+    // 复位“已提示”：与 `reviewWarned` 同款——提示只对**这一次**开不出来只发一次，
+    // 不能是整个会话只一次（2.6s 后 toast 消失，用户再点一次就真的没反应了）。
+    if (!panelOpen || box.panelFits) { peerWarned.current = false; return; }
+    if (isMobile) return;
+    const peer = peerTarget !== undefined;
+    /*
+     * 同时清 `peerTarget`（只当它在场时）：它是"用户意图"，没有面板承载时留着会变成一个阴的出口——
+     * 下次用户用头部按钮打开**文件**面板时，那个宽席会被这个残留的意图抢走
+     * （渲染条件先看 `activePeer`，而它的判据只是 `box.panel > 0`）。
+     */
+    if (peer) setPeerTarget(undefined);
+    setPanelOpen(false);
+    // 窗口变窄导致面板被强行关掉：临时收起的列也还回去（否则用户会发现列白收了一场）
+    const previous = peerRestoreFolds.current;
+    if (previous !== undefined) {
+      peerRestoreFolds.current = undefined;
+      setShowNav(previous.nav); setShowGroups(previous.groups);
+    }
+    /*
+     * 只在**桌面**弹（上面 `isMobile` 那条已拦）：手机上 peer 面板走全屏表面，
+     * 没有"右侧"这回事，"把窗口放宽"永远不成立——弹出来只会让人以为功能坏了
+     * （与检视那条 `!isMobile` 同理，`mobile-contract.mjs` 已经为那个坑写过一条断言）。
+     */
+    if (peer && !peerWarned.current) {
+      peerWarned.current = true;
+      toast("右侧放不下对话过程：把这个窗口放宽一些，或先关掉文件面板", "error");
+    }
+  }, [isMobile, panelOpen, box.panelFits, peerTarget, setShowNav, setShowGroups, setPanelOpen, setPeerTarget, toast]);
 
   // 输入框自适应：支持 field-sizing 的浏览器走 CSS（composer-autogrow，tokens 定义）；
   // 其余浏览器 JS 兜底，直到高度连续 20 帧稳定才停（避开冷启动时样式未注入的假测量）。
@@ -2562,9 +2666,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       method: "PUT", headers: { "content-type": "application/json" },
       body: JSON.stringify({
         connectionId, agentId: focus.agentId, sessionId: focus.sessionId, visible: focus.visible,
-        // 右侧正在看的对端会话：它的 delta/tool 事件也要投到这个连接（服务端 focus.watching）
-        ...(peerTargetRef.current !== undefined
-          ? { watching: [{ agentId: peerTargetRef.current.agentId, sessionId: peerTargetRef.current.sessionId }] }
+        // 右侧**看得见**的对端会话：它的 delta/tool 事件也要投到这个连接（服务端 focus.watching）。
+        // 用 `activePeerRef` 而不是 `peerTarget`：面板被任何一条路径关掉后就必须停止订阅（缺陷 B）。
+        ...(activePeerRef.current !== undefined
+          ? { watching: [{ agentId: activePeerRef.current.agentId, sessionId: activePeerRef.current.sessionId }] }
           : {}),
       }),
     }).catch(() => undefined);
@@ -4224,9 +4329,88 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   const openPeerPanel = useCallback((target: { agentId: string; sessionId: string; agentName: string }) => {
     // 抽屉靠右侧面板承载（layout.ts：panel 宽度要求 panelOpen），所以必须一并打开
     panelWasOpenBeforePeer.current = panelOpen;
+    /*
+     * 右面板互斥（frontend-spec §3）：完整历史与 peer 面板不能同屏。
+     *
+     * **直接 `setHistory(undefined)`，不调 `closeHistory()`**（reviewer 0005 · P1b.1 r1 的 P1-2）：
+     * `closeHistory()` 末尾会把"开历史时临时收起的左列"还原（`setShowNav(previous.nav)`），
+     * 而 React 的状态更新是异步的 —— 紧接着这次 `openPeerPanel` 里那句 trial 读到的
+     * `showNav` 还是**旧值**（仍收着），于是判"放不下"、不收列；下一帧列被还原成展开，
+     * 宽度不够 → 兜底 effect 关掉面板 + 弹 toast。
+     *
+     * 实测现场（1280，历史开着点「查看对话过程」）：
+     *   基线 peer=0 hist=0 nav=true gh=1 → 历史开 hist=1 nav=false gh=0
+     *   → 点 peer：hist=0 nav=true gh=1、面板没出来、toast「右侧放不下对话过程：…」
+     * **用户看到**：点的是「查看对话过程」，完整历史被关掉了、左列展开、面板没出来。
+     * 2f1f791 对照：历史不会被关、无 toast —— **这条副作用是 A 引入的，而且修完比修之前更糟**。
+     *
+     * 关历史时**不还原折叠**是对的：用户马上要开对端面板，那个面板自己会做 trial 决定收不收列；
+     * 让"关历史"顺手把列展开再让"开面板"收回去，等于两次改同一个状态、还顺序错乱。
+     */
+    if (history !== undefined) {
+      setHistory(undefined);
+      /*
+       * 把历史那一轮的"临时折叠凭据"**移交给 peer**，不是销毁（reviewer 0005 · P1b.1 r2 的 P1-N2）。
+       *
+       * 为什么不能直接清掉（上一版就是这么写的，实测出回归）：
+       * `restoreFolds` 是"这两列是我为了腾位置收起来的"的**唯一凭据**。
+       * 历史把它记下来，然后我们清掉 → 再加上下面 `peerRestoreFolds.current = undefined`，
+       * 紧接着的 trial 看到 `showNav/showGroups` **已经是收着的**（历史收的），判"放得下"、不写记录
+       * → 关掉 peer 时两列就永远收着了。
+       * 实测（1280）：基线 nav=1/groups=1 → 开历史 0/0 → 点 peer 0/0 → **关 peer 后仍是 0/0**；
+       * `e4441bf` 对照是 1/1。也就是说"修完比修之前更糟，而且更隐蔽"（要等下一步动作才发现）。
+       *
+       * 移交之后，关 peer 时由 `closePeerPanel` 按这份记录还原 —— 无论那两列是它自己收的还是历史收的。
+       */
+      peerRestoreFolds.current = restoreFolds.current;
+      restoreFolds.current = undefined;
+    }
+    /*
+     * 没有历史要关时，才清上一轮的记录：面板可能被别的路径（点列车/窗口变窄）关掉，
+     * 那些路径不还列（见 `closePeerPanel` 的注释）。不清就会把上一轮的记录应用到下一次的现场。
+     *
+     * 有历史的那一支**不能**清 —— 那会把上面刚接管的凭据又抹掉（就是 P1-N2 的病）。
+     */
+    if (history === undefined) peerRestoreFolds.current = undefined;
+    /*
+     * 先"试算"一次：左列全展开时放不下就**临时收左列**，而不是默默把面板关掉。
+     *
+     * 为什么必须有这一步（Task 0034 · P1b.1 缺陷 A，实测 2026-11-24）：`panelFits=false` 有两段
+     * ——640–783（真没空间）与 **996–1315**（`overlayLeft` 在这一档翻成 false，左列重新占 576px，
+     * 面板立刻没位置）。995→996 一个像素就让"能开"变成"点了没反应"，而下面那个兜底 effect 只是
+     * `setPanelOpen(false)`，零解释。1280 是 13 寸笔记本的默认缩放宽，不是边缘场景。
+     *
+     * 做法与 `openHistory`（`:1321-1333`）/ 检视 effect（`:1440-1456`）**逐行同构**：先用纯函数
+     * `layout()` 试算"左列全展开"时的结果，放不下则收列并在关闭时恢复。
+     * **不改 `layout.ts`**：`overlayLeft` 只按"聊天不被压破"决定停靠，让它看右侧面板是布局语义问题。
+     *
+     * 两个参数的依据：
+     * - `historyOpen: false` 是"模拟我自己的写入之后"（上面已经把 history 清掉了），与 `openHistory`
+     *   传 `panelOpen: false` 同一个规矩（先算上自己的副作用）；
+     * - 手机上不 trial（`!isMobile`）：那里 peer 面板是**全屏**表面，收左列不会腾出任何宽度，
+     *   只会白改一次用户的折叠状态（与兜底 effect 里那条 `!isMobile` 同一个道理）。
+     *
+     * **trial 的 `requested` 必须是"用户当前状态"，不是"两列全展开"**（reviewer 0005 · P1b.1 r1 的 P1-1）：
+     * 这个 trial 要回答的问题是"**现在**能不能开"，而用户可能已经收起了一两列。
+     * 上一版固定传 `{nav:false,groups:false}`（= 假设两列都开着），于是 1100 这一档：
+     * 用户实际（助手开、分组收）算出来 `panelFits=true`、面板 404 宽 —— 不收也放得下，
+     * 却被判"放不下"、把用户刚展开的列收掉了（实测 `1100 基线 navOpen=true → 开 peer 后 navOpen=false`）。
+     * 我原来注释里"像 760 那一档，收不收都放不下"这句话推广过头了：1100 不是那一档。
+     *
+     * "先算一次收完之后"这一步仍然保留：760 那一档收不收都放不下，白收一次会让两列闪一下
+     * 而对结果没有帮助 —— 那一档留给兜底 effect 解释。
+     */
+    const trial = layout({ viewport, widths, requested: { nav: !showNav, groups: !showGroups }, panelOpen: true, historyOpen: false });
+    if (!isMobile && !trial.panelFits && (showNav || showGroups)) {
+      const foldedTrial = layout({ viewport, widths, requested: { nav: true, groups: true }, panelOpen: true, historyOpen: false });
+      if (foldedTrial.panelFits) {
+        peerRestoreFolds.current = { nav: showNav, groups: showGroups };
+        setShowNav(false); setShowGroups(false);
+      }
+    }
     setPeerTarget(target);
     setPanelOpen(true);
-  }, [panelOpen]);
+  }, [panelOpen, history, isMobile, viewport, widths, showNav, showGroups, setShowNav, setShowGroups, setPanelOpen, setPeerTarget]);
 
   /** 当前项目下的对话条数（P1-S2 项目级空态用："有 11 条，去选一条"≠"还没有对话"）。 */
   const projectSessionCount = groups.find((group) => group.project.id === selectedProjectId)?.sessions.length ?? 0;
@@ -4278,12 +4462,32 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     })();
   }, [agent?.id, meta?.activeTaskId, projectDefaultTasks, currentGroup?.project.id, selectedProjectId, groups, reviewTaskPaths, reviewOpen, openReview, closeReview, toast]);
 
-  /** 文件面板开合（头部与手机动作层共用）。 */
+  /**
+   * 文件面板开合（头部与手机动作层共用）。
+   *
+   * **它必须对 `peerTarget` 表态**（reviewer 0005 · P1b.1 r1 的 P0-1）：
+   * 右栏是"文件面板 / 对端面板"二选一，用户点这个按钮的意思是"**我要看文件**"。
+   * 上一版：开 peer → 点「收起文件面板」（只 `setPanelOpen(false)`，`peerTarget` 留着）→
+   * 再点「展开文件面板」→ 右栏宽度回来了、`peerTarget` 还在 → **对端面板复活**，
+   * `watching` 也一起回来（实测最后一帧 `[["coder"]]`）。
+   *
+   * 所以：
+   * - 关（`panelOpen`）：当前画的是对端就交给 `closePeerPanel()` —— 它会清 `peerTarget`、
+   *   并在"用户本来没开面板"时一并关面板，语义正好就是"关掉右栏"；
+   * - 开（`!panelOpen`）：先清掉残留的 `peerTarget`（用户要的是文件面板，不是把对端叫回来）。
+   *
+   * 只改 `activePeer` 的判据（加 `panelOpen &&`）挡不住这条路径 —— 展开那一下 `panelOpen` 又是 true 了。
+   */
   const toggleFilePanelAction = useCallback(() => {
     if (!panelOpen && history !== undefined) closeHistory();
     if (!panelOpen && isMobile && fileTabs.length === 0) setShowTree(true);
-    if (panelOpen) closeFilePanel(); else setPanelOpen(true);
-  }, [panelOpen, history, isMobile, fileTabs.length, closeHistory, setShowTree, closeFilePanel, setPanelOpen]);
+    if (panelOpen) {
+      if (peerTarget !== undefined) closePeerPanel(); else closeFilePanel();
+      return;
+    }
+    if (peerTarget !== undefined) setPeerTarget(undefined);
+    setPanelOpen(true);
+  }, [panelOpen, history, isMobile, fileTabs.length, peerTarget, closeHistory, setShowTree, closeFilePanel, closePeerPanel, setPeerTarget, setPanelOpen]);
 
   /** 设置开合（头部与手机动作层共用）。 */
   const toggleSettingsAction = useCallback(() => { setSettingsOpen((open) => !open); }, []);
@@ -5266,14 +5470,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       )}
 
       {/* 右侧面板：文件面板，或"与其他 Agent 对话"的详情（抽屉打开时强制显示） */}
-      {(panelOpen || peerTarget !== undefined) && (isMobile || box.panel > 0) && (
+      {(panelOpen || activePeer !== undefined) && (isMobile || box.panel > 0) && (
         <>
           <ResizeColumn resizeKey="c4" side={isMobile ? "right" : "left"} ariaLabel="文件面板" width={isMobile ? "100%" : box.panel}
             onStart={(event) => beginDrag("c4", event)}
             className={`border-l border-nav-line bg-surface ${isMobile ? `fixed inset-0 ${LAYER_CLASS.drawer}` : ""}`}>
-            {peerTarget !== undefined ? (
+            {activePeer !== undefined ? (
               <div className="min-w-0 flex-1 overflow-hidden">
-                <PeerPanel target={peerTarget} liveEvents={liveEvents} loadThinking={thinkingLoaderFor(peerTarget.agentId, peerTarget.sessionId)} onOpen={() => { closePeerPanel(); void openFromNotice(peerTarget.agentId, peerTarget.sessionId); }} onClose={closePeerPanel} />
+                <PeerPanel target={activePeer} liveEvents={liveEvents} loadThinking={thinkingLoaderFor(activePeer.agentId, activePeer.sessionId)} onOpen={() => { closePeerPanel(); void openFromNotice(activePeer.agentId, activePeer.sessionId); }} onClose={closePeerPanel} />
               </div>
             ) : isMobile ? (
               showTree ? (
@@ -5290,7 +5494,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               )
             ) : (
               /*
-               * 内层不再判 `peerTarget`：外层 `peerTarget !== undefined ? … : (isMobile ? … : …)` 已经把
+               * 内层不再判 `activePeer`：外层 `activePeer !== undefined ? … : (isMobile ? … : …)` 已经把
                * "有对端"这一支走完了，这里必然没有对端（再判一次 TS 会窄化成 never）。
                * 2026-11-19 自查：这里原本留着一份重复的 PeerPanel 分支，是死代码。
                */

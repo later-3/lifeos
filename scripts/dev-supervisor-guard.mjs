@@ -60,9 +60,10 @@ export function checkIsolation({ port, home, worktree, logFile, expectedHome, ex
   // 或 tasks/<NNNN>/evidence/…（2026-11 之前的历史位置）。0018 是首个使用 repo/ 形态的 Task：
   // 守卫没跟上增补时，合规实例会被这条挡死（实测：supervisor 拒绝启动）。
   if (typeof worktree === "string" && worktree !== "" && requireRegistration === true) {
-    const inTaskWorkspace = /\/tasks\/[^/]+\/(repo(\/|$)|evidence\/)/.test(worktree);
+    // 两种形状（协议 §6.5 + 迁移窗口）：feature/<fid>/tasks/<NNNN>/… 与旧 tasks/<NNNN>/…
+    const inTaskWorkspace = /\/(?:feature\/[^/]+\/)?tasks\/[^/]+\/(repo(\/|$)|home(\/|$)|evidence\/)/.test(worktree);
     if (!inTaskWorkspace) {
-      problems.push(`worktree 不在 Task 工作区下（${worktree}）：应为 tasks/<NNNN>/repo/（协议 §3.7）或历史 evidence/worktree/`);
+      problems.push(`worktree 不在 Task 工作区下（${worktree}）：应为 feature/<fid>/tasks/<NNNN>/repo/（协议 §6.5）或旧形态 tasks/<NNNN>/repo/`);
     }
   }
   return problems;

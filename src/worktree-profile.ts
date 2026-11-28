@@ -46,6 +46,12 @@ export type WorktreeProfileInput = {
    * 不传 = 不放行用户层（存量未收窄形态的兼容路径）。
    */
   userId?: string;
+  /**
+   * 本任务属于哪个 feature（协议 §6.5）。
+   * - 给了 → 放行 `feature/<fid>/tasks/<dirName>/`；
+   * - 不给 → 按迁移窗口的旧位置 `tasks/<dirName>/` 放行。
+   */
+  featureId?: string;
 };
 
 /**
@@ -94,8 +100,13 @@ export function worktreeProfileOf(input: WorktreeProfileInput): string[] {
     }
     patterns.push(
       `${agent}/projects/${escapeGlob(input.projectId)}/`,   // Agent×project 层：specs / devices / tools / knowledge
-      `!${agent}/projects/*/tasks/*`,                       // ① 先排除所有 tasks/*
-      `${agent}/projects/${escapeGlob(input.projectId)}/tasks/${escapeGlob(input.taskDirName)}/`,   // ② 再放行本 Task
+      // ① 先排除所有 feature 下的 tasks 与迁移窗口的旧 tasks
+      `!${agent}/projects/*/feature/*/tasks/*`,
+      `!${agent}/projects/*/tasks/*`,
+      // ② 再放行本 Task（按它真实所在的 feature 放行；旧位置传的 featureId 为空）
+      ...(input.featureId !== undefined
+        ? [`${agent}/projects/${escapeGlob(input.projectId)}/feature/${escapeGlob(input.featureId)}/tasks/${escapeGlob(input.taskDirName)}/`]
+        : [`${agent}/projects/${escapeGlob(input.projectId)}/tasks/${escapeGlob(input.taskDirName)}/`]),
     );
   }
 

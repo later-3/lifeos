@@ -201,7 +201,7 @@ test("T5 task：activeTaskId 指向的 Task 带出 title/status/type；改 task.
       }),
     },
   ]);
-  const taskDir = join(home, "agents", "lifeosagent", "projects", projectId, "tasks", "0007-改造标题");
+  const taskDir = join(home, "agents", "lifeosagent", "projects", projectId, "feature", "f-default", "tasks", "0007-改造标题");
   await mkdir(taskDir, { recursive: true });
   await writeFile(join(taskDir, "task.md"), [
     "# 改造标题", "", "ID: 0007", "类型：development", "类别：A 改产品行为", "状态：进行中",

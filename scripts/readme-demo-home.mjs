@@ -168,20 +168,22 @@ for (const agent of AGENTS) {
   const dir = join(HOME, "agents", agent.id);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeFileSync(join(dir, "agent.json"), `${JSON.stringify({ schemaVersion: 1, ...agent }, null, 2)}\n`, { mode: 0o600 });
-  // Agent × 项目骨架：只补 tasks 与 sessions（其余目录由协议模板提供时就复用）
+  // Agent × 项目骨架：只补 feature/f-default 与 sessions（其余目录由协议模板提供时就复用）
   for (const project of PROJECTS) {
     const projectDir = join(dir, "projects", project.id);
-    mkdirSync(join(projectDir, "tasks"), { recursive: true, mode: 0o700 });
-    const defaultTask = join(projectDir, "tasks", "0001-default");
+    // 协议 §6.5：Task 在 `feature/<fid>/tasks/` 下；演示数据全归 `f-default`。
+    const featureDir = join(projectDir, "feature", "f-default");
+    mkdirSync(join(featureDir, "tasks"), { recursive: true, mode: 0o700 });
+    const defaultTask = join(featureDir, "tasks", "0001-default");
     mkdirSync(defaultTask, { recursive: true, mode: 0o700 });
     if (!existsSync(join(defaultTask, "task.md"))) {
-      writeFileSync(join(defaultTask, "task.md"), `# 默认\n\nID: 0001\n类型：daily\n类别：D 日常\n状态：进行中\n负责人：${agent.name}\n目标：没有明确 Task 时的交互都归到这里。\n`, { mode: 0o600 });
+      writeFileSync(join(defaultTask, "task.md"), `# 默认\n\nID: 0001\n类型：daily\n类别：D 日常\n状态：进行中\nFeature: f-default\n负责人：${agent.name}\n目标：没有明确 Task 时的交互都归到这里。\n`, { mode: 0o600 });
     }
     // 演示用的第二个 Task：让截图里能看见 Task 编号与标题
     if (project.id === "lifelab") {
-      const task = join(projectDir, "tasks", "0002-支付重构");
+      const task = join(featureDir, "tasks", "0002-支付重构");
       mkdirSync(task, { recursive: true, mode: 0o700 });
-      writeFileSync(join(task, "task.md"), `# 支付重构\n\nID: 0002\n类型：development\n类别：A 改产品行为\n状态：进行中\n负责人：${agent.name}\n目标：把支付链路的状态机收敛为 4 个态，回调幂等。\n必需文档：01-background · 02-design · 03-phase · 04-plan · phases/\n`, { mode: 0o600 });
+      writeFileSync(join(task, "task.md"), `# 支付重构\n\nID: 0002\n类型：development\n类别：A 改产品行为\n状态：进行中\nFeature: f-default\n负责人：${agent.name}\n目标：把支付链路的状态机收敛为 4 个态，回调幂等。\n必需文档：01-background · 02-design · 03-phase · 04-plan · phases/\n`, { mode: 0o600 });
     }
   }
 }

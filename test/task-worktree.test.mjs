@@ -118,7 +118,7 @@ test("P2-U1 收窄态真 worktree：只有本 Task + 身份 + 共享层；read-t
   // 它在未收窄形态下也不会被检出 —— 断言就恒真了。所以先把两个"别的"夹具 commit 进 main：
   //   ① 同 Agent 同 pid 的另一个 Task（未收窄时会被整目录拖进来）
   //   ② 另一个 Agent（未收窄时若写到 /agents/* 也会被拖进来）
-  const otherDir = join(home, "agents", "lifeosagent", "projects", "workspace", "tasks", "0000-别的任务");
+  const otherDir = join(home, "agents", "lifeosagent", "projects", "workspace", "feature", "f-default", "tasks", "0000-别的任务");
   await mkdir(otherDir, { recursive: true });
   await writeFile(join(otherDir, "task.md"), "# 别的任务\n", "utf8");
   const otherAgent = join(home, "agents", "reviewer", "projects", "lifeos");
@@ -146,11 +146,11 @@ test("P2-U1 收窄态真 worktree：只有本 Task + 身份 + 共享层；read-t
   assert.equal(await exists(join(wt, "interaction-harness", "protocol.md")), true, "协议目录应在");
 
   // 本 Task 在（含中文/全角冒号/加号的目录名 —— U3）
-  assert.equal(await exists(join(wt, "agents", "lifeosagent", "projects", "workspace", "tasks", task.dirName, "task.md")), true,
+  assert.equal(await exists(join(wt, "agents", "lifeosagent", "projects", "workspace", "feature", "f-default", "tasks", task.dirName, "task.md")), true,
     `本 Task 必须被检出（目录名含中文与符号）：${task.dirName}`);
 
   // 别的 Task 不在（HEAD 里确实有它，见上方夹具前置）
-  assert.equal(await exists(join(wt, "agents", "lifeosagent", "projects", "workspace", "tasks", "0000-别的任务")), false,
+  assert.equal(await exists(join(wt, "agents", "lifeosagent", "projects", "workspace", "feature", "f-default", "tasks", "0000-别的任务")), false,
     "别的 Task 不该被检出（它在 HEAD 里，所以这条不是空集断言）");
 
   // 别的 Agent 不在（同上）

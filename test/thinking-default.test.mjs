@@ -2,18 +2,34 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { DEFAULT_PI_THINKING_LEVEL } from "../src/assembly.ts";
 
-/*
- * 读的是 **npm 包里的编译产物**，不是仓内 pi 源码（2026-11-24 pi 从 submodule 改成 npm 依赖 1.6.0）。
- * 为什么仍要读文件而不是 import：`DEFAULT_THINKING_LEVEL` 不在 pi 的 public API（`index.ts` 没导出它），
- * 只能读它的实现文件。文件路径换成 `node_modules` 之后这条断言的性质没变——
- * **Pi 改默认值，这里就红**。
+/**
+ * Pi 的 `DEFAULT_THINKING_LEVEL` 从哪读（2026-11-24 改，同 main `a9d98b9` 的同一处修复）。
+ *
+ * 旧写法读的是 **submodule 源码** `../pi/packages/coding-agent/src/core/defaults.ts`。
+ * pi 已改成 npm 依赖 1.6.0（`b662503`），仓内不再有 `pi/`，那条路径永远不存在 ——
+ * 于是这条守卫从"Pi 改了会红"变成了"每次都红"，红的原因与它要守的规则无关。
+ *
+ * 现在读**已安装包的 dist 产物**，守的仍是"实际跑的那份 Pi"：
+ * 用 `import.meta.resolve` 拿包根（`dist/index.js`），再取同一目录下的 `core/defaults.js`。
+ * 比写死 `../node_modules/<包名>/dist/...` 少一个前提——不需要假设包名到 node_modules 的相对位置
+ * （pnpm 下 node_modules 里是软链，写死的路径与真正被加载的那份可能不是同一个目录）。
+ *
+ * 为什么不直接 import 那个常量：`DEFAULT_THINKING_LEVEL` 不在 pi 的 public API
+ * （根导出实测 157 个、含 THINKING 的 0 个；exports map 只放行 `.` 与 `./rpc-entry`），只能读实现文件。
  */
+function piDefaultsSource() {
+  const entry = import.meta.resolve("@earendil-works/pi-coding-agent");
+  return readFileSync(join(dirname(fileURLToPath(entry)), "core", "defaults.js"), "utf8");
+}
+
 test("默认思考档位与 Pi 的 DEFAULT_THINKING_LEVEL 一致（Pi 改了这里会红）", () => {
-  const source = readFileSync(new URL("../node_modules/@earendil-works/pi-coding-agent/dist/core/defaults.js", import.meta.url), "utf8");
+  const source = piDefaultsSource();
   const match = /export const DEFAULT_THINKING_LEVEL[^=]*=\s*"([^"]+)"/.exec(source);
-  assert.ok(match !== null, "没能从 Pi 的 defaults.ts 里读到 DEFAULT_THINKING_LEVEL");
+  assert.ok(match !== null, "没能从已安装的 pi-coding-agent 的 core/defaults.js 里读到 DEFAULT_THINKING_LEVEL");
   assert.equal(DEFAULT_PI_THINKING_LEVEL, match[1], "我们的默认档位必须等于 Pi 的默认值");
 });
 

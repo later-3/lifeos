@@ -135,6 +135,89 @@ export async function listAgentProjects(agentId: string): Promise<ProjectItem[]>
   return items;
 }
 
+/* ──────────────────── 项目 → 运行目标 / cwd（唯一实现） ──────────────────── */
+
+/**
+ * 项目在运行时的投影：`id` / 显示名 / **cwd**。
+ *
+ * 三个建会话入口（HTTP `POST …/sessions`、房间 `@X`、`ask`/`send`）都必须走这里
+ * —— 上一版它们各算一套，实测出现"同一个项目、三条路径三个 cwd"（reviewer 0005 · P7-c 的 P1-N1）。
+ */
+export type ProjectTarget = { id: string; name: string; path?: string };
+
+/**
+ * 这个 Agent 的某个 project → 运行目标（`path` 是 cwd；`workspace` 为 `undefined`，家目录不在这里暴露）。
+ *
+ * 判定顺序（与 `src/server.ts` 原来的 `resolveProject` **逐字一致**，本次只是搬到本文件成唯一实现）：
+ * 1. `workspace`：内置项目，cwd 由调用方取 `resolveHome()`；
+ * 2. 该 Agent 有 manifest（= 绑定目录在 **且** 共享层 `project.json` 有 `path`）→ 用它；
+ * 3. 旧 URL（`?project=<uuid>`）兼容：按 `legacyId`/`id` 反查；
+ * 4. 绑定目录存在（"结构即事实"，内部项目）→ cwd = 该目录。
+ */
+export async function resolveProjectTarget(agentId: string, pid: string): Promise<ProjectTarget | undefined> {
+  if (pid === "workspace") return { id: "workspace", name: "workspace" };
+  const manifest = await readProjectManifest(agentId, pid);
+  if (manifest !== undefined) return { id: manifest.id, name: basename(manifest.path) || manifest.name, path: manifest.path };
+  for (const entry of (await readProjectManifests(agentId)).values()) {
+    if (entry.id === pid || entry.legacyId === pid) return { id: entry.id, name: basename(entry.path) || entry.name, path: entry.path };
+  }
+  const info = await stat(join(agentProjectsRoot(agentId), pid)).catch(() => undefined);
+  if (info?.isDirectory() === true) return { id: pid, name: pid, path: join(agentProjectsRoot(agentId), pid) };
+  return undefined;
+}
+
+/** 建会话时取 cwd 的失败族（每条都要能说清"下一步做什么"）。 */
+export type ProjectCwdError = { ok: false; code: "project_not_found" | "project_path_missing"; message: string };
+
+/**
+ * 在某 project 下**建一条会话**时，工具应该在哪个目录跑（唯一实现）。
+ *
+ * ## 为什么不直接用 `resolveProjectTarget().path`
+ *
+ * `resolveProjectTarget` 回答的是"这个 project 能不能用、叫什么"（列表/概览/任务端点用）；
+ * 而 cwd 回答的是"**工具会在这里读写用户的文件**"。后者对"猜错"的容忍度低得多，
+ * 所以要严格一档：身份残缺时**报错，不猜**。
+ *
+ * ## 四条分支（每条都写清"为什么"）
+ *
+ * | 情形 | cwd | 为什么 |
+ * |---|---|---|
+ * | `workspace` | 家目录 | 内置项目的定义 |
+ * | 有 manifest（绑定目录在 + 共享层有 `path`） | `path` | 正常路径 |
+ * | **没有全局身份**、绑定目录在（内部项目） | 该绑定目录 | 「结构即事实」，2026-10-18 起就是这条（`test/api.test.mjs` 的 demo-project 用例依赖它） |
+ * | **有全局身份但没有 `path`**（或绑定目录不在） | **报错** | 身份残缺。猜成绑定目录 = 让 Agent 把用户文件写进 `agents/<id>/projects/<pid>/`（那里放的是会话与 Task）；猜成家目录 = 让它写进 `.lifeos` 根。两种都是"静默在错目录里读写" |
+ *
+ * 上一版（P7-c 第一版）这个函数在 `server.ts` 里以闭包形式存在，且第 4 种情形直接 `return resolveHome()`。
+ * 实测（`evidence/p7c/complaint-p1n1.mjs`）：共享层 `project.json` 丢 `path` 时，
+ * `ensurePeerProject` 说"已经绑了"、这个函数说"查不到"，两条判据分叉 → 新会话 cwd = 家目录，
+ * **无 warn、无日志、接口照样 202**。
+ */
+export async function cwdOfProject(agentId: string, pid: string): Promise<{ ok: true; cwd: string } | ProjectCwdError> {
+  if (pid === "workspace") return { ok: true, cwd: resolveHome() };
+  const manifest = await readProjectManifest(agentId, pid);
+  if (manifest !== undefined) return { ok: true, cwd: manifest.path };
+
+  /*
+   * 到这里 manifest 不可用。**必须分成两种**，不能混成一个"没绑上"：
+   * - 全局身份在 → 身份残缺（缺 path，或绑定目录不在），不猜；
+   * - 全局身份不在 → 内部项目，cwd = 绑定目录（沿用既有语义）。
+   */
+  const global = await readGlobalProject(pid).catch(() => undefined);
+  if (global !== undefined) {
+    const info = await stat(join(agentProjectsRoot(agentId), pid)).then((item) => item.isDirectory(), () => false);
+    return {
+      ok: false,
+      code: "project_path_missing",
+      message: info
+        ? `项目 "${pid}" 的身份不完整：共享层 projects/${pid}/project.json 没有 path，无法确定工具应该在哪个目录跑。修好它的 path（或用 POST /api/agents/:id/projects 重新打开该目录）后再建会话。`
+        : `Agent "${agentId}" 没有绑定项目 "${pid}"：先绑定（房间 @ / 发消息前会自动绑定），再建会话。`,
+    };
+  }
+  const target = await resolveProjectTarget(agentId, pid);
+  if (target?.path !== undefined) return { ok: true, cwd: target.path };
+  return { ok: false, code: "project_not_found", message: `找不到项目 "${pid}"（Agent "${agentId}" 下既没有绑定目录，也没有同名全局项目）` };
+}
+
 /** 项目概览（Task 0010）：分组头计数药丸点开的概览卡数据。 */
 export type ProjectOverview = {
   /** 项目外部路径；默认项目（workspace）无 path → null。path 本就在 /projects 列表返回，无新增暴露。 */

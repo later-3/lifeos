@@ -21,7 +21,7 @@ test("绑定项目：默认 Task 立即创建（0001-default 全套骨架）", a
     // 契约里必须带上默认 Task：绑定即创建，调用方不用再猜
     assert.equal(defaultTask.id, "0001", "默认 Task 编号应为 0001");
     assert.equal(defaultTask.title, "默认");
-    const tasksDir = join(home, "agents", "lifeosagent", "projects", project.id, "tasks");
+    const tasksDir = join(home, "agents", "lifeosagent", "projects", project.id, "feature", "f-default", "tasks");
     const entries = await readdir(tasksDir);
     assert.ok(entries.some((name) => name.endsWith("-default")), `tasks 里应有默认 Task，实际 ${entries.join(",")}`);
     assert.ok(existsSync(join(tasksDir, entries.find((name) => name.endsWith("-default")), "task.md")), "默认 Task 应带 task.md");
@@ -66,7 +66,7 @@ test("绑定已存在的目录再次添加：幂等，不重复建默认 Task", 
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path: dir }),
     });
     assert.equal(second.status, 200, "已绑定项目再添加应为 200（非 201）");
-    const tasksDir = join(home, "agents", "lifeosagent", "projects", project.id, "tasks");
+    const tasksDir = join(home, "agents", "lifeosagent", "projects", project.id, "feature", "f-default", "tasks");
     const defaults = (await readdir(tasksDir)).filter((name) => name.endsWith("-default"));
     assert.equal(defaults.length, 1, `默认 Task 应只有一个，实际 ${defaults.join(",")}`);
   } finally { server.close(); await rm(dir, { recursive: true, force: true }); }

@@ -10,9 +10,16 @@ import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promi
 import { join } from "node:path";
 import { resolveHome } from "./home.ts";
 import { readProjectManifest, sanitizeSegment } from "./projects.ts";
-import { ensureTaskSkeleton, skeletonText } from "./project-skeleton.ts";
+import { ensureTaskSkeleton, skeletonText, ensureDefaultFeature } from "./project-skeleton.ts";
 import { createTaskWorktrees } from "./task-worktree.ts";
 import { taskDocRootOf } from "./task-doc-path.ts";
+import {
+  DEFAULT_FEATURE_ID,
+  featuresRootOf,
+  isSafeFeatureId,
+  legacyTasksRootOf,
+  tasksRootOfFeature,
+} from "./feature.ts";
 
 /** 类型是开放集合：由 task-types/<类型>/ 下的模板定义；daily 为系统保留（默认 Task）。 */
 export type TaskType = string;
@@ -30,6 +37,11 @@ export type TaskSummary = {
   category: string;
   status: string;
   goal: string;
+  /**
+   * Task 所属的 feature（协议 §3.7 四元组）。`f-default` = 没有需求归属。
+   * 迁移窗口内旧位置的 Task 也在这里返回 `f-default`（它们没有登记在任何真实 feature 里）。
+   */
+  featureId: string;
   path: string;
   /**
    * 该 Task 的**文档**所在目录（协议 §3.7 读侧穿透）：有 `home/` 工作区就是工作区里那份，
@@ -56,8 +68,51 @@ type TaskDocTemplate = { file: string; title: string; sections: string[] };
 type TaskCategoryTemplate = { label: string; docs: TaskDocTemplate[]; extraDirs?: string[] };
 type TaskTemplate = { schemaVersion: 1; type: string; categories: Record<string, TaskCategoryTemplate> };
 
-const tasksRoot = (ctx: TaskContext) => join(resolveHome(), "agents", ctx.agentId, "projects", ctx.projectId, "tasks");
 const projectDir = (ctx: TaskContext) => join(resolveHome(), "agents", ctx.agentId, "projects", ctx.projectId);
+
+/**
+ * 一个 Task 目录：在哪、叫什么、属于哪个 feature。
+ * 读侧永远走 `taskDirsOf()`，不要自己拼路径（`api.md` 2.7）。
+ */
+export type TaskDirEntry = { dir: string; dirName: string; featureId: string };
+
+/**
+ * 列出该 Agent × Project 下**所有** Task 目录（协议 §6.5 + 迁移窗口兼容）。
+ *
+ * 扫两处：
+ * - `feature/<fid>/tasks/<NNNN-*>` —— 协议 §6.5 的正式位置；
+ * - `tasks/<NNNN-*>` —— **迁移窗口内的旧位置**。迁移完成后这个目录不存在，本分支自然失效。
+ *
+ * 为什么不缓存：`listTasks()` 一次调用已经要逐个读 `task.md`，多两次 `readdir` 可忽略；
+ * 而缓存会引入"刚建的 Task 看不见"这类缺陷（`frontend/code.md` 2.18 同族）。
+ */
+export async function taskDirsOf(ctx: TaskContext): Promise<TaskDirEntry[]> {
+  const out: TaskDirEntry[] = [];
+  const TASK_DIR = /^\d{4}-/;
+
+  // ① 正式位置：feature/<fid>/tasks/
+  const featureRoot = featuresRootOf(ctx);
+  const features = await readdir(featureRoot, { withFileTypes: true }).catch(() => []);
+  for (const feature of features) {
+    if (!feature.isDirectory()) continue;
+    const root = tasksRootOfFeature(ctx, feature.name);
+    const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !TASK_DIR.test(entry.name)) continue;
+      out.push({ dir: join(root, entry.name), dirName: entry.name, featureId: feature.name });
+    }
+  }
+
+  // ② 迁移窗口内的旧位置：tasks/（未搬走的存量 Task）
+  const legacyRoot = legacyTasksRootOf(ctx);
+  const legacy = await readdir(legacyRoot, { withFileTypes: true }).catch(() => []);
+  for (const entry of legacy) {
+    if (!entry.isDirectory() || !TASK_DIR.test(entry.name)) continue;
+    out.push({ dir: join(legacyRoot, entry.name), dirName: entry.name, featureId: DEFAULT_FEATURE_ID });
+  }
+
+  return out;
+}
 
 /**
  * Task 文档的读根（协议 §3.7「读侧能穿透」）：
@@ -65,7 +120,9 @@ const projectDir = (ctx: TaskContext) => join(resolveHome(), "agents", ctx.agent
  * 判定在 `task-doc-path.ts` 里一份（结构校验 `home-check.ts` 用同一个，否则两边会读到不同的东西）。
  */
 export async function taskDocPathOf(ctx: TaskContext, dirName: string): Promise<string> {
-  return taskDocRootOf(join(tasksRoot(ctx), dirName), ctx, dirName);
+  const entry = (await taskDirsOf(ctx)).find((item) => item.dirName === dirName);
+  const taskDir = entry?.dir ?? join(tasksRootOfFeature(ctx, DEFAULT_FEATURE_ID), dirName);
+  return taskDocRootOf(taskDir, ctx, dirName);
 }
 
 const isDoc = (value: unknown): value is TaskDocTemplate => {
@@ -138,9 +195,9 @@ export function localDateOfIso(iso: string): string | undefined {
   return Number.isNaN(at.getTime()) ? undefined : localDate(at);
 }
 
-/** 现有任务目录 → 下一个编号（同一层内连续；0001 起）。 */
-export async function nextTaskNumber(ctx: TaskContext): Promise<number> {
-  const entries = await readdir(tasksRoot(ctx), { withFileTypes: true }).catch(() => []);
+/** 现有任务目录 → 下一个编号（**同一 feature 内**连续；0001 起，协议 §6.5）。 */
+export async function nextTaskNumber(ctx: TaskContext, featureId: string = DEFAULT_FEATURE_ID): Promise<number> {
+  const entries = await readdir(tasksRootOfFeature(ctx, featureId), { withFileTypes: true }).catch(() => []);
   let max = 0;
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
@@ -154,18 +211,16 @@ export async function nextTaskNumber(ctx: TaskContext): Promise<number> {
 export async function resolveTaskDir(ctx: TaskContext, idOrDirName: string): Promise<string | undefined> {
   const match = /^(\d{4})(?:-|$)/.exec(idOrDirName);
   if (match === null) return undefined;
-  const entries = await readdir(tasksRoot(ctx), { withFileTypes: true }).catch(() => []);
-  const entry = entries.find((candidate) => candidate.isDirectory() && (candidate.name === idOrDirName || candidate.name.startsWith(`${match[1]}-`)));
-  return entry === undefined ? undefined : join(tasksRoot(ctx), entry.name);
+  const entry = (await taskDirsOf(ctx)).find((candidate) => candidate.dirName === idOrDirName || candidate.dirName.startsWith(`${match[1]}-`));
+  return entry?.dir;
 }
 
 /** `resolveTaskDir` 的读侧版本：返回该 Task 的**文档**目录（有工作区就是工作区里那份）。 */
 export async function resolveTaskDocDir(ctx: TaskContext, idOrDirName: string): Promise<string | undefined> {
   const match = /^(\d{4})(?:-|$)/.exec(idOrDirName);
   if (match === null) return undefined;
-  const entries = await readdir(tasksRoot(ctx), { withFileTypes: true }).catch(() => []);
-  const entry = entries.find((candidate) => candidate.isDirectory() && (candidate.name === idOrDirName || candidate.name.startsWith(`${match[1]}-`)));
-  return entry === undefined ? undefined : await taskDocPathOf(ctx, entry.name);
+  const entry = (await taskDirsOf(ctx)).find((candidate) => candidate.dirName === idOrDirName || candidate.dirName.startsWith(`${match[1]}-`));
+  return entry === undefined ? undefined : await taskDocRootOf(entry.dir, ctx, entry.dirName);
 }
 
 /** 本 Task 遵守的规范与类型规则路径（只写真实存在的路径；不写死不存在的东西）。 */
@@ -236,12 +291,15 @@ async function referenceBlock(ctx: TaskContext, typeRulesDir: string, type: Task
 async function materialize(ctx: TaskContext, input: {
   number: number; title: string; type: TaskType; categoryLabel: string; goal: string;
   dirName: string; date?: string; requiredDocs: string[]; extraDirs: string[];
+  /** 这个 Task 属于哪个 feature（协议 §3.7）；缺省 `f-default`。 */
+  featureId?: string;
   /** Task 参与者（T12）：其他 Agent 的 id 与/或用户 id；空 = `参与者：—`。 */
   participants?: string[];
   docs: TaskDocTemplate[]; typeRulesDir: string; pointer: string;
 }, docDir?: string): Promise<TaskSummary> {
   const id = String(input.number).padStart(4, "0");
-  const dir = join(tasksRoot(ctx), input.dirName);
+  const featureId = input.featureId ?? DEFAULT_FEATURE_ID;
+  const dir = join(tasksRootOfFeature(ctx, featureId), input.dirName);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   // 文档写到哪（协议 §3.7）：有家目录工作区就写工作区里那份，否则写主区目录。
   const doc = docDir ?? dir;
@@ -264,6 +322,7 @@ async function materialize(ctx: TaskContext, input: {
     // 且代码从不读它们（只有一条正则断言），而人已经手改过 8 个 task.md 表达"谁参与"。
     // 现在：归属 = owner（可校验，必须等于目录的 agentId）+ 参与者（≥0，含其他 Agent 与用户，**可不含用户**）。
     `归属：${ctx.agentId}/${ctx.projectId}/${id}`,
+    `Feature: ${featureId}`,
     `参与者：${(input.participants ?? []).length > 0 ? input.participants!.join(", ") : "—"}`,
     ...(input.date !== undefined ? [`日期：${input.date}`] : []),
     `目标：${input.goal}`,
@@ -279,7 +338,7 @@ async function materialize(ctx: TaskContext, input: {
   }
   return {
     id, dirName: input.dirName, number: input.number, title: input.title,
-    type: input.type, category: input.categoryLabel, status: "进行中", goal: input.goal, path: dir, docPath: doc,
+    type: input.type, category: input.categoryLabel, status: "进行中", goal: input.goal, featureId, path: dir, docPath: doc,
     ...(input.date !== undefined ? { date: input.date } : {}),
     isDefault: input.type === "daily",
     participants: input.participants ?? [],
@@ -290,6 +349,8 @@ async function materialize(ctx: TaskContext, input: {
 /** 用户下达的普通 Task（development / general）。 */
 export async function createTask(ctx: TaskContext, input: {
   title: string; type?: TaskType; category: TaskCategory; goal?: string; date?: string;
+  /** 这个 Task 属于哪个 feature（协议 §6.0）。缺省 `f-default`（还没有建 feature 工具的那段时间）。 */
+  featureId?: string;
 }): Promise<{ task: TaskSummary; skipped?: string[] } | TaskError> {
   const title = (input.title ?? "").trim();
   if (title === "") return { code: "invalid_title", message: "title 不能为空" };
@@ -314,10 +375,14 @@ export async function createTask(ctx: TaskContext, input: {
     const info = await stat(projectDir(ctx)).catch(() => undefined);
     if (info === undefined || !info.isDirectory()) return { code: "project_not_found", message: `找不到项目 ${ctx.projectId}` };
   }
-  const number = await nextTaskNumber(ctx);
+  const featureId = input.featureId ?? DEFAULT_FEATURE_ID;
+  if (!isSafeFeatureId(featureId)) {
+    return { code: "invalid_feature_id", message: `featureId 不能用作目录名：${featureId}` };
+  }
+  const number = await nextTaskNumber(ctx, featureId);
   const id = String(number).padStart(4, "0");
   const dirName = `${id}-${sanitizeSegment(title)}`;
-  const taskDir = join(tasksRoot(ctx), dirName);
+  const taskDir = join(tasksRootOfFeature(ctx, featureId), dirName);
   // 工作区先于文档：骨架要写进工作区里那份（协议 §3.7）。
   const worktrees = await createTaskWorktrees({
     taskDir, taskId: id, agentId: ctx.agentId, projectId: ctx.projectId,
@@ -331,6 +396,7 @@ export async function createTask(ctx: TaskContext, input: {
     categoryLabel: categoryTemplate.label,
     goal: goalInput === "" ? title : goalInput,
     dirName,
+    featureId,
     date: input.date ?? localDate(),
     requiredDocs: [...categoryTemplate.docs.map((doc) => doc.file), ...(categoryTemplate.extraDirs ?? []).map((dir) => `${dir}/`)],
     extraDirs: categoryTemplate.extraDirs ?? [],
@@ -354,16 +420,30 @@ export async function ensureDefaultTask(ctx: TaskContext): Promise<TaskSummary> 
   const work = (async () => {
     const existing = (await listTasks(ctx)).find((task) => task.isDefault === true);
     if (existing !== undefined) return existing;
+    // feature 两层目录要先在（`f-default` 也是 feature，协议 §6.4）：
+    // 否则 Task 会建在一个没有 feature.json 的目录里，`home:check` 报“feature 缺少 feature.json”。
+    await ensureDefaultFeature({
+      agentId: ctx.agentId,
+      projectId: ctx.projectId,
+      sharedManifest: {
+        schemaVersion: 1, id: DEFAULT_FEATURE_ID, title: "默认", projectId: ctx.projectId,
+        synthetic: true, tasks: [], createdBy: "system", createdAt: new Date().toISOString(),
+      },
+      agentManifest: {
+        schemaVersion: 1, id: DEFAULT_FEATURE_ID, projectId: ctx.projectId,
+        sharedPath: join(resolveHome(), "projects", ctx.projectId, "feature", DEFAULT_FEATURE_ID),
+      },
+    });
     const resolved = await resolveTaskTemplate(ctx, "daily");
     if ("code" in resolved) throw new Error(resolved.message);
     const categoryTemplate = resolved.template.categories.D;
     if (categoryTemplate === undefined) throw new Error("daily 模板缺少 D 类别");
-    const number = await nextTaskNumber(ctx);
+    const number = await nextTaskNumber(ctx, DEFAULT_FEATURE_ID);
     const id = String(number).padStart(4, "0");
     const dirName = `${id}-default`;
     const manifest = await readProjectManifest(ctx.agentId, ctx.projectId);
     const worktrees = await createTaskWorktrees({
-      taskDir: join(tasksRoot(ctx), dirName), taskId: id, agentId: ctx.agentId, projectId: ctx.projectId,
+      taskDir: join(tasksRootOfFeature(ctx, DEFAULT_FEATURE_ID), dirName), taskId: id, agentId: ctx.agentId, projectId: ctx.projectId,
       ...(manifest?.path !== undefined ? { projectPath: manifest.path } : {}),
     });
     return await materialize(ctx, {
@@ -373,6 +453,7 @@ export async function ensureDefaultTask(ctx: TaskContext): Promise<TaskSummary> 
       categoryLabel: categoryTemplate.label,
       goal: "日常对话的入口：没有明确 Task 时的交互都归到这里；按本地日期记入 daily/<日期>.md，只有发生交互的日子才有分片",
       dirName,
+      featureId: DEFAULT_FEATURE_ID,
       requiredDocs: ["daily/（按天分片）"],
       extraDirs: categoryTemplate.extraDirs ?? [],
       docs: categoryTemplate.docs,
@@ -437,15 +518,12 @@ function parseParticipants(text: string, participantsField: string, ownerField: 
 
 /** 列出某项目下的任务（读 task.md 的关键字段；不投影、不猜）。 */
 export async function listTasks(ctx: TaskContext): Promise<TaskSummary[]> {
-  const entries = await readdir(tasksRoot(ctx), { withFileTypes: true }).catch(() => []);
   const out: TaskSummary[] = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const match = /^(\d{4})-(.+)$/.exec(entry.name);
+  for (const entry of await taskDirsOf(ctx)) {
+    const match = /^(\d{4})-(.+)$/.exec(entry.dirName);
     if (match === null) continue;
-    const dir = join(tasksRoot(ctx), entry.name);
     // 协议 §3.7 读侧穿透：有家目录工作区时，文档在工作区里（主区那份是上次合并的版本）。
-    const docPath = await taskDocPathOf(ctx, entry.name);
+    const docPath = await taskDocRootOf(entry.dir, ctx, entry.dirName);
     const text = await readFile(join(docPath, "task.md"), "utf8").catch(() => undefined);
     if (text === undefined) continue;
     const field = (label: string): string => {
@@ -460,14 +538,15 @@ export async function listTasks(ctx: TaskContext): Promise<TaskSummary[]> {
     const participants = parseParticipants(text, field("参与者"), field("负责人"), field("记录者"), field("归属"));
     out.push({
       id: match[1] ?? "",
-      dirName: entry.name,
+      dirName: entry.dirName,
       number: Number(match[1]),
       title: (text.split("\n")[0] ?? "").replace(/^#\s*/, ""),
       type,
       category: field("类别"),
       status: field("状态"),
       goal: field("目标"),
-      path: dir,
+      featureId: entry.featureId,
+      path: entry.dir,
       docPath,
       ...(date !== "" ? { date } : {}),
       isDefault: type === "daily",

@@ -27,27 +27,42 @@ const match = matchIndex === -1 ? undefined : argv[matchIndex + 1];
 
 const home = join(homedir(), ".lifeos");
 
-/** 扫出所有带 `.lifeos-worktree.json` 的工作区（结构即事实：标记文件在就说明这是工作区）。 */
+/**
+ * 扫出所有带 `.lifeos-worktree.json` 的工作区（结构即事实：标记文件在就说明这是工作区）。
+ *
+ * 扫两处（协议 §6.5 + 迁移窗口）：
+ *   agents/<a>/projects/<p>/feature/<fid>/tasks/<NNNN>/（正式位置）
+ *   agents/<a>/projects/<p>/tasks/<NNNN>/（未搬走的存量）
+ */
 async function worktreesOf() {
   const found = [];
+  const scanTaskRoot = async (agentName, projectName, taskRoot) => {
+    const tasks = await readdir(taskRoot, { withFileTypes: true }).catch(() => []);
+    for (const task of tasks) {
+      if (!task.isDirectory()) continue;
+      for (const kind of ["home", "repo"]) {
+        const path = join(taskRoot, task.name, kind);
+        const marker = await readFile(join(path, ".lifeos-worktree.json"), "utf8").catch(() => undefined);
+        if (marker === undefined) continue;
+        let parsed;
+        try { parsed = JSON.parse(marker); } catch { continue; }
+        if (typeof parsed?.agentId !== "string") continue;
+        found.push({ path, agentId: parsed.agentId, kind, task: `${agentName}/${projectName}/${parsed.taskId ?? "?"}` });
+      }
+    }
+  };
   const agents = await readdir(join(home, "agents"), { withFileTypes: true }).catch(() => []);
   for (const agent of agents) {
     if (!agent.isDirectory()) continue;
     const projects = await readdir(join(home, "agents", agent.name, "projects"), { withFileTypes: true }).catch(() => []);
     for (const project of projects) {
       if (!project.isDirectory()) continue;
-      const tasks = await readdir(join(home, "agents", agent.name, "projects", project.name, "tasks"), { withFileTypes: true }).catch(() => []);
-      for (const task of tasks) {
-        if (!task.isDirectory()) continue;
-        for (const kind of ["home", "repo"]) {
-          const path = join(home, "agents", agent.name, "projects", project.name, "tasks", task.name, kind);
-          const marker = await readFile(join(path, ".lifeos-worktree.json"), "utf8").catch(() => undefined);
-          if (marker === undefined) continue;
-          let parsed;
-          try { parsed = JSON.parse(marker); } catch { continue; }
-          if (typeof parsed?.agentId !== "string") continue;
-          found.push({ path, agentId: parsed.agentId, kind, task: `${agent.name}/${project.name}/${parsed.taskId ?? "?"}` });
-        }
+      const projectRoot = join(home, "agents", agent.name, "projects", project.name);
+      await scanTaskRoot(agent.name, project.name, join(projectRoot, "tasks"));
+      const features = await readdir(join(projectRoot, "feature"), { withFileTypes: true }).catch(() => []);
+      for (const feature of features) {
+        if (!feature.isDirectory()) continue;
+        await scanTaskRoot(agent.name, project.name, join(projectRoot, "feature", feature.name, "tasks"));
       }
     }
   }

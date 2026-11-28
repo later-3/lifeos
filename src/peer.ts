@@ -10,7 +10,9 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { readAgent } from "./agents.ts";
-import { bindProject, listAgentProjects } from "./projects.ts";
+import { bindProject, cwdOfProject } from "./projects.ts";
+import { readGlobalProject } from "./project-registry.ts";
+import { ensureAgentProjectLayer } from "./project-skeleton.ts";
 import { createSession, getSession, messagesOf, readSessionEntries, runTurn, turnLastOf } from "./agent-host.ts";
 import { isRunning } from "./session-runtime.ts";
 import { addTaskParticipant } from "./tasks.ts";
@@ -28,7 +30,7 @@ export const PEER_ENTRY = "lifeos_peer";
  */
 export const PEER_DONE_ENTRY = "lifeos_peer_done";
 
-export type PeerErrorCode = "self" | "unknown_agent" | "archived";
+export type PeerErrorCode = "self" | "unknown_agent" | "archived" | "project_unusable";
 /** 会话选择失败（T2/S8）：指定了 sessionId 却不存在或不属于这个 lane。 */
 export type PeerSelectErrorCode = "session_not_found" | "session_not_in_lane";
 
@@ -195,14 +197,20 @@ export async function peerConversation(
   options: PeerSelectOptions = {},
 ): Promise<
   | { ok: true; conversation: PeerConversation; name: string }
-  | { ok: false; code: PeerErrorCode | PeerSelectErrorCode; available?: string[] }
+  | { ok: false; code: PeerErrorCode | PeerSelectErrorCode; available?: string[]; message?: string }
 > {
   const verdict = await resolvePeer(sourceAgentId, targetAgentId);
   if (!verdict.ok) return verdict;
 
-  // 目标 Agent 必须有同一个项目，否则会话会落进"没有 manifest 的孤儿目录"。
+  /*
+   * 目标 Agent 必须有同一个项目，否则会话会落进"没有 manifest 的孤儿目录"。
+   *
+   * 失败原因**原样返回**（reviewer 0005 · P7-c 的 P1-N1 的同一条纪律：别把已知原因压成别的 code）。
+   * 上一版这里固定 `code: "unknown_agent"`，于是"成员的项目身份坏了"在工具回执里变成
+   * "No Life OS agent with id "X"" —— 一句**误导性的**话（agent 明明存在）。
+   */
   const project = await ensurePeerProject(sourceAgentId, targetAgentId, projectId);
-  if (!project.ok) return { ok: false, code: "unknown_agent" };
+  if (!project.ok) return { ok: false, code: "project_unusable", message: project.message };
   projectId = project.projectId;
 
   const taskId = options.taskId;
@@ -410,7 +418,23 @@ function derivePhase(lastBlocks: ReadonlyArray<{ type: string; name?: string; re
   return { phase: "waiting" };
 }
 
-/** 构建目标会话的状态快照（纯读，不改任何状态）。 */
+/**
+ * 构建目标会话的状态快照。
+ *
+ * ## 它**会装载**会话（`getSession()`），这是 `ask`/`send` 复用一个旧会话能跑起来的前提
+ *
+ * 这条写在这里是因为上一版把"装载"写在了两个调用方（`agent-tools.ts` 的 ask / send 各一段），
+ * 而这轮实测：**把那两段都删掉，全量测试仍然全绿** —— 因为这里自己就装载了
+ * （reviewer 0005 · P7-c r4 的 P2-B）。两段死代码的危害不是"多余"，是**归因错位**：
+ * 读代码的人会以为装载由那两段负责，于是将来在一条**不经过本函数**的路径上漏装载时，
+ * 看到那段"已经装载了"的注释就不会去查。
+ *
+ * 所以：**"谁要拿内存里的会话，谁装载"** —— 现状是这一处 + `room-routes.ts` 的复用分支
+ * + `server.ts` 的 HTTP 路径（各自在开跑前 `getSession()`）。
+ *
+ * 说"纯读"只对**内存与磁盘上的既有事实**成立：它不写会话、不改 cwd、不发事件。
+ * 装载会往进程内 Map 里放一条对象，那是缓存，不是状态变更。
+ */
 export async function peerSnapshot(
   targetAgentId: string,
   sessionId: string,
@@ -420,7 +444,7 @@ export async function peerSnapshot(
 ): Promise<PeerSnapshot> {
   const base = { agentId: targetAgentId, sessionId, ...(initiatorTaskId !== undefined ? { initiatorTaskId } : {}) };
   const running = isRunning(targetAgentId, sessionId);
-  const state = await getSession(targetAgentId, sessionId, resolveHome());
+  const state = await getSession(targetAgentId, sessionId);
   if (state === undefined && !running) {
     return { ...base, state: "missing", messages: 0, canWaitMore: false, next: "这条会话已不存在（可能被删除）。请重新发消息或换一个目标会话。" };
   }
@@ -509,7 +533,7 @@ export async function deliverPeerCompletion(input: PendingPeer & {
   const { targetAgentId, sessionId, turnId, state } = input;
   if (completionAlreadySent(targetAgentId, sessionId, turnId)) return false;
 
-  const initiator = await getSession(input.initiatorAgentId, input.initiatorSessionId, resolveHome());
+  const initiator = await getSession(input.initiatorAgentId, input.initiatorSessionId);
   if (initiator === undefined) {
     const { log } = await import("./logging.ts");
     void log.error("peer", "deliverPeerCompletion", "发起方会话读不到", { details: { agent: input.initiatorAgentId, session: input.initiatorSessionId } });
@@ -580,15 +604,46 @@ export async function ensurePeerProject(
   projectId: string,
 ): Promise<{ ok: true; projectId: string; bound: boolean } | { ok: false; message: string }> {
   if (projectId === "workspace") return { ok: true, projectId, bound: false };
-  const existing = await listAgentProjects(targetAgentId);
-  if (existing.some((item) => item.id === projectId)) return { ok: true, projectId, bound: false };
 
-  const source = await listAgentProjects(sourceAgentId);
-  const match = source.find((item) => item.id === projectId);
-  if (match === undefined) return { ok: false, message: `发起方没有项目 "${projectId}"，无法在目标 Agent 上建立同名项目` };
+  /*
+   * ## "已经绑上了"的判据必须与"能不能算出 cwd"同源（reviewer 0005 · P7-c 的 P1-N1）
+   *
+   * 上一版这里用 `listAgentProjects(target)` 里有没有这个 id 当判据 —— 那是**绑定目录在不在**。
+   * 而建会话时判断 cwd 用的是 `readProjectManifest()` —— 那是**绑定目录在 且 共享层 project.json 有 path**。
+   * 两者在"共享层丢了 path、绑定目录还在"这一档分叉：
+   * 这里说"已经绑了，不用管"，那边说"查不到"，结果是新会话落在家目录里跑，接口照样 202。
+   *
+   * 现在两边都问 `cwdOfProject()`：它说"能算出 cwd"才算真的绑上了。
+   * 差别只在**内部项目**（没有全局身份、只有绑定目录）：那种项目 cwd 就是绑定目录，
+   * 也算绑上了 —— 这正是「结构即事实」本来的语义。
+   */
+  const usable = await cwdOfProject(targetAgentId, projectId);
+  if (usable.ok) return { ok: true, projectId, bound: false };
 
-  if (match.path === undefined) return { ok: false, message: `项目 "${projectId}" 没有可绑定的目录路径` };
-  const bound = await bindProject(targetAgentId, match.path);
+  const source = await cwdOfProject(sourceAgentId, projectId);
+  if (!source.ok) return { ok: false, message: `发起方没有可用的项目 "${projectId}"：${source.message}` };
+
+  /*
+   * **内部项目不要 `bindProject`**（reviewer 0005 · P7-c r3 的 P2）。
+   *
+   * 上一版无条件下走 `bindProject(target, source.cwd)`。对**内部项目**（没有全局身份、
+   * 只有绑定目录）来说，`source.cwd` 是一个**家目录内部**路径（发起方的 Agent×项目层目录）。
+   * 于是目标 Agent 那边会被注册成一个"外部项目"，全局项目表里多出一条 path 指向家目录内部的条目。
+   * 实测：`{"id":"inner-only","path":"<home>/agents/arch/projects/inner-only"}`。
+   *
+   * 危害目前为 0（`home:check` 不查、显示正常），但会后患：以后若有"按 path 清理孤儿项目"的逻辑，
+   * 会把房间的内部绑定当成用户项目处理。
+   *
+   * 正确做法：内部项目在两边**本来就同名**（room 的权威是 `projectId`），目标 Agent 只需要一个
+   * 同名的 Agent×项目层目录 —— 用 `ensureAgentProjectLayer()`（create-only，不碰全局注册表）。
+   */
+  const globalIdentity = await readGlobalProject(projectId).catch(() => undefined);
+  if (globalIdentity === undefined) {
+    await ensureAgentProjectLayer(join(resolveHome(), "agents", targetAgentId, "projects", projectId));
+    return { ok: true, projectId, bound: true };
+  }
+
+  const bound = await bindProject(targetAgentId, source.cwd);
   if ("code" in bound) return { ok: false, message: `无法把项目 "${projectId}" 绑定到目标 Agent：${bound.message}` };
   return { ok: true, projectId: bound.project.id, bound: true };
 }

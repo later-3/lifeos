@@ -77,13 +77,16 @@ export function parseTaskKey(key) {
 }
 
 /**
- * 从 worktree 路径反推归属：`…/agents/<a>/projects/<p>/tasks/<NNNN>-<标题>/(repo|evidence/…)`。
+ * 从 worktree 路径反推归属。两种形状（协议 §6.5 + 迁移窗口）：
+ *   `…/agents/<a>/projects/<p>/feature/<fid>/tasks/<NNNN>-<标题>/(repo|home|evidence/…)`
+ *   `…/agents/<a>/projects/<p>/tasks/<NNNN>-<标题>/(repo|home|evidence/…)`
  *
- * 两种合法形态（协议 §3.7）：建 Task 自动建的 `repo/`，与 2026-11 之前历史 Task 的 `evidence/worktree`。
+ * 两种合法工作区形态（协议 §3.7）：建 Task 自动建的 `repo/`，与 2026-11 之前历史 Task 的 `evidence/worktree`。
  * 反推不出来就返回 undefined —— 迁移时**丢弃**这条登记（登记表只是"这张纸"，权威是活进程）。
  */
 export function parseTaskRef(worktree) {
-  const match = /\/agents\/([^/]+)\/projects\/([^/]+)\/tasks\/(\d{4})-/.exec(worktree ?? "");
+  const withFeature = /\/agents\/([^/]+)\/projects\/([^/]+)\/feature\/[^/]+\/tasks\/(\d{4})-/.exec(worktree ?? "");
+  const match = withFeature ?? /\/agents\/([^/]+)\/projects\/([^/]+)\/tasks\/(\d{4})-/.exec(worktree ?? "");
   if (match === null) return undefined;
   return { agentId: match[1], projectId: match[2], taskId: match[3] };
 }

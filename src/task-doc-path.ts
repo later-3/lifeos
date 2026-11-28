@@ -10,17 +10,25 @@
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { HOME_DIR } from "./task-worktree.ts";
+import { featureDirNameOf } from "./feature.ts";
 
 export type TaskScope = { agentId: string; projectId: string };
 
 /**
  * 家目录工作区里这份 Task 文档的目录（**只算路径，不看存在**）。
  *
- * 形状：`<taskDir>/home/agents/<agentId>/projects/<projectId>/tasks/<NNNN-标题>/`
- * —— 工作区是整份家目录的检出，所以 Task 在里面的相对位置与主区一致。
+ * 形状：`<taskDir>/home/agents/<agentId>/projects/<projectId>/feature/<fid>/tasks/<NNNN-标题>/`
+ * —— 工作区是整份家目录的检出，所以 Task 在里面的相对位置与主区一致（协议 §6.5）。
+ *
+ * `featureId` 从 `<taskDir>` 自己反推（`.../feature/<fid>/tasks/<dirName>`），
+ * 不另传：传两份就会出现"主区读 A feature、工作区读 B feature"这种不会报错的错位。
  */
 function taskWorktreeDocPathOf(taskDir: string, scope: TaskScope, dirName: string): string {
-  return join(taskDir, HOME_DIR, "agents", scope.agentId, "projects", scope.projectId, "tasks", dirName);
+  const featureId = featureDirNameOf(taskDir);
+  const base = [taskDir, HOME_DIR, "agents", scope.agentId, "projects", scope.projectId];
+  return featureId === undefined
+    ? join(...base, "tasks", dirName)                     // 迁移窗口内的旧位置（没有 feature 层）
+    : join(...base, "feature", featureId, "tasks", dirName);
 }
 
 /** 文档读根：工作区里有 `task.md` 就是工作区里那份，否则退回主区（`taskDir` 本身）。 */

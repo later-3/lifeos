@@ -24,7 +24,7 @@ const git = (cwd, args) =>
 
 const AGENT = "a1";
 const PROJECT = "p1";
-const TASKS = join(HOME, "agents", AGENT, "projects", PROJECT, "tasks");
+const TASKS = join(HOME, "agents", AGENT, "projects", PROJECT, "feature", "f-default", "tasks");
 
 /** 建一个 Task 目录 + task.md（满足 listTasks 的解析要求）。 */
 function makeTask(id, title, opts = {}) {
