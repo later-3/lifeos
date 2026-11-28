@@ -1,10 +1,14 @@
 # 交互 harness 协议
 
-> 角色：架构 / 需求 / 开发　类型：说明　状态：**现行**（2026-10-23 按用户裁决全面更新：Task 为交互粒度、层级与结构同构、记忆并入协议、日记移出）
+> 角色：架构 / 需求 / 开发　类型：说明　状态：**现行**（2026-11-28 增补 feature（需求）层：project → feature → Task 三层归属）
 
 这是**协议本身**的正文。它规定"应该长什么样、怎么协作"。它不描述 `~/.lifeos` 里已有的实验状态，也不规定落地实现的细节（代码、工具本体、模板的具体内容）。
 
 本协议的写法：**先说它是什么、由什么组成，再逐部分展开**。
+
+2026-11-28 变更：增补 **feature（需求）** 这一层。Task 的归属从「1 个 Agent × Project」变为「**1 个 Agent + 1 个 feature**」，
+feature 再属于 project，所以 Task 的完整坐标是四元组 `{agentId, projectId, featureId, taskId}`。
+变更落在 §1、§2、§3.7、§4.2、§4.3、§5.1、§5.3、§6.0、§6.1、§6.4、§6.5、§7、§9、§10、§12、§13。
 
 ---
 
@@ -13,7 +17,8 @@
 **交互 harness = 用户与 Agent 长期协作时，让"怎么协作"可以被积累、被遵守、被复用的一套协议。**
 
 - **交互以 Task 为粒度**：每次交互都落在某个 Task 里；Task 承载目标、过程、沉淀与状态（§3.7）。
-- **结构同构**：Agent、项目、Task 各层的目录结构一致，内容不同（§5）。
+- **Task 属于一个 feature（需求）**：feature 跨 Agent，一个需求下的 Task 分属不同 Agent（§3.7）。
+- **结构同构**：Agent、项目、feature、Task 各层的目录结构一致，内容不同（§5）。
 - **它是飞轮思想的载体**：每做一件事都让下一次更容易（§3.1）。
 - **它不是某个项目的规范**：项目自己的实现规范属于项目。
 
@@ -33,7 +38,7 @@
 | 2.4 | 案例 | 发生过什么，正例还是反例，代价与做法 |
 | 2.5 | 工具 | 有什么可以复用的操作，怎么用 |
 | 2.6 | 知识库 | 项目或 Agent 需要的知识（带出处） |
-| 2.7 | 任务与任务类型 | 这次做什么、属于哪种任务、怎么组织 |
+| 2.7 | 项目、需求与任务 | 为哪个项目、哪个需求做什么、属于哪种任务、怎么组织 |
 | 2.8 | 日志 | 做了什么、哪些事情需要记下来 |
 | 2.9 | 待办（todo） | 还没成为任务的一句话待办 |
 | 2.10 | 会话与轮次 | 与用户的对话在哪里、一问一答怎么记录 |
@@ -102,7 +107,48 @@
 - **知识库就是文档**：一个目录，里面按主题放文档，加上它的说明文件（`AGENTS.md`）。
 - **按主题分**，不按时间分。
 
-### 3.7 任务与任务类型
+### 3.7 项目、需求与任务
+
+**三层归属：project → feature（需求）→ Task。**
+
+| 层 | 是什么 | 回答 | 归属 |
+|---|---|---|---|
+| **project** | 一个项目（如 `lifeos`） | 这件事属于哪个项目 | 独立；共享层有 `project.json`，Agent 通过绑定参与到它（§5.3） |
+| **feature（需求）** | 一个需求（如「用户工作台」） | 这个需求包含哪些工作 | **project** |
+| **Task** | 一个有目标的工作单元 | 谁在这件事上做什么 | **1 个 Agent + 1 个 feature** |
+
+```
+project（lifeos）
+  └── feature（f-k8m2vx4qa9bd「用户工作台」）   ← 属于 project，跨 Agent；一个需求一个目录
+        ├── feature/<fid>/tasks/  ← 每个 Agent 在自己的 feature 目录下放自己的 Task
+        │     ├── coder 的 0032、0038
+        │     └── architect 的 0005
+        └── docs/（需求文档）
+```
+
+**Task 的完整坐标是四元组 `{agentId, projectId, featureId, taskId}`**：
+Agent 回答"谁做"，feature 回答"为哪个需求做"，`projectId` 由 feature 决定（同一 feature 的 Task 必在同一 project）。
+所以跨 Agent 定位一条 Task 时 **`{agentId, featureId, taskId}` 就够**，单 Agent 内 `{featureId, taskId}` 就够。
+
+**feature 与 Task、project 的关系**：
+
+- **必须先有 feature 才有 Task**：`featureId` 是 Task 的创建前提，不是事后反查。
+- **feature 属于 project，不属于 Agent**：`projects/<pid>/feature/<fid>/`；哪个 Agent 参与由 `feature.json.members` 记。
+- **一个 feature 的 Task 在同一个 project 下**：这是结构性保证，不是约定。
+- **`f-default`**：每个 project 一个，是"没有需求归属"的落点。**它有真实目录**（与其他 feature 结构一致），
+  只是 `feature.json` 里写 `"synthetic": true`；它的成员是**算出来的**（§6.4）。
+- **一个 Task 只能属于一个 feature**（不可多属）。
+
+**feature 不是 room**：room 管的是"谁和谁在同一条会话里"，feature 管的是"这些 Task 属于同一个需求"；两者并列，谁也不内嵌谁。
+
+**feature 是文件不是接口**：`feature.json` 就是它的登记，`AGENTS.md` 是它的说明，`docs/` 是需求文档。
+Agent 要不要读、什么时候读，**由它自己判断**；协议只规定路径要能被找到（§9），不为它造一个读工具。
+
+**feature 的权威是共享层**：Agent 层那份 `feature.json` 只是指针（`sharedPath`），不存副本。
+
+**口令统一**：中文叫"feature（需求）"，首次出现写全称、之后简称 feature；不另造"功能""项目"等词。
+
+---
 
 **任务**是有目标、需要落盘、需要可追溯的工作单元。
 
@@ -130,7 +176,7 @@
 - **必须** Task 的任何文档与代码改动都发生在工作区里（`daily` 也不例外）；主区保持干净（`git status` 为空）。
 - **必须** 建工作区前先把主区存档：`git worktree add` 只从 commit 检出，主区里没提交的文档在工作区里就是不存在。这一步由建 Task 的动作自动完成（脏就本地提交一次，不推送）。
 - **可以** 家目录还不是 git 仓时（例如尚未 `git init`），不建工作区，文档写回主区——这是兼容路径，不是默认形态。
-- **必须** 工作区在 Task 创建时**自动建**，不是“记得就建”；各自一条分支从 `main` 起：家目录 `task/<agent>/<project>/<NNNN>`，项目仓 `dev/<agent>/<project>/<NNNN>`。分支名**必须带 agent 与 project**——Task ID 只在 Agent × Project 内唯一（§3.7），裸 `task/0004` 会让两个 Agent 的 0004 撞在同一条分支上。
+- **必须** 工作区在 Task 创建时**自动建**，不是“记得就建”；各自一条分支从 `main` 起：家目录 `task/<agent>/<project>/<NNNN>`，项目仓 `dev/<agent>/<project>/<NNNN>`。分支名**必须带 agent 与 project**——Task ID 只在 Agent × Project × feature 内唯一（§3.7），裸 `task/0004` 会让两个 Agent 的 0004 撞在同一条分支上。
 - **必须** 分支按 **Task** 分，不按 Agent 或 Agent × Project 分 —— 同一 Agent 的两个 Task 共用分支会让改动混在一起，检视失去粒度。
 - **必须** 家目录工作区按 Agent 的**可见范围**裁剪（§4.2 的层），两种形态并存：
   - **收窄态**（新建 Task 默认）：自己的身份/工具/记忆（`agents/<自己>/{AGENTS.md,agent.json,identity.md,avatar/,memory/,tools/}`）
@@ -165,7 +211,7 @@
 - **必须** 系统自动存档署名 `Life OS <lifeos@localhost>`，**不得**冒充某个 Agent。
 - **必须** 身份没写成功时要**报出来**（建 Task 的回执、体检命令），不得静默：静默跳过会让 Agent 以为自己在工作区里提交，
   实际落成用户的全局身份。此时 Agent 按条文显式传 `-c user.name=<agentId> -c user.email=<agentId>@lifeos.local` 提交。
-- **应该** 提交正文带一条 trailer `Task: <agentId>/<projectId>/<NNNN>`：author 回答“谁写的”，trailer 回答“为哪个 Task”。
+- **应该** 提交正文带一条 trailer `Task: <agentId>/<projectId>/<featureId>/<NNNN>`：author 回答“谁写的”，trailer 回答“为哪个 Task”。
 - **必须** 存量无署名提交**不改写**（§11 历史不改写）。
 - **可以** 2026-11-16 之前建的**存量工作区**不补身份（用户 2026-11-16 拍板：存量不管，只要求新建的守规范）。
   那些工作区里的提交会落成用户的全局身份；需要时用 `pnpm worktree:identity` 看现状、`--fix` 补——它是可选动作，不是每次提交前的规定步骤。
@@ -203,15 +249,21 @@
 
 **Task 的参与者**（2026-11-02 增补，Task 0015）：
 
-- **归属（owner）恒为 1 个 Agent**：就是 Task 目录所在的 `agentId`（`agents/<A>/projects/<p>/tasks/<NNNN>/`）。**结构即事实，不另存字段**；`task.md` 里写出来只为让人读得懂（`归属：<agentId>/<projectId>/<NNNN>`）。
+- **归属（owner）恒为 1 个 Agent**：就是 Task 目录所在的 `agentId`（`agents/<A>/projects/<p>/feature/<fid>/tasks/<NNNN>/`）。**结构即事实，不另存字段**；`task.md` 里写出来只为让人读得懂（`归属：<agentId>/<projectId>/<fid>/<NNNN>`）。
+- **Task 同时属于 1 个 feature**（§3.7）：落点是两处——`feature.json.tasks[]`（成员关系，权威）与 `task.md` 的 `Feature:` 行（人读的一行）。
+  **新建 Task 时 `featureId` 必填**，不静默落默认（§6.0）。所以 Task 的完整坐标是 `{agentId, projectId, featureId, taskId}`。
 - **参与者（participants）≥ 0 个**：其他 Agent 和/或用户。落点 `参与者：coder, xu`；没有就写 `—`。
 - **参与者可以不含用户**：纯 Agent 自动建立的 Task 只列它需要的 Agent。用户的参与是**可选**，不是必然。
 - **不写"只支持单用户"这类产品边界**：协议只描述当前事实——**一个家目录对应一个使用者**。
 
 **Task ID**：
 
-- **格式**：项目内连续编号，四位，不复用，如 `0001`。
-- **只在 Agent × Project 内唯一**：说"0015"时必须带归属（`pi-agent/lifeos/0015`），否则会指错任务。
+- **格式**：feature 内连续编号，四位，不复用，如 `0001`。
+- **只在 Agent × Project × feature 内唯一**（§6.5：Task 目录在 `feature/<fid>/tasks/` 下）：
+  两个 feature 下各自都有 `0002`，所以 `{agentId, projectId, taskId}` **不再唯一**。
+- **引用一条 Task 必须带 featureId**：`f-k8m2vx4qa9bd/0038`。
+  写全归属时是四元组 `coder/lifeos/f-k8m2vx4qa9bd/0038`。
+  **不得**只写 `0038` 或 `coder/0038`——那在 feature 出现后是歧义的。
 - **目录名**：`NNNN-标题`，如 `0001-default`、`0002-输入框优化`。
 - **标题可以改，ID 不变**。所有引用都用 ID。
 - **`task.md` 写 `ID: NNNN`**。
@@ -245,7 +297,7 @@
 
 ### 3.10 会话与轮次
 
-- **会话**：一次连续的对话，原始记录为 Pi 原生的 JSONL 文件。会话属于 Agent × project。
+- **会话**：一次连续的对话，原始记录为 Pi 原生的 JSONL 文件。会话属于 Agent × project，并通过两个指针指向**某个 feature 下的某条 Task**（§7）。
 - **轮次**：一次用户输入加一次 Agent 回复（一次运行）。会话由轮次组成。
 - **会话与轮次的原始记录不是日志，也不是沉淀**。沉淀进入日志、案例、飞轮、规范等对应的层。
 - **会话通过 `activeTaskId` 引用 Task**：这是指针，不是绑定。同一个 Task 可以被多个会话引用，会话可以切换 Task。
@@ -332,10 +384,21 @@ Agent 本身是 `agents/<id>/` 根目录下的配置与能力，**不属于协�
 |---|---|---|
 | 共享 workspace | `~/.lifeos/projects/workspace/` | 所有 Agent |
 | 共享 project | `~/.lifeos/projects/<pid>/` | 绑定该项目的所有 Agent |
+| feature | `~/.lifeos/projects/<pid>/feature/<fid>/` | 绑定了该 project 的所有 Agent（`feature.json.members` 记谁参与了这个需求） |
 | Agent × project | `~/.lifeos/agents/<id>/projects/<pid>/` | 只属于该 Agent（默认项目即 `workspace`，§4.4） |
-| Task | Agent × project 下的 `tasks/<NNNN>-<标题>/` | 属于该 Agent × project |
+| Agent × feature（Task） | `~/.lifeos/agents/<id>/projects/<pid>/feature/<fid>/tasks/<NNNN>-<标题>/` | 只属于该 Agent，**且属于一个 feature**（§3.7 的四元组） |
+| Agent × feature（指针） | `~/.lifeos/agents/<id>/projects/<pid>/feature/<fid>/` | 只属于该 Agent；**只是指针**（`sharedPath`），真东西在共享层 |
 | 会话 | Agent × project 下的 `sessions/` | 属于该 Agent × project |
 | 轮次 | 会话内的一次运行 | 属于该会话 |
+
+**Task 的“层”是「Agent × feature」**：它的物理目录就在 feature 目录下（`feature/<fid>/tasks/`），
+所以同一层在表里占两行：一行是**任务本身**（`tasks/<NNNN>-…`），一行是**feature 的指针**（`feature.json`）。
+
+**为什么 Agent 层需要 `feature/<fid>/` 这行指针**：它是“该 Agent 参与了哪些需求”的物理索引——
+`ls agents/coder/projects/lifeos/feature/` 就能看出 coder 在哪些需求里。
+
+**feature 插在哪一层**：`共享 workspace → 共享 project → feature → Agent × project（Task / 会话）`。
+feature 比 project 具体（一个 project 下很多需求），比单个 Agent 的 Task 宽（一个需求跨多个 Agent）。
 
 会话与轮次是对话记录，不携带规范，只携带指针（§3.10）。
 
@@ -349,9 +412,13 @@ Agent 本身是 `agents/<id>/` 根目录下的配置与能力，**不属于协�
 Agent 本身
   → 共享 workspace
   → 共享 project
+  → feature（当前指针指向的 feature）
   → Agent × project
   → Task（当前指针指向的 Task）
 ```
+
+**feature 插在 project 与 Agent × project 之间**：同一 project 下可以有很多 feature，
+只加载当前会话指针指向的那一个（§7）；与 Task 同理，**不扫描其他 feature**。
 
 - **私有优先**：先加载 Agent 自己的东西，再加载共享的东西。
 - **只加载当前会话可见的层**；不扫描其他项目，不扫描其他 Task。
@@ -385,10 +452,61 @@ Agent 本身
   todo/              待办（§3.9）
   task-types/        任务类型模板（只有能选任务类型的层有，§3.7）
   memory/            记忆（只有有记忆的层有，§3.11）
+  feature/         需求（一个需求一个子目录，§3.7）
   project.json       项目身份（只在共享 project 层有；§5.3）
   sessions/          会话（只在 Agent × project 层有）
-  tasks/             任务（只在 Agent × project 层有）
+  tasks/             任务（只在 Agent × feature 层有，即 `feature/<fid>/tasks/`，§6.5）
 ```
+
+**feature 层在里面长这样**（共享层与 Agent 层**结构相同**，内容不同）：
+
+```text
+feature/                      ← 只在共享 project 层与 Agent × project 层有
+  AGENTS.md                  这一层是什么（§5.2）
+  <fid>/                     一个需求一个目录，目录名就是 featureId
+    AGENTS.md                这个需求是什么、包含哪些 Task、怎么读
+    feature.json             id / title / projectId / members / tasks[] / docs[] / createdBy
+    concept-space.md         概念空间（同其他层）
+    flywheel.md              飞轮（同其他层）
+    specs/                   规范
+    cases/                   案例
+    knowledge/               知识库
+    tools/                   工具
+    todo/                    待办
+    docs/                    需求文档（用户与 Agent 写的东西）
+    log.md                   这个需求的过程记录（只追加，§3.8）
+    tasks/                   只 Agent 层有：该 Agent 在本 feature 下的 Task（§6.5）
+```
+
+**它与其他层的相同与不同**（“结构同构”的准确含义）：
+
+| 通用项（§5.1） | feature 层有吗 | 为什么 |
+|---|---|---|
+| `AGENTS.md` · `concept-space.md` · `flywheel.md` | **有** | 同其他层 |
+| `specs/` · `cases/` · `knowledge/` · `tools/` · `todo/` | **有** | 同其他层 |
+| `task-types/` | **无** | 它只在"能选任务类型的层"有（§5.1），feature 不定义任务类型 |
+| `memory/` | **无** | 记忆只有四层（§3.11：项目 / 用户 / Agent / Agent × project）；feature 不是其中一层 |
+| `project.json` | **无** | 它只在共享 project 层有（§5.3） |
+| `sessions/` · `tasks/` | **无** | 会话属于 Agent × project；Task 在 **`feature/<fid>/tasks/`** 下（§6.5） |
+| `feature.json` | **有（它自己的）** | 这个需求的机器登记，与 `project.json` 同位置角色 |
+| `docs/` · `log.md` | **有** | 需求文档与过程记录；其他层没有专用文档目录 |
+
+**一句话**：同构指"该有的同类子目录结构相同"，不是每一层一模一样。
+
+与 `project.json` 一样，`feature.json` 是这一层的身份文件；不同在于项目身份只在共享层，
+而 feature 有共享层与 Agent 层两份（前者权威，后者指针）。
+
+**共享层与 Agent 层差在哪**：
+
+| | 共享层 `projects/<pid>/feature/<fid>/` | Agent 层 `agents/<aid>/projects/<pid>/feature/<fid>/` |
+|---|---|---|
+| `feature.json` | **完整**：`title` / `members[]` / `tasks[]` / `docs[]` / `createdBy` | **只有指针**：`id` / `projectId` / `sharedPath` |
+| 其余目录 | 真东西（文档、日志、飞轮等） | **只有 `AGENTS.md` + `feature.json`**，不放副本 |
+| 权威 | **是** | 不是（指针不能比目标更权威，§5.3 同一条道理） |
+
+**为什么 Agent 层也要有这一层目录**：它是"该 Agent 参与了哪些需求"的物理索引——
+`ls agents/coder/projects/lifeos/feature/` 就能看出 coder 在哪些需求里。代价是两份 `feature.json`，
+所以 Agent 层那份**只能是指针**（`D-d`：存副本必然漂）。
 
 **Task 的结构**（同样的骨架，文件由类型决定）：
 
@@ -409,7 +527,10 @@ tasks/<NNNN>-<标题>/
   log.md 或 daily/   日志（由类型决定，§3.8）
 ```
 
-**建 Task 后的实际形态**：Task 的文档与代码都在两个工作区里，主区的 task 目录只有 `repo/` 与 `home/` 两个挂载点。工作区里的同一个 Task 目录才是工作副本（路径形如 `<taskDir>/home/agents/<A>/projects/<p>/tasks/<NNNN>-<标题>/`）。
+**Task 目录在它所属 feature 的目录下**：`feature/<fid>/tasks/<NNNN>-<标题>/`（§6.5）。
+本节只说 Task **内部**长什么样，不说它在哪。
+
+**建 Task 后的实际形态**：Task 的文档与代码都在两个工作区里，主区的 task 目录只有 `repo/` 与 `home/` 两个挂载点。工作区里的同一个 Task 目录才是工作副本（路径形如 `<taskDir>/home/agents/<A>/projects/<p>/feature/<fid>/tasks/<NNNN>-<标题>/`）。
 
 **Agent 本身的结构**：
 
@@ -450,6 +571,9 @@ interaction-harness/
 - Agent × project 层不再放 `project.json`，它通过 `pid` 绑定到共享 project。
 - 外部项目的目录路径（`path`）写在共享 project 的 `project.json` 里。
 - 共享 workspace 的 `project.json` 只有 `id` 与名称，没有 `path`。
+- **`feature.json` 同理**：完整的一份只在共享 project 层的 `feature/<fid>/`；
+  Agent 层那份只有 `id` / `projectId` / `sharedPath`，是**指针**（§5.1）。
+  **两份不一致时共享层权威**；Agent 层指不到 → 报错，不猜。
 
 ### 5.4 家目录里的运行资料
 
@@ -468,9 +592,17 @@ interaction-harness/
 
 ## 6 Task：默认 Task、日常 Task 与普通 Task
 
+### 6.0 新建 Task 必须有 feature
+
+- **必须** 新建 Task 时 `featureId` **必填**（`lifeos_task_create` 的参数）。
+  不填就报错，报错要给出出口：「先建 feature；或显式用 `f-default`」。
+- **必须不** 自动把没填的落成 `f-default`——静默落默认会让"每条 task 都答得出它属于哪个需求"这条永远不成立。
+- **必须** 同时写两处：`feature.json.tasks[]`（成员关系，权威）与 `task.md` 的 `Feature:` 行（人读的一行）。
+- **可以** 存量 Task 没有 `Feature:` 行——它们归 `f-default`，**读侧算，不写盘、不迁移**（§6.4）。
+
 ### 6.1 默认 Task（日常）
 
-- **每个 Agent × project 一个**，目录名 `NNNN-default`（通常是 `0001-default`），类型 `daily`。
+- **每个 Agent × project 一个**，位置 `feature/f-default/tasks/`，目录名 `NNNN-default`（通常是 `0001-default`），类型 `daily`（§6.5）。
 - **承载日常对话**：用户还没有想好要创建什么 Task，或做什么 Task 时，随意的交互都归到默认 Task。
 - **按天分片**：当天的沉淀写进 `daily/<日期>.md`。这是这一天的日常会话沉淀，不是原始对话。
   - **什么时候建**：发起对话（每轮交互）时，按本地日期建当天的分片；没有交互的日子没有分片。一周没有会话，就没有这一周的文件。
@@ -479,6 +611,8 @@ interaction-harness/
 - **天数多了以后按月分组**。什么时候切换由默认 Task 的 `AGENTS.md` 规定，协议现在不规定触发条件。
 - **长期存在**：不完成，也不删除。
 - **跨天不换指针**：一个会话跨午夜，轮次写进新一天的分片，会话仍指向默认 Task。
+- **默认 Task 同时属于 `f-default`**：默认 Task 不登记在任何真实 feature 的 `tasks[]` 里，
+  它的 feature 就是 `f-default`。两个指针仍**成对写**（§7）。
 
 ### 6.2 普通 Task
 
@@ -493,16 +627,50 @@ interaction-harness/
 - **Task 目录平铺**，不按日期建物理目录。
 - **日期写在字段里**：`task.md` 的 `日期：YYYY-MM-DD`；界面按日期分组。
 
+### 6.4 归属的判定（读侧规则）
+
+- **必须** Task 属于哪个 feature，**以 `feature.json.tasks[]` 为权威**（成员关系）；`task.md` 的 `Feature:` 行只是人读的一行。
+- **必须** 没有登记在任何 feature 的 `tasks[]` 里 的 Task，归属 **`f-default`**。
+- **必须** `f-default` 的成员是**算出来的**（“没有登记在别处”），不是登记的；
+  所以 `f-default` 的 `tasks[]` 只回答“显式登记进来的那些”，**不是完整列表**。
+  每个回答“这个 Agent 的哪些 Task 在 f-default”的代码，都按同一条规则算。
+- **必须不** 为“让 `tasks[]` 变完整”而批量登记：那是把一条可算的规则固态化成一份需要维护的数据。
+
+### 6.5 目录形状：Task 在所属 feature 下
+
+```text
+agents/<aid>/projects/<pid>/feature/<fid>/tasks/<NNNN>-<标题>/
+  …（Task 内部结构不变，§5.1）
+
+agents/<aid>/projects/<pid>/feature/f-default/tasks/0001-default/   ← 默认 Task 在这里
+```
+
+- **必须** Task 目录在**它所属 feature 的目录下**；目录位置就是归属，不是两处各记一份。
+- **必须** Task 编号在**该 feature 的 `tasks/` 内**连续、四位、不复用。
+- **必须** 默认 Task 在 `feature/f-default/tasks/` 下（它是 `f-default` 的唯一预设成员）。
+- **必须** 因为同一个 `taskId` 可以在不同 feature 下各自存在，
+  **`{agentId, projectId, taskId}` 不再唯一**；跨 Agent 引用一条 Task 时必须带 `featureId`（§3.7）。
+
+**为什么目录就是归属，而不是“一个字段”**：能用 `ls` 看出来的事，不应该要读文件才知道。
+同一需求的几条 task 摊在一起，人一眼能看出工作量；分属不同 Agent 的 task 在各自 Agent 的目录里，不混淆。
+
 ## 7 会话、指针与历史
 
 - **会话属于 Agent × project**，通过 `activeTaskId` 指向一个 Task。
-- **进入 Task 即切换**：会话指针指向哪个 Task，就工作在哪个 Task；下一轮装配读取新指针，当前正在进行的轮次不换上下文。
+- **两个指针成对存在**：`activeTaskId`（指定 Task）与 `activeFeatureId`（该 Task 所属的 feature）。
+  - **必须** 写的时候**一起写**（一个函数、两条条目），**不得**只写一个。
+  - **必须不** 允许两条矛盾（Task 属于 A feature，而 `activeFeatureId` 指向 B）——这种状态下拒绝写入，已经存在时**以 Task 反查为准**并告警。
+  - **可以** 老会话只有 `activeTaskId`：读侧按 Task 反查 feature；反查不到 → `f-default`。**读不写盘**。
+- **进入 Task 即切换**：会话指针指向哪个 Task，就工作在哪个 Task（feature 指针同步跟着变，见本节首条）；下一轮装配读取新指针，当前正在进行的轮次不换上下文。
 - **进入只有两个动作**：新建一个 Task（建即进入），或接手一个已有 Task（按编号进入）。两者都写同一个指针，所以不存在"切换"这个独立概念，**不设 switch 之类的独立动作**；也不要为切换单独做界面命令——切换发生在对话里（用户说"继续 0002"／"接手那个 Task"，Agent 执行进入）。
 - 本节是 2026-10-26 澄清：此前"界面里选择"被实现成了独立的 `/task` 命令，属于自造入口，已删除。
 - **每轮开始读取指针**，只加载当前 Task 的说明与状态：
+  - 当前 feature 的 `AGENTS.md`；
   - 当前 Task 的 `AGENTS.md`；
   - 当前 Task 的 `task.md`；
   - 当前 Task 类型的规则 `task-types/<类型>/AGENTS.md`（选择顺序见 §3.7）。
+- **当前 feature 的其余内容不自动加载**（`feature.json`、`docs/`、`log.md`、飞轮、规范、案例、知识、工具）。
+  装配只给**路径**（§9），告诉它"需求在哪、文档在哪"；读不读、什么时候读，由 Agent 自己判断。
 - **不自动加载其他 Task 的内容**。Task 内其他文件，由 `AGENTS.md` 的索引指引，Agent 按需读取。
 - **会话的历史可以删除、改写**（用户的动态编辑）。
 - **沉淀先于删除**：删除历史前，需要保留的内容必须已经写进对应的层（日志、案例、待办、知识、飞轮、规范）。这些内容只追加，不随会话历史删除。
@@ -522,11 +690,16 @@ interaction-harness/
 - **常驻**：协议正文，以及协议目录的说明。
 - **按顺序加载规范**：§4.3 的顺序，逐层追加；**各层的规范全部加载，不按场景筛选**（协议不设场景机制）。
 - **当前 Task**：指针指向的 Task 的说明、状态与类型规则（§7）。
+- **当前 feature 的路径**：一行路径 + 它的 `title` + "需求文档在 `docs/`"，**不注入正文**。
+  为什么只给路径不给内容：Agent 的 cwd 是项目的源码目录，feature 在 `~/.lifeos` 下——
+  不给路径它 `ls` 不到；而给了正文则等于替它做了"要不要读"的判断（§3.7 末条）。
+  与现有"当前 Task"的处理相同：列出目录里有什么，但不注入正文。
 - **项目仓库的说明**：外部项目的仓库根目录里的 `AGENTS.md` 作为项目规范单独读取（只读这一份，不继承父目录）。
 - **说明文件索引**：每层说明文件的索引（只列有什么、在哪），不注入正文。这样 Agent 知道去哪里找。
 - **按需读取**：飞轮、案例、知识、工具的正文，由索引指引，Agent 用读取动作获取。
 - **不跨项目**：当前项目之外的内容不扫描、不注入。
 - **不扫描其他 Task**：只加载指针指向的那一个。
+- **不扫描其他 feature**：只给指针指向的那一个的路径；`feature/` 下的兄弟目录不列、不读。
 - **可反查**：每个加载的文件记录来源路径。
 - **每轮重新装配**：每次运行前，按会话的当前指针重新读取上面的内容。系统提示里的"当前 Task"因此每轮替换，不会累积上一个 Task 的内容。
 - **对话历史不替换**：之前轮次的消息、以及 Agent 当时读过的文件内容（工具结果），仍在对话历史里。历史的清理属于用户的动态编辑（§7），不由装配完成。
@@ -543,7 +716,8 @@ interaction-harness/
 | 知识库 | 按主题 | 查阅按主题 | 需要（主题索引） |
 | 工具 | 一个工具一个目录 | 工具按功能用，不按时间累积 | 需要（说明文件列出） |
 | 待办 | 一句话一条 | 清单 | 不需要 |
-| Task | 一个 Task 一个目录 | 工作单元 | 不需要 |
+| feature | 一个需求一个目录（`feature/<fid>/`） | 需求是长期留存的单元，不按时间分 | 需要（`feature.json.tasks[]` 就是成员索引） |
+| Task | 一个 Task 一个目录，在**所属 feature 的** `tasks/` 下（§6.5） | 工作单元 | 不需要 |
 | 外部项目 / 外部资源（证据） | 按 Task（`evidence/`） | 只服务当前任务的过程与结论，不属共享层，跟着任务走 | 不需要（任务内自明） |
 
 **共同要求**：凡"按主题、按功能"的都要有索引；凡"按日期"的都要有编号或日期，便于引用。
@@ -571,13 +745,17 @@ interaction-harness/
 | 沉淀案例 | 发生的 Task 的 `cases/`（按日期） |
 | 沉淀飞轮、规范、工具、知识 | 按 §3.1、§11 的判据，放在对应的层 |
 | 切换 Task | 改会话的指针，下一轮生效 |
-| 新建 Task | 按类型模板建目录与 `task.md`，编号连续 |
+| 新建 Task | 按类型模板在**所属 feature 的** `tasks/` 下建目录与 `task.md`，编号在该 feature 内连续；同时登记进 `feature.json.tasks[]` |
+| 新建 feature | 共享层 `feature/<fid>/` 建全套目录 + `feature.json`；Agent 层建指针 `feature.json` |
+| 把 Task 登记进 feature | `feature.json.tasks[]` 追加一条 + 该 Task 的 `task.md` 补 `Feature:` 行（两处同时） |
+| 切换 feature | 与切换 Task 是**同一个动作**（两个指针一起改），不单独设入口 |
 | 引入外部项目/资料（克隆、下载）、截图 | 该 Task 的 `evidence/` 下；外部克隆优先集中到 `~/.lifeos/reference/<repo>/`（§5.4） |
 | 在 Task 里改文档 / 改项目代码 | 分别落 `<taskDir>/home/…` 与 `<taskDir>/repo/…`（工作区），不直接改主区 |
 | 提交 | 在工作区里提交，作者 = 本 Agent（身份由建工作区的动作写入；系统存档用 `Life OS <lifeos@localhost>`） |
 | 重建 / 重启主实例（用户正在用的那个） | **用户触发**：Agent 只在 Task 的工作区里构建；主区产物只由用户在其同意的时间窗重建并重启 |
 | 检查提交署名 / 主实例错版 | `pnpm worktree:identity --check`、`pnpm instance:drift`（两者都不改任何东西） |
 | 新建 Task | 建目录 + 自动建两个工作区 + 写类型骨架（骨架写在工作区里） |
+| 合并（落地） | **只由用户触发**：通过检视后把工作区分支合回各自 `main`，再删工作区与 `prune` |
 | 合并（落地） | **只由用户触发**：通过检视后把工作区分支合回各自 `main`，再删工作区与 `prune` |
 | 使用记忆 | 按 §3.11 的用法，用记忆工具查、增、删 |
 
@@ -593,3 +771,7 @@ interaction-harness/
 6. **日记**：等定时任务功能再规划。
 7. **既有架构文档的转化**：架构与模块文档转为知识库条目，开发规范转为规范，案例与日志按日期。转化只改组织方式，内容仍需逐份核对。
 8. **飞轮的装配方式**：目前按需读取，是否要在装配时注入正文，待实践后决定。
+9. **feature 的重命名与删除**：`title` 可改、`id` 不可改；删除权限按 `createdBy` 与更高权限判。
+   删除后它名下的 Task 怎么办（归 `f-default` / 禁止删除非空 feature）尚未定。
+10. **feature 与 room 的关系**：现在当两者并列（`08-房间模型.md` §2.3 用户 2026-11-24 裁决「room 不管 task」）。
+    群聊场景是否需要"这个群属于哪个需求"未定。
