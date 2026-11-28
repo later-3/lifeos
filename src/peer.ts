@@ -13,7 +13,7 @@ import { readAgent } from "./agents.ts";
 import { bindProject, cwdOfProject } from "./projects.ts";
 import { readGlobalProject } from "./project-registry.ts";
 import { ensureAgentProjectLayer } from "./project-skeleton.ts";
-import { createSession, getSession, messagesOf, readSessionEntries, resolveSessionCwd, runTurn, turnLastOf } from "./agent-host.ts";
+import { createSession, getSession, messagesOf, readSessionEntries, runTurn, turnLastOf } from "./agent-host.ts";
 import { isRunning } from "./session-runtime.ts";
 import { addTaskParticipant } from "./tasks.ts";
 import {
@@ -418,7 +418,23 @@ function derivePhase(lastBlocks: ReadonlyArray<{ type: string; name?: string; re
   return { phase: "waiting" };
 }
 
-/** 构建目标会话的状态快照（纯读，不改任何状态）。 */
+/**
+ * 构建目标会话的状态快照。
+ *
+ * ## 它**会装载**会话（`getSession()`），这是 `ask`/`send` 复用一个旧会话能跑起来的前提
+ *
+ * 这条写在这里是因为上一版把"装载"写在了两个调用方（`agent-tools.ts` 的 ask / send 各一段），
+ * 而这轮实测：**把那两段都删掉，全量测试仍然全绿** —— 因为这里自己就装载了
+ * （reviewer 0005 · P7-c r4 的 P2-B）。两段死代码的危害不是"多余"，是**归因错位**：
+ * 读代码的人会以为装载由那两段负责，于是将来在一条**不经过本函数**的路径上漏装载时，
+ * 看到那段"已经装载了"的注释就不会去查。
+ *
+ * 所以：**"谁要拿内存里的会话，谁装载"** —— 现状是这一处 + `room-routes.ts` 的复用分支
+ * + `server.ts` 的 HTTP 路径（各自在开跑前 `getSession()`）。
+ *
+ * 说"纯读"只对**内存与磁盘上的既有事实**成立：它不写会话、不改 cwd、不发事件。
+ * 装载会往进程内 Map 里放一条对象，那是缓存，不是状态变更。
+ */
 export async function peerSnapshot(
   targetAgentId: string,
   sessionId: string,
@@ -428,7 +444,7 @@ export async function peerSnapshot(
 ): Promise<PeerSnapshot> {
   const base = { agentId: targetAgentId, sessionId, ...(initiatorTaskId !== undefined ? { initiatorTaskId } : {}) };
   const running = isRunning(targetAgentId, sessionId);
-  const state = await getSession(targetAgentId, sessionId, await resolveSessionCwd(targetAgentId, sessionId));
+  const state = await getSession(targetAgentId, sessionId);
   if (state === undefined && !running) {
     return { ...base, state: "missing", messages: 0, canWaitMore: false, next: "这条会话已不存在（可能被删除）。请重新发消息或换一个目标会话。" };
   }
@@ -517,7 +533,7 @@ export async function deliverPeerCompletion(input: PendingPeer & {
   const { targetAgentId, sessionId, turnId, state } = input;
   if (completionAlreadySent(targetAgentId, sessionId, turnId)) return false;
 
-  const initiator = await getSession(input.initiatorAgentId, input.initiatorSessionId, await resolveSessionCwd(input.initiatorAgentId, input.initiatorSessionId));
+  const initiator = await getSession(input.initiatorAgentId, input.initiatorSessionId);
   if (initiator === undefined) {
     const { log } = await import("./logging.ts");
     void log.error("peer", "deliverPeerCompletion", "发起方会话读不到", { details: { agent: input.initiatorAgentId, session: input.initiatorSessionId } });

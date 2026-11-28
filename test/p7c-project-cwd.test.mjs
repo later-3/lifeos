@@ -370,3 +370,113 @@ test("T-M28【P2】内部项目不会把家目录内部路径注册成外部项�
   assert.equal(await readGlobalProject(innerId).catch(() => undefined), undefined,
     "**不许**把家目录内部的绑定目录注册成全局项目");
 });
+
+/* ══════════════════ 复审 r4 的两条建议（都不改变用户可见行为，但决定"日志/注释可不可信"） ══════════════════ */
+
+test("T-M29【P2-A】`runTurn` 的 未装载 必须报 `not_found`，不能报 `busy`", async () => {
+  /*
+   * 抓什么（reviewer 0005 · P7-c r4 的 P2-A）：把 `agent-host.ts` 的 `reason: "not_found"`
+   * 改回 `"busy"` → **全量 1957 条仍全绿**。也就是说"两者分开"现在是一份**约定**、不是**契约**；
+   * 下次谁觉得"这两个差不多"再合回去，没有人会被拦 —— 而那正是本轮根因的形态。
+   *
+   * 这条不需要房间夹具：直接拿一条"只在磁盘上"的会话 id 调 `runTurn`，看它报什么。
+   *
+   * 活性：把 `not_found` 改回 `busy` → 本条红。
+   */
+  const { home, projectId } = await setup();
+  const { runTurn, sessionCwd } = await import("../src/agent-host.ts");
+
+  // 造一条只在磁盘上的会话（内存里没有）
+  const { mkdir, writeFile } = await import("node:fs/promises");
+  const dir = join(home, "agents", "peer-b", "projects", projectId, "sessions");
+  await mkdir(dir, { recursive: true });
+  const sid = "01a216ff-0000-7000-8000-000000000004";
+  await writeFile(join(dir, `2026-11-26T00-00-00-000Z_${sid}.jsonl`),
+    JSON.stringify({ type: "session", version: 3, id: sid, timestamp: "2026-11-26T00:00:00.000Z", cwd: "" }) + "\n", "utf8");
+
+    // 前置：内存里没有它（用只查 Map 的那个函数，别用 getSession —— 它会装载，前置自我破坏）
+  assert.equal(sessionCwd("peer-b", sid), undefined, "前置：内存里没有它");
+
+  const result = await runTurn("peer-b", sid, "这条消息不该被受理", {});
+  assert.equal(result.ok, false);
+  assert.equal(result.ok ? undefined : result.reason, "not_found",
+    "未装载必须报 not_found（报 busy 会让调用方以为'等一下重发就行'，而实际上重发也没用）");
+});
+
+test("T-M30【P2-A】消费方必须按 reason 分级：`not_found` 记 error，`busy` 记 warn", async () => {
+  /*
+   * 上一条锁"生产者说什么"，这条锁"消费者拿它做什么"（reviewer 0005 · P7-c r4 的 P2-A
+   * 明确要求"至少一处消费方断言到 error 级"）。
+   *
+   * 结构断言：三处消费点都有一行按 reason 分级，且不是同一个默认值。
+   * 为什么用结构断言：日志级别不是用户可见行为，行为断言只能测"日志文件里有没有这一行"，
+   * 而那要多起一个进程去读 jsonl（成本远大于它锁住的东西）。
+   * **结构断言的边界**：它只能证明"分级代码还在"，不能证明"分级是对的" — 后者由上一条
+   * （生产者报 not_found）与这里的字面量共同约束。
+   *
+   * 活性：把任一处改回无条件 `log.error` → 本条红。
+   */
+  const { readFile } = await import("node:fs/promises");
+  const consumers = ["src/room-routes.ts", "src/server.ts"];
+  for (const file of consumers) {
+    const text = await readFile(new URL(`../${file}`, import.meta.url), "utf8");
+    assert.match(text, /result\.reason === "not_found" \? "error" as const : "warn" as const/,
+      `${file} 必须按 reason 分级（not_found → error，busy → warn）`);
+  }
+  /*
+   * 三处消费点里，**任何一行代码**都不许再出现"理论上不可达"这个说法（它已经不成立）。
+   * 只允许出现在注释里（`*` / `//` 开头）—— 那是在讲这段历史，不是当下的判断。
+   *
+   * 判据写成"逐行看它是不是注释"而不是"整个文件里有没有这个词"：
+   * 后者会因为"注释里回顾这段历史"而误红（我第一版就是这么写的，当场被自己的用例抓住）。
+   */
+  for (const file of ["src/agent-tools.ts", "src/room-routes.ts", "src/server.ts", "src/agent-host.ts"]) {
+    const text = await readFile(new URL(`../${file}`, import.meta.url), "utf8");
+    for (const line of text.split("\n")) {
+      if (!line.includes("理论上不可达")) continue;
+      const trimmed = line.trim();
+      assert.ok(trimmed.startsWith("*") || trimmed.startsWith("//") || trimmed.startsWith("/*"),
+        `${file} 里有一行把"理论上不可达"当成了当下的判断，不许再这么写：${trimmed}`);
+      }
+  }
+});
+
+test("T-M31【P2-B】`peerSnapshot()` 自己装载会话（ask/send 不再各写一段）", async () => {
+  /*
+   * 抓什么（reviewer 0005 · P7-c r4 的 P2-B）：`agent-tools.ts` 里 ask/send 各有一段
+   * `if (!conversation.created) getSession(...)`，而这两段是**死代码** —— 删掉它们全量仍全绿，
+   * 因为紧随其后的 `peerSnapshot()` 自己也调 `getSession()`。
+   *
+   * 风险不是"多余"，是**归因错位**：读代码的人会以为装载由那两段负责，
+   * 于是将来在一条不经过 `peerSnapshot` 的路径上漏装载时，看到那段注释就不会去查。
+   *
+   * 这条用例锁两件事：
+   * ① `peerSnapshot` 对一条**只在磁盘上**的会话，能把它装载起来（快照里有真实消息数）；
+   * ② `agent-tools.ts` 里**不再有**那两段（`!conversation.created` + `getSession` 的早装载）。
+   *
+   * 活性：把 `peerSnapshot` 的 `getSession` 去掉 → ① 红；把两段死代码加回去 → ② 红。
+   */
+  const { home, projectId } = await setup();
+  const { peerSnapshot } = await import("../src/peer.ts");
+  const { sessionCwd } = await import("../src/agent-host.ts");
+  const { mkdir, writeFile, readFile } = await import("node:fs/promises");
+
+  const dir = join(home, "agents", "peer-b", "projects", projectId, "sessions");
+  await mkdir(dir, { recursive: true });
+  const sid = "01a216ff-0000-7000-8000-000000000005";
+  await writeFile(join(dir, `2026-11-26T00-00-00-000Z_${sid}.jsonl`), [
+    JSON.stringify({ type: "session", version: 3, id: sid, timestamp: "2026-11-26T00:00:00.000Z", cwd: "" }),
+    JSON.stringify({ type: "message", id: "m1", parentId: sid, timestamp: "2026-11-26T00:01:00.000Z", message: { role: "user", content: [{ type: "text", text: "旧消息" }] } }),
+  ].join("\n") + "\n", "utf8");
+
+  assert.equal(sessionCwd("peer-b", sid), undefined, "前置：内存里没有它");
+  const snapshot = await peerSnapshot("peer-b", sid);
+  assert.equal(snapshot.state !== "missing", true, `快照不该说"不存在"（实测 ${snapshot.state}）`);
+  assert.equal(snapshot.messages, 1, `装载后应当读到 1 条消息（实测 ${snapshot.messages}）—— 这正是"它自己装载了"的证据`);
+  assert.equal(sessionCwd("peer-b", sid) !== undefined, true, "① 装载之后内存里就有它了");
+
+  // ② 结构断言：两段死代码不许回来
+  const tools = await readFile(new URL("../src/agent-tools.ts", import.meta.url), "utf8");
+  assert.equal(/if \(!peer\.conversation\.created\)/.test(tools), false,
+    "agent-tools 里不许再有'复用分支自己装载'那两段（装载由 peerSnapshot 负责）");
+});

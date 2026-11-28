@@ -29,7 +29,7 @@ import {
 import { registerPendingPeer } from "./peer-completion.ts";
 import { appendPeerCall, peerProgressDetails, type PeerToolDetails, type SessionEntryWriter } from "./peer-call.ts";
 import { addMember, attachSession, createRoom, readRoom, removeMember, roomOfSession, roomsOfSession, sessionsRelatedTo, type Room } from "./room.ts";
-import { getSession, queueSessionInput, reserveTurn, resolveSessionCwd, runTurn, sessionExists } from "./agent-host.ts";
+import { getSession, queueSessionInput, reserveTurn, runTurn, sessionExists } from "./agent-host.ts";
 import { isRunning } from "./session-runtime.ts";
 import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
@@ -650,7 +650,7 @@ export function createAgentTools(ctx: ToolContext) {
       const ordinal = await laneCount(ctx.agentId, peer.conversation.agentId, ctx.projectId, taskId)
         .catch(() => 1);
       namePeerSession(
-        await getSession(peer.conversation.agentId, sessionId, await resolveSessionCwd(peer.conversation.agentId, sessionId)),
+        await getSession(peer.conversation.agentId, sessionId),
         resolved.name,
         peer.conversation.created ? ordinal : Math.max(1, ordinal),
       );
@@ -670,17 +670,6 @@ export function createAgentTools(ctx: ToolContext) {
        *
        * 所以：`runTurn` 起来之后立刻**并行**发起关联，`return` 前收口（回执里仍带 `details.room`）。
        */
-
-      /*
-       * **复用分支必须先装载**（reviewer 0005 · P7-c r3 的 P1-N2）：
-       * `peerConversation()` 复用时会扫盘找一个 sessionId，但那条会话可能**没有装载进本进程内存**
-       * （上一个进程建的）。`runTurn` 查的是内存，于是会出现"占位成功、回合没跑"。
-       * 这里先 `getSession()`（cwd 由 `cwdForSession()` 决定），装载失败报错而不是谎报已投递。
-       */
-      if (!peer.conversation.created) {
-        const loaded = await getSession(peer.conversation.agentId, sessionId, undefined);
-        if (loaded === undefined) throw new Error(`The conversation with ${params.agent} no longer exists (${sessionId}). Start a new one.`);
-      }
 
       // 重入守卫（T8）：目标正在跑 → 不投递，直接返回状态快照（不忙等、不谎报失败）。
       const before = await peerSnapshot(peer.conversation.agentId, sessionId, taskId);
@@ -793,7 +782,7 @@ export function createAgentTools(ctx: ToolContext) {
       const ordinal = await laneCount(ctx.agentId, peer.conversation.agentId, ctx.projectId, taskId)
         .catch(() => 1);
       namePeerSession(
-        await getSession(peer.conversation.agentId, sessionId, await resolveSessionCwd(peer.conversation.agentId, sessionId)),
+        await getSession(peer.conversation.agentId, sessionId),
         resolved.name,
         peer.conversation.created ? ordinal : Math.max(1, ordinal),
       );
@@ -816,12 +805,6 @@ export function createAgentTools(ctx: ToolContext) {
        * 放在它们之前 = 那一刻**房间已记、消息没发** —— 正是 ask 那轮 P2-2 要避免的情形
        * （两条路径的语义必须对称；ask 那边已经挪到"确认投递之后"）。
        */
-
-      // 复用分支先装载（理由见 ask 那段；reviewer 0005 · P7-c r3 的 P1-N2）。
-      if (!peer.conversation.created) {
-        const loaded = await getSession(peer.conversation.agentId, sessionId, undefined);
-        if (loaded === undefined) throw new Error(`The conversation with ${params.agent} no longer exists (${sessionId}). Start a new one.`);
-      }
 
       // 重入守卫（T8）：目标正在跑 → 用 Pi 原生的 followUp 排队（不自造队列、不并发 prompt）。
       const before = await peerSnapshot(peer.conversation.agentId, sessionId, taskId);

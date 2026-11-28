@@ -475,8 +475,8 @@ export function sessionCwd(agentId: string, sessionId: string): string | undefin
  * 那个 project 的 cwd 由它自己的身份决定。
  *
  * 算不出来时返回 `undefined`，**不猜家目录** —— 猜错的代价是"Agent 在错的目录里读写用户文件"
- * （reviewer 0005 · P7-c 的 P1-N1）。调用方拿到 `undefined` 时交给 Pi 读会话文件头
- * （`SessionManager.open(path, dir, undefined)` 会用 header 的 cwd），那是"当时真的用过哪个目录"的事实。
+ * （reviewer 0005 · P7-c 的 P1-N1）。调用方应当改用 `cwdForSession()`（四步：项目身份 → 会话头 →
+ * 内存态 → 家目录）；**别把 `undefined` 交给 Pi** —— 那会让头 cwd 为空的会话落到 `process.cwd()`。
  */
 export async function resolveSessionCwd(agentId: string, sessionId: string): Promise<string | undefined> {
   const pid = await projectIdOfSession(agentId, sessionId);
@@ -1799,7 +1799,15 @@ export async function renameSession(agentId: string, sessionId: string, name: st
   }
   const found = await findSessionFile(agentId, sessionId);
   if (found === undefined) return false;
-  SessionManager.open(found.path, found.dir, cwd).appendSessionInfo(name);
+  /*
+   * 与 `getSession()` **同一句纪律**：绝不把 `undefined` 交给 Pi（reviewer 0005 · P7-c r4 的 P2-C）。
+   *
+   * `SessionManager.open(path, dir, cwd)` 内部是 `cwdOverride ?? header.cwd ?? process.cwd()` ——
+   * 传 `undefined` 时，头里 cwd 为空的会话会落到 `process.cwd()`（后端启动目录）。
+   * 上一轮把 `getSession()` 的这一条定了，这一处没同步；现在两个"交给 Pi 的 cwd"走同一个函数。
+   */
+  const effectiveCwd = cwd ?? await cwdForSession(agentId, sessionId);
+  SessionManager.open(found.path, found.dir, effectiveCwd).appendSessionInfo(name);
   pushTitlePatch(agentId, sessionId, projectOfSessionDir(found.dir), name);
   return true;
 }
