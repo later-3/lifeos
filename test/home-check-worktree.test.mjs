@@ -30,7 +30,7 @@ async function freshHome() {
 /** 建成「工作区形态」：文档搬进 <taskDir>/home/agents/<a>/projects/<p>/tasks/<dir>/，主区只剩两个挂载点。 */
 async function toWorktreeShape(home, task) {
   const { rm } = await import("node:fs/promises");
-  const worktreeDoc = join(task.path, "home", "agents", ctx.agentId, "projects", ctx.projectId, "feature", "f-default", "tasks", task.dirName);
+  const worktreeDoc = join(task.path, "home", "agents", ctx.agentId, "projects", ctx.projectId, "features", "f-default", "tasks", task.dirName);
   // 先抄到 Task 之外再挂进去：`cp` 不允许把目录抄进自己的子目录。
   const staging = await mkdtemp(join(tmpdir(), "lifeos-doc-"));
   await cp(task.path, staging, { recursive: true });
@@ -66,7 +66,7 @@ test("T-A 工作区形态的 Task：不报缺 task.md、不报 Task 根缺 AGENT
 
   // 活性：工作区里的必需文档缺失时仍要报（穿透之后检查没有变成"什么都不查"）
   const { rm } = await import("node:fs/promises");
-  const worktreeDoc = join(task.path, "home", "agents", ctx.agentId, "projects", ctx.projectId, "feature", "f-default", "tasks", task.dirName);
+  const worktreeDoc = join(task.path, "home", "agents", ctx.agentId, "projects", ctx.projectId, "features", "f-default", "tasks", task.dirName);
   await rm(join(worktreeDoc, "tasks-placeholder"), { force: true });
   await rm(join(worktreeDoc, "flywheel.md"), { force: true });
   const after = await checkHome(home);

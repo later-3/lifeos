@@ -31,9 +31,9 @@ export function featureDirNameOf(taskDir: string): string | undefined {
   const parts = taskDir.split(/[\\/]/).filter((part) => part !== "");
   const n = parts.length;
   // .../feature/<fid>/tasks/<dirName>
-  //   parts[n-1] = <dirName>　parts[n-2] = "tasks"　parts[n-3] = <fid>　parts[n-4] = "feature"
+  //   parts[n-1] = <dirName>　parts[n-2] = "tasks"　parts[n-3] = <fid>　parts[n-4] = "features"
   if (n < 4) return undefined;
-  if (parts[n - 2] !== "tasks" || parts[n - 4] !== "feature") return undefined;
+  if (parts[n - 2] !== "tasks" || parts[n - 4] !== "features") return undefined;
   const fid = parts[n - 3];
   return fid === undefined || fid === "" ? undefined : fid;
 }
@@ -60,12 +60,12 @@ export type FeatureScope = { agentId: string; projectId: string };
 
 /** Agent × Project 层的 `feature/` 根（Agent 层）。 */
 export function featuresRootOf(scope: FeatureScope): string {
-  return join(resolveHome(), "agents", scope.agentId, "projects", scope.projectId, "feature");
+  return join(resolveHome(), "agents", scope.agentId, "projects", scope.projectId, "features");
 }
 
 /** 共享 project 层的 `feature/` 根（权威那份）。 */
 export function sharedFeaturesRootOf(projectId: string): string {
-  return join(resolveHome(), "projects", projectId, "feature");
+  return join(resolveHome(), "projects", projectId, "features");
 }
 
 /** 共享层某个 feature 的目录。 */

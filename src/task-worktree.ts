@@ -388,7 +388,7 @@ export async function createTaskWorktrees(input: {
     : join(
       created.home, "agents", input.agentId, "projects", input.projectId,
       ...(featureDirNameOf(input.taskDir) !== undefined
-        ? ["feature", featureDirNameOf(input.taskDir) as string]
+        ? ["features", featureDirNameOf(input.taskDir) as string]
         : []),
       "tasks", input.taskDir.split("/").pop() ?? "",
     );

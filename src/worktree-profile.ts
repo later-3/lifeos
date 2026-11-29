@@ -100,12 +100,12 @@ export function worktreeProfileOf(input: WorktreeProfileInput): string[] {
     }
     patterns.push(
       `${agent}/projects/${escapeGlob(input.projectId)}/`,   // Agent×project 层：specs / devices / tools / knowledge
-      // ① 先排除所有 feature 下的 tasks 与迁移窗口的旧 tasks
-      `!${agent}/projects/*/feature/*/tasks/*`,
+      // ① 先排除所有 features 下的 tasks 与迁移窗口的旧 tasks
+      `!${agent}/projects/*/features/*/tasks/*`,
       `!${agent}/projects/*/tasks/*`,
       // ② 再放行本 Task（按它真实所在的 feature 放行；旧位置传的 featureId 为空）
       ...(input.featureId !== undefined
-        ? [`${agent}/projects/${escapeGlob(input.projectId)}/feature/${escapeGlob(input.featureId)}/tasks/${escapeGlob(input.taskDirName)}/`]
+        ? [`${agent}/projects/${escapeGlob(input.projectId)}/features/${escapeGlob(input.featureId)}/tasks/${escapeGlob(input.taskDirName)}/`]
         : [`${agent}/projects/${escapeGlob(input.projectId)}/tasks/${escapeGlob(input.taskDirName)}/`]),
     );
   }

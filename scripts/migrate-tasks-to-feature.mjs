@@ -74,7 +74,7 @@ async function writeIfMissing(path, content) {
   await writeFile(path, content, { encoding: "utf8", mode: 0o600, flag: "wx" }).catch(() => {});
 }
 
-const FEATURE_ROOT_NOTE = () => skeleton("feature");
+const FEATURE_ROOT_NOTE = () => skeleton("features");
 const TASKS_NOTE = () => skeleton("tasks");
 const DOCS_NOTE = () => skeleton("docs");
 const LOG_NOTE = () => skeleton("log");
@@ -85,8 +85,8 @@ const COMMON = ["concept-space", "flywheel", "specs", "cases", "knowledge", "too
  * create-only：已存在就什么都不改。
  */
 async function ensureDefaultFeature(agentId, projectId) {
-  const sharedRoot = join(HOME, "projects", projectId, "feature");
-  const agentRoot = join(HOME, "agents", agentId, "projects", projectId, "feature");
+  const sharedRoot = join(HOME, "projects", projectId, "features");
+  const agentRoot = join(HOME, "agents", agentId, "projects", projectId, "features");
 
   // 两个顶层目录各自的 AGENTS.md
   for (const root of [sharedRoot, agentRoot]) {
@@ -170,8 +170,8 @@ async function main() {
     log(`一、要建的 f-default：${groups.length} 个 Agent × Project`);
     log("=".repeat(78));
     for (const group of groups) {
-      const shared = join(HOME, "projects", group.projectId, "feature", DEFAULT_FEATURE);
-      const agentDir = join(HOME, "agents", group.agentId, "projects", group.projectId, "feature", DEFAULT_FEATURE);
+      const shared = join(HOME, "projects", group.projectId, "features", DEFAULT_FEATURE);
+      const agentDir = join(HOME, "agents", group.agentId, "projects", group.projectId, "features", DEFAULT_FEATURE);
       const already = (await isFile(join(shared, "feature.json"))) && (await isDir(join(agentDir, TASKS_DIR_NAME)));
       log2(`  ${already ? "已存在" : "要建"}  ${group.agentId}/${group.projectId}  (${group.names.length} 条 Task)`);
       if (group.stray.length > 0) log(`      ⚠ 旧 tasks/ 里还有非 Task 目录（不搬）：${group.stray.join(", ")}`);
@@ -185,7 +185,7 @@ async function main() {
     for (const group of groups) {
       for (const name of group.names) {
         const from = join(group.base, name);
-        const to = join(HOME, "agents", group.agentId, "projects", group.projectId, "feature", DEFAULT_FEATURE, TASKS_DIR_NAME, name);
+        const to = join(HOME, "agents", group.agentId, "projects", group.projectId, "features", DEFAULT_FEATURE, TASKS_DIR_NAME, name);
         const wts = await worktreesOf(from);
         log2(`  mv  ${group.agentId}/${group.projectId}/${name}${wts.length > 0 ? `  [工作区 ${wts.length}]` : ""}`);
         if (wts.length > 0) withWt.push({ name, wts, from, to });
@@ -212,7 +212,7 @@ async function main() {
 
     const moved = [];
     for (const group of groups) {
-      const dest = join(HOME, "agents", group.agentId, "projects", group.projectId, "feature", DEFAULT_FEATURE, TASKS_DIR_NAME);
+      const dest = join(HOME, "agents", group.agentId, "projects", group.projectId, "features", DEFAULT_FEATURE, TASKS_DIR_NAME);
       for (const name of group.names) {
         const from = join(group.base, name);
         const to = join(dest, name);
@@ -279,7 +279,7 @@ async function main() {
   let features = 0;
   for (const agentId of await subdirs(join(HOME, "agents"))) {
     for (const projectId of await subdirs(join(HOME, "agents", agentId, "projects"))) {
-      const featureRoot = join(HOME, "agents", agentId, "projects", projectId, "feature");
+      const featureRoot = join(HOME, "agents", agentId, "projects", projectId, "features");
       for (const fid of await subdirs(featureRoot)) {
         features += 1;
         const tasksRoot = join(featureRoot, fid, TASKS_DIR_NAME);
@@ -288,7 +288,7 @@ async function main() {
           const dir = join(tasksRoot, name);
           // 文档可能只在 home/ 工作区里（读侧穿透），两处都看
           const inMain = await isFile(join(dir, "task.md"));
-          const inWt = await isFile(join(dir, "home", "agents", agentId, "projects", projectId, "feature", fid, TASKS_DIR_NAME, name, "task.md"));
+          const inWt = await isFile(join(dir, "home", "agents", agentId, "projects", projectId, "features", fid, TASKS_DIR_NAME, name, "task.md"));
           if (!inMain && !inWt) missingTaskMd += 1;
         }
       }

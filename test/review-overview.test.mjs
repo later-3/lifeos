@@ -108,7 +108,7 @@ test("P4·6 warnings 必须出现在文本里（聚合失败不许静默）", ()
 async function freshTask(label) {
   const home = await mkdtemp(join(tmpdir(), `review-overview-${label}-`));
   process.env.LIFEOS_HOME = home;
-  const taskDir = join(home, "agents", "a", "projects", "p", "feature", "f-default", "tasks", "0010-review");
+  const taskDir = join(home, "agents", "a", "projects", "p", "features", "f-default", "tasks", "0010-review");
   await mkdir(join(taskDir, "evidence"), { recursive: true });
   await writeFile(join(taskDir, "task.md"), "# 0010 检视模式\n\n状态：进行中\n");
   return { home, taskDir };

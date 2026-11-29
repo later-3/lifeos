@@ -18,7 +18,7 @@ const { readComments } = await import("../src/review-comments.ts");
 
 // 真实夹具：`resolveTaskDir` 从 `<home>/agents/<a>/projects/<p>/tasks/` 找目录，
 // 所以必须在临时 home 下真的建一个（不能靠注入假函数——那会测不到真实解析）。
-const TASKS_ROOT = join(HOME, "agents", "lifeosagent", "projects", "p", "feature", "f-default", "tasks");
+const TASKS_ROOT = join(HOME, "agents", "lifeosagent", "projects", "p", "features", "f-default", "tasks");
 const TASK_DIR = join(TASKS_ROOT, "0010-review-mode");
 mkdirSync(TASK_DIR, { recursive: true });
 writeFileSync(join(TASK_DIR, "task.md"), "# 0010 检视模式\n\n状态：进行中\n");
