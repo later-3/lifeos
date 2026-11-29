@@ -100,6 +100,7 @@ export type SharedFeatureManifest = {
   title: string;
   projectId: string;
   synthetic?: boolean;
+  members?: string[];
   docs?: string[];
   tasks?: Array<{ agentId: string; projectId: string; taskId: string; brief?: string }>;
   createdBy?: string;
@@ -120,6 +121,7 @@ export async function readSharedFeature(projectId: string, featureId: string): P
       title: typeof data.title === "string" ? data.title : "",
       projectId: data.projectId,
       ...(data.synthetic === true ? { synthetic: true } : {}),
+      ...(Array.isArray(data.members) ? { members: data.members.filter((m): m is string => typeof m === "string") } : {}),
       ...(Array.isArray(data.docs) ? { docs: data.docs.filter((doc): doc is string => typeof doc === "string") } : {}),
       ...(Array.isArray(data.tasks)
         ? {

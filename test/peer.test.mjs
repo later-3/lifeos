@@ -74,7 +74,9 @@ test("目标会话是完整 Life OS 会话：出现在它自己的项目里、�
     const state = await getSession(target, peer.conversation.sessionId, home);
     assert.ok(state !== undefined, "会话应当能读到");
     const tools = state.session.getActiveToolNames().sort();
-    assert.deepEqual(tools, [...LIFEOS_TOOL_NAMES, "bash", "edit", "find", "grep", "ls", "powershell", "read", "write"].sort(), "目标会话应当拥有完整工具集");
+    const expected = [...LIFEOS_TOOL_NAMES.filter((n) => n !== "lifeos_feature_add_member" && n !== "lifeos_feature_add_task"),
+      "bash", "edit", "find", "grep", "ls", "powershell", "read", "write"].sort();
+    assert.deepEqual(tools, expected, "目标会话拥有完整工具集（能力位工具按 Agent capabilities 裁剪）");
     assert.ok(tools.includes("lifeos_ask"), "对端也能继续发起对话（同级，不是父子）");
     assert.ok(state.taskId !== undefined, "应当带当前 Task（与普通会话一致）");
   } finally { await rm(home, { recursive: true, force: true }); }

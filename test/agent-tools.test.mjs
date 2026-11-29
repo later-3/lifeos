@@ -22,7 +22,18 @@ const run = async (tool, params) => await tool.execute("test-call", params);
 
 test("工具定义：名字钉死、英文描述、参数 schema 齐全；删除工具带 destructive 标注", () => {
   const tools = createAgentTools({ agentId: "lifeosagent", projectId: "workspace" });
-  assert.deepEqual(tools.map((tool) => tool.name), [...LIFEOS_TOOL_NAMES]);
+  // 工具按能力裁剪：实际返回是全集的子集，且顺序与全集一致（feature_admin 工具无能力位时不注册）。
+  const names = tools.map((tool) => tool.name);
+  assert.equal(new Set(names).size, names.length, "工具名不重复");
+  let cursor = 0;
+  for (const name of names) {
+    const at = LIFEOS_TOOL_NAMES.indexOf(name);
+    assert.ok(at >= cursor, `工具顺序与全集一致：${name} 应在 ${LIFEOS_TOOL_NAMES[cursor]} 之后`);
+    cursor = at + 1;
+  }
+  // 普通 Agent 一定有 feature_create（默认能力）；feature_add_* 需 feature-admin，普通 Agent 没有。
+  assert.ok(names.includes("lifeos_feature_create"), "建自己的 feature 是默认能力");
+  assert.ok(!names.includes("lifeos_feature_add_member"), "普通 Agent 不该有加成员工具");
   for (const tool of tools) {
     assert.ok(tool.description.length > 60, `${tool.name} 描述要让模型知道能干什么`);
     assert.ok(typeof tool.promptSnippet === "string", `${tool.name} 要有 promptSnippet（进默认 prompt 的工具清单）`);
