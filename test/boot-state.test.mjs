@@ -6,8 +6,19 @@
 //   ③ 状态只前进不后退（"内容 → 加载" 在矩阵里不存在，见最后一条穷举）。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chatSurfaceOf, columnCountOf, emptySessionCopyOf, listSurfaceOf } from "../frontend/src/api/boot-state.ts";
+import { chatSurfaceOf, columnCountOf, emptySessionCopyOf, listSurfaceOf, switchSurfaceOf } from "../frontend/src/api/boot-state.ts";
 import { headerTitleOf } from "../frontend/src/api/header-strip.ts";
+
+// ---------- 切 Agent：缓存命中就不闪骨架（2026-11-29） ----------
+
+test("switchSurfaceOf：缓存有消息→content（零闪烁），否则 loading", () => {
+  // 命中：有 200 条消息 → 直接画内容，不等 fetchGroups
+  assert.equal(switchSurfaceOf({ cachedMessageCount: 200, hasCachedMeta: true }), "content");
+  assert.equal(switchSurfaceOf({ cachedMessageCount: 1, hasCachedMeta: false }), "content", "哪怕没 meta 也先画消息");
+  // 未命中
+  assert.equal(switchSurfaceOf({ cachedMessageCount: undefined, hasCachedMeta: false }), "loading");
+  assert.equal(switchSurfaceOf({ cachedMessageCount: 0, hasCachedMeta: true }), "loading", "空缓存不算命中");
+});
 
 // ---------- 列表：骨架 / 空 / 有内容 ----------
 

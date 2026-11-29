@@ -11,7 +11,7 @@ import { annotationsMessage, hasSendableAnnotation } from "./api/annotation-mess
 import { addCommentRef, attachableComment, commentRefLabel, commentRefPreview, removeCommentRef, type CommentRef } from "./api/composer-comment-refs";
 import { commentsToText } from "./api/review-comment-copy";
 import { groupAnnotationsByReply } from "./api/anno-groups";
-import { chatSurfaceOf, columnCountOf, emptySessionCopyOf, listSurfaceOf } from "./api/boot-state";
+import { chatSurfaceOf, columnCountOf, emptySessionCopyOf, listSurfaceOf, switchSurfaceOf } from "./api/boot-state";
 import { rebuildHighlightStyles } from "./api/annotations";
 import { useToast } from "./design/toast";
 import { AgentConfigModal } from "./views/AgentConfig";
@@ -2431,17 +2431,33 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     setBusy(false);
     setSessionId(undefined);
     setMessages([]);
+    /*
+     * 切助手零闪烁（2026-11-29）：先同步读"上次会话 + 它的缓存"。
+     * 缓存命中 → 立刻把消息填回去、不立骨架；命中判断不再等 fetchGroups（实测 coder 175ms）。
+     * `readLast` / `messageCache.get` 都是同步的，可在清空后同一 tick 内填回。
+     */
+    const rememberedEarly = readLast(lastSessionKey(a.id));
+    const cachedEarly = rememberedEarly !== undefined ? messageCache.current.get(a.id, rememberedEarly) : undefined;
+    const switchSurface = switchSurfaceOf({
+      cachedMessageCount: cachedEarly?.messages.length,
+      hasCachedMeta: cachedEarly?.meta !== undefined,
+    });
     setMeta(undefined);
+    if (switchSurface === "content" && cachedEarly !== undefined && rememberedEarly !== undefined) {
+      // 内容优先：缓存里的消息先画出来，sessionId 一起设上（chatSurfaceOf 判 content，骨架不出现）。
+      setSessionId(rememberedEarly);
+      setMessages(cachedEarly.messages);
+      if (cachedEarly.meta !== undefined) setMeta(cachedEarly.meta as SessionMeta);
+      followTail.current = true;
+      setAtBottom(true);
+    }
     setAgentDefaultModel(undefined);
     setShowGroups(true);
     /*
-     * 切助手期间聊天区显示骨架（2026-11-17）。
-     *
-     * 为什么需要：`selectAgent` 会先 `await fetchGroups()`（projects + 每个项目的 sessions），
-     * 那段时间 `sessionId` 是 undefined → 界面落到"发一条消息开始对话"，
-     * 而用户其实正在等"上次那个会话"打开。P1-S1 的骨架状态要覆盖这一整段，不只是 openSession 内部。
+     * 缓存命中时上面已把消息填回（switchSurface==="content"），这里不再立骨架。
+     * 未命中才顶骨架覆盖 fetchGroups + openSession 那段（2026-11-17 P1-S1 的语义不变）。
      */
-    setMessagesLoading(true);
+    setMessagesLoading(switchSurface !== "content");
     void refreshAgentDefaultModel(a.id);
     // S5 缓存优先：先用上次的列表渲染（零白屏），API 回来立刻覆盖
     const cached = readGroupsCache(a.id);
@@ -2456,7 +2472,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     if (fetched.failure !== undefined) setGroupsFailure(fetched.failure);
     setGroups(next);
     setGroupsReady(true);
-    const remembered = readLast(lastSessionKey(a.id));
+    const remembered = rememberedEarly;
     const owner = next.find((group) => group.sessions.some((item) => item.sessionId === remembered));
     /*
      * 落点项目的优先级（2026-11-17 微调）：**有会话的项目**优先于"默认项目"。
