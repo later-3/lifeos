@@ -27,8 +27,8 @@ import { deleteMemory, recordMemory, searchMemory, searchMemoryScopes } from "./
 import { defaultReadOrder, roleLabel, type MemoryRole } from "./memory/roles.ts";
 import { resolveMemoryRole, type MemoryScope } from "./memory/resolve.ts";
 import {
-  ASK_DEFAULT_TIMEOUT_MS, laneCount, listPeerAgents, listPeerSessions, namePeerSession, peerConversation,
-  peerSessionTitle, peerSnapshot, resolvePeer, snapshotText,
+  laneCount, listPeerAgents, listPeerSessions, namePeerSession, peerConversation,
+  peerSessionTitle, peerSnapshot, resolvePeer,
 } from "./peer.ts";
 import { registerPendingPeer } from "./peer-completion.ts";
 import { appendPeerCall, peerProgressDetails, type PeerToolDetails, type SessionEntryWriter } from "./peer-call.ts";
@@ -581,175 +581,6 @@ export function createAgentTools(ctx: ToolContext) {
       return undefined;
     }
   };
-
-  /*
-   * 参数抽成常量：`defineTool` 的泛型是 `<TParams, TDetails, TState>`，要把 `TDetails` 显式给出来
-   * 就必须同时给出 `TParams`（不能只给第二个）。抽出来之后 params 的类型推断保持不变。
-   */
-  const askParameters = Type.Object({
-    agent: Type.String({ description: "Target Life OS agent id (e.g. 'coder')." }),
-    message: Type.String({ description: "What to ask. Include the context the other agent cannot guess." }),
-    timeoutMs: Type.Optional(Type.Number({ description: "How long to wait before handing control back (default 10 minutes). Timing out does not cancel the target's turn." })),
-    sessionId: Type.Optional(Type.String({ description: "Continue this specific conversation. Omit to continue the most recent one for the current task." })),
-    newSession: Type.Optional(Type.Boolean({ description: "Start a NEW conversation with this agent instead of continuing the current task's one." })),
-  });
-
-  /*
-   * 显式泛型（reviewer 0005 · r2 · P2-r3）：`TDetails` 不传就默认 `unknown`，
-   * 于是任何拼错的 `details` 字面量都能过 tsc（只有运行时测试才抓得到）。见 `PeerToolDetails`。
-   */
-  const ask = defineTool<typeof askParameters, PeerToolDetails>({
-    name: "lifeos_ask",
-    label: "Ask another Life OS agent (waits for the answer)",
-    description:
-      "Ask another Life OS agent and WAIT for its answer. The target agent answers in its own full session "
-      + "(its own identity, harness rules, task and tools), so treat it as a colleague, not a function. "
-      + "Conversations are reused per (task, agent): asking again inside the same task continues the same conversation, "
-      + "while a different task gets its own conversation. "
-      + "Pass newSession:true to start a fresh conversation with the same agent; pass sessionId to continue a specific one. "
-      + "The result is a STATE SNAPSHOT: state/phase/lastReply/next tell you whether it finished, is still running, or failed, "
-      + "and what to do next. A timeout is NOT a failure — it returns the same snapshot with state still running.",
-    promptSnippet: "Ask another agent and wait; returns a state snapshot (lane = task + agent)",
-    promptGuidelines: [
-      "Prefer lifeos_ask for questions you need answered before replying; prefer lifeos_send for work that takes a long time.",
-      "Write the message as you would to a colleague: state the goal, the constraints, and what you need back.",
-      "Check `state` before using `lastReply`: only `idle` means it answered; `running` means it is still working.",
-      "If the target replies that it needs clarification, decide yourself: answer it or ask the user — do not loop blindly.",
-    ],
-    parameters: askParameters,
-    async execute(toolCallId, params, _signal, onUpdate) {
-      const taskId = currentTaskId();
-      const resolved = await resolvePeer(ctx.agentId, params.agent);
-      if (!resolved.ok) throw new Error(peerErrorText(resolved.code, params.agent));
-      /*
-       * cwd 必须由**目标项目**决定（reviewer 0005 · P7-c 的 P1-N1）。
-       *
-       * 上一版这里写死 `resolveHome()`，理由是"这条会话建在目标 Agent 名下，用哪个目录不重要"。
-       * **cwd 就是它的 `read` / `bash` / `edit` 的根**：写死家目录 = 目标 Agent 在 `.lifeos` 里
-       * 干本该在项目目录里干的事。实测依据 `evidence/p7c/dbg-peer-cwd-realhome.mjs`：
-       * 真实家目录 141 条 peer 会话里 **52 条** cwd = `~/.lifeos`。
-       *
-       * 算不出 cwd 就**不发**（与房间 @ 同一条）：宁可说清"项目身份坏了"，
-       * 也不让它在错的目录里静默干活。
-       */
-      const cwd = await cwdOfProject(ctx.agentId, ctx.projectId);
-      if (!cwd.ok) throw new Error(`Cannot start a conversation: ${cwd.message}`);
-      const peer = await peerConversation(ctx.agentId, params.agent, ctx.projectId, cwd.cwd, {
-        ...(taskId !== undefined ? { taskId } : {}),
-        ...(params.sessionId !== undefined ? { sessionId: params.sessionId } : {}),
-        ...(params.newSession === true ? { newSession: true } : {}),
-      });
-      if (!peer.ok) throw new Error(peerErrorText(peer.code, params.agent, peer.available, params.sessionId, peer.message));
-      const { sessionId } = peer.conversation;
-      /*
-       * 先报进度（Task 0034 · P1 · T-A1）：这是 sessionId 第一次可知的时刻，
-       * 比 `runTurn` 早。不报的话，前端要等 `tool_result` 落地才知道这条调用的对端会话 ——
-       * 而 ask 是阻塞的（实测一次跑了 30 分钟），那段时间「查看对话过程」**根本不存在**。
-       *
-       * 只给结构化字段（`details.sessionId`），不指望任何人去解析 `content` 文本
-       * （`specs/code/frontend/code.md` 2.37：人读的文案不算协议）。
-       * 注：`content` 只到界面，**不进模型上下文**（partialResult 不落盘，见 agent-loop.ts:930-949）。
-       */
-      // 显式标注（P2-4）：`onUpdate` 的 `TDetails` 默认是 `unknown`，不标注的话
-      // `details: { sessionid: 12345 }`（键名拼错 + 类型也错）也能过 tsc（实测过，0 错）。
-      const progress: AgentToolResult<PeerToolDetails> = {
-        content: [{ type: "text", text: `正在与 ${params.agent} 对话（会话 ${sessionId}）` }],
-        details: peerProgressDetails(params.agent, sessionId),
-      };
-      onUpdate?.(progress);
-      /*
-       * 同时落一条 `lifeos_peer_call`（P0-1，reviewer 0005）：`tool_execution_update` 是 Pi
-       * **只 emit、不落盘** 的事件，所以刷新 / 切走再切回 / 断线重连之后，读路径（`messagesOf`）
-       * 只能靠 `toolResult.details` —— 而 ask 要 10–30 分钟才返回。落盘之后两条路径都能拿到句柄。
-       */
-      appendPeerCall(ctx.sessionEntries, { toolCallId, peerSessionId: sessionId, peerAgentId: params.agent });
-      // 同一 lane 里第几条 → 标题带序号（T3：同对端多条会话时列表能区分）
-      const ordinal = await laneCount(ctx.agentId, peer.conversation.agentId, ctx.projectId, taskId)
-        .catch(() => 1);
-      namePeerSession(
-        await getSession(peer.conversation.agentId, sessionId),
-        resolved.name,
-        peer.conversation.created ? ordinal : Math.max(1, ordinal),
-      );
-
-      /*
-       * 自动关联房间的位置：**早退之后、`runTurn` 起跑之后、与这一轮并行**。
-       *
-       * 三个条件同时要满足（reviewer 0005 · P7-b 的 P2-2 与 r2 的 P1-N1，前后两轮各抓到一半）：
-       * ① **不能放在早退分支之前** —— 下面那条 `skipped: target_running` 表示"消息**没有**发出去"，
-       *    放在它前面就是把一条没投递的会话记进房间（房间是"我们之间发生过什么"的记录）；
-       * ② **不能等整轮结束再关联** —— `runTurn` 只有"跑完"这一个完成点（`agent-host.ts:1105`），
-       *    而 ask 的常态就是对方在干活（实测跑过 30 分钟；`ASK_DEFAULT_TIMEOUT_MS` 是 10 分钟）。
-       *    上一版把它放在 `Promise.race` **之后**，于是：对方跑 9 分钟 → **9 分钟后**房间才看得到它；
-       *    对方跑 20 分钟 → **10 分钟超时那一刻**才看得到。这与 P1 那轮"ask 跑 30 分钟、按钮不存在"
-       *    是同一族，只是层从"工具行"换到了"房间"。**发生了的事要及时出现**（与①同一条原则的两面）；
-       * ③ **不能挡在起跑线上** —— 它要扫盘（600 房间实测冷启动 36ms）。
-       *
-       * 所以：`runTurn` 起来之后立刻**并行**发起关联，`return` 前收口（回执里仍带 `details.room`）。
-       */
-
-      // 重入守卫（T8）：目标正在跑 → 不投递，直接返回状态快照（不忙等、不谎报失败）。
-      const before = await peerSnapshot(peer.conversation.agentId, sessionId, taskId);
-      if (before.state === "running") {
-        return {
-          content: [{ type: "text" as const, text: snapshotText(params.agent, before, "它正在跑，这条消息**没有**发出去——先看它的状态。") }],
-          details: { agent: params.agent, conversationCreated: false, timedOut: false, skipped: "target_running", ...before },
-        };
-      }
-
-      const timeoutMs = params.timeoutMs ?? ASK_DEFAULT_TIMEOUT_MS;
-      const messagesBeforeSend = before.messages;
-      const turn = runTurn(peer.conversation.agentId, sessionId, params.message, {
-        origin: { kind: "agent", agentId: ctx.agentId, name: resolved.name, via: "lifeos_ask" },
-      });
-      /*
-       * 与这一轮**并行**发起（见上面那段注释的②③）：`runTurn` 已在跑 → 这条会话确实发生了，
-       * 于是不必等它结束才记；而 36ms 的扫盘交给事件循环并发，不挡起跑线。
-       * 失败不阻断对话（`attachNewSessionToRoom` 内部 catch）。
-       */
-      const hintsPromise = attachNewSessionToRoom({
-        ownerAgentId: peer.conversation.agentId,
-        sessionId,
-        created: peer.conversation.created,
-        via: "ask",
-      });
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timeout = new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), timeoutMs); });
-      let timedOut = false;
-      try {
-        // `busy` = 刚好撞上“已受理但还没开跑”的窗口（技术细节见 02-design L1/L2）：
-        // 不新起一轮、不谎报成功，交给下面的快照统一回执。
-        /*
-         * 三种结局分开记（reviewer 0005 · P7-c r3 的 P1-N2）：`busy` 与 `not_found` 对调用方意思不同，
-         * 上一版统一当 busy（而"没装载"其实是另一个病：上面已经装载过，走到这里说明这期间被删）。
-         */
-        const outcome = await Promise.race([
-          turn.then((result) => (result.ok ? "done" as const : result.reason)),
-          timeout,
-        ]);
-        timedOut = outcome === "timeout";
-        if (outcome === "not_found") throw new Error(`The conversation with ${params.agent} disappeared before the turn started (${sessionId}).`);
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
-      }
-      // 收口（回执要带 `details.room`）：关联早已并行发起，这里只是等它落地，不需要额外时间。
-      const hints = await hintsPromise;
-
-      // 不管超时还是跑完，都返回**状态快照**（超时不是失败：02-design §L2）。
-      const snapshot = await peerSnapshot(peer.conversation.agentId, sessionId, taskId, messagesBeforeSend);
-      // "我这条到底进没进去"：没进去要说清（否则调用方会以为在等，重复发送）
-      const notAccepted = snapshot.myMessageAccepted === false
-        ? "⚠️ 我这条消息**没有**进入对方会话（消息数没变）——不要重复发送，先查它的状态。"
-        : undefined;
-      const hint = notAccepted ?? (timedOut
-        ? `等了 ${Math.round(timeoutMs / 1000)}s 它还没结束（对方回合仍在跑，**没有**取消）`
-        : undefined);
-      return {
-        content: [{ type: "text" as const, text: snapshotText(params.agent, snapshot, hint) }],
-        details: { agent: params.agent, conversationCreated: peer.conversation.created, timedOut, ...snapshot, ...(hints !== undefined ? { room: hints } : {}) },
-      };
-    },
-  });
 
   const sendParameters = Type.Object({
     agent: Type.String({ description: "Target Life OS agent id (e.g. 'coder')." }),
@@ -1672,7 +1503,7 @@ export function createAgentTools(ctx: ToolContext) {
 
   // 能力过滤：feature 写工具只在有能力时注册（不存在，而非调了被拒）。
   // 建自己的 feature 是默认能力 → featureCreate 恒在；跨 agent 的两个工具需 feature-admin。
-  const all = [create, remove, taskCreate, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, ask, send, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, mediaCatalog, mediaAvatarSet, roomCreate, roomGet, roomMembers, roomSessions, roomAddMember, roomRemoveMember, roomAttachSession, featureCreate];
+  const all = [create, remove, taskCreate, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, mediaCatalog, mediaAvatarSet, roomCreate, roomGet, roomMembers, roomSessions, roomAddMember, roomRemoveMember, roomAttachSession, featureCreate];
   if (has("feature-admin")) all.push(featureAddMember, featureAddTask);
   return all;
 }
