@@ -42,7 +42,10 @@ export { broadcast } from "./events.ts";
 export type { AgentEvent } from "./events.ts";
 export type { RunSnapshot } from "./session-runtime.ts";
 
-/** 会话当前选中的 Task（自定义条目；不参与模型上下文）。 */
+import { activeScopeOf, setSessionScope, type SessionScope } from "./session-scope.ts";
+import { DEFAULT_FEATURE_ID } from "./feature.ts";
+
+/** 会话当前选中的 Task（自定义条目；不参与模型上下文）。存量兼容读，写侧用 session-scope。 */
 const ACTIVE_TASK_ENTRY = "lifeos_active_task";
 
 type HostedSession = Awaited<ReturnType<typeof createAgentSession>>["session"];
@@ -270,8 +273,9 @@ async function createHostedSession(
   // Task 在会话中途可切换：每次 run 从会话的最后一条 active_task 条目重新装配，而不是把 task.md 固定死在创建时。
   // 身份同理（Task 0014 · D8′）：每轮从最新的 `lifeos_turn_origin` 重算，不把上一轮的身份漏到这一轮。
   const getParts = async (): Promise<Awaited<ReturnType<typeof buildPromptParts>>> => {
-    const currentTaskId = activeTaskOf(sessionManager) ?? taskId;
-    const base = await buildPromptParts(agentId, projectId, currentTaskId);
+    const scope = activeScopeOf(sessionManager, projectId);
+    const currentTaskId = scope.taskId !== "" ? scope.taskId : activeTaskOf(sessionManager) ?? taskId;
+    const base = await buildPromptParts(agentId, projectId, currentTaskId, scope.featureId);
     const origin = currentOriginOf(sessionManager);
     return origin === undefined ? base : { ...base, speakerSection: speakerSection(origin) };
   };
@@ -419,8 +423,11 @@ export async function createSession(agentId: string, cwd: string, projectIdInput
   const manager = SessionManager.create(cwd, sessionDir(agentId, projectId));
   const { session, modelRuntime, modelLabel } = await createHostedSession(agentId, manager, "new", task.id);
   const sessionId = manager.getSessionId();
-  // 持久化“当前 Task”指针；可切换，不把 Session 绑定死在一个 Task。
-  session.sessionManager.appendCustomEntry(ACTIVE_TASK_ENTRY, { taskId: task.id, at: new Date().toISOString() });
+  // 持久化 scope（协议 §3.7）：默认落到 f-default + 默认 task；一条原子写。
+  // 校验：默认 task 豁免 tasks[] 登记，validateScope 对 f-default 直接放行。
+  await setSessionScope(manager, {
+    projectId, featureId: DEFAULT_FEATURE_ID, taskId: task.id,
+  }, agentId);
   if (modelLabel !== undefined) console.log(`[assembly] 新建会话 ${sessionId} · 模型 ${modelLabel} · Task ${task.id}`);
   stateOf(agentId).sessions.set(sessionId, { session, modelRuntime, taskId: task.id });
   stateOf(agentId).pending.set(sessionId, { projectId, at: new Date().toISOString(), taskId: task.id });
@@ -753,7 +760,7 @@ export async function getSession(agentId: string, sessionId: string, cwd?: strin
     try {
       const task = await ensureDefaultTask({ agentId, projectId });
       taskId = task.id;
-      manager.appendCustomEntry(ACTIVE_TASK_ENTRY, { taskId, at: new Date().toISOString() });
+      await setSessionScope(manager, { projectId, featureId: DEFAULT_FEATURE_ID, taskId: task.id }, agentId);
     } catch { /* 项目已被移除等：保持无 Task，不阻断会话读取 */ }
   }
   const { session, modelRuntime } = await createHostedSession(agentId, manager, "restored", taskId);
@@ -1624,8 +1631,12 @@ export async function setSessionTask(agentId: string, sessionId: string, taskId:
   if (state === undefined) return { ok: false, reason: "session_not_found" };
   const projectId = projectOfSessionDir(state.session.sessionManager.getSessionDir());
   const tasks = await listTasks({ agentId, projectId });
-  if (!tasks.some((task) => task.id === taskId)) return { ok: false, reason: "task_not_found" };
-  state.session.sessionManager.appendCustomEntry(ACTIVE_TASK_ENTRY, { taskId, at: new Date().toISOString() });
+  const target = tasks.find((item) => item.id === taskId);
+  if (target === undefined) return { ok: false, reason: "task_not_found" };
+  // 切 Task → 整条替换 scope（feature 跟着 task 走，不出现两个字段各写各的）。
+  await setSessionScope(state.session.sessionManager, {
+    projectId, featureId: target.featureId, taskId,
+  }, agentId);
   state.taskId = taskId;
   // 切 Task → 推一行补丁（同理不 broadcast 让所有人重取整个列表）
   const task = tasks.find((item) => item.id === taskId);
