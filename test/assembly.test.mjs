@@ -75,8 +75,10 @@ test("会话装配：8 内置 + 26 个 Life OS 自有工具全部启用；注入
     "lifeos_review_state", "lifeos_review_open", "lifeos_review_comments", "lifeos_review_comment_add", "lifeos_review_comment_reply", "lifeos_review_comment_resolve",
     "lifeos_media_catalog", "lifeos_media_avatar_set",
     "lifeos_room_create", "lifeos_room_get", "lifeos_room_members", "lifeos_room_sessions",
-    "lifeos_room_add_member", "lifeos_room_remove_member", "lifeos_room_attach_session"].sort(),
-    "8 个内置 + 26 个 Life OS 工具全部启用（白名单内才生效）");
+    "lifeos_room_add_member", "lifeos_room_remove_member", "lifeos_room_attach_session",
+    // 普通 Agent（无 feature-admin）默认只有 feature_create；add_member/add_task 需能力位
+    "lifeos_feature_create"].sort(),
+    "8 个内置 + 默认可用的 Life OS 工具全部启用（白名单内才生效；feature-admin 工具按能力裁剪）");
   // 事实：system prompt 的分区在 _prepareRun（run 开始时）才应用 extension 变更；
   // 无模型环境下 prompt 在鉴权即失败、到不了注入点 → 这里只断言"未 run 时=Pi 默认"，注入逻辑由下一条离线测试覆盖。
   //

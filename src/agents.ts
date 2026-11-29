@@ -30,6 +30,8 @@ export type AgentDefinition = {
   archivedAt?: string;
   /** 图片头像（缺省 = 首字母色块）。写入唯一实现见 `src/avatar.ts`。 */
   avatar?: { kind: "image"; file: string; revision: number };
+  /** 能力位（协议 §8）：feature-admin / super-admin；缺省 = 普通 Agent。 */
+  capabilities?: string[];
 };
 export type AgentRecord = AgentDefinition;
 export type AgentError = { code: string; message: string; status: 400 | 404 | 409 };

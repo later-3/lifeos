@@ -12,8 +12,12 @@
 // 否则 pnpm 会装出第二份副本，`defineTool` 的泛型收窄会因两个 TSchema 而失效。
 import { Type } from "typebox";
 import { defineTool } from "@earendil-works/pi-coding-agent";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { archiveAgent, createAgent } from "./agents.ts";
+import { createFeature, addFeatureMember, addFeatureTask } from "./features.ts";
+import { readSharedFeature } from "./feature.ts";
 import { createTask, listTasks, resolveTaskDir } from "./tasks.ts";
 import { addReply, pendingFor, readComments, setCommentState, upsertComment } from "./review-comments.ts";
 import { broadcast } from "./events.ts";
@@ -80,6 +84,19 @@ function logFailureNote(failure: string | undefined): string {
 }
 
 export function createAgentTools(ctx: ToolContext) {
+  //
+  // 能力位（协议 §8）：同步读本 Agent 的 agent.json（注册期一次性、文件很小）。
+  // 没能力位 = 工具**不存在**，不是"调了被拒"——工具描述会进模型上下文，
+  // 不存在就不占上下文，也不会让模型试了再被拒浪费一轮。
+  const caps = (() => {
+    try {
+      const file = join(resolveHome(), "agents", ctx.agentId, "agent.json");
+      const data = JSON.parse(readFileSync(file, "utf8")) as { capabilities?: unknown };
+      return Array.isArray(data.capabilities) ? data.capabilities.filter((c): c is string => typeof c === "string") : [];
+    } catch { return [] as string[]; }
+  })();
+  const has = (cap: string) => caps.includes(cap);
+
   const create = defineTool({
     name: "lifeos_agent_create",
     label: "Create Life OS agent",
@@ -1559,5 +1576,103 @@ export function createAgentTools(ctx: ToolContext) {
     },
   });
 
-  return [create, remove, taskCreate, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, ask, send, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, mediaCatalog, mediaAvatarSet, roomCreate, roomGet, roomMembers, roomSessions, roomAddMember, roomRemoveMember, roomAttachSession];
+  /**
+   * 建 feature（需求）：建两层目录与 feature.json。
+   * 在自己 project 下建是默认能力；跨 project 需要 feature-admin（协议 §8）。
+   */
+  const featureCreate = defineTool({
+    name: "lifeos_feature_create",
+    label: "Create a feature (需求)",
+    description:
+      "Create a feature (需求): a requirement that spans agents. It creates the shared-layer feature.json and docs/, plus this agent's pointer directory. "
+      + "The featureId is generated (f- + random) and cannot be specified. After creation, write the requirement docs yourself with read/write into the returned docs/ path — this tool only creates the skeleton and registration.",
+    promptSnippet: "Create a feature (需求) under a project",
+    promptGuidelines: [
+      "Use when a requirement needs to span multiple agents/tasks. Then write the background/goal docs into docs/ yourself.",
+      "Creating in another agent's project requires the feature-admin capability; without it this tool is absent.",
+    ],
+    parameters: Type.Object({
+      title: Type.String({ description: "Feature title (display only, not used in the id)." }),
+      projectId: Type.String({ description: "Project this feature belongs to." }),
+      docs: Type.Optional(Type.Array(Type.String(), { description: "Relative doc paths to register, e.g. ['docs/需求.md']." })),
+    }),
+    async execute(_toolCallId, params) {
+      if (params.projectId.trim() !== ctx.projectId && !has("feature-admin")) {
+        throw new Error(`feature_forbidden: 跨 project 建 feature 需要 feature-admin（当前 project ${ctx.projectId}，目标 ${params.projectId}）`);
+      }
+      const result = await createFeature({
+        title: params.title, projectId: params.projectId, createdBy: ctx.agentId,
+        ...(params.docs !== undefined ? { docs: params.docs } : {}),
+      });
+      if ("code" in result) throw new Error(`${result.code}: ${result.message}`);
+      return {
+        content: [{ type: "text" as const, text: `Created feature ${result.featureId} "${params.title}" under ${params.projectId}. Write the requirement docs into ${result.sharedPath}/docs/ yourself.` }],
+        details: result,
+      };
+    },
+  });
+
+  const featureAddMember = defineTool({
+    name: "lifeos_feature_add_member",
+    label: "Add a member agent to a feature",
+    description:
+      "Register an agent as a participant of a feature (creates that agent's pointer directory). Idempotent: adding an existing member is a no-op.",
+    promptSnippet: "Add an agent to a feature",
+    promptGuidelines: ["Requires feature-admin, or being the feature's creator."],
+    parameters: Type.Object({
+      featureId: Type.String({ description: "Feature id." }),
+      agentId: Type.String({ description: "Agent id to add." }),
+      projectId: Type.Optional(Type.String({ description: "Feature's project (defaults to current)." })),
+    }),
+    async execute(_toolCallId, params) {
+      const projectId = (params.projectId ?? ctx.projectId).trim();
+      const manifest = await readSharedFeature(projectId, params.featureId.trim());
+      const allowed = has("feature-admin") || manifest?.createdBy === ctx.agentId;
+      if (!allowed) throw new Error(`feature_forbidden: 加成员需要 feature-admin 或是该 feature 的创建者`);
+      const result = await addFeatureMember({ projectId, featureId: params.featureId, agentId: params.agentId });
+      if ("code" in result) throw new Error(`${result.code}: ${result.message}`);
+      return {
+        content: [{ type: "text" as const, text: result.added ? `Added ${params.agentId} to ${result.featureId}.` : `${params.agentId} was already in ${result.featureId}.` }],
+        details: result,
+      };
+    },
+  });
+
+  const featureAddTask = defineTool({
+    name: "lifeos_feature_add_task",
+    label: "Register a task in a feature",
+    description:
+      "Register an existing task (of any agent) into a feature: writes feature.json.tasks[] and the task.md Feature: line. Idempotent. "
+      + "The task must already exist. Adding another agent's task requires feature-admin.",
+    promptSnippet: "Register a task in a feature",
+    promptGuidelines: ["Use after creating a task, to say which requirement it belongs to."],
+    parameters: Type.Object({
+      featureId: Type.String({ description: "Feature id." }),
+      agentId: Type.String({ description: "Owner agent of the task." }),
+      taskId: Type.String({ description: "Four-digit task id." }),
+      brief: Type.Optional(Type.String({ description: "One-line summary of this task in the feature." })),
+      projectId: Type.Optional(Type.String({ description: "Feature's project (defaults to current)." })),
+    }),
+    async execute(_toolCallId, params) {
+      const projectId = (params.projectId ?? ctx.projectId).trim();
+      if (params.agentId.trim() !== ctx.agentId && !has("feature-admin")) {
+        throw new Error(`feature_forbidden: 登记别的 Agent 的 task 需要 feature-admin`);
+      }
+      const result = await addFeatureTask({
+        projectId, featureId: params.featureId, agentId: params.agentId, taskId: params.taskId,
+        ...(params.brief !== undefined ? { brief: params.brief } : {}),
+      });
+      if ("code" in result) throw new Error(`${result.code}: ${result.message}`);
+      return {
+        content: [{ type: "text" as const, text: result.added ? `Registered task ${params.taskId} (${params.agentId}) in ${result.featureId}.` : `Task ${params.taskId} was already in ${result.featureId}.` }],
+        details: result,
+      };
+    },
+  });
+
+  // 能力过滤：feature 写工具只在有能力时注册（不存在，而非调了被拒）。
+  // 建自己的 feature 是默认能力 → featureCreate 恒在；跨 agent 的两个工具需 feature-admin。
+  const all = [create, remove, taskCreate, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, ask, send, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, mediaCatalog, mediaAvatarSet, roomCreate, roomGet, roomMembers, roomSessions, roomAddMember, roomRemoveMember, roomAttachSession, featureCreate];
+  if (has("feature-admin")) all.push(featureAddMember, featureAddTask);
+  return all;
 }
