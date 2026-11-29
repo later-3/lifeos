@@ -18,6 +18,7 @@ import { readLimits, recordObservedToFile } from "./payload-limit.ts";
 import { resolveHome } from "./home.ts";
 import { readProjectManifest } from "./projects.ts";
 import { resolveTaskDocDir } from "./tasks.ts";
+import { sharedFeatureDirOf } from "./feature.ts";
 
 export type ModelChoice = { defaultProvider: string; defaultModel: string; defaultThinkingLevel?: string };
 
@@ -149,7 +150,7 @@ export type PromptParts = {
 /** 每次 run 都重新装配（Task 在会话中途可切换）；固定 parts 仍可用于离线测试。 */
 export type PromptPartsSource = PromptParts | (() => Promise<PromptParts>);
 
-export async function buildPromptParts(agentId: string, projectId: string, taskId?: string): Promise<PromptParts> {
+export async function buildPromptParts(agentId: string, projectId: string, taskId?: string, featureId?: string): Promise<PromptParts> {
   const home = resolveHome();
   const harnessRoot = join(home, "interaction-harness");
   const agentDir = join(home, "agents", agentId);
@@ -176,6 +177,13 @@ export async function buildPromptParts(agentId: string, projectId: string, taskI
     ...(projectId !== "workspace" ? [{ label: `共享项目 ${projectId}`, root: join(sharedProject, "specs") }] : []),
     { label: `Agent × 项目 ${projectId}`, root: join(projectDir, "specs") },
   ];
+
+  // 当前 feature（协议 §9）：只给路径提示，不注入 feature.json 正文（文件就是接口，agent 自己看）。
+  if (featureId !== undefined && featureId !== "") {
+    const fdir = sharedFeatureDirOf(projectId, featureId);
+    sections.push(`## 当前 feature（需求）\n\n- id: ${featureId}\n- 目录：${fdir}（需求文档在 docs/、登记在 feature.json；用 ls/read 自己看）`);
+    sources.push(fdir);
+  }
 
   // 当前 Task（协议 §7）：只加载指针指向的这一个
   const ctx = { agentId, projectId };
