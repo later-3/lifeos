@@ -172,7 +172,7 @@ for (const agent of AGENTS) {
   for (const project of PROJECTS) {
     const projectDir = join(dir, "projects", project.id);
     // 协议 §6.5：Task 在 `feature/<fid>/tasks/` 下；演示数据全归 `f-default`。
-    const featureDir = join(projectDir, "feature", "f-default");
+    const featureDir = join(projectDir, "features", "f-default");
     mkdirSync(join(featureDir, "tasks"), { recursive: true, mode: 0o700 });
     const defaultTask = join(featureDir, "tasks", "0001-default");
     mkdirSync(defaultTask, { recursive: true, mode: 0o700 });

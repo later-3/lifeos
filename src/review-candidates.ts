@@ -179,7 +179,7 @@ export async function docChangesByTask(): Promise<Map<string, { count: number; o
     //   agents/<a>/projects/<p>/feature/<fid>/tasks/<NNNN-标题>/…
     //   agents/<a>/projects/<p>/tasks/<NNNN-标题>/…
     // key 只到 `agent/project/编号`：检视候选是按 Task 汇总的，带上 feature 会让同一个 Task 对不上。
-    const withFeature = /^agents\/([^/]+)\/projects\/([^/]+)\/feature\/[^/]+\/tasks\/(\d{4})-(.+?)\//.exec(path);
+    const withFeature = /^agents\/([^/]+)\/projects\/([^/]+)\/features\/[^/]+\/tasks\/(\d{4})-(.+?)\//.exec(path);
     const legacy = withFeature === null ? /^agents\/([^/]+)\/projects\/([^/]+)\/tasks\/(\d{4})-(.+?)\//.exec(path) : null;
     const match = withFeature ?? legacy;
     if (match === null) continue;

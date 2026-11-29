@@ -162,7 +162,7 @@ export function worktreeScopeOf(target: string, options: HomeScopeOptions = {}):
       const pid = rel[3];
       const dir = rel[tasksAt + 1];
       // feature 段：tasks 前面紧邻 feature/<fid> 时，那个 fid 也必须对得上
-      const featureAt = tasksAt >= 2 && rel[tasksAt - 2] === "feature" ? tasksAt - 1 : -1;
+      const featureAt = tasksAt >= 2 && rel[tasksAt - 2] === "features" ? tasksAt - 1 : -1;
       if (pid !== undefined && pid !== owner.projectId) {
         return { mount: mount.path, reason: `这里只检出「${owner.projectId}」的 Task，不含其它 project` };
       }
@@ -198,7 +198,7 @@ function ownerOfHomeMount(mount: string): { agentId: string; projectId: string; 
   if (parts[n - 2] !== "tasks") return undefined;
   const dirName = parts[n - 1] ?? "";
   // 正式位置：.../feature/<fid>/tasks/<dir>
-  if (n >= 8 && parts[n - 4] === "feature" && parts[n - 6] === "projects") {
+  if (n >= 8 && parts[n - 4] === "features" && parts[n - 6] === "projects") {
     const featureId = parts[n - 3] ?? "";
     const projectId = parts[n - 5] ?? "";
     const agentId = parts[n - 7] ?? "";

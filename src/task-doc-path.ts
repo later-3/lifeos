@@ -37,7 +37,7 @@ function taskWorktreeDocPathsOf(taskDir: string, scope: TaskScope, dirName: stri
   const legacy = join(...base, "tasks", dirName);
   return featureId === undefined
     ? [legacy]
-    : [join(...base, "feature", featureId, "tasks", dirName), legacy];
+    : [join(...base, "features", featureId, "tasks", dirName), legacy];
 }
 
 /** 文档读根：工作区里有 `task.md` 就是工作区里那份，否则退回主区（`taskDir` 本身）。 */

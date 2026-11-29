@@ -97,7 +97,7 @@ test("主区脏：拒绝合并，不新建提交也不动工作区", async () =>
 test("没有工作区：skipped，ok 仍为 true（不是错误）", async () => {
   const home = await mkdtemp(join(tmpdir(), "lifeos-merge-none-"));
   process.env.LIFEOS_HOME = home;
-  const taskDir = join(home, "agents", "a", "projects", "p", "feature", "f-default", "tasks", "0001-old");
+  const taskDir = join(home, "agents", "a", "projects", "p", "features", "f-default", "tasks", "0001-old");
   await writeFile(join(home, "keep.txt"), "x\n");
   await git(home, ["init", "-q", "-b", "main"]).catch(() => undefined);
 

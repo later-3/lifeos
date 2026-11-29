@@ -37,7 +37,7 @@ function makeTask(n) {
   git(root, ["add", "-A"]);
   git(root, ["commit", "-m", "init"]);
 
-  const taskDir = join(home, "agents", "a", "projects", "p", "feature", "f-default", "tasks", `000${n}-blob`);
+  const taskDir = join(home, "agents", "a", "projects", "p", "features", "f-default", "tasks", `000${n}-blob`);
   mkdirSync(join(taskDir, "evidence"), { recursive: true });
   // 先把 Task 文档提交进家目录仓（基线），**再**建 worktree——顺序反了会让 git add 扫描
   // 到 worktree 里的 .git 指针文件，报 "not a git repository: .../worktrees/worktree"（实测踩到）。
@@ -180,7 +180,7 @@ test("G1a·11 lifeos 源：old = 基线提交，new = 当前工作区（Task 文
 
 test("G1a·12 worktree 不存在：404 worktree_missing（引导去建，不是静默空）", async () => {
   const home = process.env.LIFEOS_HOME;
-  const taskDir = join(home, "agents", "a", "projects", "p", "feature", "f-default", "tasks", "0012-nowt");
+  const taskDir = join(home, "agents", "a", "projects", "p", "features", "f-default", "tasks", "0012-nowt");
   mkdirSync(taskDir, { recursive: true });
   try {
     const r = await readReviewBlob({ taskDir, source: "worktree", path: "a.ts", side: "old" });

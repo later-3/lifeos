@@ -40,7 +40,7 @@ function makeTask(n) {
   git(root, ["add", "-A"]);
   git(root, ["commit", "-m", "init"]);
 
-  const taskDir = join(home, "agents", "t", "projects", "p", "feature", "f-default", "tasks", `000${n}-x`);
+  const taskDir = join(home, "agents", "t", "projects", "p", "features", "f-default", "tasks", `000${n}-x`);
   mkdirSync(join(taskDir, "evidence"), { recursive: true });
   const wt = join(taskDir, "evidence", "worktree");
   git(root, ["worktree", "add", wt, "-b", `dev/00${n}-test`]);
@@ -152,7 +152,7 @@ test("P1·5 家目录仓：Task 文档 diff（基线 → 当前，含未跟踪�
   const lifeos = items.find((i) => i.source.kind === "lifeos");
   assert.ok(lifeos, "有 lifeos 源");
   assert.ok(lifeos.base?.commit, "基线可见（base.commit）");
-  const prefix = "agents/t/projects/p/feature/f-default/tasks/0005-x/";
+  const prefix = "agents/t/projects/p/features/f-default/tasks/0005-x/";
   const byPath = Object.fromEntries(lifeos.files.map((f) => [f.path.slice(prefix.length), f]));
   assert.equal(byPath["task.md"]?.status, "modified");
   assert.equal(byPath["log.md"]?.status, "added", "未跟踪新文件计入（temp-index 口径）");
@@ -166,7 +166,7 @@ test("P1·6 家目录不是 git 仓 → 文档源退化为 no_vcs，不抛异常
   const oldHome = process.env.LIFEOS_HOME;
   process.env.LIFEOS_HOME = freshHome;
   try {
-    const taskDir = join(freshHome, "agents", "t", "projects", "p", "feature", "f-default", "tasks", "0001-x");
+    const taskDir = join(freshHome, "agents", "t", "projects", "p", "features", "f-default", "tasks", "0001-x");
     mkdirSync(taskDir, { recursive: true });
     writeFileSync(join(taskDir, "task.md"), "# T\n");
     const { items } = await computeReviewDiff(taskDir);
@@ -188,7 +188,7 @@ test("P1·7 Task 目录不存在 → 404 形状的错误对象", async () => {
 });
 
 test("P1·8 worktree 缺失 → exists:false 占位源（不是错误）", async () => {
-  const taskDir = join(process.env.LIFEOS_HOME, "agents", "t", "projects", "p", "feature", "f-default", "tasks", "0002-nowt");
+  const taskDir = join(process.env.LIFEOS_HOME, "agents", "t", "projects", "p", "features", "f-default", "tasks", "0002-nowt");
   mkdirSync(taskDir, { recursive: true });
   const { items } = await computeReviewDiff(taskDir);
   const wt = items.find((i) => i.source.kind === "worktree");

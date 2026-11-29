@@ -83,7 +83,7 @@ test("项目绑定目录带结构骨架与默认 Task；老绑定在列出时补
   await assert.rejects(stat(join(bindDir, "daily")), "项目层不建 daily/（日志在默认 Task 里）");
   await assert.rejects(stat(join(bindDir, "project.json")), "绑定目录不写 project.json");
   // 协议 §6.5：Task 在 feature 下的 tasks/ 里；项目层不再预建那个目录。
-  const defaultTasksRoot = join(bindDir, "feature", "f-default", "tasks");
+  const defaultTasksRoot = join(bindDir, "features", "f-default", "tasks");
   const defaults = (await readdir(defaultTasksRoot)).filter((name) => name.endsWith("-default"));
   assert.deepEqual(defaults, ["0001-default"], "每个 Agent × 项目一个默认 Task");
   assert.match(await readFile(join(defaultTasksRoot, "0001-default", "task.md"), "utf8"), /^类型：daily$/m);

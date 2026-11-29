@@ -463,7 +463,7 @@ test("N1 写已合并 Task 的 <B>/home/.../task.md → 拒（不许伪造工作
   const current = await taskWithWorktrees(home, "当前任务");
   const merged = await mergedTask(home, "已合并任务");
 
-  const fake = join(merged.path, HOME_DIR, "agents", ctx.agentId, "projects", ctx.projectId, "feature", "f-default", "tasks", merged.dirName, "task.md");
+  const fake = join(merged.path, HOME_DIR, "agents", ctx.agentId, "projects", ctx.projectId, "features", "f-default", "tasks", merged.dirName, "task.md");
   const verdict = await decide(home, current.id, fake);
   assert.equal(verdict.allow, false, `不许在主区伪造工作区：${JSON.stringify(verdict)}`);
   assert.match(verdict.reason, /注册过的工作区|缺 \.git|marker/);
@@ -473,7 +473,7 @@ test("N2 写当前 Task 自己的 <taskDir>/home/...（工作区已摘除）→ 
   const home = await gitHome();
   const task = await mergedTask(home, "自己也已合并");
 
-  const fake = join(task.path, HOME_DIR, "agents", ctx.agentId, "projects", ctx.projectId, "feature", "f-default", "tasks", task.dirName, "01-background.md");
+  const fake = join(task.path, HOME_DIR, "agents", ctx.agentId, "projects", ctx.projectId, "features", "f-default", "tasks", task.dirName, "01-background.md");
   const verdict = await decide(home, task.id, fake);
   assert.equal(verdict.allow, false, `自己的假树也要拒：${JSON.stringify(verdict)}`);
 });
@@ -547,7 +547,7 @@ test("M2 mergeTask 结束时清缓存（否则合并完 30 秒内守卫用旧集
   const { mergeTask } = await import("../src/task-merge.ts");
   const before = writeGuardStats.cacheResets;
   // 任意一个 Task 目录都能跑 mergeTask（没有工作区的会全部 skipped，但收尾动作一样）
-  const tasksRoot = join(home, "agents", ctx.agentId, "projects", ctx.projectId, "feature", "f-default", "tasks");
+  const tasksRoot = join(home, "agents", ctx.agentId, "projects", ctx.projectId, "features", "f-default", "tasks");
   const first = (await (await import("node:fs/promises")).readdir(tasksRoot)).sort()[0];
   await mergeTask(join(tasksRoot, first));
 
@@ -594,7 +594,7 @@ async function legacyHomeWorktree(home, task) {
   await rm(wt, { force: true, recursive: true }).catch(() => undefined);
   await mkdir(wt, { recursive: true });
   await git(wt, ["init", "-q", "-b", "main"]);
-  const doc = join(wt, "agents", ctx.agentId, "projects", ctx.projectId, "feature", "f-default", "tasks", task.dirName);
+  const doc = join(wt, "agents", ctx.agentId, "projects", ctx.projectId, "features", "f-default", "tasks", task.dirName);
   await mkdir(doc, { recursive: true });
   // 旧形态的文档就在工作区里（收窄前整个 agents/<自己>/ 都检出）
   for (const file of ["task.md", "AGENTS.md", "concept-space.md", "flywheel.md", "01-background.md"]) {

@@ -52,13 +52,13 @@ test("lifeos_agent_create：id 由 name 生成（中文名要求英文名）、�
   await access(join(home, "agents", id, "agent.json"));
   await access(join(home, "agents", id, "identity.md"));
   await rejects(access(join(home, "agents", id, "projects", "workspace", "project.json")), "绑定目录不写 project.json（协议 §5.3）");
-  await access(join(home, "agents", id, "projects", "workspace", "feature", "f-default", "tasks", "0001-default", "daily"));
+  await access(join(home, "agents", id, "projects", "workspace", "features", "f-default", "tasks", "0001-default", "daily"));
   await access(join(home, "agents", id, "projects", "workspace", "cases"));
   await access(join(home, "agents", id, "projects", "workspace", "todo"));
   await access(join(home, "agents", id, "projects", "workspace", "flywheel.md"));
   await access(join(home, "agents", id, "tools"));
   await access(join(home, "agents", id, "memory"));
-  await stat(join(home, "agents", id, "projects", "workspace", "feature", "f-default", "tasks", "0001-default", "daily")).then((info) => assert.equal(info.mode & 0o777, 0o700));
+  await stat(join(home, "agents", id, "projects", "workspace", "features", "f-default", "tasks", "0001-default", "daily")).then((info) => assert.equal(info.mode & 0o777, 0o700));
   const record = JSON.parse(await readFile(join(home, "agents", id, "agent.json"), "utf8"));
   assert.equal(record.defaultProjectId, "workspace");
   assert.equal("defaultSessionId" in record, false, "预置会话只随出厂模板，新 Agent 不写");
@@ -128,7 +128,7 @@ test("lifeos_agent_delete：归档可恢复、数据全留；最后一个与不�
   assert.ok(typeof record.archivedAt === "string", "归档 = 写 archivedAt（可恢复）");
   // 数据全留：identity、workspace 记录目录都还在
   await access(join(home, "agents", a.details.id, "identity.md"));
-  await access(join(home, "agents", a.details.id, "projects", "workspace", "feature", "f-default", "tasks", "0001-default", "daily"));
+  await access(join(home, "agents", a.details.id, "projects", "workspace", "features", "f-default", "tasks", "0001-default", "daily"));
 
   // 重复归档 → 失败
   await assert.rejects(() => run(remove, { id: a.details.id }), /已归档/);
@@ -155,7 +155,7 @@ test("lifeos_task_create：编号连续、中文标题、按类别生成文档�
   // 0001 是出厂默认 Task（协议 §6.1），用户下达的 Task 从 0002 起
   assert.equal(first.details.number, 2);
   assert.equal(first.details.id, "0002", "Task ID 是四位编号");
-  const dir = join(home, "agents", "lifeosagent", "projects", "workspace", "feature", "f-default", "tasks", "0002-删除已注册根");
+  const dir = join(home, "agents", "lifeosagent", "projects", "workspace", "features", "f-default", "tasks", "0002-删除已注册根");
   for (const file of ["task.md", "01-background.md", "02-design.md", "03-phase.md", "04-plan.md", "log.md", "AGENTS.md", "concept-space.md", "flywheel.md"]) await access(join(dir, file));
   await access(join(dir, "phases"));
   const taskMd = await readFile(join(dir, "task.md"), "utf8");
@@ -176,14 +176,14 @@ test("lifeos_task_create：编号连续、中文标题、按类别生成文档�
   // 编号递增；B/C 类别只生成各自的必需文档
   const second = await taskCreate.execute("t2", { title: "改协作规范", category: "B", goal: "规范里写清任务编号" });
   assert.equal(second.details.id, "0003");
-  const bDir = join(home, "agents", "lifeosagent", "projects", "workspace", "feature", "f-default", "tasks", "0003-改协作规范");
+  const bDir = join(home, "agents", "lifeosagent", "projects", "workspace", "features", "f-default", "tasks", "0003-改协作规范");
   await access(join(bDir, "01-background.md"));
   await access(join(bDir, "02-plan.md"));
   await access(join(bDir, "02-design.md")).then(() => assert.fail("B 类不该有 02-design")).catch(() => {});
   assert.match(await readFile(join(bDir, "task.md"), "utf8"), /目标：规范里写清任务编号/);
 
   const third = await taskCreate.execute("t3", { title: "只出结论", category: "C" });
-  const cDir = join(home, "agents", "lifeosagent", "projects", "workspace", "feature", "f-default", "tasks", "0004-只出结论");
+  const cDir = join(home, "agents", "lifeosagent", "projects", "workspace", "features", "f-default", "tasks", "0004-只出结论");
   await access(join(cDir, "01-background.md"));
   await access(join(cDir, "02-plan.md")).then(() => assert.fail("C 类不该有 02-plan")).catch(() => {});
   assert.equal(third.details.number, 4);
@@ -318,7 +318,7 @@ test("troubleshooting 自动带 evidence/（过程证据）与类型规则，不
   const { createTask } = await import("../src/tasks.ts");
   const res = await createTask({ agentId: "lifeosagent", projectId: "workspace" }, { title: "证据目录", type: "troubleshooting", category: "B" });
   assert.ok(!("code" in res));
-  const dir = join(home, "agents", "lifeosagent", "projects", "workspace", "feature", "f-default", "tasks", res.task.dirName);
+  const dir = join(home, "agents", "lifeosagent", "projects", "workspace", "features", "f-default", "tasks", res.task.dirName);
   assert.ok((await stat(join(dir, "evidence", "AGENTS.md"))).isFile(), "evidence/ 必须自动创建并带说明文件");
   await assert.rejects(stat(join(dir, "daily")), undefined, "非日常类型不应有 daily/");
 });
@@ -329,7 +329,7 @@ test("troubleshooting 类型：task.md 遵守区块内容正确", async () => {
   // 在 workspace（没有 code specs 的项目）建 troubleshooting B：task.md 里不写 code specs 路径（不出现幻觉路径）
   const res = await createTask({ agentId: "lifeosagent", projectId: "workspace" }, { title: "fix-bug", type: "troubleshooting", category: "B" });
   if ("code" in res) { assert.fail(`troubleshooting B 合法`); }
-  const taskPath2 = join(home, "agents", "lifeosagent", "projects", "workspace", "feature", "f-default", "tasks", res.task.dirName, "task.md");
+  const taskPath2 = join(home, "agents", "lifeosagent", "projects", "workspace", "features", "f-default", "tasks", res.task.dirName, "task.md");
   const taskFile2 = await readFile(taskPath2, "utf8");
   assert.match(taskFile2, /类型：troubleshooting/);
   assert.match(taskFile2, /类别：B 直接修/);

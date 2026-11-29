@@ -124,7 +124,7 @@ test("新 Agent 与外部项目：都带默认 Task，结构符合协议", async
   const identity = JSON.parse(await readFile(join(home, "projects", pid, "project.json"), "utf8"));
   assert.equal(identity.path, dir);
   await assert.rejects(stat(join(home, "agents", created.id, "projects", pid, "project.json")), "绑定目录没有 project.json");
-  await mkdir(join(home, "agents", created.id, "projects", pid, "feature", "f-default", "tasks", "0001-default", "daily"), { recursive: true }).catch(() => undefined);
+  await mkdir(join(home, "agents", created.id, "projects", pid, "features", "f-default", "tasks", "0001-default", "daily"), { recursive: true }).catch(() => undefined);
 });
 
 test("类型开放、建 Task 即进入它、daily 保留（协议 §3.7、§7）", async () => {

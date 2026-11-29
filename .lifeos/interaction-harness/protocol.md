@@ -120,7 +120,7 @@ feature 再属于 project，所以 Task 的完整坐标是四元组 `{agentId, p
 ```
 project（lifeos）
   └── feature（f-k8m2vx4qa9bd「用户工作台」）   ← 属于 project，跨 Agent；一个需求一个目录
-        ├── feature/<fid>/tasks/  ← 每个 Agent 在自己的 feature 目录下放自己的 Task
+        ├── features/<fid>/tasks/  ← 每个 Agent 在自己的 feature 目录下放自己的 Task
         │     ├── coder 的 0032、0038
         │     └── architect 的 0005
         └── docs/（需求文档）
@@ -133,7 +133,7 @@ Agent 回答"谁做"，feature 回答"为哪个需求做"，`projectId` 由 feat
 **feature 与 Task、project 的关系**：
 
 - **必须先有 feature 才有 Task**：`featureId` 是 Task 的创建前提，不是事后反查。
-- **feature 属于 project，不属于 Agent**：`projects/<pid>/feature/<fid>/`；哪个 Agent 参与由 `feature.json.members` 记。
+- **feature 属于 project，不属于 Agent**：`projects/<pid>/features/<fid>/`；哪个 Agent 参与由 `feature.json.members` 记。
 - **一个 feature 的 Task 在同一个 project 下**：这是结构性保证，不是约定。
 - **`f-default`**：每个 project 一个，是"没有需求归属"的落点。**它有真实目录**（与其他 feature 结构一致），
   只是 `feature.json` 里写 `"synthetic": true`；它的成员是**算出来的**（§6.4）。
@@ -249,7 +249,7 @@ Agent 要不要读、什么时候读，**由它自己判断**；协议只规定�
 
 **Task 的参与者**（2026-11-02 增补，Task 0015）：
 
-- **归属（owner）恒为 1 个 Agent**：就是 Task 目录所在的 `agentId`（`agents/<A>/projects/<p>/feature/<fid>/tasks/<NNNN>/`）。**结构即事实，不另存字段**；`task.md` 里写出来只为让人读得懂（`归属：<agentId>/<projectId>/<fid>/<NNNN>`）。
+- **归属（owner）恒为 1 个 Agent**：就是 Task 目录所在的 `agentId`（`agents/<A>/projects/<p>/features/<fid>/tasks/<NNNN>/`）。**结构即事实，不另存字段**；`task.md` 里写出来只为让人读得懂（`归属：<agentId>/<projectId>/<fid>/<NNNN>`）。
 - **Task 同时属于 1 个 feature**（§3.7）：落点是两处——`feature.json.tasks[]`（成员关系，权威）与 `task.md` 的 `Feature:` 行（人读的一行）。
   **新建 Task 时 `featureId` 必填**，不静默落默认（§6.0）。所以 Task 的完整坐标是 `{agentId, projectId, featureId, taskId}`。
 - **参与者（participants）≥ 0 个**：其他 Agent 和/或用户。落点 `参与者：coder, xu`；没有就写 `—`。
@@ -259,7 +259,7 @@ Agent 要不要读、什么时候读，**由它自己判断**；协议只规定�
 **Task ID**：
 
 - **格式**：feature 内连续编号，四位，不复用，如 `0001`。
-- **只在 Agent × Project × feature 内唯一**（§6.5：Task 目录在 `feature/<fid>/tasks/` 下）：
+- **只在 Agent × Project × feature 内唯一**（§6.5：Task 目录在 `features/<fid>/tasks/` 下）：
   两个 feature 下各自都有 `0002`，所以 `{agentId, projectId, taskId}` **不再唯一**。
 - **引用一条 Task 必须带 featureId**：`f-k8m2vx4qa9bd/0038`。
   写全归属时是四元组 `coder/lifeos/f-k8m2vx4qa9bd/0038`。
@@ -384,20 +384,20 @@ Agent 本身是 `agents/<id>/` 根目录下的配置与能力，**不属于协�
 |---|---|---|
 | 共享 workspace | `~/.lifeos/projects/workspace/` | 所有 Agent |
 | 共享 project | `~/.lifeos/projects/<pid>/` | 绑定该项目的所有 Agent |
-| feature | `~/.lifeos/projects/<pid>/feature/<fid>/` | 绑定了该 project 的所有 Agent（`feature.json.members` 记谁参与了这个需求） |
+| feature | `~/.lifeos/projects/<pid>/features/<fid>/` | 绑定了该 project 的所有 Agent（`feature.json.members` 记谁参与了这个需求） |
 | **用户层** | `~/.lifeos/users/<uid>/` | **使用者本人**（不是 Agent，见 §4.2.1） |
 | **用户 × project** | `~/.lifeos/users/<uid>/projects/<pid>/` | 只属于该用户（与 Agent × project 同构） |
 | Agent × project | `~/.lifeos/agents/<id>/projects/<pid>/` | 只属于该 Agent（默认项目即 `workspace`，§4.4） |
-| Agent × feature（Task） | `~/.lifeos/agents/<id>/projects/<pid>/feature/<fid>/tasks/<NNNN>-<标题>/` | 只属于该 Agent，**且属于一个 feature**（§3.7 的四元组） |
-| Agent × feature（指针） | `~/.lifeos/agents/<id>/projects/<pid>/feature/<fid>/` | 只属于该 Agent；**只是指针**（`sharedPath`），真东西在共享层 |
+| Agent × feature（Task） | `~/.lifeos/agents/<id>/projects/<pid>/features/<fid>/tasks/<NNNN>-<标题>/` | 只属于该 Agent，**且属于一个 feature**（§3.7 的四元组） |
+| Agent × feature（指针） | `~/.lifeos/agents/<id>/projects/<pid>/features/<fid>/` | 只属于该 Agent；**只是指针**（`sharedPath`），真东西在共享层 |
 | 会话 | Agent × project 下的 `sessions/` | 属于该 Agent × project |
 | 轮次 | 会话内的一次运行 | 属于该会话 |
 
-**Task 的“层”是「Agent × feature」**：它的物理目录就在 feature 目录下（`feature/<fid>/tasks/`），
+**Task 的“层”是「Agent × feature」**：它的物理目录就在 feature 目录下（`features/<fid>/tasks/`），
 所以同一层在表里占两行：一行是**任务本身**（`tasks/<NNNN>-…`），一行是**feature 的指针**（`feature.json`）。
 
-**为什么 Agent 层需要 `feature/<fid>/` 这行指针**：它是“该 Agent 参与了哪些需求”的物理索引——
-`ls agents/coder/projects/lifeos/feature/` 就能看出 coder 在哪些需求里。
+**为什么 Agent 层需要 `features/<fid>/` 这行指针**：它是“该 Agent 参与了哪些需求”的物理索引——
+`ls agents/coder/projects/lifeos/features/` 就能看出 coder 在哪些需求里。
 
 **feature 插在哪一层**：`共享 workspace → 共享 project → feature → Agent × project（Task / 会话）`。
 feature 比 project 具体（一个 project 下很多需求），比单个 Agent 的 Task 宽（一个需求跨多个 Agent）。
@@ -478,10 +478,10 @@ Agent 本身
   todo/              待办（§3.9）
   task-types/        任务类型模板（只有能选任务类型的层有，§3.7）
   memory/            记忆（只有有记忆的层有，§3.11）
-  feature/         需求（一个需求一个子目录，§3.7）
+  features/         需求（一个需求一个子目录，§3.7）
   project.json       项目身份（只在共享 project 层有；§5.3）
   sessions/          会话（只在 Agent × project 层有）
-  tasks/             任务（只在 Agent × feature 层有，即 `feature/<fid>/tasks/`，§6.5）
+  tasks/             任务（只在 Agent × feature 层有，即 `features/<fid>/tasks/`，§6.5）
 ```
 
 **用户层的结构**（`users/<uid>/`，§4.2.1；**不是**协作层的完整拷贝）：
@@ -512,7 +512,7 @@ users/<uid>/
 **feature 层在里面长这样**（共享层与 Agent 层**结构相同**，内容不同）：
 
 ```text
-feature/                      ← 只在共享 project 层与 Agent × project 层有
+features/                      ← 只在共享 project 层与 Agent × project 层有
   AGENTS.md                  这一层是什么（§5.2）
   <fid>/                     一个需求一个目录，目录名就是 featureId
     AGENTS.md                这个需求是什么、包含哪些 Task、怎么读
@@ -538,7 +538,7 @@ feature/                      ← 只在共享 project 层与 Agent × project �
 | `task-types/` | **无** | 它只在"能选任务类型的层"有（§5.1），feature 不定义任务类型 |
 | `memory/` | **无** | 记忆只有四层（§3.11：项目 / 用户 / Agent / Agent × project）；feature 不是其中一层 |
 | `project.json` | **无** | 它只在共享 project 层有（§5.3） |
-| `sessions/` · `tasks/` | **无** | 会话属于 Agent × project；Task 在 **`feature/<fid>/tasks/`** 下（§6.5） |
+| `sessions/` · `tasks/` | **无** | 会话属于 Agent × project；Task 在 **`features/<fid>/tasks/`** 下（§6.5） |
 | `feature.json` | **有（它自己的）** | 这个需求的机器登记，与 `project.json` 同位置角色 |
 | `docs/` · `log.md` | **有** | 需求文档与过程记录；其他层没有专用文档目录 |
 
@@ -549,14 +549,14 @@ feature/                      ← 只在共享 project 层与 Agent × project �
 
 **共享层与 Agent 层差在哪**：
 
-| | 共享层 `projects/<pid>/feature/<fid>/` | Agent 层 `agents/<aid>/projects/<pid>/feature/<fid>/` |
+| | 共享层 `projects/<pid>/features/<fid>/` | Agent 层 `agents/<aid>/projects/<pid>/features/<fid>/` |
 |---|---|---|
 | `feature.json` | **完整**：`title` / `members[]` / `tasks[]` / `docs[]` / `createdBy` | **只有指针**：`id` / `projectId` / `sharedPath` |
 | 其余目录 | 真东西（文档、日志、飞轮等） | **只有 `AGENTS.md` + `feature.json`**，不放副本 |
 | 权威 | **是** | 不是（指针不能比目标更权威，§5.3 同一条道理） |
 
 **为什么 Agent 层也要有这一层目录**：它是"该 Agent 参与了哪些需求"的物理索引——
-`ls agents/coder/projects/lifeos/feature/` 就能看出 coder 在哪些需求里。代价是两份 `feature.json`，
+`ls agents/coder/projects/lifeos/features/` 就能看出 coder 在哪些需求里。代价是两份 `feature.json`，
 所以 Agent 层那份**只能是指针**（`D-d`：存副本必然漂）。
 
 **Task 的结构**（同样的骨架，文件由类型决定）：
@@ -578,10 +578,10 @@ tasks/<NNNN>-<标题>/
   log.md 或 daily/   日志（由类型决定，§3.8）
 ```
 
-**Task 目录在它所属 feature 的目录下**：`feature/<fid>/tasks/<NNNN>-<标题>/`（§6.5）。
+**Task 目录在它所属 feature 的目录下**：`features/<fid>/tasks/<NNNN>-<标题>/`（§6.5）。
 本节只说 Task **内部**长什么样，不说它在哪。
 
-**建 Task 后的实际形态**：Task 的文档与代码都在两个工作区里，主区的 task 目录只有 `repo/` 与 `home/` 两个挂载点。工作区里的同一个 Task 目录才是工作副本（路径形如 `<taskDir>/home/agents/<A>/projects/<p>/feature/<fid>/tasks/<NNNN>-<标题>/`）。
+**建 Task 后的实际形态**：Task 的文档与代码都在两个工作区里，主区的 task 目录只有 `repo/` 与 `home/` 两个挂载点。工作区里的同一个 Task 目录才是工作副本（路径形如 `<taskDir>/home/agents/<A>/projects/<p>/features/<fid>/tasks/<NNNN>-<标题>/`）。
 
 **Agent 本身的结构**：
 
@@ -622,7 +622,7 @@ interaction-harness/
 - Agent × project 层不再放 `project.json`，它通过 `pid` 绑定到共享 project。
 - 外部项目的目录路径（`path`）写在共享 project 的 `project.json` 里。
 - 共享 workspace 的 `project.json` 只有 `id` 与名称，没有 `path`。
-- **`feature.json` 同理**：完整的一份只在共享 project 层的 `feature/<fid>/`；
+- **`feature.json` 同理**：完整的一份只在共享 project 层的 `features/<fid>/`；
   Agent 层那份只有 `id` / `projectId` / `sharedPath`，是**指针**（§5.1）。
   **两份不一致时共享层权威**；Agent 层指不到 → 报错，不猜。
 
@@ -653,7 +653,7 @@ interaction-harness/
 
 ### 6.1 默认 Task（日常）
 
-- **每个 Agent × project 一个**，位置 `feature/f-default/tasks/`，目录名 `NNNN-default`（通常是 `0001-default`），类型 `daily`（§6.5）。
+- **每个 Agent × project 一个**，位置 `features/f-default/tasks/`，目录名 `NNNN-default`（通常是 `0001-default`），类型 `daily`（§6.5）。
 - **承载日常对话**：用户还没有想好要创建什么 Task，或做什么 Task 时，随意的交互都归到默认 Task。
 - **按天分片**：当天的沉淀写进 `daily/<日期>.md`。这是这一天的日常会话沉淀，不是原始对话。
   - **什么时候建**：发起对话（每轮交互）时，按本地日期建当天的分片；没有交互的日子没有分片。一周没有会话，就没有这一周的文件。
@@ -690,15 +690,15 @@ interaction-harness/
 ### 6.5 目录形状：Task 在所属 feature 下
 
 ```text
-agents/<aid>/projects/<pid>/feature/<fid>/tasks/<NNNN>-<标题>/
+agents/<aid>/projects/<pid>/features/<fid>/tasks/<NNNN>-<标题>/
   …（Task 内部结构不变，§5.1）
 
-agents/<aid>/projects/<pid>/feature/f-default/tasks/0001-default/   ← 默认 Task 在这里
+agents/<aid>/projects/<pid>/features/f-default/tasks/0001-default/   ← 默认 Task 在这里
 ```
 
 - **必须** Task 目录在**它所属 feature 的目录下**；目录位置就是归属，不是两处各记一份。
 - **必须** Task 编号在**该 feature 的 `tasks/` 内**连续、四位、不复用。
-- **必须** 默认 Task 在 `feature/f-default/tasks/` 下（它是 `f-default` 的唯一预设成员）。
+- **必须** 默认 Task 在 `features/f-default/tasks/` 下（它是 `f-default` 的唯一预设成员）。
 - **必须** 因为同一个 `taskId` 可以在不同 feature 下各自存在，
   **`{agentId, projectId, taskId}` 不再唯一**；跨 Agent 引用一条 Task 时必须带 `featureId`（§3.7）。
 
@@ -750,7 +750,7 @@ agents/<aid>/projects/<pid>/feature/f-default/tasks/0001-default/   ← 默认 T
 - **按需读取**：飞轮、案例、知识、工具的正文，由索引指引，Agent 用读取动作获取。
 - **不跨项目**：当前项目之外的内容不扫描、不注入。
 - **不扫描其他 Task**：只加载指针指向的那一个。
-- **不扫描其他 feature**：只给指针指向的那一个的路径；`feature/` 下的兄弟目录不列、不读。
+- **不扫描其他 feature**：只给指针指向的那一个的路径；`features/` 下的兄弟目录不列、不读。
 - **可反查**：每个加载的文件记录来源路径。
 - **每轮重新装配**：每次运行前，按会话的当前指针重新读取上面的内容。系统提示里的"当前 Task"因此每轮替换，不会累积上一个 Task 的内容。
 - **对话历史不替换**：之前轮次的消息、以及 Agent 当时读过的文件内容（工具结果），仍在对话历史里。历史的清理属于用户的动态编辑（§7），不由装配完成。
@@ -767,7 +767,7 @@ agents/<aid>/projects/<pid>/feature/f-default/tasks/0001-default/   ← 默认 T
 | 知识库 | 按主题 | 查阅按主题 | 需要（主题索引） |
 | 工具 | 一个工具一个目录 | 工具按功能用，不按时间累积 | 需要（说明文件列出） |
 | 待办 | 一句话一条 | 清单 | 不需要 |
-| feature | 一个需求一个目录（`feature/<fid>/`） | 需求是长期留存的单元，不按时间分 | 需要（`feature.json.tasks[]` 就是成员索引） |
+| feature | 一个需求一个目录（`features/<fid>/`） | 需求是长期留存的单元，不按时间分 | 需要（`feature.json.tasks[]` 就是成员索引） |
 | Task | 一个 Task 一个目录，在**所属 feature 的** `tasks/` 下（§6.5） | 工作单元 | 不需要 |
 | 外部项目 / 外部资源（证据） | 按 Task（`evidence/`） | 只服务当前任务的过程与结论，不属共享层，跟着任务走 | 不需要（任务内自明） |
 
@@ -797,7 +797,7 @@ agents/<aid>/projects/<pid>/feature/f-default/tasks/0001-default/   ← 默认 T
 | 沉淀飞轮、规范、工具、知识 | 按 §3.1、§11 的判据，放在对应的层 |
 | 切换 Task | 改会话的指针，下一轮生效 |
 | 新建 Task | 按类型模板在**所属 feature 的** `tasks/` 下建目录与 `task.md`，编号在该 feature 内连续；同时登记进 `feature.json.tasks[]` |
-| 新建 feature | 共享层 `feature/<fid>/` 建全套目录 + `feature.json`；Agent 层建指针 `feature.json` |
+| 新建 feature | 共享层 `features/<fid>/` 建全套目录 + `feature.json`；Agent 层建指针 `feature.json` |
 | 把 Task 登记进 feature | `feature.json.tasks[]` 追加一条 + 该 Task 的 `task.md` 补 `Feature:` 行（两处同时） |
 | 切换 feature | 与切换 Task 是**同一个动作**（两个指针一起改），不单独设入口 |
 | 引入外部项目/资料（克隆、下载）、截图 | 该 Task 的 `evidence/` 下；外部克隆优先集中到 `~/.lifeos/reference/<repo>/`（§5.4） |

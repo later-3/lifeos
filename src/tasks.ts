@@ -431,7 +431,7 @@ export async function ensureDefaultTask(ctx: TaskContext): Promise<TaskSummary> 
       },
       agentManifest: {
         schemaVersion: 1, id: DEFAULT_FEATURE_ID, projectId: ctx.projectId,
-        sharedPath: join(resolveHome(), "projects", ctx.projectId, "feature", DEFAULT_FEATURE_ID),
+        sharedPath: join(resolveHome(), "projects", ctx.projectId, "features", DEFAULT_FEATURE_ID),
       },
     });
     const resolved = await resolveTaskTemplate(ctx, "daily");

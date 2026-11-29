@@ -59,10 +59,10 @@ async function worktreesOf() {
       if (!project.isDirectory()) continue;
       const projectRoot = join(home, "agents", agent.name, "projects", project.name);
       await scanTaskRoot(agent.name, project.name, join(projectRoot, "tasks"));
-      const features = await readdir(join(projectRoot, "feature"), { withFileTypes: true }).catch(() => []);
+      const features = await readdir(join(projectRoot, "features"), { withFileTypes: true }).catch(() => []);
       for (const feature of features) {
         if (!feature.isDirectory()) continue;
-        await scanTaskRoot(agent.name, project.name, join(projectRoot, "feature", feature.name, "tasks"));
+        await scanTaskRoot(agent.name, project.name, join(projectRoot, "features", feature.name, "tasks"));
       }
     }
   }

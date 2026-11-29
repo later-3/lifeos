@@ -81,7 +81,7 @@ export async function ensureFeatureLayer(input: {
   kind: "shared" | "agent";
 }): Promise<void> {
   await mkdir(input.dir, { recursive: true, mode: 0o700 });
-  await writeIfMissing(join(input.dir, "AGENTS.md"), await skeletonText("feature"));
+  await writeIfMissing(join(input.dir, "AGENTS.md"), await skeletonText("features"));
   if (input.manifest !== undefined) {
     await writeIfMissing(join(input.dir, "feature.json"), JSON.stringify(input.manifest, null, 2) + "\n");
   }
@@ -99,7 +99,7 @@ export async function ensureFeatureLayer(input: {
  * 的说明文件。两个顶层目录本身也要 AGENTS.md（`home-check` 递归要求）。
  */
 export async function ensureFeatureRoot(dir: string): Promise<void> {
-  await dirWithNote(dir, "feature");
+  await dirWithNote(dir, "features");
 }
 
 /**
@@ -117,8 +117,8 @@ export async function ensureDefaultFeature(input: {
   sharedManifest: unknown; agentManifest: unknown;
 }): Promise<void> {
   const home = resolveHome();
-  const sharedRoot = join(home, "projects", input.projectId, "feature");
-  const agentRoot = join(home, "agents", input.agentId, "projects", input.projectId, "feature");
+  const sharedRoot = join(home, "projects", input.projectId, "features");
+  const agentRoot = join(home, "agents", input.agentId, "projects", input.projectId, "features");
   await ensureFeatureRoot(sharedRoot);
   await ensureFeatureRoot(agentRoot);
   await ensureFeatureLayer({ dir: join(sharedRoot, DEFAULT_FEATURE_ID), kind: "shared", manifest: input.sharedManifest });
