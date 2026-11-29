@@ -107,6 +107,26 @@ export function chatSurfaceOf(input: {
 }
 
 /**
+ * 切 Agent 时的聊天区表面（2026-11-29）：缓存命中 → 直接用内容，不闪骨架。
+ *
+ * 现场（用户实测）：从 coder 切到 home-devices 再切回，每次都先看到一帧灰色横条
+ * 才变成文字。根因是 `selectAgent` 先 `setMessages([])` + `setMessagesLoading(true)` 立骨架，
+ * 而缓存命中的判断却在 `await fetchGroups`（实测 coder 175ms）之后的 `openSession` 里。
+ * 于是即使命中缓存，也要白等一次 groups 往返。
+ *
+ * `readLast` 与 `messageCache.get` 都是同步的——把它提前到 fetchGroups 之前即可零闪烁。
+ * 这个函数把"命中就内容优先"的判定抽出来，让 App 只按结论画、单测可穷举。
+ */
+export function switchSurfaceOf(input: {
+  cachedMessageCount: number | undefined;
+  hasCachedMeta: boolean;
+}): "content" | "loading" {
+  // 缓存里有消息（>0）→ 内容优先；即使没有 meta 也能先画消息再后台校正。
+  if (input.cachedMessageCount !== undefined && input.cachedMessageCount > 0) return "content";
+  return "loading";
+}
+
+/**
  * 项目级空态的**文案**（Task 0016 · P1-S2）：同一个表面位置只能有一种事实。
  *
  * - 有对话：说"选一条对话继续（N 条）"——否则用户点进有 11 条对话的项目，
