@@ -22,18 +22,29 @@ export type TaskScope = { agentId: string; projectId: string };
  *
  * `featureId` 从 `<taskDir>` 自己反推（`.../feature/<fid>/tasks/<dirName>`），
  * 不另传：传两份就会出现"主区读 A feature、工作区读 B feature"这种不会报错的错位。
+ *
+ * 返回**候选路径**（按优先级）：
+ * 1. 新形状（`feature/<fid>/tasks/<dir>`）—— 迁移后新建的工作区；
+ * 2. 旧形状（`tasks/<dir>`）—— **迁移前建的工作区**：它的稀疏检出写的是旧模式，
+ *    里面的文件就实实在在地在旧路径上（主区地址变了，工作区内容没跟着变）。
+ *
+ * 为什么不能只给一个：只算新路径 → 迁移后 40 个“文档只在工作区”的 Task 一下子读不到；
+ * 只算旧路径 → 新建的工作区又找不到。两者都是真的，所以按顺序试。
  */
-function taskWorktreeDocPathOf(taskDir: string, scope: TaskScope, dirName: string): string {
+function taskWorktreeDocPathsOf(taskDir: string, scope: TaskScope, dirName: string): string[] {
   const featureId = featureDirNameOf(taskDir);
   const base = [taskDir, HOME_DIR, "agents", scope.agentId, "projects", scope.projectId];
+  const legacy = join(...base, "tasks", dirName);
   return featureId === undefined
-    ? join(...base, "tasks", dirName)                     // 迁移窗口内的旧位置（没有 feature 层）
-    : join(...base, "feature", featureId, "tasks", dirName);
+    ? [legacy]
+    : [join(...base, "feature", featureId, "tasks", dirName), legacy];
 }
 
 /** 文档读根：工作区里有 `task.md` 就是工作区里那份，否则退回主区（`taskDir` 本身）。 */
 export async function taskDocRootOf(taskDir: string, scope: TaskScope, dirName: string): Promise<string> {
-  const inWorktree = taskWorktreeDocPathOf(taskDir, scope, dirName);
-  const info = await stat(join(inWorktree, "task.md")).catch(() => undefined);
-  return info?.isFile() === true ? inWorktree : taskDir;
+  for (const candidate of taskWorktreeDocPathsOf(taskDir, scope, dirName)) {
+    const info = await stat(join(candidate, "task.md")).catch(() => undefined);
+    if (info?.isFile() === true) return candidate;
+  }
+  return taskDir;
 }
