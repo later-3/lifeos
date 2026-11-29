@@ -46,12 +46,29 @@ async function subdirs(path) {
   return entries.filter((e) => e.isDirectory()).map((e) => e.name).sort();
 }
 
-/** skeleton 模板文字（与 project-skeleton.ts 同源：协议目录是唯一事实源）。 */
+/** skeleton 模板文字（与 project-skeleton.ts 同源：协议目录是唯一事实源）。
+ *  家目录还没同步到新版 skeleton 时，用内置的最小文本并在输出里告警——
+ *  否则迁移会在“找不到模板”上停住，而模板内容并不是这次迁移的重点。 */
+const FALLBACK_SKELETON = {
+  feature: "# feature/\n\n需求（协议 §3.7）：一个需求一个子目录，目录名就是 `featureId`（`f-` 开头）。\n\n- 共享层 `projects/<pid>/feature/` 是**权威**；Agent 层是**指针**；\n- `f-default` 是“没有需求归属”的落点（`feature.json` 里 `\"synthetic\": true`）。\n",
+  tasks: "# tasks/\n\n任务根：每个 Task 一个目录，目录名 `<NNNN>-<标题>`。\n\n- 本目录属于**某个 feature**（协议 §6.5）；编号在**本 feature 内**连续、四位、不复用；\n- 默认 Task（`0001-default`）在 `f-default/tasks/` 下（协议 §6.1）。\n",
+  docs: "# docs/\n\n这个需求（feature）的文档：要做什么、怎么拆、验收口径。\n",
+  log: "# log\n\n只追加，不改写历史（协议 §3.8）。\n",
+  cases: "# cases/\n\n按日期分文件，只追加（协议 §3.4）。\n",
+  knowledge: "# knowledge/\n\n按主题组织的可复用知识（协议 §3.6）。\n",
+  tools: "# tools/\n\n一个工具一个子目录，配说明书（协议 §3.5）。\n",
+  todo: "# todo/\n\n一句话待办（协议 §3.9）。\n",
+  specs: "# specs/\n\n按主题分目录的规范（协议 §3.3）。\n",
+  "concept-space": "# 概念空间\n\n只解释词（协议 §3.2）。\n",
+  flywheel: "# 飞轮\n\n可复用的经验（协议 §3.1）。\n",
+};
+const missingSkeletons = new Set();
 async function skeleton(name) {
   const path = join(HOME, "interaction-harness", "skeleton", `${name}.md`);
   const text = await readFile(path, "utf8").catch(() => undefined);
-  if (text === undefined) throw new Error(`缺少骨架模板：${path}`);
-  return text;
+  if (text !== undefined) return text;
+  missingSkeletons.add(name);
+  return FALLBACK_SKELETON[name] ?? `# ${name}\n\n（家目录 skeleton 未同步：interaction-harness/skeleton/${name}.md 不存在）\n`;
 }
 async function writeIfMissing(path, content) {
   await writeFile(path, content, { encoding: "utf8", mode: 0o600, flag: "wx" }).catch(() => {});
@@ -280,6 +297,12 @@ async function main() {
   log(`  feature 目录总数：${features}（其中应该有 ${groups.length} 个 f-default）`);
   log(`  新位置 Task 总数：${newCount} 个${newCount === total ? " ✓" : `（迁移前 ${total}）`}`);
   log(`  两处都找不到 task.md 的：${missingTaskMd} 个${missingTaskMd === 0 ? " ✓" : " ✖"}`);
+  if (missingSkeletons.size > 0) {
+    log();
+    log(`  ⚠ 家目录还没同步这几个 skeleton 模板（已用内置文本建目录）：`);
+    log(`      ${[...missingSkeletons].join(", ")}`);
+    log(`      同步方式：把仓库 .lifeos/interaction-harness/skeleton/ 里的同名文件拷进 ${join(HOME, "interaction-harness", "skeleton")}/`);
+  }
   log();
   log("  接下来（由人跑）：");
   log("    pnpm home:check         # 结构校验");

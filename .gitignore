@@ -24,3 +24,4 @@ frontend/dist/
 # Playwright / 截图调试产物
 .ui-shots/
 .playwright-mcp/
+.commitmsg-*
