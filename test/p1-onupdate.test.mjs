@@ -116,7 +116,7 @@ test("T-A1b send：同样在返回前 onUpdate（一致性，两条路径一个�
   const send = toolNamed(tools, "lifeos_send");
   await send.execute(
     "call-2",
-    { agent: "peer-b", message: "派个活", sessionId: peerSessionId },
+    { agent: "peer-b", message: "派个活", session: { kind: "id", sessionId: peerSessionId }, projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" } },
     undefined,
     (partial) => { updates.push(partial); },
   ).catch(() => {});

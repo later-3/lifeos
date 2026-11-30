@@ -87,7 +87,7 @@ test("T-F2 【接线】房间里 send → 新会话自动进 room.sessions（via
 
   const out = await toolNamed(tools, "lifeos_send").execute(
     "call-send-1",
-    { agent: "peer-b", message: "去做点事", newSession: true },
+    { agent: "peer-b", message: "去做点事", session: { kind: "new" }, projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" } },
     undefined,
     undefined,
   );
@@ -141,7 +141,7 @@ test("T-F2b 【接线】复用房间**外**的已有会话 → 不把它搬进�
 
   const tools = createAgentTools(ctxOf(sessionId));
   const out = await toolNamed(tools, "lifeos_send").execute(
-    "call-1", { agent: "peer-b", message: "接着聊", sessionId: peerSessionId }, undefined, undefined,
+    "call-1", { agent: "peer-b", message: "接着聊", session: { kind: "id", sessionId: peerSessionId }, projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" } }, undefined, undefined,
   );
   assert.equal(out.details.conversationCreated, false, "前置：这次是复用，不是新建");
   assert.equal(out.details.room, undefined, "复用 → 不做房间记账（回执不带 room）");
@@ -159,7 +159,7 @@ test("T-F2c 【接线】不在任何房间 → 与现在完全一样（不建房
   const tools = createAgentTools(ctxOf(sessionId));
 
   const out = await toolNamed(tools, "lifeos_send").execute(
-    "call-1", { agent: "peer-b", message: "私聊", newSession: true }, undefined, undefined,
+    "call-1", { agent: "peer-b", message: "私聊", session: { kind: "new" }, projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" } }, undefined, undefined,
   );
   assert.equal(out.details.conversationCreated, true, "前置：确实建了新会话");
   assert.equal(out.details.room, undefined, "不在房间里 → 回执不带 room 字段（私聊行为零变化）");
@@ -189,7 +189,7 @@ test("T-F2d 【接线】非 host 的成员发起 → 同样自动关联（任何
 
   const tools = createAgentTools(ctxOf(sessionId));
   const out = await toolNamed(tools, "lifeos_send").execute(
-    "call-1", { agent: "peer-b", message: "我也来一条", newSession: true }, undefined, undefined,
+    "call-1", { agent: "peer-b", message: "我也来一条", session: { kind: "new" }, projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" } }, undefined, undefined,
   );
   assert.equal(out.details.conversationCreated, true);
   assert.equal(out.details.room?.roomId, room.id, `非 host 发起也要带 roomId（home=${home}）`);
@@ -219,7 +219,7 @@ test("T-F2g【跨层】room.sessions[].agentId 必须等于会话的真实 owner
   const tools = createAgentTools(ctxOf(sessionId));
 
   const out = await toolNamed(tools, "lifeos_send").execute(
-    "call-f2g", { agent: "peer-b", message: "跨层一致性", newSession: true }, undefined, undefined,
+    "call-f2g", { agent: "peer-b", message: "跨层一致性", session: { kind: "new" }, projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" } }, undefined, undefined,
   );
   assert.equal(out.details.conversationCreated, true, "前置：这次是真新建");
   const newSessionId = out.details.sessionId;
@@ -254,7 +254,7 @@ test("T-F2h【跨层】反查按真实 owner 命中；按发起方查不到（�
   const { sessionId, room } = await setup();
   const tools = createAgentTools(ctxOf(sessionId));
   const out = await toolNamed(tools, "lifeos_send").execute(
-    "call-f2h", { agent: "peer-b", message: "反查", newSession: true }, undefined, undefined,
+    "call-f2h", { agent: "peer-b", message: "反查", session: { kind: "new" }, projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" } }, undefined, undefined,
   );
   const newSessionId = out.details.sessionId;
   assert.equal(out.details.conversationCreated, true);

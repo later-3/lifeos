@@ -274,7 +274,7 @@ test("T-A20c send 真的会落 lifeos_peer_call", async () => {
   const { tools, peerSessionId, initiatorState } = await peerTools(home);
   const send = tools.find((tool) => tool.name === "lifeos_send");
   assert.ok(send !== undefined);
-  await send.execute("call-2", { agent: "peer-b", message: "派个活", sessionId: peerSessionId }).catch(() => {});
+  await send.execute("call-2", { agent: "peer-b", message: "派个活", session: { kind: "id", sessionId: peerSessionId }, projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" } }).catch(() => {});
 
   const calls = peerCallEntries(initiatorState);
   assert.equal(calls.length, 1, "send 要落一条 lifeos_peer_call（读路径的句柄来源）");
