@@ -390,7 +390,7 @@ export async function readSessionEntries(agentId: string, sessionId: string): Pr
 }
 
 /** 跨 project 定位会话文件（会话可能在任一已绑定项目的 sessions/ 里）。 */
-async function findSessionFile(agentId: string, sessionId: string): Promise<{ path: string; dir: string } | undefined> {
+export async function findSessionFile(agentId: string, sessionId: string): Promise<{ path: string; dir: string } | undefined> {
   const root = join(resolveHome(), "agents", agentId, "projects");
   const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
@@ -754,8 +754,17 @@ export async function getSession(agentId: string, sessionId: string, cwd?: strin
   const effectiveCwd = cwd ?? await cwdForSession(agentId, sessionId);
   const manager = SessionManager.open(found.path, found.dir, effectiveCwd);
   const projectId = projectOfSessionDir(found.dir);
-  let taskId = activeTaskOf(manager);
-  if (taskId === undefined) {
+  /*
+   * 读作用域（阶段 B）：**已经有 scope 就什么都不写**——读一条会话不该改它的文件。
+   * 只有"确实没有"（fallback：新会话/出厂会话/极老的会话）才补默认值，
+   * 否则每打开一次就追加一条条目（D-4 实测抓到：3 条变 4 条）。
+   *
+   * 注意读的是 `activeScopeOf`（新指针 + 旧 active_task 兼容），不是只读旧的 `activeTaskOf`：
+   * 只读旧的话，一条只有新 scope 的会话会被当成"没有指针"，于是被补一条新的 —— 越读越脏。
+   */
+  const existingScope = activeScopeOf(manager, projectId);
+  let taskId: string | undefined = existingScope.source === "fallback" ? undefined : existingScope.taskId;
+  if (taskId === undefined || taskId === "") {
     // 旧会话/预置默认会话：首次打开时补当天默认 Task；旧文件没有指针时也不伪造成别的 Task。
     try {
       const task = await ensureDefaultTask({ agentId, projectId });

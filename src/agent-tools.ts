@@ -19,6 +19,7 @@ import { archiveAgent, createAgent } from "./agents.ts";
 import { createFeature, addFeatureMember, addFeatureTask } from "./features.ts";
 import { readSharedFeature } from "./feature.ts";
 import { setSessionScope, validateScope } from "./session-scope.ts";
+import { readPeerSession } from "./session-read.ts";
 import { createTask, listTasks, resolveTaskDir } from "./tasks.ts";
 import { addReply, pendingFor, readComments, setCommentState, upsertComment } from "./review-comments.ts";
 import { broadcast } from "./events.ts";
@@ -593,6 +594,58 @@ export function createAgentTools(ctx: ToolContext) {
    * `session` 必填（{kind:"new"} 或 {kind:"id"}）：不给就报错，不静默"接管最近那条"——
    * 静默接管会让"我到底发到哪条会话"由历史决定，而不是由调用方决定。
    */
+
+  /**
+   * 读另一条会话（阶段 D）：只读、不往里发消息。
+   * 阶段 C 的唤醒通知**故意不带正文**，所以发起方被叫醒后靠这个工具把答复读回来。
+   */
+  const sessionRead = defineTool({
+    name: "lifeos_session_read",
+    label: "Read another agent's session (read-only)",
+    description:
+      "Read messages from another agent's session without sending anything into it. "
+      + "Default tail=1 returns the last message (usually its reply). tail has no upper bound. "
+      + "Pass query to search the whole session for a keyword instead. "
+      + "Use this after being woken up: the wake-up message only carries the session id, not the reply text.",
+    promptSnippet: "Read another agent's session messages (read-only)",
+    promptGuidelines: [
+      "After a wake-up, call this with the session id from the notification to read the reply.",
+      "Start with the default tail=1; raise tail only when you need more context.",
+      "query searches the whole session — use it when you are looking for a specific term.",
+    ],
+    parameters: Type.Object({
+      agent: Type.String({ description: "Agent that owns the session." }),
+      sessionId: Type.String({ description: "Session id to read." }),
+      tail: Type.Optional(Type.Number({ description: "How many trailing messages to return (default 1, no upper bound)." })),
+      query: Type.Optional(Type.String({ description: "Search the whole session for this substring instead of taking the tail." })),
+    }),
+    async execute(_toolCallId, params) {
+      const result = await readPeerSession({
+        agentId: params.agent.trim(),
+        sessionId: params.sessionId.trim(),
+        ...(params.tail !== undefined ? { tail: params.tail } : {}),
+        ...(params.query !== undefined ? { query: params.query } : {}),
+      });
+      if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
+      const head = result.note !== undefined
+        ? result.note
+        : `${params.agent} 的会话 ${params.sessionId}：共 ${result.total} 条，这次返回第 ${result.range.from}–${result.range.to} 条。`;
+      // content 给模型读；每条带 chars，让调用方自己决定"要不要再读更多"（不替它设上限）。
+      const lines = [head];
+      for (const message of result.messages) {
+        lines.push("", `[${message.role}${message.at !== undefined ? ` · ${message.at}` : ""} · ${message.chars} 字符]`, message.text);
+      }
+      return {
+        content: [{ type: "text" as const, text: lines.join("\n") }],
+        details: {
+          agent: params.agent, sessionId: params.sessionId,
+          total: result.total, range: result.range, file: result.file, bytes: result.bytes,
+          messages: result.messages,
+        },
+      };
+    },
+  });
+
   const sendParameters = Type.Object({
     agent: Type.String({ description: "Target Life OS agent id (e.g. 'coder')." }),
     message: Type.String({ description: "The task, with everything the other agent needs to start." }),
@@ -1560,7 +1613,7 @@ export function createAgentTools(ctx: ToolContext) {
 
   // 能力过滤：feature 写工具只在有能力时注册（不存在，而非调了被拒）。
   // 建自己的 feature 是默认能力 → featureCreate 恒在；跨 agent 的两个工具需 feature-admin。
-  const all = [create, remove, taskCreate, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, mediaCatalog, mediaAvatarSet, roomCreate, roomGet, roomMembers, roomSessions, roomAddMember, roomRemoveMember, roomAttachSession, featureCreate];
+  const all = [create, remove, taskCreate, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, mediaCatalog, mediaAvatarSet, roomCreate, roomGet, roomMembers, roomSessions, roomAddMember, roomRemoveMember, roomAttachSession, featureCreate];
   if (has("feature-admin")) all.push(featureAddMember, featureAddTask);
   return all;
 }
