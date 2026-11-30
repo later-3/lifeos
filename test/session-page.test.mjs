@@ -1,103 +1,123 @@
 /**
- * 会话分页切片的单测（Task 0042 · P1-a / P1-b）。
+ * 会话分页切片的单测（Task 0042 · P1-a / P1-b，P4 后改写）。
  *
- * ## 为什么要这几条（都是实测出来的现场）
+ * ## P4 之后的契约（2026-12-01）
  *
- * 1. **压缩标记每页都补**：`server.ts` 原来的判据是 `sliceStart !== 0`，
- *    对 `?tail=` 是对的、对 `?before=` 是错的 → 每翻一页补同一条标记。
- *    真浏览器实测（`01a1a583`，806 条 / 4 次压缩）：滚到顶 8 次，压缩卡 DOM 从 1 变 23，
- *    滚回底部变 **47**。同一个 `id` 在数组里出现 N 次 → `key={message.id}` 重复 →
- *    React reconciliation 变成未定义行为（切到草稿态后 DOM 里仍残留 4 张卡）。
- * 2. **游标必须是首条正文的 id**：补回的标记不算正文，否则下一页游标指向标记，翻页原地打转。
- * 3. **前端拼接不去重**：`setMessages([...older, ...existing])`。
+ * 分页**只裁，不搬**：`pageSlice()` 返回的是原数组的一段连续切片，任何一条消息的位置
+ * 与它在全会话里的位置相同。压缩卡不特判、不补回队首。
  *
- * 参考：dsh `packages/client/runtime/src/client/sessions/conversation-assembler.ts:223-231`
- * 的 `prepend()` —— 它按 `event.seq` 自己 `filter`，不靠上游保证不重复；
- * pi CLI 一次渲染整条 transcript，**根本没有"补回队首"这个动作**。
+ * 为什么改掉"补回队首"（旧行为）：
+ * 旧动机是"卡片在**模型投影**里是第一条，而 `?tail=200` 只取最后 200 条 → 卡片必然在窗口外"。
+ * P4 之后读的是**整条分支**，卡片位置 = `firstKeptEntryId` 之前（pi-desktop `throughMessageId`
+ * 「the row renders right after it」）。这时补回队首会**说谎**：
+ * 实测 `01a21597`（2,993 条 / 3 张卡，真实下标 735 / 1423 / 2672）首屏窗口是 `[2793, 2993)`，
+ * 一张卡都不在里面 —— 补回会把 3 张全挪到队首；用户往上滚到卡的真正位置时，
+ * `mergeOlderPage` 又按 id 丢弃"真实那一份"、只留队首那份，于是卡永远停在错的位置
+ *（这正是用户报的"最下面莫名其妙出现一个压缩卡"的同族缺陷）。
+ *
+ * ## 三条被锁住的不变量
+ *
+ * 1. **I1 位置不搬**：切片里每条消息的下标 = 它在 `all` 里的下标（相对偏移一致）。
+ * 2. **I2 游标是首条 id**：下一页从这一页的第一条继续，不跳、不回头。
+ * 3. **I3 拼接后 id 唯一**：`mergeOlderPage` 兜住"在飞的旧响应/陈旧响应"，
+ *    这是 `key={message.id}` 成立的前提。
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { pageSlice, mergeOlderPage, isCompactionMarker } from "../src/session-page.ts";
+import { pageSlice, mergeOlderPage } from "../src/session-page.ts";
 
 const text = (id) => ({ id, blocks: [{ type: "text" }] });
 const card = (id) => ({ id, blocks: [{ type: "compaction" }] });
 
-/** 造一条"首条是压缩卡 + N 条正文"的会话（真实形态：压缩卡在投影第一条）。 */
-function session(bodyCount) {
-  return [card("c1"), ...Array.from({ length: bodyCount }, (_, i) => text(`m${i}`))];
+/** 造一条会话：3 张卡分别在第 50 / 400 / 700 条，其余是正文。 */
+function longSession(bodyCount = 900) {
+  const all = Array.from({ length: bodyCount }, (_, i) => text(`m${i}`));
+  for (const at of [700, 400, 50]) all.splice(at, 0, card(`c${at}`));
+  return all;
 }
 
-test("P1a-1 首屏（?tail）：窗口外的压缩标记补回队首，且只补 1 条", () => {
-  const all = session(300); // c1 + m0..m299
+const cardIds = (list) => list.filter((m) => (m.blocks ?? []).some((b) => b.type === "compaction")).map((m) => m.id);
+
+test("P1a-1 首屏（?tail）：只裁，不搬 —— 切片里每条消息的相对位置与全量一致", () => {
+  const all = longSession();
   const slice = pageSlice(all, undefined, 200);
-  assert.ok("cursorNotFound" in slice === false);
-  if ("cursorNotFound" in slice) return;
-  assert.equal(slice.markersPrepended, 1, "窗口外有 1 张卡 → 补 1 条");
-  assert.equal(slice.messages[0]?.id, "c1", "补回的卡片在队首");
-  assert.equal(slice.tailStart, 101, "tailStart 是正文起点（301 条 - 200 = 101），不算补回的标记");
+  if ("cursorNotFound" in slice) throw new Error("unreachable");
+  assert.equal(slice.tailStart, all.length - 200, "tailStart = 全会话长度 - 200");
+  assert.deepEqual(slice.messages.map((m) => m.id), all.slice(-200).map((m) => m.id), "返回的就是尾部那 200 条，原样");
   assert.equal(slice.hasOlder, true);
+  // 三张卡都在窗口之上（下标 50 / 400 / 700），所以这一页里一张都没有 —— 这是**正确**的
+  assert.deepEqual(cardIds(slice.messages), [], "窗口内没有卡，就不返回卡（不补回队首）");
 });
 
-test("P1a-2 分页（?before）：**不补**压缩标记（这是 47 张卡的直接成因）", () => {
-  const all = session(300);
+test("P1a-2 窗口覆盖到卡的**真实位置**时，它就出现在该位置（不是队首）", () => {
+  const all = longSession();
+  // 一直翻到覆盖 c400（下标 400）的一页
+  let cursor;
   const first = pageSlice(all, undefined, 200);
   if ("cursorNotFound" in first) throw new Error("unreachable");
-  const cursor = first.olderCursor;
-  // all[0] = c1，all[i≥1] = m(i-1) → tailStart 101 对应 m100
-  assert.equal(cursor, "m100");
-  const second = pageSlice(all, cursor, undefined);
-  if ("cursorNotFound" in second) throw new Error("unreachable");
-  assert.equal(second.markersPrepended, 0, "分页不能再补标记");
-  assert.equal(
-    second.messages.filter(isCompactionMarker).length,
-    1,
-    "但这一页自己含那张卡（它在窗口内），所以确实有 1 张",
-  );
+  cursor = first.olderCursor;
+  let found;
+  for (let page = 0; page < 6 && cursor !== undefined; page += 1) {
+    const next = pageSlice(all, cursor, undefined, 200);
+    if ("cursorNotFound" in next) throw new Error("unreachable");
+    if (next.messages.some((m) => m.id === "c400")) { found = next; break; }
+    cursor = next.olderCursor;
+  }
+  assert.ok(found !== undefined, "翻 6 页内必须能取到含卡片的那一页");
+  const ids = found.messages.map((m) => m.id);
+  const at = ids.indexOf("c400");
+  assert.ok(at >= 0, "这一页里有 c400");
+  assert.notEqual(at, 0, "卡片不在队首 —— 它留在自己真实的位置");
+  // 真实位置直接从 `all` 里查（不手算下标 —— 手算会把"夹具怎么造"混进断言）
+  const realIndex = all.findIndex((m) => m.id === "c400");
+  assert.ok(realIndex > 0, "c400 在会话里有一个真实下标");
+  assert.equal(found.tailStart + at, realIndex, "页面内下标 + 页起点 = 会话内真实下标（位置不搬）");
 });
 
-test("P1a-3 连续翻 4 页：合并后每张卡只出现一次（活性：改回旧判据 → 这里必红）", () => {
-  const all = session(900);
-  let merged = [];
-  let before;
+test("P1a-3 连续翻页直到最前：每张卡**只出现一次**，且 id 全局唯一", () => {
+  const all = longSession();
+  const first = pageSlice(all, undefined, 200);
+  if ("cursorNotFound" in first) throw new Error("unreachable");
+  let merged = first.messages;
+  let cursor = first.olderCursor;
   let pages = 0;
-  const first = pageSlice(all, undefined, 200);
-  if ("cursorNotFound" in first) throw new Error("unreachable");
-  merged = first.messages;
-  before = first.olderCursor;
-  while (before !== undefined && pages < 4) {
-    const next = pageSlice(all, before, undefined);
+  while (cursor !== undefined && pages < 20) {
+    const next = pageSlice(all, cursor, undefined, 200);
     if ("cursorNotFound" in next) throw new Error("unreachable");
     merged = mergeOlderPage(next.messages, merged);
-    before = next.olderCursor;
+    cursor = next.olderCursor;
     pages += 1;
   }
+  assert.ok(pages >= 4, `确实翻了多页（实际 ${pages}）`);
   const ids = merged.map((m) => m.id);
-  assert.equal(new Set(ids).size, ids.length, `id 必须唯一，实际 ${ids.length} 条里有重复`);
-  assert.equal(merged.filter(isCompactionMarker).length, 1, "整段拼接后只有 1 张压缩卡");
-  assert.equal(pages, 4, "确实翻了 4 页（否则这条没测到多页）");
+  assert.equal(new Set(ids).size, ids.length, `id 必须唯一（${ids.length} 条）`);
+  assert.equal(merged.length, all.length, "翻到底时应当拼回整条会话");
+  assert.deepEqual(cardIds(merged), ["c50", "c400", "c700"], "三张卡都在，且按真实顺序");
+  assert.deepEqual(merged.map((m) => m.id), all.map((m) => m.id), "拼接结果的顺序 = 原始顺序");
 });
 
 test("P1a-4 游标失效 → cursorNotFound（不静默返回空页）", () => {
-  const all = session(50);
+  const all = longSession(50);
   const slice = pageSlice(all, "not-a-real-id", undefined);
   assert.ok("cursorNotFound" in slice, "找不到游标必须明确报错");
 });
 
-test("P1a-5 游标取的是**正文**首条，不是补回的标记", () => {
-  const all = session(300);
+test("P1a-5 游标 = 这一页的首条 id（下一页从它之前继续）", () => {
+  const all = longSession();
   const slice = pageSlice(all, undefined, 200);
   if ("cursorNotFound" in slice) throw new Error("unreachable");
-  assert.notEqual(slice.olderCursor, "c1", "游标不能指向补回的标记（否则原地打转）");
-  const bodyStart = all.findIndex((m) => m.id === slice.olderCursor);
-  assert.equal(bodyStart, slice.tailStart, "游标下标 = tailStart");
+  assert.equal(slice.olderCursor, all[all.length - 200].id, "游标是页首条");
+  const next = pageSlice(all, slice.olderCursor, undefined, 200);
+  if ("cursorNotFound" in next) throw new Error("unreachable");
+  assert.equal(next.tailStart, all.length - 400, "下一页紧挨着上一页之前");
+  assert.equal(next.messages[next.messages.length - 1]?.id, all[all.length - 201]?.id, "两页之间没有缝也不重叠");
 });
 
-test("P1a-6 全量（不传 tail 也不传 before）：返回全部，不补标记，不裁", () => {
-  const all = session(30);
+test("P1a-6 全量（不传 tail 也不传 before）：返回全部，不裁", () => {
+  const all = longSession(30);
   const slice = pageSlice(all, undefined, undefined);
   if ("cursorNotFound" in slice) throw new Error("unreachable");
   assert.equal(slice.messages.length, all.length);
-  assert.equal(slice.markersPrepended, 0);
   assert.equal(slice.hasOlder, false);
   assert.equal(slice.tailStart, 0);
 });
@@ -105,10 +125,7 @@ test("P1a-6 全量（不传 tail 也不传 before）：返回全部，不补标�
 test("P1b-1 mergeOlderPage：无重叠时正常前置", () => {
   const existing = [text("m2"), text("m3")];
   const older = [text("m0"), text("m1")];
-  assert.deepEqual(
-    mergeOlderPage(older, existing).map((m) => m.id),
-    ["m0", "m1", "m2", "m3"],
-  );
+  assert.deepEqual(mergeOlderPage(older, existing).map((m) => m.id), ["m0", "m1", "m2", "m3"]);
 });
 
 test("P1b-2 mergeOlderPage：同 id 只留一份，且以 existing（更新的）为准", () => {
@@ -117,109 +134,53 @@ test("P1b-2 mergeOlderPage：同 id 只留一份，且以 existing（更新的�
   const merged = mergeOlderPage(older, existing);
   assert.equal(merged.filter((m) => m.id === "x").length, 1, "同 id 只能留一份");
   assert.equal(merged.find((m) => m.id === "x")?.extra, "new", "existing 那份胜出");
-  assert.deepEqual(
-    merged.map((m) => m.id),
-    ["y", "x"],
-  );
+  assert.deepEqual(merged.map((m) => m.id), ["y", "x"]);
 });
 
 test("P1b-3 mergeOlderPage：older 内部重复也只留第一条", () => {
-  const older = [text("a"), text("a"), text("b")];
-  const merged = mergeOlderPage(older, []);
-  assert.deepEqual(
-    merged.map((m) => m.id),
-    ["a", "b"],
-  );
+  const merged = mergeOlderPage([text("a"), text("a"), text("b")], []);
+  assert.deepEqual(merged.map((m) => m.id), ["a", "b"]);
 });
 
-test("P1b-4 mergeOlderPage：完全重复的一页 → 结果与 existing 相同（长度不变）", () => {
+test("P1b-4 mergeOlderPage：完全重复的一页 → 结果与 existing 相同（不新建数组）", () => {
   const existing = [text("a"), text("b")];
   const merged = mergeOlderPage([text("a"), text("b")], existing);
-  assert.equal(merged.length, 2);
-  assert.deepEqual(
-    merged.map((m) => m.id),
-    ["a", "b"],
-  );
+  assert.equal(merged, existing, "没有新内容时原样返回（避免无谓重渲染）");
 });
 
-test("P1b-5 mergeOlderPage：没有 id 的消息不被去重误删（保留了对象引用）", () => {
+test("P1b-5 mergeOlderPage：没有 id 的消息不被去重误删（保留对象引用）", () => {
   const anonymous = { blocks: [{ type: "text" }] };
-  const existing = [anonymous];
-  const merged = mergeOlderPage([text("a")], existing);
+  const merged = mergeOlderPage([text("a")], [anonymous]);
   assert.equal(merged.length, 2);
   assert.equal(merged[1], anonymous, "无 id 的必须原样保留（同引用）");
 });
 
-test("P1b-6 mergeOlderPage：older 为空 → 原数组（不新建，避免无谓重渲染）", () => {
+test("P1b-6 mergeOlderPage：older 为空 → 原数组", () => {
   const existing = [text("a")];
   assert.equal(mergeOlderPage([], existing), existing);
 });
 
 /*
- * 活性验证：证明"两层各管一件事"，不是重复劳动。
+ * 活性验证（testing 2.4）：把"补回队首"这个动作加回来，下面这一条必须红。
  *
- * 实测事实（这一条是写测试时才发现的）：**只靠前端去重就已经能消掉可见症状**
- * （下面第一个断言）—— 所以 P1-b 是"用户看得见"的那一层；
- * 而 P1-a 管的是**载荷**：不去重时后端每页都多送一条几万字的压缩摘要
- * （实测单张 summary 27,922 字符），翻 8 页就是 8 份。
- *
- * 两层的分工：
- *   P1-a（服务端不补）→ 请求体不再重复（用户看不见，但流量与内存是真的）
- *   P1-b（前端去重）  → DOM 里不再重复（用户看得见）
- *   —— 任一缺失都会退化：只做 b 时"翻 8 页 = 多收 7 份摘要"；只做 a 时旧响应/缓存仍重复。
+ * 它证明的不是"我们删了一段代码"，而是**删掉的那段是错的**：一旦把窗口外的卡补回队首，
+ * 卡片的位置就不再是 `firstKeptEntryId` 之前，用户上滚到真实位置时会看到两张同名卡
+ * （或因为去重只留队首那张 → 卡永久错位）。
  */
-test("活性验证：把两层分别关掉，各会坏在哪（证明两者不可互相替代）", () => {
-  const all = session(900);
+test("活性：若补回队首，卡片会离开真实位置（这条断言锁住「不搬」）", () => {
+  const all = longSession();
   const first = pageSlice(all, undefined, 200);
   if ("cursorNotFound" in first) throw new Error("unreachable");
 
-  // 旧服务端行为：分页时也补标记
-  const oldServerPage = (before) => {
-    const s = pageSlice(all, before, undefined);
-    if ("cursorNotFound" in s) throw new Error("unreachable");
-    const idx = before === undefined ? 0 : all.findIndex((m) => m.id === before);
-    const markers = idx <= 0 ? [] : all.slice(0, idx).filter(isCompactionMarker);
-    return [...markers, ...s.messages];
-  };
-  const poke = (pages) => {
-    let raw = first.messages;
-    let cursor = first.olderCursor;
-    for (let i = 0; i < pages && cursor !== undefined; i += 1) {
-      raw = [...oldServerPage(cursor), ...raw];   // ← 旧前端：裸拼接，不去重
-      const idx = all.findIndex((m) => m.id === cursor);
-      cursor = idx > 0 ? all[idx - 1]?.id : undefined;
-    }
-    return raw;
+  /** 旧实现（P4 之前）：把窗口之外的压缩标记补到队首。 */
+  const hoisted = (slice) => {
+    const markers = all.slice(0, slice.tailStart).filter((m) => (m.blocks ?? []).some((b) => b.type === "compaction"));
+    return markers.length === 0 ? slice.messages : [...markers, ...slice.messages];
   };
 
-  // ① 只关前端去重（服务端也不修）→ DOM 里重复（用户看得见的那半）
-  assert.ok(
-    poke(3).filter(isCompactionMarker).length > 1,
-    "旧前端 + 旧服务端 → 卡片重复（这是 47 张卡的现场）",
-  );
-
-  // ② 服务端修好、前端不修 → 载荷不再增长，DOM 也不再重复
-  const fixedPayload = (pages) => {
-    let raw = first.messages;
-    let cursor = first.olderCursor;
-    for (let i = 0; i < pages && cursor !== undefined; i += 1) {
-      const next = pageSlice(all, cursor, undefined);
-      if ("cursorNotFound" in next) throw new Error("unreachable");
-      raw = [...next.messages, ...raw];
-      cursor = next.olderCursor;
-    }
-    return raw;
-  };
-  assert.equal(
-    fixedPayload(3).filter(isCompactionMarker).length,
-    1,
-    "新服务端 → 载荷里只有 1 张卡，裸拼接也不会重复",
-  );
-
-  // ③ 两层都开 → 对旧响应（已重复的缓存）仍然安全
-  assert.equal(
-    mergeOlderPage(poke(1), []).filter(isCompactionMarker).length >= 1,
-    true,
-    "去重对已经重复的旧数据仍然有效",
-  );
+  const withHoist = hoisted(first);
+  assert.ok(cardIds(withHoist).length > 0, "前提：旧实现确实会补出卡片");
+  assert.equal(withHoist[0].id, "c50", "旧实现把最早的卡搬到队首");
+  assert.equal(first.tailStart + 0, all.length - 200, "而新实现的首条是正文（位置没被搬）");
+  assert.deepEqual(cardIds(first.messages), [], "新实现不会凭空在窗口里塞一张卡");
 });

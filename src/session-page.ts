@@ -13,42 +13,39 @@
  *
  * ## 三条规则（每条都对应一次实测）
  *
- * 1. **压缩标记只在首屏补回队首**（`before === undefined && tail !== undefined`）。
- *    补回的动机是：压缩卡在投影里是第一条，而 `?tail=200` 只取最后 200 条 → 卡片必然在窗口外，
- *    用户看到的仍是"历史从中间开始"（实测修复前 `?tail=200` → 压缩卡 0 条）。
- *    但 `?before=` 返回的更早一段**已经含**那条标记，再补就是重复。
- *    pi CLI 一次渲染整条 transcript，**根本没有"补回队首"这个动作**（它是我们分页方式的产物）。
- * 2. **游标是首条正文的 id，不是第一条返回项的 id** —— 补回的标记不算正文，
- *    否则下一轮的游标会指向标记，翻页原地打转。
+ * 1. **游标是首条正文的 id**：`?before=` 取它之前的一页，下一页从这一页的第一条继续。
+ * 2. **切片不改变任何一条消息的位置**（Task 0042 · P4 契约变更，2026-12-01）：
+ *    旧版会把"窗口之外的压缩标记"补回队首，动机是"压缩卡在**模型投影**里是第一条，
+ *    而 `?tail=200` 只取最后 200 条 → 卡片必然在窗口外"。
+ *    P4 之后卡片改读**整条分支**、位置就是 `firstKeptEntryId` 之前（pi-desktop
+ *    `throughMessageId`「the row renders right after it」），再补到队首就是**说谎**：
+ *    它会被读成"这个窗口上面全部被压缩了"，而实际上只有它真正所在位置之前那段被压缩过。
+ *    实测代价：`01a21597` 首屏窗口 `[2793, 2993)` 里一张卡都没有，补回会把 3 张卡
+ *    全挪到队首；用户往上滚到卡的真实位置时，去重又丢弃"真实那一份"、只留队首那份 ——
+ *    卡永远停在一个错的位置（这正是用户报的"最下面莫名其妙出现一个压缩卡"的同族）。
+ *    所以：**分页只裁，不搬**。卡片在它该在的地方，用户往上滚就能看到。
  * 3. **游标失效报 409 而不是空页**：压缩/分支切换后 id 全变，静默返回空会让界面说
  *    "没有更早了"，而事实是"换了分支"。
  */
 
-/** 一条消息只要能回答 `id` 与"是不是压缩标记"就够了（不依赖 `agent-host` 的完整类型）。 */
-type PageItem = { id: string; blocks?: ReadonlyArray<{ type?: string }> | undefined };
+/** 一条消息只要能回答 `id` 就够了（不依赖 `agent-host` 的完整类型）。 */
+type PageItem = { id: string };
 
 export type PageSlice<T extends PageItem> = {
-  /** 这一页要返回的消息（首屏可能含**前置**的压缩标记）。 */
+  /** 这一页要返回的消息（原始顺序，位置不改）。 */
   messages: T[];
-  /** 这一页**正文**的首条在全会话里的下标（补回的标记不计入，否则缓存键里的下标会漂）。 */
+  /** 这一页首条在全会话里的下标。 */
   tailStart: number;
   /** 还没取到的更早部分。 */
   hasOlder: boolean;
   /** 传回 `?before=` 即取下一页；没有正文时为 `undefined`。 */
   olderCursor?: string;
-  /** 本轮补回了几条压缩标记（观测用：正常值是 0 或 1）。 */
-  markersPrepended: number;
 };
-
-/** 一条消息是不是压缩标记。 */
-export function isCompactionMarker(item: PageItem): boolean {
-  return (item.blocks ?? []).some((block) => block.type === "compaction");
-}
 
 /**
  * 计算一页。
  *
- * @param all    全会话消息（`messagesOf()` 的输出）
+ * @param all    全会话消息（`displayMessagesOf()` 的输出）
  * @param before `?before=`：取它**之前**的 `limit` 条；`undefined` = 首屏/全量
  * @param tail   `?tail=`：首屏只取最后 N 条；`undefined` = 全量（兼容既有调用方）
  * @returns 切片结果；游标不在 `all` 里时返回 `{ cursorNotFound: true }`
@@ -68,19 +65,11 @@ export function pageSlice<T extends PageItem>(
   const full = before === undefined && tail === undefined;
   const sliceStart = full ? 0 : Math.max(0, sliceEnd - (tail ?? limit));
   const body = full && sliceEnd === all.length ? all.slice() : all.slice(sliceStart, sliceEnd);
-  /*
-   * 只在**首屏**（`?tail=` 且不是 `?before=`）补回窗口外的压缩标记。
-   * 判据写在一处，别在路由里再抄一遍（抄一遍就会出现"分页也补"这种漂移）。
-   */
-  const markers = before !== undefined || sliceStart === 0
-    ? []
-    : all.slice(0, sliceStart).filter(isCompactionMarker);
   return {
-    messages: markers.length === 0 ? body : [...markers, ...body],
+    messages: body,
     tailStart: sliceStart,
     hasOlder: sliceStart > 0,
     ...(body.length > 0 && body[0] !== undefined ? { olderCursor: body[0].id } : {}),
-    markersPrepended: markers.length,
   };
 }
 
@@ -90,10 +79,15 @@ export function pageSlice<T extends PageItem>(
  * **按稳定 id 去重，且以 `existing` 为准**：`existing` 是最新取回的那一份（首屏或完整刷新），
  * `older` 是历史页；同 id 时旧的不许盖新的。
  *
- * 为什么两层都要去重（服务端 + 前端）：服务端保证"不再重复补标记"是**新**行为，
- * 而已经缓存/在飞的旧响应仍是重复的；且压缩后 `firstKeptEntryId` 可能落在窗口内，
- * 同一 entry 天然会出现在两页里。参考 dsh `conversation-assembler.ts:223-231`
- * 的 `prepend()`：它也是自己 `filter(entry => !inputs.has(entry.event.seq))`，不靠上游保证。
+ * 为什么服务端已经不重复了还要这一层：
+ * - **在飞的旧响应**：用户滚得快时两页可以同时在路上，落地顺序不保证；
+ * - **陈旧响应**：一次完整刷新（切回会话）之后，先前发出的 `?before=` 可能才回来，
+ *   它基于旧数组算出，与新的 `existing` 可能重叠；
+ * - **React key 的唯一性**（不变量 I1）必须由这一层兜底 —— `key={message.id}` 一旦重复，
+ *   reconciliation 就是未定义行为（实测：切到草稿态后 DOM 里仍残留压缩卡）。
+ *
+ * 参考 dsh `conversation-assembler.ts:223-231` 的 `prepend()`：它也是自己
+ * `filter(entry => !inputs.has(entry.event.seq))`，不靠上游保证。
  */
 export function mergeOlderPage<T extends { id?: string | undefined }>(
   older: readonly T[],

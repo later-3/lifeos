@@ -19,7 +19,7 @@ import { mergeTask } from "./task-merge.ts";
 import { resolveTaskDir } from "./tasks.ts";
 import {
   abortRetryOf, abortSession, annotationsOf, appendAnnotation, consumeAnnotations, toStoredAnnotation,
-  applyAgentDefaultModel, broadcast, compactSession, createSession, deleteSession, getSession, messagesOf, sessionImageBytesOf, pendingSessions,
+  applyAgentDefaultModel, broadcast, compactSession, createSession, deleteSession, getSession, displayMessagesOf, sessionImageBytesOf, pendingSessions,
   applyAgentDefaultThinking, cwdForSession, nameSessionFromFirstMessage, pruneSessionViewsOnce, reserveTurn, sessionExists, sessionIntegrity, turnLastOf, queueSessionInput, readSessionEntries, renameSession, runTurn, sessionCwd, sessionMeta, payloadMetaOf,
   setSessionModel, setSessionThinking, globalSnapshot, THINKING_LEVELS, markSessionViewed, projectIdOfSession,
 } from "./agent-host.ts";
@@ -576,7 +576,7 @@ app.use(async (c, next) => {
      * 桌面与 peer 路径要正文，不能被动瘦身。
      */
     const deferThinking = c.req.query("deferThinking") === "1";
-    const all = messagesOf(state, { deferThinking });
+    const all = displayMessagesOf(state, { deferThinking });
     /*
      * 压缩标记永远跟着首屏（P7-S9b，真机验收才暴露）：压缩卡的投影位置是**第一条**
      * （pi 把 compaction 放在保留段之前），而 `?tail=200` 只取最后 200 条 ——
@@ -646,7 +646,7 @@ app.use(async (c, next) => {
     const sessionId = c.req.param("sessionId");
     const state = await getSession(agent.id, sessionId, await cwdOfSession(agent, sessionId));
     if (state === undefined) { const error = problem("session_not_found", "找不到这个会话", 404); return c.json(error.body, error.status); }
-    return c.json({ items: railTicksOf(messagesOf(state, { deferThinking: true })) });
+    return c.json({ items: railTicksOf(displayMessagesOf(state, { deferThinking: true })) });
   });
   /*
    * 单段思考正文（P8 / B2）：会话详情用 `?deferThinking=1` 时不发思考正文，

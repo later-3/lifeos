@@ -13,7 +13,7 @@ import { readAgent } from "./agents.ts";
 import { bindProject, cwdOfProject } from "./projects.ts";
 import { readGlobalProject } from "./project-registry.ts";
 import { ensureAgentProjectLayer } from "./project-skeleton.ts";
-import { createSession, getSession, messagesOf, readSessionEntries, runTurn, turnLastOf } from "./agent-host.ts";
+import { createSession, getSession, displayMessagesOf, readSessionEntries, runTurn, turnLastOf } from "./agent-host.ts";
 import { isRunning } from "./session-runtime.ts";
 import { addTaskParticipant } from "./tasks.ts";
 import { resolveHome } from "./home.ts";
@@ -315,7 +315,7 @@ async function createPeerConversation(
 /** 目标会话最后一条助手回复的正文（ask 的返回值）。 */
 export function lastReply(state: Awaited<ReturnType<typeof getSession>>): string | undefined {
   if (state === undefined) return undefined;
-  const messages = messagesOf(state);
+  const messages = displayMessagesOf(state);
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const message = messages[i];
     if (message?.role !== "assistant") continue;
@@ -399,7 +399,7 @@ export type PeerSnapshot = {
  */
 function lastBlocksOf(state: Awaited<ReturnType<typeof getSession>>): Array<{ type: string; name?: string; result?: unknown }> {
   if (state === undefined) return [];
-  const messages = messagesOf(state);
+  const messages = displayMessagesOf(state);
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const message = messages[i];
     if (message?.role !== "assistant") continue;
@@ -452,7 +452,7 @@ export async function peerSnapshot(
     return { ...base, state: "missing", messages: 0, canWaitMore: false, next: "这条会话已不存在（可能被删除）。请重新发消息或换一个目标会话。" };
   }
 
-  const messages = state !== undefined ? messagesOf(state).length : 0;
+  const messages = state !== undefined ? displayMessagesOf(state).length : 0;
   const accepted = messagesBeforeSend === undefined ? undefined : messages > messagesBeforeSend;
   const { turn } = await turnLastOf(targetAgentId, sessionId).catch(() => ({ turn: null as null }));
   const reply = state !== undefined ? lastReply(state) : undefined;
