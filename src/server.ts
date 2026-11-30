@@ -145,6 +145,7 @@ const agentConfigPath = (id: string) => join(agentsRoot(), id, "projects", "work
 
 import { problem } from "./problem.ts";
 import { clearQueued, moveQueued, readQueue, removeQueued, updateQueued } from "./session-queue.ts";
+import { markNoticesRead, readNotices, unreadCountOf } from "./notices.ts";
 import { isSafeSegment } from "./safe-segment.ts";
 import { registerRoomRoutes } from "./room-routes.ts";
 
@@ -811,6 +812,30 @@ app.use(async (c, next) => {
     });
     // 202 立刻带回 turnId：调用方（前端/工具/排查工具）要用它认领这一轮（Task 0014 · L4）。
     return c.json({ accepted: true, images: images.images.length, turnId: slot.turnId }, 202);
+  });
+
+  // ── 通知中心（E2）：通知要有历史（用户 2026-11-30：「现在是通知了一会儿就消失了，没法查看历史的」）──
+
+  app.get("/api/agents/:id/notices", async (c) => {
+    const agent = await readAgent(c.req.param("id"));
+    if (agent === undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
+    const file = await readNotices(agent.id);
+    return c.json({ items: file.items, unread: unreadCountOf(file) });
+  });
+
+  /** 标已读：不传 `ids` = 全部（"全部标为已读"是同一个动作的边角）。 */
+  app.post("/api/agents/:id/notices/read", async (c) => {
+    const agent = await readAgent(c.req.param("id"));
+    if (agent === undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
+    const body = await c.req.json().catch(() => undefined) as { ids?: unknown } | undefined;
+    if (body !== undefined && body.ids !== undefined) {
+      if (!Array.isArray(body.ids) || body.ids.some((id) => typeof id !== "string")) {
+        const error = problem("invalid_request", "ids 必须是字符串数组", 400); return c.json(error.body, error.status);
+      }
+    }
+    const ids = Array.isArray(body?.ids) ? body.ids as string[] : undefined;
+    const file = await markNoticesRead(agent.id, ids);
+    return c.json({ items: file.items, unread: unreadCountOf(file) });
   });
 
   // ── 会话队列（E 阶段）：运行中发的消息在这里排队，回合结束按顺序下发 ──

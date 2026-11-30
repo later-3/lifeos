@@ -286,6 +286,17 @@ test("下发失败（装载不到会话 / 起不来）→ 那一条**放回队�
     assert.equal(after.items[0].text, "第一条", "**放回队首**（不是队尾 —— 用户没动过顺序）");
     assert.equal(after.items[1].text, "第二条");
 
+    /*
+     * E2：下发失败要**留一条通知**（"我排的那条没发出去"必须能回查，
+     * 否则用户只记得自己排过一条，而队列里那条也可能被他一并删掉）。
+     */
+    const { readNotices } = await import("../src/notices.ts");
+    const notices = await readNotices(agentId);
+    assert.equal(notices.items.length, 1, "写了一条通知");
+    assert.equal(notices.items[0]?.kind, "queue_failed", "种类是 queue_failed");
+    assert.equal(notices.items[0]?.sessionId, sessionId, "带 sessionId（可跳转）");
+    assert.match(notices.items[0]?.text ?? "", /第一条/, "正文里说清是哪一条");
+
     // 活性：把 restoreHead 摘掉，上面的"一条都不丢"必须失败
     setQueueDispatcher(async () => "sent", () => undefined);
     const sent2 = await dispatchNextAfterTurn({ agentId, sessionId, ending: "done" });
@@ -294,6 +305,73 @@ test("下发失败（装载不到会话 / 起不来）→ 那一条**放回队�
   } finally {
     setQueueDispatcher(undefined, undefined);
     await clearQueued(agentId, sessionId);
+  }
+});
+
+test("E2 通知中心闭环：回合收尾写通知（含事件）、接口可读可标已读", async () => {
+  /*
+   * 为什么这条必须走真实 runTurn 收尾：通知的产生点在 `runTurn` 里，
+   * 只测 `notices.ts` 的读写等于没测"谁在什么时候写"（那才是缺陷会出问题的地方）。
+   *
+   * 断言三段（testing 2.16 的同一条纪律）：
+   * ① 源头：落盘文件里多了一条；
+   * ② 通知带全了信息（sessionId 以便跳转，unread 计数对）；
+   * ③ 对端收到事件（notices_changed）。
+   */
+  const env = await setup();
+  const controller = new AbortController();
+  try {
+    const response = await fetch(`${env.base}/api/events?transport=sse`, { signal: controller.signal });
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    const readUntil = async (needle, ms) => {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        if (buffer.includes(needle)) return true;
+      }
+      return false;
+    };
+    assert.equal(await readUntil("event: snapshot", 5_000), true, "前置：快照");
+
+    // 制造一次失败（异常结束一定会留痕，不管用户看没看着）
+    await post(env.base, env.agentId, env.sid, { text: "会失败" });
+    await waitFor(async () => env.prompts.length === 1, "开跑");
+    env.failNextRelease();
+    env.release();
+    await waitFor(async () => {
+      const file = await (await fetch(`${env.base}/api/agents/${env.agentId}/notices`)).json();
+      return Array.isArray(file.items) && file.items.length > 0;
+    }, "通知落盘");
+
+    const listed = await (await fetch(`${env.base}/api/agents/${env.agentId}/notices`)).json();
+    const notice = listed.items[0];
+    assert.equal(notice.kind, "turn_error", "失败留的是 turn_error");
+    assert.equal(notice.sessionId, env.sid, "N-3 带 sessionId（界面才跳得动）");
+    assert.equal(notice.read, false, "新的是未读");
+    assert.equal(listed.unread, 1, "N-2 未读数是 1");
+    assert.equal(await readUntil("event: notices_changed", 5_000), true, "推送了 notices_changed（界面不轮询）");
+
+    // 标已读
+    const read = await (await fetch(`${env.base}/api/agents/${env.agentId}/notices/read`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ids: [notice.id] }),
+    })).json();
+    assert.equal(read.unread, 0, "标完归零");
+    assert.equal(read.items.length, 1, "N-4 标已读不删历史（中心仍在）");
+
+    // 失败路径：非法 ids
+    const bad = await fetch(`${env.base}/api/agents/${env.agentId}/notices/read`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ids: "not-an-array" }),
+    });
+    assert.equal(bad.status, 400);
+    const noAgent = await fetch(`${env.base}/api/agents/nobody/notices`);
+    assert.equal(noAgent.status, 404);
+  } finally {
+    controller.abort();
+    env.server.close();
   }
 });
 

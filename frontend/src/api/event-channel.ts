@@ -236,4 +236,6 @@ export const CHANNEL_EVENT_NAMES = [
    * 而 WS 路径正常，缺陷只在排障/只读脚本那条路上出现（最难被发现的一种）。
    */
   "queue_changed",
+  /** 通知中心变化（E2）：整体快照 + 未读数。与 `queue_changed` 同一条纪律。 */
+  "notices_changed",
 ] as const;

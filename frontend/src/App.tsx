@@ -74,6 +74,8 @@ import { fetchJsonWithTimeout, failureLogOf, failureTextOf, withTimeout, type Lo
 import { createEventChannel } from "./api/event-channel";
 import { withThinkingSlot } from "./api/thinking-queue";
 import { QueuePanel } from "./views/queue-panel";
+import { NoticesPanel } from "./views/notices-panel";
+import { applyNotices, emptyNoticeState, markAllRead as markAllNoticesRead, markOneRead, unreadOf, type Notice, type NoticeState } from "./api/notice-state";
 import { applyCompactionEvent, compactionLabelOf, IDLE_COMPACTION, reasonTextOf, type CompactionState } from "./api/compaction-state";
 import { TurnInspector } from "./views/SessionHistory";
 import { PeerPanel, type PeerTarget } from "./views/PeerPanel";
@@ -872,6 +874,15 @@ export default function App() {
    * （`mobileNav` / `mobileNavLevel` 已由 `useOverlays` 提供，见上方解构——Task 0017 · P5。）
    */
   const [mobileActionsOpen, setMobileActionsOpen] = useState(false);
+  /**
+   * 通知中心（E2）：铃铛 + 抽屉。
+   *
+   * 为什么要有它：toast 是纯瞬时的（2.6s / 8s 后从数组里删掉），用户没盯着屏幕的那一刻
+   * 发生了什么，之后就再也查不回来（用户 2026-11-30：「现在是通知了一会儿就消失了，没法查看历史的」）。
+   * 这里是**可查的历史**，toast 保留为"此刻的反馈"，两者并存。
+   */
+  const [notices, setNotices] = useState<NoticeState>(emptyNoticeState);
+  const [noticesOpen, setNoticesOpen] = useState(false);
   /** 切会话/换 Agent 时收起：动作层里全是"当前上下文"的动作，留着会指向旧会话。 */
   useEffect(() => { setMobileActionsOpen(false); }, [sessionId, agent?.id]);
   const mobileHistoryPushed = useRef(false);
@@ -2432,6 +2443,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     setResolving(true);
     setAgent(a);
     ctx.current = { agentId: a.id };
+    // 通知中心（E2）：切助手就取一次（落盘的，不能只靠事件）
+    void loadNotices(a.id);
     current.current = undefined;
     activeTurnIdRef.current = null;
     busySessionRef.current = undefined;
@@ -2929,6 +2942,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         // 排队区只认服务端那一份（E 阶段）：整体替换，删/改/调序/自动下发都会推一条
         setRunFacts((previous) => applyQueueSnapshot(previous, action.sessionId, action.items as QueueItem[]));
         return;
+      case "notices-changed":
+        // 通知中心（E2）：整体快照 + 未读数（服务端是唯一事实源，与队列同一条纪律）
+        setNotices((previous) => applyNotices(previous, action.agentId, action.items as Notice[], action.unread));
+        return;
       case "agents-changed":
         void onAgentsChanged();
         return;
@@ -3062,6 +3079,46 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   }
 
   /** 从完成提示切过去：切 Agent（如需）→ 项目 → 会话。 */
+  /**
+   * 取一次通知中心（E2）。
+   *
+   * 与队列同一个理由：通知是**落盘**的，而事件只在变化时推 —— 刷新页面后没人会推，
+   * 只订阅事件的界面会永远显示"没有通知"。
+   */
+  async function loadNotices(aid: string): Promise<void> {
+    const result = await fetchJsonWithTimeout<{ items?: Notice[]; unread?: number }>(
+      `/api/agents/${encodeURIComponent(aid)}/notices`,
+      QUEUE_LOAD_TIMEOUT_MS,
+      "notices",
+    );
+    if (!result.ok) return;   // 通知取不到不影响主内容（它只是历史）
+    setNotices((previous) => applyNotices(
+      previous, aid,
+      Array.isArray(result.value.items) ? result.value.items : [],
+      typeof result.value.unread === "number" ? result.value.unread : 0,
+    ));
+  }
+
+  /** 点一条通知：跳过去并标它已读（服务端随后推校准）。 */
+  async function openNotice(notice: Notice): Promise<void> {
+    const aid = agent?.id;
+    if (aid !== undefined) {
+      setNotices((previous) => markOneRead(previous, aid, notice.id));
+      void fetch(`/api/agents/${encodeURIComponent(aid)}/notices/read`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ids: [notice.id] }),
+      }).catch(() => undefined);
+    }
+    setNoticesOpen(false);
+    if (notice.sessionId !== undefined) await openFromNotice(aid ?? "", notice.sessionId);
+  }
+
+  async function markAllNotices(): Promise<void> {
+    const aid = agent?.id;
+    if (aid === undefined) return;
+    setNotices((previous) => markAllNoticesRead(previous, aid));
+    void fetch(`/api/agents/${encodeURIComponent(aid)}/notices/read`, { method: "POST" }).catch(() => undefined);
+  }
+
   async function openFromNotice(agentId: string, sessionId: string): Promise<void> {
     const target = agents.find((item) => item.id === agentId);
     if (target === undefined) return;
@@ -4639,6 +4696,20 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     <div className="relative flex bg-surface text-ink-900" style={{ height: "var(--app-height, 100dvh)" }}>
       {!isMobile && <NavRail groups={railGroups} bottom={railBottom} />}
 
+      {/*
+        通知中心抽屉（E2）：浮在最上层（`layer-popover`），不进任何列的布局。
+        与 toast 并存：toast 说"刚刚发生了什么"，抽屉回答"之前发生过什么"。
+      */}
+      {noticesOpen && agent !== undefined && (
+        <NoticesPanel
+          items={notices.byAgent[agent.id] ?? EMPTY_NOTICES}
+          now={Date.now()}
+          onJump={(notice) => void openNotice(notice)}
+          onMarkAllRead={() => void markAllNotices()}
+          onClose={() => setNoticesOpen(false)}
+        />
+      )}
+
       {/* 左三列：宽窗口并列；窄窗口改浮层抽屉（聊天保底不被压破） */}
       {!isMobile && !box.overlayLeft && leftColumns}
 
@@ -4757,6 +4828,30 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           {/* 快捷显示设置（老位置）：桌面显示、手机隐藏（手机去设置页）。
               className 里用 `hidden sm:inline-flex` 会让 IconButton 自带的 inline-flex 失效，
               所以外面套一层条件渲染的容器 —— 与页面里其它"手机不渲染"的写法一致。 */}
+          {/*
+            通知中心（E2）：铃铛 + 未读角标。**桌面与手机都放**——
+            手机上它比"完整历史"更常被需要（后台会话的结果只能从这里回查）。
+          */}
+          <span className="relative shrink-0">
+            <IconButton label={unreadOf(notices, agent?.id) > 0 ? `通知（${unreadOf(notices, agent?.id)} 条未读）` : "通知"}
+              size="lg" active={noticesOpen}
+              onClick={() => { setNoticesOpen((open) => !open); if (!noticesOpen && agent !== undefined) void loadNotices(agent.id); }}>
+              <AppIcon name="bell" size={16} />
+            </IconButton>
+            {unreadOf(notices, agent?.id) > 0 && (
+              /*
+               * 角标：与列表行同一套语义色（`success-soft`/`success`，frontend 2.14）。
+               * 数字上限显示 9+：角标是"有没有"的信号，精确数字在抽屉里。
+               */
+              // 尺寸走内联 style：角标是"有没有新通知"的信号，14px 是它的可读下限
+              // （tokens 里没有这么小的档，硬套一个更大的 token 会让角标盖住铃铛）。
+              <span data-testid="notices-badge" aria-hidden="true"
+                className="pointer-events-none absolute -right-0.5 -top-0.5 rounded-full bg-success px-1 text-center text-white"
+                style={{ minWidth: 14, height: 14, fontSize: 10, lineHeight: "14px" }}>
+                {unreadOf(notices, agent?.id) > 9 ? "9+" : unreadOf(notices, agent?.id)}
+              </span>
+            )}
+          </span>
           {!isMobile && (
             <DisplayPrefsPanel prefs={prefs} viewport={viewportWidth} onChange={setPrefs}
               open={displayPrefsOpen} onOpenChange={setDisplayPrefsOpen} />
@@ -5807,6 +5902,8 @@ import type { QueueItem } from "./api/run-facts";
  * 每次渲染新建 `[]` 会让订阅它的子组件缓存与 memo 全部失效。
  */
 const EMPTY_QUEUE: QueueItem[] = [];
+/** 空通知列表的稳定引用（同 `EMPTY_QUEUE` 的理由）。 */
+const EMPTY_NOTICES: Notice[] = [];
 import { routeEvent, type RouteAction, type RouteEvent, type RouteFocus } from "./api/event-router";
 import { deriveStatus, projectKey, type StatusFacts } from "./api/status-map";
 import { nextSlotEntry, reconcileRunningSlots, slotOfActivity, staleRunningSlots, type SlotEntry } from "./api/session-slots";

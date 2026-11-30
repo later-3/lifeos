@@ -18,6 +18,7 @@
 //    所以这里只做**决策 + 调注入的下发器**，agent-host 注入实现（与 peer-wakeup 同一手法）。
 import { log } from "./logging.ts";
 import { readQueue, restoreHead, shiftQueued } from "./session-queue.ts";
+import { appendNotice } from "./notices.ts";
 import type { QueueOrigin } from "./session-queue.ts";
 
 /** 一回合怎么结束的。 */
@@ -86,6 +87,13 @@ export async function dispatchNextAfterTurn(input: {
         agentId, sessionId, details: { itemId: head.id, from: head.from },
       });
       notifyImpl?.({ agentId, sessionId, text: head.text, from: head.from });
+      // 通知中心（E2）：排队的那条发不出去，是必须能回查的事（否则用户只记得"我排过一条"）。
+      // **await**：`appendNotice` 自己永不抛（内部 catch），而"写完再返回"让调用方与测试
+      // 都能确定读到它 —— fire-and-forget 会让紧接着的读取看不到这条。
+      await appendNotice(agentId, {
+        kind: "queue_failed", sessionId,
+        text: `排队的一条消息没发出去（已放回队列）：${head.text.slice(0, 60)}`,
+      });
       return 0;
     }
     void log.info("queue", "dispatchNextAfterTurn", "队列消息已下发", {
@@ -97,6 +105,10 @@ export async function dispatchNextAfterTurn(input: {
     await restoreHead(agentId, sessionId, head).catch(() => undefined);
     void log.error("queue", "dispatchNextAfterTurn", "下发抛错（已放回队首，不影响收尾）", {
       agentId, sessionId, details: { itemId: head.id, message: error instanceof Error ? error.message : String(error) },
+    });
+    await appendNotice(agentId, {
+      kind: "queue_failed", sessionId,
+      text: `排队的一条消息没发出去（已放回队列）：${head.text.slice(0, 60)}`,
     });
     notifyImpl?.({ agentId, sessionId, text: head.text, from: head.from });
     return 0;

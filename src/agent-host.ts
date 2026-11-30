@@ -33,6 +33,7 @@ import { sessionViewsOf, sessionViewsReady, type TurnOutcome } from "./session-v
 import { setWakeSender, wakeInitiator } from "./peer-wakeup.ts";
 import { dispatchNextAfterTurn, setQueueDispatcher } from "./queue-dispatch.ts";
 import { clearQueued, enqueue, setQueueChangeListener } from "./session-queue.ts";
+import { appendNotice, readNotices, setNoticeChangeListener, unreadCountOf } from "./notices.ts";
 import { titleFromFirstMessage } from "./session-title.ts";
 import {
   lastOriginOf, parseOrigin, speakerSection, TURN_ORIGIN_ENTRY, USER_ORIGIN, type TurnOrigin,
@@ -1219,6 +1220,23 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     } else {
       publish(agentId, { sessionId, projectId: projectIdForLog, type: "done", turnId, aborted });
     }
+    /*
+     * 通知中心（E2）：用户**不在看这个会话**时留一条可查的历史。
+     *
+     * 为什么判 `onSession` 而不是"一律写"：用户正看着这个会话时 toast 与界面本身已经告诉他了，
+     * 再往中心里塞一条就是重复（而且他下次打开抽屉会看到一堆"我当时就看见了"的记录）。
+     * 判据与"发不发未读"共用一个 `onSession` —— 同一个问题只有一个答案。
+     */
+    if (!onSession) {
+      void appendNotice(agentId, {
+        kind: failedKind !== undefined ? "turn_error" : "peer_done",
+        sessionId,
+        ...(projectIdForLog !== undefined ? { projectId: projectIdForLog } : {}),
+        text: failedKind !== undefined
+          ? `这个会话的一轮失败了（${failedDetail ?? failedKind}）`
+          : "这个会话的一轮已完成",
+      });
+    }
   } catch (error) {
     abortRequested.delete(requestKey);
     const message = error instanceof Error ? error.message : String(error);
@@ -1243,6 +1261,12 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
       lastActivityAt: new Date().toISOString(),
     });
     publish(agentId, { sessionId, projectId: projectIdForLog, type: "error", message, kind, turnId });
+    // 通知中心（E2）：异常一律留痕（哪怕用户正看着 —— 失败原因常常要回头再查一次）
+    void appendNotice(agentId, {
+      kind: "turn_error", sessionId,
+      ...(projectIdForLog !== undefined ? { projectId: projectIdForLog } : {}),
+      text: `这个会话的一轮失败了（${message.slice(0, 120)}）`,
+    });
   } finally {
     unsubscribe();
     clearRunning(agentId, sessionId);
@@ -2351,6 +2375,23 @@ setQueueChangeListener((queue) => {
       })),
     });
   })();
+});
+
+/*
+ * 通知中心变更 → 事件（E2）：写入口只有 `notices.ts` 一处，事件也从那里发，
+ * 三个产生源（回合完成 / 回合失败 / 队列下发失败）自动都有。
+ */
+setNoticeChangeListener((agentId, file) => {
+  publish(agentId, {
+    type: "notices_changed",
+    agentId,
+    items: file.items.map((item) => ({
+      id: item.id, at: item.at, kind: item.kind, text: item.text, read: item.read,
+      ...(item.sessionId !== undefined ? { sessionId: item.sessionId } : {}),
+      ...(item.projectId !== undefined ? { projectId: item.projectId } : {}),
+    })),
+    unread: unreadCountOf(file),
+  });
 });
 
 setWakeSender(async ({ agentId, sessionId, text }) => {
