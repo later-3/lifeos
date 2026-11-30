@@ -79,15 +79,32 @@ test("聊天区：有会话但消息没到 = 加载中（不是空会话）", ()
   assert.equal(chatSurfaceOf({ ...idle, sessionId: "s1", selectedProjectId: "workspace", messagesLoading: true }), "loading");
 });
 
-test("聊天区：**导航中**没内容 = blank —— 不画骨架、也不写任何结论（P5）", () => {
+test("聊天区：**导航中还在等** = blank —— 不画骨架、也不写任何结论（P5）", () => {
   const nav = { ...idle, mode: "navigate" };
   assert.equal(chatSurfaceOf({ ...nav, sessionId: "s1", selectedProjectId: "workspace", messagesLoading: true }), "blank");
   assert.equal(chatSurfaceOf({ ...nav, resolving: true }), "blank", "解析中也不写「先选择项目」");
-  assert.equal(chatSurfaceOf(nav), "blank", "连真空态都不写（还没确定）");
   // 有消息仍然优先：导航中一次失败/慢刷新不该把已经渲染出来的对话换成空白或错误页
   assert.equal(chatSurfaceOf({ ...nav, messageCount: 3 }), "content");
   // 失败优先于 blank：用户要知道"取不到"，而不是看一片空白
   assert.equal(chatSurfaceOf({ ...nav, loadFailure: { kind: "timeout" } }), "error");
+});
+
+test("聊天区：导航中**已确定**的空态必须写出来（blank 只替代骨架，不替代结论）", () => {
+  /*
+   * 2026-12-01 自检修正：第一版把 `navigate` 一律判成 blank，于是"项目里没有会话"
+   * 永远不显示「发一条消息开始对话」—— 用户看到一片空白且没有下一步。
+   * `ui-contract` 的「空会话态有『直接发送即建会话』的提示」当场变红。
+   *
+   * 判据：`blank` 只覆盖"还在等"（resolving / messagesLoading）；空态是**结论**，必须说。
+   */
+  const nav = { ...idle, mode: "navigate" };
+  assert.equal(chatSurfaceOf({ ...nav }), "empty-project", "没有项目 = 先选择项目（这是事实，不是等待）");
+  assert.equal(chatSurfaceOf({ ...nav, selectedProjectId: "workspace" }), "empty-session", "项目里没有会话 = 草稿提示");
+  assert.equal(
+    chatSurfaceOf({ ...nav, sessionId: "s1", selectedProjectId: "workspace", messagesLoading: false }),
+    "empty-message",
+    "会话确实为空 = 发一条消息开始对话",
+  );
 });
 
 test("聊天区：消息已到 = 内容（即使首屏恢复尚未收尾，内容优先——避免后退到骨架）", () => {

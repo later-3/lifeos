@@ -127,7 +127,18 @@ export function chatSurfaceOf(input: {
    * 为什么不写结论：`resolving` / `messagesLoading` 期间"有没有会话"还没定，
    * 写「先选择项目」「发一条消息开始对话」都是会在 200ms 后被推翻的断言（规范 2.32）。
    */
-  if (input.mode === "navigate") return "blank";
+  /*
+   * `blank` **只替代骨架，不替代空态**（2026-12-01 自检修正）。
+   *
+   * 第一版写成"navigate 一律 blank"，于是确定性空态（用户点了「新建会话」、项目里没有会话）
+   * 永远不显示「发一条消息开始对话」—— 用户看到的是**一片空白，且没有任何下一步**。
+   * `ui-contract` 的「空会话态有『直接发送即建会话』的提示」当场变红，截图基线也漂了。
+   *
+   * 正确的语义：`blank` 是"**还在等**，且这次等待不值得画骨架"；一旦判断出"确实没有"，
+   * 那是**结论**，必须说出来（规范 2.32「未就绪不写结论」的另一半：**已就绪必须写**）。
+   */
+  const waiting = input.resolving || (input.sessionId !== undefined && input.messagesLoading);
+  if (input.mode === "navigate" && waiting) return "blank";
   if (input.resolving) return "loading";
   if (input.sessionId !== undefined) return input.messagesLoading ? "loading" : "empty-message";
   if (input.selectedProjectId === undefined) return "empty-project";
