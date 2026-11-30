@@ -30,6 +30,11 @@ import { readGlobalProject } from "./project-registry.ts";
 import { resolveHome } from "./home.ts";
 import { readProfile } from "./profile.ts";
 import { log } from "./logging.ts";
+import { isSafeSegment } from "./safe-segment.ts";
+
+// 判据搬到了 safe-segment.ts（它不该经 room.ts 把 agent-host 拖进加载链）。
+// 这里 re-export：既有调用方与测试的 import 路径不变。
+export { isSafeSegment };
 
 /**
  * 房间目录所在层：共享 project（`<home>/projects/<projectId>/rooms/`）。workspace 同一套。
@@ -42,27 +47,6 @@ const roomDir = (projectId: string, roomId: string): string => join(roomsRoot(pr
 const roomFile = (projectId: string, roomId: string): string => join(roomDir(projectId, roomId), "room.json");
 
 /* ────────────────────────── 路径边界 ────────────────────────── */
-
-/**
- * 路径片段的白名单：只认"一个正常的目录名"。
- *
- * 为什么必须有这一条（`api.md` 2.5 与 `fs.ts` 是同一个判据来源）：`projectId` / `roomId` 都是
- * **模型参数**，而它们直接进 `join()`。没有这道判据时，`projectId = "../../outside/manifest"`
- * 能让建房把 `rooms/<id>/`（room.json + AGENTS.md + log.md）**建到家目录之外**
- * （reviewer 0005 · P7-a 实测，我也独立复现过）。
- *
- * 为什么不用"能读到 project.json"当合法性判据：`../../x/manifest` 恰好也能读到 ——
- * 那是"路径恰好指向一个存在的目录"，不是"这个 id 合法"。
- *
- * 为什么带点号但仍挡 `..`：历史目录名里可能有 `.`（如 `0019-probe-repo`），
- * 但 `..` 是唯一能让 join 跑出父目录的片段 —— 单独挡它。
- */
-const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-
-/** 这个片段能不能安全地当一级目录名（不含 `/`、不含 `..`、不以点开头）。 */
-export function isSafeSegment(value: string): boolean {
-  return SAFE_SEGMENT.test(value) && !value.includes("..") && !value.startsWith(".");
-}
 
 /**
  * 把 `projectId` / `roomId` 校成安全片段。

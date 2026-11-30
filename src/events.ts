@@ -40,7 +40,25 @@ export type AgentEventPayload =
    * 依据：实测最重会话一次回合 448 次工具调用 / 804 个内容块，逐条推必成风暴；
    * 而"运行了多少秒"由前端本地 1s 计时器负责，不需要服务端每秒发。
    */
-  | { sessionId: string; projectId?: string | undefined; type: "row"; patch: RowPatch };
+  | { sessionId: string; projectId?: string | undefined; type: "row"; patch: RowPatch }
+  /**
+   * 会话的排队区变了（E 阶段）。
+   *
+   * **整体快照，不是增量**：队列就几条，增量协议要额外维护版本号与丢失重放；
+   * Pi 自己的 `queue_update` 也是整体快照（`agent-session.js:716`）—— 同一形态。
+   *
+   * 谁发：队列的四处写入口（入队/改/删/调序/下发）都经由 `session-queue.ts`，
+   * 由调用方（HTTP 路由 / agent-host）发一条；它带 `agentId`，所以是**回合级**（全连接可见）。
+   */
+  | { sessionId: string; projectId?: string | undefined; type: "queue_changed"; items: QueueItemPayload[] };
+
+/** 排队项在事件里的形状（与 `state/queued/*.json` 的 `items[]` 同一形状，前端直接渲染）。 */
+export type QueueItemPayload = {
+  id: string;
+  text: string;
+  from: { kind: "user" } | { kind: "agent"; agentId: string; name?: string; initiatorSessionId?: string; callId?: string };
+  createdAt: string;
+};
 
 /**
  * 行补丁允许携带的字段（任务 0005）：**只有这些**，且都对应 `SessionRow` 里的同名位置。
@@ -74,7 +92,7 @@ export type RowPatch = {
 export type AgentEvent = AgentEventPayload & { seq: number; agentId?: string };
 
 /** 回合级事件类型：发给所有连接，不做焦点过滤。 */
-const TURN_LEVEL = new Set(["turn", "done", "error", "agents_changed", "row", "review_open"]);
+const TURN_LEVEL = new Set(["turn", "done", "error", "agents_changed", "row", "review_open", "queue_changed"]);
 export const isDetailEvent = (type: string): boolean => !TURN_LEVEL.has(type);
 
 /**

@@ -73,6 +73,7 @@ import { originsOf, type ThinkingOrigin } from "./api/thinking-origin";
 import { fetchJsonWithTimeout, failureLogOf, failureTextOf, withTimeout, type LoadFailure, type LoadResult } from "./api/fetch-timeout";
 import { createEventChannel } from "./api/event-channel";
 import { withThinkingSlot } from "./api/thinking-queue";
+import { QueuePanel } from "./views/queue-panel";
 import { applyCompactionEvent, compactionLabelOf, IDLE_COMPACTION, reasonTextOf, type CompactionState } from "./api/compaction-state";
 import { TurnInspector } from "./views/SessionHistory";
 import { PeerPanel, type PeerTarget } from "./views/PeerPanel";
@@ -1654,6 +1655,8 @@ export default function App() {
 const SESSION_LOAD_TIMEOUT_MS = 15_000;
 /** 列表聚合（`/groups`）：单个响应更大（全部项目的会话摘要），但仍远小于会话详情，取同一档。 */
 const GROUPS_LOAD_TIMEOUT_MS = 15_000;
+/** 排队区：与它同类（读路径 10s 档，frontend 2.33）。 */
+const QUEUE_LOAD_TIMEOUT_MS = 10_000;
 /** 对账端点与思考正文：小响应、非关键路径，10s 足够且更快给出出口。 */
 const RECONCILE_TIMEOUT_MS = 10_000;
 const THINKING_LOAD_TIMEOUT_MS = 10_000;
@@ -2372,6 +2375,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     }
     // 刻度列表（Task 0020）：整会话一份，与会话详情并行取；失败只是竖条不出现，不阻塞会话
     if (current.current === sid) void loadRailTicks(a.id, sid);
+    /*
+     * 排队区（E 阶段）：**打开会话就要取一次**，不能只靠 `queue_changed`。
+     * 队列是落盘的（E-3 刷新后仍在），而事件只在"变化时"推 —— 刷新页面后没人会推，
+     * 只订阅事件的界面会永远显示空队列。
+     */
+    if (current.current === sid) void loadQueue(a.id, sid);
     // 切回来时这一轮可能还在跑：必须恢复生成态，否则下一条会被当成"新回合"（C120）
     if (current.current === sid && data?.meta?.running === true) {
       busyRef.current = true;
@@ -2916,6 +2925,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       case "row":
         applyRowPatch(action.agentId, action.sessionId, action.patch as RowPatchPayload, action.projectId);
         return;
+      case "queue-changed":
+        // 排队区只认服务端那一份（E 阶段）：整体替换，删/改/调序/自动下发都会推一条
+        setRunFacts((previous) => applyQueueSnapshot(previous, action.sessionId, action.items as QueueItem[]));
+        return;
       case "agents-changed":
         void onAgentsChanged();
         return;
@@ -3302,6 +3315,23 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     }
   }
 
+  /**
+   * 取一次排队区（E 阶段）。
+   *
+   * 失败**静默**（只是队列区不显示）—— 队列不是主内容，一个取不到它不该弹错误。
+   * 但要走带闸的 `fetchJsonWithTimeout`（frontend 2.33）：没有闸的读请求会永久等待。
+   */
+  async function loadQueue(aid: string, sid: string): Promise<void> {
+    const result = await fetchJsonWithTimeout<{ items?: QueueItem[] }>(
+      `/api/agents/${encodeURIComponent(aid)}/sessions/${encodeURIComponent(sid)}/queue`,
+      QUEUE_LOAD_TIMEOUT_MS,
+      "queue",
+    );
+    if (!result.ok) return;
+    if (current.current !== sid) return;   // 切走了：不把旧会话的队列填进新会话（C120 同款守卫）
+    setRunFacts((previous) => applyQueueSnapshot(previous, sid, Array.isArray(result.value.items) ? result.value.items : []));
+  }
+
   async function commitRename(session: SessionItem, value: string) {
     setRenaming(undefined);
     const trimmed = value.trim();
@@ -3316,6 +3346,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     if (agent === undefined) return;
     const response = await fetch(`/api/agents/${agent.id}/sessions/${session.sessionId}`, { method: "DELETE" });
     if (!response.ok) return;
+    // 会话没了，它的排队区也不该留着（服务端已随删除清掉；这里清本地那份）
+    setRunFacts((previous) => applyQueueSnapshot(previous, session.sessionId, []));
     // 会话没了，它那份未发送的图片草稿也失去归属：不清理就会在长开标签里永久占着 base64（单张上限 10MB）
     setAttachmentMap((map) => {
       if (map[session.sessionId] === undefined) return map;
@@ -3410,21 +3442,31 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       }
     }
     if (busyRef.current) {
-      // 生成中投入输入 = Pi 原生 steer（插进当前思考）；空闲被后端 409（决策 b）→ 改发新回合
+      /*
+       * 运行中发消息 → **进排队**（E 阶段：我们自己的队列，不是 Pi 的 steer）。
+       *
+       * 用户的动作只有两个：发消息（运行中就排队）、打断（Esc）。没有"插话"这个概念。
+       * 队列由服务端持有（`state/queued/`），这里只发一条请求，界面等 `queue_changed` 回来才更新 ——
+       * 前端自己往数组里 push 会与服务端那份漂移（刷新就露馅）。
+       *
+       * 空闲时被后端判 409 `session_idle`（时间差，这一轮刚好结束）→ 改发普通新回合，
+       * 不吞掉用户这条输入。
+       */
       const response = await fetch(`/api/agents/${agent.id}/sessions/${sid}/messages`, {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, behavior: "steer" }),
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, behavior: "followUp" }),
       }).catch(() => undefined);
       if (response?.status === 409 && (await response.json().catch(() => ({ }) as { error?: { code?: string } })).error?.code === "session_idle") {
-        toast("会话已空闲：改为新回合发送", "success");     // 决策 b 的透明化：一次提示，随后走普通发送
-        // 落入下方普通发送分支（busyRef 会被重置）
+        // 刚好空闲了：落到下方普通发送（不提示"改为新回合"——用户没做错任何事）
         busyRef.current = false; busySessionRef.current = undefined; setBusy(false);
       } else if (response?.ok === true) {
         setInput("");
-        busySessionRef.current = sid;
-        setMessages((list) => [...list, { role: "user", text, blocks: userBlocks(text, pending) }]);
         if (pending.length > 0) { setAttachments([]); attachmentsRef.current = { key: draftKey, images: [] }; }
-        toast("已插话（steer，不影响当前轮继续）");
-        if (sid !== undefined) setRunFacts((f) => queueAdd(f, sid, { behavior: "steer", text }));
+        /*
+         * 不往 messages 里塞这条 user 消息：它还没发出去（在队列里）。
+         * 真发出去时服务端会跑一轮并落盘，消息列表按服务端事实渲染
+         * （否则用户会看到"我说了两遍"：队列里一条 + 消息流里一条）。
+         */
+        toast("已排队：本轮结束后自动发送");
         return;
       }
     }
@@ -3658,8 +3700,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 而不是"这一轮整个不要了"。没在重试时才退回整套打断语义。
    */
   async function stop() {
-    if (sessionId !== undefined) setRunFacts((f) => queueClear(f, sessionId));
-
+    /*
+     * **不清队列**：打断（用户 2026-11-30）"不自动下发队列消息，需要手动触发"——
+     * 队列还在，用户点「继续发送」才发。这里本地清掉会让队列凭空消失（服务端那份还在）。
+     */
     if (agent === undefined || sessionId === undefined) return;
     if (retry !== undefined) {
       const retryResponse = await fetch(`/api/agents/${agent.id}/sessions/${sessionId}/retry/abort`, { method: "POST" }).catch(() => undefined);
@@ -5262,16 +5306,19 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 </IconButton>
               </div>
             )}
-            {/* 排队区（P2·2.2）：本期仅可见（显示≠功能）；回合收尾/打断自动清 */}
-            {sessionId !== undefined && (runFacts.queue[sessionId] ?? []).length > 0 && (
-              <div data-testid="run-queue" className="mb-1 space-y-1">
-                {(runFacts.queue[sessionId] ?? []).map((item, i) => (
-                  <div key={i} className="inline-flex items-center gap-2 rounded bg-surface px-2 py-1 text-micro text-ink-500 ring-1 ring-line">
-                    <span>{item.behavior === "steer" ? "已插话（steer · 随本轮处理）" : "已排队（followUp · 下一轮发送）"}</span>
-                    <span className="max-w-40 truncate">{item.text}</span>
-                  </div>
-                ))}
-              </div>
+            {/*
+              排队区（E 阶段）：**服务端是唯一事实源** —— 内容来自 `queue_changed` 事件，
+              四个动作与「继续发送」都发请求后等服务端推回来，不在本地改（api 2.7）。
+            */}
+            {sessionId !== undefined && agent !== undefined && (runFacts.queue[sessionId] ?? []).length > 0 && (
+              <QueuePanel
+                agentId={agent.id}
+                sessionId={sessionId}
+                items={runFacts.queue[sessionId] ?? EMPTY_QUEUE}
+                running={isRunning(runFacts, sessionId)}
+                onError={(message) => toast(message, "error")}
+                onDone={(message) => toast(message, "success")}
+              />
             )}
             <div data-testid="composer"
               onDragOver={(event) => { if (event.dataTransfer.types.includes("Files")) { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; } }}
@@ -5752,7 +5799,14 @@ function IconArrowUpIcon() {
   );
 }
 import { logger } from "./api/logger";
-import { emptyRunFacts, markViewed, applyRunEvent, applyRunningFacts, applySnapshotFacts, queueAdd, queueClear, rememberMeta, settleStopped, startedAtOf } from "./api/run-facts";
+import { emptyRunFacts, isRunning, markViewed, applyQueueSnapshot, applyRunEvent, applyRunningFacts, applySnapshotFacts, rememberMeta, settleStopped, startedAtOf } from "./api/run-facts";
+import type { QueueItem } from "./api/run-facts";
+
+/**
+ * 空队列的**稳定引用**（specs/code/frontend/code.md 2.31 的同一条纪律）：
+ * 每次渲染新建 `[]` 会让订阅它的子组件缓存与 memo 全部失效。
+ */
+const EMPTY_QUEUE: QueueItem[] = [];
 import { routeEvent, type RouteAction, type RouteEvent, type RouteFocus } from "./api/event-router";
 import { deriveStatus, projectKey, type StatusFacts } from "./api/status-map";
 import { nextSlotEntry, reconcileRunningSlots, slotOfActivity, staleRunningSlots, type SlotEntry } from "./api/session-slots";

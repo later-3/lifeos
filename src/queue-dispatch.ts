@@ -1,0 +1,104 @@
+// 队列下发器（E-4）：回合收尾时决定"要不要把队列里的下一条发出去"。
+//
+// ## 三种结局（用户 2026-11-30 拍板）
+//
+// | 上一轮怎么结束 | 队列怎么办 |
+// |---|---|
+// | 正常完成（未打断、未报错） | **自动**按顺序发下一条 |
+// | 手动打断（aborted） | 不发，保留 |
+// | 异常结束（failedKind / catch） | 不发，保留，并写通知 |
+//
+// 「中断之后如果有队列不立马发送，需要用户再次点击发送」——所以打断/异常都不自动发。
+//
+// ## 为什么单独成模块
+//
+// ① 它要被 `runTurn` 的两处收尾（成功分支 / catch 分支）调用，写在里面会重复两份；
+// ② 它要调 `runTurn`（递归下发下一条），而 `runTurn` 在 agent-host 里 —— 直接写在
+//    agent-host 里会让"下发"这段逻辑与"跑一轮"缠在一起，无法单独测。
+//    所以这里只做**决策 + 调注入的下发器**，agent-host 注入实现（与 peer-wakeup 同一手法）。
+import { log } from "./logging.ts";
+import { readQueue, restoreHead, shiftQueued } from "./session-queue.ts";
+import type { QueueOrigin } from "./session-queue.ts";
+
+/** 一回合怎么结束的。 */
+export type TurnEnding = "done" | "aborted" | "error";
+
+/**
+ * 下发实现（由 agent-host 注入）。
+ *
+ * 返回 `"sent"` 表示这一条真的开始跑了；`"failed"` 表示下发失败（队列已弹出，不塞回去）。
+ */
+export type DispatchImpl = (input: { agentId: string; sessionId: string; text: string; from: QueueOrigin }) => Promise<"sent" | "failed">;
+
+let dispatchImpl: DispatchImpl | undefined;
+/** 失败通知的实现（由 agent-host 注入；缺失时只记日志）。 */
+let notifyImpl: ((input: { agentId: string; sessionId: string; text: string; from: QueueOrigin }) => void) | undefined;
+
+export function setQueueDispatcher(fn: DispatchImpl | undefined, notify?: (input: { agentId: string; sessionId: string; text: string; from: QueueOrigin }) => void): void {
+  dispatchImpl = fn;
+  notifyImpl = notify;
+}
+
+/**
+ * 回合结束后的下发决策。
+ *
+ * **永不抛**：下发失败不能影响这一轮的收尾（事件、未读、running 清理都在它后面）。
+ *
+ * @returns 真的发出去了几条（0 或 1）
+ */
+export async function dispatchNextAfterTurn(input: {
+  agentId: string;
+  sessionId: string;
+  ending: TurnEnding;
+}): Promise<0 | 1> {
+  const { agentId, sessionId, ending } = input;
+  if (ending !== "done") {
+    /*
+     * 打断 / 异常：**不发**。
+     *
+     * 打断是用户的主动决定（"停下来看看"）；异常时在"已经出错"的基础上继续跑下一条，
+     * 只会把错误放大。两种情况都把队列留着，让用户决定继续还是清空。
+     */
+    const queue = await readQueue(agentId, sessionId).catch(() => undefined);
+    if (queue !== undefined && queue.items.length > 0) {
+      void log.info("queue", "dispatchNextAfterTurn", `回合${ending === "aborted" ? "被打断" : "异常结束"}，队列保留不自动发`, {
+        agentId, sessionId, details: { remaining: queue.items.length, ending },
+      });
+    }
+    return 0;
+  }
+
+  const head = await shiftQueued(agentId, sessionId).catch(() => undefined);
+  if (head === undefined) return 0;
+  if (dispatchImpl === undefined) {
+    void log.warn("queue", "dispatchNextAfterTurn", "没有注入下发实现（离线/测试环境）", { agentId, sessionId });
+    return 0;
+  }
+  try {
+    const outcome = await dispatchImpl({ agentId, sessionId, text: head.text, from: head.from });
+    if (outcome === "failed") {
+      /*
+       * 下发失败 → **放回队首**（不是队尾：它本来就该是下一条，用户没动过顺序）。
+       * 不做这一步，这一条就凭空消失了 —— 用户只看到"点了继续发送，什么也没发生"。
+       */
+      await restoreHead(agentId, sessionId, head).catch(() => undefined);
+      void log.error("queue", "dispatchNextAfterTurn", "队列消息下发失败，已放回队首", {
+        agentId, sessionId, details: { itemId: head.id, from: head.from },
+      });
+      notifyImpl?.({ agentId, sessionId, text: head.text, from: head.from });
+      return 0;
+    }
+    void log.info("queue", "dispatchNextAfterTurn", "队列消息已下发", {
+      agentId, sessionId, details: { itemId: head.id, from: head.from },
+    });
+    return 1;
+  } catch (error) {
+    // 抛错同样放回队首（同一个理由：没发出去就该还原它的位置）
+    await restoreHead(agentId, sessionId, head).catch(() => undefined);
+    void log.error("queue", "dispatchNextAfterTurn", "下发抛错（已放回队首，不影响收尾）", {
+      agentId, sessionId, details: { itemId: head.id, message: error instanceof Error ? error.message : String(error) },
+    });
+    notifyImpl?.({ agentId, sessionId, text: head.text, from: head.from });
+    return 0;
+  }
+}

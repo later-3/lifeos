@@ -1,7 +1,7 @@
 // T7：run-facts 纯函数（协议 P1·1.4）——事件折叠 / 三态语义 / 排队区。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { emptyRunFacts, applyRunEvent, isRunning, hasUnread, markViewed, queueAdd, queueClear, settleStopped } from "../frontend/src/api/run-facts.ts";
+import { emptyRunFacts, applyRunEvent, isRunning, hasUnread, markViewed, applyQueueSnapshot, settleStopped } from "../frontend/src/api/run-facts.ts";
 
 test("T7a snapshot 折叠：snapRunning 是当前在跑集合；不跑的会话不在内", async () => {
   const f = emptyRunFacts();
@@ -38,16 +38,27 @@ test("T7d markViewed：成为焦点即清未读（无时间窗）", async () => 
   assert.ok(markViewed(viewed, "A") === viewed, "未读时幂等：无变化返回原对象");
 });
 
-test("T7e 排队区（本期仅可见）：入列 / 回合收尾即清 / 手动清", async () => {
+test("T7e 排队区只认服务端快照：整体替换；回合收尾**不清**（E 阶段语义）", async () => {
   let f = emptyRunFacts();
   f = applyRunEvent(f, { sessionId: "A", type: "turn", turnId: "t0", state: "running" }, 1);
-  f = queueAdd(f, "A", { behavior: "steer", text: "插一句" });
-  assert.ok((f.queue.A ?? []).length === 1, "排队可见");
+  const one = { id: "q-1", text: "排队一条", from: { kind: "user" }, createdAt: "2026-11-30T00:00:00.000Z" };
+  const two = { id: "q-2", text: "来自 architect", from: { kind: "agent", agentId: "architect" }, createdAt: "2026-11-30T00:00:01.000Z" };
+  f = applyQueueSnapshot(f, "A", [one, two]);
+  assert.equal((f.queue.A ?? []).length, 2, "整体替换成两条");
+
+  /*
+   * 关键：回合收尾**不清队列**（旧断言写的是"清了"）。
+   * 现在下一条会被服务端自动发出去，队列里可能还剩几条 —— 前端凭"这一轮结束了"清一次，
+   * 用户会看到队列先消失再出现（E-7 的现场）。
+   */
   f = applyRunEvent(f, { sessionId: "A", type: "turn", turnId: "t1", state: "done" }, 3);
-  assert.ok(!f.queue.A, "回合收尾清排队区");
-  f = queueAdd(f, "A", { behavior: "followUp", text: "下一轮" });
-  f = queueClear(f, "A");
-  assert.ok(!f.queue.A, "手动清也生效");
+  assert.equal((f.queue.A ?? []).length, 2, "回合收尾后队列仍在（等服务端 queue_changed 说新的内容）");
+
+  f = applyQueueSnapshot(f, "A", [two]);
+  assert.equal((f.queue.A ?? []).length, 1, "服务端说只剩一条 → 就只剩一条");
+  f = applyQueueSnapshot(f, "A", []);
+  assert.ok(!f.queue.A, "空快照清掉该会话的槽（不留恒空 key）");
+  assert.ok(applyQueueSnapshot(f, "A", []) === f, "已经空了再发空快照：幂等返回原对象");
 });
 
 test("T7f snapshot 与 turn 的仲裁：turn(done) 之后快照再说在跑 → 仍以快照为准（兜底语义）", async () => {

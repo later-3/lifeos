@@ -1,0 +1,332 @@
+// 队列下发（E-7 / E-8 / E-9）：回合收尾时"要不要把下一条发出去"。
+//
+// 全部打桩，不调模型（testing.md 2.25 三杆：挂起 / 失败 / 观察）。
+//
+// E-7 正常完成 → 自动发下一条
+// E-8 手动打断 → 不发，保留
+// E-9 异常结束 → 不发，保留，并写通知
+//
+// 另一层（不经过 runTurn 的直接单测）在 test/session-queue.test.mjs。
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { installHome } from "../src/home.ts";
+import { startOn } from "./server-harness.mjs";
+
+/**
+ * 起服务 + 建一条会话；`state.session.prompt` 换成可控记录器。
+ *
+ * 返回的 `release()` 让"挂起的那一轮"正常结束（模拟回合跑完），
+ * `prompts` 记录每次 `prompt()` 实际收到的文本（观察杆）。
+ */
+async function setup() {
+  const home = await mkdtemp(join(tmpdir(), "lifeos-qdispatch-"));
+  await installHome(process.cwd(), home);
+  const { server, base } = await startOn(home);
+  const agents = await (await fetch(`${base}/api/agents`)).json();
+  const agentId = agents.items[0].id;
+  const created = await (await fetch(`${base}/api/agents/${agentId}/projects/workspace/sessions`, { method: "POST" })).json();
+  const sid = created.sessionId;
+  const { getSession } = await import("../src/agent-host.ts");
+  const state = await getSession(agentId, sid, home);
+  assert.ok(state !== undefined);
+
+  const prompts = [];
+  let releases = [];
+  /** 失败杆：设为 true 时，**当前挂起的这一轮**在 release 之后抛错（模拟模型/网关失败）。 */
+  let throwOnRelease = false;
+  state.session.prompt = async (text) => {
+    prompts.push(text);
+    state.session.sessionManager.appendMessage({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+    // 挂起杆：这一轮不结束，直到用例显式 release
+    await new Promise((resolve) => releases.push(resolve));
+    if (throwOnRelease) { throwOnRelease = false; throw new Error("model exploded"); }
+  };
+  Object.defineProperty(state.session, "model", { value: undefined, configurable: true });
+
+  return {
+    server, base, home, agentId, sid, state,
+    prompts,
+    /** 放行当前挂起的回合（让那一轮正常结束）。 */
+    release: () => { const list = releases; releases = []; for (const resolve of list) resolve(); },
+    /** 下一次 release 让这一轮以抛错结束（E-9 的失败杆）。 */
+    failNextRelease: () => { throwOnRelease = true; },
+    pending: () => releases.length,
+  };
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** 轮询直到条件成立。 */
+async function waitFor(fn, label, tries = 300) {
+  for (let i = 0; i < tries; i += 1) {
+    if (await fn()) return;
+    await sleep(20);
+  }
+  throw new Error(`等不到：${label}`);
+}
+
+const queueOf = async (agentId, sid) => {
+  const { readQueue } = await import("../src/session-queue.ts");
+  return (await readQueue(agentId, sid)).items;
+};
+
+const enqueue = async (agentId, sid, text, from = { kind: "user" }) => {
+  const { enqueue: push } = await import("../src/session-queue.ts");
+  return await push(agentId, sid, { text, from });
+};
+
+async function post(base, agentId, sid, body) {
+  return await fetch(`${base}/api/agents/${agentId}/sessions/${sid}/messages`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+}
+
+test("E-7 正常完成 → 自动发下一条（队列被消费，新的一轮真跑起来）", async () => {
+  const env = await setup();
+  try {
+    await post(env.base, env.agentId, env.sid, { text: "第一轮" });
+    await waitFor(async () => env.prompts.length === 1, "第一轮开跑");
+
+    await enqueue(env.agentId, env.sid, "排队的第一条");
+    await enqueue(env.agentId, env.sid, "排队的第二条");
+    assert.equal((await queueOf(env.agentId, env.sid)).length, 2, "前置：队列里有两条");
+
+    env.release(); // 第一轮正常结束
+    await waitFor(async () => env.prompts.length === 2, "自动发出下一条");
+    assert.deepEqual(env.prompts, ["第一轮", "排队的第一条"], "发出的是队首那条");
+    await waitFor(async () => (await queueOf(env.agentId, env.sid)).length === 1, "队首被消费（E-11）");
+    assert.equal((await queueOf(env.agentId, env.sid))[0].text, "排队的第二条", "剩下的是第二条");
+
+    env.release(); // 第二批（自动跑起来的那轮）结束 → 应该再发一条
+    await waitFor(async () => env.prompts.length === 3, "链式：第二条也发出去");
+    assert.deepEqual(env.prompts, ["第一轮", "排队的第一条", "排队的第二条"]);
+    assert.deepEqual(await queueOf(env.agentId, env.sid), [], "队列已空");
+
+    env.release();
+    await sleep(200);
+    assert.equal(env.prompts.length, 3, "队列空了不再起新轮");
+  } finally { env.server.close(); }
+});
+
+test("E-8 手动打断 → 不自动发，队列保留", async () => {
+  const env = await setup();
+  try {
+    await post(env.base, env.agentId, env.sid, { text: "会被打断的一轮" });
+    await waitFor(async () => env.prompts.length === 1, "第一轮开跑");
+    await enqueue(env.agentId, env.sid, "打断后不该自动发");
+
+    // 打断（abort 会调 session.abort，我们的打桩里它不会 reject；`abortRequested` 被标记）
+    const aborted = await fetch(`${env.base}/api/agents/${env.agentId}/sessions/${env.sid}/abort`, { method: "POST" });
+    assert.equal(aborted.status, 200, "打断被受理");
+
+    env.release(); // 回合终于结束（被打断的那种结束）
+    await sleep(400);
+
+    assert.deepEqual(env.prompts, ["会被打断的一轮"], "打断后**没有**自动发下一条");
+    const left = await queueOf(env.agentId, env.sid);
+    assert.equal(left.length, 1, "队列保留");
+    assert.equal(left[0].text, "打断后不该自动发");
+
+    // 手动触发（resume）才发
+    const resumed = await fetch(`${env.base}/api/agents/${env.agentId}/sessions/${env.sid}/queue/resume`, { method: "POST" });
+    assert.equal(resumed.status, 202, "手动触发被受理");
+    await waitFor(async () => env.prompts.length === 2, "手动触发后真的发了");
+    assert.equal(env.prompts[1], "打断后不该自动发");
+    env.release();
+  } finally { env.server.close(); }
+});
+
+test("E-9 异常结束 → 不自动发，队列保留", async () => {
+  const env = await setup();
+  try {
+    await post(env.base, env.agentId, env.sid, { text: "会失败的一轮" });
+    await waitFor(async () => env.prompts.length === 1, "第一轮开跑");
+    await enqueue(env.agentId, env.sid, "异常后不该自动发");
+
+    /*
+     * 失败杆：让**这一轮**（已挂起的那一轮）在结束时抛错 → runTurn 走 catch 分支。
+     *
+     * 注意不能"换掉 prompt 实现"来造失败：已经挂起的是旧闭包，换实现只影响下一轮，
+     * 当前这轮仍会正常返回 → 结局变 done → 反而自动下发（第一版就这么写错了）。
+     */
+    env.failNextRelease();
+    env.release();
+    await sleep(500);
+
+    const left = await queueOf(env.agentId, env.sid);
+    assert.equal(left.length, 1, "异常结束后队列保留");
+    assert.equal(env.prompts.length, 1, "**没有**自动发下一条（prompt 只被调了一次）");
+
+    env.release();
+  } finally { env.server.close(); }
+});
+
+test("resume 在会话正在跑时 → 409（不是静默排队）", async () => {
+  const env = await setup();
+  try {
+    await post(env.base, env.agentId, env.sid, { text: "占着" });
+    await waitFor(async () => env.prompts.length === 1, "开跑");
+    await enqueue(env.agentId, env.sid, "等着");
+    const resumed = await fetch(`${env.base}/api/agents/${env.agentId}/sessions/${env.sid}/queue/resume`, { method: "POST" });
+    assert.equal(resumed.status, 409, "在跑 → 409");
+    const body = await resumed.json();
+    assert.equal(body.error?.code, "session_running");
+    env.release();
+    await sleep(200);
+  } finally { env.server.close(); }
+});
+
+test("HTTP：运行中发消息 → 202 且进队；空闲发消息 → 照旧起新回合（不进队）", async () => {
+  const env = await setup();
+  try {
+    await post(env.base, env.agentId, env.sid, { text: "先跑起来" });
+    await waitFor(async () => env.prompts.length === 1, "开跑");
+
+    const queued = await post(env.base, env.agentId, env.sid, { text: "运行中发的", behavior: "followUp" });
+    assert.equal(queued.status, 202);
+    assert.deepEqual(await queued.json(), { queued: true });
+    assert.deepEqual((await queueOf(env.agentId, env.sid)).map((item) => item.text), ["运行中发的"], "进队");
+
+    env.release();
+    await waitFor(async () => env.prompts.length === 2, "自动发出去");
+    env.release();
+    await sleep(200);
+
+    // 空闲时发消息 → 正常起新回合（不入队）
+    const fresh = await post(env.base, env.agentId, env.sid, { text: "空闲直接发" });
+    assert.equal(fresh.status, 202);
+    await waitFor(async () => env.prompts.length === 3, "空闲直接跑起来");
+    assert.deepEqual(await queueOf(env.agentId, env.sid), [], "空闲不发不产生队列项");
+    env.release();
+  } finally { env.server.close(); }
+});
+
+test("E-6 queue_changed 事件：入队/删除都推整体快照，且带 agentId+sessionId", async () => {
+  /*
+   * 为什么必须测事件本身（而不只测接口返回）：前端**只**认这条事件
+   * （它不自己往数组里 push）。事件没发出去 = 界面永远看不到队列，
+   * 而接口返回 202 一切正常 —— 这种"服务端全绿、界面全无"的缺口只能靠事件断言抓。
+   */
+  const env = await setup();
+  const controller = new AbortController();
+  try {
+    const response = await fetch(`${env.base}/api/events?transport=sse`, { signal: controller.signal });
+    assert.equal(response.status, 200);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    const readUntil = async (needle, ms) => {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        if (buffer.includes(needle)) return true;
+      }
+      return false;
+    };
+
+    assert.equal(await readUntil("event: snapshot", 5_000), true, "前置：先拿到快照（否则基线之前的会被丢）");
+
+    const item = await enqueue(env.agentId, env.sid, "会推送的排队项");
+    assert.equal(await readUntil("event: queue_changed", 5_000), true, "入队推了一条 queue_changed");
+    assert.match(buffer, /会推送的排队项/, "事件里带正文（前端直接用，不再请求一次）");
+    assert.ok(buffer.includes(`"sessionId":"${env.sid}"`), "事件带 sessionId（一条队列 = 一条会话）");
+    assert.ok(buffer.includes(`"agentId":"${env.agentId}"`), "事件带 agentId");
+
+    buffer = "";
+    const removed = await fetch(`${env.base}/api/agents/${env.agentId}/sessions/${env.sid}/queue/${item.id}`, { method: "DELETE" });
+    assert.equal(removed.status, 200);
+    assert.equal(await readUntil("event: queue_changed", 5_000), true, "删除也推一条");
+    assert.match(buffer, /"items":\[\]/, "删完是空快照（整体替换，不是增量）");
+  } finally {
+    controller.abort();
+    env.server.close();
+  }
+});
+
+test("删会话 → 队列一起清（否则下次同 id 复用会把死消息发出去）", async () => {
+  const env = await setup();
+  try {
+    await enqueue(env.agentId, env.sid, "会话删除前排的队");
+    assert.equal((await queueOf(env.agentId, env.sid)).length, 1, "前置：队列里有东西");
+
+    const removed = await fetch(`${env.base}/api/agents/${env.agentId}/sessions/${env.sid}`, { method: "DELETE" });
+    assert.equal(removed.status, 200);
+    assert.deepEqual(await queueOf(env.agentId, env.sid), [], "会话没了，队列也清空");
+  } finally { env.server.close(); }
+});
+
+test("下发失败（装载不到会话 / 起不来）→ 那一条**放回队首**，不是静默消失", async () => {
+  /*
+   * 现场：队列是**落盘**的（重启后还在），而"能不能起这一轮"要到内存里才知道。
+   * 起不来时如果只是把消息从队列里删掉，用户看到的是"点了继续发送，什么也没发生，那条也没了"。
+   *
+   * 这条直接测 `queue-dispatch` 的契约（注入一个恒失败的实现），
+   * 因为**唯一能造出"起不来"的确定手法**就是让下发实现失败 ——
+   * 通过 HTTP 造很脆（会话在内存里就总能起来，删文件也不影响内存那份）。
+   */
+  const { setQueueDispatcher, dispatchNextAfterTurn } = await import("../src/queue-dispatch.ts");
+  const { enqueue, readQueue, clearQueued } = await import("../src/session-queue.ts");
+  const agentId = "agentFail";
+  const sessionId = "sessFail";
+  try {
+    await enqueue(agentId, sessionId, { text: "第一条", from: { kind: "user" } });
+    await enqueue(agentId, sessionId, { text: "第二条", from: { kind: "user" } });
+
+    setQueueDispatcher(async () => "failed", () => undefined);
+    const sent = await dispatchNextAfterTurn({ agentId, sessionId, ending: "done" });
+    assert.equal(sent, 0, "没发出去 → 0（不谎报）");
+
+    const after = await readQueue(agentId, sessionId);
+    assert.equal(after.items.length, 2, "一条都没丢");
+    assert.equal(after.items[0].text, "第一条", "**放回队首**（不是队尾 —— 用户没动过顺序）");
+    assert.equal(after.items[1].text, "第二条");
+
+    // 活性：把 restoreHead 摘掉，上面的"一条都不丢"必须失败
+    setQueueDispatcher(async () => "sent", () => undefined);
+    const sent2 = await dispatchNextAfterTurn({ agentId, sessionId, ending: "done" });
+    assert.equal(sent2, 1, "成功时正常消费");
+    assert.equal((await readQueue(agentId, sessionId)).items.length, 1);
+  } finally {
+    setQueueDispatcher(undefined, undefined);
+    await clearQueued(agentId, sessionId);
+  }
+});
+
+test("HTTP：队列接口的失败路径各一条（404 / 400）", async () => {
+  const env = await setup();
+  try {
+    const { agentId, base, sid } = env;
+
+    const noAgent = await fetch(`${base}/api/agents/nobody/sessions/${sid}/queue`);
+    assert.equal(noAgent.status, 404, "Agent 不在 → 404");
+    assert.equal((await noAgent.json()).error?.code, "agent_not_found");
+
+    const noSession = await fetch(`${base}/api/agents/${agentId}/sessions/no-such-session/queue`);
+    assert.equal(noSession.status, 404, "会话不在 → 404");
+    assert.equal((await noSession.json()).error?.code, "session_not_found");
+
+    const item = await enqueue(agentId, sid, "占位");
+    const missingItem = await fetch(`${base}/api/agents/${agentId}/sessions/${sid}/queue/q-999`, { method: "DELETE" });
+    assert.equal(missingItem.status, 404, "条目不在 → 404");
+    assert.equal((await missingItem.json()).error?.code, "queue_item_not_found");
+
+    const badText = await fetch(`${base}/api/agents/${agentId}/sessions/${sid}/queue/${item.id}`, {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "  " }),
+    });
+    assert.equal(badText.status, 400, "空文本 → 400");
+    assert.equal((await badText.json()).error?.code, "invalid_request");
+
+    const badMove = await fetch(`${base}/api/agents/${agentId}/sessions/${sid}/queue/${item.id}/move`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ to: 99 }),
+    });
+    assert.equal(badMove.status, 400, "越界 → 400");
+
+    const traversal = await fetch(`${base}/api/agents/${agentId}/sessions/..%2Fescape/queue`);
+    assert.ok(traversal.status === 400 || traversal.status === 404, `路径穿越被拒（实际 ${traversal.status}）`);
+  } finally { env.server.close(); }
+});

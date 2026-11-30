@@ -31,6 +31,8 @@ import type { ModelRef } from "./model-follow-types.ts";
 import { broadcast, isOnSession, publish, type AgentEvent } from "./events.ts";
 import { sessionViewsOf, sessionViewsReady, type TurnOutcome } from "./session-views.ts";
 import { setWakeSender, wakeInitiator } from "./peer-wakeup.ts";
+import { dispatchNextAfterTurn, setQueueDispatcher } from "./queue-dispatch.ts";
+import { clearQueued, enqueue, setQueueChangeListener } from "./session-queue.ts";
 import { titleFromFirstMessage } from "./session-title.ts";
 import {
   lastOriginOf, parseOrigin, speakerSection, TURN_ORIGIN_ENTRY, USER_ORIGIN, type TurnOrigin,
@@ -1144,6 +1146,14 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
   } catch (error) {
     void log.warn("agent-host", "runTurn", "写 turn origin 失败（不阻断回合）", { sessionId, turnId, details: { message: error instanceof Error ? error.message : String(error) } });
   }
+  /*
+   * 队列下发（E-4）的结局：由成功/失败分支各写一次，**等 finally 释放占位之后**才执行。
+   *
+   * 为什么不在分支里直接下发：下发 = 起新的一轮 = 要 `reserveTurn` 占位，
+   * 而这一轮的占位要到 finally 才 `slot.release()`；在分支里调必然拿到 failed
+   * （实测：E-7「自动发下一条」永远等不到）。这是"顺序依赖"而不是"逻辑错"。
+   */
+  let queueEnding: "done" | "aborted" | "error" | undefined;
   try {
     // 发送前守卫（Task 0017）：会话可能是在凭据还正常时打开的，之后 key 被削/被改；
     // 也可能因为历史原因带着 Pi 偷换的模型。发请求前再验一次，不把用户的钱花在
@@ -1190,6 +1200,9 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     // 与收尾顺序：先记完这一轮的事实（账本/未读），再叫醒 —— 发起方被叫醒后可能立刻回读。
     await wakeForTurn(agentId, sessionId, "done");
     void log.info("agent-host", "runTurn", "回合完成", { sessionId, turnId, agentId, projectId: projectIdForLog, details: { aborted } });
+    // 队列下发的结局先记下来，**真正下发在 finally 之后**（见下方）：下发要占位，
+    // 而这一轮的占位还没释放 —— 在这里发会必然拿到 failed。
+    queueEnding = aborted ? "aborted" : "done";
     publish(agentId, { sessionId, projectId: projectIdForLog, type: "turn", turnId, state: "done" });
     // 列表行补丁（任务 0005）：终态立即发、不节流 —— 用户最需要立刻看到"完了"
     rowPatches().pushTerminal(agentId, sessionId, projectIdForLog, {
@@ -1219,6 +1232,8 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     // 失败也要叫醒（发起方要知道它失败了、为什么）
     await wakeForTurn(agentId, sessionId, "error", kind);
     void log.error("agent-host", "runTurn", "回合失败", { sessionId, turnId, agentId, projectId: projectIdForLog, details: { message } });
+    // 队列下发（E-4）：异常结束 → **不自动发**，队列保留（结局记下来，finally 之后处理）。
+    queueEnding = "error";
     publish(agentId, { sessionId, projectId: projectIdForLog, type: "turn", turnId, state: "error" });
     // 列表行补丁：失败态 + 原文（用户裁决不脱敏）+ 未读
     rowPatches().pushTerminal(agentId, sessionId, projectIdForLog, {
@@ -1236,6 +1251,13 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     // 直接删登记会让会话从列表消失（2026-10-25 实测：模型不可用时新会话隐身，标题也丢）。
     if (await findSessionFile(agentId, sessionId) !== undefined) state.pending.delete(sessionId);
   }
+  /*
+   * 队列下发（E-4）：占位已释放、running 已清、这一轮的事实（账本/未读/事件）都已落定
+   * → 这时候才谈"要不要把队列里的下一条发出去"。
+   * 正常完成自动发；打断/异常保留不发（由 `dispatchNextAfterTurn` 一处判定）。
+   * 它**永不抛**：下发失败不能改变这一轮的结局。
+   */
+  if (queueEnding !== undefined) await dispatchNextAfterTurn({ agentId, sessionId, ending: queueEnding });
   return { ok: true, turnId };
 }
 
@@ -1593,34 +1615,49 @@ export function abortRetryOf(agentId: string, sessionId: string): boolean {
   return true;
 }
 
-/** 生成中投入输入：steer 插进当前思考，followUp 本轮结束后处理（都是 Pi 原生队列）。 */
-export type QueueVerdict = { queued: "steer" | "followUp" } | { code: "session_idle" | "session_not_found" } | { code: "error"; message: string };
+/**
+ * 生成中投入输入 → **进我们自己的队列**（E 阶段，用户 2026-11-30 拍板）。
+ *
+ * 与旧实现的区别：以前走 Pi 原生 `steer()` / `followUp()`，那是 `string[]`——
+ * 没有 id、不能单条改/删/调序、重启就丢。现在写到 state/queued 下（见 session-queue.ts），
+ * 由 `queue-dispatch.ts` 在回合结束时按顺序下发。
+ *
+ * 语义（三条）：
+ * - 会话不在内存 → `session_not_found`；
+ * - 会话**空闲** → `session_idle`（调用方改发新回合，不入队）；
+ * - 会话**在跑** → 入队，返回 `queued`。
+ *
+ * 没有 `behavior` 参数：不存在"插话"这个概念（用户 2026-11-30：只有"发消息"和"打断"两个动作）。
+ */
+export type QueueVerdict = { queued: true } | { code: "session_idle" | "session_not_found" } | { code: "error"; message: string };
 
-/** 生成中投递输入：先裁决（决策 b）—— 空闲返回 409 让前端改发新回合，绝不静默入 Pi 队列。 */
 export async function queueSessionInput(
   agentId: string,
   sessionId: string,
   text: string,
-  behavior: "steer" | "followUp",
   origin: TurnOrigin = USER_ORIGIN,
 ): Promise<QueueVerdict> {
   const state = stateOf(agentId).sessions.get(sessionId);
   if (state === undefined) return { code: "session_not_found" };
-  if (!isRunning(agentId, sessionId)) return { code: "session_idle" };
+  if (!sessionBusyOf(agentId, sessionId)) return { code: "session_idle" };
   try {
-    // 身份先写（Task 0014 · D8′）：插话/排队也是一轮输入，同样要能回答“谁说的”。
-    // 写失败不阻断（读侧无 origin 时回落成用户）。
-    try {
-      appendTurnOrigin(state.session.sessionManager, origin);
-    } catch (error) {
-      void log.warn("agent-host", "queueSessionInput", "写 turn origin 失败（不阻断）", { sessionId, details: { message: error instanceof Error ? error.message : String(error) } });
-    }
-    if (behavior === "steer") await state.session.steer(text);
-    else await state.session.followUp(text);
-    return { queued: behavior };
+    /*
+     * 来源记**完整 origin**（含 `initiatorSessionId` / `callId`）：`lifeos_send` 撞上目标在跑时，
+     * 这两个字段是"完成 → 叫醒发起方"的唯一地址；只存 `{kind, agentId}` 会让排队这条路径断掉。
+     * `lifeos_turn_origin` 条目仍然不写：队列项不是一轮，等真正下发时 `runTurn` 会写。
+     */
+    await enqueue(agentId, sessionId, { text, from: origin });
+    return { queued: true };
   } catch (error) {
     return { code: "error", message: error instanceof Error ? error.message : String(error) };
   }
+}
+
+/** 手动触发下发（打断之后用）：把队首那条发出去。 */
+export async function resumeQueue(agentId: string, sessionId: string): Promise<{ ok: true; sent: boolean } | { ok: false; code: string; message: string }> {
+  if (sessionBusyOf(agentId, sessionId)) return { ok: false, code: "session_running", message: "会话正在跑，等它结束或先打断" };
+  const sent = await dispatchNextAfterTurn({ agentId, sessionId, ending: "done" });
+  return { ok: true, sent: sent === 1 };
 }
 
 /** 压缩上下文（Pi `compact()`：会先 abort 当前 run）。 */
@@ -1831,6 +1868,12 @@ export async function deleteSession(agentId: string, sessionId: string): Promise
   sessionViewsOf().forget(agentId, sessionId);   // 已删会话不得留下未读点
   state.sessions.delete(sessionId);
   state.pending.delete(sessionId);
+  /*
+   * 排队区随会话一起消失（E 阶段）：队列是"这条会话还欠着的话"，
+   * 会话都没了还留着，下次同 id 复用时会把死消息发给新会话。
+   * 失败不阻断删除（队列是附属数据，删不掉只是占一点磁盘）。
+   */
+  await clearQueued(agentId, sessionId).catch(() => 0);
   // 通知其他连接把这一行移除（Task 0005 · P8 补）：不通知的话，别的标签页的助手列数字
   // 会一直停在旧值，直到它自己刷新。与 renameSession / setSessionTask 走同一条补丁通道。
   // 带上 `was`：客户端据此把助手行/项目行的对应数字减一（否则行没了数字还在）。
@@ -2227,6 +2270,51 @@ function textOf(message: unknown): string {
 }
 
 /*
+ * 队列下发实现（E-4）：由本模块注入给 `queue-dispatch.ts`。
+ *
+ * 为什么在这里：下发就是"起新的一轮"，要用 `reserveTurn` / `runTurn`；
+ * 让 queue-dispatch 反向 import 会把 1700+ 行的 agent-host 拖进它的加载链。
+ *
+ * 两条路径：
+ * - 拿到占位 → `runTurn` 起一轮（这一轮结束后会继续下发队列的下一条，形成链条）；
+ * - 拿不到占位（会话还在跑，理论上不该发生，因为只有回合结束才下发）→ 原样塞回队首，
+ *   报 failed，由调用方写通知。
+ */
+setQueueDispatcher(
+  async ({ agentId, sessionId, text, from }) => {
+    /*
+     * 先把会话**装载进内存**再占位：`reserveTurn` 只查内存忙标记，
+     * 而一条"上次进程建的、本进程还没读过"的会话对它来说永远是空闲的 ——
+     * 占位成功、`runTurn` 立刻回报 `not_found`，而那一条已经从队列里弹出去了（消息静默丢失）。
+     *
+     * 实测场景：重启后点「继续发送」（队列是落盘的，重启后还在）。
+     */
+    const loaded = stateOf(agentId).sessions.get(sessionId) ?? await getSession(agentId, sessionId).catch(() => undefined);
+    if (loaded === undefined) {
+      void log.warn("agent-host", "queueDispatch", "会话装载失败，这一条不发（留在队列里）", { agentId, sessionId });
+      return "failed";
+    }
+    const slot = reserveTurn(agentId, sessionId);
+    if (slot === undefined) return "failed";
+    // `from` 是完整的一轮发起者：Agent 发来的那一条下发后仍写 `{kind:"agent", initiatorSessionId, callId}`
+    // → 这一轮结束时还能唤醒它的发起方（排队路径不丢回执地址）。
+    void runTurn(agentId, sessionId, text, { reserved: slot, origin: from }).catch((error: unknown) => {
+      void log.error("agent-host", "queueDispatch", "队列回合启动失败", {
+        agentId, sessionId, details: { message: error instanceof Error ? error.message : String(error) },
+      });
+    });
+    return "sent";
+  },
+  ({ agentId, sessionId, text: _text }) => {
+    /*
+     * 失败时**队列项本身已经由 `queue-dispatch` 放回队首了**，这里只负责"让人知道"。
+     * 上一版在这里再 `enqueue` 一次 —— 那会插出重复项（dispatch 放回 + notify 又塞一条）。
+     */
+    void log.warn("agent-host", "queueDispatch", "队列下发失败（那条已放回队首）", { agentId, sessionId });
+  },
+);
+
+/*
  * 完成唤醒的发送实现（阶段 C）：由本模块注入给 `peer-wakeup.ts`。
  *
  * 为什么放在这里：它要 `reserveTurn` / `runTurn` / `queueSessionInput` —— 三个都在本模块。
@@ -2234,10 +2322,37 @@ function textOf(message: unknown): string {
  *
  * 两条路径（与 send 对目标做的事完全对称）：
  * - 发起方**空闲** → `reserveTurn` + `runTurn`（起一轮，真正叫醒）
- * - 发起方**在跑** → `queueSessionInput(followUp)`（排队，不打断它手上那一轮）
+ * - 发起方**在跑** → `queueSessionInput`（进我们自己的队列，不打断它手上那一轮）
  *
  * 拿不到占位（刚好撞上"已受理未开跑"）时同样退到排队 —— 绝不吞掉这条通知。
  */
+/*
+ * 队列变更 → 事件（E-6）：写操作只有 `session-queue.ts` 一处，事件也从它那里发，
+ * 所以四个写入口（HTTP 发送 / send 撞运行 / 唤醒撞运行 / 下发失败回塞）自动都有。
+ *
+ * `queue_changed` 是回合级事件（带 agentId + sessionId），全连接可见：
+ * 用户可能在另一个标签看着这条会话，队列变化对他是"我正在等的东西变了"。
+ */
+setQueueChangeListener((queue) => {
+  void (async () => {
+    const projectId = await projectIdOfSession(queue.agentId, queue.sessionId).catch(() => undefined);
+    publish(queue.agentId, {
+      sessionId: queue.sessionId,
+      ...(projectId !== undefined ? { projectId } : {}),
+      type: "queue_changed",
+      // 只把前端需要的四个字段送出去（不把 `schemaVersion`/`agentId`/`sessionId` 混进 items）
+      items: queue.items.map((item) => ({
+        id: item.id,
+        text: item.text,
+        from: item.from.kind === "agent"
+          ? { kind: "agent" as const, agentId: item.from.agentId, ...(item.from.name !== undefined ? { name: item.from.name } : {}), ...(item.from.initiatorSessionId !== undefined ? { initiatorSessionId: item.from.initiatorSessionId } : {}), ...(item.from.callId !== undefined ? { callId: item.from.callId } : {}) }
+          : { kind: "user" as const },
+        createdAt: item.createdAt,
+      })),
+    });
+  })();
+});
+
 setWakeSender(async ({ agentId, sessionId, text }) => {
   const state = stateOf(agentId).sessions.get(sessionId);
   if (state === undefined) {
@@ -2250,7 +2365,7 @@ setWakeSender(async ({ agentId, sessionId, text }) => {
   }
   const slot = reserveTurn(agentId, sessionId);
   if (slot === undefined) {
-    const verdict = await queueSessionInput(agentId, sessionId, text, "followUp", USER_ORIGIN);
+    const verdict = await queueSessionInput(agentId, sessionId, text, USER_ORIGIN);
     return "code" in verdict ? "skipped" : "queued";
   }
   void runTurn(agentId, sessionId, text, { reserved: slot }).catch((error: unknown) => {
