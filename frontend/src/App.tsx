@@ -3233,6 +3233,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         if (offline) setTailError("后端暂时不可用" + (items.length > 0 ? "，当前显示的是上次的数据" : "") + "。检查服务是否在运行，恢复后刷新即可。");
         setAgents(items);
         /*
+         * 通知中心（E2）：**启动时也要取一次**。
+         * 只在 selectAgent 里取不够 —— 开机自动选中的那个 Agent 不走 `selectAgent`
+         * （实测：刷新后角标一直是 0，直到手动切一次助手）。
+         */
+        if (items[0] !== undefined) void loadNotices(items[0].id);
+        /*
          * 助手列"已确认"（Task 0019）：成功或失败都算——失败时列表是缓存，也已经是终态
          * （上面已经给了"后端不可用"的出口）。这样骨架只出现在"真的还没有任何数据"那一瞬。
          */
