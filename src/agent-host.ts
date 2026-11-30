@@ -1229,7 +1229,7 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
      */
     if (!onSession) {
       void appendNotice(agentId, {
-        kind: failedKind !== undefined ? "turn_error" : "peer_done",
+        kind: failedKind !== undefined ? "peer_error" : "peer_done",
         sessionId,
         ...(projectIdForLog !== undefined ? { projectId: projectIdForLog } : {}),
         text: failedKind !== undefined
