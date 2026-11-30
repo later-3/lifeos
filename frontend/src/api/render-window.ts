@@ -123,3 +123,16 @@ export function escalateAtTop(state: WindowState): "grow" | "load-older" | "none
 export function resetWindow(): WindowState {
   return { windowSize: WINDOW_MIN, loadedRows: 0, initialCommit: true };
 }
+
+/** 贴底判定的容差（px）：与 `App.tsx` 的 `followTail` 同一口径（原 chat-lazy-load 的 TAIL_TOLERANCE）。 */
+export const TAIL_TOLERANCE = 60;
+
+/** 是否贴底（决定要不要跟随新消息、以及是否把窗口钉在尾部）。 */
+export function isScrollAtTail(
+  scrollTop: number,
+  clientHeight: number,
+  scrollHeight: number,
+  tolerance: number = TAIL_TOLERANCE,
+): boolean {
+  return scrollTop + clientHeight >= scrollHeight - tolerance;
+}

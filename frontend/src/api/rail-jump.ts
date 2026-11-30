@@ -4,7 +4,7 @@
  * ## 为什么这不是一句 `scrollIntoView`
  *
  * 消息区有两层"不是全都在"：
- *  1. **渲染窗口**（`frontend/src/chat-lazy-load.ts` 的 `visibleStartOf`）：默认只渲染最近 50 条
+ *  1. **渲染窗口**（`frontend/src/api/render-window.ts` 的 `reduceWindow`）：尾随挂载最近 60 **行**
  *     所在的整轮，更早的 `return null`；
  *  2. **服务端分页**（`src/server.ts` 的 `?tail=200` + `?before=` 游标）：首屏只下载最后 200 条。
  *

@@ -19,11 +19,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  TAIL_TOLERANCE,
   WINDOW_INITIAL,
   WINDOW_MIN,
   WINDOW_STEP,
   escalateAtTop,
   growWindow,
+  isScrollAtTail,
   reduceWindow,
   resetWindow,
 } from "../frontend/src/api/render-window.ts";
@@ -177,4 +179,19 @@ test("活性验证：不 clamp 的窗口会让预算超过已加载量，于是�
   let good = WINDOW_MIN;
   for (let i = 0; i < 200; i += 1) good = growWindow(good, loaded);
   assert.equal(good, loaded, "clamp 之后预算不会超过已加载量");
+});
+
+/* ---------- 贴底判定（原 chat-lazy-load.test.mjs 的三条迁过来，语义未变） ---------- */
+
+test("P3a-19 贴底判定：恰好贴底 / 容差内 / 离开底部", () => {
+  // 视口 600，内容 2000
+  assert.equal(isScrollAtTail(1400, 600, 2000), true, "scrollTop + clientHeight === scrollHeight");
+  assert.equal(isScrollAtTail(1400 - TAIL_TOLERANCE, 600, 2000), true, "刚好在容差边界");
+  assert.equal(isScrollAtTail(1400 - TAIL_TOLERANCE - 1, 600, 2000), false, "超过容差就不算贴底");
+  assert.equal(isScrollAtTail(0, 600, 2000), false);
+});
+
+test("P3a-20 贴底判定的边界：内容不满一屏时恒为贴底", () => {
+  assert.equal(isScrollAtTail(0, 600, 500), true, "scrollHeight < clientHeight → 贴底");
+  assert.equal(isScrollAtTail(0, 600, 600), true);
 });
