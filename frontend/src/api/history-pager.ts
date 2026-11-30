@@ -1,0 +1,136 @@
+/**
+ * 取更早历史的**分页状态机**（Task 0042 · P3-c）。
+ *
+ * ## 两个现存缺陷，各对应一家参考
+ *
+ * ### ① 触发只靠 IntersectionObserver → 内容不足一屏时永远取不到更早
+ *
+ * lobe-chat `ChatList/hooks/useEarlierHistoryTrigger.ts:18-24` 的注释原话：
+ * > A long topic's last round often collapses into a single workflow block, leaving a list
+ * > shorter than its viewport: it can never scroll, so a scroll-only trigger would leave the
+ * > older history unreachable. Wheel, touch pull, and upward navigation keys fire whether or
+ * > not the list moves.
+ *
+ * 我们实测正是这个形态：`01a21597` 折叠态 `scrollHeight 1,421 / clientHeight 844`（只有 577px 可滚），
+ * 而 `01a1a583` 那类"整轮折成一张过程条"的会话更极端。所以必须补三类**意图**源。
+ *
+ * ### ② 到顶没有终止态 → 后端说有更早但取不到时无限重试
+ *
+ * opencode `packages/app/src/session/timeline/history-machine.ts:40-46`：
+ * > `stalled`: the store still has a cursor, but the last page added nothing, so paging stops
+ * > instead of looping. It holds the oldest loaded message then; a resync or reload that
+ * > replaces the transcript changes it and starts again.
+ *
+ * 以及它的两个时间常量（`:1-8`）：`HISTORY_LOAD_TIMEOUT_MS = 30_000`、`HISTORY_RETRY_COOLDOWN_MS = 2_000`。
+ *
+ * ## 状态机
+ *
+ * ```
+ * idle ──intent/scroll──► loading ──success(+内容)──► idle
+ *   ▲                       │
+ *   │                       ├─success(无内容变化)──► exhausted.stalled（不再请求）
+ *   │                       ├─fail/timeout───────► failed（冷却 2s 后才允许重试）
+ *   │                       └─no-more───────────► exhausted
+ *   └───────────────────────┘
+ * ```
+ */
+
+/** 到视口顶部多远就算"想往上翻"（px）。与 lobe `EARLIER_HISTORY_TRIGGER_PX = 200` 同值。 */
+export const EARLIER_TRIGGER_PX = 200;
+
+/** 一页永远不结算就算失败（与 opencode `HISTORY_LOAD_TIMEOUT_MS` 同值）。 */
+export const LOAD_TIMEOUT_MS = 30_000;
+
+/** 失败后多久才允许用户再触发（与 opencode `HISTORY_RETRY_COOLDOWN_MS` 同值）。 */
+export const RETRY_COOLDOWN_MS = 2_000;
+
+export type PagerPhase =
+  /** 空闲：可以触发。 */
+  | { status: "idle" }
+  /** 在飞：不重复请求。 */
+  | { status: "loading" }
+  /** 失败：冷却期内不自动重试，冷却结束后用户的手势可以再试。 */
+  | { status: "failed"; at: number }
+  /** 还有游标但上一页没让内容变多 → 停（不循环）。 */
+  | { status: "exhausted"; stalled: true; oldest: string | undefined }
+  /** 真的没有更早了。 */
+  | { status: "exhausted"; stalled: false };
+
+export const IDLE: PagerPhase = { status: "idle" };
+
+/** 现在能不能发请求？ */
+export function canRequest(phase: PagerPhase, now: number): boolean {
+  if (phase.status === "idle") return true;
+  if (phase.status === "failed") return now - phase.at >= RETRY_COOLDOWN_MS;
+  return false;
+}
+
+/**
+ * 用户"想往上翻"的意图是否成立。
+ *
+ * 三个来源（lobe 的三个 handler 合成一个判据）：滚到顶附近、滚轮向上、向上键。
+ * `scrollTop` 与 `viewportHeight` 都省略时表示"没有滚动条信息"（内容不足一屏）——
+ * 这种情况**仍然算意图**，因为"不能滚"不等于"没有更早的"。
+ */
+export function intendsEarlier(input: {
+  scrollTop?: number | undefined;
+  /** 向上滚轮 / 向上键 / 向下拖。 */
+  gesture?: boolean | undefined;
+}): boolean {
+  if (input.scrollTop !== undefined) return input.scrollTop <= EARLIER_TRIGGER_PX || input.gesture === true;
+  return input.gesture === true;
+}
+
+/** 开始一次请求。 */
+export function startRequest(phase: PagerPhase, now: number): PagerPhase {
+  if (!canRequest(phase, now)) return phase;
+  return { status: "loading" };
+}
+
+/**
+ * 一页回来了。
+ *
+ * @param before 请求发出时最旧那条的 id
+ * @param after  这一页落地后最旧那条的 id（正文首条的 id）
+ * @param hasOlder 服务端说还有没有更早
+ */
+export function settleRequest(
+  phase: PagerPhase,
+  input: { before: string | undefined; after: string | undefined; hasOlder: boolean },
+): PagerPhase {
+  if (phase.status !== "loading") return phase;
+  if (!input.hasOlder) return { status: "exhausted", stalled: false };
+  /*
+   * "最旧那条没变" = 这一页什么都没加（服务端有游标却给不出新内容）。
+   * 这时**必须停**，否则滚一下发一次，永远转圈（opencode 的 `exhausted.stalled`）。
+   */
+  if (input.before !== undefined && input.after === input.before) {
+    return { status: "exhausted", stalled: true, oldest: input.after };
+  }
+  return { status: "idle" };
+}
+
+/** 失败 / 超时。 */
+export function failRequest(phase: PagerPhase, now: number): PagerPhase {
+  if (phase.status !== "loading") return phase;
+  return { status: "failed", at: now };
+}
+
+/** 切会话 / 重新加载：状态机整个归零（新会话不继承旧结论）。 */
+export function resetPager(): PagerPhase {
+  return IDLE;
+}
+
+/** 给用户的一句话（每种结局都必须有出口，`specs/code/frontend/code.md` 2.33）。 */
+export function pagerText(phase: PagerPhase): string | undefined {
+  switch (phase.status) {
+    case "loading":
+      return "正在取更早的消息…";
+    case "failed":
+      return "取更早的消息失败了（可以往上再滑一次重试）";
+    case "exhausted":
+      return phase.stalled ? "这就是全部了" : "已经到最早一条了";
+    default:
+      return undefined;
+  }
+}
