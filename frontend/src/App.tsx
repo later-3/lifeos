@@ -1945,16 +1945,25 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
        * "这一页有没有让最旧那条变" 是**唯一**能判出 stalled 的事实 ——
        * 不判它的话，"后端说有更早但取不到"会滚一下发一次，永远转圈
        * （opencode `history-machine.ts:40-46` 的 `exhausted.stalled`）。
+       *
+       * ⚠️ "新的最旧那条"必须取自**这一页的数据**（`older[0]`），不能读 `messagesRef.current[0]` ——
+       * 后者在 `setMessages` 之后仍是旧值（React 还没提交），于是 `after === before` 恒成立，
+       * 每次翻页都会被误判成 stalled，界面立刻写"这就是全部了"。
+       * 这个缺陷在开发实例上**实测抓到过**（滚到顶 1 次就 exhausted，而实际还有 600 多条）。
        */
-      const afterOldest = messagesRef.current[0]?.id;
+      const afterOldest = older[0]?.id;
       setPager((phase) => settleRequest(phase, { before: beforeOldest, after: afterOldest, hasOlder: data.hasOlder === true }));
       /*
-       * 前置了内容（Task 0042 · P3-a）：把"已加载行数"抬到新内容上界，
-       * 让窗口预算能继续跟着长（否则刚取回来的那一页还是被窗口裁掉）。
-       * 注意这里**只改 loadedRows**，不直接动 windowSize ——
-       * 预算只由"到顶"这一个动作推进（pi-desktop `growTranscriptWindow()`）。
+       * ⚠️ 这里**刻意什么都不做**（Task 0042 · P3-a 的一个实测教训）。
+       *
+       * 曾经写成 `loadedRows += older.length` —— 那是把**消息条数**加到了**行数**上，
+       * 于是 `loadedRows` 虚高 3~3.5 倍（一行≈3.5 条消息），`growWindow` 又 clamp 到它，
+       * 预算便一路涨到接近全量 → 窗口失效（开发实例实测：滚到顶 1 次就渲染 112 条、
+       * `scrollHeight` 从 1.1 万涨到 4 万）。
+       *
+       * `loadedRows` 的**唯一事实源是渲染期的 `spans.length`**（每轮一行），
+       * 取回一页之后下一次渲染自然就变多了 —— 不需要在这里手算，也不该手算。
        */
-      setWindowState((current) => ({ ...current, loadedRows: current.loadedRows + older.length }));
     } catch {
       /* 网络失败：保留哨兵，用户上滑可再试（不静默改成"没有更早的"） */
       setPager((phase) => failRequest(phase, Date.now()));
