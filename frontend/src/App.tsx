@@ -85,6 +85,7 @@ import { mergeTaskTitles, shouldRequest } from "./api/task-title-cache";
 import { historyNavigate, inputHistoryOf, NO_HISTORY_CURSOR, type HistoryCursor } from "./api/input-history";
 import type { SessionRow as SessionRowData } from "../../src/session-rows.ts";
 import { rowActivityOf, type RowActivity, type RowFailureKind, type RowPhase } from "../../src/row-activity.ts";
+import { mergeOlderPage } from "../../src/session-page.ts";
 import { useCopyOnSelect } from "./use-copy-on-select";
 import { CopyFeedbackToast } from "./views/copy-toast";
 import { ProjectOverviewCard } from "./views/project-overview";
@@ -1889,7 +1890,17 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       if (current.current !== sid) return;              // 期间切走了：不要把别人的历史拼进来
       const older = data.messages ?? [];
       if (older.length === 0) { setHasOlderMessages(false); return; }
-      setMessages((existing) => [...older, ...existing]);
+      /*
+       * 按稳定 id 去重（Task 0042 · P1-b）。
+       *
+       * 为什么不能裸拼：服务端的 "不再重复补压缩标记" 是**新**行为 ——
+       * 而已经缓存的响应、正在飞的旧请求仍是重复的；且压缩后 `firstKeptEntryId`
+       * 可能落在窗口内，同一 entry 天然会出现在两页里。同一个 `id` 进数组两次 →
+       * `key={message.id}` 重复 → React reconciliation 变成未定义行为
+       * （实测滚到顶 8 次：1 张卡变 23 张，切到草稿态后 DOM 里还残留 4 张）。
+       * 参考 dsh `conversation-assembler.ts:223-231`：它也自己 `filter`，不靠上游保证。
+       */
+      setMessages((existing) => mergeOlderPage(older, existing));
       trail(`load-older:+${older.length}`);
       setHasOlderMessages(data.hasOlder === true);
       olderCursorRef.current = data.olderCursor;
@@ -2344,6 +2355,17 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     commentRefsRef.current = [];
     setRailTicks([]);                    // 刻度按会话存（Task 0020）：切走即清，不让上一条会话的竖条留一帧
     setPalette(undefined);               // 命令面板的可用性按旧会话算，残留会误导（Task 0019）
+    /*
+     * 分页状态必须一起复位（Task 0042 · P1-c）。
+     *
+     * 漏了它的现场（实测）：从长会话点「在 lifeos 新建会话」→ 草稿态页面上仍挂着
+     * 「加载更早的消息…」哨兵，而 `olderCursorRef` 还指向**上一个会话**的游标 ——
+     * 点下去会把别人的历史拼进来（而且请求本身是错的：跨会话用游标）。
+     * 同理 `hasOlderMessages` 不复位，下一条新会话会被“这个会话还有更早”的旧结论污染。
+     */
+    setHasOlderMessages(false);
+    olderCursorRef.current = undefined;
+    loadingOlderRef.current = false;     // 在飞的翻页请求已与新会话无关（它的结果会被 `current.current` 守卫挡掉）
   }
 
   async function openSession(a: Agent, sid: string) {

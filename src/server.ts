@@ -27,6 +27,7 @@ import { browse, listTree, readContent, readRoots, registerRoot } from "./fs.ts"
 import { loadAttachmentForServe } from "./attachment-serve.ts";
 import { referencedImagePaths } from "./attachment-references.ts";
 import { railTicksOf } from "./rail-ticks.ts";
+import { pageSlice } from "./session-page.ts";
 import { bindProject, cwdOfProject, listAgentProjects, projectOverview, readProjectManifest, readProjectManifests, resolveProjectTarget, unbindProject, type ProjectTarget } from "./projects.ts";
 import { archiveAgent, createAgent, listAgents, readAgent, writeAgent, type AgentDefinition } from "./agents.ts";
 import {
@@ -596,32 +597,28 @@ app.use(async (c, next) => {
      * `store/chat/slices/message/actions/transcript.ts:82-125`：以首条的 id 作为下一页的锚点。
      */
     const before = c.req.query("before");
-    let sliceEnd = all.length;
-    if (before !== undefined) {
-      const index = all.findIndex((message) => message.id === before);
-      if (index < 0) {
-        // 游标失效（会话被压缩/分支切换）：明确报错，让前端退回最新一页，不假装"没有更早的"
-        const error = problem("cursor_not_found", "这个游标不在当前会话里（可能刚发生过压缩）", 409);
-        return c.json(error.body, error.status);
-      }
-      sliceEnd = index;
+    /*
+     * 切片规则全部在 `src/session-page.ts`（Task 0042 · P1-a）：这个文件里**不再自己判**
+     * "补不补压缩标记 / 游标从哪取"——那两处判据各写一遍就必然漂
+     * （上一版就是这样：`sliceStart !== 0` 对 `?tail=` 对、对 `?before=` 错，
+     * 于是每翻一页都补同一条标记，前端拼起来后 `key` 重复）。
+     */
+    const slice = pageSlice(all, before, tail, 200);
+    if ("cursorNotFound" in slice) {
+      // 游标失效（会话被压缩/分支切换）：明确报错，让前端退回最新一页，不假装"没有更早的"
+      const error = problem("cursor_not_found", "这个游标不在当前会话里（可能刚发生过压缩）", 409);
+      return c.json(error.body, error.status);
     }
-    const limit = tail ?? 200;
-    const sliceStart = before === undefined && tail === undefined ? 0 : Math.max(0, sliceEnd - limit);
-    const messages = sliceEnd === all.length && before === undefined && tail === undefined ? all : all.slice(sliceStart, sliceEnd);
-    const markersBeforeWindow = sliceStart === 0
-      ? []
-      : all.slice(0, sliceStart).filter((message) => (message.blocks ?? []).some((block) => block.type === "compaction"));
     return c.json({
       sessionId: c.req.param("sessionId"),
-      messages: markersBeforeWindow.length === 0 ? messages : [...markersBeforeWindow, ...messages],
+      messages: slice.messages,
       // 分页元信息：`total` = 全会话条数，`tailStart` = 这次返回的**首条正文**在全会话里的下标
       //（补回队首的压缩标记不算正文，否则缓存键里的下标会跟着标记数量漂）
       total: all.length,
-      tailStart: sliceStart,
+      tailStart: slice.tailStart,
       // 更早的还能不能取（B3）：`olderCursor` 传回 `?before=` 即可再取一页
-      hasOlder: sliceStart > 0,
-      ...(messages.length > 0 && messages[0] !== undefined ? { olderCursor: messages[0].id } : {}),
+      hasOlder: slice.hasOlder,
+      ...(slice.olderCursor !== undefined ? { olderCursor: slice.olderCursor } : {}),
       // payload 是观测（Task 0012 P1）：图片/文本字节 + 上限从哪来；limit=null 表示该 provider 未声明上限
       meta: { ...sessionMeta(agent.id, state), payload: await payloadMetaOf(state) },
       ...(integrity !== undefined ? { integrity } : {}),
