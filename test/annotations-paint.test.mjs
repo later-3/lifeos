@@ -228,6 +228,39 @@ if (found === undefined) {
     assert.equal(r.same, true, `上色绝不能改 DOM（before=${r.before} after=${r.after}）`);
   });
 
+  /*
+   * Task 0042 · P1-e：卸载必须清掉自己这个 owner 的高亮。
+   *
+   * 为什么现在才需要：行级窗口（P3）会把滚出窗口的行走卸载、滚回来再挂载。
+   * 卸载时不清，`CSS.highlights` 里就留着一堆指向已断开 Range 的 Highlight 对象
+   * （不报错、不显示，但一直占着）。`clearAnnotations(owner)` 本来就是为这个写的，
+   * 而全仓此前 **0 个调用点**。
+   */
+  test("卸载清理：clearAnnotations(owner) 只清自己的，兄弟块的高亮仍然活着", async () => {
+    const r = await page.evaluate((html) => {
+      for (const name of [...CSS.highlights.keys()]) CSS.highlights.delete(name);
+      window.__M.__resetOwnersForTest?.();
+      const wrap = document.createElement("div");
+      wrap.innerHTML = html;
+      document.body.appendChild(wrap);
+      const index = window.__M.buildIndex(wrap.querySelector("#root"));
+      const anno = { id:"a1", messageId:"m1", blockIndex:0, start:0, end:4, quote:"", marks:["critic"], note:"", ui:{mode:"open",pinned:false,dx:0,dy:0} };
+      window.__M.paintAnnotations(index, [anno], undefined, "m1:0");
+      window.__M.paintAnnotations(index, [anno], undefined, "m1:1");
+      const before = [...CSS.highlights.keys()].sort();
+      window.__M.clearAnnotations(undefined, "m1:0");   // 块 0 被卸载
+      const after = [...CSS.highlights.keys()].sort();
+      // 再卸一次（幂等：重复卸载不抛错、不误删别人）
+      window.__M.clearAnnotations(undefined, "m1:0");
+      const twice = [...CSS.highlights.keys()].sort();
+      wrap.remove();
+      return { before, after, twice };
+    }, MD);
+    assert.equal(r.before.length, 2, "前提：两个 owner 各有一条高亮（否则这条测不到清理）");
+    assert.deepEqual(r.after, ["anno-critic--m1-1"], "只清被卸载的那个 owner");
+    assert.deepEqual(r.twice, ["anno-critic--m1-1"], "重复卸载是幂等的，不误删兄弟");
+  });
+
   test("重渲染后旧 Range 失效，重新 paint 能恢复", async () => {
     const r = await page.evaluate((html) => {
       for (const name of [...CSS.highlights.keys()]) CSS.highlights.delete(name);

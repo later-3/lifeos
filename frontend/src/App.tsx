@@ -12,6 +12,7 @@ import { addCommentRef, attachableComment, commentRefLabel, commentRefPreview, r
 import { commentsToText } from "./api/review-comment-copy";
 import { groupAnnotationsByReply } from "./api/anno-groups";
 import { chatSurfaceOf, columnCountOf, emptySessionCopyOf, listSurfaceOf, switchSurfaceOf } from "./api/boot-state";
+import { entryTargetOf } from "./api/entry-target";
 import { rebuildHighlightStyles } from "./api/annotations";
 import { useToast } from "./design/toast";
 import { AgentConfigModal } from "./views/AgentConfig";
@@ -3369,23 +3370,25 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
          * 缓存命中也播种：缓存里的 activity 可能与服务端不同步，但随后的 `fetched` 会覆盖它。
          */
         syncSlotsFromRows(found.id, groups);
-        // URL 指定了项目 = 用户明确要看这个项目：只在这个项目里找会话，不拿别的项目"记住的会话"顶上
-        // （2026-10-19 实测：?project=<空项目> 会被上次的 workspace 会话顶掉）
-        const wantGroup = wantProject === null ? undefined : groups.find((g) => g.project.id === wantProject);
+        /*
+         * 落点判定全部交给 `entryTargetOf`（Task 0042 · P1-d）：
+         * URL 的三键与"服务端此刻的项目/会话"可能对不上，旧实现在这里**静默替换**
+         * （实测 `?project=workspace&session=<属于lifeos>` 会打开 workspace 的最新会话并改写 URL）。
+         * 现在：会话说了算、不一致要说、不存在要说、草稿不是缺失 —— 四条都在纯函数里可穷举。
+         */
         const remembered = readLast(lastSessionKey(found.id));
-        const candidates = (wantGroup === undefined
-          ? [wantSession, remembered]
-          : [wantSession, ...wantGroup.sessions.map((session) => session.sessionId)]
-        ).filter((value): value is string => value !== null && value !== undefined);
-        const group = wantGroup
-          ?? groups.find((g) => g.sessions.some((session) => candidates.includes(session.sessionId)))
-          ?? groups.find((g) => g.project.isDefault) ?? groups[0];
-        setSelectedProjectId(group?.project.id);
-        // URL 给了项目、没给会话 = 草稿（点过“新建会话”的状态）：不打开任何会话（2026-10-29 决策）。
-        // 完全没有参数时仍走下面的“接着上次会话”，不改打开应用的习惯。
-        if (wantGroup !== undefined && wantSession === null) { setResolving(false); return; }
-        const target = candidates.find((sid) => group?.sessions.some((session) => session.sessionId === sid)) ?? pickLatest(group?.sessions ?? [])?.sessionId;
-        if (target !== undefined) await openSession(found, target);
+        const target = entryTargetOf({
+          wantProject: wantProject ?? undefined,
+          wantSession: wantSession ?? undefined,
+          groups,
+          remembered,
+        });
+        setSelectedProjectId(target.projectId);
+        // 事实不一致时明说（这一条会被页面渲染成顶部提示条，用户能读到也能关掉）
+        if (target.notice !== undefined) setTailError(target.notice);
+        // 草稿：不打开任何会话（2026-10-29 决策）；其余情形有 target.sessionId 才开
+        if (target.draft) { setResolving(false); return; }
+        if (target.sessionId !== undefined) await openSession(found, target.sessionId);
       } finally {
         setResolving(false);          // 会话解析收尾：此后"没有会话"才能被当成草稿态（Task 0019）
         setGroupsReady(true);         // 同一条纪律：会话列不能因为一次异常永久停在骨架

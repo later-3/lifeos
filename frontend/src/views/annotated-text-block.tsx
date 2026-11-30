@@ -17,12 +17,19 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import {
-  annotationsAt, buildIndex, paintAnnotations, quoteOf, toOffset, toRange,
+  annotationsAt, buildIndex, clearAnnotations, paintAnnotations, quoteOf, toOffset, toRange,
   type Annotation, type BlockIndex,
 } from "../api/annotations";
 import { AnnotationCard, AnnotationDraft } from "./annotation-card";
 import { markById } from "../api/marks";
 import { Markdown } from "./message-markdown";
+
+/**
+ * 高亮归属的唯一拼法（Task 0042 · P1-e）：画与清必须用**同一个**字符串。
+ * 两处各拼一遍就会漏（改了名字前缀而清那边没改 → 清不掉，而且没有任何报错）。
+ */
+const ownerOf = (messageId: string | undefined, blockIndex: number | undefined): string =>
+  `${messageId ?? "anon"}:${blockIndex ?? "x"}`;
 
 /**
  * 草稿框（"新建批注"卡片）的入口在 Task 0018 改为**选中功能条上的「批注」按钮**（外部 draftRequest 触发）。
@@ -150,10 +157,29 @@ export function AnnotatedTextBlock({ text, blockIndex, messageId, annotations, a
     const index = buildIndex(host);
     indexCache.current = { host, text, annotations, visibleLength, index };
     indexRef.current = index;
-    paintAnnotations(index, annotations, undefined, `${messageId ?? "anon"}:${blockIndex ?? "x"}`);
+    const owner = ownerOf(messageId, blockIndex);
+    paintAnnotations(index, annotations, undefined, owner);
   });
 
-  useEffect(() => () => { clearHideTimer(); }, []);
+  /*
+   * 卸载时清掉**自己这个 owner** 的高亮（Task 0042 · P1-e）。
+   *
+   * 为什么必须有：`CSS.highlights` 是**全局注册表**，Range 失效不会自动从里面消失。
+   * 行级窗口（P3）之后，往上滚会把旧行卸载、往下滚再挂回来 —— 卸载的块留在注册表里的
+   * `Highlight` 对象就一直挂着已断开的 Range（浏览器不报错，只是白占内存与树遍历）。
+   * 实测：`clearAnnotations()` 全仓 **0 个调用点**（它本来就是为这个场景写的）。
+   *
+   * 为什么按 owner 而不是全清：同一屏有几十个正文块，全清会把别人的高亮一起擦掉 ——
+   * 那正是 C025 的缺陷（"鼠标靠近才高亮"）。
+   *
+   * deps 是 `owner`：owner 变了（消息/块被复用）时先清旧的，再由 paint effect 画新的。
+   * `clearHideTimer` 一起在这里收（原来那行 effect 合并进来，少一个 effect）。
+   */
+  const owner = ownerOf(messageId, blockIndex);
+  useEffect(() => () => {
+    clearHideTimer();
+    clearAnnotations(undefined, owner);
+  }, [owner]);
 
   // 窗口尺寸/滚动变化：重算宿主矩形（浮框位置依赖它）
   useEffect(() => {
