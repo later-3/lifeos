@@ -11,19 +11,33 @@ import { headerTitleOf } from "../frontend/src/api/header-strip.ts";
 
 // ---------- 切 Agent：缓存命中就不闪骨架（2026-11-29） ----------
 
-test("switchSurfaceOf：缓存有消息→content（零闪烁），否则 loading", () => {
+test("switchSurfaceOf：缓存有消息→content（零闪烁），未命中→blank（不立骨架，P5）", () => {
   // 命中：有 200 条消息 → 直接画内容，不等 fetchGroups
   assert.equal(switchSurfaceOf({ cachedMessageCount: 200, hasCachedMeta: true }), "content");
   assert.equal(switchSurfaceOf({ cachedMessageCount: 1, hasCachedMeta: false }), "content", "哪怕没 meta 也先画消息");
-  // 未命中
-  assert.equal(switchSurfaceOf({ cachedMessageCount: undefined, hasCachedMeta: false }), "loading");
-  assert.equal(switchSurfaceOf({ cachedMessageCount: 0, hasCachedMeta: true }), "loading", "空缓存不算命中");
+  /*
+   * 未命中：`blank` 而不是 `loading`（Task 0042 · P5）。
+   * 等待有界（切 Agent ≈175ms + 会话详情 ≈200ms），骨架会把"点了"变成"卡了一下"，
+   * 且它与真实消息结构不同，出现即跳版。参考 pi-web `AppShell.tsx:885`（恢复期不画占位）。
+   * 活性：改回 `"loading"` → 本条与 boot-frames 的 I5 一起红。
+   */
+  assert.equal(switchSurfaceOf({ cachedMessageCount: undefined, hasCachedMeta: false }), "blank");
+  assert.equal(switchSurfaceOf({ cachedMessageCount: 0, hasCachedMeta: true }), "blank", "空缓存不算命中");
 });
 
 // ---------- 列表：骨架 / 空 / 有内容 ----------
 
-test("列表：没就绪且没内容 = 加载中", () => {
+test("列表：没就绪且没内容 = 加载中（冷启动）", () => {
   assert.equal(listSurfaceOf({ ready: false, count: 0 }), "loading");
+  assert.equal(listSurfaceOf({ ready: false, count: 0, mode: "cold" }), "loading", "显式 cold 同义");
+});
+
+test("列表：**应用内导航**中没内容 = blank（不立骨架，P5）", () => {
+  assert.equal(listSurfaceOf({ ready: false, count: 0, mode: "navigate" }), "blank");
+  // 有内容仍然优先（骨架/空白都不该盖住已经画出来的行）
+  assert.equal(listSurfaceOf({ ready: false, count: 14, mode: "navigate" }), "ready", "内容优先于一切");
+  // 就绪且空 = 真空态（不是 blank：这是服务端确认过的事实）
+  assert.equal(listSurfaceOf({ ready: true, count: 0, mode: "navigate" }), "empty");
 });
 
 test("列表：没就绪但**已有内容**（缓存/接口先到）= 直接画内容，不出骨架", () => {
@@ -65,6 +79,17 @@ test("聊天区：有会话但消息没到 = 加载中（不是空会话）", ()
   assert.equal(chatSurfaceOf({ ...idle, sessionId: "s1", selectedProjectId: "workspace", messagesLoading: true }), "loading");
 });
 
+test("聊天区：**导航中**没内容 = blank —— 不画骨架、也不写任何结论（P5）", () => {
+  const nav = { ...idle, mode: "navigate" };
+  assert.equal(chatSurfaceOf({ ...nav, sessionId: "s1", selectedProjectId: "workspace", messagesLoading: true }), "blank");
+  assert.equal(chatSurfaceOf({ ...nav, resolving: true }), "blank", "解析中也不写「先选择项目」");
+  assert.equal(chatSurfaceOf(nav), "blank", "连真空态都不写（还没确定）");
+  // 有消息仍然优先：导航中一次失败/慢刷新不该把已经渲染出来的对话换成空白或错误页
+  assert.equal(chatSurfaceOf({ ...nav, messageCount: 3 }), "content");
+  // 失败优先于 blank：用户要知道"取不到"，而不是看一片空白
+  assert.equal(chatSurfaceOf({ ...nav, loadFailure: { kind: "timeout" } }), "error");
+});
+
 test("聊天区：消息已到 = 内容（即使首屏恢复尚未收尾，内容优先——避免后退到骨架）", () => {
   assert.equal(
     chatSurfaceOf({ ...idle, resolving: true, sessionId: "s1", selectedProjectId: "workspace", messageCount: 2 }),
@@ -72,7 +97,7 @@ test("聊天区：消息已到 = 内容（即使首屏恢复尚未收尾，内�
   );
 });
 
-test("聊天区：确实没有项目 = 先选择项目", () => {
+test("聊天区：确实没有项目 = 先选择项目（冷启动/已就绪）", () => {
   assert.equal(chatSurfaceOf(idle), "empty-project");
 });
 

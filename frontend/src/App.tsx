@@ -456,6 +456,17 @@ export default function App() {
     displayPrefsOpen, setDisplayPrefsOpen,
   } = appearance;
 
+  /**
+   * 这一帧的等待是**冷启动**还是**应用内导航**（Task 0042 · P5）。
+   *
+   * 两者的体感要求相反：冷启动用户没有参照物，需要一点"在动"的反馈（骨架）；
+   * 而切 Agent / 切会话是用户**刚点的动作**，等待有界，骨架只会把"点了"变成"卡了一下"
+   *（用户 2026-11-30 原话"还是有那种加载的感觉"）。
+   * 参考 pi-web `components/AppShell.tsx:885`：恢复期 `showPlaceholder = false`，什么都不画。
+   *
+   * 只由首屏恢复流程收尾时置 false —— 之后一直是 `navigate`，刷新页面才会回到 `cold`。
+   */
+  const [coldStart, setColdStart] = useState(true);
   const [sessionId, setSessionId] = useState<string>();
   const [messages, setMessages] = useState<Message[]>([]);
   /**
@@ -3393,6 +3404,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         setResolving(false);          // 会话解析收尾：此后"没有会话"才能被当成草稿态（Task 0019）
         setGroupsReady(true);         // 同一条纪律：会话列不能因为一次异常永久停在骨架
         setAgentsReady(true);
+        setColdStart(false);          // 首屏恢复结束：此后所有等待都是"应用内导航"（P5：不立骨架）
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -4015,7 +4027,9 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    */
   const headerTitle = headerTitleOf({ sessionId, displayTitle: sessionTitle, resolving });
   /** 聊天区表面（Task 0019）：纯函数判定，页面只按结论画。 */
+  const surfaceMode = coldStart ? "cold" as const : "navigate" as const;
   const chatSurface = chatSurfaceOf({
+    mode: surfaceMode,
     resolving, sessionId, selectedProjectId, messagesLoading, messageCount: messages.length,
     ...(loadFailure !== undefined ? { loadFailure } : {}),
     // 项目级空态的文案要区分"有 11 条对话"与"一条都没有"（P1-S2）：计数就来自列表数据本身
@@ -4296,8 +4310,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 页面不写条件组合——写在这就只剩"按结论画"，不会再有人加出"骨架 + 真实行同框"那种组合。
    */
   const sessionRowCount = groups.reduce((sum, group) => sum + group.sessions.length, 0);
-  const agentSurface = listSurfaceOf({ ready: agentsReady, count: agents.length });
-  const sessionSurface = listSurfaceOf({ ready: groupsReady, count: groups.length });
+  const agentSurface = listSurfaceOf({ ready: agentsReady, count: agents.length, mode: surfaceMode });
+  const sessionSurface = listSurfaceOf({ ready: groupsReady, count: groups.length, mode: surfaceMode });
   const leftColumns = (
     <>
       {!folded.nav && (
@@ -4997,6 +5011,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 * 改前：`sessionId === undefined` 一成立就画「先选择项目」，`sessionId !== undefined`
                 * 且 messages 为空就画「发一条消息开始对话」—— 前者在刷新首帧必然出现（sessionId 尚未播种），
                 * 后者在每条会话打开时闪一次（消息还在路上）。两处都是把"没到"当成"没有"。
+                */}
+              {/*
+                * `blank`（Task 0042 · P5）：应用内导航中且没有内容 → **什么都不画**。
+                * 不画骨架（把"点了"变成"卡了"），也不写任何结论（「先选择项目」「发一条消息开始对话」
+                * 都会在 200ms 后被推翻 —— 规范 2.32「未就绪不写结论」）。
                 */}
               {chatSurface === "loading" && <MessageSkeleton rows={4} />}
               {chatSurface === "error" && loadFailure !== undefined && (

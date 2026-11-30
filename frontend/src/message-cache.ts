@@ -38,8 +38,18 @@ import type { Message } from "./views/Message";
  */
 export type CachedMeta = { running?: boolean } & Record<string, unknown>;
 
-/** 缓存条目的存活上限。60 s 是"用户切走再切回"的典型窗口（读别的会话、翻列表）。 */
-export const MESSAGE_CACHE_TTL_MS = 60_000;
+/**
+ * 缓存条目的存活上限（Task 0042 · P5：60s → 600s）。
+ *
+ * 为什么可以拉长：`loadMessages` 本来就是"先画缓存，再**后台**重取并覆盖"（Task 0016 · B1），
+ * 所以 TTL 只决定"要不要立刻画"，不决定"内容是否正确"—— 画旧内容之后 200ms 内就被真相覆盖。
+ * 丢内容的唯一防线是 `cacheableOf()`：**正在跑的会话根本不进缓存**（`meta.running` 或被事件标脏）。
+ *
+ * 60s 的代价实测：切 Agent → 切回（先看别的助手、再回来）很容易超过 1 分钟，
+ * 命中率低 = 每次回来都要先等一次往返，而这正是用户说的"还是有那种加载的感觉"。
+ * 600s 对应"同一个工作段落内的来回切换"；超过 10 分钟基本是换了任务，重取是应该的。
+ */
+export const MESSAGE_CACHE_TTL_MS = 600_000;
 
 /** 最多缓存多少个会话。8 个 = 手机抽屉一屏可见的行数，再多也记不住。 */
 export const MESSAGE_CACHE_MAX = 8;
