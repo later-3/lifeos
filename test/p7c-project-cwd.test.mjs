@@ -196,7 +196,7 @@ test("T-M22【P1-N1】`ask`/`send` 建的 peer 会话 cwd = 项目 path（不是
    * 只要工具返回了，那条 peer 会话就已经建好，可以直接读它的 cwd。
    * 不调模型：`send` 只是 `runTurn` 起一轮，模型不可用时那一轮会失败，但**会话已经建出来了**。
    */
-  const result = await send.execute("t1", { agent: "peer-b", message: "cwd 探针" });
+  const result = await send.execute("t1", { agent: "peer-b", message: "cwd 探针", session: { kind: "new" }, projectId, featureId: "f-default", task: { kind: "one", taskId: "0001" } });
   const sessionId = result.details?.sessionId;
   assert.equal(typeof sessionId, "string", `send 回执要带 sessionId：${JSON.stringify(result.details)}`);
 

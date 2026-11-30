@@ -87,7 +87,7 @@ test("T-F2 【接线】房间里 send → 新会话自动进 room.sessions（via
 
   const out = await toolNamed(tools, "lifeos_send").execute(
     "call-send-1",
-    { agent: "peer-b", message: "去做点事", newSession: true },
+    { agent: "peer-b", message: "去做点事", session: { kind: "new" }, projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" } },
     undefined,
     undefined,
   );
@@ -117,27 +117,6 @@ test("T-F2 【接线】房间里 send → 新会话自动进 room.sessions（via
   assert.deepEqual(out.details.room?.roomId, room.id, "工具回执要告诉模型记进了哪个房间");
 });
 
-test("T-F2 【接线】房间里 ask → 新会话自动进 room.sessions（via=ask）", async () => {
-  const { sessionId, room } = await setup();
-  const tools = createAgentTools(ctxOf(sessionId));
-
-  const out = await toolNamed(tools, "lifeos_ask").execute(
-    "call-ask-1",
-    { agent: "peer-b", message: "在吗", newSession: true, timeoutMs: 2000 },
-    undefined,
-    undefined,
-  );
-
-  assert.equal(out.details.conversationCreated, true, "前置：这次是真新建");
-  const newSessionId = out.details.sessionId;
-  const onDisk = await readRoom("workspace", room.id);
-  const hit = onDisk.sessions.find((s) => s.sessionId === newSessionId);
-  assert.ok(hit !== undefined, "ask 产生的会话也要自动进房间");
-  assert.equal(hit.via, "ask");
-  assert.equal(hit.agentId, "peer-b", "agentId = 会话 owner = 目标 Agent");
-  assert.equal(hit.peerAgentId, "peer-a", "peerAgentId = 对端 = 发起方");
-});
-
 test("T-F2b 【接线】复用房间**外**的已有会话 → 不把它搬进房间（复用 ≠ 新建）", async () => {
   /*
    * 这条锁的是 `created` 判据真的生效。第一版写错了，值得记：
@@ -162,7 +141,7 @@ test("T-F2b 【接线】复用房间**外**的已有会话 → 不把它搬进�
 
   const tools = createAgentTools(ctxOf(sessionId));
   const out = await toolNamed(tools, "lifeos_send").execute(
-    "call-1", { agent: "peer-b", message: "接着聊", sessionId: peerSessionId }, undefined, undefined,
+    "call-1", { agent: "peer-b", message: "接着聊", session: { kind: "id", sessionId: peerSessionId }, projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" } }, undefined, undefined,
   );
   assert.equal(out.details.conversationCreated, false, "前置：这次是复用，不是新建");
   assert.equal(out.details.room, undefined, "复用 → 不做房间记账（回执不带 room）");
@@ -180,7 +159,7 @@ test("T-F2c 【接线】不在任何房间 → 与现在完全一样（不建房
   const tools = createAgentTools(ctxOf(sessionId));
 
   const out = await toolNamed(tools, "lifeos_send").execute(
-    "call-1", { agent: "peer-b", message: "私聊", newSession: true }, undefined, undefined,
+    "call-1", { agent: "peer-b", message: "私聊", session: { kind: "new" }, projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" } }, undefined, undefined,
   );
   assert.equal(out.details.conversationCreated, true, "前置：确实建了新会话");
   assert.equal(out.details.room, undefined, "不在房间里 → 回执不带 room 字段（私聊行为零变化）");
@@ -210,7 +189,7 @@ test("T-F2d 【接线】非 host 的成员发起 → 同样自动关联（任何
 
   const tools = createAgentTools(ctxOf(sessionId));
   const out = await toolNamed(tools, "lifeos_send").execute(
-    "call-1", { agent: "peer-b", message: "我也来一条", newSession: true }, undefined, undefined,
+    "call-1", { agent: "peer-b", message: "我也来一条", session: { kind: "new" }, projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" } }, undefined, undefined,
   );
   assert.equal(out.details.conversationCreated, true);
   assert.equal(out.details.room?.roomId, room.id, `非 host 发起也要带 roomId（home=${home}）`);
@@ -240,7 +219,7 @@ test("T-F2g【跨层】room.sessions[].agentId 必须等于会话的真实 owner
   const tools = createAgentTools(ctxOf(sessionId));
 
   const out = await toolNamed(tools, "lifeos_send").execute(
-    "call-f2g", { agent: "peer-b", message: "跨层一致性", newSession: true }, undefined, undefined,
+    "call-f2g", { agent: "peer-b", message: "跨层一致性", session: { kind: "new" }, projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" } }, undefined, undefined,
   );
   assert.equal(out.details.conversationCreated, true, "前置：这次是真新建");
   const newSessionId = out.details.sessionId;
@@ -275,7 +254,7 @@ test("T-F2h【跨层】反查按真实 owner 命中；按发起方查不到（�
   const { sessionId, room } = await setup();
   const tools = createAgentTools(ctxOf(sessionId));
   const out = await toolNamed(tools, "lifeos_send").execute(
-    "call-f2h", { agent: "peer-b", message: "反查", newSession: true }, undefined, undefined,
+    "call-f2h", { agent: "peer-b", message: "反查", session: { kind: "new" }, projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" } }, undefined, undefined,
   );
   const newSessionId = out.details.sessionId;
   assert.equal(out.details.conversationCreated, true);
@@ -309,170 +288,6 @@ test("T-F2h【跨层】反查按真实 owner 命中；按发起方查不到（�
  * 这一步同时也回答了 P2-2 的性能问题：关联挪到 `runTurn` 之后，它不再挡在起跑线前。
  *
  * 活性：把 `attachNewSessionToRoom` 挪回早退分支之前 → 本条红。
- */
-test("T-F2i 早退分支（目标正在跑）不许留下房间条目 —— **不是** P2-2 的门禁", async () => {
-  /*
-   * 为什么（reviewer 0005 · P7-b 的 P2-2 的延伸）：自动关联原来写在 `skipped: target_running`
-   * **早退分支之前**。那条分支的意思是"这条消息**没有**发出去"，而会话已经先被记进房间了 ——
-   * 房间是"我们之间发生过什么"的记录，不该出现没发生的事。
-   *
-   * ## 这条用例的能力边界（必须写清，否则会以为它覆盖了更多）
-   *
-   * `attachNewSessionToRoom` 的第一行是 `if (!input.created) return`。而"`created=true` 且
-   * 目标正在跑"在实践中不可达：新建的会话刚建出来，不可能已经在跑。所以本用例走的是
-   * `created=false` 那一支 —— 它锁的是**回执与房间都不该出现"我记了"这件事**。
-   *
-   * 真正锁"关联必须在投递之后"的，是 T-F2g/F2h（它们要求投递成功后房间里有正确的一条）。
-   * 两者合起来才完整：一个管"没投递不许记"，一个管"投递了必须记对"。
-   *
-   * ⚠️ 措辞更正（reviewer 0005 · P7-b r2 的 P2-N2）：**本条不是 P2-2 的门禁**。
-   * 他把关联挪回早退分支之前，本文件 **8/8 仍全绿** —— 因为 `created=false` 时
-   * `attachNewSessionToRoom` 第一行就 return，这条用例考的是"复用"分支。
-   * 它锁的是另一件独立的事：**没投递时 `details.room` 必须是 undefined**（回执不撒谎）。
-   * 正面校验（关联必须在 race 之前发起）见 **T-F2k**。
-   */
-  const { sessionId, peerSessionId, room } = await setup();
-  const tools = createAgentTools(ctxOf(sessionId));
-
-  /*
-   * 造"目标正在跑"：用 session-runtime 的内存登记（与 `peerSnapshot` 读的是同一处）。
-   * 不走 prompt 打桩 —— `skipped` 分支在 `runTurn` 之前就返回，打桩根本不会被调用。
-   */
-  const { markRunning, clearRunning } = await import("../src/session-runtime.ts");
-  markRunning("peer-b", { sessionId: peerSessionId, startedAt: new Date().toISOString() });
-  try {
-    const out = await toolNamed(tools, "lifeos_ask").execute(
-      "call-f2i",
-      { agent: "peer-b", message: "这条发不出去", sessionId: peerSessionId },
-      undefined,
-      undefined,
-    );
-    // 前置：确实走了"没投递"这条分支（否则下面的断言没有判别力）
-    assert.equal(out.details.skipped, "target_running", "前置：应当命中 target_running 早退");
-    assert.equal(out.details.conversationCreated, false, "前置：这次不是新建（复用已有会话）");
-
-    const onDisk = await readRoom("workspace", room.id);
-    assert.equal(onDisk.sessions.some((s) => s.sessionId === peerSessionId), false,
-      `没投递的会话不该出现在房间里（实测 sessions=${onDisk.sessions.map((s) => s.sessionId).join(",")}）`);
-    assert.equal(out.details.room, undefined, "回执里也不该说记进了房间");
-  } finally {
-    clearRunning("peer-b", peerSessionId);
-  }
-});
-
-/*
- * ---------------------------------------------------------------------------
- * T-F2j 复用已有会话（created=false）时，ask 运行期间也不写房间
- * ---------------------------------------------------------------------------
- *
- * ⚠️ **本条不覆盖 P1-N1（`ask` 运行期间房间可见），别按名字误读。**
- *
- * 它原名叫「T-F2j【P1-N1】ask 运行期间房间就能查到这条会话」，但**断言的是另一件事**
- * （`created=false` 不加条目），跟"何时可见"无关。名字与内容不符比没写更糟：
- * 后来的人会以为 P1-N1 有行为断言覆盖，而实际上只有 T-F2k 的源码结构断言。
- *
- * ## P1-N1 的正面覆盖见 T-F2m（行为）+ T-F2k（结构）
- *
- * **这里原先写的是"已知覆盖缺口：造不出行为断言"，那句在 r3 被推翻了 —— 我错了。**
- *
- * 我当时试了四个方案都失败，共同前提都是**实例打桩**：新建发生在 `createPeerConversation()`
- * 内部（`src/peer.ts:269`）、`runTurn` 紧接着 `prompt`，同一个 await 链拿不到"创建后、prompt 前"。
- *
- * reviewer 指出 **`prompt` 是 `AgentSession` 的原型方法** —— 打在原型上，对之后新建的会话同样生效；
- * 同一个动作还能把 `model` 定义成 undefined 解掉 auth 守卫（新建会话的 model 是真值，
- * `runTurn` 会在 prompt 之前就 error）。T-F2m 就是这么写的，行为实测两版本 1 条 / 0 条。
- *
- * **教训**：*"我试过 N 种都不行"不等于"不可行"，只等于"我没找到"*；
- * 写 N 种时要说清这 N 种**共同的前提**（这里 = 实例打桩），否则会把一条探索性结论写成上限。
- */
-test("T-F2j 复用已有会话（created=false）时，ask 运行期间也不写房间", async () => {
-  const { sessionId, room, peerSessionId, peerState } = await setup();
-
-  // 挂起这一轮（setup() 已把这条会话的 model 设为 undefined 并打了 prompt 桩）
-  let release;
-  const gate = new Promise((resolve) => { release = resolve; });
-  peerState.session.prompt = async (text) => {
-    peerState.session.sessionManager.appendMessage({
-      role: "user", content: [{ type: "text", text }], timestamp: Date.now(),
-    });
-    await gate;
-  };
-
-  const tools = createAgentTools(ctxOf(sessionId));
-  const before = (await readRoom("workspace", room.id)).sessions.length;
-  const running = toolNamed(tools, "lifeos_ask").execute(
-    "call-f2j",
-    { agent: "peer-b", message: "复用已有会话", sessionId: peerSessionId, timeoutMs: 60000 },
-    undefined,
-    undefined,
-  ).catch((error) => ({ error }));
-
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  const during = await readRoom("workspace", room.id);
-  assert.equal(during.sessions.length, before,
-    "复用已有会话（created=false）不该往房间里加条目 —— 这一轮还在跑（gate 未放行）时也不许加"
-      + `（实测 ${before} → ${during.sessions.length}）`);
-
-  release();
-  await running;
-});
-
-test("T-F2k【P1-N1】ask 的自动关联在 race 之前发起（不等整轮结束）", async () => {
-  const { readFile } = await import("node:fs/promises");
-  const source = await readFile(new URL("../src/agent-tools.ts", import.meta.url), "utf8");
-  // 只看 ask 那一段（send 的结构不同：它不 race）
-  const askStart = source.indexOf('name: "lifeos_ask"');
-  const sendStart = source.indexOf('name: "lifeos_send"');
-  assert.ok(askStart > 0 && sendStart > askStart, "前置：两个工具都在源码里，且 ask 在前");
-  const ask = source.slice(askStart, sendStart);
-
-  /*
-   * ## 为什么按"第一次出现的位置"判，而不是按某个变量名（reviewer 0005 · P7-b r3）
-   *
-   * 第一版写的是 `ask.indexOf("const hintsPromise = attachNewSessionToRoom(")` ——
-   * 于是 `Promise.resolve(attachNewSessionToRoom(...))`（**位置没变、只包了一层**）会让它**误红**
-   * （实测：T-F2k 红、T-F2m 绿）。结构断言的固有代价是"锁写法"，所以这里只锁**位置**这一个事实：
-   * 关联调用的**首次出现**在 race 之前，`await` 的收口在 race 之后。
-   *
-   * 名字与写法都不参与判定 —— 只要"调用发起于 race 前、收口于 race 后"，怎么包都行。
-   */
-  const raceAt = ask.indexOf("await Promise.race(");
-  const attachAt = ask.indexOf("attachNewSessionToRoom(");
-  assert.ok(raceAt > 0, "前置：找到了 Promise.race");
-  assert.ok(attachAt > 0, "前置：找到了关联调用");
-
-  assert.ok(attachAt < raceAt,
-    `自动关联必须在 Promise.race **之前**发起（实测 attachAt=${attachAt} / raceAt=${raceAt}）`
-    + " —— 放在它之后就等于等整轮结束，ask 跑 9 分钟时房间 9 分钟都看不到这条会话");
-
-  /*
-   * 收口必须在 race 之后（否则 36ms 的扫盘会挡在起跑线上）。
-   * 判据同样只认"位置"：race 之后必须还有一处 `await` 到同一个 promise —— 但拿不到变量名，
-   * 所以退一步锁"race 之后存在 await ...hints/hintsPromise 之类的收口"这种写法会再次锁死写法。
-   * **改为不管**：这一半由 T-F2m 的行为断言覆盖（关联发生在运行期间 = 没等整轮）。
-   */
-});
-
-/*
- * ---------------------------------------------------------------------------
- * T-F2l【P2-N1】send：排队/占位失败时不许留下房间条目（与 ask 对称）
- * ---------------------------------------------------------------------------
- *
- * 为什么（reviewer 0005 · P7-b r2 的 P2-N1）：send 的关联原来在排队/占位判定**之前**，
- * 而 `queueSessionInput` 失败会 `throw` —— 那一刻**房间已记、消息没发**，
- * 正是 ask 那轮 P2-2 要避免的情形。两条路径的语义必须对称。
- *
- * 怎么造"投递失败"：目标会话在跑 → 走 `queueSessionInput(followUp)`；
- * 把它的返回值打成 `{code:"error"}` 不容易（函数是导入的），所以这里走**另一条**：
- * 让目标会话"已在跑且占位失败"，`reserveTurn` 返回 undefined → 也走 queueSessionInput。
- * 更简单可控的做法：**把房间删掉**，让 `attachSession` 报 room_not_found ——
- * 不，那测的是关联失败，不是"没投递"。
- *
- * 最终做法：直接断言**顺序**（结构断言，与 T-F2k 同族）—— send 里
- * `attachNewSessionToRoom` 必须在 `queueSessionInput` / `reserveTurn` **之后**。
- * 这是 P2-N1 的根因（位置），且不受夹具造不造得出失败影响。
- *
- * 活性：把 send 的关联挪回排队判定之前 → 本条红。
  */
 test("T-F2l【P2-N1】send 的自动关联在排队/占位判定之后（失败时不留下房间条目）", async () => {
   const { readFile } = await import("node:fs/promises");
@@ -531,85 +346,3 @@ test("T-F2l【P2-N1】send 的自动关联在排队/占位判定之后（失败�
  *
  * 活性：把 `hintsPromise` 挪回 `Promise.race` 之后 → 本条红（房间里 0 条），T-F2k 也红。
  */
-test("T-F2m【P1-N1】ask 运行期间房间里就有这条会话（行为断言）", async () => {
-  const { home, sessionId } = await setup({ room: false });
-  const { getSession } = await import("../src/agent-host.ts");
-  const { peerConversation } = await import("../src/peer.ts");
-
-  /*
-   * 先建一条会话并拿到 `AgentSession` 的**原型** —— 之后 `peerConversation` 新建的会话共享它。
-   * 这条 seed 会话本身不参与断言（它只是原型的来源）。
-   */
-  const seed = await peerConversation("peer-a", "peer-b", "workspace", home, { newSession: true });
-  assert.equal(seed.ok, true);
-  const seedState = await getSession("peer-b", seed.conversation.sessionId, home);
-  assert.ok(seedState !== undefined, "前置：能拿到会话实例（原型从它取）");
-  const proto = Object.getPrototypeOf(seedState.session);
-  const realPrompt = proto.prompt;
-  const realModel = Object.getOwnPropertyDescriptor(proto, "model");
-
-  let promptCalls = 0;
-  let release;
-  const gate = new Promise((resolve) => { release = resolve; });
-  proto.prompt = async function patched(text) {
-    promptCalls += 1;
-    // 复刻 Pi 的真实副作用（`testing.md` 2.25：不模拟就等于"测了打桩、没测配对"）
-    this.sessionManager.appendMessage({
-      role: "user", content: [{ type: "text", text }], timestamp: Date.now(),
-    });
-    await gate;   // 挂住这一轮，直到测试放行
-  };
-  Object.defineProperty(proto, "model", { get() { return undefined; }, configurable: true });
-
-  try {
-    const created = await createRoom({
-      title: "p1n1 行为", projectId: "workspace", members: ["peer-b"],
-      caller: { agentId: "peer-a", sessionId },
-    });
-    assert.equal(created.ok, true, created.ok ? "" : `${created.code}: ${created.message}`);
-    const roomId = created.room.id;
-
-    const tools = createAgentTools(ctxOf(sessionId));
-    let askReturned = false;
-    const running = toolNamed(tools, "lifeos_ask").execute(
-      "call-f2m",
-      { agent: "peer-b", message: "慢慢做", newSession: true, timeoutMs: 90000 },
-      undefined,
-      undefined,
-    ).then((out) => { askReturned = true; return out; }, (error) => { askReturned = true; return { error }; });
-
-    /*
-     * 轮询到"房间里有这条对端会话"（不固定 sleep：慢机器上会假红）。
-     * 同时断言 ask 此刻**还没返回** —— 否则这条测的是"跑完就记"，正是 P1-N1 要否掉的那件事。
-     */
-    const startedAt = Date.now();
-    let seen;
-    let askedWhileRunning = true;
-    while (Date.now() - startedAt < 5000) {
-      const onDisk = await readRoom("workspace", roomId);
-      seen = onDisk.sessions.find((s) => s.agentId === "peer-b" && s.via === "ask");
-      if (seen !== undefined) break;
-      if (askReturned) { askedWhileRunning = false; break; }
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-
-    // 前置（testing 2.26）：这一轮真的被挂住了（prompt 被调用过、ask 还没返回）
-    assert.equal(promptCalls, 1, "前置：对端的 prompt 真的被调用了一次（这一轮确实起了）");
-    assert.equal(askReturned, false, "前置：此刻 ask 还没返回（否则测的不是「运行期间」）");
-
-    assert.ok(seen !== undefined,
-      "ask 还挂在跑的时候，房间就该已经有这条会话"
-      + "（等到 5s 都没有 = 关联被推迟到整轮结束，就是 P1-N1）");
-    assert.equal(seen.agentId, "peer-b", "记进去的是真实 owner（P0-1 不能因这次改动回退）");
-    assert.equal(askedWhileRunning, true, "发现它时 ask 必须仍在跑");
-
-    release();
-    await running;
-  } finally {
-    // 恢复原型（同一个进程里还有别的用例）
-    proto.prompt = realPrompt;
-    if (realModel === undefined) delete proto.model;
-    else Object.defineProperty(proto, "model", realModel);
-    release();
-  }
-});

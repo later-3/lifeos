@@ -17,9 +17,9 @@ const setupHome = async () => {
   return home;
 };
 
-test("工具清单：lifeos_ask / lifeos_send 已注册（与 memory 工具同一批）", () => {
-  assert.ok(LIFEOS_TOOL_NAMES.includes("lifeos_ask"));
+test("工具清单：lifeos_send 已注册；lifeos_ask 已删除（2026-11-29 用户拍板）", () => {
   assert.ok(LIFEOS_TOOL_NAMES.includes("lifeos_send"));
+  assert.ok(!LIFEOS_TOOL_NAMES.includes("lifeos_ask"), "ask 已下掉，不得再注册");
 });
 
 test("目标校验：自己 → self；不存在 → unknown_agent；归档 → archived", async () => {
@@ -77,7 +77,6 @@ test("目标会话是完整 Life OS 会话：出现在它自己的项目里、�
     const expected = [...LIFEOS_TOOL_NAMES.filter((n) => n !== "lifeos_feature_add_member" && n !== "lifeos_feature_add_task"),
       "bash", "edit", "find", "grep", "ls", "powershell", "read", "write"].sort();
     assert.deepEqual(tools, expected, "目标会话拥有完整工具集（能力位工具按 Agent capabilities 裁剪）");
-    assert.ok(tools.includes("lifeos_ask"), "对端也能继续发起对话（同级，不是父子）");
     assert.ok(state.taskId !== undefined, "应当带当前 Task（与普通会话一致）");
   } finally { await rm(home, { recursive: true, force: true }); }
 });

@@ -102,72 +102,6 @@ const failPeer = (peerState) => {
   };
 };
 
-test("T-A1 ask：拿到 sessionId 后立刻 onUpdate（不等 runTurn 返回）", async () => {
-  const { sessionId, peerSessionId, peerState } = await setup();
-  const promptCalls = hangPeer(peerState);
-
-  const tools = createAgentTools({
-    agentId: "peer-a", projectId: "workspace", sessionId,
-    get taskId() { return undefined; },
-    onEnterTask: async () => {},
-  });
-
-  const updates = [];
-  const ask = toolNamed(tools, "lifeos_ask");
-  // execute 的第 4 个参数就是 onUpdate（pi/packages/agent/src/types.ts:487）
-  const running = ask.execute(
-    "call-1",
-    { agent: "peer-b", message: "在吗", sessionId: peerSessionId, timeoutMs: 500 },
-    undefined,
-    (partial) => { updates.push(partial); },
-  ).catch((error) => ({ error }));
-
-  // 等到两件事都发生（轮询而不是裸睡眠，P2-2）：
-  // ① onUpdate 到达；② 对端真的被叫起来（`runTurn` 比 onUpdate 晚，所以要分别等）。
-  await waitForUpdates(updates);
-  await waitFor(() => promptCalls.length > 0);
-
-  assert.equal(promptCalls.length, 1, "目标该被真的叫起来一次");
-  assert.ok(updates.length >= 1, "ask 必须在 runTurn 期间就调 onUpdate（现在一次都不调 → 必红）");
-
-  const withSession = updates.find((u) => u?.details?.sessionId === peerSessionId);
-  assert.ok(withSession !== undefined, "onUpdate 必须带 details.sessionId（结构化，不靠文案）");
-  assert.equal(withSession.details.agent, "peer-b", "details 里还要带目标 agent，界面要显示");
-
-  await running;
-});
-
-test("T-A1c 对端抛错时 onUpdate 也已经发过（P4 会用到的那根杆）", async () => {
-  /*
-   * reviewer 0005 · P2-2：原来的两杆只有"挂起 / 立即完成"，缺"对端 prompt 抛错"。
-   * P4 要引入"ask 超时失联 / 连续 send 覆盖"的可见信号，那时候"失败已经发生时
-   * 入口还在不在"就是必需前提——这里先把它锁住：**onUpdate 在 runTurn 之前就发过了**，
-   * 所以对端失败不应该把已经送出的句柄收回去。
-   */
-  const { sessionId, peerSessionId, peerState } = await setup();
-  failPeer(peerState);
-
-  const tools = createAgentTools({
-    agentId: "peer-a", projectId: "workspace", sessionId,
-    get taskId() { return undefined; },
-    onEnterTask: async () => {},
-  });
-
-  const updates = [];
-  const ask = toolNamed(tools, "lifeos_ask");
-  const result = await ask.execute(
-    "call-3",
-    { agent: "peer-b", message: "在吗", sessionId: peerSessionId, timeoutMs: 500 },
-    undefined,
-    (partial) => { updates.push(partial); },
-  ).catch((error) => ({ error }));
-
-  assert.ok(result !== undefined, "对端失败时 ask 仍要返回（不把异常直接打给模型）");
-  assert.ok(updates.length >= 1, "失败前 onUpdate 已经发过（句柄不会因对端失败而消失）");
-  assert.equal(updates.find((u) => u?.details?.sessionId === peerSessionId)?.details?.agent, "peer-b",
-    "details 仍是结构化字段（不信文案）");
-});
-
 test("T-A1b send：同样在返回前 onUpdate（一致性，两条路径一个形状）", async () => {
   const { sessionId, peerSessionId, peerState } = await setup();
   finishPeer(peerState);
@@ -182,7 +116,7 @@ test("T-A1b send：同样在返回前 onUpdate（一致性，两条路径一个�
   const send = toolNamed(tools, "lifeos_send");
   await send.execute(
     "call-2",
-    { agent: "peer-b", message: "派个活", sessionId: peerSessionId },
+    { agent: "peer-b", message: "派个活", session: { kind: "id", sessionId: peerSessionId }, projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" } },
     undefined,
     (partial) => { updates.push(partial); },
   ).catch(() => {});

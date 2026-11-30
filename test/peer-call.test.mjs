@@ -265,72 +265,7 @@ const peerCallEntries = (initiatorState) =>
   initiatorState.session.sessionManager.getBranch()
     .filter((entry) => entry.type === "custom" && entry.customType === PEER_CALL_ENTRY);
 
-test("T-A20a ask 真的会落 lifeos_peer_call（与 send 是两段代码，要各测一次）", async () => {
-  /*
-   * reviewer 0005 · r2 · P2-r2：原 T-A20 名字写 "ask / send" 但只驱动了 send；
-   * 实测删掉 ask 那处 `appendPeerCall`（`src/agent-tools.ts:512`）后全量 1751/1751 仍全绿 —— ask 零覆盖。
-   *
-   * 打桩：对端 prompt 永不 resolve（= ask 正在跑），用 `timeoutMs: 200` 让它及时返回；
-   * 断言只看**副作用**（条目落没落），不看返回值。
-   *
-   * ⚠️ 注意这条走的是 **ask 的 timeout 分支**（r3 · P2-s3）：它证明的是"超时返回时条目也已经在了"，
-   * **不**代表"ask 跑到底"那条路径 —— 后者由下一条 T-A20a2 覆盖（两条都跑，才说明条目在
-   * `runTurn` 之前就写、与 ask 怎么结束无关）。
-   */
-  const home = await freshHome("lifeos-peer-call-ask-", true);
-  const { tools, peerSessionId, initiatorState, peerState } = await peerTools(home);
-  peerState.session.prompt = async (text) => {
-    peerState.session.sessionManager.appendMessage({
-      role: "user", content: [{ type: "text", text }], timestamp: Date.now(),
-    });
-    await new Promise(() => {});   // 永不 resolve：模拟 ask 在跑
-  };
-  const ask = tools.find((tool) => tool.name === "lifeos_ask");
-  assert.ok(ask !== undefined);
-  await ask.execute(
-    "call-ask",
-    { agent: "peer-b", message: "在吗", sessionId: peerSessionId, timeoutMs: 200 },
-  ).catch(() => {});
-
-  const calls = peerCallEntries(initiatorState);
-  assert.equal(calls.length, 1, "ask 也要落一条 lifeos_peer_call（读路径的句柄来源）");
-  assert.equal(calls[0].data.toolCallId, "call-ask", "必须带上 toolCallId，否则读侧配不上");
-  assert.equal(calls[0].data.sessionId, peerSessionId);
-});
-
-test("T-A20a2 ask 未超时（对端立即答完）也落同一条条目 —— 与结束方式无关", async () => {
-  /*
-   * r3 · P2-s3 的补充：T-A20a 只覆盖了 **timeout 分支**。这条让对端的 prompt 立刻返回，
-   * ask 走到"跑完"那条路 —— 条目仍然要在，因为它在 `runTurn` **之前**就写了。
-   * 只测一支的话，"条目依赖 ask 怎么结束"这类回归不会被发现。
-   */
-  const home = await freshHome("lifeos-peer-call-ask-done-", true);
-  const { tools, peerSessionId, initiatorState, peerState } = await peerTools(home);
-  peerState.session.prompt = async (text) => {
-    peerState.session.sessionManager.appendMessage({
-      role: "user", content: [{ type: "text", text }], timestamp: Date.now(),
-    });
-    peerState.session.sessionManager.appendMessage({
-      role: "assistant", content: [{ type: "text", text: "在的" }], stopReason: "stop", timestamp: Date.now(),
-    });
-  };
-  const ask = tools.find((tool) => tool.name === "lifeos_ask");
-  assert.ok(ask !== undefined);
-  const result = await ask.execute(
-    "call-ask-2",
-    { agent: "peer-b", message: "在吗", sessionId: peerSessionId, timeoutMs: 5000 },
-  );
-  // 先确认打的桩真的生效了（否则这条会在"没人跑"的空集上判，testing 2.26）
-  assert.equal(result.details.timedOut, false, "对端立即答完 → 这一轮不能是超时返回");
-  assert.equal(result.details.state, "idle", "答完之后快照应当是 idle（说明 ask 真的跑完了）");
-
-  const calls = peerCallEntries(initiatorState);
-  assert.equal(calls.length, 1, "未超时那条路径也要有那条条目");
-  assert.equal(calls[0].data.toolCallId, "call-ask-2");
-  assert.equal(calls[0].data.sessionId, peerSessionId);
-});
-
-test("T-A20c send 真的会落 lifeos_peer_call（ask 那条见 T-A20a）", async () => {
+test("T-A20c send 真的会落 lifeos_peer_call", async () => {
   /*
    * 与 T-A20a 对称（reviewer 0005 · r2 · P2-r2 要求"两条各测一次"）。
    * send 不阻塞：对端 prompt 立即返回即可，断言只看副作用。
@@ -339,7 +274,7 @@ test("T-A20c send 真的会落 lifeos_peer_call（ask 那条见 T-A20a）", asyn
   const { tools, peerSessionId, initiatorState } = await peerTools(home);
   const send = tools.find((tool) => tool.name === "lifeos_send");
   assert.ok(send !== undefined);
-  await send.execute("call-2", { agent: "peer-b", message: "派个活", sessionId: peerSessionId }).catch(() => {});
+  await send.execute("call-2", { agent: "peer-b", message: "派个活", session: { kind: "id", sessionId: peerSessionId }, projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" } }).catch(() => {});
 
   const calls = peerCallEntries(initiatorState);
   assert.equal(calls.length, 1, "send 要落一条 lifeos_peer_call（读路径的句柄来源）");

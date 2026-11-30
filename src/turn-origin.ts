@@ -35,8 +35,18 @@ export type TurnOrigin =
     agentId: string;
     /** 发起方显示名（写入口时带上，读侧不必再查一次 agents 目录）。 */
     name?: string;
-    /** 通过哪个工具发起：`lifeos_ask` / `lifeos_send`。 */
+    /** 通过哪个工具发起（历史值：`lifeos_send`；旧会话可能还写着 `lifeos_ask`）。 */
     via?: string;
+    /**
+     * 发起方会话 id + 本次调用的 callId（阶段 C 回执用）。
+     *
+     * 为什么跟着消息走而不是搞登记表（用户 2026-11-27：「搞什么登记表呢？其实只需要一个钩子」）：
+     * 地址随消息落盘 → 进程重启后依然知道“这一轮完成后该叫醒谁”，且不需要额外同步失效。
+     * `callId` = 发起那次工具调用的 `toolCallId`；完成时拿它精确配对，
+     * 不会把“用户中途插话跑的那一轮”冒充成回执（Task 0014 · L4 同条纪律）。
+     */
+    initiatorSessionId?: string;
+    callId?: string;
   };
 
 export const USER_ORIGIN: TurnOrigin = { kind: "user" };
@@ -48,6 +58,8 @@ export type StoredOrigin = {
   name?: unknown;
   via?: unknown;
   turnId?: unknown;
+  initiatorSessionId?: unknown;
+  callId?: unknown;
   at?: unknown;
 };
 
@@ -63,6 +75,9 @@ export function parseOrigin(data: StoredOrigin | undefined): TurnOrigin | undefi
     agentId,
     ...(typeof data.name === "string" && data.name.trim() !== "" ? { name: data.name.trim() } : {}),
     ...(typeof data.via === "string" && data.via.trim() !== "" ? { via: data.via.trim() } : {}),
+    ...(typeof data.initiatorSessionId === "string" && data.initiatorSessionId.trim() !== ""
+      ? { initiatorSessionId: data.initiatorSessionId.trim() } : {}),
+    ...(typeof data.callId === "string" && data.callId.trim() !== "" ? { callId: data.callId.trim() } : {}),
   };
 }
 

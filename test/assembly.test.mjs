@@ -71,9 +71,9 @@ test("会话装配：8 内置 + 26 个 Life OS 自有工具全部启用；注入
     "lifeos_agent_create", "lifeos_agent_delete", "lifeos_task_create", "lifeos_task_list", "lifeos_task_enter",
     "lifeos_project_add", "lifeos_project_remove", "lifeos_project_list",
     "lifeos_memory_search", "lifeos_memory_record", "lifeos_memory_delete",
-    "lifeos_ask", "lifeos_send", "lifeos_agent_list", "lifeos_ask_list",
+    "lifeos_send", "lifeos_agent_list", "lifeos_ask_list",
     "lifeos_review_state", "lifeos_review_open", "lifeos_review_comments", "lifeos_review_comment_add", "lifeos_review_comment_reply", "lifeos_review_comment_resolve",
-    "lifeos_media_catalog", "lifeos_media_avatar_set",
+    "lifeos_session_read", "lifeos_media_catalog", "lifeos_media_avatar_set",
     "lifeos_room_create", "lifeos_room_get", "lifeos_room_members", "lifeos_room_sessions",
     "lifeos_room_add_member", "lifeos_room_remove_member", "lifeos_room_attach_session",
     // 普通 Agent（无 feature-admin）默认只有 feature_create；add_member/add_task 需能力位
