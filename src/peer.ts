@@ -16,9 +16,6 @@ import { ensureAgentProjectLayer } from "./project-skeleton.ts";
 import { createSession, getSession, messagesOf, readSessionEntries, runTurn, turnLastOf } from "./agent-host.ts";
 import { isRunning } from "./session-runtime.ts";
 import { addTaskParticipant } from "./tasks.ts";
-import {
-  completionAlreadySent, type PendingPeer, setPeerDeliverer,
-} from "./peer-completion.ts";
 import { resolveHome } from "./home.ts";
 
 /** 对话会话标记：记录这条会话是"和哪个 Agent 的对话"，以及它属于哪个 lane。 */
@@ -27,6 +24,13 @@ export const PEER_ENTRY = "lifeos_peer";
 /**
  * 完成回流的自定义消息类型（T7）：目标回合结束后注入发起方会话。
  * 与 `lifeos_peer` 同族命名；`display: true` 让界面把它渲染成一条可读消息。
+ */
+/**
+ * 历史条目类型（旧回流写进发起方会话的「完成了」消息）。
+ *
+ * **不再写入**（阶段 C 换成了 `wakeForTurn` → 真的起一轮）。保留常量是因为
+ * 用户真实会话里还有几千条这种条目，读侧（前端消息渲染、消息计数）仍需识别它们。
+ * 新代码不得用它。
  */
 export const PEER_DONE_ENTRY = "lifeos_peer_done";
 
@@ -346,7 +350,6 @@ async function persistPeerMarker(sessionId: string, targetAgentId: string, proje
   await writeFile(join(dir, `${stamp}_${sessionId}.jsonl`), entry, { flag: "wx" }).catch(() => undefined);
 }
 
-export const ASK_DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 
 /**
  * 目标会话的**状态快照**（T6，02-design §L2）。
@@ -511,82 +514,6 @@ export async function peerSnapshot(
   };
 }
 
-/**
- * 把"完成/失败 + 最后一段回复"注入**发起方会话**（T7）。
- *
- * 登记与去重由 `peer-completion.ts` 负责（避免 agent-host ✕ peer 的静态环）；
- * 本函数只做**投递**：拿到会话 → 组装正文 → `sendCustomMessage`。
- *
- * 四条不省略的工程约束（借 pi-subagents 的做法，见
- * `knowledge/reference-agent-conversations.md` §4）：
- * 1. 去重（同一 turnId 只打扰一次）——由 `completionAlreadySent` 守；
- * 2. 投递成功才清登记（送失败留着，下次再试）——由 `notifyPeerTurnFinished` 守；
- * 3. 内容里带**下一步该干什么**（否则模型收到通知会自己编循环）；
- * 4. `triggerTurn: false`——只落一条可读消息，不悄悄多跑一轮模型。
- */
-export async function deliverPeerCompletion(input: PendingPeer & {
-  targetAgentId: string;
-  sessionId: string;
-  turnId: string;
-  state: "done" | "error";
-}): Promise<boolean> {
-  const { targetAgentId, sessionId, turnId, state } = input;
-  if (completionAlreadySent(targetAgentId, sessionId, turnId)) return false;
-
-  const initiator = await getSession(input.initiatorAgentId, input.initiatorSessionId);
-  if (initiator === undefined) {
-    const { log } = await import("./logging.ts");
-    void log.error("peer", "deliverPeerCompletion", "发起方会话读不到", { details: { agent: input.initiatorAgentId, session: input.initiatorSessionId } });
-    return false;
-  }
-
-  // 目标会话的 `prompt()` 刚返回时，projection 可能还没纳入最后一条助手消息
-  // （实测：磁盘上已有 "好的"，但进程内 messagesOf 当场读是空的）。
-  // 回流内容的**主要价值就是那句话**，所以这里等一下再读：轮询到有正文或超时为止。
-  let snapshot = await peerSnapshot(targetAgentId, sessionId, input.initiatorTaskId);
-  if (state === "done" && snapshot.lastReply === undefined) {
-    // 兜底：直接读**落盘**的会话文件（`readSessionEntries` 是会话历史的事实源）。
-    // 为什么需要：目标会话的 `prompt()` 刚返回时，进程内 projection 还没纳入最后一条助手消息
-    // （实测：磁盘上已有"好的"，`messagesOf` 当场读是空的；重试 1.2s 也没变）。
-    const persisted = await lastAssistantTextFromFile(targetAgentId, sessionId);
-    if (persisted !== undefined) snapshot = { ...snapshot, lastReply: persisted };
-  }
-  const body = [
-    `【与 ${input.peerName} 的对话】${state === "done" ? "已完成" : "失败了"}`,
-    `会话：${sessionId}`,
-    ...(input.initiatorTaskId !== undefined ? [`Task：${input.initiatorTaskId}`] : []),
-    ...(snapshot.lastReply !== undefined ? ["", snapshot.lastReply] : ["", "（这一轮没有文字回复）"]),
-    "",
-    `下一步：${state === "done" ? "直接用上面的结果推进你手上的事；需要更多细节就去看这条会话。" : "看那条会话确认失败原因，再决定重试还是换办法。"}`,
-  ].join("\n");
-
-  try {
-    await initiator.session.sendCustomMessage({
-      customType: PEER_DONE_ENTRY,
-      content: body,
-      display: true,
-      details: { peerAgentId: targetAgentId, sessionId, turnId, state },
-    }, { triggerTurn: false });
-  } catch (error) {
-    const { log } = await import("./logging.ts");
-    void log.error("peer", "deliverPeerCompletion", "投递抛错", { details: { message: error instanceof Error ? error.message : String(error) } });
-    return false;   // 投递失败：保留登记，下次回合再试
-  }
-
-  // T13：把对端写进**发起方 Task** 的参与者（"这件事有谁参与"从此有承载物）。
-  // 失败不阻断回流——参与者是补充事实，通知才是主目的。
-  if (input.initiatorTaskId !== undefined) {
-    await addTaskParticipant(
-      { agentId: input.initiatorAgentId, projectId: input.projectId },
-      input.initiatorTaskId,
-      targetAgentId,
-    ).catch(() => undefined);
-  }
-  return true;
-}
-
-// peer 模块加载时把投递实现注入登记簿（agent-host 只认 `peer-completion.ts`，不 import 本模块）。
-setPeerDeliverer(deliverPeerCompletion);
 
 
 /**
@@ -724,59 +651,4 @@ export async function peerSessionTitle(targetAgentId: string, sessionId: string)
   return undefined;
 }
 
-/**
- * 把状态快照渲染成**给人/给模型看的文本**（`lifeos_ask` 的返回值正文）。
- *
- * ⚠️ 这段文字**不是协议**（`specs/code/frontend/code.md` 2.37）：
- * 它的措辞可以随时改（"在做什么"→"当前步"、`session:` → `会话:`），**不得**有代码解析它。
- * 前端曾用正则从这段输出里抓 `session <uuid>`，后端加了个冒号 → 入口静默失效 16 天（C310）。
- * 需要给程序用的值一律走 `details`（`peerSessionId` 就是这么来的）。
- */
-export function snapshotText(peerName: string, snapshot: PeerSnapshot, hint?: string): string {
-  const lines: string[] = [];
-  lines.push(`${peerName} · state=${snapshot.state}${hint !== undefined ? `（${hint}）` : ""}`);
-  lines.push(`session: ${snapshot.sessionId}`);
-  if (snapshot.initiatorTaskId !== undefined) lines.push(`task: ${snapshot.initiatorTaskId}`);
-  if (snapshot.turnId !== undefined) lines.push(`turn: ${snapshot.turnId}`);
-  if (snapshot.phase !== undefined) {
-    lines.push(`在做什么: ${snapshot.phase}${snapshot.activeTool !== undefined ? `（${snapshot.activeTool}）` : ""}`);
-  }
-  if (snapshot.myMessageAccepted !== undefined) {
-    lines.push(`我这条消息: ${snapshot.myMessageAccepted ? "已进入对方会话" : "**没有进入**对方会话"}`);
-  }
-  if (snapshot.runningForMs !== undefined) lines.push(`已在跑: ${Math.round(snapshot.runningForMs / 1000)}s`);
-  if (snapshot.finishedAt !== undefined) lines.push(`结束于: ${snapshot.finishedAt}`);
-  lines.push(`消息数: ${snapshot.messages}`);
-  if (snapshot.lastReply !== undefined) {
-    lines.push("", "它的回复：", snapshot.lastReply);
-  } else if (snapshot.state !== "running") {
-    lines.push("", "（这一轮没有文字回复）");
-  }
-  lines.push("", `下一步：${snapshot.next}`);
-  return lines.join("\n");
-}
 
-/**
- * 直接从**落盘的会话文件**取最后一条助手正文（`deliverPeerCompletion` 的兜底）。
- *
- * 为什么不复用 `messagesOf`：它读的是进程内 projection，在目标回合刚结束的瞬间可能还没刷新；
- * 而回流的**核心价值就是那句话**，读文件是确定的事实源（`readSessionEntries` 同一来源）。
- */
-async function lastAssistantTextFromFile(targetAgentId: string, sessionId: string): Promise<string | undefined> {
-  const read = await readSessionEntries(targetAgentId, sessionId).catch(() => undefined);
-  if (read === undefined) return undefined;
-  for (let i = read.entries.length - 1; i >= 0; i -= 1) {
-    const entry = read.entries[i] as { type?: string; message?: { role?: string; content?: unknown } };
-    if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
-    const content = entry.message.content;
-    if (typeof content === "string" && content.trim() !== "") return content.trim();
-    if (Array.isArray(content)) {
-      const text = content
-        .flatMap((part) => (part as { type?: string; text?: string }).type === "text" ? [part.text ?? ""] : [])
-        .join("")
-        .trim();
-      if (text !== "") return text;
-    }
-  }
-  return undefined;
-}
