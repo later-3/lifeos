@@ -305,6 +305,37 @@ try {
     }
     await ctx.close();
   }
+  /*
+   * ⑤ **首帧之后必须展开**（Task 0042 自检修正 D1）。
+   *
+   * 现场：`initialCommit` 由 `resetWindow()` 置真之后没有复位路径，于是打开一个
+   * 已加载 16–60 轮的会话只挂 15 行 —— 而且 `escalateAtTop` 传 `initialCommit: false`
+   * 与渲染的 `true` 不一致，连"滚到顶"都无法自愈。
+   *
+   * 判据（用户视角）：**打开会话、什么都不做**，两秒后已加载的轮次应该都在 DOM 里
+   * （≤ WINDOW_MIN 时全挂；> WINDOW_MIN 时挂 60）。
+   * 这条用真实会话，不造假数据 —— 它测的正是"真实数据下窗口有没有长起来"。
+   */
+  {
+    const { ctx, page, errors } = await newPage({ delayMs: 0, keepStorage: true });
+    await page.goto(ENTRY, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector('[data-role="user"][data-message-id]', { timeout: 30_000 }).catch(() => {});
+    await page.waitForTimeout(2500);
+    const mounted = await page.evaluate(() => document.querySelectorAll('[data-role="user"][data-message-id]').length);
+    const meta = await page.evaluate(() => {
+      const main = document.querySelector("main");
+      return { sh: Math.round(main?.scrollHeight ?? -1), ch: Math.round(main?.clientHeight ?? -1) };
+    });
+    /*
+     * 判据：**不能正好是 15**。15 = WINDOW_INITIAL，说明首帧之后没展开
+     * （真实会话的已加载轮数恰好是 15 的概率极低；若真撞上，这条会假红 —— 那时会看到
+     * scrollHeight/clientHeight 也一致，重新挑夹具即可，不会静默通过）。
+     */
+    check("首帧后展开：打开会话不做任何操作，挂载行数 ≠ WINDOW_INITIAL(15)", mounted !== 15,
+      `${mounted} 行（scrollHeight ${meta.sh} / clientHeight ${meta.ch}）`);
+    check("首帧后展开 · 无 pageerror", errors.length === 0, errors[0] ?? "");
+    await ctx.close();
+  }
 } finally {
   await browser.close();
 }
