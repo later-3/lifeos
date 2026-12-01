@@ -41,6 +41,43 @@ const checkKnown = (name, ok, detail, fixedBy) => {
 };
 
 /**
+ * 入口夹具：把"这条会话存在"这件事也 mock 出来（Task 0043 补，C308 同型）。
+ *
+ * 为什么必须有：Task 0042 · P1-d 之后，入口落点由 `entryTargetOf()` 判定，而它的输入是
+ * **`/groups`（服务端此刻的真相）**。只 mock 会话详情的话，URL 里那条会话在 `/groups` 里不存在
+ * → 判定成"URL 里那条对话已经不在了"→ 落到别的会话 → 详情路由永远不命中 → 界面是空态。
+ *
+ * 表现是「压缩卡不存在 / 引用图 0 张」这类**看起来像功能坏了**的红，而功能是好的
+ * （`specs/code/testing/testing.md` 2.26：注入类夹具的第一条断言必须是"被测对象存在"）。
+ * 夹具也不能依赖跑测试那台机器的家目录里恰好有哪个会话 —— 这正是本条要修掉的耦合。
+ *
+ * 注册顺序：Playwright 里**后注册的先匹配**，所以本函数要在具体的详情路由之前调用。
+ */
+const mockEntry = async (page, { agent = "lifeosagent", project = "workspace", sessionId, total = 0 }) => {
+  const PROJECT = { id: project, name: project, isDefault: true };
+  const row = {
+    sessionId, title: { raw: sessionId, display: sessionId }, project: PROJECT, task: null, peer: null,
+    counts: { user: 0, assistant: 0, toolResult: 0, system: 0, total },
+    time: {
+      createdAt: "2026-01-01T00:00:00.000Z",
+      lastActivityAt: "2026-01-01T00:00:00.000Z",
+      fileModifiedAt: "2026-01-01T00:00:00.000Z",
+    },
+    activity: { state: "idle" }, isDefault: false,
+  };
+  const AGENT = { schemaVersion: 1, id: agent, name: agent, description: "", defaultProjectId: project, defaultSessionId: sessionId };
+  const json = (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  await page.route(/\/api\/.*/, async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/agents") return json(route, { items: [AGENT] });
+    if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [PROJECT] });
+    if (/\/groups$/.test(path)) return json(route, { items: [{ project: PROJECT, sessions: [row] }] });
+    if (/\/sessions$/.test(path)) return json(route, { items: [row] });
+    return json(route, {});
+  });
+};
+
+/**
  * 抽屉里的实体行**按稳定 testid 定位**（Task 0023 · 批 6）。
  *
  * 为什么不能用 `.first()` / `.nth(跳过N)`：S1 在抽屉第一级顶部加了「我的工作台」入口行
@@ -643,6 +680,7 @@ for (const width of widths) {
 {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
   const page = await context.newPage();
+  await mockEntry(page, { sessionId: "fx-img", total: 1 });
   await page.route("**/api/attachment**", async (route) => {
     const url = new URL(route.request().url());
     const target = url.searchParams.get("path") ?? "";
@@ -675,30 +713,29 @@ for (const width of widths) {
   });
   await page.goto(`${APP_URL}/?agent=lifeosagent&project=workspace&session=fx-img`, { waitUntil: "networkidle" });
   await page.waitForTimeout(2000);
-  // 工具块默认在过程条里 → 展开（按钮文案是「N 次工具查看过程」，按包含匹配）
-  const expand = page.getByRole("button", { name: /查看过程/ }).first();
-  if (await expand.count() > 0) { await expand.click({ force: true }); await page.waitForTimeout(1500); }
   /*
-   * P2（Task 0042）之后过程区是**两级**折叠：先展开过程条，再展开「活动组」。
-   * 夹具跟实现走（`specs/code/testing/testing.md` 2.15：实现换了形态，夹具必须同步），
-   * 所以要再点开第一组，工具块（含它的图片）才在 DOM 里。
+   * Task 0043：工具图已提到**过程区之外**，所以这里**一次都不点**就该看见它们。
    *
-   * 这也是"能力是否还在"的检查：如果两级折叠把图片埋得**点两次也看不到**，这条会红。
-   * （用户的真实诉求「引用图要能看到」仍然成立，只是多了一层点击 —— 是否值得把图片
-   *   提到过程区外面，见 Task 0042 的 todo：pi-desktop 是把 `GeneratedImages` 提在外面的。）
+   * 旧写法要点的两次（过程条 → 活动组）是 Task 0042 · P2 留下的缺陷：
+   * 图被折进两级容器，用户点两次才看到 —— 与"图片是这一轮的产出"这个基本判断冲突。
+   * 参考实现没有一个这样做（pi-desktop `AssistantTurnBody.tsx:117`、lobe-chat
+   * `ContentBlock.tsx:149`、open-webui `ResponseMessage.svelte:732-750`）。
+   *
+   * 活性：把渲染挪回 `ToolCallBlock` 内（`imagesInTurn` 传 false）→ 这两条必红
+   * （那时不点击时页面上 0 张图）。
    */
-  const group = page.locator('[data-testid="activity-group"]').first();
-  if (await group.count() > 0) { await group.locator("button").first().click({ force: true }).catch(() => {}); await page.waitForTimeout(800); }
   const images = await page.evaluate(() => {
-    const imgs = [...document.querySelectorAll('[data-testid="tool-image"] img')];
+    const imgs = [...document.querySelectorAll('[data-testid="turn-tool-images"] img')];
     return {
       total: imgs.length,
       loaded: imgs.filter((img) => img.complete && img.naturalWidth > 0).length,
       failureNotes: document.querySelectorAll('[data-testid="image-failure"]').length,
       noteText: document.querySelector('[data-testid="image-failure"]')?.textContent?.trim() ?? null,
+      stillInProcess: document.querySelectorAll('[data-testid="tool-image"] img').length,
     };
   });
-  check("[390] 引用图：能取回的显示出来", images.loaded >= 1, JSON.stringify(images));
+  check("[390] 引用图：不点任何东西就能看到（在过程区之外）", images.loaded >= 1, JSON.stringify(images));
+  check("[390] 引用图：过程区里不再重复渲染同一张", images.stillInProcess === 0, `inProcess=${images.stillInProcess}`);
   check("[390] 引用图：取不回的给一行说明（不是碎图）", images.failureNotes >= 1, JSON.stringify(images));
   check("[390] 说明文案说清「图不在了」", (images.noteText ?? "").includes("不在了"), String(images.noteText));
   await context.close();
@@ -1057,6 +1094,7 @@ for (const width of [360, 390]) {
       blocks: [{ type: "text", text: `消息 ${i}` }],
     })),
   ];
+  await mockEntry(page, { sessionId: "fx-compaction", total: messages.length });
   await page.route(/\/api\/agents\/[^/]+\/sessions\/[^/?]+(\?[^/]*)?$/, async (route) => {
     // 复刻后端的裁剪语义：只给最后 50 条 + 把窗口外的压缩标记补回队首
     const tail = 50;

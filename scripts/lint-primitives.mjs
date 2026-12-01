@@ -31,6 +31,7 @@ const ALLOW = new Map([
   ["views/message-rail.tsx", "竖条刻度是导航轨道上的刻度本身：高度由内容量算出（非控件尺寸档），宽度随悬停在两档间过渡，整条轨道几十个同类节点，MicroButton 的尺寸档装不下可变高的空竖线"],
   ["views/ReviewPanel.tsx", "diff 行内的批注锚点/已看开关是行内定位元素（absolute + 行高约束）"],
   ["App.tsx", "提示条关闭钮 / 行内非法嵌套说明处"],
+  ["views/Composer.tsx", "附件缩略图右上角的移除钮是absolute定位的小圆钮（叠在图上、需 ring 与负偏移），MicroButton 的尺寸与定位模型装不下"],
   ["views/display-prefs-panel.tsx", "Esc 提示旁的关闭钮是弹层约定的一部分"],
   ["views/selection-toolbar.tsx", "划词工具条是浮层，位置由选区决定"],
   ["views/AgentConfig.tsx", "表单字段用 controlClass + 原生 input/select（需保留 name/autoComplete 语义）"],
