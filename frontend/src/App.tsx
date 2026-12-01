@@ -718,7 +718,6 @@ export default function App() {
    *  跨渲染回调读到时能判断“这份图是不是当前会话的”，不会把 A 的图发到 B。 */
   const attachmentsRef = useRef<{ key: string | undefined; images: PendingImage[] }>({ key: undefined, images: [] });
   const attachmentSeq = useRef(0);
-  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // 输入法组字：组字中/刚提交 100ms 内的 Enter 不发送（照 Pi Web ChatInput 的判定，见 reference-baseline）
   /**
@@ -5498,7 +5497,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 {...(meta?.payload !== undefined ? { payload: { estimated: meta.payload.effective ?? meta.payload.estimated, limit: meta.payload.limit } } : {})}
                 {...(runFacts.lastTurn[sessionId ?? ""] !== undefined ? { turnId: runFacts.lastTurn[sessionId ?? ""]!.turnId } : {})}
                 {...(sessionTurn !== undefined ? { turn: sessionTurn } : {})}
-                onAttachImage={() => fileInputRef.current?.click()} />
+                /*
+                 * 选图的 `<input type=file>` 只有**一个**，在 Composer 里（Task 0043 搬入）。
+                 * 这里原来指 App 自己的 `fileInputRef`，搬走后就悬空了 —— 按钮点了没反应
+                 * （实测：SessionBar 有「添加图片」、页面只有一个 file input、那个 input 不归它）。
+                 */
+                onAttachImage={() => composerRef.current?.pickFiles()} />
             </div>
             {/* 模型 A：单容器 composer（chat.md §3.5）；palette 与未来横幅都属于这个对象。 */}
             {/* 失败残留（Task 0014 · S11）：发送被拒/网络错误时留在这里，不被随后的重新拉取冲掉。
