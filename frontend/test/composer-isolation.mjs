@@ -31,7 +31,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 
-const APP = process.env.APP_URL ?? "http://127.0.0.1:43130";
+const APP = process.env.APP_URL ?? "http://localhost:5173";   // 与同目录其他契约一致（dev server 默认口）
 const CANDIDATES = [
   process.env.PLAYWRIGHT_CORE,
   join(process.cwd(), "frontend/node_modules/playwright-core/index.js"),
@@ -106,7 +106,12 @@ async function keyCost(turns) {
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e).slice(0, 200)));
   const json = (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
-  await page.route(/\/api\/.*/, async (route) => {
+  /*
+   * 用**谓词**而不是正则 `/\/api\/.* /`：开发服务器（vite）下模块路径里也有 `/api/`
+   *（`/src/api/agent.ts`），正则会把它们一起吞成 JSON → 页面整块加载失败（实测 MIME 报错）。
+   * 谓词只看 pathname 是否以 `/api/` 开头，dev 与打包两种形态都对。
+   */
+  await page.route((url) => url.pathname.startsWith("/api/"), async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === "/api/agents") return json(route, { items: [AGENT] });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [PROJECT] });
