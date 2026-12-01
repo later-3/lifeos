@@ -66,8 +66,9 @@
     "test:layer": "node frontend/test/layer-paint.mjs",
     "test:boot": "node frontend/test/boot-frames.mjs",
     "probe:frontend": "node scripts/frontend-probes.mjs",
-    "test:quick": "node frontend/test/new-session-draft.mjs && node frontend/test/jump-to-latest.mjs && node frontend/test/md-render-contract.mjs && node frontend/test/composer-scope.mjs && node frontend/test/layer-paint.mjs && node frontend/test/turn-conclusion.mjs && node frontend/test/window-expand.mjs",
-    "test:window": "node frontend/test/window-expand.mjs"
+    "test:quick": "node frontend/test/new-session-draft.mjs && node frontend/test/jump-to-latest.mjs && node frontend/test/md-render-contract.mjs && node frontend/test/composer-scope.mjs && node frontend/test/layer-paint.mjs && node frontend/test/turn-conclusion.mjs && node frontend/test/window-expand.mjs && node frontend/test/composer-isolation.mjs",
+    "test:window": "node frontend/test/window-expand.mjs",
+    "test:composer:isolation": "node frontend/test/composer-isolation.mjs"
   },
   "type": "module",
   "devDependencies": {

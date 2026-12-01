@@ -41,6 +41,43 @@ const checkKnown = (name, ok, detail, fixedBy) => {
 };
 
 /**
+ * 入口夹具：把"这条会话存在"这件事也 mock 出来（Task 0043 补，C308 同型）。
+ *
+ * 为什么必须有：Task 0042 · P1-d 之后，入口落点由 `entryTargetOf()` 判定，而它的输入是
+ * **`/groups`（服务端此刻的真相）**。只 mock 会话详情的话，URL 里那条会话在 `/groups` 里不存在
+ * → 判定成"URL 里那条对话已经不在了"→ 落到别的会话 → 详情路由永远不命中 → 界面是空态。
+ *
+ * 表现是「压缩卡不存在 / 引用图 0 张」这类**看起来像功能坏了**的红，而功能是好的
+ * （`specs/code/testing/testing.md` 2.26：注入类夹具的第一条断言必须是"被测对象存在"）。
+ * 夹具也不能依赖跑测试那台机器的家目录里恰好有哪个会话 —— 这正是本条要修掉的耦合。
+ *
+ * 注册顺序：Playwright 里**后注册的先匹配**，所以本函数要在具体的详情路由之前调用。
+ */
+const mockEntry = async (page, { agent = "lifeosagent", project = "workspace", sessionId, total = 0 }) => {
+  const PROJECT = { id: project, name: project, isDefault: true };
+  const row = {
+    sessionId, title: { raw: sessionId, display: sessionId }, project: PROJECT, task: null, peer: null,
+    counts: { user: 0, assistant: 0, toolResult: 0, system: 0, total },
+    time: {
+      createdAt: "2026-01-01T00:00:00.000Z",
+      lastActivityAt: "2026-01-01T00:00:00.000Z",
+      fileModifiedAt: "2026-01-01T00:00:00.000Z",
+    },
+    activity: { state: "idle" }, isDefault: false,
+  };
+  const AGENT = { schemaVersion: 1, id: agent, name: agent, description: "", defaultProjectId: project, defaultSessionId: sessionId };
+  const json = (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  await page.route(/\/api\/.*/, async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/agents") return json(route, { items: [AGENT] });
+    if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [PROJECT] });
+    if (/\/groups$/.test(path)) return json(route, { items: [{ project: PROJECT, sessions: [row] }] });
+    if (/\/sessions$/.test(path)) return json(route, { items: [row] });
+    return json(route, {});
+  });
+};
+
+/**
  * 抽屉里的实体行**按稳定 testid 定位**（Task 0023 · 批 6）。
  *
  * 为什么不能用 `.first()` / `.nth(跳过N)`：S1 在抽屉第一级顶部加了「我的工作台」入口行
@@ -643,6 +680,7 @@ for (const width of widths) {
 {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
   const page = await context.newPage();
+  await mockEntry(page, { sessionId: "fx-img", total: 1 });
   await page.route("**/api/attachment**", async (route) => {
     const url = new URL(route.request().url());
     const target = url.searchParams.get("path") ?? "";
@@ -1057,6 +1095,7 @@ for (const width of [360, 390]) {
       blocks: [{ type: "text", text: `消息 ${i}` }],
     })),
   ];
+  await mockEntry(page, { sessionId: "fx-compaction", total: messages.length });
   await page.route(/\/api\/agents\/[^/]+\/sessions\/[^/?]+(\?[^/]*)?$/, async (route) => {
     // 复刻后端的裁剪语义：只给最后 50 条 + 把窗口外的压缩标记补回队首
     const tail = 50;
