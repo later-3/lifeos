@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { Spinner, ClickableRow, MicroButton } from "../design/ui";
 import { ResponseBar } from "./response-bar";
@@ -18,6 +18,7 @@ import { toolBlockLive, toolState } from "../api/tool-state";
 import { thinkingRequestOf, type ThinkingOrigin } from "../api/thinking-origin";
 import { ImageTrigger } from "../design/image-viewer";
 import { AppIcon } from "../design/icons";
+import { groupActivity, groupLabel, groupStartsOpen, type ActivityBlock, type ActivityGroup } from "../api/activity-group";
 
 /**
  * 消息渲染（Markdown + 结构化块）。
@@ -274,6 +275,15 @@ export function MessageView({ role, blocks, busy, error, failure, align = "end",
   // 过程折叠：分两组块——进过程区的、留在外面的最终正文
   const inside = (index: number): boolean =>
     process !== undefined && !process.textIndexes.includes(index);
+  /*
+   * 进过程区的块下标（原顺序）。预先把"哪些块在过程区"算出来，
+   * 因为二级折叠（`ProcessGroups`）需要它来分组；把它放在渲染期算而不是在
+   * 子组件里算，是因为它依赖 `inside()` 与 `textIndexes`，只在这里是唯一事实源。
+   */
+  const processBlockIndexes = useMemo(
+    () => (process === undefined ? [] : blocks.map((_, index) => index).filter((index) => !process.textIndexes.includes(index))),
+    [blocks, process],
+  );
   const blockAnnotationsOf = (index: number): readonly Annotation[] =>
     annotationsOfBlock === undefined ? [] : annotationsOfBlock(index);
   const renderBlock = (block: Block, index: number, keyScope: string) => (
@@ -310,9 +320,23 @@ export function MessageView({ role, blocks, busy, error, failure, align = "end",
           {...(busy && blocks.length === 0 ? { waiting: true } : {})}
           {...responseBar}
         >
-          {process !== undefined
-            ? blocks.map((block, index) => inside(index) ? renderBlock(block, index, "p") : null)
-            : null}
+          {process !== undefined ? (
+            /*
+             * 二级折叠（Task 0042 · P2）：过程区里再按"动作"分组。
+             *
+             * 实测（`01a21597`，真实会话）整轮 434 块 = 309 工具 + 116 思考 + 8 段正文；
+             * 一级折叠管住了默认态（2 行），但**点开过程区**后 `scrollHeight` 从 1,421
+             * 变成 **19,701** —— 用户面对的是一条 2.3 万像素的长条，找不到任何一个具体动作。
+             * 分组成 46 个标题后，总高降到约 1,300，"行"也才有定义（P3 的窗口才能约束它）。
+             * 参考 pi-desktop `lib/activity-group-folding.ts:18-24`：只有正在跑的那组默认展开。
+             */
+            <ProcessGroups
+              blocks={blocks}
+              indexes={processBlockIndexes}
+              turnLive={process.live}
+              renderBlock={(block, index) => renderBlock(block, index, "p")}
+            />
+          ) : null}
         </ResponseBar>
       )}
       {process !== undefined ? (
@@ -673,6 +697,69 @@ function ImageBlockView({ block }: { block: Extract<Block, { type: "image" }> })
         data-shot-mask="message-image"
         className="max-h-64 max-w-full rounded border border-line object-contain" />
     </ImageTrigger>
+  );
+}
+
+/**
+ * 过程区的**二级折叠**（Task 0042 · P2）。
+ *
+ * 一个组 = 一串相邻的同名动作（`bash × 12`）+ 它们之间的思考。
+ * 默认只有**正在跑的那组**展开；用户点过的组由本地记住（`useAutoOpen` 的既有纪律）。
+ *
+ * 为什么分组而不是给整块过程区限高内滚：嵌套滚动（页面滚 + 过程区滚）在触控板上是災难，
+ * 且 309 个块压成一坨可滚内容，用户仍然找不到东西。参考 pi-desktop 用分组解同一问题。
+ */
+function ProcessGroups({ blocks, indexes, turnLive, renderBlock }: {
+  blocks: readonly Block[];
+  /** 要参与过程区的块下标（原顺序，已按"该进过程区"过滤）。 */
+  indexes: readonly number[];
+  turnLive: boolean;
+  renderBlock: (block: Block, index: number) => ReactNode;
+}) {
+  const groups = useMemo(
+    () => groupActivity(blocks as unknown as ActivityBlock[], indexes, { turnLive }),
+    [blocks, indexes, turnLive],
+  );
+  return (
+    <>
+      {groups.map((group) => (
+        <ActivityGroupView
+          key={group.key}
+          group={group}
+          blocks={blocks}
+          renderBlock={renderBlock}
+        />
+      ))}
+    </>
+  );
+}
+
+/** 一个组的标题行 + （展开时）组内块。 */
+function ActivityGroupView({ group, blocks, renderBlock }: {
+  group: ActivityGroup;
+  blocks: readonly Block[];
+  renderBlock: (block: Block, index: number) => ReactNode;
+}) {
+  const [open, toggle] = useAutoOpen(group.live, false, groupStartsOpen({ groupActive: group.live }));
+  const label = groupLabel(group, blocks as unknown as ActivityBlock[]);
+  const count = label.thinking > 0
+    ? `${label.count}${label.thinking > 0 ? ` + 思考 ${label.thinking}` : ""}`
+    : String(label.count);
+  return (
+    <div className="overflow-hidden rounded-panel ring-1 ring-line" data-testid="activity-group" data-group-kind={group.kind} data-group-size={group.indexes.length}>
+      <ClickableRow onClick={toggle} className="gap-1.5 px-3 py-1.5 text-micro text-ink-700">
+        {group.live ? <Spinner size={12} className="text-accent" /> : <AppIcon name="tool" size={12} className="shrink-0 text-ink-300" />}
+        <span className="shrink-0 font-mono font-medium">{label.name}</span>
+        <span className="shrink-0 text-ink-500">× {count}</span>
+        {group.live && <span className="shrink-0 text-accent">执行中</span>}
+        <span className="ml-auto shrink-0 text-ink-500">{open ? "收起" : "展开"}</span>
+      </ClickableRow>
+      {open && (
+        <div className="flex flex-col gap-2 border-t border-line px-2 py-2">
+          {group.indexes.map((index) => renderBlock(blocks[index] as Block, index))}
+        </div>
+      )}
+    </div>
   );
 }
 

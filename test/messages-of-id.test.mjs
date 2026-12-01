@@ -11,7 +11,7 @@ import { mkdtemp, mkdir, writeFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { messagesOf } from "../src/agent-host.ts";
+import { displayMessagesOf } from "../src/agent-host.ts";
 
 /** 造一个最小会话文件：header + 几条 message entry。 */
 async function makeSession(entries) {
@@ -42,7 +42,7 @@ test("T1-1 每条消息都带非空 id", async () => {
     msg("id-user-1", "user", [{ type: "text", text: "用户说的话" }]),
     msg("id-assistant-1", "assistant", [{ type: "text", text: "助手回复" }], "id-user-1", { stopReason: "end" }),
   ]);
-  const out = messagesOf(stateOf(file, dir));
+  const out = displayMessagesOf(stateOf(file, dir));
   assert.ok(out.length >= 2, `至少要 2 条消息，实际 ${out.length}`);
   for (const m of out) {
     assert.equal(typeof m.id, "string", `role=${m.role} 的 id 必须是字符串`);
@@ -58,7 +58,7 @@ test("T1-2 id 与 JSONL 里对应 entry 的 id 一致", async () => {
     msg(ids[1], "assistant", [{ type: "text", text: "二" }], ids[0], { stopReason: "end" }),
     msg(ids[2], "user", [{ type: "text", text: "三" }], ids[1]),
   ]);
-  const out = messagesOf(stateOf(file, dir));
+  const out = displayMessagesOf(stateOf(file, dir));
   const got = out.map((m) => m.id);
 
   // 从原始文件读一遍 entry id，作为独立事实源比对（不信任 messagesOf 自己）
@@ -79,8 +79,8 @@ test("T1-3 同一会话读两次，id 序列完全相同", async () => {
     msg("x1", "user", [{ type: "text", text: "A" }]),
     msg("x2", "assistant", [{ type: "text", text: "B" }], "x1", { stopReason: "end" }),
   ]);
-  const first = messagesOf(stateOf(file, dir)).map((m) => m.id);
-  const second = messagesOf(stateOf(file, dir)).map((m) => m.id);
+  const first = displayMessagesOf(stateOf(file, dir)).map((m) => m.id);
+  const second = displayMessagesOf(stateOf(file, dir)).map((m) => m.id);
   assert.deepEqual(second, first, "同一文件读两次，id 序列必须一致");
 });
 
@@ -89,7 +89,7 @@ test("T1-4 既有字段未被破坏（role/text/blocks 仍在）", async () => {
     msg("y1", "user", [{ type: "text", text: "原文" }]),
     msg("y2", "assistant", [{ type: "text", text: "回应" }], "y1", { stopReason: "end" }),
   ]);
-  const out = messagesOf(stateOf(file, dir));
+  const out = displayMessagesOf(stateOf(file, dir));
   const user = out.find((m) => m.role === "user");
   const assistant = out.find((m) => m.role === "assistant");
   assert.equal(user?.text, "原文");
@@ -113,7 +113,7 @@ test("T2-1 不在跑：任何消息都不带 streaming", async () => {
   ]);
   const state = stateOf(file, dir);
   state.session.isStreaming = false;
-  const out = messagesOf(state);
+  const out = displayMessagesOf(state);
   assert.equal(out.some((m) => m.streaming !== undefined), false, `不该有 streaming：${JSON.stringify(out.map((m) => [m.role, m.streaming]))}`);
 });
 
@@ -126,7 +126,7 @@ test("T2-2 正在跑：只有最后一条 assistant 带 streaming: true", async 
   ]);
   const state = stateOf(file, dir);
   state.session.isStreaming = true;
-  const out = messagesOf(state);
+  const out = displayMessagesOf(state);
   assert.equal(out.find((m) => m.id === "r4")?.streaming, true, "最后一条 assistant 必须标 streaming");
   assert.equal(out.filter((m) => m.streaming === true).length, 1, "只标一条（同一会话最多一条在追加）");
   assert.equal(out.find((m) => m.id === "r2")?.streaming, undefined, "历史 assistant 不得被标记");
@@ -139,6 +139,6 @@ test("T2-3 正在跑但最后一条是 user（刚受理）：没有 assistant �
   ]);
   const state = stateOf(file, dir);
   state.session.isStreaming = true;
-  const out = messagesOf(state);
+  const out = displayMessagesOf(state);
   assert.equal(out.some((m) => m.streaming !== undefined), false);
 });

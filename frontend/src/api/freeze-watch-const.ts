@@ -66,7 +66,15 @@ export type FreezeSnapshot = {
   agentId?: string;
   sessionId?: string;
   messages: number;
-  visibleCount: number;
+  /**
+   * 渲染窗口的**行级**预算（Task 0042 · P3-a 之后）。
+   *
+   * 以前叫 `visibleCount`，含义是"渲染多少条消息"；行级窗口之后消息条数不再是窗口的计量，
+   * 改记预算与已加载行数两个数 —— 它们才解释得了"为什么这次渲染这么重"。
+   */
+  windowSize: number;
+  /** 已加载的行数（= 轮数）。与 `windowSize` 对照即可看出窗口是否把内容裁掉了。 */
+  loadedRows: number;
   domNodes: number;
   busy: boolean;
   phase?: string;

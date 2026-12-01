@@ -12,6 +12,7 @@ import { addCommentRef, attachableComment, commentRefLabel, commentRefPreview, r
 import { commentsToText } from "./api/review-comment-copy";
 import { groupAnnotationsByReply } from "./api/anno-groups";
 import { chatSurfaceOf, columnCountOf, emptySessionCopyOf, listSurfaceOf, switchSurfaceOf } from "./api/boot-state";
+import { entryTargetOf } from "./api/entry-target";
 import { rebuildHighlightStyles } from "./api/annotations";
 import { useToast } from "./design/toast";
 import { AgentConfigModal } from "./views/AgentConfig";
@@ -45,8 +46,15 @@ import { RAIL_JUMP_MAX_PAGES, railAnchorCandidates, railJumpFailureText, railJum
 import { sessionTotalsOf } from "./api/session-totals";
 import { groupIntoSpans } from "./api/turn-group";
 import {
-  VISIBLE_PAGE_SIZE, captureScrollDistance, nextVisibleCount, restoreScrollTop, visibleStartOf,
-} from "./chat-lazy-load";
+  WINDOW_INITIAL, WINDOW_MIN, WINDOW_STEP, escalateAtTop, expandAfterFirstCommit, growWindow, isScrollAtTail, reduceWindow, resetWindow,
+  type WindowState,
+} from "./api/render-window";
+import { pickAnchorRow, restoreScrollTop as restoreAnchorScrollTop, type ReadingAnchor } from "./api/reading-anchor";
+import {
+  IDLE as PAGER_IDLE, canLoadOlder, canRequest, exhaustedNow, failRequest, intendsEarlier, pagerText, resetPager,
+  settleRequest, startRequest, type PagerPhase,
+} from "./api/history-pager";
+
 import { lastUserAtMs, turnWallMsOf } from "./api/turn-duration";
 import { DirectoryPicker } from "./views/DirectoryPicker";
 import { ImageTrigger } from "./design/image-viewer";
@@ -85,6 +93,7 @@ import { mergeTaskTitles, shouldRequest } from "./api/task-title-cache";
 import { historyNavigate, inputHistoryOf, NO_HISTORY_CURSOR, type HistoryCursor } from "./api/input-history";
 import type { SessionRow as SessionRowData } from "../../src/session-rows.ts";
 import { rowActivityOf, type RowActivity, type RowFailureKind, type RowPhase } from "../../src/row-activity.ts";
+import { mergeOlderPage } from "../../src/session-page.ts";
 import { useCopyOnSelect } from "./use-copy-on-select";
 import { CopyFeedbackToast } from "./views/copy-toast";
 import { ProjectOverviewCard } from "./views/project-overview";
@@ -450,6 +459,17 @@ export default function App() {
     displayPrefsOpen, setDisplayPrefsOpen,
   } = appearance;
 
+  /**
+   * 这一帧的等待是**冷启动**还是**应用内导航**（Task 0042 · P5）。
+   *
+   * 两者的体感要求相反：冷启动用户没有参照物，需要一点"在动"的反馈（骨架）；
+   * 而切 Agent / 切会话是用户**刚点的动作**，等待有界，骨架只会把"点了"变成"卡了一下"
+   *（用户 2026-11-30 原话"还是有那种加载的感觉"）。
+   * 参考 pi-web `components/AppShell.tsx:885`：恢复期 `showPlaceholder = false`，什么都不画。
+   *
+   * 只由首屏恢复流程收尾时置 false —— 之后一直是 `navigate`，刷新页面才会回到 `cold`。
+   */
+  const [coldStart, setColdStart] = useState(true);
   const [sessionId, setSessionId] = useState<string>();
   const [messages, setMessages] = useState<Message[]>([]);
   /**
@@ -1046,16 +1066,18 @@ export default function App() {
   }, [toolbar, closeToolbar, input]);
   const followTail = useRef(true);
   /**
-   * 消息渲染窗口（Task 0016 · P4-S2）：只渲染最近几**轮**。
+   * 消息渲染窗口（Task 0042 · P3-a）：**行级尾随窗口**。
    *
-   * 实测（CPU 4x）：322 条消息 = 9036 DOM 节点 → 逐字输入中位 73 ms；
-   * 61 条只有 25 ms。拐点在 61–322 之间，所以默认只渲染最近 50 条所在的整轮
-   * （`VISIBLE_PAGE_SIZE` 的推导见 `chat-lazy-load.ts` 头注）。
+   * 为什么从「消息条数」换成「行」：旧版 `visibleStartOf` 拿到 naive 下标后会往前取整到
+   * 「轮起点」，而实测 `01a21597`（312 条消息里只有 1 条 user）的 `turnStartOf` 塔缩成 `{0,1}`
+   * → `startIndex` 恒 ≤ 1 → 窗口对它**整体失效**；同时 `visibleCount` 能涨到 1262
+   * （用户机器上 6737，`messages` 只有 1237）→ 每次渲染跑全量 → 主线程冻结 3.5s。
+   * 这不是参数没调好，是量纲错了：单轮 300+ 条回复时，「多少条消息」不能表达「多少屏内容」。
    *
-   * 切会话时必须**重置**：否则从长会话切到短会话会带着一个过大的窗口（无害但语义混乱），
-   * 反过来从短切长又可能因为大窗口一次渲染全部。
+   * 数值与阶梯全部照搬 pi-desktop `lib/transcript-window.ts:24-36`（15/60/40 + clamp），
+   * 纯函数在 `api/render-window.ts`，20 条单测对应它的同名用例。
    */
-  const [visibleCount, setVisibleCount] = useState(VISIBLE_PAGE_SIZE);
+  const [windowState, setWindowState] = useState<WindowState>(resetWindow);
   /**
    * 服务端还有没有更早的消息（B3）。`undefined` = 还没问过/不知道，按"有"处理不影响渲染。
    *
@@ -1084,9 +1106,11 @@ export default function App() {
    */
   const messagesRef = useRef<Message[]>([]);
   messagesRef.current = messages;
-  /** 渲染窗口的最新值（冻结快照要读它；放 ref 是为了不进 effect 依赖）。 */
-  const visibleCountRef = useRef(VISIBLE_PAGE_SIZE);
-  visibleCountRef.current = visibleCount;
+  /** 渲染窗口的最新值（冻结快照/到顶阶梯要读它；放 ref 是为了不进 effect 依赖）。 */
+  const windowStateRef = useRef<WindowState>(resetWindow());
+  windowStateRef.current = windowState;
+  /** 已加载的**行数**（= 轮数，渲染期算出来），到顶阶梯要它判"还有没挂载的"。 */
+  const loadedRowsRef = useRef(0);
   /*
    * 冻结观测（Task 0033 · P0）：装一次，之后主线程只负责报活与记动作。
    * 为什么在 App 里而不是 main.tsx：快照要读 App 的内部状态（会话/消息数/界面开关）。
@@ -1102,7 +1126,8 @@ export default function App() {
       ...(agent?.id !== undefined ? { agentId: agent?.id } : {}),
       ...(sessionId !== undefined ? { sessionId } : {}),
       messages: messages.length,
-      visibleCount,
+      windowSize: windowState.windowSize,
+      loadedRows: loadedRowsRef.current,
       busy,
       phase,
       ...(activeTool !== undefined ? { activeTool } : {}),
@@ -1110,7 +1135,7 @@ export default function App() {
       historyOpen: history !== undefined,
       reviewOpen,
     });
-  }, [agent?.id, sessionId, messages.length, visibleCount, busy, phase, activeTool, panelOpen, history, reviewOpen]);
+  }, [agent?.id, sessionId, messages.length, windowState.windowSize, busy, phase, activeTool, panelOpen, history, reviewOpen]);
 
   /** 等锚点出现的上限（ms）。放大渲染窗口要提交一帧，长会话展开十几轮需要几步；400ms 是安全余量。 */
   const RAIL_ANCHOR_WAIT_MS = 400;
@@ -1135,7 +1160,7 @@ export default function App() {
   const nextCommit = (): Promise<void> => new Promise((resolve) => {
     requestAnimationFrame(() => requestAnimationFrame(() => { setTimeout(resolve, 0); }));
   });
-  const visibleStartRef = useRef(0);
+  const windowStartRowRef = useRef(0);
   const hasOlderRef = useRef(false);
 
   const [hasOlderMessages, setHasOlderMessages] = useState(false);
@@ -1153,8 +1178,19 @@ export default function App() {
 
   /** 顶部哨兵：滚到这里就再加载一页（IntersectionObserver，root = 消息区）。 */
   const loadEarlierRef = useRef<HTMLDivElement>(null);
-  /** 前置内容后要恢复的"距底部距离"；`undefined` = 没有待恢复的锚点。 */
-  const pendingScrollAnchor = useRef<number | undefined>(undefined);
+  /**
+   * 前置内容后要恢复的阅读锚点（Task 0042 · P3-b）。`undefined` = 没有待恢复的。
+   *
+   * 旧版存的是"距底部距离"，窗口**前移**时底部会变 —— 按它恢复会错位到不相干的位置。
+   * 现在存「视口顶部那一行 + 它距视口顶的 px」：
+   * dsh `ChatView.tsx:86-98`（`data-chat-anchor-key` + 相对 top）与
+   * pi-desktop `lib/transcript-reading-position.ts:3-9`（书签带 `windowSize`）都是这个形态。
+   */
+  const pendingAnchor = useRef<ReadingAnchor | undefined>(undefined);
+  /** 分页状态机（Task 0042 · P3-c）：意图触发 + exhausted.stalled + 失败冷却。 */
+  const [pager, setPager] = useState<PagerPhase>(PAGER_IDLE);
+  const pagerRef = useRef<PagerPhase>(PAGER_IDLE);
+  pagerRef.current = pager;
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   /** 程序化聚焦 composer（2026-11-14 用户报"重新进入输入时光标跑到最前"）：
@@ -1254,11 +1290,42 @@ export default function App() {
   const historyScope = draftKey ?? "";
 
   // 只在"贴底"时跟随；流式期间直接设 scrollTop（smooth 会追不上 delta，产生抖动）。
+  // 依赖里带上窗口：首帧后的展开（下面那个 effect）会让已挂载行变多、`scrollHeight` 变大，
+  // 贴底的人必须被重新钉到新底部，否则会"凭空往上飘一屏"。
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (el === null || !followTail.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [messages]);
+  }, [messages, windowState.windowSize, windowState.initialCommit]);
+
+  /**
+   * 首帧后的**展开**（Task 0042 · P3-a 自检修正）。
+   *
+   * pi-desktop `transcript-window.ts:16-22`：15 行只活**一帧**，"the expansion to the full window
+   * lands in the next frame"。我们第一版抄了常量却没抄这一步，代价是：
+   * 已加载行数 ≤ 60 的会话（打开后看得到的就是那几条）**永远只挂 15 行**，
+   * 而且由于 `escalateAtTop` 传的 `initialCommit` 与渲染不一致，连"滚到顶"都无法自愈。
+   *
+   * 这段**必须**在 `useLayoutEffect` 里跑（与 pi-desktop `:679-687` 同一个阶段）：
+   * 浏览器**尚未绘制**，所以"15 行 → 60 行"不会让用户看到一次跳版。
+   * 贴底的人额外重新钉一次底部（行变多 → `scrollHeight` 变大）。
+   */
+  useLayoutEffect(() => {
+    if (!windowState.initialCommit) return;
+    if (messages.length === 0) return;      // 空会话不发：等真的有行再展
+    const next = expandAfterFirstCommit(windowState);
+    if (next === undefined) return;
+    /*
+     * **不要在这里加"只展一次"的 ref**（实测踩过，2026-12-01）。
+     *
+     * 加过的版本写成 `if (expandedOnceRef.current) return;`，而 `resetChatState()` 会把窗口
+     * 重置回 `initialCommit: true`（切会话）——于是**第二个会话永远只挂 15 行**：
+     * ref 仍是 true，展开那一步被跳过。
+     * `expandAfterFirstCommit()` 本身就是幂等的（`initialCommit` 为假时返回 undefined），
+     * 靠它就够了；加一层 ref 只会把"新会话"误当成"已展开过"。
+     */
+    setWindowState(next);
+  }, [windowState, messages.length]);
 
   /** 回到最新：只在用户离开底部时出现；点击后恢复跟随。 */
   function jumpToLatest() {
@@ -1634,7 +1701,7 @@ export default function App() {
   /**
    * 首屏只拉最后 N 条（P3-S3）。
    *
-   * 与 `chat-lazy-load.ts` 的 `VISIBLE_PAGE_SIZE` 同量级：那里是"渲染多少条"，
+   * 与 `api/render-window.ts` 的 `WINDOW_STEP` 同量级：那里是"挂载多少行"，
    * 这里是"下载多少条"。两者必须对得上，否则"渲染窗口 50 条却下了 1702 条"——
    * 实测就是这个组合：首屏渲染 50 条（0.15 MB），却下了 **3.12 MB**（Slow-4G ≈ 15.6 s）。
    *
@@ -1868,6 +1935,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     const cursor = olderCursorRef.current;
     if (cursor === undefined || loadingOlderRef.current) return;
     loadingOlderRef.current = true;
+    /** 请求发出时"最旧那条"的身份：结算时用它判"这一页到底加没加东西"。 */
+    const beforeOldest = messagesRef.current[0]?.id;
     try {
       /*
        * 同一条闸（Task 0028 · P2）：翻历史是"更明显的等待"（用户正盯着顶部），
@@ -1878,24 +1947,73 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         SESSION_LOAD_TIMEOUT_MS,
         "session-older",
       );
-      if (!result.ok) { logger.warn("load", "加载更早失败（保留哨兵，可再试）", failureLogOf(result.failure)); return; }
+      if (!result.ok) {
+        logger.warn("load", "加载更早失败（保留哨兵，可再试）", failureLogOf(result.failure));
+        setPager((phase) => failRequest(phase, Date.now()));
+        return;
+      }
       const response = result.value;
-      if (response.status === 409) { await loadMessages(id, sid); return; }
+      if (response.status === 409) {
+        // 游标失效（压缩/分支切换）：重新拉最新一页，状态机归零（旧游标永远取不到东西）
+        setPager(resetPager());
+        await loadMessages(id, sid);
+        return;
+      }
       if (!response.ok) {
         logger.warn("load", "加载更早被拒绝", { status: response.status, label: "session-older" });
+        setPager((phase) => failRequest(phase, Date.now()));
         return;
       }
       const data = await response.json() as SessionPayload;
       if (current.current !== sid) return;              // 期间切走了：不要把别人的历史拼进来
       const older = data.messages ?? [];
-      if (older.length === 0) { setHasOlderMessages(false); return; }
-      setMessages((existing) => [...older, ...existing]);
+      if (older.length === 0) {
+        setHasOlderMessages(false);
+        setPager((phase) => settleRequest(phase, { before: beforeOldest, after: beforeOldest, hasOlder: false }));
+        return;
+      }
+      /*
+       * 按稳定 id 去重（Task 0042 · P1-b）。
+       *
+       * 为什么不能裸拼：服务端的 "不再重复补压缩标记" 是**新**行为 ——
+       * 而已经缓存的响应、正在飞的旧请求仍是重复的；且压缩后 `firstKeptEntryId`
+       * 可能落在窗口内，同一 entry 天然会出现在两页里。同一个 `id` 进数组两次 →
+       * `key={message.id}` 重复 → React reconciliation 变成未定义行为
+       * （实测滚到顶 8 次：1 张卡变 23 张，切到草稿态后 DOM 里还残留 4 张）。
+       * 参考 dsh `conversation-assembler.ts:223-231`：它也自己 `filter`，不靠上游保证。
+       */
+      setMessages((existing) => mergeOlderPage(older, existing));
       trail(`load-older:+${older.length}`);
       setHasOlderMessages(data.hasOlder === true);
       olderCursorRef.current = data.olderCursor;
-      // 前置了内容：让"渲染窗口"也一起长大（否则刚取回来的还是被窗口裁掉）
-      setVisibleCount((count) => count + older.length);
-    } catch { /* 网络失败：保留哨兵，用户上滑可再试（不静默改成"没有更早的"） */ }
+      /*
+       * 结算分页状态机（Task 0042 · P3-c）：
+       * "这一页有没有让最旧那条变" 是**唯一**能判出 stalled 的事实 ——
+       * 不判它的话，"后端说有更早但取不到"会滚一下发一次，永远转圈
+       * （opencode `history-machine.ts:40-46` 的 `exhausted.stalled`）。
+       *
+       * ⚠️ "新的最旧那条"必须取自**这一页的数据**（`older[0]`），不能读 `messagesRef.current[0]` ——
+       * 后者在 `setMessages` 之后仍是旧值（React 还没提交），于是 `after === before` 恒成立，
+       * 每次翻页都会被误判成 stalled，界面立刻写"这就是全部了"。
+       * 这个缺陷在开发实例上**实测抓到过**（滚到顶 1 次就 exhausted，而实际还有 600 多条）。
+       */
+      const afterOldest = older[0]?.id;
+      setPager((phase) => settleRequest(phase, { before: beforeOldest, after: afterOldest, hasOlder: data.hasOlder === true }));
+      /*
+       * ⚠️ 这里**刻意什么都不做**（Task 0042 · P3-a 的一个实测教训）。
+       *
+       * 曾经写成 `loadedRows += older.length` —— 那是把**消息条数**加到了**行数**上，
+       * 于是 `loadedRows` 虚高 3~3.5 倍（一行≈3.5 条消息），`growWindow` 又 clamp 到它，
+       * 预算便一路涨到接近全量 → 窗口失效（开发实例实测：滚到顶 1 次就渲染 112 条、
+       * `scrollHeight` 从 1.1 万涨到 4 万）。
+       *
+       * `loadedRows` 的**唯一事实源是渲染期的 `spans.length`**（每轮一行），
+       * 取回一页之后下一次渲染自然就变多了 —— 不需要在这里手算，也不该手算。
+       */
+    } catch {
+      /* 网络失败：保留哨兵，用户上滑可再试（不静默改成"没有更早的"） */
+      setPager((phase) => failRequest(phase, Date.now()));
+    }
     finally { loadingOlderRef.current = false; }
   }
 
@@ -1937,11 +2055,22 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     setRailTicks(Array.isArray(items) ? items : []);
     trail(`load-rail:${Array.isArray(items) ? items.length : 0}`);
     /*
-     * 长会话：刻度到手后触发后台补齐历史（见 `ensureFullHistory`）。
-     * 判据"刻度数 > 40"：装得下的会话不需要滚动，也就不需要补，
-     * 否则每次打开会话都多拉几页纯属浪费。
+     * **不**在后台把整个会话拉下来（Task 0042 自检修正，2026-12-01）。
+     *
+     * 原来这里会调 `ensureFullHistory`：为了"竖条滑块 ↔ 正文高度互逆"，
+     * 打开长会话后补到会话开头（上限 20 页）。P4 改读整条分支之后它的两个前提都变了：
+     *
+     * 1. **页数依据过期**：注释写"实测最长会话 2290 条 → 12 页"，那是**模型投影**时代的数。
+     *    按显示消息重量（`probe-page-count.mjs`，最大 12 个真实会话）：最坏 **23 页**（4648 条），
+     *    20 页封顶**已经补不到开头** —— 花掉流量，目标（互逆）依然不成立。
+     * 2. **代价变大**：整条分支的数据量是投影的数倍，实测打开 `01a1a583` 不滚动就下载
+     *    **10.03 MB / 21 次请求**（base 那一版是 0.48 MB / 1 次）。
+     *
+     * pi-desktop 的取舍与此一致（`useTranscriptScroll.ts:735-740`）：minimap 只描述
+     * **已挂载的行**，因为"a dash for a withheld row would jump nowhere"。
+     * 我们的刻度仍然覆盖整个会话（点它能按需补页），但**滑块/百分比的行程按"已加载段"算**，
+     * 不再假装它代表整段（那需要凭空估高未加载行的高度，试过三种补丁都不成立）。
      */
-    if ((items?.length ?? 0) > 40 && hasOlderRef.current) ensureFullHistoryRef.current(id, sid);
     } finally {
       if (railInFlight.current === key) railInFlight.current = undefined;
     }
@@ -2061,13 +2190,21 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       }
       return undefined;
     };
-    /** 放大渲染窗口直到覆盖目标；返回是否覆盖到了。 */
+    /**
+     * 把渲染窗口移到目标行（Task 0042 · P3-a）。
+     *
+     * 旧版是"把窗口撑大到覆盖目标"（`Math.max(count, len - index + PAGE)`）——
+     * 有上限后它必须改成"把窗口**移到**目标"，否则点一次竖条就把预算抬到全量。
+     * 目标行在倒数第 k 行 → 新预算 = k + 一个步进（保证目标落在窗口里，且留一屏上下文）。
+     */
     const expandWindow = (index: number): void => {
-      setVisibleCount((count) => Math.max(count, messagesRef.current.length - index + VISIBLE_PAGE_SIZE));
+      const total = loadedRowsRef.current;
+      const targetFromTail = Math.max(1, total - index);
+      setWindowState((current) => ({ ...current, windowSize: Math.max(WINDOW_MIN, targetFromTail + WINDOW_STEP) }));
     };
 
     const order = messagesRef.current.map((message) => message.id);
-    const verdict = railJumpOf(tickId, order, visibleStartRef.current);
+    const verdict = railJumpOf(tickId, order, windowStartRowRef.current);
     if (verdict.kind === "visible") {
       void scrollWhenReady();
       return;
@@ -2111,65 +2248,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     toast(railJumpFailureText("page_limit"), "error");
   }, [loadOlder, toast]);
 
-  /**
-   * 后台补齐**整个会话**的历史（Task 0020 · P7，2026-11-19）。
-   *
-   * ## 为什么必须补
-   *
-   * 导航条的滑块是**滚动条的 thumb**：它的行程代表**整个会话**。而首屏只下 200 条、更早的靠游标分页，
-   * 于是正文的 `scrollHeight` 只覆盖会话的一小截 —— 用户拖滑块 90px 就走完整个"已加载段"，
-   * 滑块却只移动了行程的 7%。**位置与拖动无法互逆，看起来就是"一拖就飞到底、滑块不怎么动"**。
-   *
-   * 我在交互层试过三种补丁（冻结 ratio、按已加载段折算、估算全会话高度），
-   * 它们都只能在"不互逆"和"滑块只在底下一小段动"之间二选一 —— 因为**矛盾在数据层，不在交互层**。
-   *
-   * 所以补在数据层：打开会话后后台把历史补到会话开头。这样"刻度总数 ↔ 正文总高"同源，
-   * 滑块的位置、高度、拖动三者天然自洽。
-   *
-   * ## 代价与边界
-   *
-   * - 只对**需要导航条的长会话**做（刻度数 > 一屏的两倍），短会话一次都不补；
-   * - 后台串行、不阻塞界面；切走会话即停（`current.current !== sid`）；
-   * - 最多补 `RAIL_JUMP_MAX_PAGES` 页（20 页 ≈ 4000 条，实测最长会话 2290 条 → 12 页）；
-   * - 失败即停（不重试），下一次打开会话再补。
+  /*
+   * 曾经有一个 `ensureFullHistory`（打开长会话后后台把历史补到会话开头）。
+   * 它已被删除，原因写在 `loadRailTicks` 里那段注释（页数依据过期 + 10 MB 代价 + 目标仍不成立）。
    */
-  const ensureFullHistory = useCallback(async (id: string, sid: string): Promise<void> => {
-    if (fullHistoryInFlight.current === `${id}/${sid}`) return;   // 已经在补了
-    trail("ensure-full-history");
-    fullHistoryInFlight.current = `${id}/${sid}`;
-    try {
-      let stalls = 0;
-      for (let page = 0; page < RAIL_JUMP_MAX_PAGES; page += 1) {
-        if (current.current !== sid) return;               // 切走了
-        if (!hasOlderRef.current) return;                  // 已经到会话开头
-        const before = messagesRef.current.length;
-        await loadOlder(id, sid);
-        // 等 React 提交（`loadOlder` 是 setMessages，ref 要下一帧才更新）
-        await new Promise<void>((resolve) => { requestAnimationFrame(() => requestAnimationFrame(() => { setTimeout(resolve, 0); })); });
-        if (messagesRef.current.length > before) { stalls = 0; continue; }
-        /*
-         * 这一页没长：可能是 `loadOlder` 被在飞守卫挡住（上一次还没完）而不是失败。
-         *
-         * 实测（2026-11-19）：只判两次就退出会**提前收工** —— 会话 560 条刻度、实际只补了 410 条消息，
-         * 剩下的 27% 刻度永远没有对应消息，于是"滚到最顶"时百分比只能到 27%（用户要 0%）。
-         * 现在：每次没长先等 250ms 再试，连续 3 次才认定真的到头/失败。
-         */
-        await new Promise<void>((resolve) => { setTimeout(resolve, 250); });
-        if (messagesRef.current.length > before) { stalls = 0; continue; }
-        stalls += 1;
-        if (stalls >= 3) return;
-      }
-    } finally {
-      fullHistoryInFlight.current = undefined;
-    }
-  }, [loadOlder]);
-
-  /** 补齐历史是否在飞（避免 `loadRailTicks` 每次成功都重复启动一轮）。 */
-  const fullHistoryInFlight = useRef<string | undefined>(undefined);
-
-  /** `ensureFullHistory` 的转发（`loadRailTicks` 定义在它之前，直接引用会形成依赖环）。 */
-  const ensureFullHistoryRef = useRef<(id: string, sid: string) => void>(() => {});
-  ensureFullHistoryRef.current = (id, sid) => { void ensureFullHistory(id, sid); };
 
   /** 只刷新头部 meta（模型/思考级别/是否在跑）：不重载消息，避免打断正在流的那一轮。 */
   async function refreshMeta(id: string, sid: string) {
@@ -2230,41 +2312,149 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 关键：加载前先记下"距底部距离"，`visibleCount` 变大、内容前置之后用它恢复——
    * 否则视口里的内容会整体下移（用户感觉"页面自己滚走了"）。
    */
+  /**
+   * 量出当前视口顶部那一行（Task 0042 · P3-b 的采采器）。
+   *
+   * 不读 React 状态、不触发渲染：只在需要“记住阅读位置”的那一刻被调一次。
+   */
+  const captureReadingAnchor = useCallback((): ReadingAnchor | undefined => {
+    const container = scrollRef.current;
+    if (container === null) return undefined;
+    const viewport = container.getBoundingClientRect();
+    const rows = [...container.querySelectorAll<HTMLElement>("[data-message-id]")].map((node) => {
+      const rect = node.getBoundingClientRect();
+      return { id: node.getAttribute("data-message-id") ?? undefined, top: rect.top, bottom: rect.bottom };
+    });
+    return pickAnchorRow(rows, viewport.top, viewport.bottom);
+  }, []);
+
+  /**
+   * 到顶时的**两阶段阶梯**（Task 0042 · P3-a）：先长窗口，盖住已加载量才取页。
+   *
+   * 旧实现两个都做（同时 `+50` 窗口 + 发取页请求），于是窗口涨得比内容快
+   * → `visibleCount 6737 > messages 1237`。pi-web `ChatWindow.tsx:676-698` 与
+   * pi-desktop `transcript-window.ts:32-36` 都是**互斥**分支。
+   *
+   * 触发源不止哨兵：内容不足一屏时列表不能滚，哨兵永远不回调 → 更早的历史不可达
+   * （lobe `useEarlierHistoryTrigger.ts:18-24`）。所以滚轮/键盘/触控手势都走这里。
+   */
+  const escalateEarlier = useCallback((gesture: boolean) => {
+    const container = scrollRef.current;
+    if (container === null) return;
+    if (railScrubbingRef.current) return;          // 竖条拖动中不加载（见 `railScrubbingRef`）
+    const now = Date.now();
+    const scrollTop = container.scrollHeight > container.clientHeight ? container.scrollTop : undefined;
+    if (!intendsEarlier({ scrollTop, gesture })) return;
+    /*
+     * 窗口的“已加载行数”取当前消息窗口的上界（行数 = `spans` 的长度，在渲染期算）。
+     * 这里用 ref 读最新值，避免把这个 effect 变成每条消息都重建。
+     */
+    const loadedRows = loadedRowsRef.current;
+    const action = escalateAtTop({ ...windowStateRef.current, loadedRows, initialCommit: false });
+    if (action === "none") return;
+    /*
+     * **`grow` 不受分页状态机管**（2026-12-01 自检修正 D2b）。
+     *
+     * 现场：130 轮的会话滚到顶、把 14 页全取完之后，`pager` 落成 `exhausted`
+     * （服务端确实没有更早的了），但**窗口还锁着 5 行没挂**（`hiddenAbove > 0`）——
+     * 于是哨兵还在、`escalateEarlier` 却被 `canRequest(exhausted) === false` 挡住，
+     * 那 5 行**永远挂不出来**。实测：DOM 里 user 行停在 125/130，而 `messages` 里是 130。
+     *
+     * 判据：`grow` 只是把已下载的行挂出来，**不需要网络**，与"还有没有更早的一页"无关；
+     * 只有 `load-older` 才该看分页状态。所以先处理 `grow`，再问 `canRequest`。
+     */
+    if (action === "grow") {
+      pendingAnchor.current = captureReadingAnchor();
+      setWindowState((current) => ({ ...current, windowSize: growWindow(current.windowSize, loadedRows), initialCommit: false }));
+      return;
+    }
+    if (!canRequest(pagerRef.current, now)) return;
+    // 先记阅读锤点：取页会把内容往前挪（上一行的 `grow` 分支里已经各自记过）
+    pendingAnchor.current = captureReadingAnchor();
+    /*
+     * action === "load-older"
+     *
+     * **先问能不能发，再置 loading**（Task 0042 自检修正）。
+     * 旧顺序是 `setPager(loading)` → `loadOlder()`，而后者在"没有游标"时直接 return，
+     * 于是哨兵永久停在「正在取更早的消息…」（`frontend/code.md` 2.33 的"没有出口的等待"）。
+     * 实测现场：40 轮 / hasOlder=false 的会话，滚到顶之后哨兵一直是 loading。
+     * 真的无页可取了 → 落一个**终止态**（"已经到最早一条了"），而不是空白或转圈。
+     */
+    const aid = agentIdRef.current;
+    const sid = current.current;
+    if (aid === undefined || sid === undefined) return;
+    if (!canLoadOlder({ hasOlder: hasOlderRef.current, cursor: olderCursorRef.current })) {
+      setPager((phase) => (phase.status === "idle" ? exhaustedNow() : phase));
+      return;
+    }
+    setPager((phase) => startRequest(phase, now));
+    void loadOlder(aid, sid);
+  }, [captureReadingAnchor]);
+
   useEffect(() => {
     const sentinel = loadEarlierRef.current;
     const container = scrollRef.current;
     if (sentinel === null || container === null) return;
     const observer = new IntersectionObserver((entries) => {
       if (entries[0]?.isIntersecting !== true) return;
-      // 拖动中不加载（见 `railScrubbingRef` 的注释）
-      if (railScrubbingRef.current) return;
-      pendingScrollAnchor.current = captureScrollDistance(container.scrollHeight, container.scrollTop);
-      /*
-       * 哨兵只在"客户端窗口已贴到已下载的边界"时才需要问后端（B3）：
-       *  - 先放大渲染窗口（本地零成本）；
-       *  - 窗口已经覆盖了全部已下载消息、而后端还有更早的 → 取下一页。
-       * 顺序很重要：先本地放大，避免每次滚到顶都发一个请求。
-       */
-      const reachedDownloadedEdge = visibleCount >= messages.length;
-      setVisibleCount((current) => nextVisibleCount(current));
-      if (reachedDownloadedEdge && hasOlderMessages && sessionId !== undefined && agent !== undefined) {
-        void loadOlder(agent.id, sessionId);
-      }
+      escalateEarlier(false);
     }, { root: container, threshold: 0 });
     observer.observe(sentinel);
     return () => observer.disconnect();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- loadOlder 用 ref 读游标，不进依赖（否则每次渲染重建 observer）
-  }, [visibleCount, messages.length, sessionId, hasOlderMessages, agent?.id]);
+  }, [escalateEarlier, windowState.windowSize, messages.length, sessionId, hasOlderMessages, agent?.id]);
 
-  /** 窗口变大后恢复滚动位置（前置内容不跑）。 */
-  useLayoutEffect(() => {
-    const saved = pendingScrollAnchor.current;
-    if (saved === undefined) return;
+  /**
+   * 意图触发（Task 0042 · P3-c）：滚轮向上 / 向上键 / 向下拖。
+   *
+   * 为什么必须有：`01a21597` 折叠态只有 577px 可滚，而整轮折成一张过程条的会话
+   * 可能**完全不能滚** —— 那时哨兵永远不进视口，更早的历史就永远取不到。
+   */
+  useEffect(() => {
     const container = scrollRef.current;
-    if (container === null) { pendingScrollAnchor.current = undefined; return; }
-    container.scrollTop = restoreScrollTop(container.scrollHeight, saved);
-    pendingScrollAnchor.current = undefined;
-  }, [visibleCount]);
+    if (container === null) return;
+    const onWheel = (event: WheelEvent) => { if (event.deltaY < 0) escalateEarlier(true); };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "ArrowUp" || event.key === "Home" || event.key === "PageUp") escalateEarlier(true);
+    };
+    let touchStartY: number | undefined;
+    const onTouchStart = (event: TouchEvent) => { touchStartY = event.touches[0]?.clientY; };
+    const onTouchMove = (event: TouchEvent) => {
+      const current = event.touches[0]?.clientY;
+      // 手指往下拖 = 内容往上走 = 想看更早的
+      if (touchStartY !== undefined && current !== undefined && current > touchStartY) escalateEarlier(true);
+    };
+    container.addEventListener("wheel", onWheel, { passive: true });
+    container.addEventListener("keydown", onKeyDown);
+    container.addEventListener("touchstart", onTouchStart, { passive: true });
+    container.addEventListener("touchmove", onTouchMove, { passive: true });
+    return () => {
+      container.removeEventListener("wheel", onWheel);
+      container.removeEventListener("keydown", onKeyDown);
+      container.removeEventListener("touchstart", onTouchStart);
+      container.removeEventListener("touchmove", onTouchMove);
+    };
+  }, [escalateEarlier]);
+
+  /**
+   * 窗口/页变化后恢复阅读位置（Task 0042 · P3-b）。
+   *
+   * 用 `useLayoutEffect`：必须在浏览器绘制前写完 `scrollTop`，否则用户会看到一帧错位。
+   * 锤点行已卸载（窗口回缩/切会话）→ 保持现状，**不瞎写 0**。
+   */
+  useLayoutEffect(() => {
+    const anchor = pendingAnchor.current;
+    if (anchor === undefined) return;
+    pendingAnchor.current = undefined;
+    const container = scrollRef.current;
+    if (container === null) return;
+    const viewportTop = container.getBoundingClientRect().top;
+    const rows = [...container.querySelectorAll<HTMLElement>("[data-message-id]")].map((node) => ({
+      id: node.getAttribute("data-message-id") ?? undefined,
+      top: node.getBoundingClientRect().top,
+    }));
+    const next = restoreAnchorScrollTop(anchor, rows, viewportTop, container.scrollTop);
+    if (next !== undefined) container.scrollTop = next;
+  }, [windowState.windowSize, messages.length]);
 
   /**
    * 运行耗时的本地心跳（任务 0005）：每秒让"在跑多久"重算一次。
@@ -2323,8 +2513,9 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    *  `current` / `sessionId` 由调用方设置——两者必须同步生效，异步结果据此判断“是否已切走”（C120）。 */
   function resetChatState() {
     setHistory(undefined);
-    setVisibleCount(VISIBLE_PAGE_SIZE);   // P4-S2：窗口按会话重置（见可见窗口状态的注释）
-    pendingScrollAnchor.current = undefined;
+    setWindowState(resetWindow());        // P3-a：窗口按会话重置（新会话不继承旧预算）
+    setPager(resetPager());               // P3-c：分页状态机归零（不继承上一个会话的 exhausted）
+    pendingAnchor.current = undefined;
     streamRef.current = createStreamState();
     setPhase("waiting");
     setRetry(undefined);
@@ -2344,6 +2535,17 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     commentRefsRef.current = [];
     setRailTicks([]);                    // 刻度按会话存（Task 0020）：切走即清，不让上一条会话的竖条留一帧
     setPalette(undefined);               // 命令面板的可用性按旧会话算，残留会误导（Task 0019）
+    /*
+     * 分页状态必须一起复位（Task 0042 · P1-c）。
+     *
+     * 漏了它的现场（实测）：从长会话点「在 lifeos 新建会话」→ 草稿态页面上仍挂着
+     * 「加载更早的消息…」哨兵，而 `olderCursorRef` 还指向**上一个会话**的游标 ——
+     * 点下去会把别人的历史拼进来（而且请求本身是错的：跨会话用游标）。
+     * 同理 `hasOlderMessages` 不复位，下一条新会话会被“这个会话还有更早”的旧结论污染。
+     */
+    setHasOlderMessages(false);
+    olderCursorRef.current = undefined;
+    loadingOlderRef.current = false;     // 在飞的翻页请求已与新会话无关（它的结果会被 `current.current` 守卫挡掉）
   }
 
   async function openSession(a: Agent, sid: string) {
@@ -3193,27 +3395,42 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
          * 缓存命中也播种：缓存里的 activity 可能与服务端不同步，但随后的 `fetched` 会覆盖它。
          */
         syncSlotsFromRows(found.id, groups);
-        // URL 指定了项目 = 用户明确要看这个项目：只在这个项目里找会话，不拿别的项目"记住的会话"顶上
-        // （2026-10-19 实测：?project=<空项目> 会被上次的 workspace 会话顶掉）
-        const wantGroup = wantProject === null ? undefined : groups.find((g) => g.project.id === wantProject);
+        /*
+         * 落点判定全部交给 `entryTargetOf`（Task 0042 · P1-d）：
+         * URL 的三键与"服务端此刻的项目/会话"可能对不上，旧实现在这里**静默替换**
+         * （实测 `?project=workspace&session=<属于lifeos>` 会打开 workspace 的最新会话并改写 URL）。
+         * 现在：会话说了算、不一致要说、不存在要说、草稿不是缺失 —— 四条都在纯函数里可穷举。
+         */
         const remembered = readLast(lastSessionKey(found.id));
-        const candidates = (wantGroup === undefined
-          ? [wantSession, remembered]
-          : [wantSession, ...wantGroup.sessions.map((session) => session.sessionId)]
-        ).filter((value): value is string => value !== null && value !== undefined);
-        const group = wantGroup
-          ?? groups.find((g) => g.sessions.some((session) => candidates.includes(session.sessionId)))
-          ?? groups.find((g) => g.project.isDefault) ?? groups[0];
-        setSelectedProjectId(group?.project.id);
-        // URL 给了项目、没给会话 = 草稿（点过“新建会话”的状态）：不打开任何会话（2026-10-29 决策）。
-        // 完全没有参数时仍走下面的“接着上次会话”，不改打开应用的习惯。
-        if (wantGroup !== undefined && wantSession === null) { setResolving(false); return; }
-        const target = candidates.find((sid) => group?.sessions.some((session) => session.sessionId === sid)) ?? pickLatest(group?.sessions ?? [])?.sessionId;
-        if (target !== undefined) await openSession(found, target);
+        const target = entryTargetOf({
+          wantProject: wantProject ?? undefined,
+          wantSession: wantSession ?? undefined,
+          groups,
+          remembered,
+        });
+        setSelectedProjectId(target.projectId);
+        // 草稿：不打开任何会话（2026-10-29 决策）；其余情形有 target.sessionId 才开
+        if (target.draft) {
+          if (target.notice !== undefined) setTailError(target.notice);
+          setResolving(false);
+          return;
+        }
+        if (target.sessionId !== undefined) await openSession(found, target.sessionId);
+        /*
+         * 事实不一致时明说 —— **必须在 `openSession` 之后**（2026-12-01 自检修正）。
+         *
+         * `openSession` 开头有 `setTailError(undefined)`（"切会话：旧会话的失败残留不带到新会话"），
+         * 先设后开 = 被那次清理立刻抹掉。实测：`?project=workspace&session=<属于lifeos>`
+         * 修前完全看不到提示（页面里没有"属于"三个字），而"打开的是点名那条"是对的 ——
+         * 也就是说**提示存在但被自己人擦掉了**，这种缺陷单测测不到（`entryTargetOf` 返回的
+         * notice 是对的），只有真机整条链路才暴露。
+         */
+        if (target.notice !== undefined) setTailError(target.notice);
       } finally {
         setResolving(false);          // 会话解析收尾：此后"没有会话"才能被当成草稿态（Task 0019）
         setGroupsReady(true);         // 同一条纪律：会话列不能因为一次异常永久停在骨架
         setAgentsReady(true);
+        setColdStart(false);          // 首屏恢复结束：此后所有等待都是"应用内导航"（P5：不立骨架）
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3836,7 +4053,9 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    */
   const headerTitle = headerTitleOf({ sessionId, displayTitle: sessionTitle, resolving });
   /** 聊天区表面（Task 0019）：纯函数判定，页面只按结论画。 */
+  const surfaceMode = coldStart ? "cold" as const : "navigate" as const;
   const chatSurface = chatSurfaceOf({
+    mode: surfaceMode,
     resolving, sessionId, selectedProjectId, messagesLoading, messageCount: messages.length,
     ...(loadFailure !== undefined ? { loadFailure } : {}),
     // 项目级空态的文案要区分"有 11 条对话"与"一条都没有"（P1-S2）：计数就来自列表数据本身
@@ -4117,8 +4336,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 页面不写条件组合——写在这就只剩"按结论画"，不会再有人加出"骨架 + 真实行同框"那种组合。
    */
   const sessionRowCount = groups.reduce((sum, group) => sum + group.sessions.length, 0);
-  const agentSurface = listSurfaceOf({ ready: agentsReady, count: agents.length });
-  const sessionSurface = listSurfaceOf({ ready: groupsReady, count: groups.length });
+  const agentSurface = listSurfaceOf({ ready: agentsReady, count: agents.length, mode: surfaceMode });
+  const sessionSurface = listSurfaceOf({ ready: groupsReady, count: groups.length, mode: surfaceMode });
   const leftColumns = (
     <>
       {!folded.nav && (
@@ -4819,6 +5038,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 * 且 messages 为空就画「发一条消息开始对话」—— 前者在刷新首帧必然出现（sessionId 尚未播种），
                 * 后者在每条会话打开时闪一次（消息还在路上）。两处都是把"没到"当成"没有"。
                 */}
+              {/*
+                * `blank`（Task 0042 · P5）：应用内导航中且没有内容 → **什么都不画**。
+                * 不画骨架（把"点了"变成"卡了"），也不写任何结论（「先选择项目」「发一条消息开始对话」
+                * 都会在 200ms 后被推翻 —— 规范 2.32「未就绪不写结论」）。
+                */}
               {chatSurface === "loading" && <MessageSkeleton rows={4} />}
               {chatSurface === "error" && loadFailure !== undefined && (
                 /*
@@ -4859,21 +5083,46 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 // 实测本会话每轮 assistant 消息数中位 6、最多 198：按消息折会碎成上百块，必须按轮分。
                 const spans = groupIntoSpans(messages);
                 /*
-                 * 渲染窗口（P4-S2）：只渲染最近几**轮**。
+                 * 每条消息属于哪一**行**（= 轮的起点消息下标）。
                  *
-                 * 为什么按轮切而不是按消息条切：本轮折叠以轮为单位（`groupIntoSpans`），
-                 * 按条切会把一轮劈成两半 —— 过程条与它的最终正文分离，用户看到"半轮"。
-                 * `visibleStartOf` 会从 naive 下标**往前取整到轮起点**，多渲染一点但不会劈开。
+                 * 为什么必须是 O(n)：旧写法对每条消息遍历全部 `spans`，是 O(n²) ——
+                 * 实测 8000 条消息 44.45ms、3000 条 6.36ms（每次渲染都跑）。
+                 * 基准：`repo/bench-turnstart.mjs` 的现成数据（Task 0042 建的）。
+                 * 线性版 8000 条 0.18ms，且结果与旧版逐项相等（有单测锁）。
                  */
-                const turnStartOf = messages.map((_, index) => {
+                const turnStartOf = (() => {
+                  const out = new Array<number>(messages.length);
                   for (const span of spans) {
-                    if (span.userIndex === index || span.replyIndexes.includes(index)) return Math.max(0, span.userIndex);
+                    const start = Math.max(0, span.userIndex);
+                    if (span.userIndex >= 0) out[span.userIndex] = start;
+                    for (const reply of span.replyIndexes) out[reply] = start;
                   }
-                  return index;
+                  for (let i = 0; i < out.length; i += 1) if (out[i] === undefined) out[i] = i;
+                  return out;
+                })();
+                /*
+                 * 行级窗口（Task 0042 · P3-a）：行 = 轮（`spans`），不是消息条数。
+                 * 实测单轮 312 条的会话里，消息级窗口整体失效（`turnStartOf` 塔缩成一个值）。
+                 */
+                const loadedRows = spans.length;
+                loadedRowsRef.current = loadedRows;
+                const slice = reduceWindow({
+                  windowSize: windowState.windowSize,
+                  loadedRows,
+                  initialCommit: windowState.initialCommit,
                 });
-                const windowStart = visibleStartOf(messages.length, visibleCount, turnStartOf);
+                const windowStart = { startRow: slice.startRow, hasMore: slice.bounded };
+                /*
+                 * 窗口起点的**消息下标**：行起点 = `spans[startRow].userIndex`（隐式轮取 -1 → 归 0）。
+                 * 渲染循环按消息下标剪裁，所以要在这里把"行"翻译成"消息"一次
+                 * （规范 2.39：两套坐标只能有一处换算）。
+                 */
+                const startSpan = spans[slice.startRow];
+                const startMessageIndex = slice.startRow === 0
+                  ? 0
+                  : Math.max(0, startSpan === undefined ? messages.length : Math.max(0, startSpan.userIndex));
                 // 供 `jumpToTick` 读最新值（上面那条 ref 的注释）：渲染期同步，不进依赖表
-                visibleStartRef.current = windowStart.startIndex;
+                windowStartRowRef.current = windowStart.startRow;
                 // 反查：任意一条消息（包括没有 user 的孤儿段）→ 它属于哪一轮
                 const spanByIndex = new Map<number, (typeof spans)[number]>();
                 for (const span of spans) {
@@ -4944,7 +5193,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                   if (cardBlock !== undefined) {
                     return <CompactionCard key={message.id ?? `card-${index}`} block={cardBlock} />;
                   }
-                  if (index < windowStart.startIndex) return null;   // P4-S2：窗口外不渲染
+                  /*
+                   * 行级窗口（Task 0042 · P3-a）：`index` 是**消息下标**，窗口按**行**（轮）切。
+                   * 用 `turnStartOf` 把消息下标翻译成行起点，再与 `startRow` 比 ——
+                   * 两套坐标在这里做一次显式换算，不在别处再算一遍（规范 2.39 唯一事实源）。
+                   */
+                  if (turnStartOf[index] !== undefined && turnStartOf[index] < startMessageIndex) return null;
                   if (folded.has(index)) return null;
                   // 动作挂在"被重发的那条用户消息"上（不是助手的错误提示）；不另起一行
                   const plan = resend?.index === index ? resend : undefined;
@@ -5161,9 +5415,17 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                  */
                 if (!windowStart.hasMore && !hasOlderMessages) return rendered;
                 return [
+                  /*
+                   * 顶部哨兵（Task 0042 · P3-c）：三种结局各有各的说法，不再一律写"加载更早的消息…"。
+                   *
+                   * 以前它是一句恒定的"加载中"，于是"到最早了""失败了""正在取"三种状态长得一模一样，
+                   * 用户看到的是永久转圈（`specs/code/frontend/code.md` 2.33 要防的正是这个）。
+                   * 文案由 `pagerText()` 给（纯函数，单测穷举过四种结局）。
+                   */
                   <div key="load-earlier" ref={loadEarlierRef} data-testid="load-earlier"
+                    data-pager-status={pager.status}
                     className="flex items-center justify-center rounded-control bg-sunken py-2 text-micro text-ink-500">
-                    加载更早的消息…
+                    {pagerText(pager) ?? "加载更早的消息…"}
                   </div>,
                   ...rendered,
                 ];

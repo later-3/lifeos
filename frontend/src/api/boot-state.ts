@@ -28,8 +28,24 @@
  *   ② **不撒谎**：还没拿到的东西不写结论性文案（空态/标题）。
  */
 
-/** 一列列表此刻该画什么。 */
-export type ListSurface = "loading" | "empty" | "ready";
+/**
+ * 一列列表此刻该画什么。
+ *
+ * `blank` 用于**应用内导航**（切 Agent / 切会话）：那一段等待是用户自己刚做的动作、
+ * 时长有界（实测切 Agent 175ms + 会话详情 ~200ms），画骨架反而制造"卡了一下"的观感。
+ * 冷启动仍用 `loading`（那时用户不知道要等多久，需要一点"在动"的反馈）。
+ */
+export type ListSurface = "loading" | "empty" | "ready" | "blank";
+
+/**
+ * 这一帧的等待是哪种。
+ *
+ * - `cold`：应用刚打开（首屏恢复 / 刷新）。用户没有参照物，需要骨架告诉他"在加载"。
+ * - `navigate`：应用内导航（切 Agent / 切会话）。用户刚点了某个东西，
+ *   骨架 = "点了之后卡了一下"（用户 2026-11-30 原话"还是有那种加载的感觉"）。
+ *   参考 pi-web `components/AppShell.tsx:885`：恢复期 `showPlaceholder = false`，什么都不画。
+ */
+export type SurfaceMode = "cold" | "navigate";
 
 /**
  * 列表表面：**有内容就先画内容，骨架只在"没内容且还没就绪"时出现**。
@@ -38,9 +54,10 @@ export type ListSurface = "loading" | "empty" | "ready";
  * 这也顺手修掉了另一个方向的缺陷：缓存命中后 `ready` 可能因故回到 false，
  * 若按 `ready` 决定画不画，已经显示出来的行会被骨架**盖住**（内容 → 加载，最刺眼的一种回退）。
  */
-export function listSurfaceOf(input: { ready: boolean; count: number }): ListSurface {
+export function listSurfaceOf(input: { ready: boolean; count: number; mode?: SurfaceMode }): ListSurface {
   if (input.count > 0) return "ready";
-  return input.ready ? "empty" : "loading";
+  if (input.ready) return "empty";
+  return input.mode === "navigate" ? "blank" : "loading";
 }
 
 /**
@@ -54,8 +71,8 @@ export function columnCountOf(input: { ready: boolean; count: number }): number 
   return input.count;
 }
 
-/** 聊天区此刻该画什么。 */
-export type ChatSurface = "loading" | "error" | "empty-project" | "empty-session" | "empty-message" | "content";
+/** 聊天区此刻该画什么（`blank` = 什么都不画，见 `SurfaceMode`）。 */
+export type ChatSurface = "loading" | "blank" | "error" | "empty-project" | "empty-session" | "empty-message" | "content";
 
 /**
  * 聊天区域表面。
@@ -97,9 +114,31 @@ export function chatSurfaceOf(input: {
    * **有内容时仍然优先显示内容**：一次失败的刷新不该把已经渲染出来的对话换成错误页。
    */
   loadFailure?: { kind: string } | undefined;
+  /** 这一帧的等待是哪种（`cold` = 首屏，`navigate` = 应用内切换；见 `SurfaceMode`）。 */
+  mode?: SurfaceMode;
 }): ChatSurface {
   if (input.messageCount > 0) return "content";
   if (input.loadFailure !== undefined) return "error";
+  /*
+   * 导航中（切 Agent / 切会话）且手里没有内容 → **什么都不画**，也不写任何结论。
+   *
+   * 为什么不是骨架：这段等待是用户自己点出来的，时长有界；骨架会把"点了"变成"卡了"，
+   * 而且骨架与随后内容的结构不同（4 个气泡 → 真实消息），观感是一次跳版。
+   * 为什么不写结论：`resolving` / `messagesLoading` 期间"有没有会话"还没定，
+   * 写「先选择项目」「发一条消息开始对话」都是会在 200ms 后被推翻的断言（规范 2.32）。
+   */
+  /*
+   * `blank` **只替代骨架，不替代空态**（2026-12-01 自检修正）。
+   *
+   * 第一版写成"navigate 一律 blank"，于是确定性空态（用户点了「新建会话」、项目里没有会话）
+   * 永远不显示「发一条消息开始对话」—— 用户看到的是**一片空白，且没有任何下一步**。
+   * `ui-contract` 的「空会话态有『直接发送即建会话』的提示」当场变红，截图基线也漂了。
+   *
+   * 正确的语义：`blank` 是"**还在等**，且这次等待不值得画骨架"；一旦判断出"确实没有"，
+   * 那是**结论**，必须说出来（规范 2.32「未就绪不写结论」的另一半：**已就绪必须写**）。
+   */
+  const waiting = input.resolving || (input.sessionId !== undefined && input.messagesLoading);
+  if (input.mode === "navigate" && waiting) return "blank";
   if (input.resolving) return "loading";
   if (input.sessionId !== undefined) return input.messagesLoading ? "loading" : "empty-message";
   if (input.selectedProjectId === undefined) return "empty-project";
@@ -107,7 +146,7 @@ export function chatSurfaceOf(input: {
 }
 
 /**
- * 切 Agent 时的聊天区表面（2026-11-29）：缓存命中 → 直接用内容，不闪骨架。
+ * 切 Agent 时的聊天区表面（2026-11-29；2026-12-01 扩到"未命中也不立骨架"）。
  *
  * 现场（用户实测）：从 coder 切到 home-devices 再切回，每次都先看到一帧灰色横条
  * 才变成文字。根因是 `selectAgent` 先 `setMessages([])` + `setMessagesLoading(true)` 立骨架，
@@ -115,15 +154,20 @@ export function chatSurfaceOf(input: {
  * 于是即使命中缓存，也要白等一次 groups 往返。
  *
  * `readLast` 与 `messageCache.get` 都是同步的——把它提前到 fetchGroups 之前即可零闪烁。
- * 这个函数把"命中就内容优先"的判定抽出来，让 App 只按结论画、单测可穷举。
+ *
+ * **缓存未命中也不立骨架**（Task 0042 · P5）：以前这里返回 `loading` → 4 条灰色气泡。
+ * 但等待是有界的（切 Agent ≈ 175ms + 会话详情 ≈ 200ms），骨架比空白更像"卡住"，
+ * 而且它和真实消息的结构不同，出现即是一次跳版。所以 `blank` 也是合法结论 ——
+ * 页面按结论画，`blank` 那条分支什么都不渲染（连"没有会话"也不写，规范 2.32）。
  */
 export function switchSurfaceOf(input: {
   cachedMessageCount: number | undefined;
   hasCachedMeta: boolean;
-}): "content" | "loading" {
+}): "content" | "blank" {
   // 缓存里有消息（>0）→ 内容优先；即使没有 meta 也能先画消息再后台校正。
   if (input.cachedMessageCount !== undefined && input.cachedMessageCount > 0) return "content";
-  return "loading";
+  // 未命中：**不立骨架**（见上）。页面什么都不画，等 `openSession` 把内容填进来。
+  return "blank";
 }
 
 /**

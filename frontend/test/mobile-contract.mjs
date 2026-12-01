@@ -678,6 +678,17 @@ for (const width of widths) {
   // 工具块默认在过程条里 → 展开（按钮文案是「N 次工具查看过程」，按包含匹配）
   const expand = page.getByRole("button", { name: /查看过程/ }).first();
   if (await expand.count() > 0) { await expand.click({ force: true }); await page.waitForTimeout(1500); }
+  /*
+   * P2（Task 0042）之后过程区是**两级**折叠：先展开过程条，再展开「活动组」。
+   * 夹具跟实现走（`specs/code/testing/testing.md` 2.15：实现换了形态，夹具必须同步），
+   * 所以要再点开第一组，工具块（含它的图片）才在 DOM 里。
+   *
+   * 这也是"能力是否还在"的检查：如果两级折叠把图片埋得**点两次也看不到**，这条会红。
+   * （用户的真实诉求「引用图要能看到」仍然成立，只是多了一层点击 —— 是否值得把图片
+   *   提到过程区外面，见 Task 0042 的 todo：pi-desktop 是把 `GeneratedImages` 提在外面的。）
+   */
+  const group = page.locator('[data-testid="activity-group"]').first();
+  if (await group.count() > 0) { await group.locator("button").first().click({ force: true }).catch(() => {}); await page.waitForTimeout(800); }
   const images = await page.evaluate(() => {
     const imgs = [...document.querySelectorAll('[data-testid="tool-image"] img')];
     return {

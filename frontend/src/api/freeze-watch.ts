@@ -61,7 +61,7 @@ export function installFreezeWatch(): WatchHandle {
       return readSnapshot();
     } catch {
       // 快照自己出错不能拖死观测：给一份"未知"，而不是让 postMessage 抛
-      return { messages: -1, visibleCount: -1, domNodes: -1, busy: false, visibility: "unknown" };
+      return { messages: -1, windowSize: -1, loadedRows: -1, domNodes: -1, busy: false, visibility: "unknown" };
     }
   };
 

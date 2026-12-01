@@ -23,7 +23,8 @@ type LiveFields = Omit<FreezeSnapshot, "domNodes" | "visibility">;
 
 let live: LiveFields = {
   messages: 0,
-  visibleCount: 0,
+  windowSize: 0,
+  loadedRows: 0,
   busy: false,
 };
 
@@ -62,7 +63,7 @@ function domNodeCount(): number {
 
 /** 仅测试用：重置寄存器（避免用例之间串状态）。 */
 export function resetSnapshotForTest(): void {
-  live = { messages: 0, visibleCount: 0, busy: false };
+  live = { messages: 0, windowSize: 0, loadedRows: 0, busy: false };
   domCacheAt = 0;
   domCacheValue = 0;
 }
