@@ -713,30 +713,29 @@ for (const width of widths) {
   });
   await page.goto(`${APP_URL}/?agent=lifeosagent&project=workspace&session=fx-img`, { waitUntil: "networkidle" });
   await page.waitForTimeout(2000);
-  // 工具块默认在过程条里 → 展开（按钮文案是「N 次工具查看过程」，按包含匹配）
-  const expand = page.getByRole("button", { name: /查看过程/ }).first();
-  if (await expand.count() > 0) { await expand.click({ force: true }); await page.waitForTimeout(1500); }
   /*
-   * P2（Task 0042）之后过程区是**两级**折叠：先展开过程条，再展开「活动组」。
-   * 夹具跟实现走（`specs/code/testing/testing.md` 2.15：实现换了形态，夹具必须同步），
-   * 所以要再点开第一组，工具块（含它的图片）才在 DOM 里。
+   * Task 0043：工具图已提到**过程区之外**，所以这里**一次都不点**就该看见它们。
    *
-   * 这也是"能力是否还在"的检查：如果两级折叠把图片埋得**点两次也看不到**，这条会红。
-   * （用户的真实诉求「引用图要能看到」仍然成立，只是多了一层点击 —— 是否值得把图片
-   *   提到过程区外面，见 Task 0042 的 todo：pi-desktop 是把 `GeneratedImages` 提在外面的。）
+   * 旧写法要点的两次（过程条 → 活动组）是 Task 0042 · P2 留下的缺陷：
+   * 图被折进两级容器，用户点两次才看到 —— 与"图片是这一轮的产出"这个基本判断冲突。
+   * 参考实现没有一个这样做（pi-desktop `AssistantTurnBody.tsx:117`、lobe-chat
+   * `ContentBlock.tsx:149`、open-webui `ResponseMessage.svelte:732-750`）。
+   *
+   * 活性：把渲染挪回 `ToolCallBlock` 内（`imagesInTurn` 传 false）→ 这两条必红
+   * （那时不点击时页面上 0 张图）。
    */
-  const group = page.locator('[data-testid="activity-group"]').first();
-  if (await group.count() > 0) { await group.locator("button").first().click({ force: true }).catch(() => {}); await page.waitForTimeout(800); }
   const images = await page.evaluate(() => {
-    const imgs = [...document.querySelectorAll('[data-testid="tool-image"] img')];
+    const imgs = [...document.querySelectorAll('[data-testid="turn-tool-images"] img')];
     return {
       total: imgs.length,
       loaded: imgs.filter((img) => img.complete && img.naturalWidth > 0).length,
       failureNotes: document.querySelectorAll('[data-testid="image-failure"]').length,
       noteText: document.querySelector('[data-testid="image-failure"]')?.textContent?.trim() ?? null,
+      stillInProcess: document.querySelectorAll('[data-testid="tool-image"] img').length,
     };
   });
-  check("[390] 引用图：能取回的显示出来", images.loaded >= 1, JSON.stringify(images));
+  check("[390] 引用图：不点任何东西就能看到（在过程区之外）", images.loaded >= 1, JSON.stringify(images));
+  check("[390] 引用图：过程区里不再重复渲染同一张", images.stillInProcess === 0, `inProcess=${images.stillInProcess}`);
   check("[390] 引用图：取不回的给一行说明（不是碎图）", images.failureNotes >= 1, JSON.stringify(images));
   check("[390] 说明文案说清「图不在了」", (images.noteText ?? "").includes("不在了"), String(images.noteText));
   await context.close();
