@@ -2343,7 +2343,6 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     if (container === null) return;
     if (railScrubbingRef.current) return;          // 竖条拖动中不加载（见 `railScrubbingRef`）
     const now = Date.now();
-    if (!canRequest(pagerRef.current, now)) return;
     const scrollTop = container.scrollHeight > container.clientHeight ? container.scrollTop : undefined;
     if (!intendsEarlier({ scrollTop, gesture })) return;
     /*
@@ -2353,12 +2352,25 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     const loadedRows = loadedRowsRef.current;
     const action = escalateAtTop({ ...windowStateRef.current, loadedRows, initialCommit: false });
     if (action === "none") return;
-    // 先记阅读锤点：窗口变大与取页都会把内容往前挪
-    pendingAnchor.current = captureReadingAnchor();
+    /*
+     * **`grow` 不受分页状态机管**（2026-12-01 自检修正 D2b）。
+     *
+     * 现场：130 轮的会话滚到顶、把 14 页全取完之后，`pager` 落成 `exhausted`
+     * （服务端确实没有更早的了），但**窗口还锁着 5 行没挂**（`hiddenAbove > 0`）——
+     * 于是哨兵还在、`escalateEarlier` 却被 `canRequest(exhausted) === false` 挡住，
+     * 那 5 行**永远挂不出来**。实测：DOM 里 user 行停在 125/130，而 `messages` 里是 130。
+     *
+     * 判据：`grow` 只是把已下载的行挂出来，**不需要网络**，与"还有没有更早的一页"无关；
+     * 只有 `load-older` 才该看分页状态。所以先处理 `grow`，再问 `canRequest`。
+     */
     if (action === "grow") {
+      pendingAnchor.current = captureReadingAnchor();
       setWindowState((current) => ({ ...current, windowSize: growWindow(current.windowSize, loadedRows), initialCommit: false }));
       return;
     }
+    if (!canRequest(pagerRef.current, now)) return;
+    // 先记阅读锤点：取页会把内容往前挪（上一行的 `grow` 分支里已经各自记过）
+    pendingAnchor.current = captureReadingAnchor();
     /*
      * action === "load-older"
      *
@@ -3397,11 +3409,23 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           remembered,
         });
         setSelectedProjectId(target.projectId);
-        // 事实不一致时明说（这一条会被页面渲染成顶部提示条，用户能读到也能关掉）
-        if (target.notice !== undefined) setTailError(target.notice);
         // 草稿：不打开任何会话（2026-10-29 决策）；其余情形有 target.sessionId 才开
-        if (target.draft) { setResolving(false); return; }
+        if (target.draft) {
+          if (target.notice !== undefined) setTailError(target.notice);
+          setResolving(false);
+          return;
+        }
         if (target.sessionId !== undefined) await openSession(found, target.sessionId);
+        /*
+         * 事实不一致时明说 —— **必须在 `openSession` 之后**（2026-12-01 自检修正）。
+         *
+         * `openSession` 开头有 `setTailError(undefined)`（"切会话：旧会话的失败残留不带到新会话"），
+         * 先设后开 = 被那次清理立刻抹掉。实测：`?project=workspace&session=<属于lifeos>`
+         * 修前完全看不到提示（页面里没有"属于"三个字），而"打开的是点名那条"是对的 ——
+         * 也就是说**提示存在但被自己人擦掉了**，这种缺陷单测测不到（`entryTargetOf` 返回的
+         * notice 是对的），只有真机整条链路才暴露。
+         */
+        if (target.notice !== undefined) setTailError(target.notice);
       } finally {
         setResolving(false);          // 会话解析收尾：此后"没有会话"才能被当成草稿态（Task 0019）
         setGroupsReady(true);         // 同一条纪律：会话列不能因为一次异常永久停在骨架
