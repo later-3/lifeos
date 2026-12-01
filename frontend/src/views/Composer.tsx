@@ -42,6 +42,7 @@ import { ImageTrigger } from "../design/image-viewer";
 import { historyNavigate, NO_HISTORY_CURSOR, type HistoryCursor } from "../api/input-history";
 import { attachmentSummary, IMAGE_MIME_TYPES, type PendingImage } from "../api/attachments";
 import { commentRefLabel, commentRefPreview, removeCommentRef, type CommentRef } from "../api/composer-comment-refs";
+import { readDraft, writeDraft } from "../api/composer-draft";
 
 /** 斜杠命令（由 App 算好 `disabled` 传进来——它依赖 App 的会话状态）。 */
 export type ComposerCommand = {
@@ -151,21 +152,6 @@ function correctCaret(el: HTMLTextAreaElement): void {
   if (el.value !== "" && el.selectionStart === 0 && el.selectionEnd === 0) {
     el.setSelectionRange(el.value.length, el.value.length);
   }
-}
-
-const DRAFT_PREFIX = "lifeos.draft.";
-
-function readDraft(key: string | undefined): string {
-  if (key === undefined) return "";
-  try { return localStorage.getItem(`${DRAFT_PREFIX}${key}`) ?? ""; } catch { return ""; }
-}
-
-function writeDraft(key: string | undefined, text: string): void {
-  if (key === undefined) return;
-  try {
-    if (text === "") localStorage.removeItem(`${DRAFT_PREFIX}${key}`);
-    else localStorage.setItem(`${DRAFT_PREFIX}${key}`, text);
-  } catch { /* 隐私模式忽略 */ }
 }
 
 export const Composer = forwardRef<ComposerHandle, Props>(function Composer({

@@ -91,6 +91,7 @@ import { ConfirmDialog } from "./design/overlay";
 import { ComposerButton, EmptyState, IconButton, Label, Row, SessionRow, Skeleton, ClickableRow } from "./design/ui";
 import { buildHeaderSegments, findSessionRow, headerTaskOf, headerTitleOf, joinHeaderSegments, taskTitleKey } from "./api/header-strip";
 import { mergeTaskTitles, shouldRequest } from "./api/task-title-cache";
+import { writeDraft } from "./api/composer-draft";
 import { historyNavigate, inputHistoryOf, NO_HISTORY_CURSOR, type HistoryCursor } from "./api/input-history";
 import type { SessionRow as SessionRowData } from "../../src/session-rows.ts";
 import { rowActivityOf, type RowActivity, type RowFailureKind, type RowPhase } from "../../src/row-activity.ts";
@@ -306,7 +307,7 @@ type TurnEventSegment = { type: "turn"; turnId: string; state: "running" | "done
 type AgentEvent = { seq: number; agentId?: string; sessionId?: string } & (StreamEvent | { type: "done" } | { type: "error"; message?: string } | { type: "agents_changed" } | TurnEventSegment);
 
 const LAST_AGENT = "lifeos.lastAgent";
-const DRAFT_PREFIX = "lifeos.draft.";   // 草稿归属会话（切会话换草稿、刷新不丢）
+// 草稿的键名与读写只有一处（`api/composer-draft.ts`，Task 0043）：Composer 与"退回草稿态"共用。
 /**
  * ResponseBar 过程区折叠态，**按 session 持久**（Task 0008 · P3，用户定案：
  * "只要折叠了就一直折叠……不要一会儿开一会儿关"）。
@@ -3672,9 +3673,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           // 文字挂回项目草稿键（退回草稿后 draftKey 换成它）。
           // 先落盘再切：`setSessionId(undefined)` 会让 Composer 的 `draftKey` 变化 → 它会去读新键，
           // 所以**这一份必须写在切之前**，否则新键里还没有这段文字。
-          try {
-            if (backToDraft !== undefined) localStorage.setItem(`${DRAFT_PREFIX}${backToDraft}`, text);
-          } catch { /* 隐私模式忽略 */ }
+          if (backToDraft !== undefined) writeDraft(backToDraft, text);
           // resetChatState 会清评论引用（Task 0019）：退回草稿态后用户还要重发，先抓快照再回填
           const refsSnapshot = commentRefsRef.current;
           resetChatState();
