@@ -1310,21 +1310,20 @@ export default function App() {
    * 浏览器**尚未绘制**，所以"15 行 → 60 行"不会让用户看到一次跳版。
    * 贴底的人额外重新钉一次底部（行变多 → `scrollHeight` 变大）。
    */
-  const expandedOnceRef = useRef(false);
   useLayoutEffect(() => {
-    if (!windowState.initialCommit) {
-      // 窗口复位后才允许下一次展开（切会话 → resetWindow → initialCommit 又变 true）
-      if (messages.length === 0) expandedOnceRef.current = false;
-      return;
-    }
+    if (!windowState.initialCommit) return;
     if (messages.length === 0) return;      // 空会话不发：等真的有行再展
     const next = expandAfterFirstCommit(windowState);
-    if (next === undefined || expandedOnceRef.current) return;
+    if (next === undefined) return;
     /*
-     * `expandedOnceRef` 防的是"同一会话里每帧都展一次"：`expandAfterFirstCommit` 本身
-     * 已经是幂等的（initialCommit 为假时返回 undefined），这个 ref 只是额外一层护栏。
+     * **不要在这里加"只展一次"的 ref**（实测踩过，2026-12-01）。
+     *
+     * 加过的版本写成 `if (expandedOnceRef.current) return;`，而 `resetChatState()` 会把窗口
+     * 重置回 `initialCommit: true`（切会话）——于是**第二个会话永远只挂 15 行**：
+     * ref 仍是 true，展开那一步被跳过。
+     * `expandAfterFirstCommit()` 本身就是幂等的（`initialCommit` 为假时返回 undefined），
+     * 靠它就够了；加一层 ref 只会把"新会话"误当成"已展开过"。
      */
-    expandedOnceRef.current = true;
     setWindowState(next);
   }, [windowState, messages.length]);
 
