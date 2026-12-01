@@ -59,9 +59,13 @@ export type ComposerCommand = {
 };
 
 export type ComposerHandle = {
-  /** 空则填入（引用/预填用）：已经有内容时不覆盖用户写的字。 */
-  insertIfEmpty: (text: string) => void;
-  /** 追加到末尾（引用用，保留已有草稿）。 */
+  /**
+   * 追加到末尾（引用用）：空则直接填，非空则空一行接上。
+   *
+   * 这就是原来 `onQuoteFromToolbar` 里那句 `input === "" ? quote : `${input}\n\n${quote}``，
+   * 搬到组件的同一条语义——外部不再需要"先问空不空再决定填还是追加"两个接口
+   * （那种"先读再写"的调用点在并发下还会读到过期文字）。
+   */
   appendText: (text: string) => void;
   /** 覆盖（发送失败回填、`/name` 预填）。 */
   setText: (text: string) => void;
@@ -251,11 +255,6 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer({
   }, [text]);
 
   useImperativeHandle(ref, () => ({
-    insertIfEmpty(next: string) {
-      if (textRef.current.trim() !== "") return;
-      setText(next);
-      requestAnimationFrame(() => this.focus());
-    },
     appendText(next: string) {
       if (next === "") return;
       const current = textRef.current;
