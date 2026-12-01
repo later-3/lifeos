@@ -124,6 +124,34 @@ export function resetWindow(): WindowState {
   return { windowSize: WINDOW_MIN, loadedRows: 0, initialCommit: true };
 }
 
+/**
+ * 首帧之后把 `initialCommit` 收掉（**必须**，否则 15 行会变成永久上限）。
+ *
+ * ## 为什么必须有这一步
+ *
+ * pi-desktop `apps/desktop/src/lib/transcript-window.ts:16-22` 的注释写的是：
+ * > Rows mounted in the first commit after a session switch. Deliberately far below the
+ * > steady-state cap: the point is a fast first paint, and **the expansion to the full window
+ * > lands in the next frame.**
+ *
+ * `TRANSCRIPT_INITIAL_MOUNT = 15` 是个**只活一帧**的值，配套的是它那边
+ * `useTranscriptScroll.ts:614-629` 的 effect（`firstCommitRef.current = false`）。
+ * 我们第一版只抄了常量、没抄这一步，于是：
+ *
+ * - 打开一个 30 轮的会话 → 永远只挂 15 行；
+ * - 用户滚到顶时 `escalateAtTop` 用 `initialCommit: false` 算，而**渲染**用 `true`，
+ *   两边对不上 → 算出 `hiddenAbove = 0` → 返回 `load-older` 而不是 `grow`
+ *   → 那条写 `initialCommit: false` 的分支**永远不执行**（自愈路径也不存在）；
+ * - 结果：已加载的 30 行里有 15 行**没有任何办法**被看到（实测 60 轮夹具稳定在 15 行）。
+ *
+ * 我们把它做成纯函数，好让「首帧 15 → 下一帧 60」这个两阶段可穷举：
+ * 输入是当前状态与"这一帧该不该展开"，输出下一个状态（`undefined` = 不动）。
+ */
+export function expandAfterFirstCommit(state: WindowState): WindowState | undefined {
+  if (!state.initialCommit) return undefined;
+  return { ...state, initialCommit: false };
+}
+
 /** 贴底判定的容差（px）：与 `App.tsx` 的 `followTail` 同一口径（原 chat-lazy-load 的 TAIL_TOLERANCE）。 */
 export const TAIL_TOLERANCE = 60;
 

@@ -116,6 +116,29 @@ export function failRequest(phase: PagerPhase, now: number): PagerPhase {
   return { status: "failed", at: now };
 }
 
+/**
+ * **还该不该发下一张请求**——`escalateEarlier` 必须在置 loading **之前**问这一句。
+ *
+ * 为什么需要它（2026-12-01 自检抓到的缺陷）：旧实现先 `startRequest`（置 loading）、
+ * 再调 `loadOlder`；而 `loadOlder` 在"没有游标"时**直接 return**（`olderCursorRef.current === undefined`），
+ * 一句都不结算 → 哨兵永久停在「正在取更早的消息…」。
+ *
+ * 实测（`probe-stuck-sentinel.mjs`，40 轮 / hasOlder=false）：滚到顶之后哨兵一直是 loading，
+ * 而 base `f3d9b7b` 那一版是"40 行全看到、没有哨兵"。这就是 `frontend/code.md` 2.33 说的
+ * 「没有出口的等待」——它永远不报错，只表现为用户在等一个永远不会来的东西。
+ *
+ * @param hasOlder 服务端还有没有更早的一页（`hasOlderMessages` 的最新值）
+ * @param cursor   当前游标（`olderCursorRef.current`）
+ */
+export function canLoadOlder(input: { hasOlder: boolean; cursor: string | undefined }): boolean {
+  return input.hasOlder && input.cursor !== undefined && input.cursor !== "";
+}
+
+/** 真的没有更早的了（不再请求，哨兵写成"已经到最早一条了"）。 */
+export function exhaustedNow(): PagerPhase {
+  return { status: "exhausted", stalled: false };
+}
+
 /** 切会话 / 重新加载：状态机整个归零（新会话不继承旧结论）。 */
 export function resetPager(): PagerPhase {
   return IDLE;

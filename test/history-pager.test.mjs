@@ -14,7 +14,9 @@ import {
   IDLE,
   LOAD_TIMEOUT_MS,
   RETRY_COOLDOWN_MS,
+  canLoadOlder,
   canRequest,
+  exhaustedNow,
   failRequest,
   intendsEarlier,
   pagerText,
@@ -138,4 +140,54 @@ test("活性验证：没有 stalled 终止态时会无限重试", () => {
     good = settleRequest(next, { before: "m0", after: "m0", hasOlder: true });
   }
   assert.equal(goodRequests, 1, "新实现：第 1 次之后就 stalled，50 次手势只发 1 个请求");
+});
+
+/* ---------- P3c-13…16：**先问能不能发，再置 loading**（自检修正 2026-12-01） ---------- */
+/*
+ * 现场：`escalateEarlier` 先 `startRequest`（置 loading）再 `loadOlder`，
+ * 而 `loadOlder` 在"没有游标"时直接 return，**一句都不结算** →
+ * 哨兵永久停在「正在取更早的消息…」。实测（40 轮 / hasOlder=false 的真浏览器夹具）：
+ * 修复前一直是 loading，base `f3d9b7b` 那一版是"40 行全看到、没有哨兵"。
+ * 这是 `frontend/code.md` 2.33 说的「没有出口的等待」。
+ */
+
+test("P3c-13 canLoadOlder：没有游标就不该发请求（否则 loading 没有结算点）", () => {
+  assert.equal(canLoadOlder({ hasOlder: true, cursor: "m10" }), true);
+  assert.equal(canLoadOlder({ hasOlder: false, cursor: "m10" }), false, "服务端说没有更早的");
+  assert.equal(canLoadOlder({ hasOlder: true, cursor: undefined }), false, "没有游标（首屏还没解析）");
+  assert.equal(canLoadOlder({ hasOlder: true, cursor: "" }), false, "空游标等于没有");
+  assert.equal(canLoadOlder({ hasOlder: false, cursor: undefined }), false);
+});
+
+test("P3c-14 活性：旧顺序（先 loading 再 loadOlder 直接 return）会永久卡在 loading", () => {
+  // 旧实现：无论能不能发，先把状态置成 loading
+  let phase = startRequest(IDLE, 1000);
+  // 然后 loadOlder 发现没有游标，直接 return —— 没有任何结算
+  assert.deepEqual(phase, { status: "loading" });
+  assert.equal(pagerText(phase), "正在取更早的消息…", "用户看到的就是这句，而且永远不会变");
+  // 再来 10 次手势也救不回来（loading 状态下 canRequest 恒假）
+  for (let i = 0; i < 10; i += 1) {
+    assert.equal(canRequest(phase, 2000 + i * 100), false);
+    phase = startRequest(phase, 2000 + i * 100);
+  }
+  assert.deepEqual(phase, { status: "loading" }, "10 次手势之后仍然是 loading —— 这就是『没有出口的等待』");
+});
+
+test("P3c-15 新顺序：不能发就落终止态（不是空白、也不是转圈）", () => {
+  // 新实现：先问 canLoadOlder
+  const canSend = canLoadOlder({ hasOlder: true, cursor: undefined });
+  assert.equal(canSend, false);
+  const phase = canSend ? startRequest(IDLE, 1000) : exhaustedNow();
+  assert.deepEqual(phase, { status: "exhausted", stalled: false });
+  assert.equal(pagerText(phase), "已经到最早一条了", "给一句**结论**，说清为什么没有更多");
+  assert.equal(canRequest(phase, 2000), false, "终止态不再发请求");
+});
+
+test("P3c-16 能发的时候照旧走 loading → 结算", () => {
+  const canSend = canLoadOlder({ hasOlder: true, cursor: "m10" });
+  assert.equal(canSend, true);
+  const loading = startRequest(IDLE, 1000);
+  assert.deepEqual(loading, { status: "loading" });
+  const settled = settleRequest(loading, { before: "m10", after: "m0", hasOlder: false });
+  assert.deepEqual(settled, { status: "exhausted", stalled: false });
 });

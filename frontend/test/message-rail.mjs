@@ -745,10 +745,22 @@ for (const [label, viewport, expectVisible] of [
     const activeBox = active.getBoundingClientRect();
     const rows = [...list.querySelectorAll('[data-testid="rail-tick"]')];
     const rowHeight = rows.length > 1 ? rows[1].getBoundingClientRect().top - rows[0].getBoundingClientRect().top : 12;
+    /*
+     * **行网格的原点是"第一行的顶"，不是"可视框的顶"**（2026-12-01 修正口径）。
+     *
+     * 刻度列会自己滚动（Task 0020：让当前行留在滑块里），滚动量不是行高的整数倍时
+     * （实测 199 条刻度时 `list.scrollTop = 1880`，而行高 12 → 156.67 行），
+     * "相对可视框顶"必然带一个 0.33 行的小数 —— 那不是滑块没对齐，是坐标系选错了。
+     * 实测（`probe-alignment.mjs`，199 条刻度）：
+     *   相对框顶 15.33/18.33（非整数）  ← 旧口径，永远红
+     *   相对行 0  172.00/175.00（整数）  ← 这才是"包住整行"
+     * 所以判据改成相对第一行；它同时覆盖"滑块高 3.00 行"这一事实。
+     */
+    const gridOrigin = rows.length > 0 ? rows[0].getBoundingClientRect().top : listBox.top;
     return {
       rowHeight,
-      topInRows: (bandBox.top - listBox.top) / rowHeight,
-      bottomInRows: (bandBox.bottom - listBox.top) / rowHeight,
+      topInRows: (bandBox.top - gridOrigin) / rowHeight,
+      bottomInRows: (bandBox.bottom - gridOrigin) / rowHeight,
       gapTop: activeBox.top - bandBox.top,
       gapBottom: bandBox.bottom - activeBox.bottom,
       bandTop: bandBox.top - listBox.top,

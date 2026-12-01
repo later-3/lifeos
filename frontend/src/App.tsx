@@ -46,11 +46,14 @@ import { RAIL_JUMP_MAX_PAGES, railAnchorCandidates, railJumpFailureText, railJum
 import { sessionTotalsOf } from "./api/session-totals";
 import { groupIntoSpans } from "./api/turn-group";
 import {
-  WINDOW_INITIAL, WINDOW_MIN, WINDOW_STEP, escalateAtTop, growWindow, isScrollAtTail, reduceWindow, resetWindow,
+  WINDOW_INITIAL, WINDOW_MIN, WINDOW_STEP, escalateAtTop, expandAfterFirstCommit, growWindow, isScrollAtTail, reduceWindow, resetWindow,
   type WindowState,
 } from "./api/render-window";
 import { pickAnchorRow, restoreScrollTop as restoreAnchorScrollTop, type ReadingAnchor } from "./api/reading-anchor";
-import { IDLE as PAGER_IDLE, canRequest, failRequest, intendsEarlier, pagerText, resetPager, settleRequest, startRequest, type PagerPhase } from "./api/history-pager";
+import {
+  IDLE as PAGER_IDLE, canLoadOlder, canRequest, exhaustedNow, failRequest, intendsEarlier, pagerText, resetPager,
+  settleRequest, startRequest, type PagerPhase,
+} from "./api/history-pager";
 
 import { lastUserAtMs, turnWallMsOf } from "./api/turn-duration";
 import { DirectoryPicker } from "./views/DirectoryPicker";
@@ -1287,11 +1290,43 @@ export default function App() {
   const historyScope = draftKey ?? "";
 
   // 只在"贴底"时跟随；流式期间直接设 scrollTop（smooth 会追不上 delta，产生抖动）。
+  // 依赖里带上窗口：首帧后的展开（下面那个 effect）会让已挂载行变多、`scrollHeight` 变大，
+  // 贴底的人必须被重新钉到新底部，否则会"凭空往上飘一屏"。
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (el === null || !followTail.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [messages]);
+  }, [messages, windowState.windowSize, windowState.initialCommit]);
+
+  /**
+   * 首帧后的**展开**（Task 0042 · P3-a 自检修正）。
+   *
+   * pi-desktop `transcript-window.ts:16-22`：15 行只活**一帧**，"the expansion to the full window
+   * lands in the next frame"。我们第一版抄了常量却没抄这一步，代价是：
+   * 已加载行数 ≤ 60 的会话（打开后看得到的就是那几条）**永远只挂 15 行**，
+   * 而且由于 `escalateAtTop` 传的 `initialCommit` 与渲染不一致，连"滚到顶"都无法自愈。
+   *
+   * 这段**必须**在 `useLayoutEffect` 里跑（与 pi-desktop `:679-687` 同一个阶段）：
+   * 浏览器**尚未绘制**，所以"15 行 → 60 行"不会让用户看到一次跳版。
+   * 贴底的人额外重新钉一次底部（行变多 → `scrollHeight` 变大）。
+   */
+  const expandedOnceRef = useRef(false);
+  useLayoutEffect(() => {
+    if (!windowState.initialCommit) {
+      // 窗口复位后才允许下一次展开（切会话 → resetWindow → initialCommit 又变 true）
+      if (messages.length === 0) expandedOnceRef.current = false;
+      return;
+    }
+    if (messages.length === 0) return;      // 空会话不发：等真的有行再展
+    const next = expandAfterFirstCommit(windowState);
+    if (next === undefined || expandedOnceRef.current) return;
+    /*
+     * `expandedOnceRef` 防的是"同一会话里每帧都展一次"：`expandAfterFirstCommit` 本身
+     * 已经是幂等的（initialCommit 为假时返回 undefined），这个 ref 只是额外一层护栏。
+     */
+    expandedOnceRef.current = true;
+    setWindowState(next);
+  }, [windowState, messages.length]);
 
   /** 回到最新：只在用户离开底部时出现；点击后恢复跟随。 */
   function jumpToLatest() {
@@ -2021,11 +2056,22 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     setRailTicks(Array.isArray(items) ? items : []);
     trail(`load-rail:${Array.isArray(items) ? items.length : 0}`);
     /*
-     * 长会话：刻度到手后触发后台补齐历史（见 `ensureFullHistory`）。
-     * 判据"刻度数 > 40"：装得下的会话不需要滚动，也就不需要补，
-     * 否则每次打开会话都多拉几页纯属浪费。
+     * **不**在后台把整个会话拉下来（Task 0042 自检修正，2026-12-01）。
+     *
+     * 原来这里会调 `ensureFullHistory`：为了"竖条滑块 ↔ 正文高度互逆"，
+     * 打开长会话后补到会话开头（上限 20 页）。P4 改读整条分支之后它的两个前提都变了：
+     *
+     * 1. **页数依据过期**：注释写"实测最长会话 2290 条 → 12 页"，那是**模型投影**时代的数。
+     *    按显示消息重量（`probe-page-count.mjs`，最大 12 个真实会话）：最坏 **23 页**（4648 条），
+     *    20 页封顶**已经补不到开头** —— 花掉流量，目标（互逆）依然不成立。
+     * 2. **代价变大**：整条分支的数据量是投影的数倍，实测打开 `01a1a583` 不滚动就下载
+     *    **10.03 MB / 21 次请求**（base 那一版是 0.48 MB / 1 次）。
+     *
+     * pi-desktop 的取舍与此一致（`useTranscriptScroll.ts:735-740`）：minimap 只描述
+     * **已挂载的行**，因为"a dash for a withheld row would jump nowhere"。
+     * 我们的刻度仍然覆盖整个会话（点它能按需补页），但**滑块/百分比的行程按"已加载段"算**，
+     * 不再假装它代表整段（那需要凭空估高未加载行的高度，试过三种补丁都不成立）。
      */
-    if ((items?.length ?? 0) > 40 && hasOlderRef.current) ensureFullHistoryRef.current(id, sid);
     } finally {
       if (railInFlight.current === key) railInFlight.current = undefined;
     }
@@ -2203,65 +2249,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     toast(railJumpFailureText("page_limit"), "error");
   }, [loadOlder, toast]);
 
-  /**
-   * 后台补齐**整个会话**的历史（Task 0020 · P7，2026-11-19）。
-   *
-   * ## 为什么必须补
-   *
-   * 导航条的滑块是**滚动条的 thumb**：它的行程代表**整个会话**。而首屏只下 200 条、更早的靠游标分页，
-   * 于是正文的 `scrollHeight` 只覆盖会话的一小截 —— 用户拖滑块 90px 就走完整个"已加载段"，
-   * 滑块却只移动了行程的 7%。**位置与拖动无法互逆，看起来就是"一拖就飞到底、滑块不怎么动"**。
-   *
-   * 我在交互层试过三种补丁（冻结 ratio、按已加载段折算、估算全会话高度），
-   * 它们都只能在"不互逆"和"滑块只在底下一小段动"之间二选一 —— 因为**矛盾在数据层，不在交互层**。
-   *
-   * 所以补在数据层：打开会话后后台把历史补到会话开头。这样"刻度总数 ↔ 正文总高"同源，
-   * 滑块的位置、高度、拖动三者天然自洽。
-   *
-   * ## 代价与边界
-   *
-   * - 只对**需要导航条的长会话**做（刻度数 > 一屏的两倍），短会话一次都不补；
-   * - 后台串行、不阻塞界面；切走会话即停（`current.current !== sid`）；
-   * - 最多补 `RAIL_JUMP_MAX_PAGES` 页（20 页 ≈ 4000 条，实测最长会话 2290 条 → 12 页）；
-   * - 失败即停（不重试），下一次打开会话再补。
+  /*
+   * 曾经有一个 `ensureFullHistory`（打开长会话后后台把历史补到会话开头）。
+   * 它已被删除，原因写在 `loadRailTicks` 里那段注释（页数依据过期 + 10 MB 代价 + 目标仍不成立）。
    */
-  const ensureFullHistory = useCallback(async (id: string, sid: string): Promise<void> => {
-    if (fullHistoryInFlight.current === `${id}/${sid}`) return;   // 已经在补了
-    trail("ensure-full-history");
-    fullHistoryInFlight.current = `${id}/${sid}`;
-    try {
-      let stalls = 0;
-      for (let page = 0; page < RAIL_JUMP_MAX_PAGES; page += 1) {
-        if (current.current !== sid) return;               // 切走了
-        if (!hasOlderRef.current) return;                  // 已经到会话开头
-        const before = messagesRef.current.length;
-        await loadOlder(id, sid);
-        // 等 React 提交（`loadOlder` 是 setMessages，ref 要下一帧才更新）
-        await new Promise<void>((resolve) => { requestAnimationFrame(() => requestAnimationFrame(() => { setTimeout(resolve, 0); })); });
-        if (messagesRef.current.length > before) { stalls = 0; continue; }
-        /*
-         * 这一页没长：可能是 `loadOlder` 被在飞守卫挡住（上一次还没完）而不是失败。
-         *
-         * 实测（2026-11-19）：只判两次就退出会**提前收工** —— 会话 560 条刻度、实际只补了 410 条消息，
-         * 剩下的 27% 刻度永远没有对应消息，于是"滚到最顶"时百分比只能到 27%（用户要 0%）。
-         * 现在：每次没长先等 250ms 再试，连续 3 次才认定真的到头/失败。
-         */
-        await new Promise<void>((resolve) => { setTimeout(resolve, 250); });
-        if (messagesRef.current.length > before) { stalls = 0; continue; }
-        stalls += 1;
-        if (stalls >= 3) return;
-      }
-    } finally {
-      fullHistoryInFlight.current = undefined;
-    }
-  }, [loadOlder]);
-
-  /** 补齐历史是否在飞（避免 `loadRailTicks` 每次成功都重复启动一轮）。 */
-  const fullHistoryInFlight = useRef<string | undefined>(undefined);
-
-  /** `ensureFullHistory` 的转发（`loadRailTicks` 定义在它之前，直接引用会形成依赖环）。 */
-  const ensureFullHistoryRef = useRef<(id: string, sid: string) => void>(() => {});
-  ensureFullHistoryRef.current = (id, sid) => { void ensureFullHistory(id, sid); };
 
   /** 只刷新头部 meta（模型/思考级别/是否在跑）：不重载消息，避免打断正在流的那一轮。 */
   async function refreshMeta(id: string, sid: string) {
@@ -2369,10 +2360,22 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       setWindowState((current) => ({ ...current, windowSize: growWindow(current.windowSize, loadedRows), initialCommit: false }));
       return;
     }
-    // action === "load-older"
+    /*
+     * action === "load-older"
+     *
+     * **先问能不能发，再置 loading**（Task 0042 自检修正）。
+     * 旧顺序是 `setPager(loading)` → `loadOlder()`，而后者在"没有游标"时直接 return，
+     * 于是哨兵永久停在「正在取更早的消息…」（`frontend/code.md` 2.33 的"没有出口的等待"）。
+     * 实测现场：40 轮 / hasOlder=false 的会话，滚到顶之后哨兵一直是 loading。
+     * 真的无页可取了 → 落一个**终止态**（"已经到最早一条了"），而不是空白或转圈。
+     */
     const aid = agentIdRef.current;
     const sid = current.current;
     if (aid === undefined || sid === undefined) return;
+    if (!canLoadOlder({ hasOlder: hasOlderRef.current, cursor: olderCursorRef.current })) {
+      setPager((phase) => (phase.status === "idle" ? exhaustedNow() : phase));
+      return;
+    }
     setPager((phase) => startRequest(phase, now));
     void loadOlder(aid, sid);
   }, [captureReadingAnchor]);

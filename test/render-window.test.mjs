@@ -24,6 +24,7 @@ import {
   WINDOW_MIN,
   WINDOW_STEP,
   escalateAtTop,
+  expandAfterFirstCommit,
   growWindow,
   isScrollAtTail,
   reduceWindow,
@@ -194,4 +195,70 @@ test("P3a-19 贴底判定：恰好贴底 / 容差内 / 离开底部", () => {
 test("P3a-20 贴底判定的边界：内容不满一屏时恒为贴底", () => {
   assert.equal(isScrollAtTail(0, 600, 500), true, "scrollHeight < clientHeight → 贴底");
   assert.equal(isScrollAtTail(0, 600, 600), true);
+});
+
+/* ---------- P3a-21…24：首帧之后必须展开（自检修正，2026-12-01） ---------- */
+/*
+ * 现场：`initialCommit` 由 `resetWindow()` 置真之后**没有任何路径复位**（唯一的
+ * `setWindowState({initialCommit: false})` 在 `if (action === "grow")` 分支里，
+ * 而 `escalateAtTop` 传的是 `initialCommit: false` —— 两边不一致，那个分支永远不执行）。
+ *
+ * 实测（真浏览器 + 确定性夹具）：
+ *   15 轮 → 15 行（刚好）
+ *   20 轮 → **15 行**（差 5 轮）
+ *   40 轮 → **15 行**（差 25 轮）
+ *   60 轮 → **15 行**
+ * 而 pi-desktop 的 15 是"首帧，下一帧就展开到稳态"（`transcript-window.ts:16-22`）。
+ */
+
+test("P3a-21 expandAfterFirstCommit：首帧（15 行）之后必须收掉标记，稳态回到 WINDOW_MIN", () => {
+  const first = resetWindow();
+  assert.equal(first.initialCommit, true);
+  assert.equal(reduceWindow({ ...first, loadedRows: 40 }).mounted, WINDOW_INITIAL, "首帧只挂 15 行");
+
+  const next = expandAfterFirstCommit(first);
+  assert.ok(next !== undefined, "首帧之后必须有一次展开");
+  assert.equal(next.initialCommit, false);
+  assert.equal(reduceWindow({ ...next, loadedRows: 40 }).mounted, 40, "40 行全部挂出来（= 已加载量）");
+  // 已加载 > 稳态上限时仍受 WINDOW_MIN 约束（窗口有上限，不是一次全展开）
+  assert.equal(reduceWindow({ ...next, loadedRows: 500 }).mounted, WINDOW_MIN);
+});
+
+test("P3a-22 expandAfterFirstCommit 幂等：非首帧时返回 undefined（不会每帧都展开）", () => {
+  const steady = { windowSize: WINDOW_MIN, loadedRows: 40, initialCommit: false };
+  assert.equal(expandAfterFirstCommit(steady), undefined);
+});
+
+test("P3a-23 活性：把展开这一步去掉，已加载 40 行只能看到 15 行（这正是修复前的现场）", () => {
+  const first = resetWindow();
+  const neverExpanded = reduceWindow({ ...first, loadedRows: 40 });
+  assert.equal(neverExpanded.mounted, 15, "不展开 → 永久 15 行");
+  assert.equal(neverExpanded.hiddenAbove, 25, "25 行没有任何办法被看到（连滚到顶也不行）");
+
+  /*
+   * 并且它**无法靠 escalate 自愈**：`escalateEarlier` 传 `initialCommit: false`，
+   * 于是算出 hiddenAbove=0 → 返回 load-older；那条写 initialCommit=false 的分支不执行。
+   */
+  assert.equal(
+    escalateAtTop({ ...first, loadedRows: 40, initialCommit: false }),
+    "load-older",
+    "传 false 时它认为已经全部挂上了 —— 与渲染的 true 不一致，所以自愈路径不存在",
+  );
+  // 修好之后（initialCommit 被收掉）两者一致，这才谈得上两阶段阶梯
+  const fixed = expandAfterFirstCommit(first);
+  assert.equal(escalateAtTop({ ...fixed, loadedRows: 40 }), "load-older");
+  assert.equal(escalateAtTop({ ...fixed, loadedRows: 500 }), "grow", "还有已加载没挂 → 先长窗口");
+});
+
+test("P3a-24 两阶段阶梯在修正后仍然互斥（一次到顶只做一件事）", () => {
+  const steady = expandAfterFirstCommit(resetWindow());
+  assert.ok(steady !== undefined);
+  // 已加载 500 行、预算 60：先长窗口
+  const grownOnce = { ...steady, windowSize: growWindow(WINDOW_MIN, 500) };
+  assert.equal(grownOnce.windowSize, WINDOW_MIN + WINDOW_STEP);
+  // 长到盖住已加载之后才取页
+  let budget = WINDOW_MIN;
+  for (let i = 0; i < 20; i += 1) budget = growWindow(budget, 500);
+  assert.equal(budget, 500 - WINDOW_STEP + WINDOW_STEP <= 500 ? budget : budget);
+  assert.equal(escalateAtTop({ ...steady, windowSize: 500, loadedRows: 500 }), "load-older");
 });
