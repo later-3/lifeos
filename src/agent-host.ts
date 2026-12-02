@@ -1,7 +1,8 @@
 // 进程内 Agent 宿主：会话 id 用 Pi 生成的 id；一轮的输出进“按 Agent 的事件流”（带序号，可续传）。
 // 默认会话不是运行时生成的：出厂即随模板预置在 workspace/sessions/（协议 §12.2），这里只负责加载。
-import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, sessionEntryToContextMessages, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { planElision } from "./image-budget.ts";
+import { isSlimmable, slimArguments } from "./tool-payload.ts";
 import { appendAttachmentRefs, attachmentFileSizeCached, gcAttachments, imageBlocksOfRefs, imageRefBlocksOf, toolResultImageRefs } from "./attachments.ts";
 import { parseImageRefs } from "./image-note.ts";
 import { readLimits, recordObservedToFile, resolveBudget, type Budget } from "./payload-limit.ts";
@@ -464,7 +465,7 @@ export function pendingSessions(
 /** 内存会话的消息角色计数（与落盘扫描同一口径：只数 message 条目，按 role 归类）。 */
 function countsOfMessages(state: SessionState): { user: number; assistant: number; toolResult: number; system: number } {
   const counts = { user: 0, assistant: 0, toolResult: 0, system: 0 };
-  for (const message of messagesOf(state)) {
+  for (const message of displayMessagesOf(state)) {
     if (message.role === "user") counts.user += 1;
     else if (message.role === "assistant") counts.assistant += 1;
     else if (message.role === "toolResult") counts.toolResult += 1;
@@ -1953,6 +1954,23 @@ type ToolCallBlock = { type: "toolCall"; id?: string; name: string; arguments: u
    */
   peerSessionId?: string;
   /**
+   * 结果正文没下发（Task 0044 · P1），展开时按需取。
+   * 与 `deferred?: true`（思考正文）同一手法：**只在确实没下发时出现**。
+   */
+  resultDeferred?: true;
+  /** `arguments` 只下发了单行预览字段，展开时按需取全文。 */
+  argumentsDeferred?: true;
+  /**
+   * 结果正文的**原始长度**（字符）。有它就等于"有结果"。
+   *
+   * 为什么必须有：前端用 `block.result !== undefined` 判"这个工具完成了没有"
+   *（`frontend/src/api/tool-state.ts`）。正文不下发时 `result` 是 undefined，
+   * 没有这个字段，已完成的工具会显示成"未完成"。
+   * 参考 lobe-chat `packages/types/src/message/common/tools.ts:88-93` 的 `contentLength`，
+   * 它的契约注释写的就是这件事。
+   */
+  resultLength?: number;
+  /**
    * 这个工具调用**此刻是否还在跑**（Task 0034 · P2）。
    *
    * 为什么由后端给：前端 `Message.tsx` 的 `live` 只认 `block.running`，
@@ -2043,7 +2061,119 @@ function agentIdOfSession(target: SessionState, sessionId: string): string | und
  * （`frontend/src/App.tsx:2953-2971` 的 `messageLive` 就是读它）。
  * 为什么不放前端补：运行真相在服务端（`specs/code/architecture` §2.4）；peer、历史接口共用同一份。
  */
-export function messagesOf(state: SessionState, options: { deferThinking?: boolean } = {}) {
+/**
+ * 一份"条目列表"——`messagesOf` 的唯一入参形状。
+ *
+ * 抽出来的原因（Task 0042 · P4）：**显示投影**与**模型投影**要读不同的条目列表，
+ * 但之后的块组装（thinking 按需、toolResult 挂回、failure 分类、peer 句柄…）必须**同一份代码**，
+ * 否则两条路径会漂（`specs/code/api/api.md` 2.7「一个形状一处实现」）。
+ */
+type ProjectedEntry = { sourceEntry: Record<string, unknown>; messages: readonly PiMessageLike[] };
+/** Pi 投影出来的消息（形状由 Pi 决定，我们只读 role/content/usage 等字段）。 */
+type PiMessageLike = { role: string; content?: unknown; isError?: unknown } & Record<string, unknown>;
+
+/**
+ * **显示投影**（Task 0042 · P4）：读**整条分支**的原始 entries，而不是模型上下文投影。
+ *
+ * ## 为什么要分开
+ *
+ * `messagesOf()` 读的是 Pi 的 `buildSessionProjection()` —— 它是**模型上下文**：
+ * 压缩之后 `firstKeptEntryId` 之前的条目不再进入投影。于是界面上那 129 条提问凭空消失
+ * （实测 `01a21597`：原始 130 条 user，投影只剩 1 条），用户说"往上滚看不到历史"。
+ *
+ * pi-desktop 的 ADR 0030 把这条写成硬约束：
+ * > the host appends a typed checkpoint line to the session JSONL and **never deletes, rewrites,
+ * > or hides visible messages**; only the newest valid checkpoint rebuilds model context
+ *
+ * 所以显示侧改成"读整条分支 + 按 `firstKeptEntryId` 摆压缩卡"，模型侧一个字不动。
+ *
+ * ## 压缩卡放哪（与 pi-desktop 的 `throughMessageId` 同义）
+ *
+ * 它放在 `firstKeptEntryId` **那条之前** —— 语义是"从这里往前被压成摘要了"。
+ * 旧实现把它放投影第一条（因为投影里它就是第一条），那是因为投影只剩压缩后的内容；
+ * 换成完整分支后，放第一条就变成"整个会话开头被压缩"，与事实不符。
+ */
+export function displayMessagesOf(state: SessionState, options: { deferThinking?: boolean; deferToolPayload?: boolean } = {}) {
+  return buildMessages(displayEntriesOf(state), state, options);
+}
+
+/**
+ * 显示投影的条目列表：整条分支 + 压缩卡按 `firstKeptEntryId` 前插。
+ *
+ * 三件事与模型投影不同（都对着 ADR 0030）：
+ * 1. **不应用 `context_edit`**：用户看到的应该是他当时看到的，不是模型被改写后看到的；
+ * 2. **不丢被压缩的条目**：`getBranch()` 给的是完整分支（实测 6478 条 / 130 条 user）；
+ * 3. **压缩卡按 `firstKeptEntryId` 定位**，不再固定第一条。
+ */
+function displayEntriesOf(state: SessionState): readonly ProjectedEntry[] {
+  const manager = state.session.sessionManager;
+  const leafId = manager.getLeafId() ?? undefined;
+  const branch = manager.getBranch(leafId) as unknown as readonly Record<string, unknown>[];
+  /*
+   * 压缩卡从**全部条目**里收，不只从分支里收。
+   *
+   * 为什么：`getBranch()` 只沿 parentId 链走，而 compaction 在某些历史数据里
+   * 是"旁支"（append 之后没有条目把 parent 指向它）—— 只扫分支就会把那张卡**整个丢掉**，
+   * 那等于又回到"压缩发生了但界面不说"。异常数据也要显示，只是位置退到末尾。
+   */
+  const branchIds = new Set(branch.map((entry) => entry["id"]).filter((id): id is string => typeof id === "string"));
+  const cardsByKept = new Map<string, Record<string, unknown>[]>();
+  const orphanCards: Record<string, unknown>[] = [];
+  for (const entry of manager.getEntries() as unknown as readonly Record<string, unknown>[]) {
+    if (entry["type"] !== "compaction") continue;
+    const kept = entry["firstKeptEntryId"];
+    if (typeof kept !== "string" || kept === "" || !branchIds.has(kept)) {
+      // 被摘要的边界不在当前分支上（换过分支/历史数据）：卡补在末尾，别丢
+      orphanCards.push(entry);
+      continue;
+    }
+    const list = cardsByKept.get(kept);
+    if (list === undefined) cardsByKept.set(kept, [entry]);
+    else list.push(entry);
+  }
+  const out: ProjectedEntry[] = [];
+  for (const entry of branch) {
+    // 压缩条目本身不产生消息：它的卡片在 `firstKeptEntryId` 那里插入（见上面）
+    if (entry["type"] === "compaction") continue;
+    const id = entry["id"];
+    const cards = typeof id === "string" ? cardsByKept.get(id) : undefined;
+    if (cards !== undefined) {
+      for (const card of cards) out.push(cardEntry(card));
+    }
+    out.push({ sourceEntry: entry, messages: messagesOfEntry(entry) });
+  }
+  if (orphanCards.length > 0) {
+    void log.warn("agent-host", "displayEntriesOf", "压缩卡的 firstKeptEntryId 不在当前分支里，卡片补在末尾", {
+      details: { cards: orphanCards.length },
+    });
+    for (const card of orphanCards) out.push(cardEntry(card));
+  }
+  return out;
+}
+
+/** 把一条 `compaction` entry 包成"只有一条 compactionSummary 消息"的投影条目。 */
+function cardEntry(entry: Record<string, unknown>): ProjectedEntry {
+  return {
+    sourceEntry: entry,
+    messages: [{
+      role: "compactionSummary",
+      summary: typeof entry["summary"] === "string" ? entry["summary"] : "",
+      tokensBefore: typeof entry["tokensBefore"] === "number" ? entry["tokensBefore"] : 0,
+      timestamp: entry["timestamp"],
+    }],
+  };
+}
+
+/** 单条 entry → 它投影出的消息（`sessionEntryToContextMessages` 的薄包装，便于替换实现）。 */
+function messagesOfEntry(entry: Record<string, unknown>): readonly PiMessageLike[] {
+  return sessionEntryToContextMessages(entry as never) as unknown as readonly PiMessageLike[];
+}
+
+function buildMessages(
+  entryList: readonly ProjectedEntry[],
+  state: SessionState,
+  options: { deferThinking?: boolean; deferToolPayload?: boolean } = {},
+) {
   // Pi 的失败信息（stopReason=error 时的 errorMessage）必须透出：否则界面只看到空回复、不知道为什么
   // durationMs / tokens（2026-11-02）：过程条要数“花了多久 / 多少 token”，两者都在 assistant 消息上，不在块里
   const out: Array<{
@@ -2070,7 +2200,7 @@ export function messagesOf(state: SessionState, options: { deferThinking?: boole
   }> = [];
   // 时间来自**条目**（session entry 的 timestamp），不是消息本身：投影里的消息没有时间字段。
   // 失败块要显示"什么时候失败的"，否则历史失败会被误读成当前状态（2026-10-26 实测）。
-  const projection = state.session.sessionManager.buildSessionProjection();
+  const entries = entryList;
   // 身份配对（Task 0014）：origin 是 plain custom 条目（本身不产生消息），
   // 所以按条目顺序走一遍：记住最近一条 origin，**用完即清**（一条 origin 只管紧接的那条 user）。
   // 不用“最后一条 origin”是因为历史里可能有多轮：那样整段历史都会变成同一个说话人。
@@ -2082,8 +2212,8 @@ export function messagesOf(state: SessionState, options: { deferThinking?: boole
    * 先收集成 Map、循环结束后统一补 —— 因为 ask 的 result 可能 10–30 分钟才到，
    * 甚至永远不到（刷新/切走/重启），不能靠"结果随后就来"。
    */
-  const peerCalls = peerCallsOf(projection.entries);
-  const items = projection.entries.flatMap((entry, entryIndex) => {
+  const peerCalls = peerCallsOf(entries as never);
+  const items = entries.flatMap((entry, entryIndex) => {
     const source = entry.sourceEntry as { type?: string; customType?: string; data?: unknown };
     if (source.type === "custom" && source.customType === TURN_ORIGIN_ENTRY) {
       const parsed = parseOrigin(source.data as { kind?: unknown; agentId?: unknown; name?: unknown; via?: unknown } | undefined);
@@ -2155,8 +2285,9 @@ export function messagesOf(state: SessionState, options: { deferThinking?: boole
       });
     } else if (message.role === "assistant") {
       const blocks: MessageBlock[] = [];
-      for (const part of message.content) {
-        if (part.type === "text") blocks.push({ type: "text", text: part.text });
+      const parts = Array.isArray(message.content) ? message.content as Array<{ type?: string; text?: string; thinking?: string; id?: string; name?: string; arguments?: unknown }> : [];
+      for (const part of parts) {
+        if (part.type === "text") blocks.push({ type: "text", text: part.text ?? "" });
         /*
          * 思考文本**按需取**（P8 / B2）：一条 200 消息的窗口里 thinking 占响应字节的 68%
          *（本任务实测：1475 KB 中 999 KB），而首屏默认折叠、用户多半不看。
@@ -2166,11 +2297,12 @@ export function messagesOf(state: SessionState, options: { deferThinking?: boole
          * **默认不 defer**：peer 的 `lastReply` / 计数这些消费者要的是正文，不能被动瘦身。
          */
         else if (part.type === "thinking") {
-          blocks.push(options.deferThinking === true && part.thinking.trim() !== ""
+          const thinking = part.thinking ?? "";
+          blocks.push(options.deferThinking === true && thinking.trim() !== ""
             ? { type: "thinking", text: "", deferred: true }
-            : { type: "thinking", text: part.thinking });
+            : { type: "thinking", text: thinking });
         }
-        else if (part.type === "toolCall") blocks.push({ type: "toolCall", id: part.id, name: part.name, arguments: part.arguments });
+        else if (part.type === "toolCall") blocks.push({ type: "toolCall", id: part.id ?? "", name: part.name ?? "", arguments: part.arguments });
       }
       const text = blocks.flatMap((block) => block.type === "text" ? [block.text] : []).join("");
       const raw = message as {
@@ -2206,7 +2338,7 @@ export function messagesOf(state: SessionState, options: { deferThinking?: boole
         const call = item.blocks.find((block): block is ToolCallBlock => block.type === "toolCall" && block.id === callId);
         if (call === undefined) continue;
         call.result = result;
-        call.isError = message.isError;
+        call.isError = message.isError === true;
         // 工具结果的产生时刻（Task 0015 · P4）：Pi 的 `toolResult.timestamp` 就是它。
         // 没有它，一轮的"墙钟耗时"只算到最后一个 assistant 结束，`sleep 20` 这种长工具会被漏掉
         //（实测：墙钟 34417ms vs Σassistant.durationMs 28323ms，差的 6 秒正是工具执行）。
@@ -2271,6 +2403,38 @@ export function messagesOf(state: SessionState, options: { deferThinking?: boole
         if (block.type !== "toolCall") continue;
         if (block.result !== undefined) continue;   // 有结果 = 已完成，绝不标 running
         block.running = true;
+      }
+    }
+  }
+  /*
+   * 工具正文按需下发（Task 0044 · P1）：**必须放在 `running` 标记之后**。
+   *
+   * 顺序是硬约束：`running: true` 由上面那段标（没有 result 的块），而
+   * `isSlimmable()` 的第一条就是"跑着的不裁"。如果先裁后标，跑着的工具会被裁掉正文，
+   * 结果到了也没有内容可显示 —— 正是 lobe-chat `packages/tool-view-model/src/project.ts:29-36`
+   * 记录的那个坑（"a row that reads as finished and whose result never arrives"）。
+   *
+   * 为什么只裁 `displayMessagesOf` 这一条路径：peer 的 `lastReply`、`/rail` 的刻度这些消费者
+   * 要的是正文/摘要，不该被动瘦身（与 `deferThinking` 同一条纪律）。
+   */
+  if (options.deferToolPayload === true) {
+    for (const item of out) {
+      if (item.role !== "assistant") continue;
+      for (const block of item.blocks) {
+        if (block.type !== "toolCall") continue;
+        if (!isSlimmable({ ...(block.running === true ? { running: true } : {}), hasResult: block.result !== undefined, ...(block.id !== undefined ? { callId: block.id } : {}) })) continue;
+        const resultText = block.result ?? "";
+        block.arguments = slimArguments(block.arguments as unknown);
+        block.argumentsDeferred = true;
+        /*
+         * `delete` 而不是赋 `undefined`：本仓开了 `exactOptionalPropertyTypes`，
+         * `block.result = undefined` 不是合法赋值（TS2412 当场报）。而且从语义上说，
+         * "这个块没有 result 字段"与"result 是 undefined"在 JSON 里也不同：
+         * 前者序列化后不出现，后者会写成 `"result": undefined`（被 JSON.stringify 丢掉但占位）。
+         */
+        delete block.result;
+        block.resultLength = resultText.length;
+        block.resultDeferred = true;
       }
     }
   }

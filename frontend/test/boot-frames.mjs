@@ -13,7 +13,9 @@
  *   I0 **测到东西了**：每轮至少若干帧且出现真实内容，否则判"没测"（不许静默通过）；
  *   I1 **互斥**：同一帧里同一列不会既有骨架又有真实行；
  *   I2 **不撒谎**：加载中不写结论文案（聊天区/列头计数）；
- *   I3 **不回退**：内容出现之后不再退回骨架。
+ *   I3 **不回退**：内容出现之后不再退回骨架；
+ *   I5 **应用内导航不立骨架**（Task 0042 · P5）：切 Agent / 切会话期间 `[data-skeleton]` 恒为 0。
+ *      冷启动仍允许骨架（那时用户没有参照物，需要"在动"的反馈），两者是**不同的等待**。
  *
  */
 import { existsSync } from "node:fs";
@@ -216,6 +218,23 @@ function assertions(label, frames) {
     settled === undefined ? "没有帧" : `末帧 t=${settled.t}ms 聊天"${settled.chatConclusion}" 骨架 ${settled.agentSkeleton}/${settled.sessionSkeleton}`);
 }
 
+/**
+ * I5：应用内导航（切 Agent）期间**不立骨架**（Task 0042 · P5）。
+ *
+ * 判据只看"点了之后"那些帧：`[data-skeleton]` 恒为 0，且聊天区不会因为切换而先写一个结论
+ * 再改口（I2b 已按整段帧序列检查，这里再对"导航子序列"单独断言一次）。
+ *
+ * 活性：把 `switchSurfaceOf` / `listSurfaceOf` 的 `navigate` 分支改回 `loading` → 这里必红。
+ */
+function assertNavigating(label, frames) {
+  const skel = frames.filter((f) => f.agentSkeleton > 0 || f.sessionSkeleton > 0 || f.chatLoading > 0);
+  check(`${label} · I5 导航期间无骨架`, skel.length === 0,
+    skel.length === 0 ? "" : `${skel.length} 帧，首帧 t=${skel[0].t}ms 骨架 ${skel[0].agentSkeleton}/${skel[0].sessionSkeleton}/${skel[0].chatLoading}`);
+  const chatLie = frames.filter((f) => f.chatLoading > 0 && f.chatConclusion !== "" && f.chatConclusion !== "content");
+  check(`${label} · I5 导航期间不写结论`, chatLie.length === 0,
+    chatLie.length === 0 ? "" : `${chatLie.length} 帧，首帧 t=${chatLie[0].t}ms "${chatLie[0].chatConclusion}"`);
+}
+
 try {
   // ① 冷启动：全新 context（无缓存），列表接口各慢 400ms
   {
@@ -247,6 +266,74 @@ try {
     report("热刷新（有缓存，接口正常）", frames);
     assertions("热刷新-正常", frames);
     check("热刷新-正常 · 无 pageerror", errors.length === 0, errors[0] ?? "");
+    await ctx.close();
+  }
+  /*
+   * ④ 应用内导航：点另一个助手的行（Task 0042 · P5 的现场）。
+   *
+   * 用户 2026-11-30 原话「切换 Agent 的时候…为什么感觉现在还是有那种加载的感觉呢？」
+   * —— 骨架就是他看到的"加载感"。这一段专测它：点击之后**任何一帧**都不许出现骨架。
+   */
+  {
+    const { ctx, page, errors } = await newPage({ delayMs: 300, keepStorage: true });
+    await page.goto(ENTRY, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector('[data-shot-mask="agent-rows"] [role="button"]', { timeout: 20_000 });
+    await page.waitForTimeout(1200);            // 等首屏恢复收尾（之后 coldStart=false）
+    const before = await page.evaluate(() => window.__frames.length);
+    const clicked = await page.evaluate(() => {
+      // 选一个**不是当前选中**的助手：选中态是 Row 根上的 aria-current="true"（设计系统里唯一的口径）
+      const rows = [...document.querySelectorAll('[data-shot-mask="agent-rows"] [role="button"]')];
+      const other = rows.find((row) => {
+        const host = row.closest('[aria-current="true"]') ?? (row.getAttribute("aria-current") === "true" ? row : null);
+        return host === null;
+      });
+      if (other === undefined) return false;
+      other.click();
+      return true;
+    });
+    if (!clicked) {
+      console.log("⚠ 只有一个助手，跳过 I5（导航测试需要一个以上助手）");
+    } else {
+      await page.waitForTimeout(2500);
+      const frames = await page.evaluate((from) => (window.__frames ?? []).slice(from), before);
+      console.log(`\n### 应用内导航：点另一个助手（${frames.length} 个形态）`);
+      for (const f of frames) {
+        console.log(`  t=${String(f.t).padStart(5)}ms 助手[骨架${f.agentSkeleton}/行${f.agentRows}] 会话[骨架${f.sessionSkeleton}/行${f.sessionRows}] 标题"${f.title}" 聊天[骨架${f.chatLoading}/"${f.chatConclusion}"]`);
+      }
+      assertNavigating("切助手", frames);
+      check("切助手 · 无 pageerror", errors.length === 0, errors[0] ?? "");
+    }
+    await ctx.close();
+  }
+  /*
+   * ⑤ **首帧之后必须展开**（Task 0042 自检修正 D1）。
+   *
+   * 现场：`initialCommit` 由 `resetWindow()` 置真之后没有复位路径，于是打开一个
+   * 已加载 16–60 轮的会话只挂 15 行 —— 而且 `escalateAtTop` 传 `initialCommit: false`
+   * 与渲染的 `true` 不一致，连"滚到顶"都无法自愈。
+   *
+   * 判据（用户视角）：**打开会话、什么都不做**，两秒后已加载的轮次应该都在 DOM 里
+   * （≤ WINDOW_MIN 时全挂；> WINDOW_MIN 时挂 60）。
+   * 这条用真实会话，不造假数据 —— 它测的正是"真实数据下窗口有没有长起来"。
+   */
+  {
+    const { ctx, page, errors } = await newPage({ delayMs: 0, keepStorage: true });
+    await page.goto(ENTRY, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector('[data-role="user"][data-message-id]', { timeout: 30_000 }).catch(() => {});
+    await page.waitForTimeout(2500);
+    const mounted = await page.evaluate(() => document.querySelectorAll('[data-role="user"][data-message-id]').length);
+    const meta = await page.evaluate(() => {
+      const main = document.querySelector("main");
+      return { sh: Math.round(main?.scrollHeight ?? -1), ch: Math.round(main?.clientHeight ?? -1) };
+    });
+    /*
+     * 判据：**不能正好是 15**。15 = WINDOW_INITIAL，说明首帧之后没展开
+     * （真实会话的已加载轮数恰好是 15 的概率极低；若真撞上，这条会假红 —— 那时会看到
+     * scrollHeight/clientHeight 也一致，重新挑夹具即可，不会静默通过）。
+     */
+    check("首帧后展开：打开会话不做任何操作，挂载行数 ≠ WINDOW_INITIAL(15)", mounted !== 15,
+      `${mounted} 行（scrollHeight ${meta.sh} / clientHeight ${meta.ch}）`);
+    check("首帧后展开 · 无 pageerror", errors.length === 0, errors[0] ?? "");
     await ctx.close();
   }
 } finally {

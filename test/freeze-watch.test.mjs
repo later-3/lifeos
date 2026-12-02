@@ -120,10 +120,11 @@ test("T33-9 单条自己就超 16KiB：丢掉并计数，不静默、也不塞�
 
 test("T33-10 快照只更新传入的字段，其余保持", () => {
   resetSnapshotForTest();
-  updateSnapshot({ messages: 1860, visibleCount: 1860, busy: true });
+  updateSnapshot({ messages: 1860, windowSize: 60, loadedRows: 1860, busy: true });
   const snap = readSnapshot();
   assert.equal(snap.messages, 1860);
-  assert.equal(snap.visibleCount, 1860);
+  assert.equal(snap.loadedRows, 1860);
+  assert.equal(snap.windowSize, 60);
   assert.equal(snap.busy, true);
   assert.equal(snap.domNodes, -1, "node 环境没有 document：明确返回 -1，而不是 0（0 会让人以为页面是空的）");
 });

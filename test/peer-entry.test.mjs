@@ -12,7 +12,7 @@
  *
  * ## 本文件锁什么
  *
- * 1. `messagesOf()` 必须把工具结果的 `details.sessionId` 搬成结构化的 `peerSessionId`
+ * 1. `displayMessagesOf()` 必须把工具结果的 `details.sessionId` 搬成结构化的 `peerSessionId`
  *    （前端不该猜文案）；
  * 2. 前端渲染时必须**优先读 `peerSessionId`**，文本正则只是老会话兜底，且要同时容忍
  *    `session: <id>` 与 `session <id>` 两种写法；
@@ -33,7 +33,7 @@ test("T28-23 后端把 toolResult 的 details.sessionId 搬成结构化 peerSess
   /*
    * 用**真实形状**的会话文件（lifeos_ask + details.sessionId），不去跑真模型。
    * Pi 的 toolResult 消息带 `details`（`pi/packages/ai/src/types.ts:625-639`），
-   * 而 `messagesOf()` 此前只搬了 `content` 文本与图片，把 details 丢掉了。
+   * 而 `displayMessagesOf()` 此前只搬了 `content` 文本与图片，把 details 丢掉了。
    */
   const home = await mkdtemp(join(tmpdir(), "lifeos-peer-"));
   await installHome(process.cwd(), home);

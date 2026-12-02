@@ -19,7 +19,7 @@ import { mergeTask } from "./task-merge.ts";
 import { resolveTaskDir } from "./tasks.ts";
 import {
   abortRetryOf, abortSession, annotationsOf, appendAnnotation, consumeAnnotations, toStoredAnnotation,
-  applyAgentDefaultModel, broadcast, compactSession, createSession, deleteSession, getSession, messagesOf, sessionImageBytesOf, pendingSessions,
+  applyAgentDefaultModel, broadcast, compactSession, createSession, deleteSession, getSession, displayMessagesOf, sessionImageBytesOf, pendingSessions,
   applyAgentDefaultThinking, cwdForSession, nameSessionFromFirstMessage, pruneSessionViewsOnce, reserveTurn, resumeQueue, sessionExists, sessionIntegrity, turnLastOf, queueSessionInput, readSessionEntries, renameSession, runTurn, sessionCwd, sessionMeta, payloadMetaOf,
   setSessionModel, setSessionThinking, globalSnapshot, THINKING_LEVELS, markSessionViewed, projectIdOfSession,
 } from "./agent-host.ts";
@@ -27,6 +27,7 @@ import { browse, listTree, readContent, readRoots, registerRoot } from "./fs.ts"
 import { loadAttachmentForServe } from "./attachment-serve.ts";
 import { referencedImagePaths } from "./attachment-references.ts";
 import { railTicksOf } from "./rail-ticks.ts";
+import { pageSlice } from "./session-page.ts";
 import { bindProject, cwdOfProject, listAgentProjects, projectOverview, readProjectManifest, readProjectManifests, resolveProjectTarget, unbindProject, type ProjectTarget } from "./projects.ts";
 import { archiveAgent, createAgent, listAgents, readAgent, writeAgent, type AgentDefinition } from "./agents.ts";
 import {
@@ -578,7 +579,19 @@ app.use(async (c, next) => {
      * 桌面与 peer 路径要正文，不能被动瘦身。
      */
     const deferThinking = c.req.query("deferThinking") === "1";
-    const all = messagesOf(state, { deferThinking });
+    /*
+     * `?deferToolPayload=1`（Task 0044 · P1）：工具块的 `arguments` 只下发展开行预览所需字段、
+     * `result` 换成 `resultLength`。实测 `01a22ab7`（4383 条 / 18.5MB）：`?tail=200` 的 382KB 里
+     * **313KB（93.6%）是 toolCall**（arguments 158 + result 129），而工具块默认折叠。
+     * 裁剪后 130KB；再配 `?tail=90` 是 64KB。
+     *
+     * 与 `deferThinking` 同一形态：**只在显式请求时生效**（桌面与 peer 路径要正文）。
+     * 取回走 `GET …/entries/:entryId/tool/:callId`。
+     * 参考 lobe-chat `packages/tool-view-model/src/project.ts`（保留 `contentLength`、
+     * 跑着的不投影、折叠行要用的状态字段不动）。
+     */
+    const deferToolPayload = c.req.query("deferToolPayload") === "1";
+    const all = displayMessagesOf(state, { deferThinking, deferToolPayload });
     /*
      * 压缩标记永远跟着首屏（P7-S9b，真机验收才暴露）：压缩卡的投影位置是**第一条**
      * （pi 把 compaction 放在保留段之前），而 `?tail=200` 只取最后 200 条 ——
@@ -599,32 +612,28 @@ app.use(async (c, next) => {
      * `store/chat/slices/message/actions/transcript.ts:82-125`：以首条的 id 作为下一页的锚点。
      */
     const before = c.req.query("before");
-    let sliceEnd = all.length;
-    if (before !== undefined) {
-      const index = all.findIndex((message) => message.id === before);
-      if (index < 0) {
-        // 游标失效（会话被压缩/分支切换）：明确报错，让前端退回最新一页，不假装"没有更早的"
-        const error = problem("cursor_not_found", "这个游标不在当前会话里（可能刚发生过压缩）", 409);
-        return c.json(error.body, error.status);
-      }
-      sliceEnd = index;
+    /*
+     * 切片规则全部在 `src/session-page.ts`（Task 0042 · P1-a）：这个文件里**不再自己判**
+     * "补不补压缩标记 / 游标从哪取"——那两处判据各写一遍就必然漂
+     * （上一版就是这样：`sliceStart !== 0` 对 `?tail=` 对、对 `?before=` 错，
+     * 于是每翻一页都补同一条标记，前端拼起来后 `key` 重复）。
+     */
+    const slice = pageSlice(all, before, tail, 200);
+    if ("cursorNotFound" in slice) {
+      // 游标失效（会话被压缩/分支切换）：明确报错，让前端退回最新一页，不假装"没有更早的"
+      const error = problem("cursor_not_found", "这个游标不在当前会话里（可能刚发生过压缩）", 409);
+      return c.json(error.body, error.status);
     }
-    const limit = tail ?? 200;
-    const sliceStart = before === undefined && tail === undefined ? 0 : Math.max(0, sliceEnd - limit);
-    const messages = sliceEnd === all.length && before === undefined && tail === undefined ? all : all.slice(sliceStart, sliceEnd);
-    const markersBeforeWindow = sliceStart === 0
-      ? []
-      : all.slice(0, sliceStart).filter((message) => (message.blocks ?? []).some((block) => block.type === "compaction"));
     return c.json({
       sessionId: c.req.param("sessionId"),
-      messages: markersBeforeWindow.length === 0 ? messages : [...markersBeforeWindow, ...messages],
+      messages: slice.messages,
       // 分页元信息：`total` = 全会话条数，`tailStart` = 这次返回的**首条正文**在全会话里的下标
       //（补回队首的压缩标记不算正文，否则缓存键里的下标会跟着标记数量漂）
       total: all.length,
-      tailStart: sliceStart,
+      tailStart: slice.tailStart,
       // 更早的还能不能取（B3）：`olderCursor` 传回 `?before=` 即可再取一页
-      hasOlder: sliceStart > 0,
-      ...(messages.length > 0 && messages[0] !== undefined ? { olderCursor: messages[0].id } : {}),
+      hasOlder: slice.hasOlder,
+      ...(slice.olderCursor !== undefined ? { olderCursor: slice.olderCursor } : {}),
       // payload 是观测（Task 0012 P1）：图片/文本字节 + 上限从哪来；limit=null 表示该 provider 未声明上限
       meta: { ...sessionMeta(agent.id, state), payload: await payloadMetaOf(state) },
       ...(integrity !== undefined ? { integrity } : {}),
@@ -652,7 +661,7 @@ app.use(async (c, next) => {
     const sessionId = c.req.param("sessionId");
     const state = await getSession(agent.id, sessionId, await cwdOfSession(agent, sessionId));
     if (state === undefined) { const error = problem("session_not_found", "找不到这个会话", 404); return c.json(error.body, error.status); }
-    return c.json({ items: railTicksOf(messagesOf(state, { deferThinking: true })) });
+    return c.json({ items: railTicksOf(displayMessagesOf(state, { deferThinking: true })) });
   });
   /*
    * 单段思考正文（P8 / B2）：会话详情用 `?deferThinking=1` 时不发思考正文，
@@ -686,6 +695,61 @@ app.use(async (c, next) => {
       const error = problem("not_thinking", "这个下标不是思考块", 400); return c.json(error.body, error.status);
     }
     return c.json({ entryId, blockIndex, text: typeof part.thinking === "string" ? part.thinking : "" });
+  });
+
+  /*
+   * 单个工具调用的完整正文（Task 0044 · P1）：对话详情用 `?deferToolPayload=1` 时
+   * `arguments`/`result` 被裁掉，展开某个工具块时按 `entryId + callId` 取回。
+   *
+   * 为什么带 callId 而不只 entryId：一条 assistant entry 里可以有多个 toolCall
+   *（实测单轮最多 312 个），只给 entryId 就得把整条 entry 的所有块都发回来 —— 那比不裁更糟。
+   *
+   * 为什么两条错误分开：`entry_not_found`（这条记录不在了）与 `tool_call_not_found`
+   *（记录在、但里面没有这个 callId）是两种不同的病，前端要能分别说清楚
+   *（`specs/code/api/api.md` 2.3：不把"资源在、失败在别处"报成 404 的同一句话）。
+   */
+  app.get("/api/agents/:id/sessions/:sessionId/entries/:entryId/tool/:callId", async (c) => {
+    const agent = await readAgent(c.req.param("id"));
+    if (agent === undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
+    const raw = await readSessionEntries(agent.id, c.req.param("sessionId"));
+    if (raw === undefined) { const error = problem("session_not_found", "找不到这个会话", 404); return c.json(error.body, error.status); }
+    const entryId = c.req.param("entryId");
+    const entry = raw.entries.find((candidate) => candidate.id === entryId);
+    if (entry === undefined) { const error = problem("entry_not_found", "找不到这条记录", 404); return c.json(error.body, error.status); }
+    const callId = c.req.param("callId");
+    const message = entry.message as { role?: string; content?: unknown } | undefined;
+    if (message?.role !== "assistant" || !Array.isArray(message.content)) {
+      const error = problem("tool_call_not_found", "这条记录里没有工具调用", 404); return c.json(error.body, error.status);
+    }
+    const part = message.content.find((candidate) => {
+      const block = candidate as { type?: string; id?: string };
+      return block.type === "toolCall" && block.id === callId;
+    }) as { arguments?: unknown } | undefined;
+    if (part === undefined) {
+      const error = problem("tool_call_not_found", "这条记录里没有这个工具调用", 404); return c.json(error.body, error.status);
+    }
+    /*
+     * 结果正文从**对应的 toolResult 消息**里取（不在 toolCall 自己身上）：
+     * 投影时是按 `toolCallId` 精确配对挂回去的（`buildMessages`），这里走同一条配对规则。
+     */
+    let resultText: string | undefined;
+    for (const candidate of raw.entries) {
+      const m = candidate.message as { role?: string; toolCallId?: string; content?: unknown } | undefined;
+      if (m?.role !== "toolResult" || m.toolCallId !== callId) continue;
+      const content = m.content;
+      if (typeof content === "string") { resultText = content; break; }
+      if (Array.isArray(content)) {
+        resultText = content
+          .flatMap((item) => ((item as { type?: string; text?: string }).type === "text" ? [(item as { text?: string }).text ?? ""] : []))
+          .join("");
+        break;
+      }
+    }
+    return c.json({
+      entryId, callId,
+      arguments: part.arguments ?? {},
+      ...(resultText !== undefined ? { result: resultText, resultLength: resultText.length } : {}),
+    });
   });
 
   // 对账端点（协议 P1·1.2）：内存账本（running/done/error）在，进程重启则兜底读 JSONL（done/lost）。

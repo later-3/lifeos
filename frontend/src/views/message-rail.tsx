@@ -199,6 +199,8 @@ export const MessageRail = memo(function MessageRail({
     startScrollTop: number;
     startIndex: number;
     startBandTop: number;
+    /** 按下时滑块走了行程的百分之几（0–1）。拖动时按它的**差值**滚正文。 */
+    startTravelRatio: number;
   } | undefined>(undefined);
   /** 拖完之后浏览器仍会补一个 `click`：用它把那次点击吃掉，否则松手会额外跳一次。 */
   const suppressClickRef = useRef(false);
@@ -223,7 +225,6 @@ export const MessageRail = memo(function MessageRail({
    * 拖动是**滚动条语义**：滑块严格跟指针（1:1），正文按"滑块走过行程的比例"滚，
    * 刻度列同步滚到那一行。三者一次性在同一帧更新（见 `onRowPointerMove`）。
    */
-  const [dragBand, setDragBand] = useState<number | undefined>(undefined);
   /*
    * 刻度列**此刻**的滚动量。滑块按"行的实际位置"画，所以这个值必须进模型；
    * 每帧最多提交一次（`frontend/code.md` 2.19：滚动回调里不做与数据量成正比的工作）。
@@ -451,23 +452,27 @@ export const MessageRail = memo(function MessageRail({
   }), [resolvedIndex, ticks.length, listViewHeight, metrics.clientHeight, metrics.scrollHeight, rows.rowHeight, listScroll]);
 
   /*
-   * 拖动中滑块跟**指针**走（`dragBand`），其余时候跟**高亮行**走（`model.bandTop`）。
-   * 两种语义不能混：前者是"我在整段对话的哪里"，后者是"当前这条在列里的哪里"。
-   */
-  /*
-   * 拖动中滑块也画在**高亮行的位置**（`model.bandTop` 已按 dragIndex 算好）。
+   * 滑块**永远由行号派生**（`model.bandTop`），拖动中也不例外。
    *
-   * 2026-11-19 实测：改成"滑块跟指针 + 刻度列事后追行"时，滑块每帧已经走了 25px，
-   * 而刻度列要等一个 `useLayoutEffect` 才跟上 —— 于是拖快一点，高亮就被甩出滑块 66px。
-   * 两者同源（都由 `dragIndex` 派生）就没有滞后。
-   */
-  /*
-   * 拖动中：**长会话**滑块跟指针（刻度列在下面滚，行程 = 整段对话）；
-   * **短会话**（刻度列装得下）滑块跟高亮行 —— 那时没有滚动空间，两者必须同源，
-   * 否则高亮会被留在滑块外面。
+   * # 为什么删掉"拖动中跟指针"（2026-12-01 自检修正）
+   *
+   * 它是一条**两套坐标**的老毛病（`frontend/code.md` 2.39 的反例）：拖动时滑块跟指针
+   * （比例空间），松手后滑块跟行号（行空间）。两者在"整段对话都被加载"时恰好吻合，
+   * 于是看不出来；但删掉后台补齐后，已加载段往往只覆盖最后几轮 ——
+   *
+   * 实测（`probe-rail-drag.mjs`，`01a1a583`：199 条刻度、已加载段 6 条）：
+   * ```
+   * 拖到顶（未松手）：滑块 212px，正文 0px
+   * 松手 0.3s    ：滑块 564px（弹回 352px），正文仍 0px
+   * ```
+   * 用户看到的是"松手之后滑块自己飞回去"。
+   *
+   * 现在只有一套坐标：滑块位置 = 当前行在列里的位置。于是**拖动与松手不会跳**；
+   * 代价是长会话里滑块行程短（已加载段只有几行）—— 而那是**真实**的：
+   * 你确实还停在整段对话的最后几轮。想往上走更多，点刻度（那条路径会按需补页）。
    */
   const band = {
-    top: scrubbing && dragBand !== undefined && rows.scrollable ? dragBand : model.bandTop,
+    top: model.bandTop,
     height: model.bandHeight,
   };
 
@@ -738,6 +743,7 @@ export const MessageRail = memo(function MessageRail({
       startScrollTop: container.scrollTop,
       startIndex: resolvedIndexRef.current,
       startBandTop: modelRef.current.bandTop,
+      startTravelRatio: Math.max(0, Math.min(1, modelRef.current.bandTop / Math.max(1, modelRef.current.bandRange))),
     };
     setScrubbing(true);
     notifyScrubbing(true);
@@ -867,14 +873,34 @@ export const MessageRail = memo(function MessageRail({
      * 长会话里滑块跟指针、刻度列在下面滚，两者才是一体。
      */
     const bandTopNow = Math.max(0, Math.min(m.bandRange, scrub.startBandTop + pointerDelta));
-    const index = Math.max(0, Math.min(ticks.length - 1,
-      scrub.startIndex + Math.round((pointerDelta / Math.max(1, m.bandRange)) * (ticks.length - 1))));
+    /*
+     * 拖动分两件事：**正文跟着指针走**，**行号夹在已加载段内**。
+     *
+     * 为什么行号要夹（2026-12-01 自检修正）：刻度覆盖整个会话（`/rail` 是整会话的投影），
+     * 而正文只有首屏那 200 条消息。删掉后台补齐（`ensureFullHistory`）之后，
+     * "拖到顶 = 第 0 条刻度"不再成立：没有那一条的正文，滑块/高亮到了也是假的
+     * （实测 `probe-rail-drag.mjs`：修前拖到顶后高亮说"0%"，松手 1.6s 后被锚点算回 100%，
+     * 因为 DOM 里根本没有第 0 条）。参考 pi-desktop `useTranscriptScroll.ts:735-740`：
+     * > The minimap must describe the mounted rows, not every loaded message:
+     * > ... a dash for a withheld row would jump nowhere (D261).
+     *
+     * 但**正文不能一起夹**：已加载段里仍然可能有上万像素可滚（实测 `01a21597` 单轮 200 条消息
+     * = 19,806px），而它的刻度只有 1 条。所以比例用**指针走过的整个行程**算（正文照旧跟手），
+     * 只有行号被夹 — 到边界就停，可预期（`frontend/code.md` 2.27「把手到边界就停」）。
+     */
+    const travelRatio = Math.max(0, Math.min(1, (scrub.startBandTop + pointerDelta) / Math.max(1, m.bandRange)));
+    const loadedFrom = Math.max(0, Math.min(loadedFromRef.current, ticks.length - 1));
+    const loadedSpan = ticks.length - 1 - loadedFrom;
     /*
      * **3px 内不算拖动**：这是"单击横条跳转"与"按住拖滑块"的分界。
      *
      * 注意这与之前删掉的 4px 位移阈值**不是同一件事**：那个阈值吃掉的是拖动的头 4px
-     * （滑块不跟手），已按 VSCode 的做法删掉；这里只用来区分"手抖"和"真的在拖"，
+     * （滑块不跟手），已按 VSCode 的做法删掉；这里只用来区分"手抖"与"真的在拖"，
      * 一旦超过 3px，后续位移一次性全部生效（`grabOffsetY` 记的是按下时的偏移，所以不会丢）。
+     *
+     * **必须在"能不能表达"那个判断之前做**：否则退化会话（下面 `loadedSpan <= 0`）里的
+     * 一次拖动会被当成一次点击，凭空触发跳转 + 补页（实测 `01a21597`：拖完 0.3s 后高亮变了，
+     * 还多发了一个 `?before=` 请求）。用户拖了就该当拖了。
      */
     if (!scrub.moved) {
       const drift = Math.hypot(event.clientY - scrub.startY, event.clientX - scrub.startX);
@@ -888,10 +914,20 @@ export const MessageRail = memo(function MessageRail({
       setHovered(undefined);
       setCard(undefined);
     }
+    /*
+     * 已加载段里**不足两条刻度** → 这个控件无法表达任何位移，拖动就是无动作（已吃掉的点击不退）。
+     *
+     * 实测场景（`01a21597`，130 轮里有 1 轮是 312 条消息）：`?tail=200` 只装得下**那一轮的尾巴**，
+     * 于是已加载段只有 1 条刻度。这时如果还让拖动去滚正文，就会出现
+     * "正文到顶了、滑块/高亮却只能停在底"——三者不一致，反而以为控件坏了。
+     * 想去看更早的内容用**点刻度**（那条路径会按需补页），不是拖滑块。
+     */
+    if (loadedSpan <= 0) return;
+    const index = Math.max(loadedFrom, Math.min(ticks.length - 1,
+      scrub.startIndex + Math.round((pointerDelta / Math.max(1, m.bandRange)) * loadedSpan)));
     const changed = index !== dragIndexRef.current;
     dragIndexRef.current = index;
     setDragIndex(index);
-    setDragBand(bandTopNow);
     /*
      * 刻度列**同步**滚到"让这一行落在滑块里" —— 必须在这里写（不能等 `useLayoutEffect`）。
      * 2026-11-19 实测：等 effect 会晚一帧，滑块每帧已走 25px，高亮就被甩出滑块 66px。
@@ -918,14 +954,12 @@ export const MessageRail = memo(function MessageRail({
     const scrollable = Math.max(0, container.scrollHeight - container.clientHeight);
     if (scrollable > 0) {
       /*
-       * 正文与滑块**同一来源**（行号）：指针跨了几行，正文就滚几行对应的比例。
-       *
-       * 这样三者（滑块位置、高亮、正文）都由 `index` 派生，不存在"比例空间 vs 行空间"的换算差。
-       * 满行程（拖过整列）覆盖 `n - 滑块行数` ≈ 90% 的对话 —— 首尾那两行半被滑块自己占着，
-       * 是几何必然（VSCode 的滚动条同理）。
+       * 正文用**指针走过整个行程**的比例（`travelRatio`），不用行号差：
+       * 已加载段里可能仍有上万像素可滚，而它的刻度只有一两条 —— 用行号差会把正文钉死。
+       * 增量形式（从按下时的位置出发）保证方向连续、不跳段（2026-11-19 的实测结论）。
        */
-      const ratio = (index - scrub.startIndex) / Math.max(1, ticks.length - 1);
-      container.scrollTop = Math.max(0, Math.min(scrollable, scrub.startScrollTop + ratio * scrollable));
+      const delta = travelRatio - scrub.startTravelRatio;
+      container.scrollTop = Math.max(0, Math.min(scrollable, scrub.startScrollTop + delta * scrollable));
     }
     void changed;
   }, [clearHideTimer, ticks, rows.rowHeight]);
@@ -936,7 +970,6 @@ export const MessageRail = memo(function MessageRail({
     event.currentTarget.releasePointerCapture?.(event.pointerId);
     scrubRef.current = undefined;
     setScrubbing(false);
-    setDragBand(undefined);
     notifyScrubbing(false);
     /*
      * 松手**不清 `dragIndex`**（用户 2026-11-19："松开鼠标之后，就还是放到鼠标的那个位置吧，

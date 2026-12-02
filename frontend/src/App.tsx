@@ -12,6 +12,7 @@ import { addCommentRef, attachableComment, commentRefLabel, commentRefPreview, r
 import { commentsToText } from "./api/review-comment-copy";
 import { groupAnnotationsByReply } from "./api/anno-groups";
 import { chatSurfaceOf, columnCountOf, emptySessionCopyOf, listSurfaceOf, switchSurfaceOf } from "./api/boot-state";
+import { entryTargetOf } from "./api/entry-target";
 import { rebuildHighlightStyles } from "./api/annotations";
 import { useToast } from "./design/toast";
 import { AgentConfigModal } from "./views/AgentConfig";
@@ -41,12 +42,20 @@ import { hasProcess, statsOf, type ProcessStats } from "./api/process-stats";
 import { processOpenOf } from "./api/response-fold";
 import { SessionBar, type SessionBarTurn } from "./views/session-bar";
 import { MessageRail, type RailTickView } from "./views/message-rail";
+import { Composer, type ComposerCommand, type ComposerHandle } from "./views/Composer";
 import { RAIL_JUMP_MAX_PAGES, railAnchorCandidates, railJumpFailureText, railJumpOf, type RailJumpFailure } from "./api/rail-jump";
 import { sessionTotalsOf } from "./api/session-totals";
 import { groupIntoSpans } from "./api/turn-group";
 import {
-  VISIBLE_PAGE_SIZE, captureScrollDistance, nextVisibleCount, restoreScrollTop, visibleStartOf,
-} from "./chat-lazy-load";
+  WINDOW_INITIAL, WINDOW_MIN, WINDOW_STEP, escalateAtTop, expandAfterFirstCommit, growWindow, isScrollAtTail, reduceWindow, resetWindow,
+  type WindowState,
+} from "./api/render-window";
+import { pickAnchorRow, restoreScrollTop as restoreAnchorScrollTop, type ReadingAnchor } from "./api/reading-anchor";
+import {
+  IDLE as PAGER_IDLE, canLoadOlder, canRequest, exhaustedNow, failRequest, intendsEarlier, pagerText, resetPager,
+  settleRequest, startRequest, type PagerPhase,
+} from "./api/history-pager";
+
 import { lastUserAtMs, turnWallMsOf } from "./api/turn-duration";
 import { DirectoryPicker } from "./views/DirectoryPicker";
 import { ImageTrigger } from "./design/image-viewer";
@@ -76,6 +85,7 @@ import { withThinkingSlot } from "./api/thinking-queue";
 import { QueuePanel } from "./views/queue-panel";
 import { NoticesPanel } from "./views/notices-panel";
 import { applyNotices, emptyNoticeState, markAllRead as markAllNoticesRead, markOneRead, unreadOf, type Notice, type NoticeState } from "./api/notice-state";
+import { loadToolPayload } from "./api/tool-payload";
 import { applyCompactionEvent, compactionLabelOf, IDLE_COMPACTION, reasonTextOf, type CompactionState } from "./api/compaction-state";
 import { TurnInspector } from "./views/SessionHistory";
 import { PeerPanel, type PeerTarget } from "./views/PeerPanel";
@@ -85,9 +95,11 @@ import { ConfirmDialog } from "./design/overlay";
 import { ComposerButton, EmptyState, IconButton, Label, Row, SessionRow, Skeleton, ClickableRow } from "./design/ui";
 import { buildHeaderSegments, findSessionRow, headerTaskOf, headerTitleOf, joinHeaderSegments, taskTitleKey } from "./api/header-strip";
 import { mergeTaskTitles, shouldRequest } from "./api/task-title-cache";
+import { writeDraft } from "./api/composer-draft";
 import { historyNavigate, inputHistoryOf, NO_HISTORY_CURSOR, type HistoryCursor } from "./api/input-history";
 import type { SessionRow as SessionRowData } from "../../src/session-rows.ts";
 import { rowActivityOf, type RowActivity, type RowFailureKind, type RowPhase } from "../../src/row-activity.ts";
+import { mergeOlderPage } from "../../src/session-page.ts";
 import { useCopyOnSelect } from "./use-copy-on-select";
 import { CopyFeedbackToast } from "./views/copy-toast";
 import { ProjectOverviewCard } from "./views/project-overview";
@@ -295,12 +307,11 @@ type Message = {
 };
 type Group = { project: Project; sessions: SessionItem[] };
 // 流事件（思考/文本/工具）与运行边界（done/error）都在一条 SSE 上；事件名 = 事件类型。
-type PaletteItem = { key: string; label: string; hint?: string; run: () => void; /** 当前状态下不可用（草稿态）：置灰、说明原因，点了不执行 */ disabled?: boolean };
 type TurnEventSegment = { type: "turn"; turnId: string; state: "running" | "done" | "error" };
 type AgentEvent = { seq: number; agentId?: string; sessionId?: string } & (StreamEvent | { type: "done" } | { type: "error"; message?: string } | { type: "agents_changed" } | TurnEventSegment);
 
 const LAST_AGENT = "lifeos.lastAgent";
-const DRAFT_PREFIX = "lifeos.draft.";   // 草稿归属会话（切会话换草稿、刷新不丢）
+// 草稿的键名与读写只有一处（`api/composer-draft.ts`，Task 0043）：Composer 与"退回草稿态"共用。
 /**
  * ResponseBar 过程区折叠态，**按 session 持久**（Task 0008 · P3，用户定案：
  * "只要折叠了就一直折叠……不要一会儿开一会儿关"）。
@@ -453,6 +464,17 @@ export default function App() {
     displayPrefsOpen, setDisplayPrefsOpen,
   } = appearance;
 
+  /**
+   * 这一帧的等待是**冷启动**还是**应用内导航**（Task 0042 · P5）。
+   *
+   * 两者的体感要求相反：冷启动用户没有参照物，需要一点"在动"的反馈（骨架）；
+   * 而切 Agent / 切会话是用户**刚点的动作**，等待有界，骨架只会把"点了"变成"卡了一下"
+   *（用户 2026-11-30 原话"还是有那种加载的感觉"）。
+   * 参考 pi-web `components/AppShell.tsx:885`：恢复期 `showPlaceholder = false`，什么都不画。
+   *
+   * 只由首屏恢复流程收尾时置 false —— 之后一直是 `navigate`，刷新页面才会回到 `cold`。
+   */
+  const [coldStart, setColdStart] = useState(true);
   const [sessionId, setSessionId] = useState<string>();
   const [messages, setMessages] = useState<Message[]>([]);
   /**
@@ -673,18 +695,23 @@ export default function App() {
   /** 草稿作用域（会话 id；无会话时 agent/project）——文字草稿与图片附件共用同一归属。 */
   const draftKey = sessionId ?? (agent !== undefined && selectedProjectId !== undefined ? `${agent.id}/${selectedProjectId}` : undefined);
   /*
-   * 输入区（Task 0017 · P5）：input / attachmentMap(+attachments) / palette / draftRequest / atBottom
-   * 整块搬进 `hooks/useComposer.ts`，纪律原样保留（附件按 draftKey 分桶、命令面板按会话清空、
-   * 批注触发用 nonce）。`setInput` 与 `setInputState` 同名保留，避免大量调用点改名。
+   * 输入区：附件 / 批注触发 / 贴底由 `hooks/useComposer.ts` 管；
+   * **草稿文本与斜杠面板在 `views/Composer.tsx` 里自管**（Task 0043）——
+   * 它们逐键变化，留在 App 会让每敲一个字符重渲染整棵 App（实测 15.8ms/键）。
+   * App 需要文字时走 `composerRef.current.getText()`；需要改文字时走命令式方法。
    */
   const composer = useComposer(draftKey);
   const {
-    input, setInput: setInputState,
     attachments, setAttachments, attachmentMap, setAttachmentMap,
-    palette, setPalette,
     draftRequest, requestDraft, onDraftHandled,
     atBottom, setAtBottom,
   } = composer;
+  const composerRef = useRef<ComposerHandle>(null);
+  /**
+   * 打开命令面板的**转发**：`openModelPalette` 定义在 `composerRef` 之前（依赖顺序），
+   * 直接引用会形成"用前声明"的时序问题；与 `sendTextRef` 同一手法（ref 转发）。
+   */
+  const openPaletteRef = useRef<((items: readonly ComposerCommand[]) => void) | undefined>(undefined);
   const [busy, setBusy] = useState(false);
   /**
    * 检视评论引用（A8 + G3）：**结构化条目**，不是拼进正文的文本。
@@ -696,11 +723,17 @@ export default function App() {
    *  跨渲染回调读到时能判断“这份图是不是当前会话的”，不会把 A 的图发到 B。 */
   const attachmentsRef = useRef<{ key: string | undefined; images: PendingImage[] }>({ key: undefined, images: [] });
   const attachmentSeq = useRef(0);
-  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // 输入法组字：组字中/刚提交 100ms 内的 Enter 不发送（照 Pi Web ChatInput 的判定，见 reference-baseline）
+  /**
+   * **输入法组字中**（全局 Esc 用）。
+   *
+   * 为什么 App 还需要它：`document` 上的 Esc 打断（Task 0007 · A2）也要跳过组字状态。
+   * 但"组字"是 textarea 的属性 —— 所以由 Composer 通过 `onComposingChange` 回播一个布尔到 ref，
+   * ref 不参与渲染（回播不触发重渲染）。
+   */
   const composingRef = useRef(false);
-  const lastCompositionEndRef = useRef(0);
+  /** 组字刚结束的时刻（100ms 内不发送）：判定发生在 Composer 内部，App 不需要。 */
   const busyRef = useRef(false);          // 供回调读的即时 busy（state 有渲染延迟）
   /** busy 属于哪个会话：切会话/切 Agent 后旧 busy 不得拿去对账新会话（C120）。 */
   const busySessionRef = useRef<string | undefined>(undefined);
@@ -715,7 +748,6 @@ export default function App() {
    * 作用域一变（切会话/切 Agent/发首条消息从草稿变会话），游标自动作废，
    * 不依赖 React effect 的执行时机去"记得清"（那正是老实现漏清的原因）。
    */
-  const historyCursorRef = useRef<HistoryCursor>(NO_HISTORY_CURSOR);
   // 补发必须走 ref 里的最新 sendText：SSE 订阅只建一次（deps 不含 sessionId），
   // 直接调用闭包里的 sendText 会拿订阅那一帧的 sessionId（实测：内容被静默丢弃／发去旧会话）。
   const sendTextRef = useRef<(raw: string) => void>(() => {});
@@ -1051,23 +1083,26 @@ export default function App() {
     if (toolbar === null) return;
     const quote = quoteDraftOf(toolbar.text, toolbar.speaker);
     if (quote !== "") {
-      setInput(input === "" ? quote : `${input}\n\n${quote}`);
-      focusComposer();
+      // 判空与拼接在 Composer 内（它才持有文字）；这里只表达"追加"这个意图。
+      composerRef.current?.appendText(quote);
+      composerRef.current?.focus();
     }
     closeToolbar();
-  }, [toolbar, closeToolbar, input]);
+  }, [toolbar, closeToolbar]);
   const followTail = useRef(true);
   /**
-   * 消息渲染窗口（Task 0016 · P4-S2）：只渲染最近几**轮**。
+   * 消息渲染窗口（Task 0042 · P3-a）：**行级尾随窗口**。
    *
-   * 实测（CPU 4x）：322 条消息 = 9036 DOM 节点 → 逐字输入中位 73 ms；
-   * 61 条只有 25 ms。拐点在 61–322 之间，所以默认只渲染最近 50 条所在的整轮
-   * （`VISIBLE_PAGE_SIZE` 的推导见 `chat-lazy-load.ts` 头注）。
+   * 为什么从「消息条数」换成「行」：旧版 `visibleStartOf` 拿到 naive 下标后会往前取整到
+   * 「轮起点」，而实测 `01a21597`（312 条消息里只有 1 条 user）的 `turnStartOf` 塔缩成 `{0,1}`
+   * → `startIndex` 恒 ≤ 1 → 窗口对它**整体失效**；同时 `visibleCount` 能涨到 1262
+   * （用户机器上 6737，`messages` 只有 1237）→ 每次渲染跑全量 → 主线程冻结 3.5s。
+   * 这不是参数没调好，是量纲错了：单轮 300+ 条回复时，「多少条消息」不能表达「多少屏内容」。
    *
-   * 切会话时必须**重置**：否则从长会话切到短会话会带着一个过大的窗口（无害但语义混乱），
-   * 反过来从短切长又可能因为大窗口一次渲染全部。
+   * 数值与阶梯全部照搬 pi-desktop `lib/transcript-window.ts:24-36`（15/60/40 + clamp），
+   * 纯函数在 `api/render-window.ts`，20 条单测对应它的同名用例。
    */
-  const [visibleCount, setVisibleCount] = useState(VISIBLE_PAGE_SIZE);
+  const [windowState, setWindowState] = useState<WindowState>(resetWindow);
   /**
    * 服务端还有没有更早的消息（B3）。`undefined` = 还没问过/不知道，按"有"处理不影响渲染。
    *
@@ -1096,9 +1131,11 @@ export default function App() {
    */
   const messagesRef = useRef<Message[]>([]);
   messagesRef.current = messages;
-  /** 渲染窗口的最新值（冻结快照要读它；放 ref 是为了不进 effect 依赖）。 */
-  const visibleCountRef = useRef(VISIBLE_PAGE_SIZE);
-  visibleCountRef.current = visibleCount;
+  /** 渲染窗口的最新值（冻结快照/到顶阶梯要读它；放 ref 是为了不进 effect 依赖）。 */
+  const windowStateRef = useRef<WindowState>(resetWindow());
+  windowStateRef.current = windowState;
+  /** 已加载的**行数**（= 轮数，渲染期算出来），到顶阶梯要它判"还有没挂载的"。 */
+  const loadedRowsRef = useRef(0);
   /*
    * 冻结观测（Task 0033 · P0）：装一次，之后主线程只负责报活与记动作。
    * 为什么在 App 里而不是 main.tsx：快照要读 App 的内部状态（会话/消息数/界面开关）。
@@ -1114,7 +1151,8 @@ export default function App() {
       ...(agent?.id !== undefined ? { agentId: agent?.id } : {}),
       ...(sessionId !== undefined ? { sessionId } : {}),
       messages: messages.length,
-      visibleCount,
+      windowSize: windowState.windowSize,
+      loadedRows: loadedRowsRef.current,
       busy,
       phase,
       ...(activeTool !== undefined ? { activeTool } : {}),
@@ -1122,7 +1160,7 @@ export default function App() {
       historyOpen: history !== undefined,
       reviewOpen,
     });
-  }, [agent?.id, sessionId, messages.length, visibleCount, busy, phase, activeTool, panelOpen, history, reviewOpen]);
+  }, [agent?.id, sessionId, messages.length, windowState.windowSize, busy, phase, activeTool, panelOpen, history, reviewOpen]);
 
   /** 等锚点出现的上限（ms）。放大渲染窗口要提交一帧，长会话展开十几轮需要几步；400ms 是安全余量。 */
   const RAIL_ANCHOR_WAIT_MS = 400;
@@ -1147,7 +1185,7 @@ export default function App() {
   const nextCommit = (): Promise<void> => new Promise((resolve) => {
     requestAnimationFrame(() => requestAnimationFrame(() => { setTimeout(resolve, 0); }));
   });
-  const visibleStartRef = useRef(0);
+  const windowStartRowRef = useRef(0);
   const hasOlderRef = useRef(false);
 
   const [hasOlderMessages, setHasOlderMessages] = useState(false);
@@ -1165,33 +1203,29 @@ export default function App() {
 
   /** 顶部哨兵：滚到这里就再加载一页（IntersectionObserver，root = 消息区）。 */
   const loadEarlierRef = useRef<HTMLDivElement>(null);
-  /** 前置内容后要恢复的"距底部距离"；`undefined` = 没有待恢复的锚点。 */
-  const pendingScrollAnchor = useRef<number | undefined>(undefined);
-  const inputRef = useRef<HTMLTextAreaElement>(null);
-
-  /** 程序化聚焦 composer（2026-11-14 用户报"重新进入输入时光标跑到最前"）：
-   *  `focus()` 不设置 selection——textarea 如果当前 selection 停在 0/0（刚挂载、或浏览器失焦时
-   *  重置了 selection），聚焦后光标就在最前，接着打字插到文字开头。
-   *  聚焦后把"最前且有文字"的光标移到末尾；鼠标点击的路径由 textarea 的 `onClick` 调同一规则。 */
-  function focusComposer() {
-    const el = inputRef.current;
-    if (el === null) return;
-    el.focus();
-    correctCaret(el);
-  }
-
-  /** 光标纠正的唯一规则：**有文字且 selection 停在 0/0** → 移到末尾。
+  /**
+   * 前置内容后要恢复的阅读锚点（Task 0042 · P3-b）。`undefined` = 没有待恢复的。
    *
-   * 为什么需要两个调用点（实测依据：`evidence/caret/README.md`）：
-   *  · 程序聚焦：`focus()` 同步触发，`selection` 保持原值不动 → 0/0 时直接在 focus 后纠正；
-   *  · 鼠标点击：聚焦发生在 **mousedown**，浏览器在 **mouseup** 时才按点击位置设 selection。
-   *    点在文字的左侧 padding / 首行上方空白 → 浏览器把 caret 放到行首（0/0）→ 用户感受到"跑到最前"。
-   *    所以点击路径的纠正必须等 mouseup（在 `onClick` 里做）。
-   *  · 点文字中间 / 拖选 / 多行行首：selection 不是 0/0 或已非空 → 不干预（保留浏览器语义）。 */
-  function correctCaret(el: HTMLTextAreaElement) {
-    if (el.value !== "" && el.selectionStart === 0 && el.selectionEnd === 0) {
-      el.setSelectionRange(el.value.length, el.value.length);
-    }
+   * 旧版存的是"距底部距离"，窗口**前移**时底部会变 —— 按它恢复会错位到不相干的位置。
+   * 现在存「视口顶部那一行 + 它距视口顶的 px」：
+   * dsh `ChatView.tsx:86-98`（`data-chat-anchor-key` + 相对 top）与
+   * pi-desktop `lib/transcript-reading-position.ts:3-9`（书签带 `windowSize`）都是这个形态。
+   */
+  const pendingAnchor = useRef<ReadingAnchor | undefined>(undefined);
+  /** 分页状态机（Task 0042 · P3-c）：意图触发 + exhausted.stalled + 失败冷却。 */
+  const [pager, setPager] = useState<PagerPhase>(PAGER_IDLE);
+  const pagerRef = useRef<PagerPhase>(PAGER_IDLE);
+  pagerRef.current = pager;
+  /** 焦点交给 Composer（它持有 textarea）；App 只表达"该聚焦了"这个意图。 */
+
+  /**
+   * 程序化聚焦 composer（2026-11-14 用户报"重新进入输入时光标跑到最前"）。
+   *
+   * 光标纠正的规则随组件搬进了 `views/Composer.tsx`（它才拿得到 textarea）；
+   * App 侧只表达"该聚焦了"，不再持有 DOM ref。
+   */
+  function focusComposer(): void {
+    composerRef.current?.focus();
   }
 
   useEffect(() => {
@@ -1234,24 +1268,17 @@ export default function App() {
   }, []);
   useEffect(() => { if (agent !== undefined) writeLast(LAST_AGENT, agent.id); }, [agent?.id]);
 
-  // 输入草稿：按会话归属（切会话换草稿、刷新不丢）；发送时清空，失败回填。
-  // 还没有会话时（新 Agent / 空项目）草稿挂在 agent+project 上——这就是"新会话草稿"（Pi Web 的 newSessionDraftKey）。
-  // （draftKey 声明已上移到附件状态处：两者共用同一归属。）
-  useEffect(() => {
-    if (draftKey === undefined) { setInputState(""); return; }
-    try { setInputState(localStorage.getItem(`${DRAFT_PREFIX}${draftKey}`) ?? ""); } catch { setInputState(""); }
-  }, [draftKey]);
-  function writeDraftFor(key: string | undefined, text: string) {
-    if (key === undefined) return;
-    try {
-      if (text === "") localStorage.removeItem(`${DRAFT_PREFIX}${key}`);
-      else localStorage.setItem(`${DRAFT_PREFIX}${key}`, text);
-    } catch { /* 忽略 */ }
-  }
-  function setInput(text: string) {
-    setInputState(text);
-    writeDraftFor(draftKey, text);
-  }
+  /*
+   * 草稿的读与写都在 `views/Composer.tsx`（Task 0043）：state 与 localStorage 必须同处，
+   * 分家就会出现"搬了 state 忘了落盘 → 草稿静默丢失"。
+   * App 侧只通过 `composerRef` 的命令式方法改文字（`setText` / `clear` / `appendText`）。
+   */
+  /*
+   * 改输入的**两个语义**（Task 0043）：不保留 `setInput(str)` 这种"看参数猜意图"的写法，
+   * 调用点一眼就能看出是"清空"还是"回填"（`frontend/code.md` 2.1：不用值比较猜语义）。
+   */
+  const clearInput = useCallback(() => { composerRef.current?.clear(); }, []);
+  const fillInput = useCallback((text: string) => { composerRef.current?.setText(text); }, []);
 
   /**
    * 本会话的输入历史（最近一条在前）—— Task 0012。
@@ -1266,11 +1293,42 @@ export default function App() {
   const historyScope = draftKey ?? "";
 
   // 只在"贴底"时跟随；流式期间直接设 scrollTop（smooth 会追不上 delta，产生抖动）。
+  // 依赖里带上窗口：首帧后的展开（下面那个 effect）会让已挂载行变多、`scrollHeight` 变大，
+  // 贴底的人必须被重新钉到新底部，否则会"凭空往上飘一屏"。
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (el === null || !followTail.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [messages]);
+  }, [messages, windowState.windowSize, windowState.initialCommit]);
+
+  /**
+   * 首帧后的**展开**（Task 0042 · P3-a 自检修正）。
+   *
+   * pi-desktop `transcript-window.ts:16-22`：15 行只活**一帧**，"the expansion to the full window
+   * lands in the next frame"。我们第一版抄了常量却没抄这一步，代价是：
+   * 已加载行数 ≤ 60 的会话（打开后看得到的就是那几条）**永远只挂 15 行**，
+   * 而且由于 `escalateAtTop` 传的 `initialCommit` 与渲染不一致，连"滚到顶"都无法自愈。
+   *
+   * 这段**必须**在 `useLayoutEffect` 里跑（与 pi-desktop `:679-687` 同一个阶段）：
+   * 浏览器**尚未绘制**，所以"15 行 → 60 行"不会让用户看到一次跳版。
+   * 贴底的人额外重新钉一次底部（行变多 → `scrollHeight` 变大）。
+   */
+  useLayoutEffect(() => {
+    if (!windowState.initialCommit) return;
+    if (messages.length === 0) return;      // 空会话不发：等真的有行再展
+    const next = expandAfterFirstCommit(windowState);
+    if (next === undefined) return;
+    /*
+     * **不要在这里加"只展一次"的 ref**（实测踩过，2026-12-01）。
+     *
+     * 加过的版本写成 `if (expandedOnceRef.current) return;`，而 `resetChatState()` 会把窗口
+     * 重置回 `initialCommit: true`（切会话）——于是**第二个会话永远只挂 15 行**：
+     * ref 仍是 true，展开那一步被跳过。
+     * `expandAfterFirstCommit()` 本身就是幂等的（`initialCommit` 为假时返回 undefined），
+     * 靠它就够了；加一层 ref 只会把"新会话"误当成"已展开过"。
+     */
+    setWindowState(next);
+  }, [windowState, messages.length]);
 
   /** 回到最新：只在用户离开底部时出现；点击后恢复跟随。 */
   function jumpToLatest() {
@@ -1578,28 +1636,7 @@ export default function App() {
     }
   }, [isMobile, panelOpen, box.panelFits, peerTarget, setShowNav, setShowGroups, setPanelOpen, setPeerTarget, toast]);
 
-  // 输入框自适应：支持 field-sizing 的浏览器走 CSS（composer-autogrow，tokens 定义）；
-  // 其余浏览器 JS 兜底，直到高度连续 20 帧稳定才停（避开冷启动时样式未注入的假测量）。
-  useEffect(() => {
-    const node = inputRef.current;
-    if (node === null || "field-sizing" in node.style) return;
-    const measure = () => {
-      node.style.height = "auto";
-      const max = parseFloat(getComputedStyle(node).getPropertyValue("--composer-max-height")) || 176;
-      node.style.height = `${Math.min(node.scrollHeight, max)}px`;
-    };
-    let stable = 0;
-    let prev = "";
-    let rafId = 0;
-    const tick = () => {
-      measure();
-      stable = node.style.height === prev ? stable + 1 : 0;
-      prev = node.style.height;
-      if (stable < 20) rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [input]);
+  // 输入框自适应高度已搬进 `views/Composer.tsx`（Task 0043，deps 由它自己的文字驱动）。
 
   /**
    * 一次取回「项目 + 每项目的会话行」（Task 0016 · 剩余项 #6）。
@@ -1646,7 +1683,7 @@ export default function App() {
   /**
    * 首屏只拉最后 N 条（P3-S3）。
    *
-   * 与 `chat-lazy-load.ts` 的 `VISIBLE_PAGE_SIZE` 同量级：那里是"渲染多少条"，
+   * 与 `api/render-window.ts` 的 `WINDOW_STEP` 同量级：那里是"挂载多少行"，
    * 这里是"下载多少条"。两者必须对得上，否则"渲染窗口 50 条却下了 1702 条"——
    * 实测就是这个组合：首屏渲染 50 条（0.15 MB），却下了 **3.12 MB**（Slow-4G ≈ 15.6 s）。
    *
@@ -1698,7 +1735,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
      * 展开时走 `loadThinking()`（见下方）取回那一段。
      */
     return await fetchJsonWithTimeout<SessionPayload>(
-      `/api/agents/${id}/sessions/${sid}?tail=${LOAD_TAIL_COUNT}&deferThinking=1`,
+      `/api/agents/${id}/sessions/${sid}?tail=${LOAD_TAIL_COUNT}&deferThinking=1&deferToolPayload=1`,
       SESSION_LOAD_TIMEOUT_MS,
       "session",
     );
@@ -1709,6 +1746,22 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 作用域显式绑定在**当前** agent/session 上（规范 2.12：跨作用域状态要带归属）——
    * 切走之后旧块的展开请求不该打到新会话上。
    */
+  /**
+   * 取回一个工具块的完整正文（Task 0044 · P1）。
+   *
+   * 与 `loadThinkingOf` 完全同构：作用域取**即时值**（`agentIdRef` + `current`），
+   * 不闭包旧 agent；过 `toolPayloadQueue` 的闸（并发 3 + 同 key 去重）。
+   *
+   * 为什么额度与 thinking 分开：一屏里思考卡可能自动展开好几个，
+   * 若共用额度，用户点开工具块时槽位已被思考占满 —— 那是两个互不相干的用户动作。
+   */
+  const loadToolPayloadOf = useCallback(async (input: { entryId: string; callId: string }): Promise<{ arguments: unknown; result?: string }> => {
+    const id = agentIdRef.current;
+    const sid = current.current;
+    if (id === undefined || sid === undefined) throw new Error("no_session");
+    return loadToolPayload(id, sid, input.entryId, input.callId);
+  }, []);
+
   /**
    * 取数**绑定作用域**（Task 0028 · P8）。
    *
@@ -1769,7 +1822,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     /*
      * 缓存优先（Task 0016 · B1）：命中就**先用**，再后台刷新。
      *
-     * 参考：LibreChat `data-provider/Messages/queries.ts:270-274`（命中即不重取）+
+     * 参考：LibreChat `client/src/data-provider/Messages/queries.ts:269-275`（命中即不重取）+
      * lobe-chat `transcript.ts:40-46`（流式期间 skipFetch，不用陈旧快照盖住内存行）。
      * 我们两样都做：命中 → 立刻用（0 往返），然后**仍然**后台取一次并覆盖（LibreChat 没有这一步，
      * 所以它的缓存永不到期；我们靠 TTL + 这次刷新兜住"别处改了"）。
@@ -1781,6 +1834,20 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       if (cached.meta !== undefined) setMeta(cached.meta as SessionMeta);
       followTail.current = true;
       setAtBottom(true);
+      /*
+       * 这份缓存是"当时正在跑"的快照 → **立刻**把生成态摆出来（Task 0044 · P2）。
+       *
+       * 为什么必须在这里而不是等 `await` 之后：那一段正是"画了缓存但还没拿到真相"的窗口，
+       * 用户看到的是静态内容 + 没有生成信号 —— 如果这一轮其实在跑，那就是**静默显示旧内容**
+       *（`frontend/code.md` 2.32 的反面）。等真相回来时下面那段会再校正一次，这不冲突。
+       */
+      if (cachedRunningOf(cached)) {
+        busyRef.current = true;
+        busySessionRef.current = sid;
+        setBusy(true);
+        setTurnStep(3);
+        lastEventAtRef.current = Date.now();
+      }
     }
     const loaded = await fetchSessionPayload(id, sid);
     if (!loaded.ok) {
@@ -1848,9 +1915,16 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       .catch(() => { /* 拉不到就当没有批注：不阻塞会话打开 */ });
     if (data.meta !== undefined) setMeta(data.meta);
     /*
-     * 写缓存：**正在跑的会话不写**（`cacheableOf`）。
-     * 理由：流式内容一旦进缓存，切回来看到的是"半句话"，`meta.running` 也是旧的。
-     * 参考 lobe-chat `transcript.ts:40-46` 的 skipFetch 同一条判据。
+     * 写缓存（Task 0044 · P2 改了规则）。
+     *
+     * 改之前：正在跑的会话**不写缓存，且把已有缓存删掉**（防止切回来看到"半句话"）。
+     * 代价实测：`01a22ab7`（4383 条 / 18.5MB，长期 running）每次切进去都重新下载整份载荷 ——
+     * 用户原话"这个对话我看每次都会有一个加载的过程"。
+     *
+     * 现在：**照写，`running` 已经在那份 meta 里**。切回来先画缓存，页面据
+     * `cachedRunningOf()` 给"正在生成"的信号，同时后台照常重取一次覆盖。
+     * 这样"可能看到几百毫秒前的内容"取代了"每次等整份载荷"——
+     * 前者用户知情（有生成中提示），后者是纯等待。
      */
     if (cacheableOf(data.meta)) {
       messageCache.current.set(id, sid, {
@@ -1859,9 +1933,6 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         ...(data.total !== undefined ? { total: data.total } : {}),
         ...(data.tailStart !== undefined ? { tailStart: data.tailStart } : {}),
       });
-    } else {
-      // 会话在跑：确保旧缓存不会留在这里被下一次误用
-      messageCache.current.invalidate(id, sid);
     }
     return data;
   }
@@ -1882,34 +1953,85 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     const cursor = olderCursorRef.current;
     if (cursor === undefined || loadingOlderRef.current) return;
     loadingOlderRef.current = true;
+    /** 请求发出时"最旧那条"的身份：结算时用它判"这一页到底加没加东西"。 */
+    const beforeOldest = messagesRef.current[0]?.id;
     try {
       /*
        * 同一条闸（Task 0028 · P2）：翻历史是"更明显的等待"（用户正盯着顶部），
        * 抓不住时限时它会与首屏一样永久转圈。409（游标失效）的语义保持不变。
        */
       const result = await withTimeout<Response>(
-        (signal) => fetch(`/api/agents/${id}/sessions/${sid}?before=${encodeURIComponent(cursor)}&deferThinking=1`, { signal }),
+        (signal) => fetch(`/api/agents/${id}/sessions/${sid}?before=${encodeURIComponent(cursor)}&deferThinking=1&deferToolPayload=1`, { signal }),
         SESSION_LOAD_TIMEOUT_MS,
         "session-older",
       );
-      if (!result.ok) { logger.warn("load", "加载更早失败（保留哨兵，可再试）", failureLogOf(result.failure)); return; }
+      if (!result.ok) {
+        logger.warn("load", "加载更早失败（保留哨兵，可再试）", failureLogOf(result.failure));
+        setPager((phase) => failRequest(phase, Date.now()));
+        return;
+      }
       const response = result.value;
-      if (response.status === 409) { await loadMessages(id, sid); return; }
+      if (response.status === 409) {
+        // 游标失效（压缩/分支切换）：重新拉最新一页，状态机归零（旧游标永远取不到东西）
+        setPager(resetPager());
+        await loadMessages(id, sid);
+        return;
+      }
       if (!response.ok) {
         logger.warn("load", "加载更早被拒绝", { status: response.status, label: "session-older" });
+        setPager((phase) => failRequest(phase, Date.now()));
         return;
       }
       const data = await response.json() as SessionPayload;
       if (current.current !== sid) return;              // 期间切走了：不要把别人的历史拼进来
       const older = data.messages ?? [];
-      if (older.length === 0) { setHasOlderMessages(false); return; }
-      setMessages((existing) => [...older, ...existing]);
+      if (older.length === 0) {
+        setHasOlderMessages(false);
+        setPager((phase) => settleRequest(phase, { before: beforeOldest, after: beforeOldest, hasOlder: false }));
+        return;
+      }
+      /*
+       * 按稳定 id 去重（Task 0042 · P1-b）。
+       *
+       * 为什么不能裸拼：服务端的 "不再重复补压缩标记" 是**新**行为 ——
+       * 而已经缓存的响应、正在飞的旧请求仍是重复的；且压缩后 `firstKeptEntryId`
+       * 可能落在窗口内，同一 entry 天然会出现在两页里。同一个 `id` 进数组两次 →
+       * `key={message.id}` 重复 → React reconciliation 变成未定义行为
+       * （实测滚到顶 8 次：1 张卡变 23 张，切到草稿态后 DOM 里还残留 4 张）。
+       * 参考 dsh `conversation-assembler.ts:223-231`：它也自己 `filter`，不靠上游保证。
+       */
+      setMessages((existing) => mergeOlderPage(older, existing));
       trail(`load-older:+${older.length}`);
       setHasOlderMessages(data.hasOlder === true);
       olderCursorRef.current = data.olderCursor;
-      // 前置了内容：让"渲染窗口"也一起长大（否则刚取回来的还是被窗口裁掉）
-      setVisibleCount((count) => count + older.length);
-    } catch { /* 网络失败：保留哨兵，用户上滑可再试（不静默改成"没有更早的"） */ }
+      /*
+       * 结算分页状态机（Task 0042 · P3-c）：
+       * "这一页有没有让最旧那条变" 是**唯一**能判出 stalled 的事实 ——
+       * 不判它的话，"后端说有更早但取不到"会滚一下发一次，永远转圈
+       * （opencode `history-machine.ts:40-46` 的 `exhausted.stalled`）。
+       *
+       * ⚠️ "新的最旧那条"必须取自**这一页的数据**（`older[0]`），不能读 `messagesRef.current[0]` ——
+       * 后者在 `setMessages` 之后仍是旧值（React 还没提交），于是 `after === before` 恒成立，
+       * 每次翻页都会被误判成 stalled，界面立刻写"这就是全部了"。
+       * 这个缺陷在开发实例上**实测抓到过**（滚到顶 1 次就 exhausted，而实际还有 600 多条）。
+       */
+      const afterOldest = older[0]?.id;
+      setPager((phase) => settleRequest(phase, { before: beforeOldest, after: afterOldest, hasOlder: data.hasOlder === true }));
+      /*
+       * ⚠️ 这里**刻意什么都不做**（Task 0042 · P3-a 的一个实测教训）。
+       *
+       * 曾经写成 `loadedRows += older.length` —— 那是把**消息条数**加到了**行数**上，
+       * 于是 `loadedRows` 虚高 3~3.5 倍（一行≈3.5 条消息），`growWindow` 又 clamp 到它，
+       * 预算便一路涨到接近全量 → 窗口失效（开发实例实测：滚到顶 1 次就渲染 112 条、
+       * `scrollHeight` 从 1.1 万涨到 4 万）。
+       *
+       * `loadedRows` 的**唯一事实源是渲染期的 `spans.length`**（每轮一行），
+       * 取回一页之后下一次渲染自然就变多了 —— 不需要在这里手算，也不该手算。
+       */
+    } catch {
+      /* 网络失败：保留哨兵，用户上滑可再试（不静默改成"没有更早的"） */
+      setPager((phase) => failRequest(phase, Date.now()));
+    }
     finally { loadingOlderRef.current = false; }
   }
 
@@ -1951,11 +2073,22 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     setRailTicks(Array.isArray(items) ? items : []);
     trail(`load-rail:${Array.isArray(items) ? items.length : 0}`);
     /*
-     * 长会话：刻度到手后触发后台补齐历史（见 `ensureFullHistory`）。
-     * 判据"刻度数 > 40"：装得下的会话不需要滚动，也就不需要补，
-     * 否则每次打开会话都多拉几页纯属浪费。
+     * **不**在后台把整个会话拉下来（Task 0042 自检修正，2026-12-01）。
+     *
+     * 原来这里会调 `ensureFullHistory`：为了"竖条滑块 ↔ 正文高度互逆"，
+     * 打开长会话后补到会话开头（上限 20 页）。P4 改读整条分支之后它的两个前提都变了：
+     *
+     * 1. **页数依据过期**：注释写"实测最长会话 2290 条 → 12 页"，那是**模型投影**时代的数。
+     *    按显示消息重量（`probe-page-count.mjs`，最大 12 个真实会话）：最坏 **23 页**（4648 条），
+     *    20 页封顶**已经补不到开头** —— 花掉流量，目标（互逆）依然不成立。
+     * 2. **代价变大**：整条分支的数据量是投影的数倍，实测打开 `01a1a583` 不滚动就下载
+     *    **10.03 MB / 21 次请求**（base 那一版是 0.48 MB / 1 次）。
+     *
+     * pi-desktop 的取舍与此一致（`useTranscriptScroll.ts:735-740`）：minimap 只描述
+     * **已挂载的行**，因为"a dash for a withheld row would jump nowhere"。
+     * 我们的刻度仍然覆盖整个会话（点它能按需补页），但**滑块/百分比的行程按"已加载段"算**，
+     * 不再假装它代表整段（那需要凭空估高未加载行的高度，试过三种补丁都不成立）。
      */
-    if ((items?.length ?? 0) > 40 && hasOlderRef.current) ensureFullHistoryRef.current(id, sid);
     } finally {
       if (railInFlight.current === key) railInFlight.current = undefined;
     }
@@ -2075,13 +2208,21 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       }
       return undefined;
     };
-    /** 放大渲染窗口直到覆盖目标；返回是否覆盖到了。 */
+    /**
+     * 把渲染窗口移到目标行（Task 0042 · P3-a）。
+     *
+     * 旧版是"把窗口撑大到覆盖目标"（`Math.max(count, len - index + PAGE)`）——
+     * 有上限后它必须改成"把窗口**移到**目标"，否则点一次竖条就把预算抬到全量。
+     * 目标行在倒数第 k 行 → 新预算 = k + 一个步进（保证目标落在窗口里，且留一屏上下文）。
+     */
     const expandWindow = (index: number): void => {
-      setVisibleCount((count) => Math.max(count, messagesRef.current.length - index + VISIBLE_PAGE_SIZE));
+      const total = loadedRowsRef.current;
+      const targetFromTail = Math.max(1, total - index);
+      setWindowState((current) => ({ ...current, windowSize: Math.max(WINDOW_MIN, targetFromTail + WINDOW_STEP) }));
     };
 
     const order = messagesRef.current.map((message) => message.id);
-    const verdict = railJumpOf(tickId, order, visibleStartRef.current);
+    const verdict = railJumpOf(tickId, order, windowStartRowRef.current);
     if (verdict.kind === "visible") {
       void scrollWhenReady();
       return;
@@ -2125,65 +2266,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     toast(railJumpFailureText("page_limit"), "error");
   }, [loadOlder, toast]);
 
-  /**
-   * 后台补齐**整个会话**的历史（Task 0020 · P7，2026-11-19）。
-   *
-   * ## 为什么必须补
-   *
-   * 导航条的滑块是**滚动条的 thumb**：它的行程代表**整个会话**。而首屏只下 200 条、更早的靠游标分页，
-   * 于是正文的 `scrollHeight` 只覆盖会话的一小截 —— 用户拖滑块 90px 就走完整个"已加载段"，
-   * 滑块却只移动了行程的 7%。**位置与拖动无法互逆，看起来就是"一拖就飞到底、滑块不怎么动"**。
-   *
-   * 我在交互层试过三种补丁（冻结 ratio、按已加载段折算、估算全会话高度），
-   * 它们都只能在"不互逆"和"滑块只在底下一小段动"之间二选一 —— 因为**矛盾在数据层，不在交互层**。
-   *
-   * 所以补在数据层：打开会话后后台把历史补到会话开头。这样"刻度总数 ↔ 正文总高"同源，
-   * 滑块的位置、高度、拖动三者天然自洽。
-   *
-   * ## 代价与边界
-   *
-   * - 只对**需要导航条的长会话**做（刻度数 > 一屏的两倍），短会话一次都不补；
-   * - 后台串行、不阻塞界面；切走会话即停（`current.current !== sid`）；
-   * - 最多补 `RAIL_JUMP_MAX_PAGES` 页（20 页 ≈ 4000 条，实测最长会话 2290 条 → 12 页）；
-   * - 失败即停（不重试），下一次打开会话再补。
+  /*
+   * 曾经有一个 `ensureFullHistory`（打开长会话后后台把历史补到会话开头）。
+   * 它已被删除，原因写在 `loadRailTicks` 里那段注释（页数依据过期 + 10 MB 代价 + 目标仍不成立）。
    */
-  const ensureFullHistory = useCallback(async (id: string, sid: string): Promise<void> => {
-    if (fullHistoryInFlight.current === `${id}/${sid}`) return;   // 已经在补了
-    trail("ensure-full-history");
-    fullHistoryInFlight.current = `${id}/${sid}`;
-    try {
-      let stalls = 0;
-      for (let page = 0; page < RAIL_JUMP_MAX_PAGES; page += 1) {
-        if (current.current !== sid) return;               // 切走了
-        if (!hasOlderRef.current) return;                  // 已经到会话开头
-        const before = messagesRef.current.length;
-        await loadOlder(id, sid);
-        // 等 React 提交（`loadOlder` 是 setMessages，ref 要下一帧才更新）
-        await new Promise<void>((resolve) => { requestAnimationFrame(() => requestAnimationFrame(() => { setTimeout(resolve, 0); })); });
-        if (messagesRef.current.length > before) { stalls = 0; continue; }
-        /*
-         * 这一页没长：可能是 `loadOlder` 被在飞守卫挡住（上一次还没完）而不是失败。
-         *
-         * 实测（2026-11-19）：只判两次就退出会**提前收工** —— 会话 560 条刻度、实际只补了 410 条消息，
-         * 剩下的 27% 刻度永远没有对应消息，于是"滚到最顶"时百分比只能到 27%（用户要 0%）。
-         * 现在：每次没长先等 250ms 再试，连续 3 次才认定真的到头/失败。
-         */
-        await new Promise<void>((resolve) => { setTimeout(resolve, 250); });
-        if (messagesRef.current.length > before) { stalls = 0; continue; }
-        stalls += 1;
-        if (stalls >= 3) return;
-      }
-    } finally {
-      fullHistoryInFlight.current = undefined;
-    }
-  }, [loadOlder]);
-
-  /** 补齐历史是否在飞（避免 `loadRailTicks` 每次成功都重复启动一轮）。 */
-  const fullHistoryInFlight = useRef<string | undefined>(undefined);
-
-  /** `ensureFullHistory` 的转发（`loadRailTicks` 定义在它之前，直接引用会形成依赖环）。 */
-  const ensureFullHistoryRef = useRef<(id: string, sid: string) => void>(() => {});
-  ensureFullHistoryRef.current = (id, sid) => { void ensureFullHistory(id, sid); };
 
   /** 只刷新头部 meta（模型/思考级别/是否在跑）：不重载消息，避免打断正在流的那一轮。 */
   async function refreshMeta(id: string, sid: string) {
@@ -2244,41 +2330,149 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 关键：加载前先记下"距底部距离"，`visibleCount` 变大、内容前置之后用它恢复——
    * 否则视口里的内容会整体下移（用户感觉"页面自己滚走了"）。
    */
+  /**
+   * 量出当前视口顶部那一行（Task 0042 · P3-b 的采采器）。
+   *
+   * 不读 React 状态、不触发渲染：只在需要“记住阅读位置”的那一刻被调一次。
+   */
+  const captureReadingAnchor = useCallback((): ReadingAnchor | undefined => {
+    const container = scrollRef.current;
+    if (container === null) return undefined;
+    const viewport = container.getBoundingClientRect();
+    const rows = [...container.querySelectorAll<HTMLElement>("[data-message-id]")].map((node) => {
+      const rect = node.getBoundingClientRect();
+      return { id: node.getAttribute("data-message-id") ?? undefined, top: rect.top, bottom: rect.bottom };
+    });
+    return pickAnchorRow(rows, viewport.top, viewport.bottom);
+  }, []);
+
+  /**
+   * 到顶时的**两阶段阶梯**（Task 0042 · P3-a）：先长窗口，盖住已加载量才取页。
+   *
+   * 旧实现两个都做（同时 `+50` 窗口 + 发取页请求），于是窗口涨得比内容快
+   * → `visibleCount 6737 > messages 1237`。pi-web `ChatWindow.tsx:676-698` 与
+   * pi-desktop `transcript-window.ts:32-36` 都是**互斥**分支。
+   *
+   * 触发源不止哨兵：内容不足一屏时列表不能滚，哨兵永远不回调 → 更早的历史不可达
+   * （lobe `useEarlierHistoryTrigger.ts:18-24`）。所以滚轮/键盘/触控手势都走这里。
+   */
+  const escalateEarlier = useCallback((gesture: boolean) => {
+    const container = scrollRef.current;
+    if (container === null) return;
+    if (railScrubbingRef.current) return;          // 竖条拖动中不加载（见 `railScrubbingRef`）
+    const now = Date.now();
+    const scrollTop = container.scrollHeight > container.clientHeight ? container.scrollTop : undefined;
+    if (!intendsEarlier({ scrollTop, gesture })) return;
+    /*
+     * 窗口的“已加载行数”取当前消息窗口的上界（行数 = `spans` 的长度，在渲染期算）。
+     * 这里用 ref 读最新值，避免把这个 effect 变成每条消息都重建。
+     */
+    const loadedRows = loadedRowsRef.current;
+    const action = escalateAtTop({ ...windowStateRef.current, loadedRows, initialCommit: false });
+    if (action === "none") return;
+    /*
+     * **`grow` 不受分页状态机管**（2026-12-01 自检修正 D2b）。
+     *
+     * 现场：130 轮的会话滚到顶、把 14 页全取完之后，`pager` 落成 `exhausted`
+     * （服务端确实没有更早的了），但**窗口还锁着 5 行没挂**（`hiddenAbove > 0`）——
+     * 于是哨兵还在、`escalateEarlier` 却被 `canRequest(exhausted) === false` 挡住，
+     * 那 5 行**永远挂不出来**。实测：DOM 里 user 行停在 125/130，而 `messages` 里是 130。
+     *
+     * 判据：`grow` 只是把已下载的行挂出来，**不需要网络**，与"还有没有更早的一页"无关；
+     * 只有 `load-older` 才该看分页状态。所以先处理 `grow`，再问 `canRequest`。
+     */
+    if (action === "grow") {
+      pendingAnchor.current = captureReadingAnchor();
+      setWindowState((current) => ({ ...current, windowSize: growWindow(current.windowSize, loadedRows), initialCommit: false }));
+      return;
+    }
+    if (!canRequest(pagerRef.current, now)) return;
+    // 先记阅读锤点：取页会把内容往前挪（上一行的 `grow` 分支里已经各自记过）
+    pendingAnchor.current = captureReadingAnchor();
+    /*
+     * action === "load-older"
+     *
+     * **先问能不能发，再置 loading**（Task 0042 自检修正）。
+     * 旧顺序是 `setPager(loading)` → `loadOlder()`，而后者在"没有游标"时直接 return，
+     * 于是哨兵永久停在「正在取更早的消息…」（`frontend/code.md` 2.33 的"没有出口的等待"）。
+     * 实测现场：40 轮 / hasOlder=false 的会话，滚到顶之后哨兵一直是 loading。
+     * 真的无页可取了 → 落一个**终止态**（"已经到最早一条了"），而不是空白或转圈。
+     */
+    const aid = agentIdRef.current;
+    const sid = current.current;
+    if (aid === undefined || sid === undefined) return;
+    if (!canLoadOlder({ hasOlder: hasOlderRef.current, cursor: olderCursorRef.current })) {
+      setPager((phase) => (phase.status === "idle" ? exhaustedNow() : phase));
+      return;
+    }
+    setPager((phase) => startRequest(phase, now));
+    void loadOlder(aid, sid);
+  }, [captureReadingAnchor]);
+
   useEffect(() => {
     const sentinel = loadEarlierRef.current;
     const container = scrollRef.current;
     if (sentinel === null || container === null) return;
     const observer = new IntersectionObserver((entries) => {
       if (entries[0]?.isIntersecting !== true) return;
-      // 拖动中不加载（见 `railScrubbingRef` 的注释）
-      if (railScrubbingRef.current) return;
-      pendingScrollAnchor.current = captureScrollDistance(container.scrollHeight, container.scrollTop);
-      /*
-       * 哨兵只在"客户端窗口已贴到已下载的边界"时才需要问后端（B3）：
-       *  - 先放大渲染窗口（本地零成本）；
-       *  - 窗口已经覆盖了全部已下载消息、而后端还有更早的 → 取下一页。
-       * 顺序很重要：先本地放大，避免每次滚到顶都发一个请求。
-       */
-      const reachedDownloadedEdge = visibleCount >= messages.length;
-      setVisibleCount((current) => nextVisibleCount(current));
-      if (reachedDownloadedEdge && hasOlderMessages && sessionId !== undefined && agent !== undefined) {
-        void loadOlder(agent.id, sessionId);
-      }
+      escalateEarlier(false);
     }, { root: container, threshold: 0 });
     observer.observe(sentinel);
     return () => observer.disconnect();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- loadOlder 用 ref 读游标，不进依赖（否则每次渲染重建 observer）
-  }, [visibleCount, messages.length, sessionId, hasOlderMessages, agent?.id]);
+  }, [escalateEarlier, windowState.windowSize, messages.length, sessionId, hasOlderMessages, agent?.id]);
 
-  /** 窗口变大后恢复滚动位置（前置内容不跑）。 */
-  useLayoutEffect(() => {
-    const saved = pendingScrollAnchor.current;
-    if (saved === undefined) return;
+  /**
+   * 意图触发（Task 0042 · P3-c）：滚轮向上 / 向上键 / 向下拖。
+   *
+   * 为什么必须有：`01a21597` 折叠态只有 577px 可滚，而整轮折成一张过程条的会话
+   * 可能**完全不能滚** —— 那时哨兵永远不进视口，更早的历史就永远取不到。
+   */
+  useEffect(() => {
     const container = scrollRef.current;
-    if (container === null) { pendingScrollAnchor.current = undefined; return; }
-    container.scrollTop = restoreScrollTop(container.scrollHeight, saved);
-    pendingScrollAnchor.current = undefined;
-  }, [visibleCount]);
+    if (container === null) return;
+    const onWheel = (event: WheelEvent) => { if (event.deltaY < 0) escalateEarlier(true); };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "ArrowUp" || event.key === "Home" || event.key === "PageUp") escalateEarlier(true);
+    };
+    let touchStartY: number | undefined;
+    const onTouchStart = (event: TouchEvent) => { touchStartY = event.touches[0]?.clientY; };
+    const onTouchMove = (event: TouchEvent) => {
+      const current = event.touches[0]?.clientY;
+      // 手指往下拖 = 内容往上走 = 想看更早的
+      if (touchStartY !== undefined && current !== undefined && current > touchStartY) escalateEarlier(true);
+    };
+    container.addEventListener("wheel", onWheel, { passive: true });
+    container.addEventListener("keydown", onKeyDown);
+    container.addEventListener("touchstart", onTouchStart, { passive: true });
+    container.addEventListener("touchmove", onTouchMove, { passive: true });
+    return () => {
+      container.removeEventListener("wheel", onWheel);
+      container.removeEventListener("keydown", onKeyDown);
+      container.removeEventListener("touchstart", onTouchStart);
+      container.removeEventListener("touchmove", onTouchMove);
+    };
+  }, [escalateEarlier]);
+
+  /**
+   * 窗口/页变化后恢复阅读位置（Task 0042 · P3-b）。
+   *
+   * 用 `useLayoutEffect`：必须在浏览器绘制前写完 `scrollTop`，否则用户会看到一帧错位。
+   * 锤点行已卸载（窗口回缩/切会话）→ 保持现状，**不瞎写 0**。
+   */
+  useLayoutEffect(() => {
+    const anchor = pendingAnchor.current;
+    if (anchor === undefined) return;
+    pendingAnchor.current = undefined;
+    const container = scrollRef.current;
+    if (container === null) return;
+    const viewportTop = container.getBoundingClientRect().top;
+    const rows = [...container.querySelectorAll<HTMLElement>("[data-message-id]")].map((node) => ({
+      id: node.getAttribute("data-message-id") ?? undefined,
+      top: node.getBoundingClientRect().top,
+    }));
+    const next = restoreAnchorScrollTop(anchor, rows, viewportTop, container.scrollTop);
+    if (next !== undefined) container.scrollTop = next;
+  }, [windowState.windowSize, messages.length]);
 
   /**
    * 运行耗时的本地心跳（任务 0005）：每秒让"在跑多久"重算一次。
@@ -2337,8 +2531,9 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    *  `current` / `sessionId` 由调用方设置——两者必须同步生效，异步结果据此判断“是否已切走”（C120）。 */
   function resetChatState() {
     setHistory(undefined);
-    setVisibleCount(VISIBLE_PAGE_SIZE);   // P4-S2：窗口按会话重置（见可见窗口状态的注释）
-    pendingScrollAnchor.current = undefined;
+    setWindowState(resetWindow());        // P3-a：窗口按会话重置（新会话不继承旧预算）
+    setPager(resetPager());               // P3-c：分页状态机归零（不继承上一个会话的 exhausted）
+    pendingAnchor.current = undefined;
     streamRef.current = createStreamState();
     setPhase("waiting");
     setRetry(undefined);
@@ -2357,7 +2552,18 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     setCommentRefs([]);                  // 评论引用来自旧会话的检视上下文，切走即清（Task 0019）
     commentRefsRef.current = [];
     setRailTicks([]);                    // 刻度按会话存（Task 0020）：切走即清，不让上一条会话的竖条留一帧
-    setPalette(undefined);               // 命令面板的可用性按旧会话算，残留会误导（Task 0019）
+    // 命令面板由 `views/Composer.tsx` 在 `draftKey` 变化时清（Task 0043 搬走；Task 0019 的教训不变）
+    /*
+     * 分页状态必须一起复位（Task 0042 · P1-c）。
+     *
+     * 漏了它的现场（实测）：从长会话点「在 lifeos 新建会话」→ 草稿态页面上仍挂着
+     * 「加载更早的消息…」哨兵，而 `olderCursorRef` 还指向**上一个会话**的游标 ——
+     * 点下去会把别人的历史拼进来（而且请求本身是错的：跨会话用游标）。
+     * 同理 `hasOlderMessages` 不复位，下一条新会话会被“这个会话还有更早”的旧结论污染。
+     */
+    setHasOlderMessages(false);
+    olderCursorRef.current = undefined;
+    loadingOlderRef.current = false;     // 在飞的翻页请求已与新会话无关（它的结果会被 `current.current` 守卫挡掉）
   }
 
   async function openSession(a: Agent, sid: string) {
@@ -3269,27 +3475,42 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
          * 缓存命中也播种：缓存里的 activity 可能与服务端不同步，但随后的 `fetched` 会覆盖它。
          */
         syncSlotsFromRows(found.id, groups);
-        // URL 指定了项目 = 用户明确要看这个项目：只在这个项目里找会话，不拿别的项目"记住的会话"顶上
-        // （2026-10-19 实测：?project=<空项目> 会被上次的 workspace 会话顶掉）
-        const wantGroup = wantProject === null ? undefined : groups.find((g) => g.project.id === wantProject);
+        /*
+         * 落点判定全部交给 `entryTargetOf`（Task 0042 · P1-d）：
+         * URL 的三键与"服务端此刻的项目/会话"可能对不上，旧实现在这里**静默替换**
+         * （实测 `?project=workspace&session=<属于lifeos>` 会打开 workspace 的最新会话并改写 URL）。
+         * 现在：会话说了算、不一致要说、不存在要说、草稿不是缺失 —— 四条都在纯函数里可穷举。
+         */
         const remembered = readLast(lastSessionKey(found.id));
-        const candidates = (wantGroup === undefined
-          ? [wantSession, remembered]
-          : [wantSession, ...wantGroup.sessions.map((session) => session.sessionId)]
-        ).filter((value): value is string => value !== null && value !== undefined);
-        const group = wantGroup
-          ?? groups.find((g) => g.sessions.some((session) => candidates.includes(session.sessionId)))
-          ?? groups.find((g) => g.project.isDefault) ?? groups[0];
-        setSelectedProjectId(group?.project.id);
-        // URL 给了项目、没给会话 = 草稿（点过“新建会话”的状态）：不打开任何会话（2026-10-29 决策）。
-        // 完全没有参数时仍走下面的“接着上次会话”，不改打开应用的习惯。
-        if (wantGroup !== undefined && wantSession === null) { setResolving(false); return; }
-        const target = candidates.find((sid) => group?.sessions.some((session) => session.sessionId === sid)) ?? pickLatest(group?.sessions ?? [])?.sessionId;
-        if (target !== undefined) await openSession(found, target);
+        const target = entryTargetOf({
+          wantProject: wantProject ?? undefined,
+          wantSession: wantSession ?? undefined,
+          groups,
+          remembered,
+        });
+        setSelectedProjectId(target.projectId);
+        // 草稿：不打开任何会话（2026-10-29 决策）；其余情形有 target.sessionId 才开
+        if (target.draft) {
+          if (target.notice !== undefined) setTailError(target.notice);
+          setResolving(false);
+          return;
+        }
+        if (target.sessionId !== undefined) await openSession(found, target.sessionId);
+        /*
+         * 事实不一致时明说 —— **必须在 `openSession` 之后**（2026-12-01 自检修正）。
+         *
+         * `openSession` 开头有 `setTailError(undefined)`（"切会话：旧会话的失败残留不带到新会话"），
+         * 先设后开 = 被那次清理立刻抹掉。实测：`?project=workspace&session=<属于lifeos>`
+         * 修前完全看不到提示（页面里没有"属于"三个字），而"打开的是点名那条"是对的 ——
+         * 也就是说**提示存在但被自己人擦掉了**，这种缺陷单测测不到（`entryTargetOf` 返回的
+         * notice 是对的），只有真机整条链路才暴露。
+         */
+        if (target.notice !== undefined) setTailError(target.notice);
       } finally {
         setResolving(false);          // 会话解析收尾：此后"没有会话"才能被当成草稿态（Task 0019）
         setGroupsReady(true);         // 同一条纪律：会话列不能因为一次异常永久停在骨架
         setAgentsReady(true);
+        setColdStart(false);          // 首屏恢复结束：此后所有等待都是"应用内导航"（P5：不立骨架）
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3482,13 +3703,13 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     if (sid === undefined) {
       if (selectedProjectId === undefined || submittingRef.current || busyRef.current) return;
       submittingRef.current = true;
-      setInput("");
+      clearInput();
       try {
         const created = await fetch(`/api/agents/${agent.id}/projects/${selectedProjectId}/sessions`, { method: "POST" });
         if (!created.ok) {
           const body = await created.json().catch(() => ({}) as { error?: { message?: string } });
           toast(body.error?.message ?? "新建会话失败", "error");
-          setInput(text);
+          fillInput(text);
           return;
         }
         sid = ((await created.json()) as { sessionId: string }).sessionId;
@@ -3498,7 +3719,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         void reloadGroups();
       } catch {
         toast("网络错误：新建会话失败", "error");
-        setInput(text);
+        fillInput(text);
         return;
       } finally {
         submittingRef.current = false;
@@ -3522,7 +3743,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         // 刚好空闲了：落到下方普通发送（不提示"改为新回合"——用户没做错任何事）
         busyRef.current = false; busySessionRef.current = undefined; setBusy(false);
       } else if (response?.ok === true) {
-        setInput("");
+        /*
+         * 清输入用 main 提取的 `clearInput()`（Task 0043 输入框独立化），
+         * 但**不**设 `busySessionRef` / **不**往 `messages` 塞这条 user 消息 ——
+         * 它还在队列里没发出去（E 阶段的语义，见下方 toast）。
+         */
+        clearInput();
         if (pending.length > 0) { setAttachments([]); attachmentsRef.current = { key: draftKey, images: [] }; }
         /*
          * 不往 messages 里塞这条 user 消息：它还没发出去（在队列里）。
@@ -3537,7 +3763,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     submittingRef.current = true;
     setTailError(undefined);             // 用户发起新动作：清掉上一次的失败残留（tailError 的唯一清理点之一）
     activeTurnIdRef.current = null;      // C119：新回合等 turn(running) 事件来认领 turnId
-    setInput("");                       // 事务开始：清该会话草稿（失败会回填）
+    clearInput();                       // 事务开始：清该会话草稿（失败会回填）
     setAttachments([]); attachmentsRef.current = { key: draftKey, images: [] };
     streamRef.current = createStreamState();
     setPhase("waiting");
@@ -3560,7 +3786,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       setTailError(message);
       toast(message, "error");           // 立刻可见，用户马上知道"没发出去"以及为什么
       setMessages((list) => list.slice(0, -1));   // 撤掉乐观插入的那条空 assistant，不伪造一条假回复
-      setInput(text);                   // 失败回填草稿
+      fillInput(text);                  // 失败回填草稿
       // 批注也要回填：否则"发送失败"等于把用户刚写的一批批注也弄丢了
       const snapshot = pendingAnnoRestore.current;
       if (snapshot !== undefined) { anno.restore(snapshot); pendingAnnoRestore.current = undefined; }
@@ -3589,13 +3815,15 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           // 参考项目不删（Pi Web 靠列表过滤 + 空闲回收）；我们没有空闲回收，留着就是一个看不见也删不掉的会话。
           await fetch(`/api/agents/${agent.id}/sessions/${sid}`, { method: "DELETE" }).catch(() => undefined);
           const backToDraft = selectedProjectId === undefined ? undefined : `${agent.id}/${selectedProjectId}`;
-          writeDraftFor(backToDraft, text);      // 文字挂回项目草稿键（退回草稿后 draftKey 换成它）
+          // 文字挂回项目草稿键（退回草稿后 draftKey 换成它）。
+          // 先落盘再切：`setSessionId(undefined)` 会让 Composer 的 `draftKey` 变化 → 它会去读新键，
+          // 所以**这一份必须写在切之前**，否则新键里还没有这段文字。
+          if (backToDraft !== undefined) writeDraft(backToDraft, text);
           // resetChatState 会清评论引用（Task 0019）：退回草稿态后用户还要重发，先抓快照再回填
           const refsSnapshot = commentRefsRef.current;
           resetChatState();
           setSessionId(undefined);
           current.current = undefined;
-          setInputState(text);
           setTurnStep(1);
           if (pending.length > 0) { setAttachments([...pending]); attachmentsRef.current = { key: draftKey, images: [...pending] }; }
           if (refsSnapshot.length > 0) { setCommentRefs(refsSnapshot); commentRefsRef.current = refsSnapshot; }
@@ -3668,14 +3896,15 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     const response = await fetch("/api/models-config").catch(() => undefined);
     if (response?.ok !== true) { toast("读取模型清单失败", "error"); return; }
     const data = await response.json() as { providers: Array<{ id: string; models: Array<{ id: string }> }> };
-    const items: PaletteItem[] = data.providers.flatMap((provider) => provider.models.map((model) => ({
+    const items: ComposerCommand[] = data.providers.flatMap((provider) => provider.models.map((model) => ({
       key: `${provider.id}/${model.id}`,
       label: `${provider.id} / ${model.id}`,
       hint: "切换本会话模型",
       run: () => { void applyModel(provider.id, model.id); },
     })));
-    setPalette(items.length === 0 ? undefined : { items, index: 0 });
-    if (items.length === 0) toast("模型清单是空的", "error");
+    if (items.length === 0) { toast("模型清单是空的", "error"); return; }
+    // 面板是 Composer 的状态：通过命令的返回值让它打开（`run` 返回数组 = 二级面板）。
+    openPaletteRef.current?.(items);
   }
 
   async function applyModel(provider: string, model: string) {
@@ -3716,11 +3945,25 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     if (project === undefined) { newSession(); return; }
     newSessionIn(project);
   }
-  const COMMANDS: PaletteItem[] = [
+  /*
+   * 命令清单：**App 算好 `disabled`**，交给 Composer 显示（Task 0043）。
+   *
+   * `run` 的两种形态：
+   * - 返回 `void` → 执行完关闭面板；
+   * - 返回数组 → 那是**二级面板的选项**（`/thinking` 选档位），由 Composer 打开。
+   * 这样 App 不需要碰 Composer 的 palette 状态。
+   */
+  const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+  const COMMANDS: ComposerCommand[] = [
     { key: "/compact", label: "/compact", hint: "压缩上下文（Pi 原生 compact）", disabled: draftMode, run: () => void compactNow() },
     { key: "/model", label: "/model", hint: "切换本会话模型", disabled: draftMode, run: () => void openModelPalette() },
-    { key: "/thinking", label: "/thinking", hint: "切换思考级别", disabled: draftMode, run: () => setPalette({ items: ["off", "minimal", "low", "medium", "high", "xhigh", "max"].map((level) => ({ key: level, label: level, hint: meta?.thinkingLevel === level ? "当前" : "思考级别", run: () => { void applyThinking(level); } })), index: 0 }) },
-    { key: "/name", label: "/name <名称>", hint: "重命名会话", disabled: draftMode, run: () => setInput("/name ") },
+    { key: "/thinking", label: "/thinking", hint: "切换思考级别", disabled: draftMode,
+      run: () => THINKING_LEVELS.map((level) => ({
+        key: level, label: level,
+        hint: meta?.thinkingLevel === level ? "当前" : "思考级别",
+        run: () => { void applyThinking(level); },
+      })) },
+    { key: "/name", label: "/name <名称>", hint: "重命名会话", disabled: draftMode, run: () => composerRef.current?.setText("/name ") },
     { key: "/new", label: "/new", hint: "新建会话", disabled: draftMode, run: () => void newSessionCommand() },
     { key: "/copy", label: "/copy", hint: "复制最后一条回复", disabled: draftMode, run: copyLastAssistant },
     { key: "/export", label: "/export", hint: "导出为 Markdown", disabled: draftMode, run: exportMarkdown },
@@ -3736,19 +3979,19 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     const [name, ...rest] = command.trim().split(/\s+/);
     const arg = rest.join(" ").trim();
     if (name === "/name" && arg !== "") {
-      if (agent === undefined || sessionId === undefined) { setInput(""); toast(commandOffNotice("/name"), "error"); return; }
+      if (agent === undefined || sessionId === undefined) { clearInput(); toast(commandOffNotice("/name"), "error"); return; }
       const response = await fetch(`/api/agents/${agent.id}/sessions/${sessionId}`, {
         method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: arg }),
       }).catch(() => undefined);
       toast(response?.ok === true ? "已重命名会话" : "重命名失败", response?.ok === true ? "success" : "error");
-      if (response?.ok === true) { setInput(""); void reloadGroups(); }
+      if (response?.ok === true) { clearInput(); void reloadGroups(); }
       return;
     }
     const hit = COMMANDS.find((item) => item.key === name);
     if (hit !== undefined) {
       // 手敲命令也要拦：否则 "/model" 会被当成一条消息发出去（草稿态没有会话可操作）
-      if (hit.disabled === true) { setInput(""); toast(commandOffNotice(hit.key), "error"); return; }
-      setInput(""); hit.run(); return;
+      if (hit.disabled === true) { clearInput(); toast(commandOffNotice(hit.key), "error"); return; }
+      clearInput(); hit.run(); return;
     }
     toast(`未知命令 ${name}（按 / 看列表）`, "error");
   }
@@ -3868,9 +4111,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   function send() {
-    const raw = input.trim();
+    // 只在**动作发生时**读一次（不进渲染、不进依赖表）：Composer 持有文字。
+    const raw = (composerRef.current?.getText() ?? "").trim();
     // 斜杠命令优先：有命令就走命令，不掺批注（命令是会话动作，不是对话内容）
-    if (raw.startsWith("/")) { void runSlash(raw); return; }
+    if (raw.startsWith("/")) { clearInput(); void runSlash(raw); return; }
 
     /**
      * 检视评论引用（A8/G3）：发送时**在这里**合成文本（同一条 `commentsToText`），
@@ -3943,7 +4187,9 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    */
   const headerTitle = headerTitleOf({ sessionId, displayTitle: sessionTitle, resolving });
   /** 聊天区表面（Task 0019）：纯函数判定，页面只按结论画。 */
+  const surfaceMode = coldStart ? "cold" as const : "navigate" as const;
   const chatSurface = chatSurfaceOf({
+    mode: surfaceMode,
     resolving, sessionId, selectedProjectId, messagesLoading, messageCount: messages.length,
     ...(loadFailure !== undefined ? { loadFailure } : {}),
     // 项目级空态的文案要区分"有 11 条对话"与"一条都没有"（P1-S2）：计数就来自列表数据本身
@@ -4224,8 +4470,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 页面不写条件组合——写在这就只剩"按结论画"，不会再有人加出"骨架 + 真实行同框"那种组合。
    */
   const sessionRowCount = groups.reduce((sum, group) => sum + group.sessions.length, 0);
-  const agentSurface = listSurfaceOf({ ready: agentsReady, count: agents.length });
-  const sessionSurface = listSurfaceOf({ ready: groupsReady, count: groups.length });
+  const agentSurface = listSurfaceOf({ ready: agentsReady, count: agents.length, mode: surfaceMode });
+  const sessionSurface = listSurfaceOf({ ready: groupsReady, count: groups.length, mode: surfaceMode });
   const leftColumns = (
     <>
       {!folded.nav && (
@@ -4964,6 +5210,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 * 且 messages 为空就画「发一条消息开始对话」—— 前者在刷新首帧必然出现（sessionId 尚未播种），
                 * 后者在每条会话打开时闪一次（消息还在路上）。两处都是把"没到"当成"没有"。
                 */}
+              {/*
+                * `blank`（Task 0042 · P5）：应用内导航中且没有内容 → **什么都不画**。
+                * 不画骨架（把"点了"变成"卡了"），也不写任何结论（「先选择项目」「发一条消息开始对话」
+                * 都会在 200ms 后被推翻 —— 规范 2.32「未就绪不写结论」）。
+                */}
               {chatSurface === "loading" && <MessageSkeleton rows={4} />}
               {chatSurface === "error" && loadFailure !== undefined && (
                 /*
@@ -5004,21 +5255,46 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 // 实测本会话每轮 assistant 消息数中位 6、最多 198：按消息折会碎成上百块，必须按轮分。
                 const spans = groupIntoSpans(messages);
                 /*
-                 * 渲染窗口（P4-S2）：只渲染最近几**轮**。
+                 * 每条消息属于哪一**行**（= 轮的起点消息下标）。
                  *
-                 * 为什么按轮切而不是按消息条切：本轮折叠以轮为单位（`groupIntoSpans`），
-                 * 按条切会把一轮劈成两半 —— 过程条与它的最终正文分离，用户看到"半轮"。
-                 * `visibleStartOf` 会从 naive 下标**往前取整到轮起点**，多渲染一点但不会劈开。
+                 * 为什么必须是 O(n)：旧写法对每条消息遍历全部 `spans`，是 O(n²) ——
+                 * 实测 8000 条消息 44.45ms、3000 条 6.36ms（每次渲染都跑）。
+                 * 基准：`repo/bench-turnstart.mjs` 的现成数据（Task 0042 建的）。
+                 * 线性版 8000 条 0.18ms，且结果与旧版逐项相等（有单测锁）。
                  */
-                const turnStartOf = messages.map((_, index) => {
+                const turnStartOf = (() => {
+                  const out = new Array<number>(messages.length);
                   for (const span of spans) {
-                    if (span.userIndex === index || span.replyIndexes.includes(index)) return Math.max(0, span.userIndex);
+                    const start = Math.max(0, span.userIndex);
+                    if (span.userIndex >= 0) out[span.userIndex] = start;
+                    for (const reply of span.replyIndexes) out[reply] = start;
                   }
-                  return index;
+                  for (let i = 0; i < out.length; i += 1) if (out[i] === undefined) out[i] = i;
+                  return out;
+                })();
+                /*
+                 * 行级窗口（Task 0042 · P3-a）：行 = 轮（`spans`），不是消息条数。
+                 * 实测单轮 312 条的会话里，消息级窗口整体失效（`turnStartOf` 塔缩成一个值）。
+                 */
+                const loadedRows = spans.length;
+                loadedRowsRef.current = loadedRows;
+                const slice = reduceWindow({
+                  windowSize: windowState.windowSize,
+                  loadedRows,
+                  initialCommit: windowState.initialCommit,
                 });
-                const windowStart = visibleStartOf(messages.length, visibleCount, turnStartOf);
+                const windowStart = { startRow: slice.startRow, hasMore: slice.bounded };
+                /*
+                 * 窗口起点的**消息下标**：行起点 = `spans[startRow].userIndex`（隐式轮取 -1 → 归 0）。
+                 * 渲染循环按消息下标剪裁，所以要在这里把"行"翻译成"消息"一次
+                 * （规范 2.39：两套坐标只能有一处换算）。
+                 */
+                const startSpan = spans[slice.startRow];
+                const startMessageIndex = slice.startRow === 0
+                  ? 0
+                  : Math.max(0, startSpan === undefined ? messages.length : Math.max(0, startSpan.userIndex));
                 // 供 `jumpToTick` 读最新值（上面那条 ref 的注释）：渲染期同步，不进依赖表
-                visibleStartRef.current = windowStart.startIndex;
+                windowStartRowRef.current = windowStart.startRow;
                 // 反查：任意一条消息（包括没有 user 的孤儿段）→ 它属于哪一轮
                 const spanByIndex = new Map<number, (typeof spans)[number]>();
                 for (const span of spans) {
@@ -5089,7 +5365,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                   if (cardBlock !== undefined) {
                     return <CompactionCard key={message.id ?? `card-${index}`} block={cardBlock} />;
                   }
-                  if (index < windowStart.startIndex) return null;   // P4-S2：窗口外不渲染
+                  /*
+                   * 行级窗口（Task 0042 · P3-a）：`index` 是**消息下标**，窗口按**行**（轮）切。
+                   * 用 `turnStartOf` 把消息下标翻译成行起点，再与 `startRow` 比 ——
+                   * 两套坐标在这里做一次显式换算，不在别处再算一遍（规范 2.39 唯一事实源）。
+                   */
+                  if (turnStartOf[index] !== undefined && turnStartOf[index] < startMessageIndex) return null;
                   if (folded.has(index)) return null;
                   // 动作挂在"被重发的那条用户消息"上（不是助手的错误提示）；不另起一行
                   const plan = resend?.index === index ? resend : undefined;
@@ -5279,6 +5560,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                     <MessageView key={message.id ?? index} role={message.role} blocks={renderBlocks} messageId={message.id} busy={message.streaming === true}
                       {...(renderOrigins !== undefined ? { blockOrigins: renderOrigins } : {})}
                       loadThinking={loadThinkingOf}
+                      loadToolPayload={loadToolPayloadOf}
                       annotationsOfBlock={annotationsOfBlockOf(message.id)}
                       annotationActions={annoActions}
                       draftRequest={draftRequest !== null && draftRequest.messageId === message.id ? draftRequest : null}
@@ -5306,9 +5588,17 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                  */
                 if (!windowStart.hasMore && !hasOlderMessages) return rendered;
                 return [
+                  /*
+                   * 顶部哨兵（Task 0042 · P3-c）：三种结局各有各的说法，不再一律写"加载更早的消息…"。
+                   *
+                   * 以前它是一句恒定的"加载中"，于是"到最早了""失败了""正在取"三种状态长得一模一样，
+                   * 用户看到的是永久转圈（`specs/code/frontend/code.md` 2.33 要防的正是这个）。
+                   * 文案由 `pagerText()` 给（纯函数，单测穷举过四种结局）。
+                   */
                   <div key="load-earlier" ref={loadEarlierRef} data-testid="load-earlier"
+                    data-pager-status={pager.status}
                     className="flex items-center justify-center rounded-control bg-sunken py-2 text-micro text-ink-500">
-                    加载更早的消息…
+                    {pagerText(pager) ?? "加载更早的消息…"}
                   </div>,
                   ...rendered,
                 ];
@@ -5392,7 +5682,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 {...(meta?.payload !== undefined ? { payload: { estimated: meta.payload.effective ?? meta.payload.estimated, limit: meta.payload.limit } } : {})}
                 {...(runFacts.lastTurn[sessionId ?? ""] !== undefined ? { turnId: runFacts.lastTurn[sessionId ?? ""]!.turnId } : {})}
                 {...(sessionTurn !== undefined ? { turn: sessionTurn } : {})}
-                onAttachImage={() => fileInputRef.current?.click()} />
+                /*
+                 * 选图的 `<input type=file>` 只有**一个**，在 Composer 里（Task 0043 搬入）。
+                 * 这里原来指 App 自己的 `fileInputRef`，搬走后就悬空了 —— 按钮点了没反应
+                 * （实测：SessionBar 有「添加图片」、页面只有一个 file input、那个 input 不归它）。
+                 */
+                onAttachImage={() => composerRef.current?.pickFiles()} />
             </div>
             {/* 模型 A：单容器 composer（chat.md §3.5）；palette 与未来横幅都属于这个对象。 */}
             {/* 失败残留（Task 0014 · S11）：发送被拒/网络错误时留在这里，不被随后的重新拉取冲掉。
@@ -5421,200 +5716,42 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 onDone={(message) => toast(message, "success")}
               />
             )}
-            <div data-testid="composer"
-              onDragOver={(event) => { if (event.dataTransfer.types.includes("Files")) { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; } }}
-              onDrop={(event) => {
-                const files = Array.from(event.dataTransfer.files);
-                if (files.length === 0) return;
-                event.preventDefault();
-                void collectImages(files);
+            {/*
+              输入框（Task 0043）：草稿文本与斜杠面板在 `views/Composer.tsx` 里自管，
+              **按键只重渲染这棵子树**（改前每键重渲染整棵 App：实测长会话 15.8ms/键 = 95% 帧预算）。
+              App 侧只通过 `composerRef` 的命令式方法改文字。
+            */}
+            <Composer
+              ref={composerRef}
+              draftKey={draftKey}
+              commands={COMMANDS}
+              history={inputHistory}
+              historyScope={historyScope}
+              onSend={() => void send()}
+              onStop={() => void stop()}
+              onAbort={() => void stop()}
+              onCommandDisabled={(key) => toast(commandOffNotice(key), "error")}
+              onPickImages={(files) => void collectImages(files)}
+              attachments={attachments}
+              onRemoveAttachment={(id) => {
+                const next = removeImage(pendingImages(), id);
+                setAttachments(next);
+                attachmentsRef.current = { key: draftKey, images: next };
               }}
-              className="relative flex flex-col rounded-panel bg-surface ring-1 ring-line focus-within:ring-accent">
-              {palette !== undefined && (
-                <div aria-label="斜杠命令" className="max-h-56 overflow-y-auto overflow-hidden rounded-t-panel border-b border-line bg-sunken p-1">
-                  {/* 草稿态：一句说明放在面板顶部，下面各行只留命令名（不逐行重复“发送后可用”） */}
-                  {draftMode && (
-                    <p className="mb-1 flex items-center gap-1.5 border-b border-line px-2 pb-1.5 pt-1 text-micro text-ink-700">
-                      <AppIcon name="info" size={12} className="shrink-0 text-ink-500" aria-hidden="true" />
-                      发送第一条消息后，命令才可用
-                    </p>
-                  )}
-                  {palette.items.map((item, index) => {
-                    const off = item.disabled === true;
-                    return (
-                      <ClickableRow key={item.key} disabled={off}
-                        onMouseEnter={() => { if (!off) setPalette({ ...palette, index }); }}
-                        onClick={() => { setPalette(undefined); item.run(); }}
-                        className={`gap-2 px-2 py-1.5 text-meta disabled:cursor-not-allowed ${
-                          off ? "text-ink-500" : index === palette.index ? "bg-hover text-ink-900" : "text-ink-700"
-                        }`}>
-                        <span className="shrink-0 font-mono">{item.label}</span>
-                        {item.hint !== undefined && (
-                          <span className={`ml-auto min-w-0 truncate text-micro ${off ? "text-ink-500/70" : "text-ink-500"}`}>{item.hint}</span>
-                        )}
-                      </ClickableRow>
-                    );
-                  })}
-                </div>
-              )}
-              {/* 检视评论引用 chip（A8/G3）：一条一个，可单独移除；发送时才合成文本 */}
-              {commentRefs.length > 0 && (
-                <div data-testid="composer-comment-refs" className="flex flex-wrap items-center gap-1.5 border-b border-line px-3 py-1.5">
-                  {commentRefs.map((ref) => (
-                    <span key={ref.id} data-comment-ref={ref.id}
-                      className="group/ref relative flex max-w-full items-center gap-1 rounded-inner bg-anno-query-soft px-1.5 py-0.5 text-micro text-anno-query ring-1 ring-anno-query-soft">
-                      <span className="shrink-0 font-mono" data-comment-ref-label>{commentRefLabel(ref)}</span>
-                      <span className="min-w-0 truncate text-ink-700" data-comment-ref-preview>{commentRefPreview(ref)}</span>
-                      <IconButton label={`移除评论引用 ${commentRefLabel(ref)}`} size="sm"
-                        onClick={() => setCommentRefs((prev) => removeCommentRef(prev, ref.id))}
-                        data-comment-ref-remove className="text-anno-query hover:text-danger">
-                        <AppIcon name="x" size={10} />
-                      </IconButton>
-                    </span>
-                  ))}
-                  <span className="pb-0.5 text-micro text-ink-500">{commentRefs.length} 条评论引用（发送时一并带上）</span>
-                </div>
-              )}
-              {/* 附件托盘：只有有图时出现，所以无图的基线不变 */}
-              {attachments.length > 0 && (
-                <div data-testid="composer-attachments" className="flex flex-wrap items-end gap-2 border-b border-line px-3 py-2">
-                  {attachments.map((image) => (
-                    <div key={image.id} className="relative">
-                      <ImageTrigger src={`data:${image.mimeType};base64,${image.data}`} alt="待发送的图片" testId="attachment-thumb-trigger">
-                        <img src={`data:${image.mimeType};base64,${image.data}`} alt="" data-shot-mask="attachment-thumb"
-                          className="h-14 w-14 rounded object-cover ring-1 ring-line" />
-                      </ImageTrigger>
-                      <button type="button" aria-label="移除图片"
-                        onClick={() => { const next = removeImage(pendingImages(), image.id); setAttachments(next); attachmentsRef.current = { key: draftKey, images: next }; }}
-                        className="absolute -right-1 -top-1 rounded-full bg-ink-900 p-0.5 text-surface ring-1 ring-line">
-                        <AppIcon name="x" size={10} />
-                      </button>
-                    </div>
-                  ))}
-                  <span className="pb-1 text-micro text-ink-500">{attachmentSummary(attachments)}</span>
-                </div>
-              )}
-              <input ref={fileInputRef} type="file" hidden multiple
-                accept={IMAGE_MIME_TYPES.join(",")}
-                onChange={(event) => {
-                  const files = Array.from(event.target.files ?? []);
-                  event.target.value = "";           // 允许连续选同一张图
-                  void collectImages(files);
-                }} />
-              {/* 输入行：textarea 与发送/停止钮在同一 flex 行（items-end），末行对齐、互相占位 */}
-              {/* 间距收口（Task 0009 · P2-2）：demo 实测四层叠加（8+16 / 8+8+8）比参考厚一倍，收成单层语义。
-              命中区与功能不动：发送/停止 44 触达、附件、palette、历史键程全部保持。 */}
-              <div className="flex items-end gap-1.5 py-1.5 pl-2 pr-1.5">
-                <textarea ref={inputRef} value={input} rows={1} aria-label="输入消息"
-                  placeholder={isMobile ? "输入消息" : "输入消息 · Enter 发送 · Esc 打断 · / 命令"}
-                onChange={(event) => {
-                  const next = event.target.value;
-                  // 用户一打字就退出历史浏览（Pi TUI 里每个编辑动作都调 exitHistoryBrowsing）。
-                  // 只认 textarea 的 change（只有用户输入会触发它，程序 setInput 不会），
-                  // 不用"文字是否等于历史某条"去猜（规范 2.1：禁止靠值比较猜语义）。
-                  historyCursorRef.current = NO_HISTORY_CURSOR;
-                  setInput(next);
-                  if (next.startsWith("/") && !next.includes(" ") && !next.includes("\n")) {
-                    const items = COMMANDS.filter((item) => item.key.startsWith(next.trim()));
-                    setPalette(items.length === 0 ? undefined : { items, index: 0 });
-                  } else if (palette !== undefined && !next.startsWith("/")) {
-                    setPalette(undefined);
-                  }
-                }}
-                onPaste={(event) => {
-                  const files = Array.from(event.clipboardData?.files ?? []).filter((file) => file.type.startsWith("image/"));
-                  if (files.length === 0) return;   // 纯文本粘贴走默认行为
-                  event.preventDefault();
-                  void collectImages(files);
-                }}
-                onKeyDown={(event) => {
-                  // 调色板打开时：↑/↓ 选择、Enter 执行、Esc 关闭
-                  if (palette !== undefined) {
-                    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-                      event.preventDefault();
-                      const delta = event.key === "ArrowDown" ? 1 : -1;
-                      const total = palette.items.length;
-                      let next = palette.index;
-                      // 跳过置灰项：焦点不会停在“按了也没反应”的条目上
-                      for (let step = 1; step <= total; step += 1) {
-                        const candidate = (palette.index + delta * step + total * total) % total;
-                        if (palette.items[candidate]?.disabled !== true) { next = candidate; break; }
-                      }
-                      setPalette({ ...palette, index: next });
-                      return;
-                    }
-                    if (event.key === "Enter") {
-                      event.preventDefault();
-                      const item = palette.items[palette.index];
-                      setPalette(undefined);
-                      if (item?.disabled === true) { toast(commandOffNotice(item.key), "error"); return; }
-                      item?.run();
-                      return;
-                    }
-                    if (event.key === "Escape") { event.preventDefault(); setPalette(undefined); return; }
-                  }
-                  // 输入历史：↑/↓ 浏览**本会话**发过的消息（chat.md §3.5）——Task 0012。
-                  // 规则全在纯函数里（frontend/src/input-history.ts，逐条契约见 test/input-history.test.mjs）：
-                  //   · 历史从当前会话消息派生，切会话即换（不再有"整页一份、切换忘了清"的问题）；
-                  //   · ↑ = 更旧、↓ = 更新，方向与"最近一条在前"的数组同向（Pi TUI editor.ts:456-486）；
-                  //   · 已在浏览时输入框非空也继续走（`input === ""` 只是**进入**浏览的条件，
-                  //     老实现把它当成每一次按键的前提，于是第一下之后再也按不动）。
-                  if (event.key === "ArrowUp" || event.key === "ArrowDown") {
-                    const step = historyNavigate({
-                      cursor: historyCursorRef.current,
-                      scope: historyScope,
-                      history: inputHistory,
-                      direction: event.key === "ArrowUp" ? "older" : "newer",
-                      inputEmpty: input === "",
-                    });
-                    if (step !== undefined) {
-                      event.preventDefault();
-                      historyCursorRef.current = step.cursor;
-                      setInput(step.text);
-                      return;
-                    }
-                  }
-                  if (event.key !== "Enter" || event.shiftKey) return;
-                  const native = event.nativeEvent;
-                  // 组字中（输入法正在选词）不发送：把 Enter 让给输入法去确认候选词
-                  const composing = composingRef.current || native.isComposing || native.keyCode === 229;
-                  // 组字刚结束的 100ms 内也不发送：某些浏览器会把"确认候选词的那次 Enter"再冒泡一次
-                  const recentlyComposed = Date.now() - lastCompositionEndRef.current < 100;
-                  if (composing || recentlyComposed) {
-                    if (recentlyComposed) event.preventDefault();
-                    return;
-                  }
-                  event.preventDefault();
-                  void send();
-                }}
-                onCompositionStart={() => { composingRef.current = true; }}
-                onClick={(event) => correctCaret(event.currentTarget)}
-                onCompositionEnd={() => { composingRef.current = false; lastCompositionEndRef.current = Date.now(); }}
-                className="composer-autogrow w-full min-w-0 flex-1 resize-none bg-transparent pl-2 pr-1 pt-2 pb-2 text-content leading-relaxed text-ink-900 placeholder:text-ink-500" />
-                {/* 发送/停止钮与 textarea 同行对齐（ChatGPT 同型），不占独立区域 */}
-                  <div className="flex items-end justify-end gap-2 pb-0 pl-2 pr-2">
-                  {/* 图片入口：手机一直在 composer 内；桌面上在 SessionBar 里（用户 2026-11-05 要求并进那条）。
-                      但**空会话时 SessionBar 整条不渲染**（2026-11-09 审核：空白条 + 孤立图标看着像坏了），
-                      这时入口回落到 composer 内 —— 功能一个都不能少，位置随状态走。 */}
-                  {(isMobile || sessionTotals.turns === 0) && (
-                    <IconButton label="添加图片" onClick={() => fileInputRef.current?.click()}
-                      data-testid="attach-image" className="shrink-0">
-                      <AppIcon name="photo" size={16} />
-                    </IconButton>
-                  )}
-                  {busy ? (
-                    <ComposerButton label="停止（Esc）" onClick={() => void stop()}>
-                      <IconPlayerStopIcon />
-                    </ComposerButton>
-                  ) : (
-                    <ComposerButton label="发送" disabled={(input.trim() === "" && !hasSendableAnnotation(anno.annotations) && commentRefs.length === 0) || selectedProjectId === undefined}
-                      onClick={() => void send()}>
-                      <IconArrowUpIcon />
-                    </ComposerButton>
-                  )}
-                </div>
-              </div>
-            </div>
+              commentRefs={commentRefs}
+              onRemoveCommentRef={(id) => setCommentRefs((prev) => removeCommentRef(prev, id))}
+              busy={busy}
+              isMobile={isMobile}
+              showAttachButton={isMobile || sessionTotals.turns === 0}
+              draftMode={draftMode}
+              /* 发送钮可用性：**有没有文字只有 Composer 知道**，所以只告诉它"文字之外"的条件
+                 （待发批注 / 评论引用 / 有没有选中项目）。让 App 每键读一次文字才能算这个布尔，
+                 那就把 state 又提回根了。 */
+              canSendWithoutText={hasSendableAnnotation(anno.annotations) || commentRefs.length > 0}
+              projectSelected={selectedProjectId !== undefined}
+              placeholder={isMobile ? "输入消息" : "输入消息 · Enter 发送 · Esc 打断 · / 命令"}
+              onComposingChange={(composing) => { composingRef.current = composing; }}
+            />
           </div>
         </footer>
       </div>
@@ -5882,23 +6019,6 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   );
 }
 
-/** 停止按钮图标（方框；与发送箭头同尺寸规范） */
-function IconPlayerStopIcon() {
-  return (
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <rect x="6" y="6" width="12" height="12" rx="1.5" />
-    </svg>
-  );
-}
-
-/** 发送按钮图标（向上箭头；与 IconUser 等一起走 Tabler 尺寸规范 16/18） */
-function IconArrowUpIcon() {
-  return (
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M12 19V5" /><path d="m5 12 7-7 7 7" />
-    </svg>
-  );
-}
 import { logger } from "./api/logger";
 import { emptyRunFacts, isRunning, markViewed, applyQueueSnapshot, applyRunEvent, applyRunningFacts, applySnapshotFacts, rememberMeta, settleStopped, startedAtOf } from "./api/run-facts";
 import type { QueueItem } from "./api/run-facts";
@@ -5919,6 +6039,6 @@ import { LAYER_CLASS, SCRIM_CLASS, surfaceStyle } from "./design/surface";
 import { AppIcon } from "./design/icons";
 import { applyThemePack, loadActivePackId, loadThemePacks } from "./design/theme-package.ts";
 import { ListSkeleton, MessageSkeleton } from "./design/skeleton";
-import { cacheableOf, createMessageCache } from "./message-cache";
+import { cacheableOf, cachedRunningOf, createMessageCache } from "./message-cache";
 import { installFreezeWatch, refreshSnapshot, trail } from "./api/freeze-watch";
 import { updateSnapshot } from "./api/freeze-snapshot";

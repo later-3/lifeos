@@ -2,7 +2,7 @@
  * 压缩摘要必须出现在会话消息里（Task 0016 · P7-S9）。
  *
  * 用户 2026-11-17 实测：「怎么感觉 session 被截断了呢？Session 历史消息看不到了」。
- * 根因：`messagesOf()` 读的是 Pi 的**模型上下文投影**，压缩之后 `firstKeptEntryId` 之前的
+ * 根因：`displayMessagesOf()` 读的是 Pi 的**模型上下文投影**，压缩之后 `firstKeptEntryId` 之前的
  * 条目不再出现在投影里，而投影里的 `compactionSummary` 消息此前**没有分支处理** → 被静默丢弃。
  * 于是磁盘上 22 条提问，界面上只剩 1 条，且没有任何提示。
  *
@@ -17,7 +17,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { messagesOf } from "../src/agent-host.ts";
+import { displayMessagesOf } from "../src/agent-host.ts";
 
 const msg = (id, role, content, prevId = null, extra = {}) => ({
   type: "message", id, parentId: prevId, timestamp: "2026-01-01T00:00:01.000Z",
@@ -52,7 +52,7 @@ test("T9-1 有压缩 → 消息里出现一条 compaction 块，摘要正文一�
     msg("u2", "user", [{ type: "text", text: "压缩之后的提问" }], "c1"),
     msg("a2", "assistant", [{ type: "text", text: "压缩之后的回复" }], "u2", { stopReason: "end" }),
   ]);
-  const out = messagesOf(stateOf(file, dir));
+  const out = displayMessagesOf(stateOf(file, dir));
   const cards = out.filter((m) => (m.blocks ?? []).some((b) => b.type === "compaction"));
   assert.equal(cards.length, 1, `应当恰好 1 条压缩卡，实际 ${cards.length}（消息总数 ${out.length}）`);
   const block = cards[0].blocks.find((b) => b.type === "compaction");
@@ -60,7 +60,13 @@ test("T9-1 有压缩 → 消息里出现一条 compaction 块，摘要正文一�
   assert.equal(block.tokensBefore, 984407, "压缩前 token 数原样透出");
 });
 
-test("T9-2 压缩卡排在保留段之前（读起来就是「从这里开始压缩的」）", async () => {
+test("T9-2 压缩卡排在 firstKeptEntryId 那条**之前**（读起来就是「从这里往前被压缩了」）", async () => {
+  /*
+   * Task 0042 · P4 改了契约：旧断言是"卡片是第一条"——那只是因为读的是**模型投影**，
+   * 而投影里被压缩的条目已经不在，卡片自然成了第一条。换成整条分支之后（ADR 0030），
+   * 卡片的位置必须跟着 `firstKeptEntryId` 走，否则会读成"整个会话开头都被压缩了"（假的）。
+   * pi-desktop 同义：`throughMessageId` 的注释 "the row renders right after it"。
+   */
   const { dir, file } = await makeSession([
     msg("u1", "user", [{ type: "text", text: "很早的提问" }]),
     msg("a1", "assistant", [{ type: "text", text: "保留段第一条" }], "u1", { stopReason: "end" }),
@@ -70,10 +76,12 @@ test("T9-2 压缩卡排在保留段之前（读起来就是「从这里开始压
     },
     msg("u2", "user", [{ type: "text", text: "之后的提问" }], "c1"),
   ]);
-  const out = messagesOf(stateOf(file, dir));
-  const cardIndex = out.findIndex((m) => (m.blocks ?? []).some((b) => b.type === "compaction"));
+  const out = displayMessagesOf(stateOf(file, dir));
+  const ids = out.map((m) => m.id);
+  const cardIndex = ids.indexOf("c1");
   assert.ok(cardIndex >= 0, "压缩卡必须存在");
-  assert.equal(cardIndex, 0, `压缩卡应是第一条（pi 把 compaction 放在投影第一位），实际下标 ${cardIndex}`);
+  assert.equal(cardIndex, ids.indexOf("a1") - 1, `卡片必须紧挨在 firstKeptEntryId 之前，实际 ${ids.join(",")}`);
+  assert.equal(ids[0], "u1", "被压缩的提问仍在：不再是「投影第一条就是卡片」那种形态");
 });
 
 test("T9-3 没有压缩的会话 → 不出现 compaction 块（不误报）", async () => {
@@ -81,7 +89,7 @@ test("T9-3 没有压缩的会话 → 不出现 compaction 块（不误报）", a
     msg("u1", "user", [{ type: "text", text: "提问" }]),
     msg("a1", "assistant", [{ type: "text", text: "回复" }], "u1", { stopReason: "end" }),
   ]);
-  const out = messagesOf(stateOf(file, dir));
+  const out = displayMessagesOf(stateOf(file, dir));
   const cards = out.filter((m) => (m.blocks ?? []).some((b) => b.type === "compaction"));
   assert.equal(cards.length, 0, "没有 compaction 条目就不该有压缩卡");
   assert.equal(out.length, 2, "两条消息原样返回");
@@ -93,7 +101,7 @@ test("T9-3 没有压缩的会话 → 不出现 compaction 块（不误报）", a
  * → 280 条消息的会话里卡片必然在窗口外 → 用户看到的仍是"历史从中间开始"。
  * 实测修复前：`?tail=200` → 压缩卡 **0 条**；修复后 1 条（且仍是队首）。
  *
- * 这条断言直接测 `messagesOf()` + 裁剪逻辑的组合结果，不启服务：
+ * 这条断言直接测 `displayMessagesOf()` + 裁剪逻辑的组合结果，不启服务：
  * 判据是"窗口外有压缩标记时，它必须补回队首"。
  */
 test("T9-4 压缩标记在窗口之外时也要回到队首（?tail 不能把它裁掉）", async () => {
@@ -107,7 +115,7 @@ test("T9-4 压缩标记在窗口之外时也要回到队首（?tail 不能把它
     msg("u2", "user", [{ type: "text", text: "之后的提问" }], "c1"),
     msg("a2", "assistant", [{ type: "text", text: "之后的回复" }], "u2", { stopReason: "end" }),
   ]);
-  const all = messagesOf(stateOf(file, dir));
+  const all = displayMessagesOf(stateOf(file, dir));
   // 复刻 server.ts 的裁剪：只留最后 1 条 + 把窗口外的 compaction 标记补回队首
   const tail = 1;
   const sliceStart = Math.max(0, all.length - tail);
@@ -137,7 +145,7 @@ test("T11-1 游标分页：before 取游标之前的一页，hasOlder 正确收�
     entries.push(msg(`a${i}`, "assistant", [{ type: "text", text: `答 ${i}` }], `u${i}`, { stopReason: "end" }));
   }
   const { dir, file } = await makeSession(entries);
-  const all = messagesOf(stateOf(file, dir));
+  const all = displayMessagesOf(stateOf(file, dir));
   assert.equal(all.length, 12);
 
   // 第 1 页：最后 4 条

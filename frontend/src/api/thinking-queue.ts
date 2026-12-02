@@ -25,30 +25,19 @@
  * - **必须** 纯逻辑可单测：不碰 DOM、不碰 React（`specs/code/frontend/code.md` 2.13）。
  */
 
-/** 同时在飞的 thinking 请求上限。3 = 一半的连接额度。 */
+/** 同时在飞的 thinking 请求上限。3 = 一半的连接额度（与工具正文的额度**各自独立**）。 */
+import { createFetchQueue } from "./fetch-queue.ts";
+
 export const THINKING_LIMIT = 3;
 
 type Waiter = { run: () => void };
 
-let running = 0;
-const waiters: Waiter[] = [];
-const inflight = new Map<string, Promise<string>>();
-
-/** 排队：拿到槽位才真正发请求。 */
-function acquire(): Promise<void> {
-  if (running < THINKING_LIMIT) {
-    running += 1;
-    return Promise.resolve();
-  }
-  return new Promise<void>((resolve) => { waiters.push({ run: resolve }); });
-}
-
-/** 释放槽位；有排队就交给下一个（`running` 不变，等于把槽位直接转交）。 */
-function release(): void {
-  const next = waiters.shift();
-  if (next !== undefined) { next.run(); return; }
-  running = Math.max(0, running - 1);
-}
+/*
+ * 实现搬进 `fetch-queue.ts`（Task 0044 · P1）：工具正文按需取要守同一套规则，
+ * 而"复制一份队列"必然漂（一边改了上限/去重语义，另一边忘改）。
+ * 这里只保留 thinking 自己的**额度与 key 前缀**，行为与抽出前完全一致。
+ */
+const queue = createFetchQueue(THINKING_LIMIT);
 
 /**
  * 通过闸门执行一次取数。
@@ -56,24 +45,10 @@ function release(): void {
  * `key` 相同的调用共享同一个 Promise（去重）；`task` 只在**拿到槽位后**才被执行。
  */
 export function withThinkingSlot(key: string, task: () => Promise<string>): Promise<string> {
-  const existing = inflight.get(key);
-  if (existing !== undefined) return existing;
-  const promise = (async () => {
-    await acquire();
-    try {
-      return await task();
-    } finally {
-      release();
-      inflight.delete(key);
-    }
-  })();
-  inflight.set(key, promise);
-  // 调用方各自 catch；这里再挂一次空 catch 只为避免"所有调用方都放弃"时的 unhandledRejection
-  void promise.catch(() => undefined);
-  return promise;
+  return queue.run(key, task);
 }
 
 /** 诊断与测试用：当前在飞数量与排队数量。 */
 export function thinkingQueueState(): { running: number; queued: number } {
-  return { running, queued: waiters.length };
+  return queue.state();
 }

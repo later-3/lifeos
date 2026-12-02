@@ -10,7 +10,7 @@
  *
  * | 参考 | 做法 | 我们借什么 / 不借什么 |
  * |---|---|---|
- * | LibreChat `data-provider/Messages/queries.ts:270-274` | `refetchOnMount/OnWindowFocus/OnReconnect` 全 false → 命中缓存就不取 | **借**：命中即先用。<br>**不借**：它没有过期概念（文件级缓存永不到期，只靠 `getStableMessages` 兜竞态） |
+ * | LibreChat `client/src/data-provider/Messages/queries.ts:269-275` | `refetchOnMount/OnWindowFocus/OnReconnect` 全 false → 命中缓存就不取 | **借**：命中即先用。<br>**不借**：它没有过期概念（文件级缓存永不到期，只靠 `getStableMessages` 兜竞态） |
  * | lobe-chat `store/chat/slices/message/actions/transcript.ts:40-46` | 流式期间 `skipFetch`（"a focus refetch doesn't clobber them with a stale DB snapshot"） | **借**：正在跑的会话不写缓存、不用缓存 |
  * | pi-web `hooks/useAgentSession.ts:219` | `cache: "no-store"`，不做任何客户端缓存 | **不借**：它靠 `deferThinking/deferMedia` 把载荷压小，但每次切会话仍要一次往返 |
  * | lobe-chat `libs/replica/prePaint.ts:3-12` | 先渲染缓存再校验，上限 50 ms | **借**思路，**不借** IndexedDB（只有"刷新页面"受益，成本是内存版的数倍；LibreChat 也没持久化） |
@@ -38,8 +38,20 @@ import type { Message } from "./views/Message";
  */
 export type CachedMeta = { running?: boolean } & Record<string, unknown>;
 
-/** 缓存条目的存活上限。60 s 是"用户切走再切回"的典型窗口（读别的会话、翻列表）。 */
-export const MESSAGE_CACHE_TTL_MS = 60_000;
+/**
+ * 缓存条目的存活上限（Task 0042 · P5：60s → 600s）。
+ *
+ * 为什么可以拉长：`loadMessages` 本来就是"先画缓存，再**后台**重取并覆盖"（Task 0016 · B1），
+ * 所以 TTL 只决定"要不要立刻画"，不决定"内容是否正确"—— 画旧内容之后 200ms 内就被真相覆盖。
+ * 丢内容的防线是"**先画缓存、再后台刷新**"（`loadMessages` 的既有行为）：画出来的旧内容
+ * 会在一次往返内被真相覆盖。正在跑的会话**也进缓存**，但带 `running` 标记，
+ * 页面据此给"正在生成"的信号（Task 0044 · P2 改了这条：全不缓存让长跑会话每次都等整份载荷）。
+ *
+ * 60s 的代价实测：切 Agent → 切回（先看别的助手、再回来）很容易超过 1 分钟，
+ * 命中率低 = 每次回来都要先等一次往返，而这正是用户说的"还是有那种加载的感觉"。
+ * 600s 对应"同一个工作段落内的来回切换"；超过 10 分钟基本是换了任务，重取是应该的。
+ */
+export const MESSAGE_CACHE_TTL_MS = 600_000;
 
 /** 最多缓存多少个会话。8 个 = 手机抽屉一屏可见的行数，再多也记不住。 */
 export const MESSAGE_CACHE_MAX = 8;
@@ -121,10 +133,34 @@ export function createMessageCache(options?: { ttlMs?: number; max?: number }): 
 }
 
 /**
- * 这条会话的数据能不能进缓存（规则 2：正在跑的不进）。
+ * 这条会话的数据能不能进缓存（Task 0044 · P2 改了这条规则）。
  *
- * 单独一个纯函数：判据只有一处，调用点不必各自想清楚"running 到底该不该缓存"。
+ * ## 改之前（0016 起）：正在跑的**完全不进**缓存，而且会把已有缓存删掉
+ *
+ * 初衷是对的：流式内容进缓存，切回来会看到"半句话"，`meta.running` 也是旧的。
+ * 但代价在 Task 0044 实测暴露：`01a22ab7` 这种长时间 running 的会话（4383 条 / 18.5MB），
+ * **每次切进去都走最慢路径** —— 重新下载整份载荷（改前 530KB）+ 解析 + 渲染。
+ * 用户原话："这个对话我看每次都会有一个加载的过程。"
+ *
+ * ## 改之后：**进，但打标记**
+ *
+ * 缓存里记 `running: true`，切回时先画出来，同时：
+ *  - 界面**必须**给"正在生成"的信号（不能静默显示旧内容 —— `frontend/code.md` 2.32 的同源要求）；
+ *  - 后台立刻重取一次（`loadMessages` 本来就是"先画缓存、再后台刷新"）。
+ *
+ * 参考 lobe-chat `packages/tool-view-model/src/project.ts:88` 对 `contentLength` 的处理：
+ * **用显式字段表达"这份内容是什么状态"，而不是把状态藏起来**。
+ *
+ * ## 仍然不进缓存的一种
+ *
+ * 没有 meta 的（`undefined`）：那说明这次响应连"跑没跑"都不知道，
+ * 拿它当缓存只会让下一次进入显示一份来路不明的旧内容。宁可重取。
  */
 export function cacheableOf(meta: CachedMeta | undefined): boolean {
-  return meta?.running !== true;
+  return meta !== undefined;
+}
+
+/** 这份缓存是不是"当时正在跑"的快照（页面据此给生成中信号）。 */
+export function cachedRunningOf(cached: { meta?: CachedMeta } | undefined): boolean {
+  return cached?.meta?.running === true;
 }

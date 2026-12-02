@@ -24,7 +24,7 @@
 // **同源**：都走 `messagesOf()`（唯一投影），分页语义与 `GET …/sessions/:sid?tail=` 一致
 // （`server.ts:609-621`）。差别只在这里多一个 `query` 与 `chars`。
 // 不新写读盘逻辑 —— 一旦有两套读法，两边迟早给出不同结果（`api.md` 2.7）。
-import { findSessionFile, getSession, messagesOf, sessionExists } from "./agent-host.ts";
+import { findSessionFile, getSession, displayMessagesOf, sessionExists } from "./agent-host.ts";
 import { stat } from "node:fs/promises";
 import { isSafeSegment } from "./room.ts";
 import { log } from "./logging.ts";
@@ -65,7 +65,7 @@ export async function readPeerSession(input: {
     return { ok: false, code: "session_not_found", message: `会话文件读不到：${agentId}/${sessionId}` };
   }
 
-  const all = messagesOf(state);
+  const all = displayMessagesOf(state);
   const query = input.query?.trim() ?? "";
   if (query !== "") {
     // 整条会话里搜（不只看最后 N 条）：找词的人要的是"哪一条提到了它"。

@@ -203,7 +203,7 @@ test("T42 重启（重新从文件打开会话）后 speaker 不变", async () =
   const { server, base, agentId, sid, state, home } = await setup();
   try {
     stubPrompt(state);
-    const { appendTurnOrigin, messagesOf } = await import("../src/agent-host.ts");
+    const { appendTurnOrigin, displayMessagesOf } = await import("../src/agent-host.ts");
     const mgr = state.session.sessionManager;
     appendTurnOrigin(mgr, { kind: "agent", agentId: "coder", name: "Coder", via: "lifeos_ask" });
     mgr.appendMessage({ role: "user", content: [{ type: "text", text: "落盘的身份" }], timestamp: Date.now() });
@@ -214,7 +214,7 @@ test("T42 重启（重新从文件打开会话）后 speaker 不变", async () =
     fresh.resetSessionsForTests?.();
     const reopened = await fresh.getSession(agentId, sid, home);
     assert.ok(reopened !== undefined, "会话应能从文件重新打开");
-    const users = messagesOf(reopened).filter((m) => m.role === "user");
+    const users = displayMessagesOf(reopened).filter((m) => m.role === "user");
     assert.equal(users.length, 1);
     assert.equal(users[0].speaker?.kind, "agent", "身份是落盘事实，重启后仍然正确");
     assert.equal(users[0].speaker?.agentId, "coder");
