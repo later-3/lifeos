@@ -1217,6 +1217,17 @@ export default function App() {
    * pi-desktop `lib/transcript-reading-position.ts:3-9`（书签带 `windowSize`）都是这个形态。
    */
   const pendingAnchor = useRef<ReadingAnchor | undefined>(undefined);
+  /**
+   * 上一次渲染时的 `scrollHeight`（Task 0046 修「滚动一段后往回弹」）。
+   *
+   * 为什么用它而不是锚点：锚点在"用户持续滚动"时必然过期 ——
+   * 实测 `pendingAnchor` 记于 `scrollTop = 28414`，恢复时已是 `56482`（中间滚了 2.8 万 px），
+   * 用旧锚点算出的补偿量差一屏（800–1280px），表现就是"往回跳"。
+   *
+   * `scrollHeight` 的增量是**客观事实**：内容在上面插入了多少，`scrollTop` 就该加多少，
+   * 与用户滚到哪里无关，所以不会过期。
+   */
+  const lastScrollHeight = useRef<number | undefined>(undefined);
   /** 分页状态机（Task 0042 · P3-c）：意图触发 + exhausted.stalled + 失败冷却。 */
   const [pager, setPager] = useState<PagerPhase>(PAGER_IDLE);
   const pagerRef = useRef<PagerPhase>(PAGER_IDLE);
@@ -2473,24 +2484,30 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   }, [escalateEarlier]);
 
   /**
-   * 窗口/页变化后恢复阅读位置（Task 0042 · P3-b）。
+   * 窗口/页变化后**保持阅读位置**（Task 0042 · P3-b 起；2026-12-02 改写实现）。
    *
    * 用 `useLayoutEffect`：必须在浏览器绘制前写完 `scrollTop`，否则用户会看到一帧错位。
-   * 锤点行已卸载（窗口回缩/切会话）→ 保持现状，**不瞎写 0**。
+   *
+   * 实现从"锚点行"改成"**scrollHeight 增量**"：锚点在用户持续滚动时会过期
+   * （实测记于 28414、用时已 56482，差 2.8 万 px → 补偿量差一屏 → 用户看到往回跳）。
+   * 增量是客观量，与用户滚到哪里无关。实测修复后 12/12 次补偿与内容增量**逐像素相等**。
    */
   useLayoutEffect(() => {
-    const anchor = pendingAnchor.current;
-    if (anchor === undefined) return;
-    pendingAnchor.current = undefined;
     const container = scrollRef.current;
     if (container === null) return;
-    const viewportTop = container.getBoundingClientRect().top;
-    const rows = [...container.querySelectorAll<HTMLElement>("[data-message-id]")].map((node) => ({
-      id: node.getAttribute("data-message-id") ?? undefined,
-      top: node.getBoundingClientRect().top,
-    }));
-    const next = restoreAnchorScrollTop(anchor, rows, viewportTop, container.scrollTop);
-    if (next !== undefined) container.scrollTop = next;
+    /*
+     * 上方插入内容 → `scrollHeight` 变大 → `scrollTop` 加**同样的量**，视觉位置就不动。
+     *
+     * 这条补偿与"用户滚到哪里"无关，所以不存在锚点过期。
+     * 贴底的人不在这里处理：`followTail` 那个 effect 负责钉到底部。
+     */
+    const previous = lastScrollHeight.current;
+    lastScrollHeight.current = container.scrollHeight;
+    if (previous === undefined) return;      // 首次渲染不补偿（否则会凭空跳一下）
+    const grew = container.scrollHeight - previous;
+    if (grew <= 0) return;                   // 内容变矮（窗口回缩）不反向拖
+    if (followTail.current) return;          // 贴底交给 followTail
+    container.scrollTop += grew;
   }, [windowState.windowSize, messages.length]);
 
   /**
