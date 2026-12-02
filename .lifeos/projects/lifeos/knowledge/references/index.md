@@ -91,10 +91,10 @@
 | **surfsense** | 方法论 | `main` | `1ae927a` | 2026-07-08 | 只读源码（浅克隆） | https://github.com/MODSetter/SurfSense | — |
 | **tabler-icons** | 前端·文档素材 | — | — | — | **未拉取**（2026-12-02 代理失效，clone 失败；需要时 `git clone --depth 1 https://github.com/tabler/tabler-icons` 后补本行） | https://github.com/tabler/tabler-icons | 我们用 @tabler/icons-react（npm），源码仓只在查图标源时需要 |
 | **tailwind-typography** | 前端·文档素材 | `main` | `e3714a3` | 2026-06-08 | 只读源码（浅克隆） | https://github.com/tailwindlabs/tailwindcss-typography | — |
-| **twenty** | 前端·后端架构·测试 | `main` | `d539d31` | 2026-11-07 | 只读源码（浅克隆） | https://github.com/twentyhq/twenty | 工作区被改过：`AGENTS.md` 有 typechange（T）。引用前先 `git status`。 |
+| **twenty** | 前端·后端架构·测试 | `main` | `d539d31` | 2026-11-07 | 只读源码（浅克隆） | https://github.com/twentyhq/twenty | — |
 | **vikunja** | 前端·后端架构 | `main` | `ff9bf7d` | 2026-11-19 | 只读源码（浅克隆） | https://github.com/go-vikunja/vikunja | — |
 | **vscode** | 前端 | `main` | `1745a4a` | 2026-11-07 | 只读源码（浅克隆） | https://github.com/microsoft/vscode | — |
-| **workflow-examples** | 方法论 | `main` | `96a2b53` | 2026-06-09 | 只读源码 | https://github.com/vercel/workflow-examples | 工作区有 128 个 tracked 文件被改（M）。引用前先确认这些改动是谁的。 |
+| **workflow-examples** | 方法论 | `main` | `96a2b53` | 2026-06-09 | 只读源码 | https://github.com/vercel/workflow-examples | — |
 | **zeroclaw** | 方法论 | `master` | `42fa197` | 2026-07-12 | 只读源码（浅克隆） | https://github.com/zeroclaw-labs/zeroclaw | — |
 | **zulip** | 后端架构 | `main` | `3e9bc1e` | 2026-10-27 | 只读源码（浅克隆） | https://github.com/zulip/zulip | — |
 
