@@ -23,7 +23,7 @@
 ### 2.3 声明式创建一律幂等 create-or-return
 
 - 规则：以稳定键（name/path/id）重复调用返回已有实体，不造第二个；不能复用的情况报错误 code，错误信息可行动。
-- 依据：agent 工具真实重试事故（见 `src/agents.ts` createAgent 注释）；kubectl apply 语义（`knowledge/reference-baseline.md` 场景行）。
+- 依据：agent 工具真实重试事故（见 `src/agents.ts` createAgent 注释）；kubectl apply 语义（`knowledge/references/baseline.md` 场景行）。
 
 ### 2.4 写文件 tmp+rename 原子；目录 0700、文件 0600；不覆盖已有
 

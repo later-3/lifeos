@@ -8,4 +8,4 @@
 
 ## 主题索引
 
-- `reference-projects.md`：**参考项目在哪、看哪个 commit、拿来干什么**（所有 Agent 共用的唯一索引；`~/Code/reference/` 是唯一根，例外项在文末写明原因）。要参考任何项目，先读它。
+- `reference-projects.md`：**参考项目跨项目总账**（已改组：不再手工维护；各项目的事实源在各自的 `knowledge/references/index.md`，lifeos 的在 `projects/lifeos/knowledge/references/`；唯一参考根 `~/.lifeos/reference/`）。

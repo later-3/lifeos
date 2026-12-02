@@ -89,7 +89,7 @@
 
 ## 7. 参考
 
-参考行以 [`reference-baseline.md`](../../knowledge/reference-baseline.md) 为准；本规范采用：
+参考行以 [`reference-baseline.md`](../../knowledge/references/baseline.md) 为准；本规范采用：
 
 - **LobeHub**：移动设置/详情页的 back 语义、直接进入回根；
 - **LibreChat**：scrim、焦点交还、底部安全区、手势阈值；

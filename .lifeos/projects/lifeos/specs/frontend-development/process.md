@@ -3,7 +3,7 @@
 > 角色：开发规范　类型：流程　状态：现状（2026-10-21）
 >
 > 前端 = 用户能看到的页面、布局、交互、响应式和视觉。任何前端改动都按本文走。
-> 本文只写**怎么执行**；具体做成什么样，在 [`.lifeos/projects/lifeos/specs/frontend-development/frontend-spec.md`](./frontend-spec.md)、页面文档和 [`reference-baseline.md`](../../knowledge/reference-baseline.md)。
+> 本文只写**怎么执行**；具体做成什么样，在 [`.lifeos/projects/lifeos/specs/frontend-development/frontend-spec.md`](./frontend-spec.md)、页面文档和 [`references/baseline.md`](../../knowledge/references/baseline.md)。
 
 ## 0. 先记住两件事
 
@@ -82,7 +82,7 @@
 - **闭源只做补充**：官方文档、实机截图/录屏，标“观察”，不假装抠了源码；
 - 闭源抠取成本过高时，**换一个优秀的开源同类**，不强上；
 - 参考的是**页面交互、信息层级、视觉语言**，不是业务功能、品牌色或产品玩法；
-- 每个场景的参考行只写进 [`reference-baseline.md`](../../knowledge/reference-baseline.md)，不另建参考清单。
+- 每个场景的参考行只写进 [`references/baseline.md`](../../knowledge/references/baseline.md)，不另建参考清单。
 
 #### 参考原则：先解释，再借
 
@@ -107,7 +107,7 @@
 - 参考项目的“采用/不采用”**顺着当前页面的功能、数据类型、用户任务和设备场景走**，不是把某产品规定成永远的样板。
 - 页面功能或数据模型变化（例如新增附件、排队语义改变、从桌面扩展到手机、从单实体变多实体）时，**必须回到 Step 1 重新做覆盖评估，再回 Step 2 重看参考**，不能沿用旧倾向。
 - “这次不采用”只是当前场景的结论；原因是数据/内容不匹配时，要把**匹配条件**一起记下来，下次场景变了可以重新匹配。
-- 每个任务的详细拆解写在任务自己的 `02-references.md`（或等价任务文档）；任务完成后，把可复用的“为什么/好处/适用/倾向/复核触发”回填到 `reference-baseline.md` 对应场景行，**不另建第三份参考清单**。
+- 每个任务的详细拆解写在任务自己的 `02-references.md`（或等价任务文档）；任务完成后，把可复用的“为什么/好处/适用/倾向/复核触发”回填到 `knowledge/references/baseline.md` 对应场景行，**不另建第三份参考清单**。
 
 拆解卡最小格式：
 
@@ -137,7 +137,7 @@ Life OS 当前情况：
 
 每个缺口至少产出三样：
 
-1. **参考矩阵 + 参考行**：先写“为什么/好处/适用条件/我们的情况/倾向”，再落到 `reference-baseline.md` 的“借什么 / 不借什么”；
+1. **参考矩阵 + 参考行**：先写“为什么/好处/适用条件/我们的情况/倾向”，再落到 `knowledge/references/baseline.md` 的“借什么 / 不借什么”；
 2. **规范 diff**：改 `frontend-spec`、页面文档或新增主题规范；只写能执行、能验收的规则；
 3. **验收断言**：测试或人工走查怎么证明这条规则成立。
 
@@ -190,7 +190,7 @@ Pi TUI 的 `↓ Jump to latest message` / 回到底部已作为手机与桌面�
 | 产物 | 落点 |
 |---|---|
 | 规范覆盖表 | 任务 `task.md` 或当前页面文档；不新建登记表 |
-| 参考行 | `.lifeos/projects/lifeos/knowledge/reference-baseline.md` |
+| 参考行 | `.lifeos/projects/lifeos/knowledge/references/baseline.md`（副本登记进同目录 `index.md`） |
 | 跨页面规则 | `.lifeos/projects/lifeos/specs/frontend-development/frontend-spec.md` 或按主题拆出的 `.lifeos/projects/lifeos/knowledge/design/<topic>.md` |
 | 页面差异 | `.lifeos/projects/lifeos/knowledge/design/<page>.md` |
 | 验收断言 | `frontend/test/*` 或页面文档的“设计验收” |
@@ -207,7 +207,7 @@ Pi TUI 的 `↓ Jump to latest message` / 回到底部已作为手机与桌面�
 - 更新前先看 `git status`，不覆盖本地改动；不自动 pull 脏工作区；
 - 开源参考优先；闭源产品只保留截图/录屏/官方文档。
 
-具体场景"借什么/不借什么"写入 `reference-baseline.md`，不在这里复制第二份清单。
+具体场景"借什么/不借什么"写入 `knowledge/references/baseline.md`，不在这里复制第二份清单。
 
 ## 4. Agent 模拟验收
 

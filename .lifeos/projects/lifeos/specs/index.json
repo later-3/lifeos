@@ -30,6 +30,11 @@
       "path": "development-harness/development-harness.md"
     },
     {
+      "id": "reference",
+      "path": "reference/reference.md",
+      "title": "参考体系规范（设计/开发/测试/检视怎么对着参考做）"
+    },
+    {
       "id": "frontend-development",
       "path": "frontend-development/process.md"
     },
