@@ -3,7 +3,7 @@
  *
  * 这一组锁的是**三条硬规则**（`message-cache.ts` 头注里写的）：
  *  ① 键带 agentId —— 同一个 sessionId 在两个 Agent 下是不同的事实；
- *  ② 正在跑的会话不进缓存 —— 否则切回来看到"半句话"；
+ *  ② 跑着的会话**也**进缓存，但带 `running` 标记（Task 0044 · P2 改：全不缓存让长跑会话每次等整份载荷）；
  *  ③ 过期时间 + 上限淘汰 —— 不能无限增长，也不能永久陈旧。
  *
  * 为什么这些规则要测：它们不会报错，只会静默给出错的内容
@@ -67,10 +67,23 @@ test("patchMeta 对过期条目无效（不会把已过期的复活）", () => {
   assert.equal(cache.get("a", "s", 1_000), undefined);
 });
 
-test("cacheableOf：正在跑的会话不进缓存（否则切回来是半句话）", () => {
-  assert.equal(cacheableOf({ running: true }), false);
+/*
+ * Task 0044 · P2 **改掉了这条规则**，所以断言跟着改（不是删）。
+ *
+ * 旧规则（0016 起）：正在跑的不进缓存，防止切回来看到"半句话"。
+ * 实测代价：`01a22ab7`（4383 条 / 18.5MB，长期 running）**每次切进去都重新下载整份载荷** ——
+ * 用户原话"这个对话我看每次都会有一个加载的过程"。
+ *
+ * 新规则：照写缓存，`running` 留在 meta 里；页面据 `cachedRunningOf()` 给生成中信号，
+ * 后台照常重取覆盖。**"可能看到几百毫秒前的内容"取代了"每次等整份载荷"**。
+ * 新增的可读性由 `test/message-cache-running.test.mjs` 7 条锁住。
+ */
+test("cacheableOf：跑着的会话也进缓存（Task 0044 · P2 改了这条）", () => {
+  assert.equal(cacheableOf({ running: true }), true, "跑着的不再拒绝 —— 否则长跑会话每次切进都等整份载荷");
   assert.equal(cacheableOf({ running: false }), true);
-  assert.equal(cacheableOf(undefined), true, "没有 meta 时按可缓存处理（老数据/边界）");
+  assert.equal(cacheableOf({}), true);
+  /* 没有 meta 仍然不进：连"跑没跑"都不知道的响应，拿它当缓存只会显示来路不明的旧内容 */
+  assert.equal(cacheableOf(undefined), false, "没有 meta 时不缓存（旧断言在这里是 true，P2 改了）");
 });
 
 test("clear 清空全部（切 Agent 整体失效用）", () => {

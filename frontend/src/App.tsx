@@ -82,6 +82,7 @@ import { originsOf, type ThinkingOrigin } from "./api/thinking-origin";
 import { fetchJsonWithTimeout, failureLogOf, failureTextOf, withTimeout, type LoadFailure, type LoadResult } from "./api/fetch-timeout";
 import { createEventChannel } from "./api/event-channel";
 import { withThinkingSlot } from "./api/thinking-queue";
+import { loadToolPayload } from "./api/tool-payload";
 import { applyCompactionEvent, compactionLabelOf, IDLE_COMPACTION, reasonTextOf, type CompactionState } from "./api/compaction-state";
 import { TurnInspector } from "./views/SessionHistory";
 import { PeerPanel, type PeerTarget } from "./views/PeerPanel";
@@ -1720,7 +1721,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
      * 展开时走 `loadThinking()`（见下方）取回那一段。
      */
     return await fetchJsonWithTimeout<SessionPayload>(
-      `/api/agents/${id}/sessions/${sid}?tail=${LOAD_TAIL_COUNT}&deferThinking=1`,
+      `/api/agents/${id}/sessions/${sid}?tail=${LOAD_TAIL_COUNT}&deferThinking=1&deferToolPayload=1`,
       SESSION_LOAD_TIMEOUT_MS,
       "session",
     );
@@ -1731,6 +1732,22 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 作用域显式绑定在**当前** agent/session 上（规范 2.12：跨作用域状态要带归属）——
    * 切走之后旧块的展开请求不该打到新会话上。
    */
+  /**
+   * 取回一个工具块的完整正文（Task 0044 · P1）。
+   *
+   * 与 `loadThinkingOf` 完全同构：作用域取**即时值**（`agentIdRef` + `current`），
+   * 不闭包旧 agent；过 `toolPayloadQueue` 的闸（并发 3 + 同 key 去重）。
+   *
+   * 为什么额度与 thinking 分开：一屏里思考卡可能自动展开好几个，
+   * 若共用额度，用户点开工具块时槽位已被思考占满 —— 那是两个互不相干的用户动作。
+   */
+  const loadToolPayloadOf = useCallback(async (input: { entryId: string; callId: string }): Promise<{ arguments: unknown; result?: string }> => {
+    const id = agentIdRef.current;
+    const sid = current.current;
+    if (id === undefined || sid === undefined) throw new Error("no_session");
+    return loadToolPayload(id, sid, input.entryId, input.callId);
+  }, []);
+
   /**
    * 取数**绑定作用域**（Task 0028 · P8）。
    *
@@ -1791,7 +1808,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     /*
      * 缓存优先（Task 0016 · B1）：命中就**先用**，再后台刷新。
      *
-     * 参考：LibreChat `data-provider/Messages/queries.ts:270-274`（命中即不重取）+
+     * 参考：LibreChat `client/src/data-provider/Messages/queries.ts:269-275`（命中即不重取）+
      * lobe-chat `transcript.ts:40-46`（流式期间 skipFetch，不用陈旧快照盖住内存行）。
      * 我们两样都做：命中 → 立刻用（0 往返），然后**仍然**后台取一次并覆盖（LibreChat 没有这一步，
      * 所以它的缓存永不到期；我们靠 TTL + 这次刷新兜住"别处改了"）。
@@ -1803,6 +1820,20 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       if (cached.meta !== undefined) setMeta(cached.meta as SessionMeta);
       followTail.current = true;
       setAtBottom(true);
+      /*
+       * 这份缓存是"当时正在跑"的快照 → **立刻**把生成态摆出来（Task 0044 · P2）。
+       *
+       * 为什么必须在这里而不是等 `await` 之后：那一段正是"画了缓存但还没拿到真相"的窗口，
+       * 用户看到的是静态内容 + 没有生成信号 —— 如果这一轮其实在跑，那就是**静默显示旧内容**
+       *（`frontend/code.md` 2.32 的反面）。等真相回来时下面那段会再校正一次，这不冲突。
+       */
+      if (cachedRunningOf(cached)) {
+        busyRef.current = true;
+        busySessionRef.current = sid;
+        setBusy(true);
+        setTurnStep(3);
+        lastEventAtRef.current = Date.now();
+      }
     }
     const loaded = await fetchSessionPayload(id, sid);
     if (!loaded.ok) {
@@ -1870,9 +1901,16 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       .catch(() => { /* 拉不到就当没有批注：不阻塞会话打开 */ });
     if (data.meta !== undefined) setMeta(data.meta);
     /*
-     * 写缓存：**正在跑的会话不写**（`cacheableOf`）。
-     * 理由：流式内容一旦进缓存，切回来看到的是"半句话"，`meta.running` 也是旧的。
-     * 参考 lobe-chat `transcript.ts:40-46` 的 skipFetch 同一条判据。
+     * 写缓存（Task 0044 · P2 改了规则）。
+     *
+     * 改之前：正在跑的会话**不写缓存，且把已有缓存删掉**（防止切回来看到"半句话"）。
+     * 代价实测：`01a22ab7`（4383 条 / 18.5MB，长期 running）每次切进去都重新下载整份载荷 ——
+     * 用户原话"这个对话我看每次都会有一个加载的过程"。
+     *
+     * 现在：**照写，`running` 已经在那份 meta 里**。切回来先画缓存，页面据
+     * `cachedRunningOf()` 给"正在生成"的信号，同时后台照常重取一次覆盖。
+     * 这样"可能看到几百毫秒前的内容"取代了"每次等整份载荷"——
+     * 前者用户知情（有生成中提示），后者是纯等待。
      */
     if (cacheableOf(data.meta)) {
       messageCache.current.set(id, sid, {
@@ -1881,9 +1919,6 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         ...(data.total !== undefined ? { total: data.total } : {}),
         ...(data.tailStart !== undefined ? { tailStart: data.tailStart } : {}),
       });
-    } else {
-      // 会话在跑：确保旧缓存不会留在这里被下一次误用
-      messageCache.current.invalidate(id, sid);
     }
     return data;
   }
@@ -1912,7 +1947,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
        * 抓不住时限时它会与首屏一样永久转圈。409（游标失效）的语义保持不变。
        */
       const result = await withTimeout<Response>(
-        (signal) => fetch(`/api/agents/${id}/sessions/${sid}?before=${encodeURIComponent(cursor)}&deferThinking=1`, { signal }),
+        (signal) => fetch(`/api/agents/${id}/sessions/${sid}?before=${encodeURIComponent(cursor)}&deferThinking=1&deferToolPayload=1`, { signal }),
         SESSION_LOAD_TIMEOUT_MS,
         "session-older",
       );
@@ -5375,6 +5410,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                     <MessageView key={message.id ?? index} role={message.role} blocks={renderBlocks} messageId={message.id} busy={message.streaming === true}
                       {...(renderOrigins !== undefined ? { blockOrigins: renderOrigins } : {})}
                       loadThinking={loadThinkingOf}
+                      loadToolPayload={loadToolPayloadOf}
                       annotationsOfBlock={annotationsOfBlockOf(message.id)}
                       annotationActions={annoActions}
                       draftRequest={draftRequest !== null && draftRequest.messageId === message.id ? draftRequest : null}
@@ -5841,6 +5877,6 @@ import { LAYER_CLASS, SCRIM_CLASS, surfaceStyle } from "./design/surface";
 import { AppIcon } from "./design/icons";
 import { applyThemePack, loadActivePackId, loadThemePacks } from "./design/theme-package.ts";
 import { ListSkeleton, MessageSkeleton } from "./design/skeleton";
-import { cacheableOf, createMessageCache } from "./message-cache";
+import { cacheableOf, cachedRunningOf, createMessageCache } from "./message-cache";
 import { installFreezeWatch, refreshSnapshot, trail } from "./api/freeze-watch";
 import { updateSnapshot } from "./api/freeze-snapshot";
