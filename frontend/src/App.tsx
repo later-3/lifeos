@@ -82,7 +82,7 @@ import { originsOf, type ThinkingOrigin } from "./api/thinking-origin";
 import { fetchJsonWithTimeout, failureLogOf, failureTextOf, withTimeout, type LoadFailure, type LoadResult } from "./api/fetch-timeout";
 import { createEventChannel } from "./api/event-channel";
 import { withThinkingSlot } from "./api/thinking-queue";
-import { QueuePanel } from "./views/queue-panel";
+import { PendingMessage, QueueBar, type PendingActions } from "./views/queue-panel";
 import { NoticesPanel } from "./views/notices-panel";
 import { applyNotices, emptyNoticeState, markAllRead as markAllNoticesRead, markOneRead, unreadOf, type Notice, type NoticeState } from "./api/notice-state";
 import { loadToolPayload } from "./api/tool-payload";
@@ -915,6 +915,11 @@ export default function App() {
    */
   const [notices, setNotices] = useState<NoticeState>(emptyNoticeState);
   const [noticesOpen, setNoticesOpen] = useState(false);
+  /** 队列动作在途（按钮统一置灰）与就地编辑的那一条（E 阶段）。 */
+  const [queueBusy, setQueueBusy] = useState(false);
+  const [queueEditing, setQueueEditing] = useState<{ id: string; text: string } | undefined>(undefined);
+  /** 队列动作在途的**即时值**：`pendingActions` 是稳定引用（useMemo），读 state 会读到旧值。 */
+  const queueBusyRef = useRef(false);
   /** 切会话/换 Agent 时收起：动作层里全是"当前上下文"的动作，留着会指向旧会话。 */
   useEffect(() => { setMobileActionsOpen(false); }, [sessionId, agent?.id]);
   const mobileHistoryPushed = useRef(false);
@@ -3305,6 +3310,71 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     ));
   }
 
+  /**
+   * 待发送消息的动作集合（E 阶段）。
+   *
+   * **稳定引用**（`useMemo`）：它挂在消息流里的每一条待发送消息上，
+   * 每次渲染新建对象会让那些组件的 props 恒变（frontend 2.31 的同一条纪律：
+   * 渲染热路径上的"空集合"必须是稳定引用）。
+   */
+  const pendingActions: PendingActions = useMemo(() => ({
+    editing: queueEditing,
+    busy: queueBusy,
+    onEditChange: setQueueEditing,
+    onMove: (item, to) => void queueAction("move", "已调整顺序", { itemId: item.id, to }),
+    onEdit: (item) => setQueueEditing({ id: item.id, text: item.text }),
+    onRemove: (item) => void queueAction("remove", "已删除排队消息", { itemId: item.id }),
+    onSaveEdit: (item, text) => void queueAction("edit", "已修改排队消息", { itemId: item.id, text }),
+  }), [queueEditing, queueBusy]);
+
+  /**
+   * 队列动作（E 阶段）：**所有写操作走这一处**。
+   *
+   * 为什么收成一个函数：改/删/调序/继续发送四个动作的失败处理完全一样
+   * （把服务端原文吐给用户、不本地改状态）。各写一份必然有一处忘了 catch。
+   *
+   * **不乐观更新**：发完请求等服务端推 `queue_changed` 回来才更新界面 ——
+   * 队列是服务端事实，本地先改再被推回纠正会让界面闪一下（api 2.7 的同一条纪律）。
+   */
+  async function queueAction(kind: "move" | "edit" | "remove" | "resume", okText: string, payload?: { itemId?: string; to?: number; text?: string }): Promise<void> {
+    /*
+     * **读 ref，不读闭包**（实测缺陷，2026-12-02）：
+     * 这个函数被 `pendingActions`（useMemo，依赖只有 `[queueEditing, queueBusy]`）捕获，
+     * 于是它拿到的是**首次渲染时**的 `agent` / `sessionId` —— 两者在那时都是 `undefined`
+     * → 前两个 `if` 直接 return，点击**完全没反应**（请求一个都没发）。
+     * 与 `ctx` / `current` / `selectedProjectRef` 同一手法：跨渲染保持的回调一律读 ref。
+     */
+    const aid = ctx.current.agentId ?? agent?.id;
+    const sid = current.current ?? sessionId;
+    if (aid === undefined || sid === undefined) return;
+    if (queueBusyRef.current) return;
+    const base = `/api/agents/${encodeURIComponent(aid)}/sessions/${encodeURIComponent(sid)}/queue`;
+    const itemPath = payload?.itemId !== undefined ? `${base}/${encodeURIComponent(payload.itemId)}` : base;
+    const init: RequestInit =
+      kind === "move" ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ to: payload?.to ?? 0 }) }
+      : kind === "edit" ? { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: payload?.text ?? "" }) }
+      : kind === "remove" ? { method: "DELETE" }
+      : { method: "POST" };
+    const path = kind === "move" ? `${itemPath}/move` : kind === "resume" ? `${base}/resume` : itemPath;
+
+    queueBusyRef.current = true;
+    setQueueBusy(true);
+    try {
+      const response = await fetch(path, init).catch(() => undefined);
+      if (response === undefined) { toast("网络错误：队列没改成功", "error"); return; }
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}) as { error?: { message?: string } });
+        toast(body.error?.message ?? `队列操作失败（${response.status}）`, "error");
+        return;
+      }
+      if (kind === "edit") setQueueEditing(undefined);
+      toast(okText, "success");
+    } finally {
+      queueBusyRef.current = false;
+      setQueueBusy(false);
+    }
+  }
+
   /** 点一条通知：跳过去并标它已读（服务端随后推校准）。 */
   async function openNotice(notice: Notice): Promise<void> {
     const aid = agent?.id;
@@ -5586,7 +5656,23 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                  * 哨兵出现条件（B3 修正）：客户端渲染窗口之外还有内容 **或** 服务端还有更早的一页。
                  * 只判前者的话，200 条到顶后哨兵消失 —— 用户以为"这就是全部"，而实际还有 80 条。
                  */
-                if (!windowStart.hasMore && !hasOlderMessages) return rendered;
+                /*
+                 * 待发送消息（E 阶段）：**接在消息流末尾**的弱化用户气泡。
+                 *
+                 * 为什么在这里而不在输入框上方：位置本身就是信息 ——
+                 * 它排在我最后一句话的后面，而且"我发了一条消息"这件事必须落到对话上
+                 * （第一版只在输入框上方画了一个小列表，实测用户以为消息丢了）。
+                 * 它们不是真消息（还没发出去），所以不进 `messages`、不改 `messages.length`、
+                 * 不参与末尾判定（重试/结论等）——那些只认服务端事实。
+                 */
+                const pending = sessionId !== undefined ? (runFacts.queue[sessionId] ?? EMPTY_QUEUE) : EMPTY_QUEUE;
+                const pendingNodes = pending.map((item, pendingIndex) => (
+                  <PendingMessage key={`pending-${item.id}`} item={item} index={pendingIndex} total={pending.length}
+                    actions={pendingActions} />
+                ));
+                const tail = [...rendered, ...pendingNodes];
+
+                if (!windowStart.hasMore && !hasOlderMessages) return tail;
                 return [
                   /*
                    * 顶部哨兵（Task 0042 · P3-c）：三种结局各有各的说法，不再一律写"加载更早的消息…"。
@@ -5600,7 +5686,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                     className="flex items-center justify-center rounded-control bg-sunken py-2 text-micro text-ink-500">
                     {pagerText(pager) ?? "加载更早的消息…"}
                   </div>,
-                  ...rendered,
+                  ...tail,
                 ];
               })()}
             </div>
@@ -5703,17 +5789,15 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               </div>
             )}
             {/*
-              排队区（E 阶段）：**服务端是唯一事实源** —— 内容来自 `queue_changed` 事件，
-              四个动作与「继续发送」都发请求后等服务端推回来，不在本地改（api 2.7）。
+              队列状态条（E 阶段）：**内容在消息流里**（每条待发送消息是一个用户气泡，见 `PendingMessage`），
+              这里只回答"队列整体什么情况、我还能做什么"。同一个对象不在两处重复呈现（api 2.7）。
             */}
-            {sessionId !== undefined && agent !== undefined && (runFacts.queue[sessionId] ?? []).length > 0 && (
-              <QueuePanel
-                agentId={agent.id}
-                sessionId={sessionId}
-                items={runFacts.queue[sessionId] ?? EMPTY_QUEUE}
+            {sessionId !== undefined && (runFacts.queue[sessionId] ?? []).length > 0 && (
+              <QueueBar
+                count={(runFacts.queue[sessionId] ?? EMPTY_QUEUE).length}
                 running={isRunning(runFacts, sessionId)}
-                onError={(message) => toast(message, "error")}
-                onDone={(message) => toast(message, "success")}
+                busy={queueBusy}
+                onResume={() => void queueAction("resume", "已发送队首消息")}
               />
             )}
             {/*
