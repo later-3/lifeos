@@ -44,6 +44,27 @@ test("P3c-3 滚到顶部 200px 内算意图，超过不算", () => {
   assert.equal(intendsEarlier({ scrollTop: 900 }), false, "在底部附近不该取更早");
 });
 
+/*
+ * 2026-12-02 新增：**手势不能单独成立**。
+ *
+ * 旧实现是 `scrollTop <= 200 || gesture === true` —— 第二个条件是"或"，
+ * 于是"在会话中间往上滚一格"也被判定为"要取更早的历史"。
+ * 实测：往上滚 30 次 → 发出 13 次分页请求，每页插入 200 条（2–3 万 px），
+ * 用户看到的是"一边滚一边被顶上三万像素"（他描述为"抽搐"）。
+ */
+test("P3c-3b 有手势但不在顶部 → 不取更早（这是 0046 修的缺陷）", () => {
+  assert.equal(intendsEarlier({ scrollTop: 5000, gesture: true }), false,
+    "会话中间往上滚只是读已加载的内容，不该拉一页历史把视口顶上三万像素");
+  assert.equal(intendsEarlier({ scrollTop: 900, gesture: true }), false);
+  assert.equal(intendsEarlier({ scrollTop: 201, gesture: true }), false);
+});
+
+test("P3c-3c 顶部附近 + 手势 → 仍然算（不能因为修而丢掉正常入口）", () => {
+  assert.equal(intendsEarlier({ scrollTop: 0, gesture: true }), true);
+  assert.equal(intendsEarlier({ scrollTop: 100, gesture: true }), true);
+  assert.equal(intendsEarlier({ scrollTop: 200, gesture: true }), true);
+});
+
 test("P3c-4 在飞时不重复请求；一只手势只发一次", () => {
   const loading = startRequest(IDLE, 1000);
   assert.equal(loading.status, "loading");

@@ -40,7 +40,7 @@ const avatarKeyOf = (avatar: AgentAvatarSpec | undefined): string =>
 function ErrorNote({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
     <div role="alert" className="flex items-center gap-2 rounded-control bg-danger-soft px-3 py-2 text-meta text-danger">
-      <span className="min-w-0 flex-1">{message}</span>
+      <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{message}</span>
       <Button size="sm" onClick={onRetry}>重试</Button>
     </div>
   );
