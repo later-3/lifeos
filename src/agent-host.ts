@@ -2,6 +2,7 @@
 // 默认会话不是运行时生成的：出厂即随模板预置在 workspace/sessions/（协议 §12.2），这里只负责加载。
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, sessionEntryToContextMessages, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { planElision } from "./image-budget.ts";
+import { isSlimmable, slimArguments } from "./tool-payload.ts";
 import { appendAttachmentRefs, attachmentFileSizeCached, gcAttachments, imageBlocksOfRefs, imageRefBlocksOf, toolResultImageRefs } from "./attachments.ts";
 import { parseImageRefs } from "./image-note.ts";
 import { readLimits, recordObservedToFile, resolveBudget, type Budget } from "./payload-limit.ts";
@@ -1886,6 +1887,23 @@ type ToolCallBlock = { type: "toolCall"; id?: string; name: string; arguments: u
    */
   peerSessionId?: string;
   /**
+   * 结果正文没下发（Task 0044 · P1），展开时按需取。
+   * 与 `deferred?: true`（思考正文）同一手法：**只在确实没下发时出现**。
+   */
+  resultDeferred?: true;
+  /** `arguments` 只下发了单行预览字段，展开时按需取全文。 */
+  argumentsDeferred?: true;
+  /**
+   * 结果正文的**原始长度**（字符）。有它就等于"有结果"。
+   *
+   * 为什么必须有：前端用 `block.result !== undefined` 判"这个工具完成了没有"
+   *（`frontend/src/api/tool-state.ts`）。正文不下发时 `result` 是 undefined，
+   * 没有这个字段，已完成的工具会显示成"未完成"。
+   * 参考 lobe-chat `packages/types/src/message/common/tools.ts:88-93` 的 `contentLength`，
+   * 它的契约注释写的就是这件事。
+   */
+  resultLength?: number;
+  /**
    * 这个工具调用**此刻是否还在跑**（Task 0034 · P2）。
    *
    * 为什么由后端给：前端 `Message.tsx` 的 `live` 只认 `block.running`，
@@ -2008,7 +2026,7 @@ type PiMessageLike = { role: string; content?: unknown; isError?: unknown } & Re
  * 旧实现把它放投影第一条（因为投影里它就是第一条），那是因为投影只剩压缩后的内容；
  * 换成完整分支后，放第一条就变成"整个会话开头被压缩"，与事实不符。
  */
-export function displayMessagesOf(state: SessionState, options: { deferThinking?: boolean } = {}) {
+export function displayMessagesOf(state: SessionState, options: { deferThinking?: boolean; deferToolPayload?: boolean } = {}) {
   return buildMessages(displayEntriesOf(state), state, options);
 }
 
@@ -2087,7 +2105,7 @@ function messagesOfEntry(entry: Record<string, unknown>): readonly PiMessageLike
 function buildMessages(
   entryList: readonly ProjectedEntry[],
   state: SessionState,
-  options: { deferThinking?: boolean } = {},
+  options: { deferThinking?: boolean; deferToolPayload?: boolean } = {},
 ) {
   // Pi 的失败信息（stopReason=error 时的 errorMessage）必须透出：否则界面只看到空回复、不知道为什么
   // durationMs / tokens（2026-11-02）：过程条要数“花了多久 / 多少 token”，两者都在 assistant 消息上，不在块里
@@ -2318,6 +2336,38 @@ function buildMessages(
         if (block.type !== "toolCall") continue;
         if (block.result !== undefined) continue;   // 有结果 = 已完成，绝不标 running
         block.running = true;
+      }
+    }
+  }
+  /*
+   * 工具正文按需下发（Task 0044 · P1）：**必须放在 `running` 标记之后**。
+   *
+   * 顺序是硬约束：`running: true` 由上面那段标（没有 result 的块），而
+   * `isSlimmable()` 的第一条就是"跑着的不裁"。如果先裁后标，跑着的工具会被裁掉正文，
+   * 结果到了也没有内容可显示 —— 正是 lobe-chat `packages/tool-view-model/src/project.ts:29-36`
+   * 记录的那个坑（"a row that reads as finished and whose result never arrives"）。
+   *
+   * 为什么只裁 `displayMessagesOf` 这一条路径：peer 的 `lastReply`、`/rail` 的刻度这些消费者
+   * 要的是正文/摘要，不该被动瘦身（与 `deferThinking` 同一条纪律）。
+   */
+  if (options.deferToolPayload === true) {
+    for (const item of out) {
+      if (item.role !== "assistant") continue;
+      for (const block of item.blocks) {
+        if (block.type !== "toolCall") continue;
+        if (!isSlimmable({ ...(block.running === true ? { running: true } : {}), hasResult: block.result !== undefined, ...(block.id !== undefined ? { callId: block.id } : {}) })) continue;
+        const resultText = block.result ?? "";
+        block.arguments = slimArguments(block.arguments as unknown);
+        block.argumentsDeferred = true;
+        /*
+         * `delete` 而不是赋 `undefined`：本仓开了 `exactOptionalPropertyTypes`，
+         * `block.result = undefined` 不是合法赋值（TS2412 当场报）。而且从语义上说，
+         * "这个块没有 result 字段"与"result 是 undefined"在 JSON 里也不同：
+         * 前者序列化后不出现，后者会写成 `"result": undefined`（被 JSON.stringify 丢掉但占位）。
+         */
+        delete block.result;
+        block.resultLength = resultText.length;
+        block.resultDeferred = true;
       }
     }
   }

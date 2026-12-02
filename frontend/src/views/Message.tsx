@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { Spinner, ClickableRow, MicroButton } from "../design/ui";
 import { ResponseBar } from "./response-bar";
@@ -58,6 +58,14 @@ import { planToolImages, type ToolImage } from "../api/tool-images";
  * 拆成两个独立入参曾导致 96–99% 的错配（0027 · R4）—— 类型上让"不同源"无法表达。
  */
 export type ThinkingLoader = (origin: ThinkingOrigin) => Promise<string>;
+/**
+ * 取回一个工具块的完整正文（Task 0044 · P1）：正文按需下发后，展开时才调它。
+ *
+ * 形态照 `ThinkingLoader`：**作用域由上层绑定好**（agentId/sessionId 由 App 捕获），
+ * 这里只传"哪条 entry 的哪个 call"——与 Task 0028 的教训同源
+ * （侧边栏看的是另一条会话，作用域不能靠"当前会话"猜）。
+ */
+export type ToolPayloadLoader = (input: { entryId: string; callId: string }) => Promise<{ arguments: unknown; result?: string }>;
 
 export type Block =
   /**
@@ -88,6 +96,18 @@ export type Block =
       images?: Array<{ url?: string; data?: string; mimeType: string }>;
       /** 仅客户端：由 tool_execution_start/update/end 驱动，不靠整轮 busy */
       running?: boolean;
+      /**
+       * 结果正文没下发（Task 0044 · P1）：展开时按需取。
+       *
+       * **判"完成了没有"不能看 `result`** —— 裁过的块 `result` 是 undefined，
+       * 但 `resultLength` 有值。`toolState()` 已经按"有 result 或 有 resultLength"判。
+       * 参考 lobe-chat `packages/types/src/message/common/tools.ts:88-93` 的 `contentLength` 契约。
+       */
+      resultDeferred?: true;
+      /** 结果正文的原始长度（字符）：**有它就等于有结果**。 */
+      resultLength?: number;
+      /** `arguments` 只下发了折叠行预览所需字段，展开时按需取全文。 */
+      argumentsDeferred?: true;
       /**
        * 这次工具调用产生的**对端会话 id**（后端给，`lifeos_ask` / `lifeos_send` 才有）。
        *
@@ -140,7 +160,7 @@ function formatClock(at: number): string {
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
-export function MessageView({ role, blocks, busy, error, failure, align = "end", onRetry, at, historical, retriedTimes, fixHintText, onOpenPeer, avatar, authorName, process, messageId, loadThinking, blockOrigins, annotationsOfBlock, annotationActions, responseBar, markBar, draftRequest = null, onDraftHandled }: {  role: "user" | "assistant"; blocks: Block[]; busy: boolean; error?: string; failure?: FailureKind;
+export function MessageView({ role, blocks, busy, error, failure, align = "end", onRetry, at, historical, retriedTimes, fixHintText, onOpenPeer, avatar, authorName, process, messageId, loadThinking, loadToolPayload, blockOrigins, annotationsOfBlock, annotationActions, responseBar, markBar, draftRequest = null, onDraftHandled }: {  role: "user" | "assistant"; blocks: Block[]; busy: boolean; error?: string; failure?: FailureKind;
   /** 消息时间（毫秒）：失败块据此显示时刻（历史失败不该被当成当前状态） */
   at?: number;
   /** 聊天区用户消息靠右（end）；历史时间线里靠左（start），避免与头像/时间脱开 */
@@ -178,6 +198,8 @@ export function MessageView({ role, blocks, busy, error, failure, align = "end",
   messageId?: string;
   /** ★ 取思考正文（P8 / B2）：只有 `deferred` 的思考块会用到；不传就永远不取（历史时间线等）。 */
   loadThinking?: ThinkingLoader;
+  /** 取回工具正文（Task 0044 · P1）：正文按需下发后展开时才调。 */
+  loadToolPayload?: ToolPayloadLoader;
   /**
    * ★ 每个块的原点（Task 0028 · P1）：与 `blocks` **一一对应**。
    *
@@ -299,6 +321,7 @@ export function MessageView({ role, blocks, busy, error, failure, align = "end",
   const renderBlock = (block: Block, index: number, keyScope: string) => (
     <BlockView key={`${keyScope}-${index}`} block={block} blockIndex={index} messageId={messageId}
       {...(loadThinking !== undefined ? { loadThinking } : {})}
+      {...(loadToolPayload !== undefined ? { loadToolPayload } : {})}
       /* 原点优先（Task 0028 · P1）：折叠时 blocks 是整轮合并块，下标已不属于本条 messageId；
          没给原点（未折叠）时 BlockView 才退回"本条 id + 本块下标"，那时两者本来就同源。 */
       {...(blockOrigins?.[index] !== undefined ? { blockOrigin: blockOrigins[index] } : {})}
@@ -589,9 +612,13 @@ export function CompactionCard({ block }: { block: Extract<Block, { type: "compa
   );
 }
 
-function ToolCallBlock({ block, live, onOpenPeer, imagesInTurn = false }: {
+function ToolCallBlock({ block, live, onOpenPeer, imagesInTurn = false, loadToolPayload, messageId }: {
   block: Extract<Block, { type: "toolCall" }>; live: boolean;
   onOpenPeer?: (target: { agentId: string; sessionId: string; agentName: string }) => void;
+  /** 取回完整正文（Task 0044 · P1）：只有 `resultDeferred` / `argumentsDeferred` 的块才用得上。 */
+  loadToolPayload?: ToolPayloadLoader;
+  /** 这一块所属的 entry id（按需取的键之一）。 */
+  messageId?: string;
   /**
    * 这一轮的图已经在**轮级**展示过了（Task 0043）。
    *
@@ -602,10 +629,58 @@ function ToolCallBlock({ block, live, onOpenPeer, imagesInTurn = false }: {
   imagesInTurn?: boolean;
 }) {
   // 工具状态优先看 tool_execution_start/end 维护的 running；旧历史块没有该字段时才回落到段/轮 live。
-  const state = toolState({ hasResult: block.result !== undefined, ...(block.isError !== undefined ? { isError: block.isError } : {}), live: block.running === true || (block.running === undefined && live) });
+  /*
+   * `hasResult` 必须**同时认 `resultLength`**（Task 0044 · P1）：
+   * 正文按需下发后，裁过的块 `result` 是 undefined 但 `resultLength` 有值。
+   * 只认 `result` 会让所有已完成的历史工具显示成「未完成」——
+   * 参考 lobe-chat `packages/types/src/message/common/tools.ts:88-93` 的契约注释：
+   * *"a bare `!!content` test reads a projected result as still running"*。
+   */
+  const state = toolState({
+    hasResult: block.result !== undefined || block.resultLength !== undefined,
+    ...(block.isError !== undefined ? { isError: block.isError } : {}),
+    live: block.running === true || (block.running === undefined && live),
+  });
   const running = state === "running";
   const [open, toggle] = useAutoOpen(running, false);
   const preview = argPreview(block.name, block.arguments);
+  /*
+   * 正文按需取（Task 0044 · P1）。
+   *
+   * **只在展开时取**（`open && 有 deferred 标记`）：折叠状态下用户看不到正文，
+   * 提前取等于把"省下的字节"换成"省不下的请求"（`frontend/code.md` 2.38 的另一面）。
+   *
+   * 状态三档，与 `frontend/code.md` 2.35 同一条纪律 —— 它们表达的是**不同的事实**：
+   *   · `undefined`（无 detail、无 error、未在取）= 手里就有正文，不需要取；
+   *   · `fetching` = 正在取（给进度，不给"空白"）；
+   *   · `error` = 取失败（给原因 + 重试，不给"永久转圈"）。
+   * 用三个独立变量而不是一个联合类型：`detail` 与 `error` 可以同时存在
+   *（取到过一次、后来又失败重试），联合类型会强迫丢掉其中一半。
+   */
+  const needsDetail = open && messageId !== undefined && loadToolPayload !== undefined
+    && (block.resultDeferred === true || block.argumentsDeferred === true);
+  const [detail, setDetail] = useState<{ arguments: unknown; result?: string } | undefined>();
+  const [detailError, setDetailError] = useState<string | undefined>();
+  const [detailFetching, setDetailFetching] = useState(false);
+  const fetchDetail = useCallback(() => {
+    if (messageId === undefined || loadToolPayload === undefined) return;
+    const callId = block.id;
+    if (callId === undefined || callId === "") return;
+    setDetailFetching(true);
+    setDetailError(undefined);
+    loadToolPayload({ entryId: messageId, callId })
+      .then((got) => { setDetail({ arguments: got.arguments, ...(got.result !== undefined ? { result: got.result } : {}) }); })
+      .catch((error: unknown) => { setDetailError(error instanceof Error ? error.message : "取不回工具正文"); })
+      .finally(() => { setDetailFetching(false); });
+  }, [messageId, loadToolPayload, block.id]);
+  /*
+   * 展开就取一次；再展开不重复取（`detail` 已在手里）。
+   * 依赖里**不放 detail**：放了会在取回后再次触发，形成"取完又取"的循环。
+   */
+  useEffect(() => {
+    if (needsDetail && detail === undefined && !detailFetching && detailError === undefined) fetchDetail();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [needsDetail]);
   const tone = state === "error" ? "text-danger" : state === "done" ? "text-success" : "text-ink-700";
   const status = state === "error" ? "出错" : state === "done" ? "完成" : state === "running" ? "执行中" : "未完成";
   // 与其他 Agent 对话（Task 0013）：这类工具会产生一条**对方的会话**，用户要能一眼分辨并点进去。
@@ -670,9 +745,32 @@ function ToolCallBlock({ block, live, onOpenPeer, imagesInTurn = false }: {
       </div>
       {open && (
         <>
-          <pre className="overflow-x-auto whitespace-pre-wrap border-t border-line px-3 py-2 font-mono text-micro leading-relaxed text-ink-700">{JSON.stringify(block.arguments ?? {}, null, 2)}</pre>
-          {block.result !== undefined && (
-            <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap border-t border-line bg-sunken px-3 py-2 font-mono text-micro leading-relaxed text-ink-700">{block.result}{block.truncated === true ? "\n…（界面只显示前 8KB，完整结果见会话文件）" : ""}</pre>
+          {/*
+            展开态：正文可能没下发（Task 0044 · P1）。
+            三种情况分开表达（不能糊成一句 —— `frontend/code.md` 2.35）：
+              · 手里有正文（没裁）→ 直接显示；
+              · 取回来了 → 显示取回的那份，**优先于 props**（props 里是裁剪过的）；
+              · 还在取 / 取失败 → 各自的出口（失败给重试，不给"永久加载中"）。
+          */}
+          <pre className="overflow-x-auto whitespace-pre-wrap border-t border-line px-3 py-2 font-mono text-micro leading-relaxed text-ink-700">{JSON.stringify(detail?.arguments ?? block.arguments ?? {}, null, 2)}</pre>
+          {/*
+            取回的三档提示。文案分开（`frontend/code.md` 2.35）：
+            "正在取"与"取不回"是两件不同的事，糊成一句会让用户去猜。
+          */}
+          {needsDetail && detail === undefined && (
+            <div data-testid="tool-detail-state" className="border-t border-line px-3 py-2 text-micro text-ink-500">
+              {detailFetching ? (
+                <span className="inline-flex items-center gap-1.5"><Spinner size={12} className="text-accent" />正在取完整内容…</span>
+              ) : detailError !== undefined ? (
+                <span className="flex items-center gap-2">
+                  <span className="text-danger">{detailError.length > 0 ? detailError : "取不回完整内容"}</span>
+                  <MicroButton tone="accent" data-testid="tool-detail-retry" onClick={fetchDetail}>重试</MicroButton>
+                </span>
+              ) : null}
+            </div>
+          )}
+          {(detail?.result ?? block.result) !== undefined && (
+            <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap border-t border-line bg-sunken px-3 py-2 font-mono text-micro leading-relaxed text-ink-700">{detail?.result ?? block.result}{block.truncated === true ? "\n…（界面只显示前 8KB，完整结果见会话文件）" : ""}</pre>
           )}
         </>
       )}
@@ -869,7 +967,7 @@ function ActivityGroupView({ group, blocks, renderBlock }: {
  * **无批注时行为与原来完全一致**：不加 DOM 节点、不挂监听、不产生副作用。
  * 上色必须每次渲染后重跑：整块重渲染会让旧 Range 失效（P1 实测）。
  */
-function BlockView({ block, live, turnLive = false, forceOpen = false, onOpenPeer, blockIndex, messageId, loadThinking, blockOrigin, blockAnnotations = [], blockActions, draftRequest = null, onDraftHandled, imagesInTurn = false }: {
+function BlockView({ block, live, turnLive = false, forceOpen = false, onOpenPeer, blockIndex, messageId, loadThinking, loadToolPayload, blockOrigin, blockAnnotations = [], blockActions, draftRequest = null, onDraftHandled, imagesInTurn = false }: {
   block: Block; live: boolean;
   /** 这一轮是否还在跑（Task 0018 · T2）：思考卡只在**整轮结束**时收起，不在每段思考结束时收起。 */
   turnLive?: boolean;
@@ -882,6 +980,8 @@ function BlockView({ block, live, turnLive = false, forceOpen = false, onOpenPee
   messageId?: string;
   /** ★ 取思考正文（P8 / B2）：仅 `deferred` 的思考块需要。 */
   loadThinking?: ThinkingLoader;
+  /** 取回工具正文（Task 0044 · P1）。 */
+  loadToolPayload?: ToolPayloadLoader;
   /**
    * ★ 本块的原点（Task 0028 · P1）：折叠时由 `MessageView` 按 `blockOrigins[index]` 传入。
    * 不给 = 未折叠（坐标系统一，用本条 messageId + 本块下标即可）。
@@ -919,5 +1019,8 @@ function BlockView({ block, live, turnLive = false, forceOpen = false, onOpenPee
       {...(origin !== undefined ? { origin } : {})}
       {...(block.deferred === true && loadThinking !== undefined ? { loadThinking } : {})} />;
   }
-  return <ToolCallBlock block={block} live={live} imagesInTurn={imagesInTurn} {...(onOpenPeer !== undefined ? { onOpenPeer } : {})} />;
+  return <ToolCallBlock block={block} live={live} imagesInTurn={imagesInTurn}
+    {...(onOpenPeer !== undefined ? { onOpenPeer } : {})}
+    {...(loadToolPayload !== undefined ? { loadToolPayload } : {})}
+    {...(messageId !== undefined ? { messageId } : {})} />;
 }
