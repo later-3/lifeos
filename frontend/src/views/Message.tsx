@@ -408,7 +408,24 @@ export function MessageView({ role, blocks, busy, error, failure, align = "end",
           {fixHintText !== undefined && (
             <p className="mt-1 text-meta text-ink-700" data-testid="failure-fix-hint">{fixHintText}</p>
           )}
-          {error !== undefined && <p className="text-micro text-ink-500">{error}</p>}
+          {/*
+            错误详情（2026-12-02 修溢出）。
+            实测：网关类错误（Cloudflare 520/524）的原文是 **931–971 字符的一整行 JSON**，
+            直接塞进 <p> 里既横向溢出、又占掉半屏 —— 而用户通常只需要知道"是哪一类错误"。
+            所以默认折叠成一行摘要，点开看全文（与工具正文按需同一取舍）。
+            `break-words` + `overflow-wrap:anywhere` 是兜底：即使展开也不许撑破气泡。
+          */}
+          {error !== undefined && (
+            <details className="mt-1" data-testid="failure-detail">
+              <summary className="cursor-pointer select-none text-micro text-ink-500 hover:text-ink-700">
+                错误详情
+              </summary>
+              <p data-testid="failure-detail-body"
+                className="mt-1 max-h-40 overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-words font-mono text-micro leading-relaxed text-ink-500 [overflow-wrap:anywhere]">
+                {error}
+              </p>
+            </details>
+          )}
         </div>
       )}
       {bar}

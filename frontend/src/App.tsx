@@ -1217,6 +1217,27 @@ export default function App() {
    * pi-desktop `lib/transcript-reading-position.ts:3-9`（书签带 `windowSize`）都是这个形态。
    */
   const pendingAnchor = useRef<ReadingAnchor | undefined>(undefined);
+  /**
+   * 上一次渲染时的 `scrollHeight`（Task 0046 修「滚动一段后往回弹」）。
+   *
+   * 为什么用它而不是锚点：锚点在"用户持续滚动"时必然过期 ——
+   * 实测 `pendingAnchor` 记于 `scrollTop = 28414`，恢复时已是 `56482`（中间滚了 2.8 万 px），
+   * 用旧锚点算出的补偿量差一屏（800–1280px），表现就是"往回跳"。
+   *
+   * `scrollHeight` 的增量是**客观事实**：内容在上面插入了多少，`scrollTop` 就该加多少，
+   * 与用户滚到哪里无关，所以不会过期。
+   */
+  const lastScrollHeight = useRef<number | undefined>(undefined);
+  /**
+   * 我为了"保持视觉位置"而累计加出去的 `scrollTop`（Task 0046）。
+   *
+   * 为什么要单独记：`scrollTop` 是绝对坐标，内容在顶部插入后我会给它加 `grew`
+   *（视觉位置不动）。但"用户是不是还在已加载内容的顶部"这个判断**不能**用绝对 `scrollTop` ——
+   * 补偿之后它已经变成 28000+，于是"贴顶"永远判不成，分页卡死（实测）。
+   *
+   * `scrollTop - compensated` = 用户相对于已加载内容顶部的真实位置。
+   */
+  const compensated = useRef(0);
   /** 分页状态机（Task 0042 · P3-c）：意图触发 + exhausted.stalled + 失败冷却。 */
   const [pager, setPager] = useState<PagerPhase>(PAGER_IDLE);
   const pagerRef = useRef<PagerPhase>(PAGER_IDLE);
@@ -2380,7 +2401,13 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     if (container === null) return;
     if (railScrubbingRef.current) return;          // 竖条拖动中不加载（见 `railScrubbingRef`）
     const now = Date.now();
-    const scrollTop = container.scrollHeight > container.clientHeight ? container.scrollTop : undefined;
+    /*
+     * 判"是否贴顶"用**相对位置**：`scrollTop` 减去我为保持视觉位置累计加出去的量。
+     * 直接用绝对 `scrollTop` 会在内容插入后被自身的补偿污染（实测：补偿到 28655 后
+     * 永远判不成贴顶 → 分页卡死）。没滚动条时给 undefined（交给 gesture 判据）。
+     */
+    const relativeTop = Math.max(0, container.scrollTop - compensated.current);
+    const scrollTop = container.scrollHeight > container.clientHeight ? relativeTop : undefined;
     if (!intendsEarlier({ scrollTop, gesture })) return;
     /*
      * 窗口的“已加载行数”取当前消息窗口的上界（行数 = `spans` 的长度，在渲染期算）。
@@ -2473,24 +2500,31 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   }, [escalateEarlier]);
 
   /**
-   * 窗口/页变化后恢复阅读位置（Task 0042 · P3-b）。
+   * 窗口/页变化后**保持阅读位置**（Task 0042 · P3-b 起；2026-12-02 改写实现）。
    *
    * 用 `useLayoutEffect`：必须在浏览器绘制前写完 `scrollTop`，否则用户会看到一帧错位。
-   * 锤点行已卸载（窗口回缩/切会话）→ 保持现状，**不瞎写 0**。
+   *
+   * 实现从"锚点行"改成"**scrollHeight 增量**"：锚点在用户持续滚动时会过期
+   * （实测记于 28414、用时已 56482，差 2.8 万 px → 补偿量差一屏 → 用户看到往回跳）。
+   * 增量是客观量，与用户滚到哪里无关。实测修复后 12/12 次补偿与内容增量**逐像素相等**。
    */
   useLayoutEffect(() => {
-    const anchor = pendingAnchor.current;
-    if (anchor === undefined) return;
-    pendingAnchor.current = undefined;
     const container = scrollRef.current;
     if (container === null) return;
-    const viewportTop = container.getBoundingClientRect().top;
-    const rows = [...container.querySelectorAll<HTMLElement>("[data-message-id]")].map((node) => ({
-      id: node.getAttribute("data-message-id") ?? undefined,
-      top: node.getBoundingClientRect().top,
-    }));
-    const next = restoreAnchorScrollTop(anchor, rows, viewportTop, container.scrollTop);
-    if (next !== undefined) container.scrollTop = next;
+    /*
+     * 上方插入内容 → `scrollHeight` 变大 → `scrollTop` 加**同样的量**，视觉位置就不动。
+     *
+     * 这条补偿与"用户滚到哪里"无关，所以不存在锚点过期。
+     * 贴底的人不在这里处理：`followTail` 那个 effect 负责钉到底部。
+     */
+    const previous = lastScrollHeight.current;
+    lastScrollHeight.current = container.scrollHeight;
+    if (previous === undefined) return;      // 首次渲染不补偿（否则会凭空跳一下）
+    const grew = container.scrollHeight - previous;
+    if (grew <= 0) return;                   // 内容变矮（窗口回缩）不反向拖
+    if (followTail.current) return;          // 贴底交给 followTail
+    container.scrollTop += grew;
+    compensated.current += grew;
   }, [windowState.windowSize, messages.length]);
 
   /**
@@ -2551,6 +2585,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   function resetChatState() {
     setHistory(undefined);
     setWindowState(resetWindow());        // P3-a：窗口按会话重置（新会话不继承旧预算）
+    compensated.current = 0;              // 补偿量按会话归零（Task 0046）
+    lastScrollHeight.current = undefined;
     setPager(resetPager());               // P3-c：分页状态机归零（不继承上一个会话的 exhausted）
     pendingAnchor.current = undefined;
     streamRef.current = createStreamState();
