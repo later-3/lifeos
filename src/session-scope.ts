@@ -29,7 +29,24 @@ export async function validateScope(scope: SessionScope, ownerAgentId: string): 
   }
   const inFeature = (feature.tasks ?? []).some((t) => t.taskId === scope.taskId && t.agentId === ownerAgentId);
   if (!inFeature) {
-    return { ok: false, code: "task_not_in_feature", message: `task ${scope.taskId} 不属于 feature ${scope.featureId}，或 owner 不是 ${ownerAgentId}` };
+    /*
+     * 错误信息要**可行动**（`specs/review/review.md` §4 交付四问：看到后能做什么）。
+     *
+     * 旧写法只说「或 owner 不是 ${ownerAgentId}」——那只是**把调用方传的值还给他**。
+     * 实测（2026-12-02，B-3 用例）：把 reviewer 传成 owner 时，报错说"owner 不是 reviewer"，
+     * 而真正拥有它的是 coder —— 用户/模型据此改不出正确参数，只能猜。
+     *
+     * 现在：task 在该 feature 里但属于别人 → **说出真正是谁**；
+     * 完全不在 → 说清"没有登记在这个 feature 里"。
+     */
+    const holder = (feature.tasks ?? []).find((t) => t.taskId === scope.taskId);
+    return {
+      ok: false,
+      code: "task_not_in_feature",
+      message: holder !== undefined
+        ? `task ${scope.taskId} 在 feature ${scope.featureId} 里属于 ${holder.agentId}，不是 ${ownerAgentId}`
+        : `task ${scope.taskId} 没有登记在 feature ${scope.featureId} 里（该 feature 下的 task：${(feature.tasks ?? []).map((t) => `${t.agentId}/${t.taskId}`).join("、") || "无"}）`,
+    };
   }
   return { ok: true };
 }

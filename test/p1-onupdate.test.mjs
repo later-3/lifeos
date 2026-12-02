@@ -1,7 +1,7 @@
-// P1 · T-A1：ask / send 一拿到对端 sessionId 就 onUpdate 上报（不等工具返回）。
+// P1 · T-A1：send 一拿到对端 sessionId 就 onUpdate 上报（不等工具返回）。
 //
 // 为什么这条测试必须存在（用户 2026-11-23 报"查看对话过程按钮又没了"）：
-// `lifeos_ask` 是阻塞的，一次可能跑 10–30 分钟（实测 `timeoutMs: 1800000`）。
+// 一次对端回合可能跑 10–30 分钟（实测中位 215s / p90 半小时）。
 // 在那段时间里 `tool_result` 还没落地 → 前端拿不到 `peerSessionId` → 按钮不存在。
 // 修法：工具在 `runTurn` **之前**就调 `onUpdate({ details: { sessionId } })`。
 //

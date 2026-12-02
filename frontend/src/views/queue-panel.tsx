@@ -1,135 +1,139 @@
-// 排队区（E 阶段）：**服务端是唯一事实源**，这里只渲染 + 发请求。
+// 待发送消息（E 阶段）：队列里的每一条**在消息流里**显示成一个用户气泡。
 //
-// ## 一条队列 = 一条会话
+// ## 为什么必须在消息流里
 //
-// 用户 2026-11-30：「要和具体的 session 绑定，不要错乱了」——
-// 所以本组件只接 `agentId` + `sessionId`，所有请求都带这两段。
+// 第一版只把它画在输入框上方的一个小列表里。实测（2026-12-02 截图）：
+// 用户按 Enter、输入框清空、toast 说"已排队"，然后**聊天区什么都没有** ——
+// 用户的心智里"我发了一条消息"这件事没有落到对话上，那条消息像是掉进了一个侧袋。
 //
-// ## 四个动作 + 一个「继续发送」
+// 行业做法一致：ChatGPT / Claude / LibreChat 的排队消息都作为**用户气泡**出现在消息流末尾，
+// 带一个"排队中"的弱化标记。位置本身就是信息：它排在我这句话的后面。
 //
-// 上移 / 下移 / 改 / 删，外加打断之后手动触发下发。
-// 每个动作发完请求**不改本地状态**：等服务端推 `queue_changed` 回来才更新
-// （specs/code/api/api.md 2.7「同一个对象只有一个形状、一处实现」）。
-// 乐观更新在这里没有收益：队列变化低频，而两套状态一定会漂移。
-import { useState } from "react";
+// ## 与真实消息的区别只在"弱化"
+//
+// 真用户消息是实心品牌色 + 白字；待发送的是**中性底**（`bg-hover`，深色下比页面亮、
+// 浅色下比页面暗，两个方向都对，见 frontend 2.30）+ 一个"待发送"标签。
+// 不用 `bg-sunken`：深色下它比页面暗，看起来像"凹陷的坑"而不是"一条待发的消息"。
+//
+// ## 一条消息只有一个呈现
+//
+// 这里画了气泡，就不再在输入框上方重复一份列表（api 2.7：同一个对象只有一个形状）。
+// 输入框上方只留一行**状态条**（几条待发 + 继续发送），它回答的是"队列整体什么情况"，
+// 不是"队列里有什么"。
 import { AppIcon } from "../design/icons";
 import { IconButton, MicroButton } from "../design/ui";
+import { Markdown } from "./message-markdown";
 import type { QueueItem } from "../api/run-facts";
 
-type Props = {
-  agentId: string;
-  sessionId: string;
-  items: QueueItem[];
-  /** 会话在跑 = 不能手动下发（服务端也会 409，这里先挡一次让按钮不可点）。 */
-  running: boolean;
-  onError: (message: string) => void;
-  onDone?: (message: string) => void;
-};
-
-/** 排队项里"谁发的"那一格：用户 / Agent 名字。 */
+/** 来源标签：用户本人 / 某个 Agent。 */
 function originLabel(item: QueueItem): string {
   return item.from.kind === "agent" ? (item.from.name ?? item.from.agentId) : "我";
 }
 
-export function QueuePanel({ agentId, sessionId, items, running, onError, onDone }: Props) {
-  /** 正在改哪一条（null = 没有在改）；编辑态就地展开成 textarea + 保存/取消。 */
-  const [editing, setEditing] = useState<{ id: string; text: string } | undefined>(undefined);
-  /** 正在请求中的动作：同一时刻只允许一个（按钮置灰，避免连续点击造出交错请求）。 */
-  const [busy, setBusy] = useState(false);
+export type PendingActions = {
+  onMove: (item: QueueItem, to: number) => void;
+  onEdit: (item: QueueItem) => void;
+  onRemove: (item: QueueItem) => void;
+  /** 正在编辑的那一条（就地展开成输入框）。 */
+  editing: { id: string; text: string } | undefined;
+  onEditChange: (next: { id: string; text: string } | undefined) => void;
+  onSaveEdit: (item: QueueItem, text: string) => void;
+  /** 有请求在路上：按钮统一置灰（避免连点造出交错请求）。 */
+  busy: boolean;
+};
 
-  if (items.length === 0) return null;
-
-  const base = `/api/agents/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(sessionId)}/queue`;
-
-  /** 发一个动作请求；失败把服务端的原因**原文**告诉用户（不吞、不自己编文案）。 */
-  async function act(path: string, init: RequestInit, onOk?: () => void): Promise<void> {
-    if (busy) return;
-    setBusy(true);
-    try {
-      const response = await fetch(path, init).catch(() => undefined);
-      if (response === undefined) { onError("网络错误：队列没改成功"); return; }
-      if (!response.ok) {
-        const body = await response.json().catch(() => ({}) as { error?: { message?: string } });
-        onError(body.error?.message ?? `队列操作失败（${response.status}）`);
-        return;
-      }
-      onOk?.();
-    } finally {
-      setBusy(false);
-    }
-  }
-
+/**
+ * 一条待发送消息 = 一个用户气泡。
+ *
+ * 动作**常显**（不做 hover 才出现）：待发送的条数很少（几条），
+ * 而"改/删这条"是用户此刻最可能要做的两件事；hover 显现会让手机上没有出口（frontend 2.28 的同一条道理）。
+ */
+export function PendingMessage({ item, index, total, actions }: {
+  item: QueueItem;
+  index: number;
+  total: number;
+  actions: PendingActions;
+}) {
+  const editing = actions.editing?.id === item.id;
   return (
-    <div data-testid="run-queue" className="mb-1 space-y-1" aria-label="待发送队列">
-      {items.map((item, index) => (
-        <div key={item.id} data-testid="run-queue-item" data-queue-id={item.id}
-          className="rounded-panel bg-surface px-2 py-1.5 text-micro text-ink-700 ring-1 ring-line">
-          {editing?.id === item.id ? (
-            <div className="flex flex-col gap-1">
-              <textarea
-                aria-label="编辑排队消息"
-                value={editing.text}
-                onChange={(event) => setEditing({ id: item.id, text: event.target.value })}
-                rows={2}
-                className="w-full resize-y rounded-inner bg-sunken px-2 py-1 text-body text-ink-900 ring-1 ring-line focus:outline-none focus-visible:ring-accent"
-              />
-              <div className="flex justify-end gap-1">
-                <MicroButton onClick={() => setEditing(undefined)} disabled={busy}>取消</MicroButton>
-                <MicroButton tone="accent" disabled={busy || editing.text.trim() === ""}
-                  onClick={() => void act(`${base}/${encodeURIComponent(item.id)}`, {
-                    method: "PATCH", headers: { "content-type": "application/json" },
-                    body: JSON.stringify({ text: editing.text }),
-                  }, () => { setEditing(undefined); onDone?.("已修改排队消息"); })}>
-                  保存
-                </MicroButton>
-              </div>
-            </div>
-          ) : (
-            <div className="flex items-center gap-2">
-              <span className="shrink-0 tabular-nums text-ink-500">{index + 1}</span>
-              <span className="shrink-0 rounded bg-hover px-1.5 py-0.5 text-ink-500" title={`来源：${originLabel(item)}`}>
-                {originLabel(item)}
-              </span>
-              <span className="min-w-0 flex-1 truncate" title={item.text}>{item.text}</span>
-              <span className="flex shrink-0 items-center gap-0.5">
-                <IconButton label="上移" size="sm" disabled={busy || index === 0}
-                  onClick={() => void act(`${base}/${encodeURIComponent(item.id)}/move`, {
-                    method: "POST", headers: { "content-type": "application/json" },
-                    body: JSON.stringify({ to: index - 1 }),
-                  })}>
-                  <AppIcon name="arrow-up" size={12} />
-                </IconButton>
-                <IconButton label="下移" size="sm" disabled={busy || index === items.length - 1}
-                  onClick={() => void act(`${base}/${encodeURIComponent(item.id)}/move`, {
-                    method: "POST", headers: { "content-type": "application/json" },
-                    body: JSON.stringify({ to: index + 1 }),
-                  })}>
-                  <AppIcon name="arrow-down" size={12} />
-                </IconButton>
-                <IconButton label="编辑" size="sm" disabled={busy}
-                  onClick={() => setEditing({ id: item.id, text: item.text })}>
-                  <AppIcon name="pencil" size={12} />
-                </IconButton>
-                <IconButton label="删除" size="sm" disabled={busy}
-                  onClick={() => void act(`${base}/${encodeURIComponent(item.id)}`, { method: "DELETE" }, () => onDone?.("已删除排队消息"))}>
-                  <AppIcon name="x" size={12} />
-                </IconButton>
-              </span>
-            </div>
-          )}
-        </div>
-      ))}
-      {/*
-        「继续发送」只在**空闲**时可点：会话还在跑的时候下发必然被服务端 409 拒掉
-        （打断之后队列保留、需要手动触发，用户 2026-11-30）。
-      */}
-      <div className="flex justify-end">
-        <MicroButton tone="accent" disabled={busy || running}
-          title={running ? "会话正在跑，等它结束或先打断" : "把队首那条发出去"}
-          onClick={() => void act(`${base}/resume`, { method: "POST" }, () => onDone?.("已发送队首消息"))}>
-          继续发送
-        </MicroButton>
+    <div className="flex flex-col items-end gap-1" data-testid="pending-message" data-queue-id={item.id}>
+      <div className="flex select-none items-center gap-1.5 text-micro text-ink-500">
+        <span className="rounded bg-hover px-1.5 py-0.5">待发送 · {index + 1}/{total}</span>
+        <span>{originLabel(item)}</span>
       </div>
+      {editing ? (
+        <div className="flex w-full max-w-bubble flex-col gap-1">
+          <textarea
+            aria-label="编辑排队消息"
+            value={actions.editing?.text ?? ""}
+            onChange={(event) => actions.onEditChange({ id: item.id, text: event.target.value })}
+            rows={2}
+            className="w-full resize-y rounded-bubble bg-surface px-3 py-2 text-content text-ink-900 ring-1 ring-accent focus:outline-none"
+          />
+          <div className="flex justify-end gap-1">
+            <MicroButton onClick={() => actions.onEditChange(undefined)} disabled={actions.busy}>取消</MicroButton>
+            <MicroButton tone="accent" disabled={actions.busy || (actions.editing?.text ?? "").trim() === ""}
+              onClick={() => actions.onSaveEdit(item, actions.editing?.text ?? "")}>
+              保存
+            </MicroButton>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="max-w-bubble rounded-bubble rounded-br-md bg-hover px-4 py-2.5 text-content text-ink-900 ring-1 ring-line"
+            data-testid="pending-message-text">
+            <Markdown text={item.text} />
+          </div>
+          <span className="flex items-center gap-0.5">
+            <IconButton label="上移" size="sm" disabled={actions.busy || index === 0}
+              onClick={() => actions.onMove(item, index - 1)}>
+              <AppIcon name="arrow-up" size={12} />
+            </IconButton>
+            <IconButton label="下移" size="sm" disabled={actions.busy || index === total - 1}
+              onClick={() => actions.onMove(item, index + 1)}>
+              <AppIcon name="arrow-down" size={12} />
+            </IconButton>
+            <IconButton label="编辑" size="sm" disabled={actions.busy} onClick={() => actions.onEdit(item)}>
+              <AppIcon name="pencil" size={12} />
+            </IconButton>
+            <IconButton label="删除" size="sm" disabled={actions.busy} onClick={() => actions.onRemove(item)}>
+              <AppIcon name="x" size={12} />
+            </IconButton>
+          </span>
+        </>
+      )}
+    </div>
+  );
+}
+
+/**
+ * 队列状态条（输入框上方一行）：几条待发 + 继续发送。
+ *
+ * **不列内容**（内容在消息流里）。它只回答"队列整体什么情况、我还能做什么"：
+ * - 会话在跑：会自动发出，不需要用户操作 → 不显示按钮；
+ * - 会话空闲（打断后 / 异常结束）：不会自动发，必须手动 → 显示按钮。
+ *
+ * 两种文案分开写，是因为**行为真的不同**（用户 2026-11-30：「自动，除非是手动打断场景和异常结束」）；
+ * 用一句"待发送 N 条"糊住，用户就不知道要不要自己点。
+ */
+export function QueueBar({ count, running, busy, onResume }: {
+  count: number;
+  running: boolean;
+  busy: boolean;
+  onResume: () => void;
+}) {
+  if (count === 0) return null;
+  return (
+    <div data-testid="run-queue" data-queue-count={count} data-queue-paused={running ? "0" : "1"}
+      className="mb-1 flex items-center justify-between gap-2 rounded-control bg-sunken px-3 py-1.5 text-micro text-ink-700">
+      <span className="min-w-0 truncate">
+        {running
+          ? `${count} 条待发送 · 本轮结束后自动发出`
+          : `${count} 条待发送 · 已暂停（打断或出错后不自动发）`}
+      </span>
+      {!running && (
+        <MicroButton tone="accent" disabled={busy} onClick={onResume}>继续发送</MicroButton>
+      )}
     </div>
   );
 }
