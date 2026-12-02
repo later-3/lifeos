@@ -193,7 +193,7 @@ export function FileTree({ onOpenFile, onHide, hideLabel = "收起文件树" }: 
           {onHide !== undefined && <IconButton size="sm" label={hideLabel} onClick={onHide}>{mobile ? <AppIcon name="x" size={16} /> : <AppIcon name="chevron-left" size={16} />}</IconButton>}
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
-          {error !== null && <p className="px-2 py-3 text-center text-micro text-danger">{error}</p>}
+          {error !== null && <p className="break-words px-2 py-3 text-center text-micro text-danger [overflow-wrap:anywhere]">{error}</p>}
           {root !== undefined && entries[root] === undefined && error === null && <Skeleton rows={5} />}
           {root !== undefined && renderRows(root, 0)}
         </div>

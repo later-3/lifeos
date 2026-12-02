@@ -60,7 +60,7 @@ export function DirectoryPicker({ onCancel, onSelect, startPath }: {
       footer={<>
         <span className="mr-auto flex min-w-0 items-center gap-2">
           <span className="min-w-0 truncate font-mono text-micro text-ink-500" title={currentPath}>{currentPath || "—"}</span>
-          {error !== null && <span className="shrink-0 text-micro text-danger">{error}</span>}
+          {error !== null && <span className="min-w-0 break-words text-micro text-danger [overflow-wrap:anywhere]">{error}</span>}
         </span>
         <Button onClick={onCancel} disabled={busy}>取消</Button>
         <Button variant="primary" onClick={() => void choose()} disabled={busy || loading || currentPath === ""}>

@@ -170,7 +170,7 @@ export function PeerPanel({ target, liveEvents, loadThinking, loadToolPayload, o
       <div ref={scrollRef} onScroll={onScroll}
         className="min-h-0 w-full min-w-0 flex-1 overflow-y-auto px-3 py-2" data-testid="peer-messages">
         {loading && <div className="text-micro text-ink-500">读取中…</div>}
-        {error !== undefined && <div className="text-micro text-danger">{error}</div>}
+        {error !== undefined && <div className="break-words text-micro text-danger [overflow-wrap:anywhere]">{error}</div>}
         {!loading && error === undefined && rows.length === 0 && (
           <div className="text-micro text-ink-500">对方还没有输出。</div>
         )}
