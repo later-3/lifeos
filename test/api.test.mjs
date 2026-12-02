@@ -790,7 +790,12 @@ test("会话级 Pi 原生能力：打断 / steer / followUp / 思考级别 / 切
     assert.equal((await fetch(`${base}/api/agents/lifeosagent/sessions/${sid}/abort`, { method: "POST" })).status, 200);
     assert.equal((await fetch(`${base}/api/agents/lifeosagent/sessions/nope/abort`, { method: "POST" })).status, 404);
 
-    // steer / followUp：空闲会话 → 409 session_idle（决策 b：不静默入 Pi 队列；前端自动改发新回合）
+    /*
+     * 运行中投递（E 阶段）：空闲会话带 `behavior` → 409 `session_idle`，前端改发普通新回合。
+     *
+     * `behavior` 现在**只有一种队列**（不再分 steer / followUp），但参数仍然接受：
+     * 外部脚本/curl 还传它时不该 400 —— 这里是那条"兼容但不区分"的断言。
+     */
     for (const behavior of ["steer", "followUp"]) {
       const response = await fetch(`${base}/api/agents/lifeosagent/sessions/${sid}/messages`, {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "插一句", behavior }),
@@ -1042,7 +1047,7 @@ test("同一会话在跑时再发新回合：409 session_running（对话会话�
     assert.equal(second.status, 409, "在跑时必须拒绝新回合");
     const body = await second.json();
     assert.equal(body.error.code, "session_running");
-    assert.match(body.error.message, /等它跑完|插话|停止/, "提示要给出三种出口（review §4 交付四问）");
+    assert.match(body.error.message, /等它跑完|behavior|打断/, "提示要给出三种出口（review §4 交付四问；不再有\"插话\"）");
 
     release?.();
     // 等回合收尾（打桩的 prompt 返回后，runTurn 会走完）

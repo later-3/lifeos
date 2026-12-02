@@ -755,7 +755,7 @@ export function createAgentTools(ctx: ToolContext) {
        * （两条路径的语义必须对称；ask 那边已经挪到"确认投递之后"）。
        */
 
-      // 重入守卫（T8）：目标正在跑 → 用 Pi 原生的 followUp 排队（不自造队列、不并发 prompt）。
+      // 重入守卫（T8）：目标正在跑 → 进**我们自己的队列**（E 阶段；不再用 Pi 的 followUp）。
       const before = await peerSnapshot(peer.conversation.agentId, sessionId, taskId);
       const queued = before.state === "running";
       /*
@@ -770,18 +770,21 @@ export function createAgentTools(ctx: ToolContext) {
       };
       let queuedNow = queued;
       if (queued) {
-        // Pi 原生排队：会话在跑时 prompt() 会抛错（agent-session.ts:2103），必须走 followUp。
-        const verdict = await queueSessionInput(peer.conversation.agentId, sessionId, params.message, "followUp", origin);
+        /*
+         * 会话在跑 → 进队。`origin` 整份进队列项：它带着 `initiatorSessionId` + `callId`，
+         * 下发时原样交给 `runTurn`，所以"排队的那一轮跑完 → 叫醒我"与直接发的那条完全一样。
+         */
+        const verdict = await queueSessionInput(peer.conversation.agentId, sessionId, params.message, origin);
         if ("code" in verdict && verdict.code !== "session_idle") {
           throw new Error(`Could not queue the message for ${params.agent}: ${verdict.code === "error" ? verdict.message : verdict.code}`);
         }
       }
       else {
         // `send` 的语义是"发出去就返回"：先同步占位判胜负，再后台跑整轮（不 await 整轮）。
-        // 占位失败 = 刚好撞上"已受理未开跑"的窗口（02-design L1）→ 补偿走 followUp，绝不谎报已投递。
+        // 占位失败 = 刚好撞上"已受理未开跑"的窗口（02-design L1）→ 补偿进队，绝不谎报已投递。
         const slot = reserveTurn(peer.conversation.agentId, sessionId);
         if (slot === undefined) {
-          const verdict = await queueSessionInput(peer.conversation.agentId, sessionId, params.message, "followUp", origin);
+          const verdict = await queueSessionInput(peer.conversation.agentId, sessionId, params.message, origin);
           if ("code" in verdict && verdict.code !== "session_idle") {
             throw new Error(`Could not queue the message for ${params.agent}: ${verdict.code === "error" ? verdict.message : verdict.code}`);
           }

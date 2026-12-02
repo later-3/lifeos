@@ -220,7 +220,7 @@ export function registerRoomRoutes(app: Hono, ctx: RoomRoutesContext): void {
     const slot = reserveTurn(mentionedAgentId, sessionId);
     if (slot === undefined) {
       const error = problem("session_running",
-        `"${mentionedAgentId}" 这一轮还没结束，消息没有发出：等它跑完再发 / 生成中按 Enter 插话（steer）/ 点停止（Esc）打断后重发`, 409);
+        `"${mentionedAgentId}" 这一轮还没结束，消息没有发出：等它跑完再发 / 打断后重发`, 409);
       return c.json(error.body, error.status);
     }
 

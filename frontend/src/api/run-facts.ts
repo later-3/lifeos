@@ -4,7 +4,16 @@
 
 export type TurnStateMini = "running" | "done" | "error";
 export type TurnFact = { turnId: string; state: TurnStateMini; at: number };
-export type QueueItem = { behavior: "steer" | "followUp"; text: string };
+/**
+ * 排队项（E 阶段）：**服务端是唯一事实源**（`state/queued/`）。
+ * 前端这里只留"渲染用得到的四个字段"，由 `queue_changed` 整体替换。
+ */
+export type QueueItem = {
+  id: string;
+  text: string;
+  from: { kind: "user" } | { kind: "agent"; agentId: string; name?: string };
+  createdAt: string;
+};
 
 export type RunFacts = {
   /** snapshot.running[]：进程内所有在跑会话的会话 id 集 */
@@ -13,7 +22,13 @@ export type RunFacts = {
   lastTurn: Record<string, TurnFact | undefined>;
   /** 完成未读：回合 done/error 但该会话不是当时的焦点 */
   unread: Record<string, true | undefined>;
-  /** 排队区（本期仅可见）：会话在跑时投递的 steer/followUp */
+  /**
+   * 排队区：**服务端推送的整体快照**（`queue_changed`）。
+   *
+   * 为什么不再由前端本地累加：队列要能刷新可见、能单条改删调序、能被"继续发送"触发，
+   * 这些都必须以服务端那份为准；前端自己记一份必然与它漂移
+   * （specs/code/api/api.md 2.7「同一个对象只有一个形状、一处实现」）。
+   */
   queue: Record<string, QueueItem[] | undefined>;
   /** 会话归属（任务 0008）：状态映射要用它做 Session → Project → Agent 的聚合 */
   meta: Record<string, { agentId: string; projectId?: string | undefined } | undefined>;
@@ -63,10 +78,11 @@ export function applyRunEvent(facts: RunFacts, event: RunStreamEvent, now: numbe
     const unread: Record<string, true | undefined> = { ...facts.unread };
     if ((event.state === "done" || event.state === "error") && sid !== focusSessionId) unread[sid] = true;
     const meta = withMeta(facts.meta, sid, event.agentId, event.projectId);
-    if (event.state !== "running") {
-      const queue: Record<string, QueueItem[] | undefined> = { ...facts.queue, [sid]: undefined };
-      return { ...facts, lastTurn, unread, queue, meta };
-    }
+    /*
+     * 回合收尾**不再顺手清队列**：队列的下一条会被服务端自动发出去（E-7），
+     * 那之后队列仍然非空（还剩几条）。清不清由服务端 `queue_changed` 说了算 ——
+     * 前端凭"这一轮结束了"猜一次，会让用户看到队列先消失再出现。
+     */
     return { ...facts, lastTurn, unread, meta };
   }
   return facts;
@@ -93,16 +109,21 @@ export function markViewed(facts: RunFacts, sessionId: string): RunFacts {
   return { ...facts, unread };
 }
 
-/** 排队区入列（本期仅可见）。 */
-export function queueAdd(facts: RunFacts, sessionId: string, item: QueueItem): RunFacts {
-  const rows = [...(facts.queue[sessionId] ?? []), item];
-  return { ...facts, queue: { ...facts.queue, [sessionId]: rows } };
-}
-
-/** 回合收尾即清排队区（turn done/error 已在 applyRunEvent 处理 snapshot 路径，这里给 abort/手动清）。 */
-export function queueClear(facts: RunFacts, sessionId: string): RunFacts {
-  if (facts.queue[sessionId] === undefined) return facts;
-  return { ...facts, queue: { ...facts.queue, [sessionId]: undefined } };
+/**
+ * 排队区整体替换（`queue_changed` 与 `GET …/queue` 两条路都调它）。
+ *
+ * **整体快照而不是增量**：队列就几条，增量要额外维护版本号与丢失重放；
+ * 服务端发的也是整体（`src/events.ts` 的 `queue_changed`）。
+ * 空数组 → 清掉该会话的槽（不留一个恒空的 key）。
+ */
+export function applyQueueSnapshot(facts: RunFacts, sessionId: string, items: QueueItem[]): RunFacts {
+  if (items.length === 0) {
+    if (facts.queue[sessionId] === undefined) return facts;
+    const queue = { ...facts.queue };
+    delete queue[sessionId];
+    return { ...facts, queue };
+  }
+  return { ...facts, queue: { ...facts.queue, [sessionId]: items } };
 }
 
 /** 服务端明确说某会话不在跑时，清掉残留的 running 事实（切回会话/后台回合结束后）。 */

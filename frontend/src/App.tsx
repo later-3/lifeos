@@ -82,6 +82,9 @@ import { originsOf, type ThinkingOrigin } from "./api/thinking-origin";
 import { fetchJsonWithTimeout, failureLogOf, failureTextOf, withTimeout, type LoadFailure, type LoadResult } from "./api/fetch-timeout";
 import { createEventChannel } from "./api/event-channel";
 import { withThinkingSlot } from "./api/thinking-queue";
+import { QueuePanel } from "./views/queue-panel";
+import { NoticesPanel } from "./views/notices-panel";
+import { applyNotices, emptyNoticeState, markAllRead as markAllNoticesRead, markOneRead, unreadOf, type Notice, type NoticeState } from "./api/notice-state";
 import { loadToolPayload } from "./api/tool-payload";
 import { applyCompactionEvent, compactionLabelOf, IDLE_COMPACTION, reasonTextOf, type CompactionState } from "./api/compaction-state";
 import { TurnInspector } from "./views/SessionHistory";
@@ -903,6 +906,15 @@ export default function App() {
    * （`mobileNav` / `mobileNavLevel` 已由 `useOverlays` 提供，见上方解构——Task 0017 · P5。）
    */
   const [mobileActionsOpen, setMobileActionsOpen] = useState(false);
+  /**
+   * 通知中心（E2）：铃铛 + 抽屉。
+   *
+   * 为什么要有它：toast 是纯瞬时的（2.6s / 8s 后从数组里删掉），用户没盯着屏幕的那一刻
+   * 发生了什么，之后就再也查不回来（用户 2026-11-30：「现在是通知了一会儿就消失了，没法查看历史的」）。
+   * 这里是**可查的历史**，toast 保留为"此刻的反馈"，两者并存。
+   */
+  const [notices, setNotices] = useState<NoticeState>(emptyNoticeState);
+  const [noticesOpen, setNoticesOpen] = useState(false);
   /** 切会话/换 Agent 时收起：动作层里全是"当前上下文"的动作，留着会指向旧会话。 */
   useEffect(() => { setMobileActionsOpen(false); }, [sessionId, agent?.id]);
   const mobileHistoryPushed = useRef(false);
@@ -1691,6 +1703,8 @@ export default function App() {
 const SESSION_LOAD_TIMEOUT_MS = 15_000;
 /** 列表聚合（`/groups`）：单个响应更大（全部项目的会话摘要），但仍远小于会话详情，取同一档。 */
 const GROUPS_LOAD_TIMEOUT_MS = 15_000;
+/** 排队区：与它同类（读路径 10s 档，frontend 2.33）。 */
+const QUEUE_LOAD_TIMEOUT_MS = 10_000;
 /** 对账端点与思考正文：小响应、非关键路径，10s 足够且更快给出出口。 */
 const RECONCILE_TIMEOUT_MS = 10_000;
 const THINKING_LOAD_TIMEOUT_MS = 10_000;
@@ -2578,6 +2592,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     }
     // 刻度列表（Task 0020）：整会话一份，与会话详情并行取；失败只是竖条不出现，不阻塞会话
     if (current.current === sid) void loadRailTicks(a.id, sid);
+    /*
+     * 排队区（E 阶段）：**打开会话就要取一次**，不能只靠 `queue_changed`。
+     * 队列是落盘的（E-3 刷新后仍在），而事件只在"变化时"推 —— 刷新页面后没人会推，
+     * 只订阅事件的界面会永远显示空队列。
+     */
+    if (current.current === sid) void loadQueue(a.id, sid);
     // 切回来时这一轮可能还在跑：必须恢复生成态，否则下一条会被当成"新回合"（C120）
     if (current.current === sid && data?.meta?.running === true) {
       busyRef.current = true;
@@ -2629,6 +2649,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     setResolving(true);
     setAgent(a);
     ctx.current = { agentId: a.id };
+    // 通知中心（E2）：切助手就取一次（落盘的，不能只靠事件）
+    void loadNotices(a.id);
     current.current = undefined;
     activeTurnIdRef.current = null;
     busySessionRef.current = undefined;
@@ -3122,6 +3144,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       case "row":
         applyRowPatch(action.agentId, action.sessionId, action.patch as RowPatchPayload, action.projectId);
         return;
+      case "queue-changed":
+        // 排队区只认服务端那一份（E 阶段）：整体替换，删/改/调序/自动下发都会推一条
+        setRunFacts((previous) => applyQueueSnapshot(previous, action.sessionId, action.items as QueueItem[]));
+        return;
+      case "notices-changed":
+        // 通知中心（E2）：整体快照 + 未读数（服务端是唯一事实源，与队列同一条纪律）
+        setNotices((previous) => applyNotices(previous, action.agentId, action.items as Notice[], action.unread));
+        return;
       case "agents-changed":
         void onAgentsChanged();
         return;
@@ -3255,6 +3285,46 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   }
 
   /** 从完成提示切过去：切 Agent（如需）→ 项目 → 会话。 */
+  /**
+   * 取一次通知中心（E2）。
+   *
+   * 与队列同一个理由：通知是**落盘**的，而事件只在变化时推 —— 刷新页面后没人会推，
+   * 只订阅事件的界面会永远显示"没有通知"。
+   */
+  async function loadNotices(aid: string): Promise<void> {
+    const result = await fetchJsonWithTimeout<{ items?: Notice[]; unread?: number }>(
+      `/api/agents/${encodeURIComponent(aid)}/notices`,
+      QUEUE_LOAD_TIMEOUT_MS,
+      "notices",
+    );
+    if (!result.ok) return;   // 通知取不到不影响主内容（它只是历史）
+    setNotices((previous) => applyNotices(
+      previous, aid,
+      Array.isArray(result.value.items) ? result.value.items : [],
+      typeof result.value.unread === "number" ? result.value.unread : 0,
+    ));
+  }
+
+  /** 点一条通知：跳过去并标它已读（服务端随后推校准）。 */
+  async function openNotice(notice: Notice): Promise<void> {
+    const aid = agent?.id;
+    if (aid !== undefined) {
+      setNotices((previous) => markOneRead(previous, aid, notice.id));
+      void fetch(`/api/agents/${encodeURIComponent(aid)}/notices/read`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ids: [notice.id] }),
+      }).catch(() => undefined);
+    }
+    setNoticesOpen(false);
+    if (notice.sessionId !== undefined) await openFromNotice(aid ?? "", notice.sessionId);
+  }
+
+  async function markAllNotices(): Promise<void> {
+    const aid = agent?.id;
+    if (aid === undefined) return;
+    setNotices((previous) => markAllNoticesRead(previous, aid));
+    void fetch(`/api/agents/${encodeURIComponent(aid)}/notices/read`, { method: "POST" }).catch(() => undefined);
+  }
+
   async function openFromNotice(agentId: string, sessionId: string): Promise<void> {
     const target = agents.find((item) => item.id === agentId);
     if (target === undefined) return;
@@ -3368,6 +3438,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         }
         if (offline) setTailError("后端暂时不可用" + (items.length > 0 ? "，当前显示的是上次的数据" : "") + "。检查服务是否在运行，恢复后刷新即可。");
         setAgents(items);
+        /*
+         * 通知中心（E2）：**启动时也要取一次**。
+         * 只在 selectAgent 里取不够 —— 开机自动选中的那个 Agent 不走 `selectAgent`
+         * （实测：刷新后角标一直是 0，直到手动切一次助手）。
+         */
+        if (items[0] !== undefined) void loadNotices(items[0].id);
         /*
          * 助手列"已确认"（Task 0019）：成功或失败都算——失败时列表是缓存，也已经是终态
          * （上面已经给了"后端不可用"的出口）。这样骨架只出现在"真的还没有任何数据"那一瞬。
@@ -3523,6 +3599,23 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     }
   }
 
+  /**
+   * 取一次排队区（E 阶段）。
+   *
+   * 失败**静默**（只是队列区不显示）—— 队列不是主内容，一个取不到它不该弹错误。
+   * 但要走带闸的 `fetchJsonWithTimeout`（frontend 2.33）：没有闸的读请求会永久等待。
+   */
+  async function loadQueue(aid: string, sid: string): Promise<void> {
+    const result = await fetchJsonWithTimeout<{ items?: QueueItem[] }>(
+      `/api/agents/${encodeURIComponent(aid)}/sessions/${encodeURIComponent(sid)}/queue`,
+      QUEUE_LOAD_TIMEOUT_MS,
+      "queue",
+    );
+    if (!result.ok) return;
+    if (current.current !== sid) return;   // 切走了：不把旧会话的队列填进新会话（C120 同款守卫）
+    setRunFacts((previous) => applyQueueSnapshot(previous, sid, Array.isArray(result.value.items) ? result.value.items : []));
+  }
+
   async function commitRename(session: SessionItem, value: string) {
     setRenaming(undefined);
     const trimmed = value.trim();
@@ -3537,6 +3630,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     if (agent === undefined) return;
     const response = await fetch(`/api/agents/${agent.id}/sessions/${session.sessionId}`, { method: "DELETE" });
     if (!response.ok) return;
+    // 会话没了，它的排队区也不该留着（服务端已随删除清掉；这里清本地那份）
+    setRunFacts((previous) => applyQueueSnapshot(previous, session.sessionId, []));
     // 会话没了，它那份未发送的图片草稿也失去归属：不清理就会在长开标签里永久占着 base64（单张上限 10MB）
     setAttachmentMap((map) => {
       if (map[session.sessionId] === undefined) return map;
@@ -3631,21 +3726,36 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       }
     }
     if (busyRef.current) {
-      // 生成中投入输入 = Pi 原生 steer（插进当前思考）；空闲被后端 409（决策 b）→ 改发新回合
+      /*
+       * 运行中发消息 → **进排队**（E 阶段：我们自己的队列，不是 Pi 的 steer）。
+       *
+       * 用户的动作只有两个：发消息（运行中就排队）、打断（Esc）。没有"插话"这个概念。
+       * 队列由服务端持有（`state/queued/`），这里只发一条请求，界面等 `queue_changed` 回来才更新 ——
+       * 前端自己往数组里 push 会与服务端那份漂移（刷新就露馅）。
+       *
+       * 空闲时被后端判 409 `session_idle`（时间差，这一轮刚好结束）→ 改发普通新回合，
+       * 不吞掉用户这条输入。
+       */
       const response = await fetch(`/api/agents/${agent.id}/sessions/${sid}/messages`, {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, behavior: "steer" }),
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, behavior: "followUp" }),
       }).catch(() => undefined);
       if (response?.status === 409 && (await response.json().catch(() => ({ }) as { error?: { code?: string } })).error?.code === "session_idle") {
-        toast("会话已空闲：改为新回合发送", "success");     // 决策 b 的透明化：一次提示，随后走普通发送
-        // 落入下方普通发送分支（busyRef 会被重置）
+        // 刚好空闲了：落到下方普通发送（不提示"改为新回合"——用户没做错任何事）
         busyRef.current = false; busySessionRef.current = undefined; setBusy(false);
       } else if (response?.ok === true) {
+        /*
+         * 清输入用 main 提取的 `clearInput()`（Task 0043 输入框独立化），
+         * 但**不**设 `busySessionRef` / **不**往 `messages` 塞这条 user 消息 ——
+         * 它还在队列里没发出去（E 阶段的语义，见下方 toast）。
+         */
         clearInput();
-        busySessionRef.current = sid;
-        setMessages((list) => [...list, { role: "user", text, blocks: userBlocks(text, pending) }]);
         if (pending.length > 0) { setAttachments([]); attachmentsRef.current = { key: draftKey, images: [] }; }
-        toast("已插话（steer，不影响当前轮继续）");
-        if (sid !== undefined) setRunFacts((f) => queueAdd(f, sid, { behavior: "steer", text }));
+        /*
+         * 不往 messages 里塞这条 user 消息：它还没发出去（在队列里）。
+         * 真发出去时服务端会跑一轮并落盘，消息列表按服务端事实渲染
+         * （否则用户会看到"我说了两遍"：队列里一条 + 消息流里一条）。
+         */
+        toast("已排队：本轮结束后自动发送");
         return;
       }
     }
@@ -3896,8 +4006,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 而不是"这一轮整个不要了"。没在重试时才退回整套打断语义。
    */
   async function stop() {
-    if (sessionId !== undefined) setRunFacts((f) => queueClear(f, sessionId));
-
+    /*
+     * **不清队列**：打断（用户 2026-11-30）"不自动下发队列消息，需要手动触发"——
+     * 队列还在，用户点「继续发送」才发。这里本地清掉会让队列凭空消失（服务端那份还在）。
+     */
     if (agent === undefined || sessionId === undefined) return;
     if (retry !== undefined) {
       const retryResponse = await fetch(`/api/agents/${agent.id}/sessions/${sessionId}/retry/abort`, { method: "POST" }).catch(() => undefined);
@@ -4836,6 +4948,20 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     <div className="relative flex bg-surface text-ink-900" style={{ height: "var(--app-height, 100dvh)" }}>
       {!isMobile && <NavRail groups={railGroups} bottom={railBottom} />}
 
+      {/*
+        通知中心抽屉（E2）：浮在最上层（`layer-popover`），不进任何列的布局。
+        与 toast 并存：toast 说"刚刚发生了什么"，抽屉回答"之前发生过什么"。
+      */}
+      {noticesOpen && agent !== undefined && (
+        <NoticesPanel
+          items={notices.byAgent[agent.id] ?? EMPTY_NOTICES}
+          now={Date.now()}
+          onJump={(notice) => void openNotice(notice)}
+          onMarkAllRead={() => void markAllNotices()}
+          onClose={() => setNoticesOpen(false)}
+        />
+      )}
+
       {/* 左三列：宽窗口并列；窄窗口改浮层抽屉（聊天保底不被压破） */}
       {!isMobile && !box.overlayLeft && leftColumns}
 
@@ -4954,6 +5080,30 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           {/* 快捷显示设置（老位置）：桌面显示、手机隐藏（手机去设置页）。
               className 里用 `hidden sm:inline-flex` 会让 IconButton 自带的 inline-flex 失效，
               所以外面套一层条件渲染的容器 —— 与页面里其它"手机不渲染"的写法一致。 */}
+          {/*
+            通知中心（E2）：铃铛 + 未读角标。**桌面与手机都放**——
+            手机上它比"完整历史"更常被需要（后台会话的结果只能从这里回查）。
+          */}
+          <span className="relative shrink-0">
+            <IconButton label={unreadOf(notices, agent?.id) > 0 ? `通知（${unreadOf(notices, agent?.id)} 条未读）` : "通知"}
+              size="lg" active={noticesOpen}
+              onClick={() => { setNoticesOpen((open) => !open); if (!noticesOpen && agent !== undefined) void loadNotices(agent.id); }}>
+              <AppIcon name="bell" size={16} />
+            </IconButton>
+            {unreadOf(notices, agent?.id) > 0 && (
+              /*
+               * 角标：与列表行同一套语义色（`success-soft`/`success`，frontend 2.14）。
+               * 数字上限显示 9+：角标是"有没有"的信号，精确数字在抽屉里。
+               */
+              // 尺寸走内联 style：角标是"有没有新通知"的信号，14px 是它的可读下限
+              // （tokens 里没有这么小的档，硬套一个更大的 token 会让角标盖住铃铛）。
+              <span data-testid="notices-badge" aria-hidden="true"
+                className="pointer-events-none absolute -right-0.5 -top-0.5 rounded-full bg-success px-1 text-center text-white"
+                style={{ minWidth: 14, height: 14, fontSize: 10, lineHeight: "14px" }}>
+                {unreadOf(notices, agent?.id) > 9 ? "9+" : unreadOf(notices, agent?.id)}
+              </span>
+            )}
+          </span>
           {!isMobile && (
             <DisplayPrefsPanel prefs={prefs} viewport={viewportWidth} onChange={setPrefs}
               open={displayPrefsOpen} onOpenChange={setDisplayPrefsOpen} />
@@ -5552,16 +5702,19 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 </IconButton>
               </div>
             )}
-            {/* 排队区（P2·2.2）：本期仅可见（显示≠功能）；回合收尾/打断自动清 */}
-            {sessionId !== undefined && (runFacts.queue[sessionId] ?? []).length > 0 && (
-              <div data-testid="run-queue" className="mb-1 space-y-1">
-                {(runFacts.queue[sessionId] ?? []).map((item, i) => (
-                  <div key={i} className="inline-flex items-center gap-2 rounded bg-surface px-2 py-1 text-micro text-ink-500 ring-1 ring-line">
-                    <span>{item.behavior === "steer" ? "已插话（steer · 随本轮处理）" : "已排队（followUp · 下一轮发送）"}</span>
-                    <span className="max-w-40 truncate">{item.text}</span>
-                  </div>
-                ))}
-              </div>
+            {/*
+              排队区（E 阶段）：**服务端是唯一事实源** —— 内容来自 `queue_changed` 事件，
+              四个动作与「继续发送」都发请求后等服务端推回来，不在本地改（api 2.7）。
+            */}
+            {sessionId !== undefined && agent !== undefined && (runFacts.queue[sessionId] ?? []).length > 0 && (
+              <QueuePanel
+                agentId={agent.id}
+                sessionId={sessionId}
+                items={runFacts.queue[sessionId] ?? EMPTY_QUEUE}
+                running={isRunning(runFacts, sessionId)}
+                onError={(message) => toast(message, "error")}
+                onDone={(message) => toast(message, "success")}
+              />
             )}
             {/*
               输入框（Task 0043）：草稿文本与斜杠面板在 `views/Composer.tsx` 里自管，
@@ -5867,7 +6020,16 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
 }
 
 import { logger } from "./api/logger";
-import { emptyRunFacts, markViewed, applyRunEvent, applyRunningFacts, applySnapshotFacts, queueAdd, queueClear, rememberMeta, settleStopped, startedAtOf } from "./api/run-facts";
+import { emptyRunFacts, isRunning, markViewed, applyQueueSnapshot, applyRunEvent, applyRunningFacts, applySnapshotFacts, rememberMeta, settleStopped, startedAtOf } from "./api/run-facts";
+import type { QueueItem } from "./api/run-facts";
+
+/**
+ * 空队列的**稳定引用**（specs/code/frontend/code.md 2.31 的同一条纪律）：
+ * 每次渲染新建 `[]` 会让订阅它的子组件缓存与 memo 全部失效。
+ */
+const EMPTY_QUEUE: QueueItem[] = [];
+/** 空通知列表的稳定引用（同 `EMPTY_QUEUE` 的理由）。 */
+const EMPTY_NOTICES: Notice[] = [];
 import { routeEvent, type RouteAction, type RouteEvent, type RouteFocus } from "./api/event-router";
 import { deriveStatus, projectKey, type StatusFacts } from "./api/status-map";
 import { nextSlotEntry, reconcileRunningSlots, slotOfActivity, staleRunningSlots, type SlotEntry } from "./api/session-slots";

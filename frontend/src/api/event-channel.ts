@@ -229,4 +229,13 @@ export const CHANNEL_EVENT_NAMES = [
    * 反向校验这张表，漏了就变红）。
    */
   "compaction",
+  /**
+   * 会话队列变化（E 阶段）：整体快照。
+   *
+   * 与 `review_open` 同一条纪律 —— 漏在这张表里，SSE 兼容路径上收不到，
+   * 而 WS 路径正常，缺陷只在排障/只读脚本那条路上出现（最难被发现的一种）。
+   */
+  "queue_changed",
+  /** 通知中心变化（E2）：整体快照 + 未读数。与 `queue_changed` 同一条纪律。 */
+  "notices_changed",
 ] as const;

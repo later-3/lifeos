@@ -20,7 +20,7 @@ import { resolveTaskDir } from "./tasks.ts";
 import {
   abortRetryOf, abortSession, annotationsOf, appendAnnotation, consumeAnnotations, toStoredAnnotation,
   applyAgentDefaultModel, broadcast, compactSession, createSession, deleteSession, getSession, displayMessagesOf, sessionImageBytesOf, pendingSessions,
-  applyAgentDefaultThinking, cwdForSession, nameSessionFromFirstMessage, pruneSessionViewsOnce, reserveTurn, sessionExists, sessionIntegrity, turnLastOf, queueSessionInput, readSessionEntries, renameSession, runTurn, sessionCwd, sessionMeta, payloadMetaOf,
+  applyAgentDefaultThinking, cwdForSession, nameSessionFromFirstMessage, pruneSessionViewsOnce, reserveTurn, resumeQueue, sessionExists, sessionIntegrity, turnLastOf, queueSessionInput, readSessionEntries, renameSession, runTurn, sessionCwd, sessionMeta, payloadMetaOf,
   setSessionModel, setSessionThinking, globalSnapshot, THINKING_LEVELS, markSessionViewed, projectIdOfSession,
 } from "./agent-host.ts";
 import { browse, listTree, readContent, readRoots, registerRoot } from "./fs.ts";
@@ -145,6 +145,9 @@ async function readModelsProviders(): Promise<Record<string, string[]>> {
 const agentConfigPath = (id: string) => join(agentsRoot(), id, "projects", "workspace", "config.json");
 
 import { problem } from "./problem.ts";
+import { clearQueued, moveQueued, readQueue, removeQueued, updateQueued } from "./session-queue.ts";
+import { markNoticesRead, readNotices, unreadCountOf } from "./notices.ts";
+import { isSafeSegment } from "./safe-segment.ts";
 import { registerRoomRoutes } from "./room-routes.ts";
 
 /** 某 project 的会话目录：结构即事实（`agents/<id>/projects/<pid>/sessions/`，协议 §12.1）。 */
@@ -820,28 +823,37 @@ app.use(async (c, next) => {
         return c.json(error.body, error.status);
       }
     }
-    // 生成中投入输入：对接 Pi 原生 steer / followUp（不自造客户端队列）
+    /*
+     * 生成中投入输入 → 进**我们自己的队列**（E 阶段）。
+     *
+     * `behavior` 参数保留但废弃：现在只有一种队列（不再分 steer / followUp）。
+     * 存量调用方还传它也不会报错（agent-host 里记一条 warn）。
+     */
     if (behavior !== undefined) {
-      const verdict = await queueSessionInput(agent.id, sessionId, body.text, behavior);
+      const verdict = await queueSessionInput(agent.id, sessionId, body.text);
       if ("code" in verdict) {
         if (verdict.code === "session_not_found") { const error = problem("session_not_found", "找不到这个会话", 404); return c.json(error.body, error.status); }
         if (verdict.code === "session_idle") {
           const error = problem("session_idle", "会话空闲：改为新回合处理（决策 b）", 409); return c.json(error.body, error.status);
         }
         if (verdict.code === "error") {
-          const error = problem("steer_failed", verdict.message, 400); return c.json(error.body, error.status);
+          const error = problem("queue_failed", verdict.message, 400); return c.json(error.body, error.status);
         }
         const error = problem("session_not_found", "找不到这个会话", 404); return c.json(error.body, error.status);
       }
-      return c.json({ queued: verdict.queued }, 202);
+      return c.json({ queued: true }, 202);
     }
     // 新回合：先**同步占位**拿到判决（202 / 409），再后台跑整轮。
     // 只 `await runTurn()` 是不可行的（实测 300s 超时）：它是 async，会连带等整轮结束，
     // 202 就一直不返回。所以占位与执行分开（02-design L1/L2）。
     const slot = reserveTurn(agent.id, sessionId);
     if (slot === undefined) {
+      /*
+       * 三种出口（api 2.11）：等它跑完 / 带 `behavior` 发（进队列，本轮结束后自动发）/ 打断后重发。
+       * **不再有"插话"**（用户 2026-11-30：动作只有"发消息"和"打断"两个）。
+       */
       const error = problem("session_running",
-        "这一轮还没结束，新消息没有发出：等它跑完再发 / 生成中按 Enter 插话（steer）/ 点停止（Esc）打断后重发", 409);
+        "这一轮还没结束，新消息没有发出：等它跑完再发 / 带 behavior 发送（进队列，本轮结束后自动发）/ 打断后重发", 409);
       return c.json(error.body, error.status);
     }
     nameSessionFromFirstMessage(agent.id, sessionId, body.text);   // 同步命名：返回 202 时标题已生效（会话维护，提交 a08a21e）
@@ -864,6 +876,114 @@ app.use(async (c, next) => {
     });
     // 202 立刻带回 turnId：调用方（前端/工具/排查工具）要用它认领这一轮（Task 0014 · L4）。
     return c.json({ accepted: true, images: images.images.length, turnId: slot.turnId }, 202);
+  });
+
+  // ── 通知中心（E2）：通知要有历史（用户 2026-11-30：「现在是通知了一会儿就消失了，没法查看历史的」）──
+
+  app.get("/api/agents/:id/notices", async (c) => {
+    const agent = await readAgent(c.req.param("id"));
+    if (agent === undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
+    const file = await readNotices(agent.id);
+    return c.json({ items: file.items, unread: unreadCountOf(file) });
+  });
+
+  /** 标已读：不传 `ids` = 全部（"全部标为已读"是同一个动作的边角）。 */
+  app.post("/api/agents/:id/notices/read", async (c) => {
+    const agent = await readAgent(c.req.param("id"));
+    if (agent === undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
+    const body = await c.req.json().catch(() => undefined) as { ids?: unknown } | undefined;
+    if (body !== undefined && body.ids !== undefined) {
+      if (!Array.isArray(body.ids) || body.ids.some((id) => typeof id !== "string")) {
+        const error = problem("invalid_request", "ids 必须是字符串数组", 400); return c.json(error.body, error.status);
+      }
+    }
+    const ids = Array.isArray(body?.ids) ? body.ids as string[] : undefined;
+    const file = await markNoticesRead(agent.id, ids);
+    return c.json({ items: file.items, unread: unreadCountOf(file) });
+  });
+
+  // ── 会话队列（E 阶段）：运行中发的消息在这里排队，回合结束按顺序下发 ──
+  //
+  // 一条队列 = 一条会话（用户 2026-11-30：「要和具体的 session 绑定」）：
+  // 路径里 agentId 与 sessionId 两段都在，A 的队列不可能出现在 B。
+
+  app.get("/api/agents/:id/sessions/:sessionId/queue", async (c) => {
+    const agent = await readAgent(c.req.param("id"));
+    if (agent === undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
+    const sessionId = c.req.param("sessionId");
+    if (!isSafeSegment(sessionId)) { const error = problem("invalid_request", "sessionId 不合法", 400); return c.json(error.body, error.status); }
+    const exists = await sessionExists(agent.id, sessionId).catch(() => false);
+    if (!exists) { const error = problem("session_not_found", "找不到这个会话", 404); return c.json(error.body, error.status); }
+    // 只有跑起来的会话才有内存里的队列；磁盘上有就读它（刷新后仍在 = E-3）。
+    const queue = await readQueue(agent.id, sessionId);
+    return c.json({ items: queue.items });
+  });
+
+  app.patch("/api/agents/:id/sessions/:sessionId/queue/:itemId", async (c) => {
+    const agent = await readAgent(c.req.param("id"));
+    if (agent === undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
+    const sessionId = c.req.param("sessionId");
+    const itemId = c.req.param("itemId");
+    if (!isSafeSegment(sessionId) || !isSafeSegment(itemId)) { const error = problem("invalid_request", "参数不合法", 400); return c.json(error.body, error.status); }
+    const body = await c.req.json().catch(() => undefined) as { text?: unknown } | undefined;
+    if (body === undefined || typeof body.text !== "string") { const error = problem("invalid_request", "需要 text", 400); return c.json(error.body, error.status); }
+    const result = await updateQueued(agent.id, sessionId, itemId, body.text);
+    if (!result.ok) {
+      if (result.code === "queue_item_not_found") { const error = problem("queue_item_not_found", "找不到这条排队消息", 404); return c.json(error.body, error.status); }
+      const error = problem("invalid_request", "text 不能为空", 400); return c.json(error.body, error.status);
+    }
+    return c.json({ items: result.items });
+  });
+
+  app.delete("/api/agents/:id/sessions/:sessionId/queue/:itemId", async (c) => {
+    const agent = await readAgent(c.req.param("id"));
+    if (agent === undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
+    const sessionId = c.req.param("sessionId");
+    const itemId = c.req.param("itemId");
+    if (!isSafeSegment(sessionId) || !isSafeSegment(itemId)) { const error = problem("invalid_request", "参数不合法", 400); return c.json(error.body, error.status); }
+    const result = await removeQueued(agent.id, sessionId, itemId);
+    if (!result.ok) { const error = problem("queue_item_not_found", "找不到这条排队消息", 404); return c.json(error.body, error.status); }
+    return c.json({ items: result.items });
+  });
+
+  // 调序：把某条移到 to（0-based，越界 = invalid_request，不夹取）
+  app.post("/api/agents/:id/sessions/:sessionId/queue/:itemId/move", async (c) => {
+    const agent = await readAgent(c.req.param("id"));
+    if (agent === undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
+    const sessionId = c.req.param("sessionId");
+    const itemId = c.req.param("itemId");
+    if (!isSafeSegment(sessionId) || !isSafeSegment(itemId)) { const error = problem("invalid_request", "参数不合法", 400); return c.json(error.body, error.status); }
+    const body = await c.req.json().catch(() => undefined) as { to?: unknown } | undefined;
+    if (body === undefined || typeof body.to !== "number") { const error = problem("invalid_request", "需要 to（数字）", 400); return c.json(error.body, error.status); }
+    const result = await moveQueued(agent.id, sessionId, itemId, body.to);
+    if (!result.ok) {
+      if (result.code === "queue_item_not_found") { const error = problem("queue_item_not_found", "找不到这条排队消息", 404); return c.json(error.body, error.status); }
+      const error = problem("invalid_request", "to 越界", 400); return c.json(error.body, error.status);
+    }
+    return c.json({ items: result.items });
+  });
+
+  // 手动下发（打断之后用）：把队首那条发出去。会话在跑 → 409（有别的出口：等它完 / 打断）
+  app.post("/api/agents/:id/sessions/:sessionId/queue/resume", async (c) => {
+    const agent = await readAgent(c.req.param("id"));
+    if (agent === undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
+    const sessionId = c.req.param("sessionId");
+    if (!isSafeSegment(sessionId)) { const error = problem("invalid_request", "sessionId 不合法", 400); return c.json(error.body, error.status); }
+    const exists = await sessionExists(agent.id, sessionId).catch(() => false);
+    if (!exists) { const error = problem("session_not_found", "找不到这个会话", 404); return c.json(error.body, error.status); }
+    const result = await resumeQueue(agent.id, sessionId);
+    if (!result.ok) { const error = problem(result.code, result.message, 409); return c.json(error.body, error.status); }
+    return c.json({ sent: result.sent }, 202);
+  });
+
+  // 清空整条队列（用户主动放弃）
+  app.delete("/api/agents/:id/sessions/:sessionId/queue", async (c) => {
+    const agent = await readAgent(c.req.param("id"));
+    if (agent === undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
+    const sessionId = c.req.param("sessionId");
+    if (!isSafeSegment(sessionId)) { const error = problem("invalid_request", "sessionId 不合法", 400); return c.json(error.body, error.status); }
+    const removed = await clearQueued(agent.id, sessionId);
+    return c.json({ removed });
   });
 
   // 打断（Pi abort()）：run 的 finally 会照常发 done，前端据此收尾

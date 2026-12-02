@@ -226,26 +226,41 @@ test("T42 重启（重新从文件打开会话）后 speaker 不变", async () =
 // T37 插话 / 排队也写身份
 // ─────────────────────────────────────────────────────────────
 
-test("T37 steer 排队也写 origin（插话不丢身份）", async () => {
+test("T37 运行中发消息 → 进我们自己的队列（不再写 origin，也不再走 Pi 的 steer）", async () => {
+  /*
+   * 语义变更（E 阶段，用户 2026-11-30）：运行中发的消息**进我们自己的队列**，
+   * 由 queue-dispatch 在回合结束后按顺序下发。
+   *
+   * 旧断言是"插话也要记一条 origin"——那对应的是 Pi 的 steer（当场入 Pi 队列）。
+   * 现在队列项不是一轮，**不写 origin**；等真正下发时 `runTurn` 才写。
+   * 所以这条改成断言"队列里多了一条"，而 origin 仍然是 1（只有第一轮那条）。
+   */
   const { server, base, agentId, sid, state } = await setup();
   try {
     let release;
     state.session.prompt = async () => { await new Promise((resolve) => { release = resolve; }); };
     Object.defineProperty(state.session, "model", { value: undefined, configurable: true });
+    const { readQueue, clearQueued } = await import("../src/session-queue.ts");
 
     await fetch(`${base}/api/agents/${agentId}/sessions/${sid}/messages`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "第一轮" }),
     });
     for (let i = 0; i < 100 && originsOf(state).length === 0; i += 1) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(originsOf(state).length, 1, "前置：第一轮已经记了 origin");
 
-    const steer = await fetch(`${base}/api/agents/${agentId}/sessions/${sid}/messages`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "插一句", behavior: "steer" }),
+    const queued = await fetch(`${base}/api/agents/${agentId}/sessions/${sid}/messages`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "排队一条", behavior: "steer" }),
     });
-    assert.equal(steer.status, 202, "在跑时 steer 应被受理（不再被会话来源挡住）");
-    assert.equal(originsOf(state).length, 2, "插话也要记一条 origin");
+    assert.equal(queued.status, 202, "在跑时发消息应被受理（入队）");
+    const queue = await readQueue(agentId, sid);
+    assert.equal(queue.items.length, 1, "进的是我们自己的队列");
+    assert.equal(queue.items[0].text, "排队一条");
+    assert.deepEqual(queue.items[0].from, { kind: "user" }, "来源是用户");
+    assert.equal(originsOf(state).length, 1, "队列项**不是一轮**，不写 origin");
 
     release?.();
     await settle(agentId, sid, base, state);
+    await clearQueued(agentId, sid);
   } finally { server.close(); }
 });
 
