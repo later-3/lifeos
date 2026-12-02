@@ -68,17 +68,47 @@ export function canRequest(phase: PagerPhase, now: number): boolean {
 /**
  * 用户"想往上翻"的意图是否成立。
  *
- * 三个来源（lobe 的三个 handler 合成一个判据）：滚到顶附近、滚轮向上、向上键。
- * `scrollTop` 与 `viewportHeight` 都省略时表示"没有滚动条信息"（内容不足一屏）——
- * 这种情况**仍然算意图**，因为"不能滚"不等于"没有更早的"。
+ * ## 语义（2026-12-02 修正）
+ *
+ * 想取更早的历史 = **已经在顶部附近**，且（有上滚手势 **或** 已经贴到顶）。
+ *
+ * ## 原来错在哪（实测证据）
+ *
+ * 旧实现是 `scrollTop <= 200 || gesture === true` —— **第二个条件是"或"**，
+ * 意味着只要检测到上滚手势，**不管滚到哪里**都判定"要取更早"。
+ * 而 `onWheel` 每次上滚都会调 `escalateEarlier(true)`，于是：
+ *
+ * > 往上滚 30 次 → 发出 **13 次**分页请求（实测），每页插入 200 条 ≈ 2–3 万 px。
+ *
+ * 用户看到的"抽搐"就是这三件事同时发生：
+ *   ① 内容在上方不断插入（每次 2–3 万 px）
+ *   ② `scrollTop` 跟着补偿（我在 Task 0046 前一步刚修的）
+ *   ③ 用户的滚动位置被反复推动
+ *
+ * 更糟的是：用户明明在**往回翻历史**，最后却被带到 `scrollTop = 327297`
+ * （内容高 329481）—— 几乎回到底部。
+ *
+ * ## 边界（内容不足一屏）
+ *
+ * `scrollTop` 省略时表示"没有滚动条信息"。此时如果**没有手势**，不算意图
+ *（不能因为"不能滚"就去取历史）；有手势则算 —— 那种会话（整轮折成一张过程条）
+ * 可能完全不能滚，手势是它唯一的入口。
  */
 export function intendsEarlier(input: {
   scrollTop?: number | undefined;
   /** 向上滚轮 / 向上键 / 向下拖。 */
   gesture?: boolean | undefined;
 }): boolean {
-  if (input.scrollTop !== undefined) return input.scrollTop <= EARLIER_TRIGGER_PX || input.gesture === true;
-  return input.gesture === true;
+  if (input.scrollTop === undefined) {
+    /* 没有滚动条信息：只有显式手势才算（否则每次渲染都可能触发） */
+    return input.gesture === true;
+  }
+  /*
+   * 有滚动条：**必须已经在顶部附近**。
+   * 手势只是"允许"条件之一，不能单独成立 ——
+   * 否则用户在会话中间随便往上滚一格就会拉一页历史，把视口顶上三万像素。
+   */
+  return input.scrollTop <= EARLIER_TRIGGER_PX;
 }
 
 /** 开始一次请求。 */

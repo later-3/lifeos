@@ -58,3 +58,21 @@ test("首次渲染不补偿（previous 未初始化时跳过）", () => {
   const body = restoreEffect();
   assert.ok(body.includes("previous === undefined"), "首次渲染就来一次补偿，会凭空跳一下");
 });
+
+/* ── 与分页判据的联动（2026-12-02 第二处缺陷）──────────────── */
+
+test("贴顶判据用相对位置，不用被补偿污染的绝对 scrollTop", () => {
+  const idx = APP.indexOf("const relativeTop = Math.max(0, container.scrollTop - compensated.current);");
+  assert.ok(idx > 0, "escalateEarlier 用的是绝对 scrollTop —— 内容插入补偿后它会变成 28000+，于是贴顶永远判不成，分页卡死（实测：挂载停在 464 条不再增长）");
+  assert.ok(APP.includes("compensated.current += grew"), "补偿时没有累加 compensated");
+  assert.ok(APP.includes("compensated.current = 0"), "切会话时没有把补偿量归零");
+});
+
+test("往上滚轮不再无条件触发分页（手势不能单独成立）", () => {
+  const PAGER = readFileSync(new URL("../frontend/src/api/history-pager.ts", import.meta.url), "utf8");
+  const body = PAGER.slice(PAGER.indexOf("export function intendsEarlier"), PAGER.indexOf("export function startRequest"));
+  assert.equal(
+    /scrollTop <= EARLIER_TRIGGER_PX\s*\|\|\s*input\.gesture/.test(body), false,
+    "intendsEarlier 又变回手势或位置 —— 会话中间往上滚也会拉一页历史（实测 30 次滚轮 → 13 次请求）",
+  );
+});
