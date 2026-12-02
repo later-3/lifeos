@@ -74,7 +74,7 @@ import { MobileNav, type Level } from "./views/mobile-nav";
 import { MobileHeaderActions, MOBILE_HEADER_ACTIONS } from "./mobile-header-actions";
 import { useAppHeight, useEdgeBack, useIsMobile } from "./use-mobile";
 import { nextActionOfMessages, resendPlan, turnOutcomeOfMessages } from "./api/resend";
-import { conclusionHostOf, foldDecisionOf, isCardMessage } from "./api/turn-fold";
+import { conclusionHostOf, endedInFailure, foldDecisionOf, isCardMessage } from "./api/turn-fold";
 import { failureLabel, fixHint, type FailureKind } from "./api/failure-text";
 import type { TurnStep } from "./api/working";
 import { applyStreamEvent, blocksOfStream, createStreamState, finalTextOfStream, seedStreamState, textOfBlocks, type Phase, type StreamEvent } from "./api/stream-blocks";
@@ -1859,8 +1859,20 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
        * 为什么必须在这里而不是等 `await` 之后：那一段正是"画了缓存但还没拿到真相"的窗口，
        * 用户看到的是静态内容 + 没有生成信号 —— 如果这一轮其实在跑，那就是**静默显示旧内容**
        *（`frontend/code.md` 2.32 的反面）。等真相回来时下面那段会再校正一次，这不冲突。
+       *
+       * ## 缓存不得**复活**已经结束的回合（Task 0047）
+       *
+       * 用户 2026-12-02：点停止后（服务端 10:37:21 已 `runTurn` 完成）界面继续显示
+       * `3/4 · 模型处理 … 91s`、按钮还是停止钮、过程组还写"执行中"，而左侧列表已经没有呼吸数字了。
+       * 因果：`finishFocused` 先正确 `setBusy(false)`，紧接着调 `loadMessages()`；
+       * 而缓存里存的是**早些时候**那次详情响应的 `meta.running: true` → 这里又把 busy 设回来。
+       * 判据在 `api/running-verdict.ts`（可穷举）：服务端刚说的、或本地已收到的终态事实，
+       * 都压过缓存；只有“两样都没有”时缓存才是有效信号（那才是 Task 0044 · P2 的收益）。
        */
-      if (cachedRunningOf(cached)) {
+      if (shouldRestoreRunning({
+        cachedRunning: cachedRunningOf(cached),
+        knownTurn: runFactsRef.current.lastTurn[sid]?.state,
+      })) {
         busyRef.current = true;
         busySessionRef.current = sid;
         setBusy(true);
@@ -1880,6 +1892,25 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     }
     const data = loaded.value;
     if (current.current === sid) setLoadFailure(undefined);
+    /*
+     * **取回真相后必须收尾**（Task 0047）：这一段是 `openSession` 早就有、而 `loadMessages` 一直缺的。
+     *
+     * 没有它的现场：`finishFocused` 收到 `done` → 正确地 `setBusy(false)` → 紧接着调本函数
+     * → 缓存分支把 busy 又设回 true → 真相回来说 `running: false`，**却没有任何一行把它收回**。
+     * 于是界面永久停在「生成中」，用户只能反复点停止。
+     *
+     * 判据与 `openSession` 同源（`shouldSettleStopped`，可穷举）：不忙就不动；服务端说在跑就不动；
+     * 本地正在收增量也不动（那时一次取数结果可能与推流交错，由 `done` 事件负责收尾）。
+     * 这里的“忙”限定在**当前会话**上（C120：中途切走不得收拾别人的回合）。
+     */
+    if (shouldSettleStopped({
+      busy: busyRef.current && busyBelongsTo(busySessionRef.current, sid),
+      ...(data.meta !== undefined ? { serverRunning: data.meta.running } : {}),
+      streaming: streaming.current,
+    })) {
+      settleLocalTurn("取回会话详情：服务端已不在跑这一轮");
+      setRunFacts((f) => settleStopped(f, sid, Date.now()));   // 列表那侧的事实也一并收敛（与 openSession 同口径）
+    }
     // 会话文件引用断裂（C117）：消息可能"消失"，明确告诉用户，不要静默
     if ((data.integrity?.orphanParents ?? 0) > 0) {
       toast(`会话文件存在断裂分支（${data.integrity?.orphanParents} 处），部分消息可能不显示；已记录日志`, "error");
@@ -4080,7 +4111,6 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     toast(`未知命令 ${name}（按 / 看列表）`, "error");
   }
 
-  /** 打断：Pi 原生 abort()；run 的 finally 会发 done，前端据此收尾。 */
   /**
    * 打断（Esc / 停止钮）。
    *
@@ -4088,6 +4118,16 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 不打断整轮 —— Pi CLI 在这里调的是 `abortRetry()` 而不是 `abort()`
    * （interactive-mode.ts:3749-3752）。原因：重试中用户的意图通常是"别试了，我自己来"，
    * 而不是"这一轮整个不要了"。没在重试时才退回整套打断语义。
+   *
+   * ## 回执必须是事实，不是中间态（Task 0047）
+   *
+   * 旧实现只要 `response.ok` 就写「已请求打断」，而服务端在**空闲会话**上也回 200 ——
+   * 于是那一轮 30 秒前就结束了，用户还是能反复点出一模一样的"成功"
+   * （`evidence/backend-timeline.txt`）。现在分三层：
+   * 1. 本地就不忙（没有可打断的）→ **不发请求**，直接说事实并收尾；
+   * 2. 服务端回 `aborted: false` → 同一句话，并本地收尾（服务端已经确认不在跑）；
+   * 3. 服务端回 `aborted: true` → 「已停止这一轮」（`done` 事件随后收尾）。
+   * 文案与分档只在 `api/running-verdict.ts` 一处生成，不在页面里再拼一套。
    */
   async function stop() {
     /*
@@ -4104,8 +4144,51 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       }
       // 409 not_retrying：已经不在重试了 → 落到下面按整套打断处理
     }
+    /*
+     * 本地说不在跑 → 没有可打断的东西，不发那个必然 200 的请求。
+     * 判据用 `busy` **且属于这个会话**（C120：别人的回合不归我收拾）。
+     * 收尾走同一条路：既然服务端事实与事件都已说结束，把本地状态摆正。
+     */
+    if (!busyBelongsTo(busySessionRef.current, sessionId) || !busyRef.current) {
+      settleLocalTurn("这一轮已经结束了，没有可打断的回复");
+      const text = abortOutcomeText({ kind: "already-idle" });
+      toast(text.text, text.tone);
+      return;
+    }
     const response = await fetch(`/api/agents/${agent.id}/sessions/${sessionId}/abort`, { method: "POST" }).catch(() => undefined);
-    toast(response?.ok === true ? "已请求打断" : "打断失败", response?.ok === true ? "success" : "error");
+    const body = response?.ok === true
+      ? await response.json().catch(() => ({})).then((value) => (typeof value === "object" && value !== null ? value : {}))
+      : {};
+    const outcome = abortOutcomeOf({
+      ok: response?.ok === true,
+      ...(response !== undefined ? { status: response.status } : {}),
+      ...(typeof body.aborted === "boolean" ? { aborted: body.aborted } : {}),
+    });
+    /*
+     * 服务端明确说没有可打断的东西 → 它已经给了真相（这一轮不在跑），本地必须跟着收尾。
+     * 不断言"已请求打断"：那句话在用户眼里等于"马上会停"，而实际上什么都没发生。
+     */
+    if (outcome.kind === "already-idle") settleLocalTurn("这一轮已经结束了，没有可打断的回复");
+    const text = abortOutcomeText(outcome);
+    toast(text.text, text.tone);
+  }
+
+  /**
+   * 把本地“这一轮还在跑”的状态收掉（Task 0047）。
+   *
+   * 与 `finishFocused` 的收尾同源：`busy=false` + `turnStep=4`；但它**不重载消息、不重取刻度**——
+   * 调用它的场合已经知道内容不再变（服务端确认不在跑），重取只会把旧缓存又画一遍。
+   * `streaming` 一并清：残留的 `true` 会让 `shouldSettleStopped` 永远拒绝收尾。
+   */
+  function settleLocalTurn(reason: string): void {
+    if (busyRef.current || streaming.current) logger.warn("run", "settle-local", { reason, sessionId: current.current });
+    busyRef.current = false;
+    busySessionRef.current = undefined;
+    streaming.current = false;
+    activeTurnIdRef.current = null;
+    setBusy(false);
+    setTurnStep(4);
+    setRetry(undefined);
   }
 
   /** 恢复三分支（协议 FR-13）：先对账(1.2 端点/JSONL 兜底)再定文案 —— 已完成 / 中断(带重发) / 不可知·按丢失处理 */
@@ -5386,7 +5469,21 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                   for (const reply of span.replyIndexes) spanByIndex.set(reply, span);
                 }
 
-                const folded = new Set<number>();   // 已被上面某一轮的过程条收进去的回复下标
+                /*
+                 * 折叠集合**先算后渲染**（Task 0047）。
+                 *
+                 * 旧写法在渲染循环里由宿主就地 `folded.add` —— 它隐含依赖「宿主先于被收者渲染」。
+                 * 常规折叠的宿主是首条回复，恰好成立；失败重试轮（`failure-only`）的宿主是**尾条**，
+                 * 等它渲染时前面几条早就画完了 → 收不掉（实测：4 次重试 4 个头全在）。
+                 * `foldDecisionOf` 是纯函数、每轮一次、廉价 —— 在这里对全部轮各问一次即可。
+                 */
+                const folded = new Set<number>();
+                for (const span of spans) {
+                  const decision = foldDecisionOf(messages, span);
+                  if (decision.kind === "folded") {
+                    for (const hiddenIndex of decision.hidden) folded.add(hiddenIndex);
+                  }
+                }
                 /**
                  * 批注按**轮**分组（Task 0008 · P2 修订，用户 2026-11-04 规则）：
                  *
@@ -5508,8 +5605,17 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                       ...(tokens > 0 && !replyLive ? { tokens } : {}),
                     });
                     const live = replyLive;
-                    // 失败/中断的轮次保持展开：用户要能看到它做过什么（沿用现有 forceOpen 语义）
-                    const failed = replyMessages.some((m) => m.failure !== undefined || m.error !== undefined);
+                    /*
+                     * 失败/中断的轮次保持展开：用户要能看到它停在哪、为什么停。
+                     *
+                     * 判据取 "整轮的结局"，**不取** "轮内有没有某一段失败"（Task 0047）：
+                     * 中途被网关抖一下（Cloudflare 520）之后 Pi 继续跑完了，那一轮仍是成功的。
+                     * 旧写法 `replyMessages.some(m => m.failure || m.error)` 与
+                     * `foldDecisionOf` 里的同一个判断是**同一事实的两处实现** ——
+                     * 两处必须同时改，只改一处等于没改（`specs/code/api/api.md` 2.7）。
+                     * 现在两处都调 `endedInFailure`（唯一实现）。
+                     */
+                    const failed = endedInFailure(messages, thisSpan ?? { replyIndexes: replies });
                     if (hasProcess(stats) && !failed) {
                       /**
                        * "最终正文"= 本轮**最后一段** text（chat.md §3.3），其余块进过程区。
@@ -5554,8 +5660,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                         mergedBlocks = merged.blocks;
                         mergedOrigins = merged.origins;
                       }
-                      // 标记：其余回复消息已被过程条收进去，不再单独渲染（压缩卡永远不在其中：它要留在原位）
-                      for (const i of foldHere.hidden) folded.add(i);
+                      // 隐藏已由循环前的 `folded` 预计算完成（宿主不再就地 add：
+                      // failure-only 的宿主是尾条，就地 add 依赖渲染顺序，收不掉前面的）。
                     }
                   }
                   // 头像与名字（Task 0014 · D8′）：user 消息看后端给的 `speaker`——
@@ -6133,6 +6239,7 @@ import { deriveStatus, projectKey, type StatusFacts } from "./api/status-map";
 import { nextSlotEntry, reconcileRunningSlots, slotOfActivity, staleRunningSlots, type SlotEntry } from "./api/session-slots";
 import { outcomeOfTurn, turnNoticeOf } from "./api/turn-notice";
 import { busyBelongsTo, isStaleTerminal } from "./api/event-guards";
+import { abortOutcomeOf, abortOutcomeText, shouldRestoreRunning, shouldSettleStopped } from "./api/running-verdict";
 import { LAYER_CLASS, SCRIM_CLASS, surfaceStyle } from "./design/surface";
 import { AppIcon } from "./design/icons";
 import { applyThemePack, loadActivePackId, loadThemePacks } from "./design/theme-package.ts";

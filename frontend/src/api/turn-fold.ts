@@ -37,16 +37,23 @@ export type FoldableMessage = {
   blocks?: readonly FoldableBlock[] | undefined;
   failure?: unknown;
   error?: unknown;
+  /** 正文（后端投影一直给；纯失败回复是空串）。 */
+  text?: string;
 };
 
 export type FoldDecision =
   /** 不折叠：这一轮的每条回复各自渲染（纯聊天、失败轮、整轮只有标记）。 */
   | { kind: "none"; reason: "no-reply" | "only-card" | "no-process" | "failed" }
   /**
-   * 折叠：只有 `hostIndex` 渲染（它承载过程条与合并块），`hidden` 里的回复不再单独渲染。
+   * 折叠：只有 `hostIndex` 渲染，`hidden` 里的回复不再单独渲染。
    * `hidden` **永远不含卡片** —— 压缩标记必须留在原位。
+   *
+   * `reason` 告诉调用方这次折叠折的是什么：
+   * - `"process"`：常规折叠——宿主是**首条**回复，它带着过程条与合并块；
+   * - `"failure-only"`：失败重试轮——宿主是**尾条**（结论/失败原因/重试次数都在它身上），
+   *   没有过程可合并，调用方只需要隐藏早先的重复失败卡。
    */
-  | { kind: "folded"; hostIndex: number; hidden: readonly number[] };
+  | { kind: "folded"; hostIndex: number; hidden: readonly number[]; reason: "process" | "failure-only" };
 
 /** 这条消息是不是压缩标记（Pi 把早期历史压成的卡，不是回复）。 */
 export function isCardMessage(message: FoldableMessage | undefined): boolean {
@@ -56,6 +63,50 @@ export function isCardMessage(message: FoldableMessage | undefined): boolean {
 
 function hasProcessBlock(message: FoldableMessage | undefined): boolean {
   return (message?.blocks ?? []).some((block) => block.type === "toolCall" || block.type === "thinking");
+}
+
+/**
+ * 「纯失败」回复：只有一张错误卡，没有过程块、没有正文。
+ *
+ * 这是网断时 Pi 自动重试的产物形状：每次尝试失败落一条 assistant，
+ * 除了 `failure` / `error` 什么都没有。
+ */
+function isFailureOnlyReply(message: FoldableMessage | undefined): boolean {
+  if (message === undefined) return false;
+  if (message.failure === undefined && message.error === undefined) return false;
+  if (hasProcessBlock(message)) return false;
+  return (message.text ?? "").trim() === "";
+}
+
+/**
+ * 这一轮是不是**以失败结束**？
+ *
+ * ## 为什么不能问"轮内有没有任何一段失败"（Task 0047）
+ *
+ * 用户 2026-12-02 截图：一轮里冒出十几个「Architect 20:03」头，每段工具各自成行。
+ * 真实现场（`architect/…/2026-12-02T10-20-41…jsonl`）：
+ *
+ * | 轮 | assistant 段数 | 其中 `stopReason=error` | 实际表现 |
+ * |---|---|---|---|
+ * | 1 | 26 | 0 | 正常折叠 |
+ * | 2 | 48 | 0 | 正常折叠 |
+ * | **3** | **36** | **1**（Cloudflare 520） | **整轮摊开** |
+ * | **4** | **6** | **1**（520） | **整轮摊开** |
+ *
+ * 那个 520 是**中途**被网关抖了一下，Pi 随后继续跑完了。旧判据
+ * （`replyMessages.some(m => m.failure || m.error)`）把"中途抖一下"读成"这一轮挂了"，
+ * 代价是整轮收纳全部失效 —— 与 Task 0040 放过的那类"一个错误前提产出多个现象"同构。
+ *
+ * ## 判据
+ *
+ * 看**这一轮最后一条真回复**（跳过压缩卡：它是标记不是回复，`failure` 恒 `undefined`，
+ * 拿它判定等于永远"没失败"）的 `failure` / `error`。
+ */
+export function endedInFailure(messages: readonly FoldableMessage[], span: { replyIndexes: readonly number[] }): boolean {
+  const tail = [...span.replyIndexes].reverse().find((index) => !isCardMessage(messages[index]));
+  if (tail === undefined) return false;
+  const message = messages[tail];
+  return message?.failure !== undefined || message?.error !== undefined;
 }
 
 /**
@@ -75,15 +126,41 @@ export function foldDecisionOf(messages: readonly FoldableMessage[], span: { rep
   if (hostIndex === undefined) return { kind: "none", reason: "only-card" };
 
   const replyMessages = replies.map((index) => messages[index]);
-  if (!replyMessages.some((message) => hasProcessBlock(message))) return { kind: "none", reason: "no-process" };
-  // 失败/中断的轮次保持展开：用户要能看到它做过什么（沿用 `forceOpen` 语义）。
-  if (replyMessages.some((message) => message?.failure !== undefined || message?.error !== undefined)) {
-    return { kind: "none", reason: "failed" };
+  /*
+   * 失败重试轮（Task 0047 · 现场见 T0047-F8）：整轮**每条**都是纯失败 → 收成尾条一个头。
+   *
+   * 必须放在 `no-process` 之前：这一轮恰恰**没有**过程块（模型没被够到），
+   * 旧顺序会先命中 `no-process`（"纯聊天不折"）而整轮摊开 —— 4 次重试各自一个头。
+   * 但它们是同一件事的重复：尾条已有同样的错误与「已自动重试 N 次」，
+   * 展开的收益为零，成本是 N 个头 + N 张一样的卡。
+   *
+   * 宿主取**尾条**而不是首条：回合结论（`conclusionHostOf`）、失败原因、
+   * 「已自动重试 N 次」都挂在尾条上 —— 折到首条等于把它们藏掉。
+   */
+  const nonCardReplies = replies.filter((index) => !isCardMessage(messages[index]));
+  if (nonCardReplies.length > 1 && nonCardReplies.every((index) => isFailureOnlyReply(messages[index]))) {
+    const last = nonCardReplies[nonCardReplies.length - 1];
+    return {
+      kind: "folded",
+      hostIndex: last,
+      hidden: nonCardReplies.filter((index) => index !== last),
+      reason: "failure-only",
+    };
   }
+  if (!replyMessages.some((message) => hasProcessBlock(message))) return { kind: "none", reason: "no-process" };
+  /*
+   * 失败/中断的轮次保持展开：用户要能看到它停在哪、为什么停。
+   *
+   * 判据是**整轮的结局**，不是"轮内有没有某一段失败"（Task 0047）——
+   * 中途被网关抖一下（520）之后 Pi 继续跑完，那一轮仍是成功的，没理由整轮不收纳。
+   * 与 `App.tsx` 共用这一处函数：同一事实两处实现，改一处等于没改。
+   */
+  if (endedInFailure(messages, span)) return { kind: "none", reason: "failed" };
   return {
     kind: "folded",
     hostIndex,
     hidden: replies.filter((index) => index !== hostIndex && !isCardMessage(messages[index])),
+    reason: "process",
   };
 }
 

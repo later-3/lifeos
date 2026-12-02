@@ -48,6 +48,7 @@
     "test:md": "node frontend/test/md-render-contract.mjs",
     "test:stream": "node frontend/test/stream-stability.mjs",
     "test:conclusion": "node frontend/test/turn-conclusion.mjs",
+    "test:stop": "node frontend/test/stop-settles.mjs",
     "test:visual": "node scripts/visual-matrix.mjs",
     "test:visual:update": "node scripts/visual-matrix.mjs --update",
     "media:seed": "node --experimental-strip-types scripts/media-seed.mjs",
@@ -66,12 +67,13 @@
     "test:layer": "node frontend/test/layer-paint.mjs",
     "test:boot": "node frontend/test/boot-frames.mjs",
     "probe:frontend": "node scripts/frontend-probes.mjs",
-    "test:quick": "node frontend/test/new-session-draft.mjs && node frontend/test/jump-to-latest.mjs && node frontend/test/md-render-contract.mjs && node frontend/test/composer-scope.mjs && node frontend/test/layer-paint.mjs && node frontend/test/turn-conclusion.mjs && node frontend/test/window-expand.mjs && node frontend/test/composer-isolation.mjs && node frontend/test/tool-images.mjs",
+    "test:quick": "node frontend/test/new-session-draft.mjs && node frontend/test/jump-to-latest.mjs && node frontend/test/md-render-contract.mjs && node frontend/test/composer-scope.mjs && node frontend/test/layer-paint.mjs && node frontend/test/turn-conclusion.mjs && node frontend/test/window-expand.mjs && node frontend/test/composer-isolation.mjs && node frontend/test/tool-images.mjs && node frontend/test/stop-settles.mjs && node frontend/test/turn-heads.mjs",
     "test:window": "node frontend/test/window-expand.mjs",
     "test:composer:isolation": "node frontend/test/composer-isolation.mjs",
     "test:tool-images": "node frontend/test/tool-images.mjs",
     "test:queue": "node frontend/test/queue-contract.mjs",
-    "test:notices": "node frontend/test/notices-contract.mjs"
+    "test:notices": "node frontend/test/notices-contract.mjs",
+    "test:heads": "node frontend/test/turn-heads.mjs"
   },
   "type": "module",
   "devDependencies": {

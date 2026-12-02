@@ -986,13 +986,17 @@ app.use(async (c, next) => {
     return c.json({ removed });
   });
 
-  // 打断（Pi abort()）：run 的 finally 会照常发 done，前端据此收尾
+  // 打断（Pi abort()）：run 的 finally 会照常发 done，前端据此收尾。
+  //
+  // 回执必须回答"真的打断了吗"（Task 0047）：`aborted: false` = 会话在但没有在跑的回合，
+  // 界面不能把它当成功（旧行为无条件回 true，于是"已经结束的一轮"也能反复点出「已请求打断」）。
   app.post("/api/agents/:id/sessions/:sessionId/abort", async (c) => {
     const agent = await readAgent(c.req.param("id"));
     if (agent === undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
-    const aborted = await abortSession(agent.id, c.req.param("sessionId"));
-    if (!aborted) { const error = problem("session_not_found", "找不到这个会话", 404); return c.json(error.body, error.status); }
-    return c.json({ aborted: true });
+    const result = await abortSession(agent.id, c.req.param("sessionId"));
+    if (result === "not-found") { const error = problem("session_not_found", "找不到这个会话", 404); return c.json(error.body, error.status); }
+    // `idle` 不是错误（空闲也能安全调），但必须让调用方知道"没有可打断的东西"
+    return c.json({ aborted: result === "aborted" });
   });
 
   // 只取消正在进行的自动重试，不打断整轮（Task 0007 · A2）。
