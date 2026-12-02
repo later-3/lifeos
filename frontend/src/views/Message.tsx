@@ -675,12 +675,24 @@ function ToolCallBlock({ block, live, onOpenPeer, imagesInTurn = false, loadTool
   }, [messageId, loadToolPayload, block.id]);
   /*
    * 展开就取一次；再展开不重复取（`detail` 已在手里）。
-   * 依赖里**不放 detail**：放了会在取回后再次触发，形成"取完又取"的循环。
+   *
+   * 依赖必须是“取数所需的**事实**”，不能只放布尔 `needsDetail`（Task 0046 修，2026-12-02）：
+   *
+   *  ① **展开 → 失败 → 收起 → 再展开**：两次展开时 `needsDetail` **都是 true** → 依赖没变
+   *     → effect 不重跑 → 失败成永久状态（用户只能点「重试」）；
+   *  ② **`messageId` 从 undefined 变成真实 id**：流式插入的占位消息没有 id，落盘后重载才拿到，
+   *     而那一刻 `needsDetail` 可能根本没变 —— 只放布尔值就漏掉这一整类。
+   *
+   * 不放 `detail`：放了会在取回成功后再次触发（自己依赖自己）。
    */
   useEffect(() => {
-    if (needsDetail && detail === undefined && !detailFetching && detailError === undefined) fetchDetail();
+    if (!needsDetail) return;
+    if (detail !== undefined) return;         // 已经有正文了
+    if (detailFetching) return;               // 正在取
+    if (detailError !== undefined) return;    // 失败等用户点重试（不自动风暴）
+    fetchDetail();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [needsDetail]);
+  }, [needsDetail, messageId, block.id]);
   const tone = state === "error" ? "text-danger" : state === "done" ? "text-success" : "text-ink-700";
   const status = state === "error" ? "出错" : state === "done" ? "完成" : state === "running" ? "执行中" : "未完成";
   // 与其他 Agent 对话（Task 0013）：这类工具会产生一条**对方的会话**，用户要能一眼分辨并点进去。

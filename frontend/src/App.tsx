@@ -1793,6 +1793,20 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       },
     ), []);
 
+  /*
+   * 工具正文取回的**作用域工厂**（Task 0046 修，2026-12-02）。
+   *
+   * 为什么需要：`loadToolPayloadOf` 用的是"当前主对话"的 agent/session，
+   * 而侧边栏（PeerPanel）显示的是**另一条会话** —— 复用它会把请求打到错的会话上，
+   * 后端返回 `session_not_found`，前端原来还把它糊成"这条工具记录已经不在了"。
+   *
+   * 与 `thinkingLoaderFor` 完全同构：作用域在调用点绑定，取数入口共用同一套队列
+   * （并发上限 3 + 同 key 去重，`api/tool-payload.ts`）。
+   */
+  const toolPayloadLoaderFor = useCallback((agentId: string, sessionId: string) =>
+    async (input: { entryId: string; callId: string }): Promise<{ arguments: unknown; result?: string }> =>
+      loadToolPayload(agentId, sessionId, input.entryId, input.callId), []);
+
   const loadThinkingOf = useCallback(async (origin: ThinkingOrigin): Promise<string> => {
     const id = agentIdRef.current;
     const sid = current.current;
@@ -5862,7 +5876,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
             className={`border-l border-nav-line bg-surface ${isMobile ? `fixed inset-0 ${LAYER_CLASS.drawer}` : ""}`}>
             {activePeer !== undefined ? (
               <div className="min-w-0 flex-1 overflow-hidden">
-                <PeerPanel target={activePeer} liveEvents={liveEvents} loadThinking={thinkingLoaderFor(activePeer.agentId, activePeer.sessionId)} onOpen={() => { closePeerPanel(); void openFromNotice(activePeer.agentId, activePeer.sessionId); }} onClose={closePeerPanel} />
+                <PeerPanel target={activePeer} liveEvents={liveEvents} loadThinking={thinkingLoaderFor(activePeer.agentId, activePeer.sessionId)} loadToolPayload={toolPayloadLoaderFor(activePeer.agentId, activePeer.sessionId)} onOpen={() => { closePeerPanel(); void openFromNotice(activePeer.agentId, activePeer.sessionId); }} onClose={closePeerPanel} />
               </div>
             ) : isMobile ? (
               showTree ? (

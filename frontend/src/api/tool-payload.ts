@@ -66,8 +66,28 @@ export async function loadToolPayload(
       throw new ToolPayloadError("network", error instanceof Error ? error.message : "取不回工具正文");
     }
     if (response.status === 404) {
-      /* 两种 404（entry 不在 / callId 不在）对用户是同一件事：这条记录里没有它的正文 */
-      throw new ToolPayloadError("not_found", "这条工具记录已经不在了");
+      /*
+       * 404 有**三种**，不能糊成一句（`specs/code/api/api.md` 2.3：失败归因要正确分类）。
+       *
+       * 实测（2026-12-02 用户截图「这条工具记录已经不在了」）：后端区分
+       * `session_not_found` / `entry_not_found` / `tool_call_not_found`，而前端把三者
+       * 合并成同一句话 —— 排查时完全看不出是哪一种，等于把原因藏了。
+       *
+       * 三种病对应三种处置：会话没了要重新选会话，记录没了是数据问题，
+       * callId 不在说明这条记录和前端拿到的块对不上（可能是旧投影）。
+       */
+      const body = await response.json().catch(() => undefined) as
+        | { error?: { code?: string; message?: string } }
+        | undefined;
+      const code = body?.error?.code ?? "";
+      const text = code === "session_not_found"
+        ? "找不到这条会话（它可能已被移走）"
+        : code === "entry_not_found"
+          ? "这条记录已经不在了"
+          : code === "tool_call_not_found"
+            ? "这条记录里没有这个工具调用"
+            : (body?.error?.message ?? "取不回工具正文");
+      throw new ToolPayloadError("not_found", text);
     }
     if (!response.ok) {
       throw new ToolPayloadError("server", `取不回工具正文（HTTP ${response.status}）`);

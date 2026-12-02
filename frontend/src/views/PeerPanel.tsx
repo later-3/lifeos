@@ -15,12 +15,19 @@ export type PeerTarget = { agentId: string; sessionId: string; agentName: string
 /** 一行 = 一条消息。`id` 是服务端 entry id：思考块的兜底定位要用它（Task 0028 · P8）。 */
 type Row = { id?: string; role: "user" | "assistant"; blocks: Block[]; streaming: boolean };
 
-export function PeerPanel({ target, liveEvents, loadThinking, onOpen, onClose }: {
+export function PeerPanel({ target, liveEvents, loadThinking, loadToolPayload, onOpen, onClose }: {
   target: PeerTarget;
   /** 该连接收到的全部事件（已按 watching 投递）；面板自己挑属于这条会话的。 */
   liveEvents: { subscribe: (listener: (event: unknown) => void) => () => void };
   /** 取思考正文（与主对话同一个入口：带并发闸与去重）。不传则该面板不提供展开。 */
   loadThinking?: (origin: { entryId: string; blockIndex: number }) => Promise<string>;
+  /**
+   * 工具正文取回（Task 0046）：**作用域已绑定到对端会话**，与主对话那个不是同一个。
+   *
+   * 它是必需的：`MessageView` 的取回条件是 `loadToolPayload !== undefined`，不传就永远取不回，
+   * 表现为侧边栏里每个工具块都显示「取不回正文」（实测 2026-12-02）。
+   */
+  loadToolPayload?: (input: { entryId: string; callId: string }) => Promise<{ arguments: unknown; result?: string }>;
   /**
    * 打开这条对端会话（切 Agent + 项目 + 打开会话）。
    *
@@ -172,8 +179,9 @@ export function PeerPanel({ target, liveEvents, loadThinking, onOpen, onClose }:
             <MessageView key={index} role={row.role} blocks={row.blocks} busy={row.streaming} align="start"
               /* 与主对话共用同一个取数入口（含并发闸 + 同 key 去重）：侧边栏展开思考不该另写一套。 */
               {...(loadThinking !== undefined ? { loadThinking } : {})}
+              {...(loadToolPayload !== undefined ? { loadToolPayload } : {})}
               /* 思考块的 messageId 用于兜底定位（未折叠时 origin = 本条 id + 块下标）。 */
-              {...(loadThinking !== undefined && row.id !== undefined ? { messageId: row.id } : {})} />
+              {...((loadThinking !== undefined || loadToolPayload !== undefined) && row.id !== undefined ? { messageId: row.id } : {})} />
           ))}
         </div>
       </div>
