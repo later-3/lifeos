@@ -50,7 +50,6 @@ import {
   WINDOW_INITIAL, WINDOW_MIN, WINDOW_STEP, escalateAtTop, expandAfterFirstCommit, growWindow, isScrollAtTail, reduceWindow, resetWindow,
   type WindowState,
 } from "./api/render-window";
-import { pickAnchorRow, restoreScrollTop as restoreAnchorScrollTop, type ReadingAnchor } from "./api/reading-anchor";
 import {
   IDLE as PAGER_IDLE, canLoadOlder, canRequest, exhaustedNow, failRequest, intendsEarlier, pagerText, resetPager,
   settleRequest, startRequest, type PagerPhase,
@@ -1208,15 +1207,17 @@ export default function App() {
 
   /** 顶部哨兵：滚到这里就再加载一页（IntersectionObserver，root = 消息区）。 */
   const loadEarlierRef = useRef<HTMLDivElement>(null);
-  /**
-   * 前置内容后要恢复的阅读锚点（Task 0042 · P3-b）。`undefined` = 没有待恢复的。
+  /*
+   * **阅读锚点方案已退役**（Task 0046 改实现，Task 0048 清死代码）。
    *
-   * 旧版存的是"距底部距离"，窗口**前移**时底部会变 —— 按它恢复会错位到不相干的位置。
-   * 现在存「视口顶部那一行 + 它距视口顶的 px」：
-   * dsh `ChatView.tsx:86-98`（`data-chat-anchor-key` + 相对 top）与
-   * pi-desktop `lib/transcript-reading-position.ts:3-9`（书签带 `windowSize`）都是这个形态。
+   * 原实现（Task 0042 · P3-b）记「视口顶部那一行 + 相对 top」，恢复时按它算补偿量。
+   * 但锚点记于**用户刚开始上滚**那一刻，恢复发生在**分页请求回来之后** ——
+   * 实测中间用户又滚了 28000px，用旧 top 算出的补偿量差一屏（800–1280px），
+   * 表现就是"滚动一段后往回跳"。
+   *
+   * 现在用下面 `lastScrollHeight` 的**增量**（内容涨多少、scrollTop 加多少，与用户滚哪无关）。
+   * `api/reading-anchor.ts` 的纯函数保留（有单测、是"锚点该怎么算"的知识），但**无生产调用点**。
    */
-  const pendingAnchor = useRef<ReadingAnchor | undefined>(undefined);
   /**
    * 上一次渲染时的 `scrollHeight`（Task 0046 修「滚动一段后往回弹」）。
    *
@@ -2371,22 +2372,6 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 否则视口里的内容会整体下移（用户感觉"页面自己滚走了"）。
    */
   /**
-   * 量出当前视口顶部那一行（Task 0042 · P3-b 的采采器）。
-   *
-   * 不读 React 状态、不触发渲染：只在需要“记住阅读位置”的那一刻被调一次。
-   */
-  const captureReadingAnchor = useCallback((): ReadingAnchor | undefined => {
-    const container = scrollRef.current;
-    if (container === null) return undefined;
-    const viewport = container.getBoundingClientRect();
-    const rows = [...container.querySelectorAll<HTMLElement>("[data-message-id]")].map((node) => {
-      const rect = node.getBoundingClientRect();
-      return { id: node.getAttribute("data-message-id") ?? undefined, top: rect.top, bottom: rect.bottom };
-    });
-    return pickAnchorRow(rows, viewport.top, viewport.bottom);
-  }, []);
-
-  /**
    * 到顶时的**两阶段阶梯**（Task 0042 · P3-a）：先长窗口，盖住已加载量才取页。
    *
    * 旧实现两个都做（同时 `+50` 窗口 + 发取页请求），于是窗口涨得比内容快
@@ -2428,13 +2413,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
      * 只有 `load-older` 才该看分页状态。所以先处理 `grow`，再问 `canRequest`。
      */
     if (action === "grow") {
-      pendingAnchor.current = captureReadingAnchor();
       setWindowState((current) => ({ ...current, windowSize: growWindow(current.windowSize, loadedRows), initialCommit: false }));
       return;
     }
     if (!canRequest(pagerRef.current, now)) return;
-    // 先记阅读锤点：取页会把内容往前挪（上一行的 `grow` 分支里已经各自记过）
-    pendingAnchor.current = captureReadingAnchor();
     /*
      * action === "load-older"
      *
@@ -2453,7 +2435,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     }
     setPager((phase) => startRequest(phase, now));
     void loadOlder(aid, sid);
-  }, [captureReadingAnchor]);
+  }, []);
 
   useEffect(() => {
     const sentinel = loadEarlierRef.current;
@@ -2588,7 +2570,6 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     compensated.current = 0;              // 补偿量按会话归零（Task 0046）
     lastScrollHeight.current = undefined;
     setPager(resetPager());               // P3-c：分页状态机归零（不继承上一个会话的 exhausted）
-    pendingAnchor.current = undefined;
     streamRef.current = createStreamState();
     setPhase("waiting");
     setRetry(undefined);
