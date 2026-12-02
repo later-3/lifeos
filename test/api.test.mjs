@@ -787,7 +787,13 @@ test("会话级 Pi 原生能力：打断 / steer / followUp / 思考级别 / 切
     const sid = (await (await fetch(`${base}/api/agents/lifeosagent/projects/workspace/sessions`, { method: "POST" })).json()).sessionId;
 
     // abort：空闲会话也安全；未知会话 404
+    //
+    // Task 0047：回执必须回答"真的打断了吗"。旧实现无条件 `aborted: true`，于是
+    // “已经结束的一轮”也能反复点出「已请求打断」（evidence/backend-timeline.txt：三次 200、没有新回合）。
+    // 新增：真的在跑 → true；空闲 → false（200，不是错误）；未知 → 404。
     assert.equal((await fetch(`${base}/api/agents/lifeosagent/sessions/${sid}/abort`, { method: "POST" })).status, 200);
+    const idleAbort = await (await fetch(`${base}/api/agents/lifeosagent/sessions/${sid}/abort`, { method: "POST" })).json();
+    assert.equal(idleAbort.aborted, false, "空闲会话上没有可打断的回合 → aborted 必须是 false（不许谎报成功）");
     assert.equal((await fetch(`${base}/api/agents/lifeosagent/sessions/nope/abort`, { method: "POST" })).status, 404);
 
     /*
@@ -1048,6 +1054,14 @@ test("同一会话在跑时再发新回合：409 session_running（对话会话�
     const body = await second.json();
     assert.equal(body.error.code, "session_running");
     assert.match(body.error.message, /等它跑完|behavior|打断/, "提示要给出三种出口（review §4 交付四问；不再有\"插话\"）");
+
+    /*
+     * Task 0047：在跑时 abort 必须回 `aborted: true`，而且**只能这么回**。
+     * 这是“空闲回 false”那条的另一面 —— 两条一起才能证明这个布尔真的在表达事实，
+     * 而不是“只要请求到了就 true”。
+     */
+    const abortBusy = await (await fetch(`${base}/api/agents/${target.id}/sessions/${sid}/abort`, { method: "POST" })).json();
+    assert.equal(abortBusy.aborted, true, "真的在跑时 abort 要回 aborted:true");
 
     release?.();
     // 等回合收尾（打桩的 prompt 返回后，runTurn 会走完）

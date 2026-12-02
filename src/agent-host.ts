@@ -1613,13 +1613,39 @@ export async function applyAgentDefaultModel(agentId: string, provider: string, 
 
 // —— 会话内的 Pi 原生能力（2026-10-19：全部对接 Pi AgentSession 的公开方法，不自己造）——
 
-/** 打断当前 run（`abort()` 会等 idle；runTurn 的 finally 照常发 done）。 */
-export async function abortSession(agentId: string, sessionId: string): Promise<boolean> {
+/**
+ * 打断当前 run（`abort()` 会等 idle；runTurn 的 finally 照常发 done）。
+ *
+ * ## 返回值必须回答"真的打断了吗"（Task 0047）
+ *
+ * 旧实现只要会话在内存就 `return true`，于是**空闲会话**上的 abort 也说成功：
+ * 用户点了停止 → 服务端 200 → 界面写「已请求打断」，可那一轮 30 秒前就结束了，
+ * 用户又点又点（`evidence/backend-timeline.txt`：10:37:28/:33/:38 三次 200，之后没有新回合）。
+ *
+ * Pi 自己分得清这件事（`agent-session.js:1135` 的 `isStreaming` / `:1139` 的 `isIdle`，
+ * 且 `abort()` 在空闲时是 no-op），我们却把这个事实丢了。
+ * 这里用本模块**已有的唯一判据** `sessionBusyOf`（占位 ∪ isRunning，
+ * `specs/code/backend/code.md` 2.18）——"有没有可打断的东西"与会话能否再起一轮是同一件事。
+ *
+ * 三种结局分开返回，调用方据此回 200/404 与真实的 `aborted` 布尔：
+ * - `not-found`：会话不在内存（404）；
+ * - `idle`：会话在、但此刻没有在跑的回合（200 + `aborted: false`，不是错误）；
+ * - `aborted`：真的打断了一个在跑的回合。
+ */
+export type AbortResult = "aborted" | "idle" | "not-found";
+
+export async function abortSession(agentId: string, sessionId: string): Promise<AbortResult> {
   const state = stateOf(agentId).sessions.get(sessionId);
-  if (state === undefined) return false;
+  if (state === undefined) return "not-found";
+  /*
+   * 判据必须在 `abort()` **之前**取：`abort()` 会 `await waitForIdle()`，
+   * 回来时 running 一定已经是 false，那时再判永远是 "idle"。
+   */
+  const wasRunning = sessionBusyOf(agentId, sessionId);
+  if (!wasRunning) return "idle";
   abortRequested.add(`${agentId}\u0000${sessionId}`);
   await state.session.abort();
-  return true;
+  return "aborted";
 }
 
 /**

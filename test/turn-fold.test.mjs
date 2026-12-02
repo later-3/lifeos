@@ -120,3 +120,120 @@ test("T0040-15 真实现场回放：压缩卡 + 200 段工具回复 → 恰好 1
   // 对照：修前按 messageLive 逐条挂 → 200 个宿主。这里显式写出来，防止"改回去也绿"。
   assert.equal(messages.length - 1, 200, "对照：200 条真回复");
 });
+
+// ── Task 0047 · 折叠判据取「整轮的结局」，不取「轮内任何一段」(2026-12-02) ──────
+//
+// 用户 2026-12-02 截图：一轮里冒出十几个「Architect 20:03」头，每一段工具各自成行。
+// 现场（`architect/…/2026-12-02T10-20-41…jsonl`，真会话）：
+//   轮1 26 段 / 轮2 48 段 → 正常折叠；
+//   轮3 36 段、轮4 6 段 → **每一段都摊开**，因为轮内各有一段 `stopReason=error`（Cloudflare 520），
+//   而 Pi 之后继续跑完了。
+//
+// 旧判据 `replyMessages.some(m => m.failure || m.error)` 把"中途抖了一下"读成"这一轮挂了"，
+// 代价是整轮收纳失效。判据要问的是**这一轮是不是以失败结束**。
+
+/** 中途出错、随后恢复的一段（现场形状：stopReason=error + errorMessage 是网关 520）。 */
+const midError = () => ({ role: "assistant", blocks: [{ type: "text" }], failure: "unknown", error: "520 upstream" });
+/** 以失败结束的一段（有过程块，才能证明"不折"不是因为没过程）。 */
+const failedTail = () => ({ role: "assistant", blocks: [{ type: "toolCall" }], failure: "network", error: "ECONNREFUSED" });
+
+test("T0047-F1 轮内有中途错误、但整轮正常跑完 → **照样折叠**（现场轮3：36 段摊开）", () => {
+  const messages = [user(), tool(), midError(), tool(), tool()];
+  const decision = foldDecisionOf(messages, { replyIndexes: [1, 2, 3, 4] });
+  assert.equal(decision.kind, "folded", "中途一次 520 不该让整轮放弃收纳");
+  assert.equal(decision.hostIndex, 1);
+  assert.deepEqual(decision.hidden, [2, 3, 4], "中途出错的那段也要收进过程区，不单独占一行");
+});
+
+test("T0047-F2 以失败结束的一轮仍然不折（用户要看它停在哪、为什么停）", () => {
+  const messages = [user(), tool(), tool(), failedTail()];
+  const decision = foldDecisionOf(messages, { replyIndexes: [1, 2, 3] });
+  assert.deepEqual(decision, { kind: "none", reason: "failed" });
+});
+
+test("T0047-F3 被打断（aborted 在尾部）不折 —— 与 T0040-3 同义，改用有过程块的夹具", () => {
+  const messages = [user(), tool(), { role: "assistant", blocks: [{ type: "toolCall" }], failure: "aborted", error: "aborted" }];
+  assert.deepEqual(foldDecisionOf(messages, { replyIndexes: [1, 2] }), { kind: "none", reason: "failed" });
+});
+
+test("T0047-F4 只看**结尾**：中途错误不算、结尾错误才算（对照同一轮的两种结尾）", () => {
+  const replies = [tool(), midError(), tool()];
+  assert.equal(foldDecisionOf([user(), ...replies], { replyIndexes: [1, 2, 3] }).kind, "folded");
+  const tail = [tool(), midError(), failedTail()];
+  assert.equal(foldDecisionOf([user(), ...tail], { replyIndexes: [1, 2, 3] }).kind, "none");
+});
+
+test("T0047-F5 尾部是压缩卡时，看的是**它前面那条真回复**的结局（卡不是回复）", () => {
+  const messages = [user(), tool(), tool(), failedTail(), card()];
+  const decision = foldDecisionOf(messages, { replyIndexes: [1, 2, 3, 4] });
+  assert.deepEqual(decision, { kind: "none", reason: "failed" }, "卡片的 failure 是 undefined，不能因此当成「这轮没失败」");
+});
+
+test("T0047-F6 多轮：只有**自己这一轮**的结局影响自己（上一轮失败不连累下一轮）", () => {
+  const messages = [user(), tool(), failedTail(), user(), midError(), tool(), tool()];
+  const turn1 = foldDecisionOf(messages, { replyIndexes: [1, 2] });
+  const turn2 = foldDecisionOf(messages, { replyIndexes: [4, 5, 6] });
+  assert.equal(turn1.kind, "none", "上一轮以失败结束");
+  assert.equal(turn2.kind, "folded", "这一轮正常跑完（中途出错不算），不能被上一轮连累");
+});
+
+test("T0047-F7 现场回放：轮3 形状（36 段 + 1 个中途 520）→ 恰好 1 个结论宿主", () => {
+  const replies = Array.from({ length: 36 }, (_, i) => (i === 18 ? midError() : tool()));
+  const messages = [user(), ...replies];
+  const decision = foldDecisionOf(messages, { replyIndexes: messages.map((_, i) => i).slice(1) });
+  assert.equal(decision.kind, "folded");
+  const hosted = new Set([conclusionHostOf(messages)].filter((v) => v !== undefined));
+  assert.equal(hosted.size, 1, "一条结论、一个宿主（修前这里一段一个宿主，用户看到 36 个头）");
+  assert.equal(decision.hidden.length, 35);
+});
+
+// ── Task 0047 · 失败重试轮：整轮都是"纯失败"→ 收成尾条一个头（2026-12-02 21:08 现场）──
+//
+// 用户截图：一轮里 4 个「Architect 21:08/21:08/21:09/21:10」头，各挂一张
+// 「连不上模型服务」错误卡；最后一张带「已自动重试 3 次」。这是网断时 Pi 在**同一轮**里
+// 自动重试，每次失败落一条 assistant（时间递增 = 退避节奏）。
+//
+// 为什么没折：这一轮**没有任何过程块**（模型根本没被够到，无工具无思考）→
+// 旧判据命中 `no-process`（"纯聊天不折"）→ 4 张卡各自成行。
+// 但它们是**同一件事的 4 次重复**：展开的收益为零（尾条已有同样的错误 + 重试次数），成本是 N 个头。
+
+/** 纯失败回复（现场形状：网断时的重试产物——无过程块、无正文、只有错误）。 */
+const failOnly = () => ({ role: "assistant", blocks: [], failure: "network", error: "fetch failed: ECONNREFUSED" });
+
+test("T0047-F8 重试风暴：4 条纯失败 → 折到**最后一条**（它带重试次数与回合结论）", () => {
+  const messages = [user(), failOnly(), failOnly(), failOnly(), failOnly()];
+  const decision = foldDecisionOf(messages, { replyIndexes: [1, 2, 3, 4] });
+  assert.equal(decision.kind, "folded");
+  assert.equal(decision.hostIndex, 4, "宿主是尾条：结论、失败原因、重试次数都在它身上");
+  assert.deepEqual(decision.hidden, [1, 2, 3]);
+});
+
+test("T0047-F9 单条纯失败不折（没有可收的重复；一个头本来就是一行）", () => {
+  const messages = [user(), failOnly()];
+  assert.equal(foldDecisionOf(messages, { replyIndexes: [1] }).kind, "none");
+});
+
+test("T0047-F10 失败段里混着一条有正文的 → 不收（那条正文要一眼可读）", () => {
+  const messages = [user(), failOnly(), { role: "assistant", blocks: [], failure: "network", error: "x", text: "试到一半说了一句话" }, failOnly()];
+  assert.equal(foldDecisionOf(messages, { replyIndexes: [1, 2, 3] }).kind, "none");
+});
+
+test("T0047-F11 有过程块的失败轮不进这条分支（它走「failed → 展开」让用户看到它做过什么）", () => {
+  const messages = [user(), tool(), failOnly()];
+  const decision = foldDecisionOf(messages, { replyIndexes: [1, 2] });
+  assert.deepEqual(decision, { kind: "none", reason: "failed" });
+});
+
+test("T0047-F12 结论挂点跟着新宿主走：重试风暴的结论挂在尾条上", () => {
+  const messages = [user(), failOnly(), failOnly(), failOnly(), failOnly()];
+  assert.equal(conclusionHostOf(messages), 4);
+  assert.equal(hostReplyOf(messages, { replyIndexes: [1, 2, 3, 4] }), 4);
+});
+
+test("T0047-F13 中间有压缩卡的重试风暴：卡留在原位，其余收到尾条", () => {
+  const messages = [user(), failOnly(), card(), failOnly(), failOnly()];
+  const decision = foldDecisionOf(messages, { replyIndexes: [1, 2, 3, 4] });
+  assert.equal(decision.kind, "folded");
+  assert.equal(decision.hostIndex, 4);
+  assert.deepEqual(decision.hidden, [1, 3], "卡片不在 hidden 里");
+});

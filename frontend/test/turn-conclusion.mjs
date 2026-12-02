@@ -231,18 +231,25 @@ let seqNo = 0;
    *
    * 场景 1 不够——那里折叠把整轮收成 1 条，就算把挂载条件改回
    * `messageLive || …`（轮级）也只会挂 1 份，门禁依然绿。只有**不折叠且多段**时，
-   * `messageLive` 才真正乘到 N 条上。这里让这一轮"失败"：按现有规则失败轮不折叠
-   *（用户要看到它做过什么），而轮级 live 依然为真。
+   * `messageLive` 才真正乘到 N 条上。
+   *
+   * ## 2026-12-02（Task 0047）：夹具改成"以失败**结束**"
+   *
+   * 旧夹具靠**第一段** aborted 来制造不折叠。Task 0047 把判据正名为
+   * "这一轮是不是**以失败结束**"（中途抖一下不算），于是旧夹具不再不折叠 ——
+   * 它同时又失去"过程中还有人跑过"的语义。
+   *
+   * 现在把 aborted 放在**尾部**（真实的"被打断的一轮"就是这样结束的），
+   * 前提被显式保住：I8 断言"确实没折叠"，任何一天判据再变，这里会红而不是静默失效。
    */
   const messages = [
     { id: "u-1", role: "user", text: "做事", blocks: [{ type: "text", text: "做事" }] },
-    {
-      id: "a-1", role: "assistant", text: "",
-      blocks: [{ type: "toolCall", id: "t1", name: "bash", arguments: {}, result: "ok", isError: false }],
-      failure: "aborted", error: "This operation was aborted", stopReason: "aborted", at: Date.now() - 5000,
-    },
+    { id: "a-1", role: "assistant", text: "", blocks: [{ type: "toolCall", id: "t1", name: "bash", arguments: {}, result: "ok", isError: false }], at: Date.now() - 5000 },
     { id: "a-2", role: "assistant", text: "再看看", blocks: [{ type: "text", text: "再看看" }], at: Date.now() - 4000 },
-    { id: "a-3", role: "assistant", text: "正在写", blocks: [{ type: "text", text: "正在写" }], at: Date.now() - 3000 },
+    {
+      id: "a-3", role: "assistant", text: "正在写", blocks: [{ type: "text", text: "正在写" }],
+      failure: "aborted", error: "This operation was aborted", stopReason: "aborted", at: Date.now() - 3000,
+    },
   ];
   const app = await openApp({ messages, running: true });
   const snap = await app.page.evaluate(() => {
