@@ -146,3 +146,59 @@ test("非法 id 不落到文件系统（路径穿越挡在写之前）", async (
   await assert.rejects(async () => await enqueue("../../outside", "sessX", { text: "x", from: { kind: "user" } }), /invalid_request|路径/);
   await assert.rejects(async () => await enqueue("agentE", "../escape", { text: "x", from: { kind: "user" } }), /invalid_request|路径/);
 });
+
+// ─────────────────────────────────────────────────────────────
+// 图片随消息排队（2026-12-02 缺陷修复：之前入队丢弃图片，用户附图排队后图静默丢失）
+// ─────────────────────────────────────────────────────────────
+
+const PNG_1PX = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+test("IMG-1 带图入队：images 原样落盘、读回不丢", async () => {
+  const { enqueue, readQueue } = await queue();
+  const images = [
+    { data: PNG_1PX, mimeType: "image/png" },
+    { data: PNG_1PX, mimeType: "image/jpeg" },
+  ];
+  await enqueue("agentImg", "s1", { text: "看这两张图", from: { kind: "user" }, images });
+  const items = (await readQueue("agentImg", "s1")).items;
+  assert.equal(items.length, 1);
+  assert.deepEqual(items[0]?.images, images, "两张图都在（data + mimeType）");
+
+  const { readFile } = await import("node:fs/promises");
+  const raw = await readFile(join(home, "state", "queued", "agentImg", "s1.json"), "utf8");
+  assert.match(raw, /iVBORw0KGgo/, "base64 真的落盘了（刷新/重启后还在）");
+});
+
+test("IMG-2 不带图入队：不写 images 字段（不留空数组）", async () => {
+  const { enqueue, readQueue } = await queue();
+  await enqueue("agentImg", "s2", { text: "纯文字", from: { kind: "user" } });
+  const item = (await readQueue("agentImg", "s2")).items[0];
+  assert.equal(item?.images, undefined, "没有图就不写这个键");
+});
+
+test("IMG-3 坏图片元素被丢掉，好元素保留（不整条丢）", async () => {
+  const { enqueue, readQueue } = await queue();
+  await enqueue("agentImg", "s3", { text: "混合", from: { kind: "user" },
+    images: [{ data: PNG_1PX, mimeType: "image/png" }] });
+  // 直接改文件：塞一个坏元素（mimeType 不在白名单）+ 一个好元素
+  const { writeFile, readFile } = await import("node:fs/promises");
+  const path = join(home, "state", "queued", "agentImg", "s3.json");
+  const raw = JSON.parse(await readFile(path, "utf8"));
+  raw.items[0].images.push({ data: PNG_1PX, mimeType: "text/html" }, { data: 42, mimeType: "image/png" });
+  await writeFile(path, JSON.stringify(raw), "utf8");
+  const items = (await readQueue("agentImg", "s3")).items;
+  assert.equal(items[0]?.images?.length, 1, "只有合法的那张留下（坏 mimeType / 坏 data 丢弃）");
+});
+
+test("IMG-4 编辑文字不动图片；下发载荷带图（DispatchPayload）", async () => {
+  const { enqueue, readQueue, updateQueued, shiftQueued } = await queue();
+  const item = await enqueue("agentImg", "s4", { text: "原文", from: { kind: "user" },
+    images: [{ data: PNG_1PX, mimeType: "image/png" }] });
+  await updateQueued("agentImg", "s4", item.id, "改过的文字");
+  const after = (await readQueue("agentImg", "s4")).items[0];
+  assert.equal(after?.images?.length, 1, "改文字不丢图");
+  assert.equal(after?.text, "改过的文字");
+
+  const head = await shiftQueued("agentImg", "s4");
+  assert.deepEqual(head?.images, [{ data: PNG_1PX, mimeType: "image/png" }], "下发取到的队首带图");
+});

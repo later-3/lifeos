@@ -81,6 +81,7 @@ async function seedQueue(agentId, sessionId, items) {
     items: items.map((item, index) => ({
       id: `q-${index + 1}`, text: item.text,
       from: item.from ?? { kind: "user" }, createdAt: now,
+      ...(item.images !== undefined && item.images.length > 0 ? { images: item.images } : {}),
     })),
   }, null, 2), "utf8");
 }
@@ -89,8 +90,10 @@ const playwright = await loadPlaywright();
 const { agentId, sessionId } = await preflight();
 
 // 夹具：三条（一条用户、一条 Agent、一条用户）—— 来源与序号都要能区分
+// 1×1 红色 PNG（96 字节 base64）：验证待发送气泡真的显示图片
+const PNG_1PX = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 const SEED = [
-  { text: "第一条：用户排的" },
+  { text: "第一条：用户排的", images: [{ data: PNG_1PX, mimeType: "image/png" }] },
   { text: "第二条：Architect 排的", from: { kind: "agent", agentId: "architect", name: "Architect" } },
   { text: "第三条：用户排的" },
 ];
@@ -150,6 +153,22 @@ try {
   check("2a 显示序号 1/3", firstText.includes("1/3"), firstText.slice(0, 24));
   check("2b 显示来源「我」", firstText.includes("我"));
   check("2c 显示正文", firstText.includes("第一条：用户排的"), firstText.slice(0, 40));
+
+  /*
+   * 图片随消息排队（2026-12-02 缺陷修复）：待发送气泡要显示缩略图。
+   * 断言到 `<img>` 的真实渲染：有 src（data: URL）、有几何（naturalWidth ≥ 1 —— 图片真的解码了）。
+   * 图片丢失是**静默缺陷**（不报错、图不见了），必须显式断言才抓得住。
+   */
+  const pendingImg = first.locator("img");
+  const imgCount = await pendingImg.count();
+  check("2f 排队消息显示附图缩略", imgCount === 1, `命中 ${imgCount} 个 <img>`);
+  if (imgCount > 0) {
+    const src = await pendingImg.first().getAttribute("src");
+    check("2f-1 src 是 data: URL（入队时图还没落盘，数据就在队列项里）",
+      src !== null && src.startsWith("data:image/png;base64,"), (src ?? "").slice(0, 40));
+    const natural = await pendingImg.first().evaluate((node) => node.naturalWidth);
+    check("2f-2 图片真的解码了（naturalWidth ≥ 1）", natural >= 1, `naturalWidth=${natural}`);
+  }
 
   const secondText = (await pending.nth(1).textContent()) ?? "";
   check("2d 第二条来源显示 Agent 名", secondText.includes("Architect"), secondText.slice(0, 30));

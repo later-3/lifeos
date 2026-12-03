@@ -77,6 +77,8 @@ export type QueueItemPayload = {
   text: string;
   from: { kind: "user" } | { kind: "agent"; agentId: string; name?: string; initiatorSessionId?: string; callId?: string };
   createdAt: string;
+  /** 随消息排队的图片（待发送气泡显示缩略；2026-12-02 缺陷修复的一部分）。 */
+  images?: Array<{ data: string; mimeType: string }>;
 };
 
 /**

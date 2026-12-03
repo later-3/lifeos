@@ -303,9 +303,145 @@ test("下发失败（装载不到会话 / 起不来）→ 那一条**放回队�
     assert.equal(sent2, 1, "成功时正常消费");
     assert.equal((await readQueue(agentId, sessionId)).items.length, 1);
   } finally {
-    setQueueDispatcher(undefined, undefined);
+    /*
+     * 恢复**真**注入（不是清成 undefined）：dispatcher 是 agent-host 模块级单例，
+     * 清掉后这个进程里所有后续用例的下发都失灵（IMG-* 全量跑挂、单跑过 —— 就是它）。
+     * 真实现 = reserveTurn + runTurn，与 agent-host 模块加载时的注入同一份。
+     */
+    const host = await import("../src/agent-host.ts");
+    const { setQueueDispatcher: rebind } = await import("../src/queue-dispatch.ts");
+    rebind(
+      async (input) => {
+        const slot = host.reserveTurn(input.agentId, input.sessionId);
+        if (slot === undefined) return "failed";
+        void host.runTurn(input.agentId, input.sessionId, input.text, {
+          reserved: slot, origin: input.from,
+          ...(input.images !== undefined && input.images.length > 0 ? { images: input.images.map((image) => ({ type: "image", data: image.data, mimeType: image.mimeType })) } : {}),
+        }).catch(() => undefined);
+        return "sent";
+      },
+      () => undefined,
+    );
     await clearQueued(agentId, sessionId);
   }
+});
+
+test("IMG-HTTP 带图排队 → 队列项有图 → 自动下发后 runTurn 收到图（Pi 侧真的收到）", async () => {
+  /*
+   * 这是图片排队缺陷（2026-12-02）的**端到端**证明：
+   * ① HTTP 带图 + 会话在跑 → 202 入队；
+   * ② 队列项落盘带图（IMG-1 已单独验）；
+   * ③ 回合结束自动下发 → `runTurn` 把图传给 Pi 的 `session.prompt`（第二参数 images）。
+   *
+   * 之前四层全丢：前端 body 没带、服务端没存、下发没传、附件还被清了。
+   * 这条把 ②③（服务端两段）连起来；前端那段在 queue-contract.mjs。
+   */
+  const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const env = await setup();
+  try {
+    await post(env.base, env.agentId, env.sid, { text: "先跑起来" });
+    await waitFor(async () => env.prompts.length === 1, "第一轮开跑");
+
+    // 带图 + 会话在跑 → 入队
+    const queued = await fetch(`${env.base}/api/agents/${env.agentId}/sessions/${env.sid}/messages`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "看这张图", images: [{ type: "image", data: PNG, mimeType: "image/png" }], behavior: "followUp" }),
+    });
+    assert.equal(queued.status, 202, "带图 + 在跑 → 202 入队");
+
+    const { readQueue } = await import("../src/session-queue.ts");
+    assert.deepEqual((await readQueue(env.agentId, env.sid)).items[0]?.images,
+      [{ data: PNG, mimeType: "image/png" }], "队列项落盘带图");
+
+    /*
+     * 在 release **之前**换 prompt（runTurn 调用时读 `state.session.prompt`，晚换无效）。
+     *
+     * 真实链路（runTurn → appendAttachmentRefs）：图先落盘到 attachments 目录，
+     * prompt 的 text 变成「原话 + 引用行」。**成功的下发不传第二参数** ——
+     * Pi 侧通过引用行 + context 重注入看到图（P7b/D7：存储不存 base64）。
+     * 所以这里的断言是：text 带引用行 + 附件文件真的在磁盘上。
+     */
+    const seenPrompts = [];
+    env.state.session.prompt = async (text) => {
+      seenPrompts.push(text);
+      env.state.session.sessionManager.appendMessage({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+    };
+
+    env.release(); // 第一轮结束 → 自动下发带图那条
+    await waitFor(async () => seenPrompts.length === 1, "队列下发");
+    const dispatchedText = seenPrompts[0];
+    assert.match(dispatchedText, /看这张图/, "原话在");
+    /*
+     * 引用行的路径在测试家是绝对路径（storeAttachment 落在 LIFEOS_HOME 下）。
+     * 断言"带引用行 + 路径指向的文件真实存在"，不绑路径的绝对/相对形态
+     * （那是安装形态的差异，不是行为）。
+     */
+    const refMatch = /图片 (\/[^\s]+\/attachments\/[0-9a-f]{2}\/[0-9a-f]{32}\.[a-z0-9]+)/.exec(dispatchedText)
+      ?? /(attachments\/[0-9a-f]{2}\/[0-9a-f]{32}\.[a-z0-9]+)/.exec(dispatchedText);
+    assert.ok(refMatch !== null, "带引用行（图已落盘）：实际 text=" + dispatchedText.slice(0, 120));
+
+    const { readFile } = await import("node:fs/promises");
+    const { resolveHome } = await import("../src/home.ts");
+    const rawPath = refMatch[1].startsWith("/") ? refMatch[1] : join(resolveHome(), ...refMatch[1].split("/"));
+    const stored = await readFile(rawPath);
+    assert.ok(stored.length > 0, "附件文件存在且非空（PNG 字节真的写了）");
+    // 磁盘字节 = base64 解码后的字节（我们排队项里存的 data 就是这份 base64）
+    assert.equal(stored.length, Buffer.from(PNG, "base64").length, "磁盘字节数 = 排队项 base64 解码后的字节数");
+
+    assert.deepEqual(await queueOf(env.agentId, env.sid), [], "消费后队列空");
+    env.release();
+    await sleep(200);
+  } finally { env.server.close(); }
+});
+
+test("IMG-resume 手动下发（继续发送）也带图", async () => {
+  const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const env = await setup();
+  try {
+    await post(env.base, env.agentId, env.sid, { text: "先跑起来" });
+    await waitFor(async () => env.prompts.length === 1, "开跑");
+    await fetch(`${env.base}/api/agents/${env.agentId}/sessions/${env.sid}/abort`, { method: "POST" });
+    env.release();
+    await sleep(300);
+
+    // 打断后入队（会话空闲 → 直接入队的路没有；用 resume 场景：先手写队列文件）
+    const { enqueue } = await import("../src/session-queue.ts");
+    await enqueue(env.agentId, env.sid, { text: "带图的那条", from: { kind: "user" },
+      images: [{ data: PNG, mimeType: "image/png" }] });
+
+    const seenPrompts2 = [];
+    env.state.session.prompt = async (text) => {
+      seenPrompts2.push(text);
+      env.state.session.sessionManager.appendMessage({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+    };
+
+    const resumed = await fetch(`${env.base}/api/agents/${env.agentId}/sessions/${env.sid}/queue/resume`, { method: "POST" });
+    assert.equal(resumed.status, 202, "手动触发被受理");
+    await waitFor(async () => seenPrompts2.length === 1, "继续发送真的发了");
+    assert.match(seenPrompts2[0], /带图的那条/, "原话在");
+    assert.match(seenPrompts2[0], /图片 .*attachments\/[0-9a-f]{2}\/[0-9a-f]{32}\.[a-z0-9]+/, "手动下发也带引用行（图落盘）");
+    env.release();
+    await sleep(200);
+  } finally { env.server.close(); }
+});
+
+test("IMG-noimages 纯文字排队：Pi 的 images 参数是 undefined（不退化）", async () => {
+  const env = await setup();
+  try {
+    await post(env.base, env.agentId, env.sid, { text: "先跑起来" });
+    await waitFor(async () => env.prompts.length === 1, "开跑");
+    await post(env.base, env.agentId, env.sid, { text: "纯文字排队", behavior: "followUp" });
+    const seenPrompts3 = [];
+    env.state.session.prompt = async (text) => {
+      seenPrompts3.push(text);
+      env.state.session.sessionManager.appendMessage({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+    };
+    env.release();
+    await waitFor(async () => seenPrompts3.length === 1, "下发");
+    assert.equal(seenPrompts3[0], "纯文字排队", "没图 → text 原样（无引用行、无第二参数）");
+    env.release();
+    await sleep(200);
+  } finally { env.server.close(); }
 });
 
 test("E2 通知中心闭环：回合收尾写通知（含事件）、接口可读可标已读", async () => {

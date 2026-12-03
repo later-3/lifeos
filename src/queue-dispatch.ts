@@ -20,22 +20,37 @@ import { log } from "./logging.ts";
 import { readQueue, restoreHead, shiftQueued } from "./session-queue.ts";
 import { appendNotice } from "./notices.ts";
 import type { QueueOrigin } from "./session-queue.ts";
+import type { ImageMimeType } from "./image-input.ts";
 
 /** 一回合怎么结束的。 */
 export type TurnEnding = "done" | "aborted" | "error";
+
+/**
+ * 一次下发要带的全部载荷（`text` + `from` + `images`）。
+ *
+ * `images` 随消息走（2026-12-02 缺陷修复）：之前下发只传 text，
+ * 排队项里的图片被静默丢弃。类型上放一处，注入方与通知方都不会漏。
+ */
+export type DispatchPayload = {
+  agentId: string;
+  sessionId: string;
+  text: string;
+  from: QueueOrigin;
+  images?: Array<{ data: string; mimeType: ImageMimeType }>;
+};
 
 /**
  * 下发实现（由 agent-host 注入）。
  *
  * 返回 `"sent"` 表示这一条真的开始跑了；`"failed"` 表示下发失败（队列已弹出，不塞回去）。
  */
-export type DispatchImpl = (input: { agentId: string; sessionId: string; text: string; from: QueueOrigin }) => Promise<"sent" | "failed">;
+export type DispatchImpl = (input: DispatchPayload) => Promise<"sent" | "failed">;
 
 let dispatchImpl: DispatchImpl | undefined;
 /** 失败通知的实现（由 agent-host 注入；缺失时只记日志）。 */
-let notifyImpl: ((input: { agentId: string; sessionId: string; text: string; from: QueueOrigin }) => void) | undefined;
+let notifyImpl: ((input: DispatchPayload) => void) | undefined;
 
-export function setQueueDispatcher(fn: DispatchImpl | undefined, notify?: (input: { agentId: string; sessionId: string; text: string; from: QueueOrigin }) => void): void {
+export function setQueueDispatcher(fn: DispatchImpl | undefined, notify?: (input: DispatchPayload) => void): void {
   dispatchImpl = fn;
   notifyImpl = notify;
 }
@@ -76,7 +91,7 @@ export async function dispatchNextAfterTurn(input: {
     return 0;
   }
   try {
-    const outcome = await dispatchImpl({ agentId, sessionId, text: head.text, from: head.from });
+    const outcome = await dispatchImpl({ agentId, sessionId, text: head.text, from: head.from, ...(head.images !== undefined ? { images: head.images } : {}) });
     if (outcome === "failed") {
       /*
        * 下发失败 → **放回队首**（不是队尾：它本来就该是下一条，用户没动过顺序）。
@@ -86,7 +101,7 @@ export async function dispatchNextAfterTurn(input: {
       void log.error("queue", "dispatchNextAfterTurn", "队列消息下发失败，已放回队首", {
         agentId, sessionId, details: { itemId: head.id, from: head.from },
       });
-      notifyImpl?.({ agentId, sessionId, text: head.text, from: head.from });
+      notifyImpl?.({ agentId, sessionId, text: head.text, from: head.from, ...(head.images !== undefined ? { images: head.images } : {}) });
       // 通知中心（E2）：排队的那条发不出去，是必须能回查的事（否则用户只记得"我排过一条"）。
       // **await**：`appendNotice` 自己永不抛（内部 catch），而"写完再返回"让调用方与测试
       // 都能确定读到它 —— fire-and-forget 会让紧接着的读取看不到这条。
@@ -110,7 +125,7 @@ export async function dispatchNextAfterTurn(input: {
       kind: "queue_failed", sessionId,
       text: `排队的一条消息没发出去（已放回队列）：${head.text.slice(0, 60)}`,
     });
-    notifyImpl?.({ agentId, sessionId, text: head.text, from: head.from });
+    notifyImpl?.({ agentId, sessionId, text: head.text, from: head.from, ...(head.images !== undefined ? { images: head.images } : {}) });
     return 0;
   }
 }
