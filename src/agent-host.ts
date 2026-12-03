@@ -5,9 +5,10 @@ import { planElision } from "./image-budget.ts";
 import { isSlimmable, slimArguments } from "./tool-payload.ts";
 import { appendAttachmentRefs, attachmentFileSizeCached, gcAttachments, imageBlocksOfRefs, imageRefBlocksOf, toolResultImageRefs } from "./attachments.ts";
 import { parseImageRefs } from "./image-note.ts";
+import type { ImageAttachment } from "./image-input.ts";
 import { readLimits, recordObservedToFile, resolveBudget, type Budget } from "./payload-limit.ts";
 import { buildPromptParts, createLifeOsImageBudgetExtension, createLifeOsPromptExtension, createLifeOsReadPathExtension, resolveModelChoice } from "./assembly.ts";
-import type { ImageAttachment } from "./image-input.ts";
+
 import { ensureDailyShard, ensureDefaultTask, listTasks } from "./tasks.ts";
 import { cwdOfProject, readProjectManifests } from "./projects.ts";
 import { ensureAgentProjectLayer } from "./project-skeleton.ts";
@@ -1687,6 +1688,7 @@ export async function queueSessionInput(
   sessionId: string,
   text: string,
   origin: TurnOrigin = USER_ORIGIN,
+  images: ImageAttachment[] = [],
 ): Promise<QueueVerdict> {
   const state = stateOf(agentId).sessions.get(sessionId);
   if (state === undefined) return { code: "session_not_found" };
@@ -1696,8 +1698,11 @@ export async function queueSessionInput(
      * 来源记**完整 origin**（含 `initiatorSessionId` / `callId`）：`lifeos_send` 撞上目标在跑时，
      * 这两个字段是"完成 → 叫醒发起方"的唯一地址；只存 `{kind, agentId}` 会让排队这条路径断掉。
      * `lifeos_turn_origin` 条目仍然不写：队列项不是一轮，等真正下发时 `runTurn` 会写。
+     *
+     * `images` 随消息排队（2026-12-02 缺陷修复）：之前这里只收 text，
+     * 用户附图排队后图被静默丢弃（前端清了附件、后端没存、下发没传）。
      */
-    await enqueue(agentId, sessionId, { text, from: origin });
+    await enqueue(agentId, sessionId, { text, from: origin, ...(images.length > 0 ? { images } : {}) });
     return { queued: true };
   } catch (error) {
     return { code: "error", message: error instanceof Error ? error.message : String(error) };
@@ -2495,7 +2500,7 @@ function textOf(message: unknown): string {
  *   报 failed，由调用方写通知。
  */
 setQueueDispatcher(
-  async ({ agentId, sessionId, text, from }) => {
+  async ({ agentId, sessionId, text, from, images }) => {
     /*
      * 先把会话**装载进内存**再占位：`reserveTurn` 只查内存忙标记，
      * 而一条"上次进程建的、本进程还没读过"的会话对它来说永远是空闲的 ——
@@ -2512,7 +2517,16 @@ setQueueDispatcher(
     if (slot === undefined) return "failed";
     // `from` 是完整的一轮发起者：Agent 发来的那一条下发后仍写 `{kind:"agent", initiatorSessionId, callId}`
     // → 这一轮结束时还能唤醒它的发起方（排队路径不丢回执地址）。
-    void runTurn(agentId, sessionId, text, { reserved: slot, origin: from }).catch((error: unknown) => {
+    // `images` 随消息下发（2026-12-02 缺陷修复）：之前只传 text，排队的图被静默丢弃。
+    // 队列项存的是轻量形状 `{data, mimeType}`；`runTurn` 要 Pi 的 `ImageAttachment`
+    //（多一个 `type: "image"`）—— 在边界上补上，不让注入方知道 Pi 的形状。
+    const outboundImages = images !== undefined && images.length > 0
+      ? images.map((image) => ({ type: "image" as const, data: image.data, mimeType: image.mimeType }))
+      : undefined;
+    void runTurn(agentId, sessionId, text, {
+      reserved: slot, origin: from,
+      ...(outboundImages !== undefined ? { images: outboundImages } : {}),
+    }).catch((error: unknown) => {
       void log.error("agent-host", "queueDispatch", "队列回合启动失败", {
         agentId, sessionId, details: { message: error instanceof Error ? error.message : String(error) },
       });
@@ -2554,7 +2568,8 @@ setQueueChangeListener((queue) => {
       sessionId: queue.sessionId,
       ...(projectId !== undefined ? { projectId } : {}),
       type: "queue_changed",
-      // 只把前端需要的四个字段送出去（不把 `schemaVersion`/`agentId`/`sessionId` 混进 items）
+      // 只把前端需要的字段送出去（不把 `schemaVersion`/`agentId`/`sessionId` 混进 items）。
+      // `images` 要带：待发送气泡要显示缩略图（2026-12-02 缺陷修复的一部分）。
       items: queue.items.map((item) => ({
         id: item.id,
         text: item.text,
@@ -2562,6 +2577,7 @@ setQueueChangeListener((queue) => {
           ? { kind: "agent" as const, agentId: item.from.agentId, ...(item.from.name !== undefined ? { name: item.from.name } : {}), ...(item.from.initiatorSessionId !== undefined ? { initiatorSessionId: item.from.initiatorSessionId } : {}), ...(item.from.callId !== undefined ? { callId: item.from.callId } : {}) }
           : { kind: "user" as const },
         createdAt: item.createdAt,
+        ...(item.images !== undefined && item.images.length > 0 ? { images: item.images } : {}),
       })),
     });
   })();

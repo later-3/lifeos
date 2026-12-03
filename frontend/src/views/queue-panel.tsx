@@ -30,6 +30,26 @@ function originLabel(item: QueueItem): string {
   return item.from.kind === "agent" ? (item.from.name ?? item.from.agentId) : "我";
 }
 
+/**
+ * 排队消息里附带的图片缩略（`data:` URL 直接渲染 —— 入队时图还没落盘，
+ * 数据就在队列项里）。跟用户气泡的图同一视觉语言：小圆角、两列、可点开看原图
+ * 的行为先不做（第一版：显示即意义，等真实使用反馈）。
+ */
+function PendingImageStrip({ images }: { images: readonly { data: string; mimeType: string }[] | undefined }) {
+  if (images === undefined || images.length === 0) return null;
+  return (
+    <div className="mt-2 flex flex-wrap gap-2" data-testid="pending-message-images">
+      {images.map((image, index) => (
+        <img key={index}
+          src={`data:${image.mimeType};base64,${image.data}`}
+          alt={`排队消息附图 ${index + 1}`}
+          className="max-h-40 max-w-48 rounded-control object-cover ring-1 ring-line"
+          loading="lazy" />
+      ))}
+    </div>
+  );
+}
+
 export type PendingActions = {
   onMove: (item: QueueItem, to: number) => void;
   onEdit: (item: QueueItem) => void;
@@ -70,6 +90,13 @@ export function PendingMessage({ item, index, total, actions }: {
             rows={2}
             className="w-full resize-y rounded-bubble bg-surface px-3 py-2 text-content text-ink-900 ring-1 ring-accent focus:outline-none"
           />
+          {item.images !== undefined && item.images.length > 0 && (
+            /*
+             * 编辑态也显示图（只读缩略）：编辑改的是文字，图不可改
+             * （改图 = 删掉这条重排）。不显示的话用户会以为编辑会丢图。
+             */
+            <PendingImageStrip images={item.images} />
+          )}
           <div className="flex justify-end gap-1">
             <MicroButton onClick={() => actions.onEditChange(undefined)} disabled={actions.busy}>取消</MicroButton>
             <MicroButton tone="accent" disabled={actions.busy || (actions.editing?.text ?? "").trim() === ""}
@@ -83,6 +110,7 @@ export function PendingMessage({ item, index, total, actions }: {
           <div className="max-w-bubble rounded-bubble rounded-br-md bg-hover px-4 py-2.5 text-content text-ink-900 ring-1 ring-line"
             data-testid="pending-message-text">
             <Markdown text={item.text} />
+            <PendingImageStrip images={item.images} />
           </div>
           <span className="flex items-center gap-0.5">
             <IconButton label="上移" size="sm" disabled={actions.busy || index === 0}

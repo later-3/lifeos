@@ -148,6 +148,7 @@ import { problem } from "./problem.ts";
 import { clearQueued, moveQueued, readQueue, removeQueued, updateQueued } from "./session-queue.ts";
 import { markNoticesRead, readNotices, unreadCountOf } from "./notices.ts";
 import { isSafeSegment } from "./safe-segment.ts";
+import { USER_ORIGIN } from "./turn-origin.ts";
 import { registerRoomRoutes } from "./room-routes.ts";
 
 /** 某 project 的会话目录：结构即事实（`agents/<id>/projects/<pid>/sessions/`，协议 §12.1）。 */
@@ -830,7 +831,9 @@ app.use(async (c, next) => {
      * 存量调用方还传它也不会报错（agent-host 里记一条 warn）。
      */
     if (behavior !== undefined) {
-      const verdict = await queueSessionInput(agent.id, sessionId, body.text);
+      // `images` 随消息排队（2026-12-02 缺陷修复）：之前这里只传 text，
+      // 用户附图 + 会话在跑 → 图被静默丢弃（校验已在上面的 validateImages 做过）。
+      const verdict = await queueSessionInput(agent.id, sessionId, body.text, USER_ORIGIN, images.images);
       if ("code" in verdict) {
         if (verdict.code === "session_not_found") { const error = problem("session_not_found", "找不到这个会话", 404); return c.json(error.body, error.status); }
         if (verdict.code === "session_idle") {

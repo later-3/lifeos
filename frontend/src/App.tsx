@@ -3868,8 +3868,15 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
        * 空闲时被后端判 409 `session_idle`（时间差，这一轮刚好结束）→ 改发普通新回合，
        * 不吞掉用户这条输入。
        */
+      /*
+       * `images` 随消息排队（2026-12-02 缺陷修复）：之前这条请求只带 text ——
+       * 用户附图 + 会话在跑 → 图被静默丢弃（下面还把附件清了，用户以为发出去了）。
+       * 与新回合分支（下方 `toRequestImages(pending)`）同一形状。
+       */
+      const queuedImages = pending.length > 0 ? toRequestImages(pending) : undefined;
       const response = await fetch(`/api/agents/${agent.id}/sessions/${sid}/messages`, {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, behavior: "followUp" }),
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify(queuedImages !== undefined ? { text, images: queuedImages, behavior: "followUp" } : { text, behavior: "followUp" }),
       }).catch(() => undefined);
       if (response?.status === 409 && (await response.json().catch(() => ({ }) as { error?: { code?: string } })).error?.code === "session_idle") {
         // 刚好空闲了：落到下方普通发送（不提示"改为新回合"——用户没做错任何事）
@@ -3879,6 +3886,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
          * 清输入用 main 提取的 `clearInput()`（Task 0043 输入框独立化），
          * 但**不**设 `busySessionRef` / **不**往 `messages` 塞这条 user 消息 ——
          * 它还在队列里没发出去（E 阶段的语义，见下方 toast）。
+         * `images` 已随消息入队（2026-12-02 缺陷修复）：附件托盘同清（它们在队列里，不在草稿里）。
          */
         clearInput();
         if (pending.length > 0) { setAttachments([]); attachmentsRef.current = { key: draftKey, images: [] }; }
@@ -3887,9 +3895,20 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
          * 真发出去时服务端会跑一轮并落盘，消息列表按服务端事实渲染
          * （否则用户会看到"我说了两遍"：队列里一条 + 消息流里一条）。
          */
-        toast("已排队：本轮结束后自动发送");
+        toast(pending.length > 0 ? `已排队（含 ${pending.length} 张图片）：本轮结束后自动发送` : "已排队：本轮结束后自动发送");
+        return;
+      } else if (response !== undefined) {
+        /*
+         * 入队被明确拒绝（如 queue_failed）：**给出失败原因并停住**。
+         * 之前没有这个分支 —— 4xx 会静默掉进下方普通发送分支，用户不知道刚才那次入队失败了。
+         * 附件与草稿都不动（用户改一改可以重发）。
+         */
+        const body = await response.json().catch(() => ({}) as { error?: { message?: string } });
+        setTailError(body.error?.message ?? `排队失败（${response.status}）`);
+        busyRef.current = false; busySessionRef.current = undefined; setBusy(false);
         return;
       }
+      // response === undefined（网络错误）：什么都不动 —— 草稿与附件都保留，用户重按 Enter 即可
     }
     if (submittingRef.current) return;
     submittingRef.current = true;

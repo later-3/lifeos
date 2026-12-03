@@ -21,6 +21,7 @@ import { writeTextAtomic } from "./atomic-file.ts";
 import { resolveHome } from "./home.ts";
 import { isSafeSegment } from "./safe-segment.ts";
 import { log } from "./logging.ts";
+import { IMAGE_MIME_TYPES, type ImageMimeType } from "./image-input.ts";
 import type { TurnOrigin } from "./turn-origin.ts";
 
 /**
@@ -39,6 +40,23 @@ export type QueueItem = {
   text: string;
   from: QueueOrigin;
   createdAt: string;
+  /**
+   * 随消息排队的图片（用户在会话里附图发消息时）。
+   *
+   * **为什么存 base64 而不是磁盘路径**（2026-12-02 用户追问后定的）：
+   * 入队那一刻图片**还没落盘** —— `storeAttachment()` 是下发时 `appendAttachmentRefs()`
+   * 才调的。入队时能拿到的只有浏览器内存里的那份 base64。所以：
+   * - 存 base64：下发时原样交给 `runTurn`（它本来就要 `{data, mimeType}`，零转换），
+   *   刷新/重启后图还在（落盘了）；
+   * - 存路径：无路径可存；先落盘则用户删队列项后孤儿附件没人清（GC 有 7 天年龄门槛）。
+   *
+   * 体积：单张压缩后有上限（`sessionImageBytesOf` 校验的会话字节预算），
+   * 排队带图是低频场景，落盘体积可接受。
+   *
+   * 缺陷史：E 阶段第一版没有这个字段 —— 用户附图 + 会话在跑 → 图**静默丢失**
+   * （前端 body 没带、服务端没存、下发没传、附件还被清了）。四层全丢，无任何报错。
+   */
+  images?: Array<{ data: string; mimeType: ImageMimeType }>;
 };
 
 export type SessionQueue = {
@@ -73,12 +91,30 @@ export async function readQueue(agentId: string, sessionId: string): Promise<Ses
   try {
     const data = JSON.parse(raw) as Partial<SessionQueue>;
     if (!Array.isArray(data.items)) return empty;
-    const items = data.items.filter((item): item is QueueItem =>
-      typeof item === "object" && item !== null
-      && typeof (item as QueueItem).id === "string"
-      && typeof (item as QueueItem).text === "string"
-      && typeof (item as QueueItem).from === "object",
-    );
+    /*
+     * `images` 不在过滤条件里：它是可选字段（老队列项没有），
+     * 有则原样带过去（逐元素校验形状，坏元素丢掉不整条丢）。
+     */
+    const items = data.items.flatMap((raw0: unknown): QueueItem[] => {
+      const item = raw0 as Partial<QueueItem> | null;
+      if (typeof item !== "object" || item === null) return [];
+      if (typeof item.id !== "string" || typeof item.text !== "string" || typeof item.from !== "object" || item.from === null) return [];
+      const images = Array.isArray(item.images)
+        ? item.images.flatMap((candidate: unknown): { data: string; mimeType: ImageMimeType }[] => {
+          if (typeof candidate !== "object" || candidate === null) return [];
+          const data = (candidate as { data?: unknown }).data;
+          const mimeType = (candidate as { mimeType?: unknown }).mimeType;
+          if (typeof data !== "string" || data === "") return [];
+          if (typeof mimeType !== "string" || !(IMAGE_MIME_TYPES as readonly string[]).includes(mimeType)) return [];
+          return [{ data, mimeType: mimeType as ImageMimeType }];
+        })
+        : undefined;
+      return [{
+        id: item.id, text: item.text, from: item.from,
+        ...(typeof item.createdAt === "string" ? { createdAt: item.createdAt } : { createdAt: "" }),
+        ...(images !== undefined && images.length > 0 ? { images } : {}),
+      }];
+    });
     return { schemaVersion: 1, agentId, sessionId, items };
   } catch { return empty; }
 }
@@ -130,7 +166,11 @@ async function serial<T>(agentId: string, sessionId: string, work: () => Promise
 }
 
 /** 追加一条（运行中发消息 / Agent send 撞运行）。 */
-export async function enqueue(agentId: string, sessionId: string, input: { text: string; from: QueueOrigin }): Promise<QueueItem> {
+export async function enqueue(
+  agentId: string,
+  sessionId: string,
+  input: { text: string; from: QueueOrigin; images?: Array<{ data: string; mimeType: ImageMimeType }> },
+): Promise<QueueItem> {
   const text = input.text.trim();
   if (text === "") throw new Error("invalid_request: 队列消息不能为空");
   return await serial(agentId, sessionId, async () => {
@@ -140,7 +180,14 @@ export async function enqueue(agentId: string, sessionId: string, input: { text:
       const seq = Number(item.id.replace(/^q-/, ""));
       return Number.isFinite(seq) ? Math.max(max, seq) : max;
     }, 0);
-    const item: QueueItem = { id: `q-${maxSeq + 1}`, text, from: input.from, createdAt: new Date().toISOString() };
+    // 图片随消息排队（缺陷修复 2026-12-02：之前入队时丢弃，用户附图排队后图静默丢失）
+    const images = input.images !== undefined && input.images.length > 0
+      ? input.images.map((image) => ({ data: image.data, mimeType: image.mimeType }))
+      : undefined;
+    const item: QueueItem = {
+      id: `q-${maxSeq + 1}`, text, from: input.from, createdAt: new Date().toISOString(),
+      ...(images !== undefined ? { images } : {}),
+    };
     const next = { ...queue, items: [...queue.items, item] };
     await writeQueue(next);
     emit(next);

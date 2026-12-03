@@ -13,6 +13,8 @@ export type QueueItem = {
   text: string;
   from: { kind: "user" } | { kind: "agent"; agentId: string; name?: string };
   createdAt: string;
+  /** 随消息排队的图片（前端用 `data:` URL 直接显示；下发后落盘转引用行）。 */
+  images?: Array<{ data: string; mimeType: string }>;
 };
 
 export type RunFacts = {
