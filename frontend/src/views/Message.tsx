@@ -15,6 +15,7 @@ import { MessageActionBar } from "./message-actions";
 import type { MessageAction } from "../api/action-bar";
 import { failureLabel, type FailureKind } from "../api/failure-text";
 import { toolBlockLive, toolState } from "../api/tool-state";
+import { toolEntryIdOf } from "../api/tool-entry";
 import { thinkingRequestOf, type ThinkingOrigin } from "../api/thinking-origin";
 import { ImageTrigger } from "../design/image-viewer";
 import { AppIcon } from "../design/icons";
@@ -629,13 +630,20 @@ export function CompactionCard({ block }: { block: Extract<Block, { type: "compa
   );
 }
 
-function ToolCallBlock({ block, live, onOpenPeer, imagesInTurn = false, loadToolPayload, messageId }: {
+function ToolCallBlock({ block, live, onOpenPeer, imagesInTurn = false, loadToolPayload, messageId, origin }: {
   block: Extract<Block, { type: "toolCall" }>; live: boolean;
   onOpenPeer?: (target: { agentId: string; sessionId: string; agentName: string }) => void;
   /** 取回完整正文（Task 0044 · P1）：只有 `resultDeferred` / `argumentsDeferred` 的块才用得上。 */
   loadToolPayload?: ToolPayloadLoader;
   /** 这一块所属的 entry id（按需取的键之一）。 */
   messageId?: string;
+  /**
+   * 本块的原点（Task 0049-follow · 2026-12-04）：折叠模式下 blocks 是**整轮合并块**，
+   * 工具块可能来自本轮第 2/N 条 assistant entry —— 那时本条 messageId 不是它的宿主，
+   * 用 messageId 当 entryId 查 → `tool_call_not_found`（用户实测：展开第 2 条 assistant 里的 bash 报
+   * 「这条记录里没有这个工具调用」）。与思考块的同族缺陷（0028 · R4），修法同族：原点优先。
+   */
+  origin?: ThinkingOrigin;
   /**
    * 这一轮的图已经在**轮级**展示过了（Task 0043）。
    *
@@ -674,22 +682,27 @@ function ToolCallBlock({ block, live, onOpenPeer, imagesInTurn = false, loadTool
    * 用三个独立变量而不是一个联合类型：`detail` 与 `error` 可以同时存在
    *（取到过一次、后来又失败重试），联合类型会强迫丢掉其中一半。
    */
-  const needsDetail = open && messageId !== undefined && loadToolPayload !== undefined
+  const needsDetail = open && loadToolPayload !== undefined
+    && (origin?.entryId !== undefined || messageId !== undefined)
     && (block.resultDeferred === true || block.argumentsDeferred === true);
   const [detail, setDetail] = useState<{ arguments: unknown; result?: string } | undefined>();
   const [detailError, setDetailError] = useState<string | undefined>();
   const [detailFetching, setDetailFetching] = useState(false);
   const fetchDetail = useCallback(() => {
-    if (messageId === undefined || loadToolPayload === undefined) return;
+    if (loadToolPayload === undefined) return;
     const callId = block.id;
     if (callId === undefined || callId === "") return;
+    // 原点优先（Task 0028 · P1 同族）：折叠时块的宿主 entry 是 origin.entryId，不是渲染宿主的 messageId。
+    // 判据抽在 api/tool-entry.ts（纯函数 + 单测）。
+    const entryId = toolEntryIdOf(origin, messageId);
+    if (entryId === undefined) return;
     setDetailFetching(true);
     setDetailError(undefined);
-    loadToolPayload({ entryId: messageId, callId })
+    loadToolPayload({ entryId, callId })
       .then((got) => { setDetail({ arguments: got.arguments, ...(got.result !== undefined ? { result: got.result } : {}) }); })
       .catch((error: unknown) => { setDetailError(error instanceof Error ? error.message : "取不回工具正文"); })
       .finally(() => { setDetailFetching(false); });
-  }, [messageId, loadToolPayload, block.id]);
+  }, [messageId, loadToolPayload, block.id, origin]);
   /*
    * 展开就取一次；再展开不重复取（`detail` 已在手里）。
    *
@@ -1027,6 +1040,13 @@ function BlockView({ block, live, turnLive = false, forceOpen = false, onOpenPee
 }) {
   if (block.type === "compaction") return <CompactionCard block={block} />;
   if (block.type === "image") return <ImageBlockView block={block} />;
+  /*
+   * 原点（Task 0028 · P1；0049-follow 扩到工具块）：给了 `blockOrigin` 就用它；
+   * 否则退回"本条 messageId + 本块下标"—— 退回只在未折叠时成立（那时 blocks 就是本条消息自己的块）。
+   * 提在分支外：thinking 与 toolCall 两个分支都要用（工具块的取正文同族缺陷，2026-12-04）。
+   * 不叫 `origin`：会遮蔽 lib.dom 的全局 `origin`（string），那是 TS 才能抓住的暗坑。
+   */
+  const blockOriginResolved = blockOrigin ?? (messageId !== undefined && blockIndex !== undefined ? { entryId: messageId, blockIndex } : undefined);
   if (block.type === "text") {
     if (block.text === "" && live) return null;
     return (
@@ -1037,19 +1057,13 @@ function BlockView({ block, live, turnLive = false, forceOpen = false, onOpenPee
     );
   }
   if (block.type === "thinking") {
-    /*
-     * 原点优先（Task 0028 · P1）：给了 `blockOrigin` 就用它；否则退回"本条 messageId + 本块下标"。
-     *
-     * 退回这一支**只在未折叠时成立**（那时 blocks 就是本条消息自己的块，下标天然属于它）；
-     * 折叠时 `MessageView` 一定会传 `blockOrigin`，因为那时块是整轮合并的。
-     */
-    const origin = blockOrigin ?? (messageId !== undefined && blockIndex !== undefined ? { entryId: messageId, blockIndex } : undefined);
     return <ThinkingBlock text={block.text} deferred={block.deferred === true} live={live} turnLive={turnLive} forceOpen={forceOpen}
-      {...(origin !== undefined ? { origin } : {})}
+      {...(blockOriginResolved !== undefined ? { origin: blockOriginResolved } : {})}
       {...(block.deferred === true && loadThinking !== undefined ? { loadThinking } : {})} />;
   }
   return <ToolCallBlock block={block} live={live} imagesInTurn={imagesInTurn}
     {...(onOpenPeer !== undefined ? { onOpenPeer } : {})}
     {...(loadToolPayload !== undefined ? { loadToolPayload } : {})}
-    {...(messageId !== undefined ? { messageId } : {})} />;
+    {...(messageId !== undefined ? { messageId } : {})}
+    {...(blockOriginResolved !== undefined ? { origin: blockOriginResolved } : {})} />;
 }
