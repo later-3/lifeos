@@ -681,6 +681,7 @@ export function createAgentTools(ctx: ToolContext) {
       "Never sleep or poll for the result in the same turn; the wake-up arrives as a new turn, with the session id.",
       "After being woken up, call lifeos_session_read to read the reply — the wake-up message does not contain it.",
       "Do not pass large content through the message body. Write a handoff document to the target agent's task directory, then send a short message with the path.",
+      "Before creating a new session, call lifeos_session_list and pick an idle session of the target agent when one fits — do not pile up new sessions when an existing one can continue the work.",
     ],
     parameters: sendParameters,
     async execute(toolCallId, params, _signal, onUpdate) {
