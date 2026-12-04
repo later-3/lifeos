@@ -116,6 +116,33 @@ try {
   check("T2b·发送请求带上了图片", (sent.at(-1)?.images?.length ?? 0) === 1, JSON.stringify(sent.at(-1)?.images?.length));
   await page.unroute(/\/sessions\/[^/]+\/messages$/);
 
+  // ── T3：文字草稿按会话独立（Task 0027 · B：切会话草稿跟着切，不串键）─────
+  // 修复前：Composer.setText（用户每键）都写 pendingTextRef，切键 effect 的「pending 优先」
+  // 分支把 A 的草稿写进 B 的 localStorage 键并在 B 显示 —— 是串键（污染持久层），不是"没切换"。
+  await clickSession(sidA);
+  await page.locator(TA).fill("草稿甲");
+  await page.waitForTimeout(150);
+  await clickSession(sidB);
+  await page.waitForFunction(() => document.querySelector("textarea[aria-label='输入消息']")?.value === "", undefined, { timeout: 5000 }).catch(() => {});
+  check("T3·切到会话 B：输入框为空（不带 A 的草稿）", (await page.locator(TA).inputValue()) === "", `value="${await page.locator(TA).inputValue()}"`);
+  const leaked = await page.evaluate(() => {
+    let hits = 0;
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k !== null && k.startsWith("lifeos.draft.") && localStorage.getItem(k) === "草稿甲") hits += 1;
+    }
+    return hits;
+  });
+  check("T3·A 的草稿没有被复制进其他键（持久层无串键污染）", leaked === 1, `含"草稿甲"的键数=${leaked}`);
+  await page.locator(TA).fill("草稿乙");
+  await page.waitForTimeout(150);
+  await clickSession(sidA);
+  await page.waitForFunction(() => document.querySelector("textarea[aria-label='输入消息']")?.value === "草稿甲", undefined, { timeout: 5000 }).catch(() => {});
+  check("T3·切回会话 A：恢复 A 的草稿", (await page.locator(TA).inputValue()) === "草稿甲", `value="${await page.locator(TA).inputValue()}"`);
+  await clickSession(sidB);
+  await page.waitForFunction(() => document.querySelector("textarea[aria-label='输入消息']")?.value === "草稿乙", undefined, { timeout: 5000 }).catch(() => {});
+  check("T3·再切回会话 B：是 B 自己的草稿（往返不串）", (await page.locator(TA).inputValue()) === "草稿乙", `value="${await page.locator(TA).inputValue()}"`);
+
   // ── T4：程序聚焦（新建会话草稿路径）光标在末尾 ────────────────────────
   // 先在草稿态写草稿 → 切到会话 → 点「新建会话」回到草稿（自动聚焦 + 草稿恢复）
   await clickSession(sidB);
@@ -190,8 +217,10 @@ try {
           }, { agentId, sid }).catch(() => undefined);
         }
         await cleanup.evaluate(() => {
-          for (const key of [...localStorage.keys()]) {
-            if (key.startsWith("lifeos.draft.") || key.startsWith("lifeos.input-history.")) localStorage.removeItem(key);
+          // localStorage.keys() 不是标准 API（抛 TypeError 会让整个清理静默失败），用 key(i) 遍历。
+          for (let i = localStorage.length - 1; i >= 0; i--) {
+            const key = localStorage.key(i);
+            if (key !== null && (key.startsWith("lifeos.draft.") || key.startsWith("lifeos.input-history."))) localStorage.removeItem(key);
           }
         }).catch(() => undefined);
       }

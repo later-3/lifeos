@@ -175,19 +175,23 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer({
   const historyCursorRef = useRef<HistoryCursor>(NO_HISTORY_CURSOR);
 
   /**
-   * 命令式写入的**待落地值**。
+   * 切草稿归属 = 读新键（Task 0027 · B）。
    *
-   * 为什么需要它（实测会踩的坑）：App 在"退回草稿态"这条路径上是
-   * `setSessionId(undefined)` 之后紧接着 `setText(text)` —— 而 `draftKey` 是 prop，
-   * 那一刻传进来的还是**旧键**。等重新渲染、效果跑起来时它去读新键的 localStorage（空），
-   * 就会把刚写进去的文字**覆盖掉**。所以：命令式写入先记在这里，切键效果优先采用它。
+   * 这里**曾经**有一个 `pendingTextRef`（“命令式写入的待落地值”：切键 effect 里
+   * pending 优先、并把 pending 写进新键）。它已删除，两个原因：
+   *
+   * 1. 它声称的场景（“App 先写文字再切键”）已不存在：退回草稿态走
+   *    `writeDraft(backToDraft, text)` 先落盘再切键（App.tsx），localStorage 就是交接媒介；
+   * 2. `setText`（用户每键、↑↓ 历史）都写它，切键时 pending 非空就把上个会话的草稿
+   *    写进新会话的键并显示 —— 用户实测（2026-12-04）：在 A 输入后切 B，B 显示的是
+   *    A 的草稿，且 B 的存储键被污染。串键不是“没切换”，是数据错误。
+   *
+   * 所以：切键恒读新键；需要跨切键带文字时，先 `writeDraft(新键, 文字)` 再切（同一处落盘）。
    */
-  const pendingTextRef = useRef<string | undefined>(undefined);
 
   /** 写文字 + 落草稿：**两件事必须在同一处**，否则"搬了 state 忘了落盘"会让草稿静默丢失。 */
   const setText = useCallback((next: string) => {
     setTextState(next);
-    pendingTextRef.current = next;
     writeDraft(draftKey, next);
   }, [draftKey]);
 
@@ -196,21 +200,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer({
    * 与写入同处：读和写都在这个组件内，中间没有第二个状态。
    */
   useEffect(() => {
-    /*
-     * 切草稿归属 = 换一份草稿。
-     *
-     * **命令式写入优先**：若上一个动作是"先写文字再切键"（退回草稿态那条路径），
-     * 这里的 `pendingTextRef` 就是那段文字 —— 用它，并落盘到**新键**。
-     * 否则读新键的草稿（正常切会话）。
-     */
-    const pending = pendingTextRef.current;
-    pendingTextRef.current = undefined;
-    if (pending !== undefined) {
-      setTextState(pending);
-      writeDraft(draftKey, pending);
-    } else {
-      setTextState(readDraft(draftKey));
-    }
+    setTextState(readDraft(draftKey));
     historyCursorRef.current = NO_HISTORY_CURSOR;
     setPalette(undefined);
   }, [draftKey]);
