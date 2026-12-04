@@ -671,12 +671,15 @@ export function createAgentTools(ctx: ToolContext) {
       + "in its own session (visible in the session list). "
       + "When it finishes you are woken up automatically with the session id — then call lifeos_session_read to read its reply. "
       + "Do not poll or sleep: the wake-up arrives as a new turn in this conversation. "
-      + "You must name the project, the feature and the task; the task must belong to that feature and to the target agent.",
+      + "You must name the project, the feature and the task; the task must belong to that feature and to the target agent. "
+      + "IMPORTANT: do not pass large content in the message. Write a handoff document, save it to the target agent's task directory, "
+      + "then send a short message with the document path. The receiving agent reads it from disk, not from the message body.",
     promptSnippet: "Hand work to another agent without waiting; its completion comes back into this conversation",
     promptGuidelines: [
       "After lifeos_send, tell the user what you handed off and to whom — do not claim the work is done.",
       "Never sleep or poll for the result in the same turn; the wake-up arrives as a new turn, with the session id.",
       "After being woken up, call lifeos_session_read to read the reply — the wake-up message does not contain it.",
+      "Do not pass large content through the message body. Write a handoff document to the target agent's task directory, then send a short message with the path.",
     ],
     parameters: sendParameters,
     async execute(toolCallId, params, _signal, onUpdate) {
