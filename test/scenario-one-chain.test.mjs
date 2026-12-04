@@ -142,18 +142,24 @@ test("F 全链路：send 立即返回 → 目标跑完 → 发起方被真的唤
   await waitFor(async () => target.prompts.length === 1, "目标回合开跑");
   assert.equal(target.prompts[0], "内容实体的接口现在能用了吗？");
 
-  // ③ 目标跑完 → 发起方被唤醒（不手工造通知，走真实 runTurn 收尾）
+  // ③ 目标跑完 → **不再自动叫醒发起方**（Task 0051 拍板）：给一个足够长的窗口（原唤醒
+  // 在 release 后几十 ms 内就会发生），窗口内发起方无新 prompt = 唤醒已删干净
   target.release();
-  await waitFor(async () => initiator.prompts.length === 1, "发起方被唤醒");
+  await waitFor(async () => {
+    const { isRunning } = await import("../src/session-runtime.ts");
+    return !isRunning("coder", targetSessionId);
+  }, "目标回合收尾（running 清理）");
+  await sleep(800);
+  assert.equal(initiator.prompts.length, 0, "完成不叫醒发起方（自动唤醒已删，回执改由执行者自己发）");
 
-  const wakeText = initiator.prompts[0];
-  assert.match(wakeText, /coder/, "唤醒文案点名是哪个 Agent 完成了");
-  assert.match(wakeText, new RegExp(targetSessionId), "唤醒文案带对端会话 id");
-  assert.match(wakeText, /lifeos_session_read/, "唤醒文案给出读取方式");
-  // F-5：通知里**没有**回复正文
-  assert.doesNotMatch(wakeText, /内容实体的接口现在能用了吗/, "唤醒通知不含用户原文（更不含回复正文）");
+  // ④ 兑底还在：通知中心有用户提醒（peer_done），不含正文
+  const { readNotices } = await import("../src/notices.ts");
+  const notices = await readNotices("coder"); // 通知提醒的是这条回合所在 Agent 的用户（owner 视角）
+  const doneNotice = notices.items.find((n) => n.kind === "peer_done" && n.sessionId === targetSessionId);
+  assert.ok(doneNotice !== undefined, "通知中心有「完成了」的用户提醒（执行者忘发回执时的兑底）");
+  assert.doesNotMatch(doneNotice.text, /内容实体的接口现在能用了吗/, "通知也不含用户原文");
 
-  // ④ 发起方按通知去读 → 拿得到（这一步在 D-8 已单独验过，这里验它接得上）
+  // ④ 发起方（或用户）仍读得到 → 主动 read 的能力不变（回执链路在 send-contract B-2 / e2e 另证）
   targetState.session.sessionManager.appendMessage({
     role: "assistant",
     content: [{ type: "text", text: "能用了：GET /api/feed 返回 200。" }],
@@ -170,7 +176,7 @@ test("F 全链路：send 立即返回 → 目标跑完 → 发起方被真的唤
   await sleep(100);
 });
 
-test("F-4b 目标失败也唤醒（带 failureKind，让发起方知道该不该重试）", async () => {
+test("F-4b 目标失败也不叫醒（通知中心带失败原因，让用户知道该不该重试）", async () => {
   const { initiatorSessionId, targetSessionId, initiatorState, targetState } = await setup();
   const target = hang(targetState);
   const initiator = hang(initiatorState);
@@ -182,11 +188,18 @@ test("F-4b 目标失败也唤醒（带 failureKind，让发起方知道该不该
   // 让这一轮以**抛错**结束（catch 分支）
   target.failNextRelease();
   target.release();
-  await waitFor(async () => initiator.prompts.length === 1, "失败也要唤醒发起方");
+  await waitFor(async () => {
+    const { isRunning } = await import("../src/session-runtime.ts");
+    return !isRunning("coder", targetSessionId);
+  }, "失败回合收尾");
+  await sleep(800);
+  assert.equal(initiator.prompts.length, 0, "失败也不叫醒发起方（0051）");
 
-  const wakeText = initiator.prompts[0];
-  assert.match(wakeText, /失败/, "失败时文案说的是「失败了」，不是「完成了」");
-  assert.match(wakeText, /lifeos_session_read|看那条会话/, "失败时给出下一步");
+  const { readNotices } = await import("../src/notices.ts");
+  const notices = await readNotices("coder"); // 通知提醒的是这条回合所在 Agent 的用户（owner 视角）
+  const failNotice = notices.items.find((n) => (n.kind === "peer_error" || n.kind === "turn_error") && n.sessionId === targetSessionId);
+  assert.ok(failNotice !== undefined, "通知中心有失败提醒");
+  assert.match(failNotice.text, /失败/, "失败原因可见（用户据此决定重试）");
 
   initiator.release();
   target.restore();

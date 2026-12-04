@@ -15,7 +15,7 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import { archiveAgent, createAgent } from "./agents.ts";
+import { archiveAgent, createAgent, readAgent } from "./agents.ts";
 import { createFeature, addFeatureMember, addFeatureTask } from "./features.ts";
 import { readSharedFeature } from "./feature.ts";
 import { setSessionScope, validateScope } from "./session-scope.ts";
@@ -33,6 +33,8 @@ import {
   peerSessionTitle, peerSnapshot, resolvePeer,
 } from "./peer.ts";
 import { appendPeerCall, peerProgressDetails, type PeerToolDetails, type SessionEntryWriter } from "./peer-call.ts";
+import { originsOf } from "./turn-origin.ts";
+import { receiptRouteErrorText, receiptRouteOf } from "./receipt-route.ts";
 import { addMember, attachSession, createRoom, readRoom, removeMember, roomOfSession, roomsOfSession, sessionsRelatedTo, type Room } from "./room.ts";
 import { getSession, queueSessionInput, reserveTurn, runTurn, sessionExists } from "./agent-host.ts";
 import { isRunning } from "./session-runtime.ts";
@@ -82,6 +84,108 @@ export type ToolContext = {
  */
 function logFailureNote(failure: string | undefined): string {
   return failure === undefined ? "" : `\n⚠️ 房间日志 log.md 没写上（${failure}）—— 成员已生效，但那条记录缺了。`;
+}
+
+/** back 回执的分支条目形状（与 agent-host 读侧同一形状，仅用于解析）。 */
+type OriginEntryLike = { type?: string; customType?: string; data?: unknown };
+
+/*
+ * back 回执（Task 0051）：投回**派活给当前会话的那条会话**。
+ *
+ * 地址不是参数，是会话事实：派活那一刻 `initiatorSessionId` 已随 `lifeos_turn_origin`
+ * 落盘在执行者会话里（地址随消息走，进程重启也在）。解析（`receiptRouteOf` 纯函数）
+ * → 存在性（`sessionExists`）→ 装载并投递/排队——投递机制与普通 send 同一套
+ * （在跑 → 队列；空闲 → 占位起跑；占位失败 → 补偿进队），但**不走 lane 管理**：
+ * 回执目标必然已存在，不新建、不查 lane、不写 scope、不重命名对方会话。
+ *
+ * send 的返回值即送达确认：已投递 / 已排队都算送达（排队语义见 api.md 2.11）。
+ */
+async function deliverBackReceipt(
+  ctx: ToolContext,
+  toolCallId: string,
+  message: string,
+  onUpdate: ((result: AgentToolResult<PeerToolDetails>) => void) | undefined,
+): Promise<AgentToolResult<PeerToolDetails>> {
+  if (ctx.sessionId === undefined || ctx.sessionId === "") {
+    throw new Error("invalid_request: back：当前调用没有会话上下文（sessionId 缺失），无法解析回执地址");
+  }
+  const state = await getSession(ctx.agentId, ctx.sessionId);
+  if (state === undefined) {
+    throw new Error("invalid_request: back：当前会话读不到，无法解析回执地址");
+  }
+  // ① 解析回执地址（纯函数；取最后一条 kind:"agent" 的 origin）
+  const origins = originsOf(state.session.sessionManager.getBranch() as ReadonlyArray<OriginEntryLike>);
+  const route = receiptRouteOf(origins);
+  if (!route.ok) throw new Error(receiptRouteErrorText(route.reason));
+  // ⑥ 存在性照走（回执不新建会话——派活方会话没了就是没了，不猜不迁就）
+  const exists = await sessionExists(route.agentId, route.sessionId).catch(() => false);
+  if (!exists) {
+    throw new Error(`session_not_found: no session "${route.sessionId}" under agent "${route.agentId}"（派活方会话已不存在，无法回执）`);
+  }
+  // 投递前装载 + 忙判定（peerSnapshot 内部 getSession；runTurn 要求调用方先装载）
+  const snapshot = await peerSnapshot(route.agentId, route.sessionId);
+  if (snapshot.state === "missing") {
+    throw new Error(`session_not_found: no session "${route.sessionId}" under agent "${route.agentId}"（派活方会话已不存在，无法回执）`);
+  }
+  // 回执的 origin：执行者是发起方，地址随消息走（对方再 back 时解析到的就是本会话——对称）
+  const selfName = ((await readAgent(ctx.agentId))?.name ?? "").trim();
+  const origin = {
+    kind: "agent" as const,
+    agentId: ctx.agentId,
+    ...(selfName !== "" ? { name: selfName } : {}),
+    via: "lifeos_send",
+    initiatorSessionId: ctx.sessionId,
+    callId: toolCallId,
+  };
+  const queued = snapshot.state === "running";
+  let queuedNow = queued;
+  if (queued) {
+    const verdict = await queueSessionInput(route.agentId, route.sessionId, message, origin);
+    if ("code" in verdict && verdict.code !== "session_idle") {
+      throw new Error(`Could not queue the receipt for ${route.agentId}: ${verdict.code === "error" ? verdict.message : verdict.code}`);
+    }
+  }
+  else {
+    const slot = reserveTurn(route.agentId, route.sessionId);
+    if (slot === undefined) {
+      // 撞上"已受理未开跑"的窗口 → 补偿进队，绝不谎报已投递（与普通 send 同一条纪律）
+      const verdict = await queueSessionInput(route.agentId, route.sessionId, message, origin);
+      if ("code" in verdict && verdict.code !== "session_idle") {
+        throw new Error(`Could not queue the receipt for ${route.agentId}: ${verdict.code === "error" ? verdict.message : verdict.code}`);
+      }
+      queuedNow = true;
+    } else {
+      const turn = runTurn(route.agentId, route.sessionId, message, { origin, reserved: slot });
+      void turn.then((result) => {
+        if (result.ok) return;
+        slot.release();
+        void log.error("agent-tools", "lifeos_send", `back 回执的回合没有起来（${result.reason}）`, {
+          details: { agent: route.agentId, sessionId: route.sessionId, reason: result.reason },
+        });
+      }).catch((error: unknown) => {
+        void log.error("agent-tools", "lifeos_send", "back 回执的回合启动失败", {
+          details: { agent: route.agentId, sessionId: route.sessionId, message: error instanceof Error ? error.message : String(error) },
+        });
+      });
+    }
+  }
+  // 记进本会话的 peer 调用链（前端工具块「查看对话过程」的句柄，与 send/ask 同一落点）
+  appendPeerCall(ctx.sessionEntries, { toolCallId, peerSessionId: route.sessionId, peerAgentId: route.agentId });
+  onUpdate?.({
+    content: [{ type: "text", text: `回执投递给 ${route.agentId}（会话 ${route.sessionId}）${queuedNow ? "——它在跑，已排队" : ""}` }],
+    details: peerProgressDetails(route.agentId, route.sessionId),
+  });
+  return {
+    content: [{
+      type: "text" as const,
+      text: `Receipt delivered to ${route.agentId} (session ${route.sessionId})${queuedNow ? " — it was busy, so the receipt is queued after its current turn" : ""}. `
+        + "This return value IS the delivery confirmation (queued counts as delivered). Nothing else to do for this dispatch.",
+    }],
+    details: {
+      agent: route.agentId, sessionId: route.sessionId, conversationCreated: false, queued: queuedNow,
+      completionWillArriveIn: null, direction: "back",
+    },
+  };
 }
 
 export function createAgentTools(ctx: ToolContext) {
@@ -606,10 +710,10 @@ export function createAgentTools(ctx: ToolContext) {
       "Read messages from another agent's session without sending anything into it. "
       + "Default tail=1 returns the last message (usually its reply). tail has no upper bound. "
       + "Pass query to search the whole session for a keyword instead. "
-      + "Use this after being woken up: the wake-up message only carries the session id, not the reply text.",
+      + "Use it after a lifeos_send receipt arrives in your conversation: the receipt points at the session, this tool reads its content.",
     promptSnippet: "Read another agent's session messages (read-only)",
     promptGuidelines: [
-      "After a wake-up, call this with the session id from the notification to read the reply.",
+      "After a lifeos_send receipt arrives, call this with the session id from the receipt to read the details.",
       "Start with the default tail=1; raise tail only when you need more context.",
       "query searches the whole session — use it when you are looking for a specific term.",
     ],
@@ -647,19 +751,19 @@ export function createAgentTools(ctx: ToolContext) {
   });
 
   const sendParameters = Type.Object({
-    agent: Type.String({ description: "Target Life OS agent id (e.g. 'coder')." }),
+    agent: Type.Optional(Type.String({ description: "Target Life OS agent id (e.g. 'coder'). Required for kind='new'/'id'; omit for kind='back'." })),
     message: Type.String({ description: "The task, with everything the other agent needs to start." }),
     session: Type.Object({
-      kind: Type.Union([Type.Literal("new"), Type.Literal("id")], { description: "'new' to start a fresh conversation, 'id' to continue a specific one." }),
-      sessionId: Type.Optional(Type.String({ description: "Required when kind='id'." })),
+      kind: Type.Union([Type.Literal("new"), Type.Literal("id"), Type.Literal("back")], { description: "'new' to start a fresh conversation, 'id' to continue a specific one, 'back' to deliver a receipt to the session that dispatched this one (no address parameters needed)." }),
+      sessionId: Type.Optional(Type.String({ description: "Required when kind='id'; not used by kind='new'/'back'." })),
     }, { description: "Which conversation to deliver into. Required — there is no implicit 'reuse the latest'." }),
-    projectId: Type.String({ description: "Project the feature lives in." }),
-    featureId: Type.String({ description: "Feature (需求) the task belongs to." }),
-    task: Type.Object({
+    projectId: Type.Optional(Type.String({ description: "Project the feature lives in. Required for kind='new'/'id'; omit for kind='back'." })),
+    featureId: Type.Optional(Type.String({ description: "Feature (需求) the task belongs to. Required for kind='new'/'id'; omit for kind='back'." })),
+    task: Type.Optional(Type.Object({
       kind: Type.Union([Type.Literal("one"), Type.Literal("many")], { description: "'one' for a single task, 'many' to list several." }),
       taskId: Type.Optional(Type.String({ description: "Four-digit task id when kind='one'." })),
       taskIds: Type.Optional(Type.Array(Type.String(), { description: "Task ids when kind='many'." })),
-    }, { description: "Which task(s) of the target agent this work belongs to. No 'any' and no 'range'." }),
+    }, { description: "Which task(s) of the target agent this work belongs to. Required for kind='new'/'id'; omit for kind='back'. No 'any' and no 'range'." })),
   });
 
   // send 与 ask 同一条纪律（P2-r3）：`TDetails` 显式给出，拼错的 details 字面量编译不过。
@@ -669,17 +773,18 @@ export function createAgentTools(ctx: ToolContext) {
     description:
       "Hand a task to another Life OS agent and return immediately; this turn ends and the other agent keeps working "
       + "in its own session (visible in the session list). "
-      + "When it finishes you are woken up automatically with the session id — then call lifeos_session_read to read its reply. "
-      + "Do not poll or sleep: the wake-up arrives as a new turn in this conversation. "
-      + "You must name the project, the feature and the task; the task must belong to that feature and to the target agent. "
+      + "When it finishes, deliver your receipt with session:{kind:\"back\"} — the reply address is resolved from this session's turn origin, "
+      + "so you never need to know or guess the dispatcher's session id; the send return value IS the delivery confirmation "
+      + "(delivered, or queued if the target was busy — retry later only if it matters). "
+      + "You must name the project, the feature and the task (kind='new'/'id'); the task must belong to that feature and to the target agent. "
       + "Messaging your own agent is allowed (open a new session or pick another existing one) — but you CANNOT target the session you are currently in. "
       + "IMPORTANT: do not pass large content in the message. Write a handoff document, save it to the target agent's task directory, "
       + "then send a short message with the document path. The receiving agent reads it from disk, not from the message body.",
-    promptSnippet: "Hand work to another agent without waiting; its completion comes back into this conversation",
+    promptSnippet: "Hand work to another agent without waiting; send back a receipt with session:{kind:\"back\"} when done",
     promptGuidelines: [
       "After lifeos_send, tell the user what you handed off and to whom — do not claim the work is done.",
-      "Never sleep or poll for the result in the same turn; the wake-up arrives as a new turn, with the session id.",
-      "After being woken up, call lifeos_session_read to read the reply — the wake-up message does not contain it.",
+      "Never sleep or poll for the result; there is no automatic wake-up. When you finish the dispatched work, deliver a receipt with session:{kind:\"back\"} (no address parameters needed), then end your turn.",
+      "To read another session use lifeos_session_read with an explicit agent + sessionId — never guess ids.",
       "Do not pass large content through the message body. Write a handoff document to the target agent's task directory, then send a short message with the path.",
       "Before creating a new session, call lifeos_session_list and pick an idle session of the target agent when one fits — do not pile up new sessions when an existing one can continue the work.",
     ],
@@ -689,11 +794,24 @@ export function createAgentTools(ctx: ToolContext) {
        * 六步校验链（协议 §3.7 · 04 §2.5）：形状 → agent → project → feature → task → session。
        * 顺序有理由：不知道 agent 在不在，说"feature 不对"是误导；不知道 feature 存在，判不了 task 归属。
        */
-      // ① 形状：六个参数在不在、session.kind 与配套字段对不对
+      // ① 形状：session.kind 与配套字段；back 在一切派活校验之前分叉（回执不是派活）
+      if (params.session.kind === "back") {
+        return await deliverBackReceipt(ctx, toolCallId, params.message, onUpdate);
+      }
       const explicitSessionId = params.session.kind === "id" ? params.session.sessionId?.trim() : undefined;
       if (params.session.kind === "id" && (explicitSessionId === undefined || explicitSessionId === "")) {
         throw new Error("invalid_request: session.kind='id' 时必须给 session.sessionId（或改用 kind='new'）");
       }
+      // 派活（new/id）的必填参数：四字段已改 Optional（back 不需要它们），缺了在这里报、且指路 back
+      const targetAgent = params.agent?.trim() ?? "";
+      if (targetAgent === "") {
+        throw new Error("invalid_request: 派活（kind='new'/'id'）需要 agent——发回执请用 session.kind='back'（不需要 agent/projectId/featureId/task）");
+      }
+      const projectIdParam = params.projectId?.trim() ?? "";
+      if (projectIdParam === "") throw new Error("invalid_request: 派活需要 projectId——发回执请用 session.kind='back'");
+      const featureIdParam = params.featureId?.trim() ?? "";
+      if (featureIdParam === "") throw new Error("invalid_request: 派活需要 featureId——发回执请用 session.kind='back'");
+      if (params.task === undefined) throw new Error("invalid_request: 派活需要 task（四位编号）——发回执请用 session.kind='back'");
       /*
        * ①b 目标不能是【当前正在互动的 session】（用户 2026-12-04 拍板：self 限制在 session 层，不在 agent 层）。
        *
@@ -703,7 +821,7 @@ export function createAgentTools(ctx: ToolContext) {
        * ctx.sessionId 缺失时不判（老调用/测试场景退化为不限制，与回流登记的缺失处理同一逻辑）。
        */
       if (explicitSessionId !== undefined && ctx.sessionId !== undefined
-          && params.agent === ctx.agentId && explicitSessionId === ctx.sessionId) {
+          && targetAgent === ctx.agentId && explicitSessionId === ctx.sessionId) {
         throw new Error("invalid_request: 目标 session 是当前正在互动的会话——不能在自己的窗口里再发消息；发给自己的其他 session（或新开一条）都可以");
       }
       const taskIds: string[] = params.task.kind === "one"
@@ -713,37 +831,37 @@ export function createAgentTools(ctx: ToolContext) {
         throw new Error(`invalid_request: task 需要四位编号（kind='one' 给 taskId，kind='many' 给 taskIds 列表）`);
       }
       // ② agent
-      const resolved = await resolvePeer(ctx.agentId, params.agent);
-      if (!resolved.ok) throw new Error(peerErrorText(resolved.code, params.agent));
+      const resolved = await resolvePeer(ctx.agentId, targetAgent);
+      if (!resolved.ok) throw new Error(peerErrorText(resolved.code, targetAgent));
       // ③ project：必须是发起方可见的项目（cwd 也由它决定 —— 那是目标 Agent 的工具根）
-      const cwd = await cwdOfProject(ctx.agentId, params.projectId);
-      if (!cwd.ok) throw new Error(`project_not_found: ${params.projectId}（${cwd.message}）`);
+      const cwd = await cwdOfProject(ctx.agentId, projectIdParam);
+      if (!cwd.ok) throw new Error(`project_not_found: ${projectIdParam}（${cwd.message}）`);
       // ④ feature + ⑤ task：一次读，逐条核对"在该 feature 里、owner 是对端"
       const scopeVerdict = await validateScope(
-        { projectId: params.projectId, featureId: params.featureId, taskId: taskIds[0] ?? "" },
-        params.agent,
+        { projectId: projectIdParam, featureId: featureIdParam, taskId: taskIds[0] ?? "" },
+        targetAgent,
       );
       if (!scopeVerdict.ok) throw new Error(`${scopeVerdict.code}: ${scopeVerdict.message}`);
       // ⑥ session：kind='id' 时必须真存在且属于该 agent
       if (explicitSessionId !== undefined) {
-        const exists = await sessionExists(params.agent, explicitSessionId).catch(() => false);
-        if (!exists) throw new Error(`session_not_found: no session "${explicitSessionId}" under agent "${params.agent}"`);
+        const exists = await sessionExists(targetAgent, explicitSessionId).catch(() => false);
+        if (!exists) throw new Error(`session_not_found: no session "${explicitSessionId}" under agent "${targetAgent}"`);
       }
-      const peer = await peerConversation(ctx.agentId, params.agent, params.projectId, cwd.cwd, {
+      const peer = await peerConversation(ctx.agentId, targetAgent, projectIdParam, cwd.cwd, {
         ...(explicitSessionId !== undefined ? { sessionId: explicitSessionId } : {}),
         ...(params.session.kind === "new" ? { newSession: true } : {}),
       });
-      if (!peer.ok) throw new Error(peerErrorText(peer.code, params.agent, peer.available, explicitSessionId, peer.message));
+      if (!peer.ok) throw new Error(peerErrorText(peer.code, targetAgent, peer.available, explicitSessionId, peer.message));
       const taskId = taskIds[0] ?? "";
       const { sessionId } = peer.conversation;
       // send 与 ask 同一个形状（Task 0034 · P1）：拿到 sessionId 就报 + 落盘，理由见 ask 的注释。
       // 显式标注（P2-4）：理由同 ask。
       const progress: AgentToolResult<PeerToolDetails> = {
-        content: [{ type: "text", text: `已交给 ${params.agent}（会话 ${sessionId}）` }],
-        details: peerProgressDetails(params.agent, sessionId),
+        content: [{ type: "text", text: `已交给 ${targetAgent}（会话 ${sessionId}）` }],
+        details: peerProgressDetails(targetAgent, sessionId),
       };
       onUpdate?.(progress);
-      appendPeerCall(ctx.sessionEntries, { toolCallId, peerSessionId: sessionId, peerAgentId: params.agent });
+      appendPeerCall(ctx.sessionEntries, { toolCallId, peerSessionId: sessionId, peerAgentId: targetAgent });
       // 同一 lane 里第几条 → 标题带序号（T3：同对端多条会话时列表能区分）
       const ordinal = await laneCount(ctx.agentId, peer.conversation.agentId, ctx.projectId, taskId)
         .catch(() => 1);
@@ -761,8 +879,8 @@ export function createAgentTools(ctx: ToolContext) {
       const targetState = await getSession(peer.conversation.agentId, sessionId);
       if (targetState !== undefined) {
         await setSessionScope(targetState.session.sessionManager, {
-          projectId: params.projectId, featureId: params.featureId, taskId,
-        }, params.agent);
+          projectId: projectIdParam, featureId: featureIdParam, taskId,
+        }, targetAgent);
       }
 
       /*
@@ -777,11 +895,17 @@ export function createAgentTools(ctx: ToolContext) {
       const queued = before.state === "running";
       /*
        * 回执地址随消息走（阶段 C）：`initiatorSessionId` + `callId` 写进目标会话的 turn origin。
-       * 目标那一轮结束时，`wakeForTurn()` 从 origin 读地址去叫醒本会话 —— 不需要登记表，
-       * 进程重启后地址也还在（origin 是 plain custom，立即落盘）。
+       *
+       * origin.name = **发起方自己的名字**（Task 0051 修正：原来写 `resolved.name`——那是**目标**的名字，
+       * 而 origin 描述的是发起方；`speakerSection` 经 `originLabel`（name 优先）因此显示成目标的名字。
+       * 实测现场：本 Task 开工这条会话显示「来自 coder」，而真正派活的是另一个 Agent）。
        */
+      const selfName = ((await readAgent(ctx.agentId))?.name ?? "").trim();
       const origin = {
-        kind: "agent" as const, agentId: ctx.agentId, name: resolved.name, via: "lifeos_send",
+        kind: "agent" as const,
+        agentId: ctx.agentId,
+        ...(selfName !== "" ? { name: selfName } : {}),
+        via: "lifeos_send",
         ...(ctx.sessionId !== undefined ? { initiatorSessionId: ctx.sessionId } : {}),
         callId: toolCallId,
       };
@@ -793,7 +917,7 @@ export function createAgentTools(ctx: ToolContext) {
          */
         const verdict = await queueSessionInput(peer.conversation.agentId, sessionId, params.message, origin);
         if ("code" in verdict && verdict.code !== "session_idle") {
-          throw new Error(`Could not queue the message for ${params.agent}: ${verdict.code === "error" ? verdict.message : verdict.code}`);
+          throw new Error(`Could not queue the message for ${targetAgent}: ${verdict.code === "error" ? verdict.message : verdict.code}`);
         }
       }
       else {
@@ -803,7 +927,7 @@ export function createAgentTools(ctx: ToolContext) {
         if (slot === undefined) {
           const verdict = await queueSessionInput(peer.conversation.agentId, sessionId, params.message, origin);
           if ("code" in verdict && verdict.code !== "session_idle") {
-            throw new Error(`Could not queue the message for ${params.agent}: ${verdict.code === "error" ? verdict.message : verdict.code}`);
+            throw new Error(`Could not queue the message for ${targetAgent}: ${verdict.code === "error" ? verdict.message : verdict.code}`);
           }
           queuedNow = true;
         } else {
@@ -841,13 +965,14 @@ export function createAgentTools(ctx: ToolContext) {
       return {
         content: [{
           type: "text" as const,
-          text: `Handed off to ${params.agent} (session ${sessionId})${queuedNow ? " — it was already running, so the message is queued after its current turn" : ""}. `
-            + "When it finishes you will be woken up in this conversation with the session id — then read its reply with lifeos_session_read. Do not poll.",
+          text: `Handed off to ${targetAgent} (session ${sessionId})${queuedNow ? " — it was already running, so the message is queued after its current turn" : ""}. `
+            + "When it finishes it will deliver a receipt back into this conversation with session:{kind:\"back\"} — until then do not poll; "
+            + "use lifeos_session_read with this session id whenever you need to check on it.",
         }],
         details: {
-          agent: params.agent, sessionId, conversationCreated: peer.conversation.created, queued: queuedNow,
+          agent: targetAgent, sessionId, conversationCreated: peer.conversation.created, queued: queuedNow,
           completionWillArriveIn: ctx.sessionId ?? null,
-          projectId: params.projectId, featureId: params.featureId, taskId,
+          projectId: projectIdParam, featureId: featureIdParam, taskId,
           ...(hints !== undefined ? { room: hints } : {}),
         },
       };

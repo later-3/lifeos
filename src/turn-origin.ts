@@ -85,6 +85,23 @@ export function parseOrigin(data: StoredOrigin | undefined): TurnOrigin | undefi
 type EntryLike = { type?: string; customType?: string; data?: unknown };
 
 /**
+ * 会话分支里按顺序的**全部** origin（back 回执地址解析用，Task 0051）。
+ *
+ * 为什么不是只有 `lastOriginOf`：back 要的是"最后一条 `kind:"agent"`"——
+ * 最后一条可能是 user（调度者中途插话），但派活地址仍然有效。
+ * 坏行（parseOrigin 拿不出来的）跳过，不影响其它条目。
+ */
+export function originsOf(branch: ReadonlyArray<EntryLike>): TurnOrigin[] {
+  const out: TurnOrigin[] = [];
+  for (const entry of branch) {
+    if (entry?.type !== "custom" || entry.customType !== TURN_ORIGIN_ENTRY) continue;
+    const parsed = parseOrigin(entry.data as StoredOrigin | undefined);
+    if (parsed !== undefined) out.push(parsed);
+  }
+  return out;
+}
+
+/**
  * 会话分支里**最后一条** origin（= 当前这一轮是谁发起的）。
  *
  * 与 `activeTaskOf()` 完全同一手法（从 branch 末尾往前找）：Task 也是这样"最后一次为准"。

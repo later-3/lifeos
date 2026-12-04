@@ -13,8 +13,9 @@
 //   用户 --HTTP--> architect 第一轮（执行 lifeos_send 派活，本轮结束）
 //   coder 挂起（正在干活）
 //   用户 --HTTP--> coder 在跑时排队一条（队列 + E-10 来源 + queue_changed）
-//   coder 完成 → 队列自动下发（真 resume 链） + 唤醒 architect（真 wakeForTurn）
-//   architect 第二轮：执行 lifeos_session_read 读 coder 的答复 → 产出回答
+//   coder 完成 → 队列自动下发（真 resume 链）；**不再**自动叫醒 architect（Task 0051 拍板）
+//   coder 执行 lifeos_send(kind:"back") 回执 → architect 会话收到新 turn（地址从 origin 解析）
+//   architect 第二轮（由回执驱动）：执行 lifeos_session_read 读 coder 的答复 → 产出回答
 //
 // 每一跳都有断言：202+turnId、coder origin（三件套）、队列项来源、queue_changed 事件、
 // architect 第二轮 origin（kind=agent）、session_read 结果、send 回执与真实会话 id 一致（F-1）。
@@ -118,7 +119,8 @@ test("场景一 E2E：用户问 architect → 派活 coder → 排队 → coder 
         // 第 2 轮（被唤醒）：读 coder 的答复
         const read = tools.find((tool) => tool.name === "lifeos_session_read");
         assert.ok(read !== undefined, "session_read 在 architect 的工具集里");
-        turn.readResult = await read.execute(`call-read-${archTurns.length}`, { agent: coderId, sessionId: coderSid });
+        // tail=5：回执驱动的第二轮来得比队列下发晚，coder 尾部已是排队消息；读多条才能覆盖答复正文
+        turn.readResult = await read.execute(`call-read-${archTurns.length}`, { agent: coderId, sessionId: coderSid, tail: 5 });
         archState.session.sessionManager.appendMessage({
           role: "assistant",
           content: [{ type: "text", text: "coder 确认：接口能用，GET /api/feed 返回 200。" }],
@@ -184,7 +186,7 @@ test("场景一 E2E：用户问 architect → 派活 coder → 排队 → coder 
     assert.deepEqual(queued[0]?.from, { kind: "user" }, "④ E-10 来源=用户");
     await waitFor(async () => events.includes("queue_changed"), "④ queue_changed 广播");
 
-    // ════ coder 完成 → 队列自动下发 + 唤醒 architect ════
+    // ════ coder 完成 → 队列自动下发；不再自动叫醒 architect（0051）════
     coderState.session.sessionManager.appendMessage({
       role: "assistant",
       content: [{ type: "text", text: "确认：接口能用，GET /api/feed 返回 200。" }],
@@ -197,16 +199,36 @@ test("场景一 E2E：用户问 architect → 派活 coder → 排队 → coder 
     await waitFor(async () => coderPrompts.length === 2, "⑤ 队列自动下发");
     assert.equal(coderPrompts[1], "顺便把 README 也改一下");
 
-    // ⑥ architect 被唤醒（真 wakeForTurn）
-    await waitFor(async () => archTurns.length === 2, "⑥ architect 被唤醒");
-    /*
-     * 唤醒那一轮的 origin 是 **user**（wakeSender 走默认 USER_ORIGIN，`agent-host.ts` 的
-     * setWakeSender 分支没传 origin）。语义上它代表"coder 的完成通知"——
-     * 记为观察：要不要把唤醒轮标成 `{kind:"agent", agentId:<coder>}`（让界面显示"来自 coder"）
-     * 是个独立的产品决定，不在本缺陷/本链路的范围里。这里锁住**现状事实**，防无意改变。
-     */
+    // ⑥ 反转（0051）：coder 第一轮完成（⑤ 的队列下发就发生在收尾之后，即完成事实）
+    // → architect **无**新 turn；通知中心有用户提醒兑底
+    await sleep(800);
+    assert.equal(archTurns.length, 1, "⑥ coder 完成 ≠ architect 被叫醒（自动唤醒已删）");
+    const noticesJson = await (await fetch(`${base}/api/agents/${coderId}/notices`)).json();
+    const doneNotice = (noticesJson.items ?? []).find((n) => n.kind === "peer_done" && n.sessionId === coderSid);
+    assert.ok(doneNotice !== undefined, "⑥ 通知中心有用户提醒（兑底）");
+
+    // ⑥b coder 执行 back 回执 → architect 会话收到新 turn（地址从 coder 会话的 origin 解析）
+    const { createAgentTools } = await import("../src/agent-tools.ts");
+    const coderTools = createAgentTools({
+      agentId: coderId, projectId: "workspace", sessionId: coderSid,
+      get taskId() { return undefined; }, onEnterTask: async () => {},
+    });
+    const coderSend = coderTools.find((tool) => tool.name === "lifeos_send");
+    assert.ok(coderSend !== undefined);
+    const backResult = await coderSend.execute("call-back-e2e", {
+      message: "回执：接口能用，GET /api/feed 返回 200（详情用 lifeos_session_read 读我的会话）。",
+      session: { kind: "back" },
+    });
+    assert.equal(backResult.details.agent, architect.id, "⑥b back 路由到派活方 architect");
+    assert.equal(backResult.details.sessionId, archSid, "⑥b 回执进 architect 的原会话，不新建");
+    assert.equal(backResult.details.queued, false, "⑥b architect 空闲 → 直投");
+
+    await waitFor(async () => archTurns.length === 2, "⑥b architect 收到回执（新 turn）");
+    assert.equal(archTurns[1].text, "回执：接口能用，GET /api/feed 返回 200（详情用 lifeos_session_read 读我的会话）。", "⑥b 回执文本原样到达");
     const archOrigin2 = originsOf(await entriesOf(home, architect.id, archSid)).at(-1);
-    assert.equal(archOrigin2?.kind, "user", "⑥ 唤醒轮 origin=user（现状事实；见注释）");
+    assert.equal(archOrigin2?.kind, "agent", "⑥b 回执轮 origin=agent");
+    assert.equal(archOrigin2?.agentId, coderId, "⑥b 发起方是 coder（执行者）");
+    assert.equal(archOrigin2?.initiatorSessionId, coderSid, "⑥b 地址对称：architect 再 back 解析到 coder 会话");
 
     // ⑦ architect 执行 session_read 且拿到 coder 答复正文
     const turn2 = archTurns[1];
@@ -233,7 +255,7 @@ test("场景一 E2E：用户问 architect → 派活 coder → 排队 → coder 
   }
 });
 
-test("场景一 E2E（异常路径）：coder 失败 → architect 照样被唤醒（链路不因失败中断）", async () => {
+test("场景一 E2E（异常路径）：coder 失败 → 不叫醒 architect；通知中心有用户提醒；back 回执把失败说清", async () => {
   const home = await mkdtemp(join(tmpdir(), "lifeos-sc1-err-"));
   await installHome(process.cwd(), home);
   const { server, base } = await startOn(home);
@@ -292,21 +314,38 @@ test("场景一 E2E（异常路径）：coder 失败 → architect 照样被唤�
     for (const resolve of coderRelease) resolve();
     coderRelease = [];
 
-    // 失败 → catch 分支 → 也唤醒（失败时发起方更要知道）。
-    // 调试可见：先验 coder 的 origin 与终态，再等唤醒。
+    // 失败 → catch 分支 → **不再叫醒**（0051）；通知中心（coder 名下）有用户提醒兑底。
     const coderEntries = await entriesOf(home, coderId, coderSid);
     const coderOrigin = originsOf(coderEntries).at(-1);
     assert.equal(coderOrigin?.kind, "agent", "前置：coder 这一轮的 origin 是 agent（architect 发起）");
     assert.equal(coderOrigin?.agentId, architect.id);
     assert.equal(coderOrigin?.initiatorSessionId, archSid);
-    /*
-     * 这个用例里 architect **没有第一轮**（send 是测试直调的，不经 architect 的 prompt），
-     * 所以唤醒轮是 archTurns[0]，文本应是【coder 失败了】的唤醒文案。
-     */
-    await waitFor(async () => archTurns.length >= 1 && /coder 失败了/.test(archTurns[0]), "coder 失败 → architect 被唤醒且文案说清失败");
-    assert.match(archTurns[0], /【coder 失败了】/, "文案是「失败了」不是「完成了」");
-    assert.match(archTurns[0], /lifeos_session_read|看那条会话/, "给出发起方下一步");
-    assert.doesNotMatch(archTurns[0], /跑一个会失败的任务/, "不含用户原文（更不含回复正文）");
-    // 唤醒通知的形状（只有状态+会话id+读取指引）已由 send-contract C-7 锁；这里断言链路跳转发生即可
+    await waitFor(async () => {
+      const meta = await (await fetch(`${base}/api/agents/${coderId}/sessions/${coderSid}`)).json();
+      return meta.meta?.running !== true;
+    }, "coder 失败收尾（running 清理）");
+    await sleep(800);
+    assert.equal(archTurns.length, 0, "失败 ≠ architect 被叫醒（自动唤醒已删）");
+    const { readNotices } = await import("../src/notices.ts");
+    const notices = await readNotices(coderId);
+    const failNotice = notices.items.find((n) => (n.kind === "peer_error" || n.kind === "turn_error") && n.sessionId === coderSid);
+    assert.ok(failNotice !== undefined, "通知中心有失败提醒（用户能看到「它失败了」）");
+
+    // coder 执行 back 回执，把失败说清 → architect 收到（地址从 coder 会话的 origin 解析）
+    const { createAgentTools: makeTools } = await import("../src/agent-tools.ts");
+    const coderSend = makeTools({ agentId: coderId, projectId: "workspace", sessionId: coderSid, get taskId() { return undefined; }, onEnterTask: async () => {} })
+      .find((tool) => tool.name === "lifeos_send");
+    const backResult = await coderSend.execute("call-err-back", {
+      message: "回执：任务失败了（超时）。我用 lifeos_session_read 也读不到新内容——建议重试或换路径。",
+      session: { kind: "back" },
+    });
+    assert.equal(backResult.details.agent, architect.id);
+    assert.equal(backResult.details.sessionId, archSid);
+    await waitFor(async () => archTurns.length >= 1, "back 回执 → architect 收到新 turn");
+    assert.match(archTurns[0], /任务失败了/, "回执文本原样到达（失败信息由执行者自己组织）");
+    const archBackOrigin = originsOf(await entriesOf(home, architect.id, archSid)).at(-1);
+    assert.equal(archBackOrigin?.kind, "agent");
+    assert.equal(archBackOrigin?.agentId, coderId);
+    assert.equal(archBackOrigin?.initiatorSessionId, coderSid);
   } finally { server.close(); }
 });
