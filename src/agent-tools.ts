@@ -779,11 +779,13 @@ export function createAgentTools(ctx: ToolContext) {
       + "You must name the project, the feature and the task (kind='new'/'id'); the task must belong to that feature and to the target agent. "
       + "Messaging your own agent is allowed (open a new session or pick another existing one) — but you CANNOT target the session you are currently in. "
       + "IMPORTANT: do not pass large content in the message. Write a handoff document, save it to the target agent's task directory, "
-      + "then send a short message with the document path. The receiving agent reads it from disk, not from the message body.",
+      + "then send a short message with the document path. The receiving agent reads it from disk, not from the message body. "
+      + "Receipt text (kind='back') follows the shared-workspace spec「agent-collaboration · 回执格式」：归属 + 结论 + 情况 + 验证（受阻时加一行「问题：需要谁决策什么」）。",
     promptSnippet: "Hand work to another agent without waiting; send back a receipt with session:{kind:\"back\"} when done",
     promptGuidelines: [
       "After lifeos_send, tell the user what you handed off and to whom — do not claim the work is done.",
       "Never sleep or poll for the result; there is no automatic wake-up. When you finish the dispatched work, deliver a receipt with session:{kind:\"back\"} (no address parameters needed), then end your turn.",
+      "Receipt text follows the shared-workspace spec agent-collaboration · 回执格式：归属 + 结论 + 情况 + 验证（受阻时加一行「问题：需要谁决策什么」），不粘贴大段内容。",
       "To read another session use lifeos_session_read with an explicit agent + sessionId — never guess ids.",
       "Do not pass large content through the message body. Write a handoff document to the target agent's task directory, then send a short message with the path.",
       "Before creating a new session, call lifeos_session_list and pick an idle session of the target agent when one fits — do not pile up new sessions when an existing one can continue the work.",

@@ -48,6 +48,10 @@ test("工具定义：名字钉死、英文描述、参数 schema 齐全；删除
   const memoryDelete = tools.find((tool) => tool.name === "lifeos_memory_delete");
   assert.equal(memoryDelete.annotations?.destructiveHint, true, "硬删除要标注");
   assert.ok(memoryDelete.description.includes("irreversible"), "描述写明不可恢复");
+  // 回执格式（Task 0052 · P1）：工具说明必须引用共享 workspace 规范条文，锁引用不被悄悄删。
+  const send = tools.find((tool) => tool.name === "lifeos_send");
+  assert.ok(send.description.includes("回执格式"), "description 指向 agent-collaboration · 回执格式条文");
+  assert.ok(send.promptGuidelines.some((g) => g.includes("回执格式")), "promptGuidelines 有回执格式条目（归属+结论+情况+验证）");
 });
 
 test("lifeos_agent_create：id 由 name 生成（中文名要求英文名）、骨架齐、同名幂等", async () => {
