@@ -1111,7 +1111,12 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
   // 而不是等第一个 thinking/text 事件才亮（那之前有网络往返的空白期）。
   rowPatches().pushRunning(agentId, sessionId, projectIdForLog, { since: startedAtIso, phase: "waiting" });
   const unsubscribe = target.session.subscribe((event: unknown) => {
-    const mapped = toStreamEvent(event);
+    /*
+     * `origin` 传给映射（Task 0030）：`user_message` 事件的 speaker = 本轮发起者。
+     * 时序上必然已就位：`appendTurnOrigin`（本轮 origin 落盘）在 `session.prompt()` 之前，
+     * 而 user 的 `message_start` 是 prompt 里才发的事件。
+     */
+    const mapped = toStreamEvent(event, origin);
     if (mapped !== undefined) {
       publish(agentId, { sessionId, ...mapped });
       // 列表的动态信息（任务 0005）：只推"状态切换"，正文 delta/thinking 增量不推。

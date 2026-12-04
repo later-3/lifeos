@@ -78,6 +78,7 @@ import { failureLabel, fixHint, type FailureKind } from "./api/failure-text";
 import { activeFailureIndexOf } from "./api/failure-historical";
 import type { TurnStep } from "./api/working";
 import { applyStreamEvent, blocksOfStream, createStreamState, finalTextOfStream, seedStreamState, textOfBlocks, type Phase, type StreamEvent } from "./api/stream-blocks";
+import { applyUserMessageEvent, type SelfSent } from "./api/user-message";
 import { originsOf, type ThinkingOrigin } from "./api/thinking-origin";
 import { fetchJsonWithTimeout, failureLogOf, failureTextOf, withTimeout, type LoadFailure, type LoadResult } from "./api/fetch-timeout";
 import { createEventChannel } from "./api/event-channel";
@@ -1037,6 +1038,15 @@ export default function App() {
   /** 当前活动回合的 turnId（C119）：终态必须匹配它，旧回合的 done 不得关闭新回合。 */
   const activeTurnIdRef = useRef<string | null>(null);
   const streaming = useRef(false);
+  /**
+   * 发送方标记：乐观插入过的 user 消息属于哪个会话（Task 0030，`api/user-message.ts`）。
+   *
+   * 后端现在把 user 消息落盘映射成 `user_message` 事件；发送方自己已经乐观插入过同一条，
+   * 事件到达时必须跳过（否则重复）。一轮恰好一条 user 消息 → "本会话第一条事件"就是自己那条，
+   * 消费即清。排队消息不置它（sendText 的队列分支在乐观插入之前 return），
+   * 它下发时的事件正常插入。
+   */
+  const selfSentRef = useRef<SelfSent | undefined>(undefined);
   /**
    * 从服务端载入的"这一轮还在跑"的尾部块（打开/切回/重连时服务端已经生成的那部分）。
    *
@@ -2613,6 +2623,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     busySessionRef.current = undefined;
     busyRef.current = false;
     streaming.current = false;
+    selfSentRef.current = undefined;   // 会话作用域（规范 2.12）：切走即清，上一条会话的发送标记不带入新会话
     setBusy(false);
     setMessages([]);
     setMeta(undefined);
@@ -2724,6 +2735,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     busySessionRef.current = undefined;
     busyRef.current = false;
     streaming.current = false;
+    selfSentRef.current = undefined;   // 切助手即清（会话作用域）
     setBusy(false);
     setSessionId(undefined);
     setMessages([]);
@@ -3172,6 +3184,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         return;
       }
       case "message":
+        if (payload.type === "user_message") return applyUserMessage(payload);
         if (payload.type === "done") return finishFocused(payload, "done");
         if (payload.type === "error") return finishFocused(payload, "error");
         if (payload.type === "retrying") return applyRetrying(payload);
@@ -3251,6 +3264,24 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       busySessionRef.current = current.current;
       setBusy(true);
     } else if (activeTurnIdRef.current === payload.turnId) activeTurnIdRef.current = null;
+  }
+
+  /**
+   * 一条 user 消息落盘（Task 0030）：回执/排队下发的到达即插入。
+   *
+   * 为什么在 `applyStreamMessage` 之前拦截：它不是 assistant 段，不进块归并（frontend 2.7 的段模型边界）；
+   * 它也不触碰 streaming/busy —— turn(running) 已由 `applyFocusedTurn` 置忙，
+   * 首个 assistant 细节事件照旧走"本轮第一个流式事件"的分支（含 rail 重取，序号随之就绪）。
+   * 插入/去重判据在 `api/user-message.ts`（纯函数，穷举测试）。
+   */
+  function applyUserMessage(payload: AgentEvent): void {
+    if (payload.type !== "user_message") return;
+    const sessionId = "sessionId" in payload ? payload.sessionId : undefined;
+    if (typeof sessionId !== "string" || sessionId !== current.current) return;   // 双保险（路由已按焦点过滤）
+    const data = applyUserMessageEvent(messagesRef.current, payload, selfSentRef.current, sessionId);
+    selfSentRef.current = data.consumedSelfSent ? undefined : selfSentRef.current;
+    if (data.messages === messagesRef.current) return;   // 跳过（发送方已有乐观插入）：不重设列表
+    setMessages([...data.messages]);
   }
 
   /** 细节事件（delta/thinking/tool_* …）：焦点会话的消息管道（一条助手消息里的块有序，交给 stream-blocks 归并）。 */
@@ -3338,6 +3369,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     activeTurnIdRef.current = null;
     busySessionRef.current = undefined;
     streaming.current = false;
+    selfSentRef.current = undefined;   // 轮已终态：未消费的发送标记作废（消息真相由 loadMessages 落定）
     busyRef.current = false;
     setBusy(false);
     setTurnStep(4);
@@ -3932,9 +3964,13 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     followTail.current = true;
     setAtBottom(true);
     setMessages((list) => [...list, { role: "user", text, blocks: userBlocks(text, pending) }, { role: "assistant", text: "", blocks: [], streaming: true }]);
+    // 记下"这条 user 消息是我乐观插入的"（Task 0030）：本会话的第一条 `user_message` 事件到达时
+    // 跳过插入并消费。失败回滚（fail）也要清 —— 那条消息没发出去，不能把下一个回执误判成重复。
+    selfSentRef.current = { sessionId: sid };
     trail("send");
     const fail = (message: string) => {
       // 错误放独立状态（不进 messages）：否则紧接着的 loadMessages 会把它整体冲掉（见 tailError 注释）
+      selfSentRef.current = undefined;
       setTailError(message);
       toast(message, "error");           // 立刻可见，用户马上知道"没发出去"以及为什么
       setMessages((list) => list.slice(0, -1));   // 撤掉乐观插入的那条空 assistant，不伪造一条假回复
@@ -4222,6 +4258,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     busyRef.current = false;
     busySessionRef.current = undefined;
     streaming.current = false;
+    selfSentRef.current = undefined;   // 回合已收束：发送标记作废
     activeTurnIdRef.current = null;
     setBusy(false);
     setTurnStep(4);
@@ -4243,6 +4280,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       if (state === "done") {
         // 分支1：已完成（响应在下方）—— 不再是"错误"提示
         busyRef.current = false; busySessionRef.current = undefined; streaming.current = false; setBusy(false);
+        selfSentRef.current = undefined;   // 对账收尾：发送标记作废
         activeTurnIdRef.current = null;
         setTurnStep(4); setRetry(undefined);
         setTurnStatus({ text: "本轮已完成：连接恢复时对账成功，结果在下方" });
@@ -4272,6 +4310,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     busyRef.current = false;
     busySessionRef.current = undefined;
     streaming.current = false;
+    selfSentRef.current = undefined;   // 判丢收尾：发送标记作废
     setBusy(false);
     setTurnStep(4);
     setRetry(undefined);
