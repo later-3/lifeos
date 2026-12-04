@@ -174,6 +174,14 @@ export type Room = {
   participants: RoomParticipant[];
   createdAt: string;
   createdBy: RoomParticipant;
+  /**
+   * 房间的 supervisor（负责协调调度的那个 Agent id），建房时由用户（或建房者）指定。
+   *
+   * 它是**登记，不是机制**：不 @ 的消息路由到 supervisor 这件事在提示词层做（Task 0049），
+   * 本模块只保证"写了就能读回"。缺席 = 这个房间没有 supervisor；与 `host`（建房者，
+   * members 里的 role）是两个概念，不互相推导。查询用 `supervisorOf()`，不直接摸字段。
+   */
+  supervisorAgentId?: string;
 };
 
 /* ────────────────────────── 错误 ────────────────────────── */
@@ -273,10 +281,24 @@ export async function readRoom(projectId: string, roomId: string): Promise<Room 
       participants,
       createdAt: typeof raw.createdAt === "string" ? raw.createdAt : "",
       createdBy,
+      // 可选字段与 `addedBy` / `peerAgentId` 同一手法：合法文本才带，否则当"没有这个字段"
+      // ——**不**把整份房间判成坏文件（supervisor 值坏了不应该让房间读不到）。
+      ...(isText(raw.supervisorAgentId) ? { supervisorAgentId: raw.supervisorAgentId } : {}),
     };
   } catch {
     return undefined;
   }
+}
+
+/**
+ * 这个房间的 supervisor（协调调度的那个 Agent id）。
+ *
+ * 为什么不直接摸 `room.supervisorAgentId`：给上层（提示词/路由）一个稳定的查询口——
+ * 字段将来若升级成对象（如带指定人与时间），只改这一处。没有指定时返回
+ * undefined（"这个房间没有 supervisor"，是正常状态，不是错误）。
+ */
+export function supervisorOf(room: Room): string | undefined {
+  return room.supervisorAgentId;
 }
 
 /** 列出某个 project 下所有 room（扫目录；按 createdAt 升序，稳定）。
@@ -404,6 +426,8 @@ export type CreateRoomInput = {
   members: string[];
   /** 省略 = 用 `caller.sessionId`。 */
   rootSessionId?: string;
+  /** 省略/空白 = 不登记 supervisor（room.json 不留空键）。 */
+  supervisorAgentId?: string;
   caller: { agentId: string; sessionId?: string; userId?: string };
 };
 
@@ -492,6 +516,9 @@ export async function createRoom(input: CreateRoomInput): Promise<{ ok: true; ro
 
   const now = new Date().toISOString();
   const roomId = newRoomId();
+  // supervisor 只登记不校验：不查"必须是成员"——成员集合建房后可变，登记层不猜
+  // （Task 0049 02-design 的取舍）；调度在提示词层，它拿到房外 id 是自己的输入问题。
+  const supervisor = input.supervisorAgentId?.trim();
   const room: Room = {
     id: roomId,
     title,
@@ -509,6 +536,8 @@ export async function createRoom(input: CreateRoomInput): Promise<{ ok: true; ro
     ],
     createdAt: now,
     createdBy: { kind: "agent", id: input.caller.agentId },
+    // 只在有值时写（D2）：room.json 不出现 "supervisorAgentId": undefined / "" 这样的空键。
+    ...(supervisor ? { supervisorAgentId: supervisor } : {}),
   };
 
   await persistRoom(room);
