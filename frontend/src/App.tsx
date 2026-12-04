@@ -75,6 +75,7 @@ import { useAppHeight, useEdgeBack, useIsMobile } from "./use-mobile";
 import { nextActionOfMessages, resendPlan, turnOutcomeOfMessages } from "./api/resend";
 import { conclusionHostOf, endedInFailure, foldDecisionOf, isCardMessage } from "./api/turn-fold";
 import { failureLabel, fixHint, type FailureKind } from "./api/failure-text";
+import { activeFailureIndexOf } from "./api/failure-historical";
 import type { TurnStep } from "./api/working";
 import { applyStreamEvent, blocksOfStream, createStreamState, finalTextOfStream, seedStreamState, textOfBlocks, type Phase, type StreamEvent } from "./api/stream-blocks";
 import { originsOf, type ThinkingOrigin } from "./api/thinking-origin";
@@ -5572,6 +5573,13 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                  * 现在只有一个函数回答这个问题，渲染循环里不再做第二遍判断。
                  */
                 const conclusionHost = conclusionHostOf(messages);
+                /*
+                 * 失败横幅「当前态」的唯一活跃下标（Task 0026）：算一次、逐条消费。
+                 * 判据在 `api/failure-historical.ts`（busy / 末条流式 / 末条即失败块，三态同源）。
+                 * 旧行为对照：空闲且无流式时它恒等于 `messages.length - 1`，与旧判据完全一致；
+                 * busy / 流式窗口里它为 undefined —— 旧失败横幅立即退居历史，不等刷新（用户 2026-12-04 拍板）。
+                 */
+                const activeFailureIndex = activeFailureIndexOf(messages, busy);
                 const rendered = messages.map((message, index) => {
                   /*
                    * 压缩卡（P7-S9b）：位置在消息流最前面，而渲染窗口只保留最后 50 条 ——
@@ -5800,7 +5808,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                       {...(message.at !== undefined ? { at: message.at } : {})}
                       {...(message.error !== undefined ? { error: message.error } : {})}
                       {...(message.failure !== undefined ? { failure: message.failure } : {})}
-                      {...(message.failure !== undefined && index !== messages.length - 1 ? { historical: true } : {})}
+                      {...(message.failure !== undefined && index !== activeFailureIndex ? { historical: true } : {})}
                       {...(retriedTimes !== undefined && index === messages.length - 1 ? { retriedTimes } : {})}
                       {...(failureFixHint !== undefined && index === messages.length - 1 ? { fixHintText: failureFixHint } : {})}
                       {...(plan !== undefined ? { onRetry: () => void sendText(plan.text) } : {})} />
