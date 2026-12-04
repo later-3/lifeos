@@ -53,4 +53,6 @@
 | 45 | `src/agent-tools.ts:500` 与 `:583` 写 Peer 起源条目时用 `name: resolved.name`，而 `resolved` 是 `resolvePeer` 的**目标**（`src/peer.ts:60-69` 返回 `agent.name`）。于是**接收方**收到的身份段写成 "本轮消息来自 <自己>"：architect 2026-11-24 实测，它收到的身份段写「本轮消息来自 Architect」，实际发起方是 coder。UI 不受影响（`App.tsx:4756` 按 `agentId` 查名），**只有模型侧身份错** | **Agent↔Agent 会话的身份段写错发起方** | 两处 `name:` 改成发起方自己的名字（`resolvePeer` 的返回值是目标，发起方在 `agentId` 与当前 Agent 的 `agent.json` 里）；补一条断言"接收方收到的身份段写的是发起方"。**不是 0035 引入的**，独立登记 |
 | 44 | Task 0017 · P6 把 `frontend/src/` 分成 `api/`（纯逻辑 66）与 `views/`（组件 26），根目录只剩 7 个入口文件。但 **`frontend/src/use-*.ts` / `useColumnWidth.ts` / `useFilePanel.ts` 四个 hook 仍平铺在根**（它们被 `App.tsx` 直接 import，挪动会牵动 P5 正在拆的边界） | 目录分层收尾：hook 也进 `hooks/` | 等 Task 0017 todo#6（`useSessionLifecycle` / `useTurnRuntime`）拆完后一起做：把 4 个旧 hook 移进 `hooks/`，根目录只留 `App.tsx` / `main.tsx` / `*.d.ts` |
 
+| 46 | Task 0052 交付的房间注入段只带「最后一条 + 总数」摘要（用户 2026-12-04 拍板第一版从简）；成员看不出"有没有没看过的" | **房间精确未读追踪**（RoomSession.lastRead 那套） | RoomSession 加 `lastRead` + 装配摘要行按未读数生成；等用户裁决再立项；落地后更新 `knowledge/architecture/agent.md` 注入表的 `lifeos_rooms` 行 |
+
 - [ ] 可选：用 Tauri/Electron 薄壳包住 Life OS 现有 Web 地址做桌面应用（零架构改动，用户想要桌面图标时再做）
