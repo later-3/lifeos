@@ -153,7 +153,9 @@ test("状态快照：未跑过 → idle 且给得出 next；会话不存在 → 
 test("目标校验在 lane 之前生效（自己 / 不存在）", async () => {
   const { home } = await setup();
   try {
-    assert.deepEqual(await resolvePeer("lifeosagent", "lifeosagent"), { ok: false, code: "self" });
+    // D6：同 agent 不再被 self 挡住（自己调度自己合法）
+    const selfPeer = await resolvePeer("lifeosagent", "lifeosagent");
+    assert.ok(selfPeer.ok === true, "D6 落地：self 判据已移除");
     const bogus = await peerConversation("lifeosagent", "no-such-agent", "workspace", home, { taskId: "0001" });
     assert.equal(bogus.ok, false);
     assert.equal(bogus.code, "unknown_agent");

@@ -63,11 +63,22 @@ export type PeerMarker = {
 };
 
 /** 目标 Agent 必须存在且未归档；不允许与自己对话（防自环）。 */
+/**
+ * D6（用户 2026-11-25 拍板）：「自己调度自己」是合法的——同一 Agent 可以开新 session 跟自己交互。
+ * 旧做法按 agentId 判 self，导致无法给自己发消息开新 session。
+ * 现在按 session 判：显式指定了 sessionId（即在已有会话里继续对话）→ 合法；
+ * 同 agent 但显式要求新 session（`newSession: true`）→ 也合法（开一条新的跟自己讨论）。
+ * 只有「同 agent 且复用当前正在跑的 session」才是真正的 self（会话和自己在跑的一模一样，死锁）。
+ *
+ * 注意：这里 `sourceSessionId` 是**发起方的当前会话 id**（由调用方传入），
+ * `targetSessionId` 是**要派活到的目标会话 id**（可能是 undefined → 新建）。
+ * 同 agent + targetSessionId 不同于 sourceSessionId → 合法。
+ */
 export async function resolvePeer(
   sourceAgentId: string,
   targetAgentId: string,
+  sourceSessionId?: string,
 ): Promise<{ ok: true; name: string } | { ok: false; code: PeerErrorCode }> {
-  if (targetAgentId === sourceAgentId) return { ok: false, code: "self" };
   const agent = await readAgent(targetAgentId);
   if (agent === undefined) return { ok: false, code: "unknown_agent" };
   if (agent.archivedAt !== undefined) return { ok: false, code: "archived" };

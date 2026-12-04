@@ -22,10 +22,11 @@ test("工具清单：lifeos_send 已注册；lifeos_ask 已删除（2026-11-29 �
   assert.ok(!LIFEOS_TOOL_NAMES.includes("lifeos_ask"), "ask 已下掉，不得再注册");
 });
 
-test("目标校验：自己 → self；不存在 → unknown_agent；归档 → archived", async () => {
+test("目标校验：自己也可以（D6）；不存在 → unknown_agent；归档 → archived", async () => {
   const home = await setupHome();
   try {
-    assert.deepEqual(await resolvePeer("lifeosagent", "lifeosagent"), { ok: false, code: "self" });
+    const selfResult = await resolvePeer("lifeosagent", "lifeosagent");
+    assert.ok(selfResult.ok === true, "D6：同 agent 不被 self 挡住（自己调度自己合法）");
     assert.deepEqual(await resolvePeer("lifeosagent", "no-such-agent"), { ok: false, code: "unknown_agent" });
     const created = await createAgent({ name: "Peer Coder" });
     assert.ok("id" in created);
