@@ -402,6 +402,54 @@ Task 0028 的 `knowledge/ws-transport.md`（`agents/coder/projects/lifeos/tasks/
 
 -背诵点："丢了快照"永远不会丢"真相"——真相在注册表/账本/JSONL 三层，每层都能独立回答"完了吗"。
 
+## 15 会话队列（Life OS 自己的，2026-11-30 · Task 0034 · E 阶段）
+
+**一条队列 = 一条会话**：落盘 `state/queued/<agentId>/<sessionId>.json`（`src/session-queue.ts`）。
+每条 `{ id, text, from: TurnOrigin, createdAt }`。
+
+- **为什么不用 Pi 的 `steer`/`followUp`**：它们是 `string[]` —— 没有 id（无法"改第二条"而不错到第三条）、
+  不能跨进程（重启丢）、不能调序。而产品要的是「多条排队 + 单条改/删/调序 + 刷新可见 + 来源标注」。
+- **`from` 存完整 `TurnOrigin`**（不只是 `{kind, agentId}`）：`send` 与 back 回执撞上目标在跑时会进队，
+  它的 `initiatorSessionId` + `callId` 是回执地址链的载体（执行者 back 时从自己会话的 origin 解析出派活方；
+  队列项下发时 origin 原样交给 `runTurn` 落盘）；丢了这个字段，排队那条路径的地址链就断了。（Task 0051：自动唤醒已删，地址只被工具回执消费。）
+- **投递三结局**（`src/queue-dispatch.ts` 一处判定，用户 2026-11-30 拍板）：
+
+  | 上一轮怎么结束 | 判据 | 队列 |
+  |---|---|---|
+  | 正常完成 | `aborted === false` 且无 `failedKind` | **自动**发下一条 |
+  | 手动打断 | `abortRequested` 命中 | 不发、保留（等用户点「继续发送」） |
+  | 异常结束 | 走 catch 分支 / `failedKind` | 不发、保留 + 写通知 |
+
+- **下发必须在占位释放之后**：下发 = 起新的一轮 = 要 `reserveTurn`，而这一轮要到 `finally` 才释放。
+  所以收尾分支只**记结局**（`queueEnding`），`finally` 之后才真正下发（写在分支里必然拿到 failed，实测）。
+- **下发失败 → 放回队首**（不是删掉、不是队尾）：它本来就该是下一条，用户没动过顺序；
+  同时写一条 `queue_failed` 通知。
+- **HTTP**：`GET/PATCH/DELETE …/queue[/:itemId]`、`POST …/queue/:itemId/move`、`POST …/queue/resume`、
+  `DELETE …/queue`。**没有"追加"端点** —— 入队只有一条路：`POST …/messages` 带 `behavior`（会话在跑时）。
+- **事件**：`queue_changed`（整体快照，回合级）。服务端是唯一事实源，前端不本地累加。
+- **`behavior` 参数保留但不再区分**：现在只有一种队列；外部脚本还传它不会 400。
+- **前端呈现**：每条待发送消息是**消息流末尾的一个用户气泡**（中性底 + "待发送 N/M" + 来源），
+  不是只在输入框上方的一个小列表 —— 位置本身就是信息（它排在我最后一句话后面）。
+  输入框上方只留一行状态条（"会自动发" / "已暂停"+ 继续发送），两种文案对应**真的不同**的两种行为。
+
+## 16 通知中心（2026-11-30 · Task 0034 · E2）
+
+**通知要有历史**（用户原话：「现在是通知了一会儿就消失了，没法查看历史的」）。
+toast 是纯瞬时的（`design/toast.tsx` 2.6s / 8s 后从数组删），此前全仓没有通知存储。
+
+- 落盘：`state/notices/<agentId>.json`（`src/notices.ts`），**新的在前**。
+- 四个 `kind`：`peer_done`（用户不在看的会话完成）/ `peer_error`（回复本身失败）/
+  `turn_error`（这一轮抛异常，一律写）/ `queue_failed`（排队的那条下发失败）。
+- **判据只有一处**：复用 `recordCompletion` 的 `onSession`（"用户此刻停在这个会话上"），
+  与"发不发未读"共用同一个值 —— 判据分两处会出现"有未读没通知"或反过来。
+- **Task 0051 后是用户侧兑底**（2026-12-04）：自动唤醒已删（`peer_done`/`peer_error` 不再触发发起方回合），
+  执行者忘了用 `lifeos_send({kind:"back"})` 发回执时，调度者不会被动醒 —— 用户从通知中心仍能看到「它完成了/失败了」。
+- **正文不写回复内容**：通知只说"哪条会话、什么结局"。回复让 Agent 用 `lifeos_session_read` 读。
+- HTTP：`GET /api/agents/:aid/notices`、`POST …/notices/read`（`ids` 可选，不传=全部）。
+  事件：`notices_changed`（整体快照 + `unread`）。**标已读不删历史** —— 那正是它存在的意义。
+- 前端：头部铃铛 + 未读角标（14×14，有几何断言守着）+ 抽屉（相对时间 / 种类 / 正文 / 查看跳转）；
+  toast 保留，两者并存：toast 说"刚刚发生了什么"，中心回答"之前发生过什么"。
+
 ## 12 开放决策
 
 1. 状态条位置：输入框上方（建议）还是 header 下？
