@@ -191,7 +191,9 @@ try {
   await page.mouse.click(taBox.x + 3, taBox.y + 24);           // 左侧 padding（浏览器原生 = 行首）
   await page.waitForTimeout(200);
   const c3 = await caret();
-  check("T5·点输入框左侧 padding 后光标在末尾（不是最前）", c3.start === c3.len && c3.end === c3.len, `caret=${c3.start}/${c3.end} len=${c3.len}`);
+  // Task 0027 · C（用户 2026-12-04「不能这样」）：点击定位必须尊重，不再强制末尾。
+  // 旧断言是"caret 在末尾"（onClick 的 correctCaret 纠正）；padding 落行首是平台语义，原生输入框皆然。
+  check("T5·点输入框左侧 padding 后光标在行首（原生语义，Task 0027 撤销强制末尾）", c3.start === 0 && c3.end === 0, `caret=${c3.start}/${c3.end} len=${c3.len}`);
   await blurComposer();
   await page.mouse.click(taBox.x + 60, taBox.y + 24);          // 文字中间 → 原生语义：caret 在点击处
   await page.waitForTimeout(200);
@@ -200,6 +202,18 @@ try {
   await page.keyboard.type("Q");
   const c5 = await caret();
   check("T5·点中间后接着打字插在点击处（不是末尾也不是最前）", c5.start === c4.start + 1 && c5.value[c4.start] === "Q", `value="${c5.value}"`);
+
+  // ── T6：点击第一个字符前，光标停在开头（Task 0027 · C：用户报的原始场景）──
+  // 修复前：onClick 调 correctCaret —— 点击落在 selection 0/0 被强制振到末尾，
+  // 用户想把光标定位到开头改字做不到（"鼠标点击输入框的第一个字符前会不生效？自动跳转最后？"）。
+  await blurComposer();
+  await page.mouse.click(taBox.x + 12, taBox.y + 24);          // 首行文字区最左（第一个字符前）
+  await page.waitForTimeout(200);
+  const c6 = await caret();
+  check("T6·点击第一个字符前光标停在 0（用户定位不被强制改）", c6.start === 0 && c6.end === 0, `caret=${c6.start}/${c6.end} len=${c6.len}`);
+  await page.keyboard.type("Z");
+  const c7 = await caret();
+  check("T6·在开头打字插在开头（不再被挪到末尾）", c7.value.startsWith("Z") && c7.start === 1, `value="${c7.value}"`);
 } finally {
   try {
     const context = browser.contexts()[0];

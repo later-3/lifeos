@@ -147,7 +147,17 @@ function StopGlyph() {
   );
 }
 
-/** 光标纠正的唯一规则（原在 App，搬进来的原因：它只服务 textarea）。 */
+/**
+ * 程序聚焦后的光标落点纠正（原在 App，Task 0043 搬进来；Task 0027 · C 收窄调用点）。
+ *
+ * **只剩一个调用点：`focus()`（程序聚焦）**。textarea 挂载后浏览器把 selection 停在 0/0，
+ * 程序聚焦是替用户选"可输入位置"，把挂在开头的光标放到末尾（Task 0019 的原始诉求）。
+ *
+ * **用户点击不再走这里（Task 0027 · C，用户 2026-12-04 裁决）**：点击 = 用户主动定位，
+ * 点哪是哪——包括第一个字符前（0/0）。旧实现在 onClick 也调它，把用户点在开头的光标
+ * 强制振到末尾（"点击第一个字符前会不生效，自动跳转最后"）；至于点在左侧 padding
+ * 落到行首，那是浏览器原生语义（原生 textarea 皆然），不是缺陷。
+ */
 function correctCaret(el: HTMLTextAreaElement): void {
   if (el.value !== "" && el.selectionStart === 0 && el.selectionEnd === 0) {
     el.setSelectionRange(el.value.length, el.value.length);
@@ -437,7 +447,6 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer({
           onPaste={onPaste}
           onKeyDown={onKeyDown}
           onCompositionStart={() => { composingRef.current = true; onComposingChange?.(true); }}
-          onClick={(event) => correctCaret(event.currentTarget)}
           onCompositionEnd={() => { composingRef.current = false; lastCompositionEndRef.current = Date.now(); onComposingChange?.(false); }}
           className="composer-autogrow w-full min-w-0 flex-1 resize-none bg-transparent pl-2 pr-1 pt-2 pb-2 text-content leading-relaxed text-ink-900 placeholder:text-ink-500" />
         {/* 发送/停止钮与 textarea 同行对齐（ChatGPT 同型），不占独立区域 */}
