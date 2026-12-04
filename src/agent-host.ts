@@ -847,7 +847,12 @@ export function markSessionViewed(agentId: string, sessionId: string, at: string
   const before = sessionViewsOf().unread().some((item) => item.agentId === agentId && item.sessionId === sessionId);
   sessionViewsOf().markViewed(agentId, sessionId, at);
   if (!before) return;
-  rowPatches().pushNow(agentId, sessionId, projectId, { unread: null });
+  // `failure: null`（Task 0025）：失败展示挂在**同一个已读窗口**上（row-activity：
+  // failure + 未看才显示，看过即无）—— 服务端此刻的行是 idle，校准补丁必须把两件事都说清；
+  // 只发 `unread: null` 会让前端留着 failure、红点残留到下次重取列表
+  // （真机复现：evidence/probe/repro-row-update.mjs 第 ③ 段）。前端对 failure:null 的合并
+  // 已有（applyRowPatch）；槽位判定不受影响（unread:null 已决定出格，session-slots）。
+  rowPatches().pushNow(agentId, sessionId, projectId, { unread: null, failure: null });
 }
 
 /**
