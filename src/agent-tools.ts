@@ -671,12 +671,17 @@ export function createAgentTools(ctx: ToolContext) {
       + "in its own session (visible in the session list). "
       + "When it finishes you are woken up automatically with the session id — then call lifeos_session_read to read its reply. "
       + "Do not poll or sleep: the wake-up arrives as a new turn in this conversation. "
-      + "You must name the project, the feature and the task; the task must belong to that feature and to the target agent.",
+      + "You must name the project, the feature and the task; the task must belong to that feature and to the target agent. "
+      + "Messaging your own agent is allowed (open a new session or pick another existing one) — but you CANNOT target the session you are currently in. "
+      + "IMPORTANT: do not pass large content in the message. Write a handoff document, save it to the target agent's task directory, "
+      + "then send a short message with the document path. The receiving agent reads it from disk, not from the message body.",
     promptSnippet: "Hand work to another agent without waiting; its completion comes back into this conversation",
     promptGuidelines: [
       "After lifeos_send, tell the user what you handed off and to whom — do not claim the work is done.",
       "Never sleep or poll for the result in the same turn; the wake-up arrives as a new turn, with the session id.",
       "After being woken up, call lifeos_session_read to read the reply — the wake-up message does not contain it.",
+      "Do not pass large content through the message body. Write a handoff document to the target agent's task directory, then send a short message with the path.",
+      "Before creating a new session, call lifeos_session_list and pick an idle session of the target agent when one fits — do not pile up new sessions when an existing one can continue the work.",
     ],
     parameters: sendParameters,
     async execute(toolCallId, params, _signal, onUpdate) {
@@ -688,6 +693,18 @@ export function createAgentTools(ctx: ToolContext) {
       const explicitSessionId = params.session.kind === "id" ? params.session.sessionId?.trim() : undefined;
       if (params.session.kind === "id" && (explicitSessionId === undefined || explicitSessionId === "")) {
         throw new Error("invalid_request: session.kind='id' 时必须给 session.sessionId（或改用 kind='new'）");
+      }
+      /*
+       * ①b 目标不能是【当前正在互动的 session】（用户 2026-12-04 拍板：self 限制在 session 层，不在 agent 层）。
+       *
+       * 为什么：我正在这个窗口里跟用户说话；把消息发回这个窗口 = 在自己的窗口里再发话，
+       * 会跟当前正在跑的回合打架（同一会话同一时刻最多一轮，后端规范 2.18）。
+       * 发给自己的**其他** session（包括新开一条）完全合法 —— 那正是并行事务的载体（D6）。
+       * ctx.sessionId 缺失时不判（老调用/测试场景退化为不限制，与回流登记的缺失处理同一逻辑）。
+       */
+      if (explicitSessionId !== undefined && ctx.sessionId !== undefined
+          && params.agent === ctx.agentId && explicitSessionId === ctx.sessionId) {
+        throw new Error("invalid_request: 目标 session 是当前正在互动的会话——不能在自己的窗口里再发消息；发给自己的其他 session（或新开一条）都可以");
       }
       const taskIds: string[] = params.task.kind === "one"
         ? [params.task.taskId?.trim() ?? ""]

@@ -63,11 +63,18 @@ export type PeerMarker = {
 };
 
 /** 目标 Agent 必须存在且未归档；不允许与自己对话（防自环）。 */
+/**
+ * 目标校验（协议 §3.7）：不存在 → unknown_agent；归档 → archived。
+ *
+ * self 不在这里判（2026-12-04 用户拍板：限制从 agent 层挪到 session 层）——
+ * 同 Agent 开新 session 跟自己交互是完全合法的（D6，用户 2026-11-25 拍板）；
+ * 唯一不允许的是给【当前正在互动的 session】发消息（不能在自己的窗口里再发话）。
+ * 那条判据需要调用方的当前 sessionId，由 `lifeos_send` 的 execute 自己挡（见 agent-tools.ts）。
+ */
 export async function resolvePeer(
   sourceAgentId: string,
   targetAgentId: string,
 ): Promise<{ ok: true; name: string } | { ok: false; code: PeerErrorCode }> {
-  if (targetAgentId === sourceAgentId) return { ok: false, code: "self" };
   const agent = await readAgent(targetAgentId);
   if (agent === undefined) return { ok: false, code: "unknown_agent" };
   if (agent.archivedAt !== undefined) return { ok: false, code: "archived" };

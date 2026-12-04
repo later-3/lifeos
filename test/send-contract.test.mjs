@@ -27,11 +27,14 @@ async function freshHome() {
   await writeFile(join(home, "projects/lifeos/features/f-ok/feature.json"), JSON.stringify({
     schemaVersion: 1, id: "f-ok", title: "OK", projectId: "lifeos",
     members: ["arch", "coder"],
-    tasks: [{ agentId: "coder", projectId: "lifeos", taskId: "0038" }],
+    tasks: [{ agentId: "coder", projectId: "lifeos", taskId: "0038" }, { agentId: "arch", projectId: "lifeos", taskId: "0039" }],
     createdBy: "arch", createdAt: "2026-11-29T00:00:00.000Z",
   }), "utf8");
   await writeFile(join(home, "agents/coder/projects/lifeos/features/f-ok/tasks/0038-x/task.md"),
     "# x\n\nID: 0038\n类型：development\n类别：A\n状态：进行中\nFeature: f-ok\n归属：coder/lifeos/0038\n目标：测试\n", "utf8");
+  await mkdir(join(home, "agents/arch/projects/lifeos/features/f-ok/tasks/0039-x"), { recursive: true });
+  await writeFile(join(home, "agents/arch/projects/lifeos/features/f-ok/tasks/0039-x/task.md"),
+    "# x\n\nID: 0039\n类型：development\n类别：A\n状态：进行中\nFeature: f-ok\n归属：arch/lifeos/0039\n目标：测试\n", "utf8");
   process.env.LIFEOS_HOME = home;
   return home;
 }
@@ -96,6 +99,33 @@ test("C-6 叫醒失败不抛（不影响目标回合收尾）", async () => {
 });
 
 // ---------- C-2/C-3 六参数校验 ----------
+
+test("C-3b 目标 session 是当前会话 → invalid_request（self 限制在 session 层，用户 2026-12-04 拍板）", async () => {
+  await freshHome();
+  const { createAgentTools } = await import("../src/agent-tools.ts");
+  // 发起方 arch 正在 arch-sess 里；给自己（arch）指定 arch-sess → 拒
+  const tools = createAgentTools({ agentId: "arch", projectId: "lifeos", sessionId: "arch-sess" });
+  const send = tools.find((t) => t.name === "lifeos_send");
+  assert.ok(send !== undefined, "前置：send 要存在");
+  await assert.rejects(
+    send.execute("c3b", { agent: "arch", message: "x", session: { kind: "id", sessionId: "arch-sess" }, projectId: "lifeos", featureId: "f-ok", task: { kind: "one", taskId: "0038" } }),
+    /invalid_request/,
+    "同 agent + 同 session（当前会话）必须拒",
+  );
+});
+
+test("C-3b-反例 发给自己的其他 session → 不被挡（走到后面的校验步骤）", async () => {
+  await freshHome();
+  const { createAgentTools } = await import("../src/agent-tools.ts");
+  const tools = createAgentTools({ agentId: "arch", projectId: "lifeos", sessionId: "arch-sess" });
+  const send = tools.find((t) => t.name === "lifeos_send");
+  // 给自己指定另一条 session：不报 self/当前会话错误；因 session 不存在，报 session_not_found（说明已通过 ①b 这道闸）
+  await assert.rejects(
+    send.execute("c3b-x", { agent: "arch", message: "x", session: { kind: "id", sessionId: "arch-sess-other" }, projectId: "lifeos", featureId: "f-ok", task: { kind: "one", taskId: "0039" } }),
+    /session_not_found/,
+    "同 agent 但不同 session → 合法，闸放行（后续因 session 不存在报 session_not_found）",
+  );
+});
 
 test("C-3 session.kind='id' 但没给 sessionId → invalid_request", async () => {
   await freshHome();
