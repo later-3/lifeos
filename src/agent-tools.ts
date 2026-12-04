@@ -710,10 +710,10 @@ export function createAgentTools(ctx: ToolContext) {
       "Read messages from another agent's session without sending anything into it. "
       + "Default tail=1 returns the last message (usually its reply). tail has no upper bound. "
       + "Pass query to search the whole session for a keyword instead. "
-      + "Use this after being woken up: the wake-up message only carries the session id, not the reply text.",
+      + "Use it after a lifeos_send receipt arrives in your conversation: the receipt points at the session, this tool reads its content.",
     promptSnippet: "Read another agent's session messages (read-only)",
     promptGuidelines: [
-      "After a wake-up, call this with the session id from the notification to read the reply.",
+      "After a lifeos_send receipt arrives, call this with the session id from the receipt to read the details.",
       "Start with the default tail=1; raise tail only when you need more context.",
       "query searches the whole session — use it when you are looking for a specific term.",
     ],
@@ -773,17 +773,18 @@ export function createAgentTools(ctx: ToolContext) {
     description:
       "Hand a task to another Life OS agent and return immediately; this turn ends and the other agent keeps working "
       + "in its own session (visible in the session list). "
-      + "When it finishes you are woken up automatically with the session id — then call lifeos_session_read to read its reply. "
-      + "Do not poll or sleep: the wake-up arrives as a new turn in this conversation. "
-      + "You must name the project, the feature and the task; the task must belong to that feature and to the target agent. "
+      + "When it finishes, deliver your receipt with session:{kind:\"back\"} — the reply address is resolved from this session's turn origin, "
+      + "so you never need to know or guess the dispatcher's session id; the send return value IS the delivery confirmation "
+      + "(delivered, or queued if the target was busy — retry later only if it matters). "
+      + "You must name the project, the feature and the task (kind='new'/'id'); the task must belong to that feature and to the target agent. "
       + "Messaging your own agent is allowed (open a new session or pick another existing one) — but you CANNOT target the session you are currently in. "
       + "IMPORTANT: do not pass large content in the message. Write a handoff document, save it to the target agent's task directory, "
       + "then send a short message with the document path. The receiving agent reads it from disk, not from the message body.",
-    promptSnippet: "Hand work to another agent without waiting; its completion comes back into this conversation",
+    promptSnippet: "Hand work to another agent without waiting; send back a receipt with session:{kind:\"back\"} when done",
     promptGuidelines: [
       "After lifeos_send, tell the user what you handed off and to whom — do not claim the work is done.",
-      "Never sleep or poll for the result in the same turn; the wake-up arrives as a new turn, with the session id.",
-      "After being woken up, call lifeos_session_read to read the reply — the wake-up message does not contain it.",
+      "Never sleep or poll for the result; there is no automatic wake-up. When you finish the dispatched work, deliver a receipt with session:{kind:\"back\"} (no address parameters needed), then end your turn.",
+      "To read another session use lifeos_session_read with an explicit agent + sessionId — never guess ids.",
       "Do not pass large content through the message body. Write a handoff document to the target agent's task directory, then send a short message with the path.",
       "Before creating a new session, call lifeos_session_list and pick an idle session of the target agent when one fits — do not pile up new sessions when an existing one can continue the work.",
     ],
@@ -965,7 +966,8 @@ export function createAgentTools(ctx: ToolContext) {
         content: [{
           type: "text" as const,
           text: `Handed off to ${targetAgent} (session ${sessionId})${queuedNow ? " — it was already running, so the message is queued after its current turn" : ""}. `
-            + "When it finishes you will be woken up in this conversation with the session id — then read its reply with lifeos_session_read. Do not poll.",
+            + "When it finishes it will deliver a receipt back into this conversation with session:{kind:\"back\"} — until then do not poll; "
+            + "use lifeos_session_read with this session id whenever you need to check on it.",
         }],
         details: {
           agent: targetAgent, sessionId, conversationCreated: peer.conversation.created, queued: queuedNow,

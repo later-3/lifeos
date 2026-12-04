@@ -15,7 +15,7 @@
 // ① 它要被 `runTurn` 的两处收尾（成功分支 / catch 分支）调用，写在里面会重复两份；
 // ② 它要调 `runTurn`（递归下发下一条），而 `runTurn` 在 agent-host 里 —— 直接写在
 //    agent-host 里会让"下发"这段逻辑与"跑一轮"缠在一起，无法单独测。
-//    所以这里只做**决策 + 调注入的下发器**，agent-host 注入实现（与 peer-wakeup 同一手法）。
+//    所以这里只做**决策 + 调注入的下发器**，agent-host 注入实现（与 peer 的工具层同一手法）。
 import { log } from "./logging.ts";
 import { readQueue, restoreHead, shiftQueued } from "./session-queue.ts";
 import { appendNotice } from "./notices.ts";

@@ -160,28 +160,3 @@ test("D-7 路径边界：sessionId 带 ../ → invalid_request", async () => {
   const r = await readPeerSession({ agentId: "coder", sessionId: "../../etc/passwd" });
   assert.equal(r.ok === false && r.code, "invalid_request");
 });
-
-test("D-8 闭环：send → 目标跑完 → 唤醒发起方 → 发起方 read 拿到答复正文", async () => {
-  /*
-   * 这条是场景一第 6 步的证明：C 阶段的唤醒说"去读"，D 阶段必须证明**读得到**。
-   * 打桩：send 之后直接模拟"目标跑完 + 唤醒"，然后让发起方调 read。
-   * 不调真模型（testing.md 2.25 的打桩三杆）。
-   */
-  await freshHome();
-  await makeSession("coder", SID, [
-    { role: "user", text: "这个内容实体的接口现在能用了吗？" },
-    { role: "assistant", text: "能用了：GET /api/feed 返回 200，实体已经落盘。" },
-  ]);
-  const { wakeMessage } = await fresh("peer-wakeup");
-  const { readPeerSession } = await fresh("session-read");
-
-  // ① 目标完成 → 发起方收到的唤醒通知（不带正文）
-  const notice = wakeMessage({ origin: { kind: "agent", agentId: "arch" }, targetAgentId: "coder", targetSessionId: SID, state: "done" });
-  assert.match(notice, /lifeos_session_read/, "通知里给出读取方式");
-  assert.doesNotMatch(notice, /GET \/api\/feed/, "通知**不含**答复正文");
-
-  // ② 发起方按通知去读 → 拿到正文
-  const r = await readPeerSession({ agentId: "coder", sessionId: SID });
-  assert.ok(r.ok);
-  assert.match(r.messages[0].text, /GET \/api\/feed 返回 200/, "读得到答复正文（闭环）");
-});

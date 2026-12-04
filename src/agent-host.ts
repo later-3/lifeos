@@ -32,7 +32,6 @@ import type { ModelRef } from "./model-follow-types.ts";
 // 不再依赖调用方传 notify，也不再产生 agents → agent-host 的循环 import（2026-10-20）。
 import { broadcast, isOnSession, publish, type AgentEvent } from "./events.ts";
 import { sessionViewsOf, sessionViewsReady, type TurnOutcome } from "./session-views.ts";
-import { setWakeSender, wakeInitiator } from "./peer-wakeup.ts";
 import { dispatchNextAfterTurn, setQueueDispatcher } from "./queue-dispatch.ts";
 import { clearQueued, enqueue, setQueueChangeListener } from "./session-queue.ts";
 import { appendNotice, readNotices, setNoticeChangeListener, unreadCountOf } from "./notices.ts";
@@ -1057,24 +1056,6 @@ export function currentOriginOf(manager: ReturnType<typeof SessionManager.open>)
   return lastOriginOf(manager.getBranch() as ReadonlyArray<{ type?: string; customType?: string; data?: unknown }>);
 }
 
-/**
- * 叫醒这一轮的发起方（阶段 C）。从会话分支末尾读最后一条 `lifeos_turn_origin`。
- *
- * 为什么从这里读而不是拿 `turnId` 配对（旧做法）：origin 是 `runTurn`
- * **写在最前**的那一条，与这一轮一一对应；旧登记表靠 turnId 回填，
- * 改走 prompt 后已经没有人回填了。地址随消息走 —— 与 `activeScopeOf()` 同一种"末尾往前找"手法。
- */
-async function wakeForTurn(agentId: string, sessionId: string, state: "done" | "error", failureKind?: string): Promise<void> {
-  const entry = stateOf(agentId).sessions.get(sessionId);
-  if (entry === undefined) return;
-  const origin = currentOriginOf(entry.session.sessionManager);
-  if (origin === undefined) return;
-  await wakeInitiator({
-    origin, targetAgentId: agentId, targetSessionId: sessionId, state,
-    ...(failureKind !== undefined ? { failureKind } : {}),
-  });
-}
-
 /** 跑一轮：把 Pi 的文本增量发布成事件。 */
 export async function runTurn(agentId: string, sessionId: string, text: string, options: RunTurnOptions = {}): Promise<RunTurnResult> {
   const images = options.images;
@@ -1198,10 +1179,11 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     // 又给前端推了一条"它未读了"——行上闪出绿点、数字 +1，然后 refresh-groups 重取把行刷回 idle，
     // 但 `sessionSlots` 没人减 → **永久残留一个绿色数字，没有绿点**（用户截图）。
     const { onSession } = recordCompletion(agentId, sessionId, aborted, projectIdForLog, failedKind, failedDetail);
-    // 与其他 Agent 的对话：对方跑完了 → 回流给发起方（T7）。永不抛、不影响下面的收尾。
-    // 完成回流（阶段 C）：目标跑完 → 叫醒发起方（地址随消息走，不查登记表）。
-    // 与收尾顺序：先记完这一轮的事实（账本/未读），再叫醒 —— 发起方被叫醒后可能立刻回读。
-    await wakeForTurn(agentId, sessionId, "done");
+    /*
+     * 完成不再自动叫醒发起方（Task 0051 · 用户 2026-12-04 拍板）：回执改由执行者
+     * 自己调 `lifeos_send({kind:"back"})` 发——send 返回值即送达确认；
+     * 执行者忘了发时，调度者不会被叫醒，兑底是下面的通知中心（用户能看到「完成了」）。
+     */
     void log.info("agent-host", "runTurn", "回合完成", { sessionId, turnId, agentId, projectId: projectIdForLog, details: { aborted } });
     // 队列下发的结局先记下来，**真正下发在 finally 之后**（见下方）：下发要占位，
     // 而这一轮的占位还没释放 —— 在这里发会必然拿到 failed。
@@ -1248,9 +1230,7 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     // 先算出分类：终态索引要它（recordCompletion），行补丁也要它——只算一次，两处用同一个值
     const kind = classifyFailure({ errorMessage: message, hasContent: false }) ?? "unknown";
     const { onSession: failedOnSession } = recordCompletion(agentId, sessionId, false, projectIdForLog, kind, message);
-    // 失败也要回流（发起方要知道它失败了、为什么）——同一套去重与投递确认。
-    // 失败也要叫醒（发起方要知道它失败了、为什么）
-    await wakeForTurn(agentId, sessionId, "error", kind);
+    // 失败同样不自动叫醒（Task 0051）：用户通知（下面 appendNotice）是唯一兑底。
     void log.error("agent-host", "runTurn", "回合失败", { sessionId, turnId, agentId, projectId: projectIdForLog, details: { message } });
     // 队列下发（E-4）：异常结束 → **不自动发**，队列保留（结局记下来，finally 之后处理）。
     queueEnding = "error";
@@ -2543,20 +2523,13 @@ setQueueDispatcher(
 );
 
 /*
- * 完成唤醒的发送实现（阶段 C）：由本模块注入给 `peer-wakeup.ts`。
- *
- * 为什么放在这里：它要 `reserveTurn` / `runTurn` / `queueSessionInput` —— 三个都在本模块。
- * 让 `peer-wakeup` 反向 import 会把 1700+ 行的 agent-host 拖进 peer 的加载链。
- *
- * 两条路径（与 send 对目标做的事完全对称）：
- * - 发起方**空闲** → `reserveTurn` + `runTurn`（起一轮，真正叫醒）
- * - 发起方**在跑** → `queueSessionInput`（进我们自己的队列，不打断它手上那一轮）
- *
- * 拿不到占位（刚好撞上"已受理未开跑"）时同样退到排队 —— 绝不吞掉这条通知。
+ * 完成唤醒已删（Task 0051 · 用户 2026-12-04 拍板）：回执改由执行者自己调
+ * `lifeos_send({kind:"back"})` 发（见 agent-tools.ts 的 deliverBackReceipt），
+ * 本模块不再注入任何“叫醒”发送器；通知中心（appendNotice）是用户侧兑底。
  */
 /*
  * 队列变更 → 事件（E-6）：写操作只有 `session-queue.ts` 一处，事件也从它那里发，
- * 所以四个写入口（HTTP 发送 / send 撞运行 / 唤醒撞运行 / 下发失败回塞）自动都有。
+ * 所以四个写入口（HTTP 发送 / send 撞运行 / 队列下发 / 下发失败回塞）自动都有。
  *
  * `queue_changed` 是回合级事件（带 agentId + sessionId），全连接可见：
  * 用户可能在另一个标签看着这条会话，队列变化对他是"我正在等的东西变了"。
@@ -2598,27 +2571,4 @@ setNoticeChangeListener((agentId, file) => {
     })),
     unread: unreadCountOf(file),
   });
-});
-
-setWakeSender(async ({ agentId, sessionId, text }) => {
-  const state = stateOf(agentId).sessions.get(sessionId);
-  if (state === undefined) {
-    // 发起方会话不在内存：尝试装载一次（重启后第一次唤醒会走到这里）。
-    const loaded = await getSession(agentId, sessionId).catch(() => undefined);
-    if (loaded === undefined) {
-      void log.warn("agent-host", "wakeSender", "发起方会话读不到，唤醒跳过", { agentId, sessionId });
-      return "skipped";
-    }
-  }
-  const slot = reserveTurn(agentId, sessionId);
-  if (slot === undefined) {
-    const verdict = await queueSessionInput(agentId, sessionId, text, USER_ORIGIN);
-    return "code" in verdict ? "skipped" : "queued";
-  }
-  void runTurn(agentId, sessionId, text, { reserved: slot }).catch((error: unknown) => {
-    void log.error("agent-host", "wakeSender", "唤醒回合启动失败", {
-      agentId, sessionId, details: { message: error instanceof Error ? error.message : String(error) },
-    });
-  });
-  return "started";
 });
