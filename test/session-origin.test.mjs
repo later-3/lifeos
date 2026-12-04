@@ -281,6 +281,28 @@ test("T41 系统提示身份段：有 origin 才有段，内容写明是哪个 A
   assert.match(userSection, /用户本人/);
 });
 
+// Task 0052 · P2：back 回执带执行者的任务归属，speakerSection 显示「回执自 task NNNN」。
+test("T41c 归属透传：带 initiatorTaskId 显示回执自 task；缺省不显示（不猜）", async () => {
+  const { speakerSection, parseOrigin } = await import("../src/turn-origin.ts");
+  // 带归属：显示
+  const withTask = speakerSection({ kind: "agent", agentId: "fd", name: "Frontend", via: "lifeos_send", initiatorTaskId: "0025" });
+  assert.match(withTask, /回执自 task 0025/);
+  // 缺省（老回执）：与现状文案逐字一致，不含「回执自」
+  const withoutTask = speakerSection({ kind: "agent", agentId: "fd", name: "Frontend", via: "lifeos_send" });
+  assert.ok(!withoutTask.includes("回执自"), "老回执不猜归属");
+  assert.match(withoutTask, /不是用户本人）。<\/lifeos_current_speaker>$/, "缺省时与现状文案逐字一致");
+  // parseOrigin 归属分支：保留合法值；空白/缺失/非字符串 → 字段缺席
+  const stored = { kind: "agent", agentId: "fd", initiatorSessionId: "s1", initiatorTaskId: " 0052 ", callId: "c1" };
+  assert.equal(parseOrigin(stored)?.initiatorTaskId, "0052", "trim 后保留");
+  assert.equal(parseOrigin({ kind: "agent", agentId: "fd", initiatorTaskId: "   " })?.initiatorTaskId, undefined);
+  assert.equal(parseOrigin({ kind: "agent", agentId: "fd" })?.initiatorTaskId, undefined);
+  assert.equal(parseOrigin({ kind: "agent", agentId: "fd", initiatorTaskId: 42 })?.initiatorTaskId, undefined);
+  // 回执地址不受归属字段影响（receiptRoute 仍解析同一条 origin）
+  const { receiptRouteOf } = await import("../src/receipt-route.ts");
+  const route = receiptRouteOf([parseOrigin(stored)]);
+  assert.deepEqual(route, { ok: true, agentId: "fd", sessionId: "s1" });
+});
+
 test("T41b 每轮重算：上一轮的 Agent 身份不漏到用户的下一轮", async () => {
   const { server, base, agentId, sid, state } = await setup();
   try {

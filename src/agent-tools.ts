@@ -34,6 +34,7 @@ import {
 } from "./peer.ts";
 import { appendPeerCall, peerProgressDetails, type PeerToolDetails, type SessionEntryWriter } from "./peer-call.ts";
 import { originsOf } from "./turn-origin.ts";
+import { activeScopeOf } from "./session-scope.ts";
 import { receiptRouteErrorText, receiptRouteOf } from "./receipt-route.ts";
 import { addMember, attachSession, createRoom, readRoom, removeMember, roomOfSession, roomsOfSession, sessionsRelatedTo, type Room } from "./room.ts";
 import { getSession, queueSessionInput, reserveTurn, runTurn, sessionExists } from "./agent-host.ts";
@@ -127,7 +128,10 @@ async function deliverBackReceipt(
   if (snapshot.state === "missing") {
     throw new Error(`session_not_found: no session "${route.sessionId}" under agent "${route.agentId}"（派活方会话已不存在，无法回执）`);
   }
-  // 回执的 origin：执行者是发起方，地址随消息走（对方再 back 时解析到的就是本会话——对称）
+  // 回执的 origin：执行者是发起方，地址随消息走（对方再 back 时解析到的就是本会话——对称）。
+  // 任务归属随同一钩子走（Task 0052）：执行者当下 active_scope 的 taskId 带给派活方，
+  // 它的 speakerSection 就能显示「回执自 task NNNN」；无指针（taskId 为空）就不带，不猜。
+  const scope = activeScopeOf(state.session.sessionManager, ctx.projectId);
   const selfName = ((await readAgent(ctx.agentId))?.name ?? "").trim();
   const origin = {
     kind: "agent" as const,
@@ -135,6 +139,7 @@ async function deliverBackReceipt(
     ...(selfName !== "" ? { name: selfName } : {}),
     via: "lifeos_send",
     initiatorSessionId: ctx.sessionId,
+    ...(scope.taskId !== "" ? { initiatorTaskId: scope.taskId } : {}),
     callId: toolCallId,
   };
   const queued = snapshot.state === "running";
