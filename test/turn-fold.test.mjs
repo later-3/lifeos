@@ -17,7 +17,8 @@ const text = () => ({ role: "assistant", blocks: [{ type: "text" }] });
 const tool = () => ({ role: "assistant", blocks: [{ type: "toolCall" }, { type: "text" }] });
 const think = () => ({ role: "assistant", blocks: [{ type: "thinking" }] });
 const card = () => ({ role: "assistant", blocks: [{ type: "compaction" }] });
-const aborted = () => ({ role: "assistant", blocks: [], failure: "aborted", error: "aborted" });
+// error 文案取真会话实测（coder/01a240f4 被打断轮）：Pi aborted 段的 errorMessage 非空（testing 2.7 夹具保真）。
+const aborted = () => ({ role: "assistant", blocks: [], failure: "aborted", error: "Request was aborted" });
 
 // ── 折叠判据 ────────────────────────────────────────────────────────────────
 test("T0040-1 有过程块的一轮折叠到首条回复上，其余回复隐藏", () => {
@@ -34,10 +35,12 @@ test("T0040-2 纯聊天（无工具无思考）不折：两个人都各自渲染
   assert.deepEqual(decision, { kind: "none", reason: "no-process" });
 });
 
-test("T0040-3 失败/中断的一轮不折（用户要看它做过什么）", () => {
+test("T0040-3 被打断的一轮照常折叠成宿主+过程组（Task 0027 · 用户 2026-12-04 裁决：打断也是这一轮结束，过程总体是一条）", () => {
+  // 旧断言是 {kind:"none", reason:"failed"}（T0040-3/T0047-F3 均锁「打断不折」）。
+  // 决策变化记录于本 Task 01-background D1；真失败轮仍不折（T0047-F2 保留）。
   const messages = [user(), tool(), aborted()];
   const decision = foldDecisionOf(messages, { replyIndexes: [1, 2] });
-  assert.deepEqual(decision, { kind: "none", reason: "failed" });
+  assert.deepEqual(decision, { kind: "folded", hostIndex: 1, hidden: [2], reason: "process" });
 });
 
 test("T0040-4 还没回复的一轮：无可折（no-reply）", () => {
@@ -98,7 +101,9 @@ test("T0040-12 多轮对话：结论只挂最后那一轮，历史轮不重复",
 });
 
 test("T0040-13 失败轮（不折叠）里也有一个宿主：最后一条非卡片回复", () => {
-  const messages = [user(), tool(), aborted()];
+  // Task 0027：aborted 轮已归入折叠路径（T0040-3），「不折叠」的现场用真失败夹具（语义不变：
+  // 失败轮不折，hostReplyOf 的不折叠兑底返回尾条）。
+  const messages = [user(), tool(), failedTail()];
   assert.equal(conclusionHostOf(messages), 2);
 });
 
@@ -151,9 +156,12 @@ test("T0047-F2 以失败结束的一轮仍然不折（用户要看它停在哪�
   assert.deepEqual(decision, { kind: "none", reason: "failed" });
 });
 
-test("T0047-F3 被打断（aborted 在尾部）不折 —— 与 T0040-3 同义，改用有过程块的夹具", () => {
-  const messages = [user(), tool(), { role: "assistant", blocks: [{ type: "toolCall" }], failure: "aborted", error: "aborted" }];
-  assert.deepEqual(foldDecisionOf(messages, { replyIndexes: [1, 2] }), { kind: "none", reason: "failed" });
+test("T0027-A2 尾段 aborted 带真实非空 errorMessage 仍折叠 —— 判据以 failure==\"aborted\" 为准，不看 error 字段", () => {
+  // 真会话实测：aborted 段 failure:"aborted" + error:"Request was aborted" 同时存在；
+  // 若判据看 error 字段，打断轮会被放回「failed → 摊开」。
+  const messages = [user(), tool(), { role: "assistant", blocks: [{ type: "toolCall" }], failure: "aborted", error: "Request was aborted" }];
+  const decision = foldDecisionOf(messages, { replyIndexes: [1, 2] });
+  assert.deepEqual(decision, { kind: "folded", hostIndex: 1, hidden: [2], reason: "process" });
 });
 
 test("T0047-F4 只看**结尾**：中途错误不算、结尾错误才算（对照同一轮的两种结尾）", () => {

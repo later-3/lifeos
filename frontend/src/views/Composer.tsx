@@ -147,7 +147,17 @@ function StopGlyph() {
   );
 }
 
-/** 光标纠正的唯一规则（原在 App，搬进来的原因：它只服务 textarea）。 */
+/**
+ * 程序聚焦后的光标落点纠正（原在 App，Task 0043 搬进来；Task 0027 · C 收窄调用点）。
+ *
+ * **只剩一个调用点：`focus()`（程序聚焦）**。textarea 挂载后浏览器把 selection 停在 0/0，
+ * 程序聚焦是替用户选"可输入位置"，把挂在开头的光标放到末尾（Task 0019 的原始诉求）。
+ *
+ * **用户点击不再走这里（Task 0027 · C，用户 2026-12-04 裁决）**：点击 = 用户主动定位，
+ * 点哪是哪——包括第一个字符前（0/0）。旧实现在 onClick 也调它，把用户点在开头的光标
+ * 强制振到末尾（"点击第一个字符前会不生效，自动跳转最后"）；至于点在左侧 padding
+ * 落到行首，那是浏览器原生语义（原生 textarea 皆然），不是缺陷。
+ */
 function correctCaret(el: HTMLTextAreaElement): void {
   if (el.value !== "" && el.selectionStart === 0 && el.selectionEnd === 0) {
     el.setSelectionRange(el.value.length, el.value.length);
@@ -175,19 +185,23 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer({
   const historyCursorRef = useRef<HistoryCursor>(NO_HISTORY_CURSOR);
 
   /**
-   * 命令式写入的**待落地值**。
+   * 切草稿归属 = 读新键（Task 0027 · B）。
    *
-   * 为什么需要它（实测会踩的坑）：App 在"退回草稿态"这条路径上是
-   * `setSessionId(undefined)` 之后紧接着 `setText(text)` —— 而 `draftKey` 是 prop，
-   * 那一刻传进来的还是**旧键**。等重新渲染、效果跑起来时它去读新键的 localStorage（空），
-   * 就会把刚写进去的文字**覆盖掉**。所以：命令式写入先记在这里，切键效果优先采用它。
+   * 这里**曾经**有一个 `pendingTextRef`（“命令式写入的待落地值”：切键 effect 里
+   * pending 优先、并把 pending 写进新键）。它已删除，两个原因：
+   *
+   * 1. 它声称的场景（“App 先写文字再切键”）已不存在：退回草稿态走
+   *    `writeDraft(backToDraft, text)` 先落盘再切键（App.tsx），localStorage 就是交接媒介；
+   * 2. `setText`（用户每键、↑↓ 历史）都写它，切键时 pending 非空就把上个会话的草稿
+   *    写进新会话的键并显示 —— 用户实测（2026-12-04）：在 A 输入后切 B，B 显示的是
+   *    A 的草稿，且 B 的存储键被污染。串键不是“没切换”，是数据错误。
+   *
+   * 所以：切键恒读新键；需要跨切键带文字时，先 `writeDraft(新键, 文字)` 再切（同一处落盘）。
    */
-  const pendingTextRef = useRef<string | undefined>(undefined);
 
   /** 写文字 + 落草稿：**两件事必须在同一处**，否则"搬了 state 忘了落盘"会让草稿静默丢失。 */
   const setText = useCallback((next: string) => {
     setTextState(next);
-    pendingTextRef.current = next;
     writeDraft(draftKey, next);
   }, [draftKey]);
 
@@ -196,21 +210,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer({
    * 与写入同处：读和写都在这个组件内，中间没有第二个状态。
    */
   useEffect(() => {
-    /*
-     * 切草稿归属 = 换一份草稿。
-     *
-     * **命令式写入优先**：若上一个动作是"先写文字再切键"（退回草稿态那条路径），
-     * 这里的 `pendingTextRef` 就是那段文字 —— 用它，并落盘到**新键**。
-     * 否则读新键的草稿（正常切会话）。
-     */
-    const pending = pendingTextRef.current;
-    pendingTextRef.current = undefined;
-    if (pending !== undefined) {
-      setTextState(pending);
-      writeDraft(draftKey, pending);
-    } else {
-      setTextState(readDraft(draftKey));
-    }
+    setTextState(readDraft(draftKey));
     historyCursorRef.current = NO_HISTORY_CURSOR;
     setPalette(undefined);
   }, [draftKey]);
@@ -447,7 +447,6 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer({
           onPaste={onPaste}
           onKeyDown={onKeyDown}
           onCompositionStart={() => { composingRef.current = true; onComposingChange?.(true); }}
-          onClick={(event) => correctCaret(event.currentTarget)}
           onCompositionEnd={() => { composingRef.current = false; lastCompositionEndRef.current = Date.now(); onComposingChange?.(false); }}
           className="composer-autogrow w-full min-w-0 flex-1 resize-none bg-transparent pl-2 pr-1 pt-2 pb-2 text-content leading-relaxed text-ink-900 placeholder:text-ink-500" />
         {/* 发送/停止钮与 textarea 同行对齐（ChatGPT 同型），不占独立区域 */}
