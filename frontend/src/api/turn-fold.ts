@@ -106,6 +106,15 @@ export function endedInFailure(messages: readonly FoldableMessage[], span: { rep
   const tail = [...span.replyIndexes].reverse().find((index) => !isCardMessage(messages[index]));
   if (tail === undefined) return false;
   const message = messages[tail];
+  // 用户主动打断不是失败结局（Task 0027 · 用户 2026-12-04 裁决：打断后的过程总体是一条，D1）：
+  // 打断也是这一轮结束（specs/code/frontend/code.md 2.31），折叠照常发生，「停在哪」仍可见——
+  // 被打断的工具块无 result，历史回放走 tool-state 的 missing（未完成）分支。
+  // 与全系统既有 aborted 口径一致：compaction-state.ts:56（打断不是失败）、
+  // event-router.ts:121（打断不算完成不弹提示）、agent-host.ts:832（打断不发完成通知）。
+  // 判据以 failure === "aborted" 为准，不兼看 error 字段：真实 aborted 段的 errorMessage 非空
+  // （"Request was aborted"，真会话 01a240f4 实测），看 error 会把打断轮放回「失败 → 摊开」。
+  // 真失败（error 结尾、其余 failure kind）仍算失败——T0047 的 520 现场语义不变。
+  if (message?.failure === "aborted") return false;
   return message?.failure !== undefined || message?.error !== undefined;
 }
 
@@ -149,10 +158,12 @@ export function foldDecisionOf(messages: readonly FoldableMessage[], span: { rep
   }
   if (!replyMessages.some((message) => hasProcessBlock(message))) return { kind: "none", reason: "no-process" };
   /*
-   * 失败/中断的轮次保持展开：用户要能看到它停在哪、为什么停。
+   * 失败的轮次保持展开：用户要能看到它停在哪、为什么停。
    *
    * 判据是**整轮的结局**，不是"轮内有没有某一段失败"（Task 0047）——
    * 中途被网关抖一下（520）之后 Pi 继续跑完，那一轮仍是成功的，没理由整轮不收纳。
+   * 用户主动打断**不算**失败结局（Task 0027，endedInFailure 内排除）：打断也是这一轮结束
+   * （frontend/code.md 2.31），打断轮走上面的 process 分支照常折叠。
    * 与 `App.tsx` 共用这一处函数：同一事实两处实现，改一处等于没改。
    */
   if (endedInFailure(messages, span)) return { kind: "none", reason: "failed" };
