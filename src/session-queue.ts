@@ -202,11 +202,45 @@ export async function enqueue(
  * 下发失败 = 这一条**根本没发出去**，它的位置就该还原。
  */
 export async function restoreHead(agentId: string, sessionId: string, item: QueueItem): Promise<QueueItem[]> {
+  return await restoreAt(agentId, sessionId, item, 0);
+}
+
+/**
+ * 取出**指定的一条**并移除（单条手动发送用，Task 0029）。
+ *
+ * 与 `shiftQueued` 的区别：shift 只能取队首；"立即发送"要发的是**用户点的那一条**
+ * （可能是第 2 条），其余条目的顺序必须原样保留。
+ *
+ * 返回该条与它**原来的位置**：下发失败时要放回原处（不是队首 ——
+ * 队首语义只适用于"本来就是下一条"的 shift 路径），所以一并带回 index。
+ * 找不到 → undefined（调用方回 404，不静默）。
+ */
+export async function takeQueued(agentId: string, sessionId: string, itemId: string): Promise<{ item: QueueItem; index: number } | undefined> {
+  return await serial(agentId, sessionId, async () => {
+    const queue = await readQueue(agentId, sessionId);
+    const index = queue.items.findIndex((item) => item.id === itemId);
+    if (index < 0) return undefined;
+    const item = queue.items[index] as QueueItem;
+    const next = { ...queue, items: queue.items.filter((existing) => existing.id !== itemId) };
+    await writeQueue(next);
+    emit(next);
+    return { item, index };
+  });
+}
+
+/**
+ * 把一条放回**指定位置**（单条手动发送失败时用，与 `restoreHead` 同一个道理：
+ * 没发出去就该还原位置 —— 用户点的是第 2 条，失败后它还在第 2 条，不能变队首或队尾）。
+ * index 超过现有条数 → 追加到队尾（队列在此期间可能变短，不夹取到中间造成错序）。
+ */
+export async function restoreAt(agentId: string, sessionId: string, item: QueueItem, index: number): Promise<QueueItem[]> {
   return await serial(agentId, sessionId, async () => {
     const queue = await readQueue(agentId, sessionId);
     // 已经在队列里（别的原因塞回来了）→ 不重复插
     if (queue.items.some((existing) => existing.id === item.id)) return queue.items;
-    const items = [item, ...queue.items];
+    const items = [...queue.items];
+    const at = Math.max(0, Math.min(index, items.length));
+    items.splice(at, 0, item);
     await writeQueue({ ...queue, items });
     emit({ ...queue, items });
     return items;

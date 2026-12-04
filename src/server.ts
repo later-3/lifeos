@@ -20,7 +20,7 @@ import { resolveTaskDir } from "./tasks.ts";
 import {
   abortRetryOf, abortSession, annotationsOf, appendAnnotation, consumeAnnotations, toStoredAnnotation,
   applyAgentDefaultModel, broadcast, compactSession, createSession, deleteSession, getSession, displayMessagesOf, sessionImageBytesOf, pendingSessions,
-  applyAgentDefaultThinking, cwdForSession, nameSessionFromFirstMessage, pruneSessionViewsOnce, reserveTurn, resumeQueue, sessionExists, sessionIntegrity, turnLastOf, queueSessionInput, readSessionEntries, renameSession, runTurn, sessionCwd, sessionMeta, payloadMetaOf,
+  applyAgentDefaultThinking, cwdForSession, nameSessionFromFirstMessage, pruneSessionViewsOnce, reserveTurn, resumeQueue, sendQueuedItemNow, sessionExists, sessionIntegrity, turnLastOf, queueSessionInput, readSessionEntries, renameSession, runTurn, sessionCwd, sessionMeta, payloadMetaOf,
   setSessionModel, setSessionThinking, globalSnapshot, THINKING_LEVELS, markSessionViewed, projectIdOfSession,
 } from "./agent-host.ts";
 import { browse, listTree, readContent, readRoots, registerRoot } from "./fs.ts";
@@ -976,6 +976,24 @@ app.use(async (c, next) => {
     if (!exists) { const error = problem("session_not_found", "找不到这个会话", 404); return c.json(error.body, error.status); }
     const result = await resumeQueue(agent.id, sessionId);
     if (!result.ok) { const error = problem(result.code, result.message, 409); return c.json(error.body, error.status); }
+    return c.json({ sent: result.sent }, 202);
+  });
+
+  // 单条立即发送（Task 0029，用户拍板：气泡上加「立即发送」）：点哪条发哪条，其余顺序不变。
+  // 与 resume 同族（手动续发）：忙 → 409 同一个打架语义；条不在 → 404；受理 → 202。
+  app.post("/api/agents/:id/sessions/:sessionId/queue/:itemId/send", async (c) => {
+    const agent = await readAgent(c.req.param("id"));
+    if (agent === undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
+    const sessionId = c.req.param("sessionId");
+    const itemId = c.req.param("itemId");
+    if (!isSafeSegment(sessionId) || !isSafeSegment(itemId)) { const error = problem("invalid_request", "参数不合法", 400); return c.json(error.body, error.status); }
+    const exists = await sessionExists(agent.id, sessionId).catch(() => false);
+    if (!exists) { const error = problem("session_not_found", "找不到这个会话", 404); return c.json(error.body, error.status); }
+    const result = await sendQueuedItemNow(agent.id, sessionId, itemId);
+    if (!result.ok) {
+      if (result.code === "queue_item_not_found") { const error = problem(result.code, result.message, 404); return c.json(error.body, error.status); }
+      const error = problem(result.code, result.message, 409); return c.json(error.body, error.status);
+    }
     return c.json({ sent: result.sent }, 202);
   });
 

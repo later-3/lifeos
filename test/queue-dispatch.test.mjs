@@ -544,3 +544,104 @@ test("HTTP：队列接口的失败路径各一条（404 / 400）", async () => {
     assert.ok(traversal.status === 400 || traversal.status === 404, `路径穿越被拒（实际 ${traversal.status}）`);
   } finally { env.server.close(); }
 });
+
+/* ———— Task 0029 · 单条立即发送（用户 2026-12-04 拍板：气泡上加「立即发送」）———— */
+
+test("T0029 单条发送：打断后点第 2 条 → 第 2 条发出，第 1 条留在队首（顺序不变）", async () => {
+  const env = await setup();
+  try {
+    const { agentId, base, sid } = env;
+    await post(base, agentId, sid, { text: "会被打断的一轮" });
+    await waitFor(async () => env.prompts.length === 1, "开跑");
+    const first = await enqueue(agentId, sid, "排队的第一条");
+    const second = await enqueue(agentId, sid, "排队的第二条");
+
+    // 用户打断（0029 现场）：队列保留不自动发
+    const aborted = await fetch(`${base}/api/agents/${agentId}/sessions/${sid}/abort`, { method: "POST" });
+    assert.equal(aborted.status, 200);
+    assert.equal((await aborted.json()).aborted, true, "真的打断了一轮");
+    env.release();
+    await sleep(400);
+    assert.equal(env.prompts.length, 1, "打断后没有自动发（前置：队列完好）");
+
+    // 用户点**第 2 条**气泡上的「立即发送」
+    const send = await fetch(`${base}/api/agents/${agentId}/sessions/${sid}/queue/${second.id}/send`, { method: "POST" });
+    assert.equal(send.status, 202, "受理");
+    assert.equal((await send.json()).sent, true);
+    await waitFor(async () => env.prompts.length === 2, "单条真的发出去了");
+    assert.equal(env.prompts[1], "排队的第二条", "发出的是用户点的那条，不是队首");
+
+    // 其余顺序不变：第 1 条还在队列里，且仍是队首
+    const left = await queueOf(agentId, sid);
+    assert.equal(left.length, 1);
+    assert.equal(left[0].id, first.id, "第 1 条留在队首，顺序不被打乱");
+
+    // 这一轮结束后自动发队首（既有语义不被单条发送破坏）
+    env.release();
+    await waitFor(async () => env.prompts.length === 3, "这轮结束后自动发队首");
+    assert.equal(env.prompts[2], "排队的第一条");
+    env.release();
+  } finally { env.server.close(); }
+});
+
+test("T0029 单条发送失败路径：在跑 409 / 条不在 404 / 会话不在 404", async () => {
+  const env = await setup();
+  try {
+    const { agentId, base, sid } = env;
+    await post(base, agentId, sid, { text: "占着" });
+    await waitFor(async () => env.prompts.length === 1, "开跑");
+    await enqueue(agentId, sid, "等着");
+
+    // 在跑 → 409（与 resume 同一个打架语义，backend 2.18 一处判定）
+    const itemsNow = await queueOf(agentId, sid);
+    const busy = await fetch(`${base}/api/agents/${agentId}/sessions/${sid}/queue/${itemsNow[0].id}/send`, { method: "POST" });
+    assert.equal(busy.status, 409);
+    assert.equal((await busy.json()).error?.code, "session_running");
+    assert.equal(env.prompts.length, 1, "没有真的发（busy 时不动队列）");
+    assert.equal((await queueOf(agentId, sid)).length, 1, "队列原样");
+
+    // 打断后（空闲）才测缺失路径；不能只 release——正常完成会自动发队首，污染断言
+    const aborted = await fetch(`${base}/api/agents/${agentId}/sessions/${sid}/abort`, { method: "POST" });
+    assert.equal(aborted.status, 200);
+    env.release();
+    await sleep(300);
+    assert.equal(env.prompts.length, 1, "打断后没有自动发（保持队列）");
+
+    // 条不在 → 404
+    const missing = await fetch(`${base}/api/agents/${agentId}/sessions/${sid}/queue/q-999/send`, { method: "POST" });
+    assert.equal(missing.status, 404);
+    assert.equal((await missing.json()).error?.code, "queue_item_not_found");
+    // 会话不在 → 404
+    const noSession = await fetch(`${base}/api/agents/${agentId}/sessions/no-such-session/queue/q-1/send`, { method: "POST" });
+    assert.equal(noSession.status, 404);
+    assert.equal((await noSession.json()).error?.code, "session_not_found");
+    // 队列原样（失败路径都不能动队列）
+    assert.equal((await queueOf(agentId, sid)).length, 1);
+  } finally { env.server.close(); }
+});
+
+test("T0029 单条发送失败 → 放回**原位置**（纯层：stub 失败杆，不经过 server）", async () => {
+  const home = await mkdtemp(join(tmpdir(), "lifeos-qdispatch-"));
+  await installHome(process.cwd(), home);
+  try {
+    const { agentId, sid } = { agentId: "coder", sid: "sess-restore" };
+    const first = await enqueue(agentId, sid, "第一条");
+    const second = await enqueue(agentId, sid, "第二条");
+    const third = await enqueue(agentId, sid, "第三条");
+
+    const { dispatchQueuedItem, setQueueDispatcher } = await import("../src/queue-dispatch.ts");
+    setQueueDispatcher(async () => "failed", undefined);  // 失败杆：dispatch 必败
+    const result = await dispatchQueuedItem({ agentId, sessionId: sid, itemId: second.id });
+    assert.equal(result.ok, true);
+    assert.equal(result.sent, false, "下发失败（stub 必败）");
+
+    const items = await queueOf(agentId, sid);
+    assert.equal(items.length, 3, "失败后三条都在（不静默消失）");
+    assert.deepEqual(items.map((entry) => entry.id), [first.id, second.id, third.id],
+      "失败的回到**原位置**（第 2 位）—— 不是队首（那是 shift 路径的语义）也不是队尾");
+    setQueueDispatcher(undefined, undefined);  // 还原注入（测试隔离）
+  } finally {
+    const { rmSync } = await import("node:fs");
+    rmSync(home, { recursive: true, force: true });
+  }
+});
