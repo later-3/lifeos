@@ -46,8 +46,43 @@ test("消息边界：assistant message_start/end 带段键，非 assistant 不�
     toStreamEvent({ type: "message_end", message: { role: "assistant", timestamp: 1000 } }),
     { type: "message_end", segment: "msg-1000" },
   );
-  assert.equal(toStreamEvent({ type: "message_start", message: { role: "user", timestamp: 1001 } }), undefined);
+  /*
+   * Task 0030 契约变更：user 的 message_start 不再丢弃，映射成 `user_message`（回执/排队下发
+   * 的 user 消息要能实时画到接收方）。旧断言是「user → undefined」，已按新契约改写；
+   * 其余非 assistant role（toolResult）照旧 undefined。
+   */
+  assert.deepEqual(
+    toStreamEvent({ type: "message_start", message: { role: "user", timestamp: 1001, content: "回执文本" } }, { kind: "agent", agentId: "coder", name: "Coder", via: "lifeos_send" }),
+    { type: "user_message", text: "回执文本", speaker: { kind: "agent", agentId: "coder", name: "Coder", via: "lifeos_send" } },
+  );
+  assert.equal(toStreamEvent({ type: "message_end", message: { role: "user", timestamp: 1001 } }), undefined);
   assert.equal(toStreamEvent({ type: "message_end", message: { role: "toolResult", timestamp: 1002 } }), undefined);
+});
+
+/*
+ * Task 0030 · T1 系列：user_message 映射的边界。
+ * 活性：把 `toStreamEvent` 里 user 分支改回 `return undefined`，本组用例必红。
+ */
+test("T1 user message_start → user_message（string content 直取，缺 speaker 回落 user）", () => {
+  assert.deepEqual(
+    toStreamEvent({ type: "message_start", message: { role: "user", content: "执行完成，已提交" } }),
+    { type: "user_message", text: "执行完成，已提交", speaker: { kind: "user" } },
+  );
+});
+
+test("T1b 块数组 content 只拼 text 块（图片不进事件，轮末 loadMessages 会带上）", () => {
+  const message = { role: "user", content: [{ type: "text", text: "第一段" }, { type: "image", data: "…", mimeType: "image/png" }, { type: "text", text: "第二段" }] };
+  assert.deepEqual(
+    toStreamEvent({ type: "message_start", message }, { kind: "user" }),
+    { type: "user_message", text: "第一段第二段", speaker: { kind: "user" } },
+  );
+});
+
+test("T1c 非 user/assistant 的 message_start、无 message、非对象，照旧 undefined", () => {
+  assert.equal(toStreamEvent({ type: "message_start", message: { role: "toolResult" } }), undefined);
+  assert.equal(toStreamEvent({ type: "message_start", message: {} }), undefined);
+  assert.equal(toStreamEvent({ type: "message_start" }), undefined);
+  assert.equal(toStreamEvent("不是对象"), undefined);
 });
 
 test("message_update 的内容事件带段键；同一段内 contentIndex 不跨段", () => {

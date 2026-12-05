@@ -2,12 +2,14 @@
  * Pi 会话事件 → 我们 SSE 的"流事件"（纯映射，供 agent-host 发布、单测断言）。
  *
  * 为什么要单独一层：Pi 的 `AgentSessionEvent` 有 30+ 种（生命周期、重试、压缩、队列……），
- * 会话区真正要"实时画出来"的只有四件事：思考增量、文本增量、工具调用、工具结果。
+ * 会话区真正要"实时画出来"的只有五件事：**用户消息的落盘**（Task 0030：回执/排队下发的那条 user
+ * 消息到达时，接收方标签页要有事件可画）、思考增量、文本增量、工具调用、工具结果。
  * 未知类型一律忽略——不报错、不猜、不造事件。
  *
  * 事实源仍然是会话 JSONL：run 结束后前端会 `loadMessages` 全量刷新，
  * 这里的流事件只负责"跑的时候看得见"，允许有截断（见 MAX_RESULT_CHARS）。
  */
+import type { TurnOrigin } from "./turn-origin.ts";
 
 /** 工具结果预览上限：SSE 是长连接，一次工具结果可能几 MB（read 大文件），只推前 8KB 给界面。 */
 export const MAX_RESULT_CHARS = 8000;
@@ -16,6 +18,18 @@ export type StreamEvent =
   // 一条 assistant message 的开始/结束：contentIndex 只在本段内有效，绝不跨段共用槽位。
   | { type: "message_start"; segment: string }
   | { type: "message_end"; segment: string }
+  /**
+   * 一条 user 消息落盘（Task 0030）：Pi 对 user 消息同样发 `message_start`
+   * （pi-coding-agent `core/agent-session.js:790`），此前被丢弃 → 接收方标签页对
+   * 回执/排队下发的 user 消息既无乐观插入也无重拉，整轮看不到（01-background §缺陷链）。
+   *
+   * `speaker` 必填：调用方是 `runTurn`，它手里就有本轮已落盘的 `lifeos_turn_origin`
+   * （appendTurnOrigin 在 prompt 之前，事件时序上必然已就位）——没有"不知道谁发的"路径。
+   *
+   * 前端把它当**插入**处理，不进流状态机（它不是 assistant 段，frontend/code.md 2.7 的边界）；
+   * 投递分级 = 细节级（只有正在看这条会话的连接需要文本；不看的人由 row 补丁与轮末重拉覆盖）。
+   */
+  | { type: "user_message"; text: string; speaker: TurnOrigin }
   | { type: "thinking"; index: number; text: string; segment?: string }
   | { type: "thinking_end"; index: number; segment?: string }
   | { type: "delta"; index: number; text: string; segment?: string }
@@ -155,12 +169,38 @@ function segmentOf(message: PiMessage | undefined): string | undefined {
   return typeof message?.timestamp === "number" ? `msg-${message.timestamp}` : undefined;
 }
 
+/**
+ * user 消息取文本（与 `agent-host.ts` 的 `textOf` 同语义：string 直取、块数组拼 text 块）。
+ * 为什么单独立成函数：映射层不 import agent-host（循环依赖方向），两边各一小段、单测锁住同义。
+ */
+function userMessageTextOf(message: unknown): string {
+  const content = (message as { content?: unknown } | undefined)?.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((block): block is { type: string; text: string } => {
+      const part = block as { type?: unknown; text?: unknown } | null;
+      return part !== null && part.type === "text" && typeof part.text === "string";
+    })
+    .map((block) => block.text)
+    .join("");
+}
+
 /** 映射一条 Pi 事件；不关心的事件返回 undefined（调用方直接跳过）。 */
-export function toStreamEvent(event: unknown): StreamEvent | undefined {
+export function toStreamEvent(event: unknown, speaker?: TurnOrigin): StreamEvent | undefined {
   if (typeof event !== "object" || event === null) return undefined;
   const input = event as PiEvent;
 
   if (input.type === "message_start") {
+    if (input.message?.role === "user") {
+      /*
+       * user 消息落盘（Task 0030）：文本提取与 `messagesOf()` 的 user 分支同语义
+       * （string 直取；块数组只拼 text 块，图片不进事件——轮末 loadMessages 会带上）。
+       * 不截断：queue_changed 的 items 本就整条带 text（PendingMessage 直接渲染），
+       * 全文本单事件是既有形态；过载保护由 bounded-sink 兑底。
+       */
+      return { type: "user_message", text: userMessageTextOf(input.message), speaker: speaker ?? { kind: "user" } };
+    }
     if (input.message?.role !== "assistant") return undefined;
     return { type: "message_start", segment: segmentOf(input.message) ?? "assistant" };
   }

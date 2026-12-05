@@ -2841,7 +2841,12 @@ try {
       const kids = (el) => {
         const h = header(el);
         if (h === null || h === undefined) return null;
-        return [...h.children].map((c) => (c.textContent ?? "").trim());
+        /*
+         * Task 0030：assistant 头部多了「第 N 轮」序号 span（头像→名字→序号→时间）。
+         * 本组断言的本意是“头像/名字/时间的顺序与分侧无关”，序号不是它管的对象 ——
+         * 过滤后再取形状，否则这条断言会把新成员误判成顺序破坏。
+         */
+        return [...h.children].filter((c) => c.getAttribute("data-testid") !== "message-turn").map((c) => (c.textContent ?? "").trim());
       };
       return {
         userAlign: user === null ? null : getComputedStyle(user).alignItems,
@@ -3319,6 +3324,245 @@ check("门禁自检：所有检查项都在（防静默删除）", missing.lengt
   await page.unroute(/\/api\/agents\/[^/]+\/sessions\/[^/]+\/messages$/);
   await page.unroute(/\/api\/agents\/[^/]+\/sessions\/[^/]+$/);
   await page.unroute(/\/api\/agents\/[^/]+\/projects\/[^/]+\/sessions$/);
+}
+
+// ─── Task 0030：轮次序号（route mock，不建真会话、零持久副作用）───
+{
+  const TURN_SID = "fixture-0030-7000-8000-000000000030";
+  const TURN_LONG_SID = "fixture-0030-7000-8000-000000000031";
+  const agentId = new URL(page.url()).searchParams.get("agent") ?? "lifeosagent";
+  const rowOf = (sid, name) => ({
+    sessionId: sid,
+    title: { raw: name, display: name },
+    project: { id: "workspace", name: "workspace" },
+    task: null, peer: null,
+    counts: { user: 2, assistant: 2, toolResult: 0, system: 0, total: 4 },
+    time: { createdAt: "2026-12-05T08:00:00.000Z", firstMessageAt: "2026-12-05T08:00:00.000Z",
+      lastMessageAt: "2026-12-05T08:05:00.000Z", lastActivityAt: "2026-12-05T08:05:00.000Z", fileModifiedAt: "2026-12-05T08:05:00.000Z" },
+    activity: { state: "idle" },
+    isDefault: false,
+  });
+  // 两轮：assistant 行应分别标「第 1 轮」「第 2 轮」
+  const detail = {
+    sessionId: TURN_SID,
+    messages: [
+      { role: "user", text: "第一问", blocks: [{ type: "text", text: "第一问" }], id: "fx30-u1" },
+      { role: "assistant", text: "第一答", blocks: [{ type: "text", text: "第一答" }], id: "fx30-a1" },
+      { role: "user", text: "第二问", blocks: [{ type: "text", text: "第二问" }], id: "fx30-u2" },
+      { role: "assistant", text: "第二答", blocks: [{ type: "text", text: "第二答" }], id: "fx30-a2" },
+    ],
+    meta: { thinkingLevel: "off", running: false, context: null },
+  };
+  // 长会话夹具：hasOlder=true 且 rail 没有刻度 → 序号未就绪，不渲染（frontend 2.32）
+  const longDetail = {
+    sessionId: TURN_LONG_SID,
+    messages: [
+      { role: "user", text: "旧窗口问", blocks: [{ type: "text", text: "旧窗口问" }], id: "fx31-u1" },
+      { role: "assistant", text: "旧窗口答", blocks: [{ type: "text", text: "旧窗口答" }], id: "fx31-a1" },
+    ],
+    meta: { thinkingLevel: "off", running: false, context: null },
+    total: 400,
+    tailStart: 398,
+    hasOlder: true,
+  };
+  await page.route(/\/api\/agents\/[^/]+\/groups$/, async (route) => {
+    const res = await route.fetch();
+    const body = await res.json().catch(() => ({ items: [] }));
+    const groups = Array.isArray(body.items) ? body.items : [];
+    for (const group of groups) {
+      const items = group.sessions ?? [];
+      if (!items.some((item) => item.sessionId === TURN_SID)) {
+        items.push(rowOf(TURN_SID, "序号夹具会话"));
+        items.push(rowOf(TURN_LONG_SID, "序号长会话夹具"));
+      }
+      group.sessions = items;
+    }
+    await route.fulfill({ response: res, body: JSON.stringify({ ...body, items: groups }) });
+  });
+  await page.route(/\/api\/agents\/[^/]+\/projects\/[^/]+\/sessions$/, async (route) => {
+    try {
+      const res = await route.fetch();
+      const body = await res.json();
+      const items = body.items ?? [];
+      if (!items.some((item) => item.sessionId === TURN_SID)) {
+        items.push(rowOf(TURN_SID, "序号夹具会话"));
+        items.push(rowOf(TURN_LONG_SID, "序号长会话夹具"));
+      }
+      await route.fulfill({ response: res, body: JSON.stringify({ ...body, items }) });
+    } catch { /* 已被处理的请求：夹具无所谓谁答的 */ }
+  });
+  await page.route(/\/api\/agents\/[^/]+\/sessions\/[^/]+$/, (route) => {
+    const sid = new URL(route.request().url()).pathname.split("/").pop();
+    if (sid === TURN_SID) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(detail) });
+    if (sid === TURN_LONG_SID) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(longDetail) });
+    return route.fallback();
+  });
+  // rail：短会话给全量刻度（2 条 user）；长会话给空（rail 未就绪的形态）
+  await page.route(/\/api\/agents\/[^/]+\/sessions\/[^/]+\/rail$/, (route) => {
+    const sid = new URL(route.request().url()).pathname.split("/").slice(-2)[0];
+    const items = sid === TURN_SID
+      ? [
+        { id: "fx30-u1", role: "user", chars: 3, preview: "第一问" },
+        { id: "fx30-a1", role: "assistant", chars: 3, preview: "第一答" },
+        { id: "fx30-u2", role: "user", chars: 3, preview: "第二问" },
+        { id: "fx30-a2", role: "assistant", chars: 3, preview: "第二答" },
+      ]
+      : [];
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items }) });
+  });
+
+  // ── T5/T5b：两轮会话，assistant 宿主行标「第 N 轮」 ──
+  await page.goto(`${APP_URL}/?agent=${agentId}&project=workspace&session=${TURN_SID}`, { waitUntil: "networkidle" });
+  await page.waitForSelector('[data-testid="message-header"]', { timeout: 15000 }).catch(() => undefined);
+  await page.waitForTimeout(300);
+  const turnProbe = await page.evaluate(() => {
+    const nodes = [...document.querySelectorAll('[data-testid="message-turn"]')];
+    return {
+      count: nodes.length,
+      labels: nodes.map((node) => (node.textContent ?? "").replace(/\s+/g, " ").trim()),
+      turns: nodes.map((node) => node.getAttribute("data-turn")),
+      boxes: nodes.map((node) => {
+        const rect = node.getBoundingClientRect();
+        return { w: Math.round(rect.width), h: Math.round(rect.height), mounted: node.offsetParent !== null };
+      }),
+      userTurnCount: document.querySelectorAll('[data-testid="message"][data-role="user"] [data-testid="message-turn"]').length,
+      headers: [...document.querySelectorAll('[data-testid="message-header"]')].map((node) => (node.textContent ?? "").replace(/\s+/g, " ").trim()),
+    };
+  });
+  // 命中数即证据（testing 2.15：0 个 = 没测）：夹具 2 轮 → 恰好 2 个序号
+  check("序号：两轮会话的 assistant 宿主行各有一个序号（命中 2）", turnProbe.count === 2,
+    `count=${turnProbe.count} labels=${JSON.stringify(turnProbe.labels)}`);
+  check("序号：文案与序号值正确（第 1 轮 / 第 2 轮）",
+    turnProbe.labels.join("|") === "第 1 轮|第 2 轮" && turnProbe.turns.join("|") === "1|2",
+    `labels=${JSON.stringify(turnProbe.labels)} turns=${JSON.stringify(turnProbe.turns)}`);
+  check("序号：有布局盒且已挂载（几何断言，非 0×0 假元素）",
+    turnProbe.boxes.every((box) => box.mounted && box.w > 0 && box.h >= 10),
+    `boxes=${JSON.stringify(turnProbe.boxes)}`);
+  check("序号：user 行不显示序号（序号只标在 assistant 宿主行）",
+    turnProbe.userTurnCount === 0 && turnProbe.count === 2,
+    `userTurnCount=${turnProbe.userTurnCount} count=${turnProbe.count}`);
+
+  // ── T5c：长会话（hasOlder=true）+ rail 空 → 未就绪不写结论 ──
+  await page.goto(`${APP_URL}/?agent=${agentId}&project=workspace&session=${TURN_LONG_SID}`, { waitUntil: "networkidle" });
+  await page.waitForSelector('[data-testid="message-header"]', { timeout: 15000 }).catch(() => undefined);
+  await page.waitForTimeout(300);
+  const longProbe = await page.evaluate(() => document.querySelectorAll('[data-testid="message-turn"]').length);
+  check("序号：长会话 rail 未就绪时不渲染序号（不先画错数再改口）", longProbe === 0, `count=${longProbe}`);
+
+  await page.unroute(/\/api\/agents\/[^/]+\/sessions\/[^/]+\/rail$/);
+  await page.unroute(/\/api\/agents\/[^/]+\/sessions\/[^/]+$/);
+  await page.unroute(/\/api\/agents\/[^/]+\/projects\/[^/]+\/sessions$/);
+  await page.unroute(/\/api\/agents\/[^/]+\/groups$/);
+}
+
+// ─── Task 0030 · 事一：回执帧到达即插入（WS 帧打桩，不建真会话、不调模型）───
+{
+  const RX_SID = "fixture-0030-7000-8000-000000000032";
+  const rxAgent = new URL(page.url()).searchParams.get("agent") ?? "lifeosagent";
+  const rxRow = {
+    sessionId: RX_SID,
+    title: { raw: "回执夹具会话", display: "回执夹具会话" },
+    project: { id: "workspace", name: "workspace" },
+    task: null, peer: null,
+    counts: { user: 1, assistant: 1, toolResult: 0, system: 0, total: 2 },
+    time: { createdAt: "2026-12-05T08:00:00.000Z", firstMessageAt: "2026-12-05T08:00:00.000Z",
+      lastMessageAt: "2026-12-05T08:01:00.000Z", lastActivityAt: "2026-12-05T08:01:00.000Z", fileModifiedAt: "2026-12-05T08:01:00.000Z" },
+    activity: { state: "idle" },
+    isDefault: false,
+  };
+  const rxDetail = {
+    sessionId: RX_SID,
+    messages: [
+      { role: "user", text: "帮我看看 0028", blocks: [{ type: "text", text: "帮我看看 0028" }], id: "fx32-u1" },
+      { role: "assistant", text: "已派发", blocks: [{ type: "text", text: "已派发" }], id: "fx32-a1" },
+    ],
+    meta: { thinkingLevel: "off", running: false, context: null },
+  };
+  await page.route(/\/api\/agents\/[^/]+\/groups$/, async (route) => {
+    const res = await route.fetch();
+    const body = await res.json().catch(() => ({ items: [] }));
+    const groups = Array.isArray(body.items) ? body.items : [];
+    for (const group of groups) {
+      const items = group.sessions ?? [];
+      if (!items.some((item) => item.sessionId === RX_SID)) items.push(rxRow);
+      group.sessions = items;
+    }
+    await route.fulfill({ response: res, body: JSON.stringify({ ...body, items: groups }) });
+  });
+  await page.route(/\/api\/agents\/[^/]+\/projects\/[^/]+\/sessions$/, async (route) => {
+    try {
+      const res = await route.fetch();
+      const body = await res.json();
+      const items = body.items ?? [];
+      if (!items.some((item) => item.sessionId === RX_SID)) items.push(rxRow);
+      await route.fulfill({ response: res, body: JSON.stringify({ ...body, items }) });
+    } catch { /* 已被处理的请求 */ }
+  });
+  await page.route(/\/api\/agents\/[^/]+\/sessions\/[^/]+$/, (route) => {
+    const sid = new URL(route.request().url()).pathname.split("/").pop();
+    if (sid === RX_SID) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(rxDetail) });
+    return route.fallback();
+  });
+  await page.route(/\/api\/agents\/[^/]+\/sessions\/[^/]+\/rail$/, (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [] }) }));
+
+  /*
+   * WS 全打桩：快照 + 事件都由测试按序推进 —— 模拟「调度者会话空闲，执行者
+   * lifeos_send(kind:"back") 直投」的事件序列：turn(running) → user_message → assistant 流。
+   * 基线语义与真实通道一致：快照 seq=1，事件从 2 起（routeEvent 丢 seq<=基线）。
+   */
+  let eventSocket = null;
+  let nextSeq = 2;
+  const push = (type, data) => {
+    if (eventSocket === null) return false;
+    eventSocket.send(JSON.stringify({ t: type, seq: nextSeq, d: { ...data, type, sessionId: RX_SID, agentId: rxAgent, seq: nextSeq } }));
+    nextSeq += 1;
+    return true;
+  };
+  await page.routeWebSocket("**/api/events", (ws) => {
+    eventSocket = ws;
+    ws.onMessage(() => undefined);
+    ws.send(JSON.stringify({ t: "snapshot", seq: 1, d: { connectionId: "fixture-0030-rx", seq: 1, running: [], unread: [] } }));
+  });
+
+  await page.goto(`${APP_URL}/?agent=${rxAgent}&project=workspace&session=${RX_SID}`, { waitUntil: "networkidle" });
+  await page.waitForSelector('[data-testid="message-header"]', { timeout: 15000 }).catch(() => undefined);
+  await page.waitForTimeout(400);
+  const before = await page.evaluate(() => document.querySelectorAll('[data-testid="message"]').length);
+  check("回执：夹具初始内容已渲染（2 条消息）", before === 2, `count=${before}`);
+
+  // 回执到达的三帧（与后端 runTurn 直投的发布顺序一致）
+  const pushed = push("turn", { turnId: "fx-turn-2", state: "running" })
+    && push("user_message", { text: "回执：0030 完成，两个 commit 已提交", speaker: { kind: "agent", agentId: "coder", name: "Coder", via: "lifeos_send" } })
+    && push("message_start", { segment: "msg-9000" })
+    && push("delta", { index: 0, text: "收到回执，我来收尾。" });
+  check("回执：帧已推入通道", pushed && nextSeq === 6, `pushed=${pushed} seq=${nextSeq}`);
+  await page.waitForTimeout(500);
+
+  const after = await page.evaluate(() => {
+    const messages = [...document.querySelectorAll('[data-testid="message"]')];
+    return {
+      count: messages.length,
+      roles: messages.map((node) => node.getAttribute("data-role")),
+      lastUserText: messages.filter((node) => node.getAttribute("data-role") === "user").pop()?.textContent ?? "",
+      speakerNamed: messages.some((node) => (node.textContent ?? "").includes("Coder")),
+      tailStreamingAssistant: (() => {
+        const last = messages[messages.length - 1];
+        return last !== undefined && last.getAttribute("data-role") === "assistant";
+      })(),
+    };
+  });
+  check("回执：当轮内即出现（不等轮末），共 4 条（2 初始 + 回执 + 回复占位）", after.count === 4, `count=${after.count} roles=${JSON.stringify(after.roles)}`);
+  check("回执：回执文本上屏", after.lastUserText.includes("0030 完成"), after.lastUserText.slice(0, 40));
+  check("回执：说话人显示发起方（Coder）", after.speakerNamed, "");
+  check("回执：顺序正确（回执在回复占位之前）", after.roles.join(",") === "user,assistant,user,assistant", JSON.stringify(after.roles));
+  check("回执：随后 assistant 流式占位在末尾", after.tailStreamingAssistant, "");
+
+  // 本 playwright-core 版本没有 page.unrouteWebSocket；本块之后不再用 page 导航，桩留着无害。
+  await page.unroute(/\/api\/agents\/[^/]+\/sessions\/[^/]+\/rail$/);
+  await page.unroute(/\/api\/agents\/[^/]+\/sessions\/[^/]+$/);
+  await page.unroute(/\/api\/agents\/[^/]+\/projects\/[^/]+\/sessions$/);
+  await page.unroute(/\/api\/agents\/[^/]+\/groups$/);
 }
 
 // ComposerButton solid 钮的可见性不变量（0018 用户：低饱和主色下 accent-solid 与底同色，

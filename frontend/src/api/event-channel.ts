@@ -222,6 +222,11 @@ export const CHANNEL_EVENT_NAMES = [
   "tool_call", "tool_start", "tool_update", "tool_result", "retrying", "retry_end",
   "review_open",
   /**
+   * 一条 user 消息落盘（Task 0030）：回执/排队下发的那条消息要能实时画到接收方。
+   * 与其它事件同一条纪律 —— 漏在这张表里，SSE 兼容路径上收不到，而 WS 正常。
+   */
+  "user_message",
+  /**
    * 上下文压缩（Task 0041 · P2）。
    *
    * 必须列在这里：SSE 兼容路径靠这张清单 `addEventListener`，**漏一个事件名 =

@@ -161,7 +161,7 @@ function formatClock(at: number): string {
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
-export function MessageView({ role, blocks, busy, error, failure, align = "end", onRetry, at, historical, retriedTimes, fixHintText, onOpenPeer, avatar, authorName, process, messageId, loadThinking, loadToolPayload, blockOrigins, annotationsOfBlock, annotationActions, responseBar, markBar, draftRequest = null, onDraftHandled }: {  role: "user" | "assistant"; blocks: Block[]; busy: boolean; error?: string; failure?: FailureKind;
+export function MessageView({ role, blocks, busy, error, failure, align = "end", onRetry, at, historical, retriedTimes, fixHintText, onOpenPeer, avatar, authorName, turnNumber, process, messageId, loadThinking, loadToolPayload, blockOrigins, annotationsOfBlock, annotationActions, responseBar, markBar, draftRequest = null, onDraftHandled }: {  role: "user" | "assistant"; blocks: Block[]; busy: boolean; error?: string; failure?: FailureKind;
   /** 消息时间（毫秒）：失败块据此显示时刻（历史失败不该被当成当前状态） */
   at?: number;
   /** 聊天区用户消息靠右（end）；历史时间线里靠左（start），避免与头像/时间脱开 */
@@ -188,6 +188,14 @@ export function MessageView({ role, blocks, busy, error, failure, align = "end",
   avatar?: ReactNode;
   /** 说话人名字（社交媒体式：头像旁要能看出是谁） */
   authorName?: string;
+  /**
+   * 轮次序号（Task 0030）：这一轮是全量会话里的第几轮。
+   *
+   * 只在 `role === "assistant"` 时渲染（助手回复的宿主行标注「第 N 轮」，用户确认的方案一）。
+   * 流式占位不传（frontend/code.md 2.32：位置是结论，数字未就绪不写）。
+   * 计算与翻页偏移在 `api/turn-numbering.ts`（纯函数）。
+   */
+  turnNumber?: number;
   /**
    * 过程折叠（2026-11-02）：把中间的工具/思考收成一行统计，最终正文留在外面。
    * 只在**该轮有过程**（≥1 工具或 ≥1 思考）且**已完成**时由调用方传入。
@@ -267,6 +275,14 @@ export function MessageView({ role, blocks, busy, error, failure, align = "end",
       className={`flex min-w-0 select-none items-center gap-1.5 text-micro text-ink-500 ${headerRight ? "justify-end" : ""}`}>
       {avatar}
       {authorName !== undefined && <span className="min-w-0 truncate font-medium text-ink-700">{authorName}</span>}
+      {turnNumber !== undefined && role === "assistant" && (
+        // 轮次序号（Task 0030，用户确认的方案一）：名字后、时间前；样式与时间同档
+        //（行内已是 text-micro 的 11px，字号继承该行——brief 写的 text-meta 比行内既有档位大一档，
+        //同排混排会突兀；"同排小字 + ink-500 + 不新增色相"的意图不变）
+        <span className="shrink-0 tabular-nums text-ink-500" data-testid="message-turn" data-turn={turnNumber}>
+          第 {turnNumber} 轮
+        </span>
+      )}
       {at !== undefined && <span className="shrink-0 tabular-nums text-ink-500">{formatClock(at)}</span>}
     </div>
   ) : null;
