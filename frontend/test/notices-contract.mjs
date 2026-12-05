@@ -60,10 +60,16 @@ function check(name, ok, detail = "") {
 
 async function preflight() {
   const agents = await (await fetch(`${API_URL}/api/agents`)).json();
-  const agentId = agents.items?.[0]?.id;
+  // 不依赖"第一个 Agent 恰好有会话"（mobile-contract 的 target 同款）：
+  // 开发实例家目录里第一个 agent 可能还没有落盘会话。
+  let agentId;
+  let sessionId;
+  for (const item of agents.items ?? []) {
+    const sessions = await (await fetch(`${API_URL}/api/agents/${item.id}/sessions`)).json();
+    const found = sessions.items?.[0]?.sessionId;
+    if (found !== undefined) { agentId = item.id; sessionId = found; break; }
+  }
   if (agentId === undefined) throw new Error("前置失败：没有 Agent");
-  const sessions = await (await fetch(`${API_URL}/api/agents/${agentId}/sessions`)).json();
-  const sessionId = sessions.items?.[0]?.sessionId;
   if (sessionId === undefined) throw new Error("前置失败：没有已落盘的会话（点「查看」需要一个能跳的目标）");
   return { agentId, sessionId };
 }

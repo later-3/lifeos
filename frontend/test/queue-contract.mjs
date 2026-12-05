@@ -61,13 +61,19 @@ function check(name, ok, detail = "") {
 /** 前置：接口活着。返回第一个 Agent 与它的一条**已落盘**会话。 */
 async function preflight() {
   const agents = await (await fetch(`${API_URL}/api/agents`)).json();
-  const agentId = agents.items?.[0]?.id;
+  // 不依赖"第一个 Agent 恰好有会话"（mobile-contract 的 target 同款）：
+  // 开发实例家目录里第一个 agent 可能还没有落盘会话（rooms 的 root 只在首轮才写盘）。
+  let agentId;
+  let sessionId;
+  for (const item of agents.items ?? []) {
+    const sessions = await (await fetch(`${API_URL}/api/agents/${item.id}/sessions`)).json();
+    const found = sessions.items?.[0]?.sessionId;
+    if (found !== undefined) { agentId = item.id; sessionId = found; break; }
+  }
   if (agentId === undefined) throw new Error("前置失败：没有 Agent（后端没起来或家目录不对）");
-  const sessions = await (await fetch(`${API_URL}/api/agents/${agentId}/sessions`)).json();
   // **必须用已落盘的会话**：新 POST 出来的会话还没有文件，列表里看不到它，
   // 界面会回落到"上次那个会话"，于是队列一条也看不见（实测踩过）。
-  const sessionId = sessions.items?.[0]?.sessionId;
-  if (sessionId === undefined) throw new Error("前置失败：该 Agent 没有任何会话");
+  if (sessionId === undefined) throw new Error("前置失败：没有任何 Agent 有已落盘的会话");
   return { agentId, sessionId };
 }
 
