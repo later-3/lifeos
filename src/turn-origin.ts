@@ -48,6 +48,19 @@ export type TurnOrigin =
     initiatorSessionId?: string;
     callId?: string;
     /**
+     * 这条 origin 记的是**回执到达**（`lifeos_send({kind:"back"})` 投进来的那一轮），
+     * 不是新的派活指令（Task 0057）。
+     *
+     * 为什么需要它：`receiptRouteOf` 按"最后一条 agent origin"找回执地址，
+     * 而 back 回执也会在目标会话落一条 agent origin（地址对称）。多跳编排里
+     * （arch→coder 派活、coder→reviewer 子派活、reviewer back 给 coder），
+     * coder 会话里最后一条 agent origin 是 reviewer 的**回执**——不标记的话
+     * coder 再 back 会把总工作投给子 Agent（reviewer probe-receipt-route.mjs 实锤）。
+     * 语义：回执是路过会话的消息，不是派活；地址永远回**最近一次派活**的发起方。
+     * 老数据没有这个字段：解析时不出现在对象上，读侧不猜（老回执轮按旧语义处理）。
+     */
+    receipt?: true;
+    /**
      * 执行者的任务归属（Task 0052）：back 回执发出时，执行者自己会话里
      * active_scope 的 taskId 随消息走。派活方的 `speakerSection` 用它显示
      * 「回执自 task NNNN」——不另设登记表，与地址同一钩子。
@@ -68,6 +81,7 @@ export type StoredOrigin = {
   initiatorSessionId?: unknown;
   initiatorTaskId?: unknown;
   callId?: unknown;
+  receipt?: unknown;
   at?: unknown;
 };
 
@@ -88,6 +102,8 @@ export function parseOrigin(data: StoredOrigin | undefined): TurnOrigin | undefi
     ...(typeof data.initiatorTaskId === "string" && data.initiatorTaskId.trim() !== ""
       ? { initiatorTaskId: data.initiatorTaskId.trim() } : {}),
     ...(typeof data.callId === "string" && data.callId.trim() !== "" ? { callId: data.callId.trim() } : {}),
+    // 只有显式 true 才带（老数据没有这个字段 → 对象上不出现 → 读侧不猜，Task 0057）
+    ...(data.receipt === true ? { receipt: true as const } : {}),
   };
 }
 
