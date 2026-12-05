@@ -79,6 +79,7 @@ import { activeFailureIndexOf } from "./api/failure-historical";
 import type { TurnStep } from "./api/working";
 import { applyStreamEvent, blocksOfStream, createStreamState, finalTextOfStream, seedStreamState, textOfBlocks, type Phase, type StreamEvent } from "./api/stream-blocks";
 import { applyUserMessageEvent, type SelfSent } from "./api/user-message";
+import { turnNumbersOf } from "./api/turn-numbering";
 import { originsOf, type ThinkingOrigin } from "./api/thinking-origin";
 import { fetchJsonWithTimeout, failureLogOf, failureTextOf, withTimeout, type LoadFailure, type LoadResult } from "./api/fetch-timeout";
 import { createEventChannel } from "./api/event-channel";
@@ -5498,6 +5499,25 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 // 实测本会话每轮 assistant 消息数中位 6、最多 198：按消息折会碎成上百块，必须按轮分。
                 const spans = groupIntoSpans(messages);
                 /*
+                 * 轮次序号（Task 0030）：每条消息在全量会话里是第几轮。
+                 *
+                 * 偏移（窗口外的 user 数）由 rail 的全量刻度算出：rail 与会话详情是同一个
+                 * `displayMessagesOf` 投影（api 2.7），它的 user 刻度数 − 已加载数组里
+                 * 带 rail id 的 user 数 = 窗口外 user 数。数"带 id"是因为流式新增的 user
+                 * （乐观插入/回执插入）还没有 id，它由窗口内计数数到，恰好不重不漏。
+                 *
+                 * 何时可算：短会话（无更早页）窗口 = 全量，偏移恒 0；长会话等 rail 到达。
+                 * 两者都不满足时不渲染序号（frontend 2.32：未就绪不写结论，不先画一个错数再改口）。
+                 */
+                const turnNumbers = (() => {
+                  const railReady = !hasOlderMessages || railTicks.length > 0;
+                  if (!railReady || messages.length === 0) return undefined;
+                  const railUserTotal = railTicks.reduce((count, tick) => count + (tick.role === "user" ? 1 : 0), 0);
+                  const railIds = new Set(railTicks.map((tick) => tick.id));
+                  const loadedIdUsers = messages.reduce((count, message) => count + (message.role === "user" && message.id !== undefined && railIds.has(message.id) ? 1 : 0), 0);
+                  return turnNumbersOf(messages, Math.max(0, railUserTotal - loadedIdUsers));
+                })();
+                /*
                  * 每条消息属于哪一**行**（= 轮的起点消息下标）。
                  *
                  * 为什么必须是 O(n)：旧写法对每条消息遍历全部 `spans`，是 O(n²) ——
@@ -5829,6 +5849,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                       })()
                     : undefined;
 
+                  // 轮次序号（Task 0030）：完成态的 assistant 才传（流式占位不写结论，规范 2.32）
                   return (
                     <MessageView key={message.id ?? index} role={message.role} blocks={renderBlocks} messageId={message.id} busy={message.streaming === true}
                       {...(renderOrigins !== undefined ? { blockOrigins: renderOrigins } : {})}
@@ -5843,6 +5864,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                       onOpenPeer={openPeerPanel}
                       {...(avatarNode !== undefined ? { avatar: avatarNode } : {})}
                       {...(authorName !== undefined ? { authorName } : {})}
+                      {...(turnNumbers !== undefined && message.role === "assistant" && message.streaming !== true ? { turnNumber: turnNumbers[index] } : {})}
                       {...(process !== undefined ? { process } : {})}
                       {...(message.at !== undefined ? { at: message.at } : {})}
                       {...(message.error !== undefined ? { error: message.error } : {})}
