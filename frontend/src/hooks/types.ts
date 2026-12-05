@@ -8,6 +8,7 @@
  * 这里只放**形状**，不放行为；`SessionRow` 直接复用后端的唯一形状（见下面那行 type 导入）。
  */
 import type { SessionRow as SessionRowData } from "../../../src/session-rows.ts";
+import type { RoomRow as RoomRowData } from "../../../src/room-rows.ts";
 import type { AgentAvatarSpec } from "../views/agent-avatar";
 import type { UserProfile } from "../views/user-avatar";
 
@@ -15,4 +16,7 @@ export type Agent = { id: string; name: string; description?: string; avatar?: A
 export type { UserProfile };
 export type Project = { id: string; name: string; isDefault: boolean; path?: string };
 export type SessionItem = SessionRowData;
-export type Group = { project: Project; sessions: SessionItem[] };
+/** 房间行（Task 0001 · 拍板 D1）：直接复用后端唯一形状（与 SessionItem 同一手）。 */
+export type RoomItem = RoomRowData;
+/** rooms 可选：localStorage 缓存里的旧分组没有这个字段，读侧 `?? []` 兑底。 */
+export type Group = { project: Project; sessions: SessionItem[]; rooms?: RoomItem[] };
