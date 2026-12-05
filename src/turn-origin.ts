@@ -60,6 +60,13 @@ export type TurnOrigin =
      * 老数据没有这个字段：解析时不出现在对象上，读侧不猜（老回执轮按旧语义处理）。
      */
     receipt?: true;
+    /**
+     * 执行者的任务归属（Task 0052）：back 回执发出时，执行者自己会话里
+     * active_scope 的 taskId 随消息走。派活方的 `speakerSection` 用它显示
+     * 「回执自 task NNNN」——不另设登记表，与地址同一钩子。
+     * 缺省 = 老回执 / 执行者没有指针：显示侧不猜，直接不显示。
+     */
+    initiatorTaskId?: string;
   };
 
 export const USER_ORIGIN: TurnOrigin = { kind: "user" };
@@ -72,6 +79,7 @@ export type StoredOrigin = {
   via?: unknown;
   turnId?: unknown;
   initiatorSessionId?: unknown;
+  initiatorTaskId?: unknown;
   callId?: unknown;
   receipt?: unknown;
   at?: unknown;
@@ -91,6 +99,8 @@ export function parseOrigin(data: StoredOrigin | undefined): TurnOrigin | undefi
     ...(typeof data.via === "string" && data.via.trim() !== "" ? { via: data.via.trim() } : {}),
     ...(typeof data.initiatorSessionId === "string" && data.initiatorSessionId.trim() !== ""
       ? { initiatorSessionId: data.initiatorSessionId.trim() } : {}),
+    ...(typeof data.initiatorTaskId === "string" && data.initiatorTaskId.trim() !== ""
+      ? { initiatorTaskId: data.initiatorTaskId.trim() } : {}),
     ...(typeof data.callId === "string" && data.callId.trim() !== "" ? { callId: data.callId.trim() } : {}),
     // 只有显式 true 才带（老数据没有这个字段 → 对象上不出现 → 读侧不猜，Task 0057）
     ...(data.receipt === true ? { receipt: true as const } : {}),
@@ -146,6 +156,10 @@ export function originLabel(origin: TurnOrigin): string {
 export function speakerSection(origin: TurnOrigin): string {
   const body = origin.kind === "user"
     ? "本轮消息来自用户本人（不是另一个 Agent）。"
-    : `本轮消息来自 ${originLabel(origin)}（另一个 Agent，通过 ${origin.via ?? "工具"} 发起；不是用户本人）。`;
+    : `本轮消息来自 ${originLabel(origin)}（另一个 Agent，通过 ${origin.via ?? "工具"} 发起；不是用户本人）`
+      // 回执的任务归属（Task 0052）：执行者 back 时把自己当时的 active_scope taskId 随消息带来。
+      // 缺省（老回执/无指针）就不显示——不猜。
+      + (origin.initiatorTaskId !== undefined ? ` · 回执自 task ${origin.initiatorTaskId}` : "")
+      + "。";
   return `<lifeos_current_speaker>${body}</lifeos_current_speaker>`;
 }

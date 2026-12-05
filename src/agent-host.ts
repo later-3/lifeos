@@ -8,6 +8,7 @@ import { parseImageRefs } from "./image-note.ts";
 import type { ImageAttachment } from "./image-input.ts";
 import { readLimits, recordObservedToFile, resolveBudget, type Budget } from "./payload-limit.ts";
 import { buildPromptParts, createLifeOsImageBudgetExtension, createLifeOsPromptExtension, createLifeOsReadPathExtension, resolveModelChoice } from "./assembly.ts";
+import { roomContextInputsOf, roomsSectionOf } from "./assembly-rooms.ts";
 
 import { ensureDailyShard, ensureDefaultTask, listTasks } from "./tasks.ts";
 import { cwdOfProject, readProjectManifests } from "./projects.ts";
@@ -276,12 +277,29 @@ async function createHostedSession(
   const parts = await buildPromptParts(agentId, projectId, taskId);
   // Task 在会话中途可切换：每次 run 从会话的最后一条 active_task 条目重新装配，而不是把 task.md 固定死在创建时。
   // 身份同理（Task 0014 · D8′）：每轮从最新的 `lifeos_turn_origin` 重算，不把上一轮的身份漏到这一轮。
+  // 房间同理（Task 0052）：每轮反查会话所在房间（缓存版），绑了房间才注入；失败不阻断回合。
   const getParts = async (): Promise<Awaited<ReturnType<typeof buildPromptParts>>> => {
     const scope = activeScopeOf(sessionManager, projectId);
     const currentTaskId = scope.taskId !== "" ? scope.taskId : activeTaskOf(sessionManager) ?? taskId;
     const base = await buildPromptParts(agentId, projectId, currentTaskId, scope.featureId);
     const origin = currentOriginOf(sessionManager);
-    return origin === undefined ? base : { ...base, speakerSection: speakerSection(origin) };
+    // 房间注入（Task 0052）：失败在 roomContextInputsOf 内部已升级为可见（log.warn + degraded），
+    // 这里按标记拼段；外层 try/catch 保留作兜底（万一未来有未内化的 IO），不作为主路径。
+    let roomsSection: string | undefined;
+    try {
+      const { inputs, degraded } = await roomContextInputsOf(agentId, sessionManager.getSessionId());
+      roomsSection = roomsSectionOf(inputs, agentId, degraded);
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error);
+      void log.warn("agent-host", "getParts", "房间上下文装配失败（本轮不注入）", {
+        agentId, details: { sessionId: sessionManager.getSessionId(), message: detail },
+      });
+    }
+    return {
+      ...base,
+      ...(origin !== undefined ? { speakerSection: speakerSection(origin) } : {}),
+      ...(roomsSection !== undefined && roomsSection !== "" ? { roomsSection } : {}),
+    };
   };
   const resourceLoader = await createHostedResourceLoader({
     cwd, configDir, settingsManager, parts, getParts,

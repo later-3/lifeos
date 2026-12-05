@@ -48,6 +48,10 @@ test("工具定义：名字钉死、英文描述、参数 schema 齐全；删除
   const memoryDelete = tools.find((tool) => tool.name === "lifeos_memory_delete");
   assert.equal(memoryDelete.annotations?.destructiveHint, true, "硬删除要标注");
   assert.ok(memoryDelete.description.includes("irreversible"), "描述写明不可恢复");
+  // 回执格式（Task 0052 · P1）：工具说明必须引用共享 workspace 规范条文，锁引用不被悄悄删。
+  const send = tools.find((tool) => tool.name === "lifeos_send");
+  assert.ok(send.description.includes("回执格式"), "description 指向 agent-collaboration · 回执格式条文");
+  assert.ok(send.promptGuidelines.some((g) => g.includes("回执格式")), "promptGuidelines 有回执格式条目（归属+结论+情况+验证）");
 });
 
 test("lifeos_agent_create：id 由 name 生成（中文名要求英文名）、骨架齐、同名幂等", async () => {
@@ -379,5 +383,47 @@ test("lifeos_task_enter：按编号进入已有 Task（含完整目录名），�
     entered.length = 0;
     await assert.rejects(async () => await run(enter, { taskId: "9999" }), /No task 9999/);
     assert.deepEqual(entered, []);
+  } finally { await import("node:fs/promises").then(({ rm }) => rm(home, { recursive: true, force: true })); }
+});
+
+// Task 0052 · P3：lifeos_room_messages 只读外壳——注入段摘要的「读全文」指路必须可达。
+test("lifeos_room_messages：房间不存在 → room_not_found；limit 取最后 N 条；空房间可读", async () => {
+  const home = await freshHome();
+  try {
+    const tools = createAgentTools({ agentId: "lifeosagent", projectId: "workspace" });
+    const messages = tools.find((tool) => tool.name === "lifeos_room_messages");
+    assert.ok(messages !== undefined, "必须注册 lifeos_room_messages");
+
+    // 失败路径（backend 2.5）：房间不存在 → 可行动报错
+    await rejects(run(messages, { projectId: "workspace", roomId: "r-nonexistent" }), /room_not_found/);
+
+    // 建一个真房间 + 消息（走 createRoom 共享模块；房间至少两个参与者，先建一个同伴；
+    // createRoom 还要一条真实存在的根会话）
+    const agentCreate = tools.find((tool) => tool.name === "lifeos_agent_create");
+    await run(agentCreate, { name: "Room Peer" });
+    const { createSession } = await import("../src/agent-host.ts");
+    const rootSessionId = await createSession("lifeosagent", home, "workspace");
+    const create = tools.find((tool) => tool.name === "lifeos_room_create");
+    const created = await run(create, { title: "联调", projectId: "workspace", members: ["lifeosagent", "room-peer"], rootSessionId });
+    const roomId = created.details.room.id;
+    const { appendRoomMessage } = await import("../src/room-messages.ts");
+    for (let i = 1; i <= 5; i += 1) {
+      const verdict = await appendRoomMessage({ projectId: "workspace", roomId, authorKind: "user", authorId: "xu", body: `消息${i}` });
+      assert.ok(verdict.ok);
+    }
+
+    const all = await run(messages, { projectId: "workspace", roomId });
+    assert.match(all.content[0].text, /共 5 条/);
+    assert.match(all.content[0].text, /消息1/, "默认全量（旧 → 新）");
+    const limited = await run(messages, { projectId: "workspace", roomId, limit: 2 });
+    assert.match(limited.content[0].text, /共 2 条/);
+    assert.match(limited.content[0].text, /消息4/);
+    assert.match(limited.content[0].text, /消息5/);
+    assert.ok(!limited.content[0].text.includes("消息3"), "limit 取最后 N 条，不含更早的");
+
+    // 空房间：可读，不报错
+    const created2 = await run(create, { title: "空房", projectId: "workspace", members: ["lifeosagent", "room-peer"], rootSessionId });
+    const empty = await run(messages, { projectId: "workspace", roomId: created2.details.room.id });
+    assert.match(empty.content[0].text, /还没有消息/);
   } finally { await import("node:fs/promises").then(({ rm }) => rm(home, { recursive: true, force: true })); }
 });

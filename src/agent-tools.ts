@@ -34,8 +34,10 @@ import {
 } from "./peer.ts";
 import { appendPeerCall, peerProgressDetails, type PeerToolDetails, type SessionEntryWriter } from "./peer-call.ts";
 import { originsOf } from "./turn-origin.ts";
+import { activeScopeOf } from "./session-scope.ts";
 import { receiptRouteErrorText, receiptRouteOf } from "./receipt-route.ts";
 import { addMember, attachSession, createRoom, readRoom, removeMember, roomOfSession, roomsOfSession, sessionsRelatedTo, type Room } from "./room.ts";
+import { readRoomMessages } from "./room-messages.ts";
 import { getSession, queueSessionInput, reserveTurn, runTurn, sessionExists } from "./agent-host.ts";
 import { isRunning } from "./session-runtime.ts";
 import { resolveHome } from "./home.ts";
@@ -127,10 +129,13 @@ async function deliverBackReceipt(
   if (snapshot.state === "missing") {
     throw new Error(`session_not_found: no session "${route.sessionId}" under agent "${route.agentId}"（派活方会话已不存在，无法回执）`);
   }
-  // 回执的 origin：执行者是发起方，地址随消息走。`receipt: true` 标记这一轮是
-  // 回执到达而不是新派活（Task 0057）：接收方的 receiptRouteOf 会跳过它——
-  // 对方再 back 时解析到的是对方自己最近一次**派活**的发起方，回执永远回不到
-  // 子 Agent 手里（多跳链形见 receipt-route 测试 R-11）。
+// 回执的 origin：执行者是发起方，地址随消息走。`receipt: true` 标记这一轮是
+// 回执到达而不是新派活（Task 0057）：接收方的 receiptRouteOf 会跳过它——
+// 对方再 back 时解析到的是对方自己最近一次**派活**的发起方，回执永远回不到
+// 子 Agent 手里（多跳链形见 receipt-route 测试 R-11）。
+// 任务归属随同一钩子走（Task 0052）：执行者当下 active_scope 的 taskId 带给派活方，
+// 它的 speakerSection 就能显示「回执自 task NNNN」；无指针（taskId 为空）就不带，不猜。
+  const scope = activeScopeOf(state.session.sessionManager, ctx.projectId);
   const selfName = ((await readAgent(ctx.agentId))?.name ?? "").trim();
   const origin = {
     kind: "agent" as const,
@@ -138,6 +143,7 @@ async function deliverBackReceipt(
     ...(selfName !== "" ? { name: selfName } : {}),
     via: "lifeos_send",
     initiatorSessionId: ctx.sessionId,
+    ...(scope.taskId !== "" ? { initiatorTaskId: scope.taskId } : {}),
     callId: toolCallId,
     receipt: true as const,
   };
@@ -783,11 +789,13 @@ export function createAgentTools(ctx: ToolContext) {
       + "You must name the project, the feature and the task (kind='new'/'id'); the task must belong to that feature and to the target agent. "
       + "Messaging your own agent is allowed (open a new session or pick another existing one) — but you CANNOT target the session you are currently in. "
       + "IMPORTANT: do not pass large content in the message. Write a handoff document, save it to the target agent's task directory, "
-      + "then send a short message with the document path. The receiving agent reads it from disk, not from the message body.",
+      + "then send a short message with the document path. The receiving agent reads it from disk, not from the message body. "
+      + "Receipt text (kind='back') follows the shared-workspace spec「agent-collaboration · 回执格式」：归属 + 结论 + 情况 + 验证（受阻时加一行「问题：需要谁决策什么」）。",
     promptSnippet: "Hand work to another agent without waiting; send back a receipt with session:{kind:\"back\"} when done",
     promptGuidelines: [
       "After lifeos_send, tell the user what you handed off and to whom — do not claim the work is done.",
       "Never sleep or poll for the result; there is no automatic wake-up. When you finish the dispatched work, deliver a receipt with session:{kind:\"back\"} (no address parameters needed), then end your turn.",
+      "Receipt text follows the shared-workspace spec agent-collaboration · 回执格式：归属 + 结论 + 情况 + 验证（受阻时加一行「问题：需要谁决策什么」），不粘贴大段内容。",
       "To read another session use lifeos_session_read with an explicit agent + sessionId — never guess ids.",
       "Do not pass large content through the message body. Write a handoff document to the target agent's task directory, then send a short message with the path.",
       "Before creating a new session, call lifeos_session_list and pick an idle session of the target agent when one fits — do not pile up new sessions when an existing one can continue the work.",
@@ -1623,6 +1631,45 @@ export function createAgentTools(ctx: ToolContext) {
     },
   });
 
+  // 房间消息（Task 0052）：装配注入段只给一行摘要，全文用这个工具读（指路必须可达）。
+  // 只读外壳调共享模块（backend 2.6）；房间不存在有可行动报错（backend 2.5）。
+  const roomMessages = defineTool({
+    name: "lifeos_room_messages",
+    label: "Read a room's messages",
+    description:
+      "Read a room's messages (people-talking records, oldest → newest). Read-only; it does not deliver anything or wake anyone. "
+      + "The system prompt's room section only carries a one-line summary — use this to read the full text when you need more context. "
+      + "limit returns the LAST N messages (most recent). Agent replies live in sessions, not here; read those via lifeos_session_read.",
+    promptSnippet: "Read a room's messages (full text of the summary line)",
+    parameters: Type.Object({
+      projectId: Type.String({ description: "Global project id the room lives in." }),
+      roomId: Type.String({ description: "Room id (e.g. r-k8m2vx4qa9bd)." }),
+      limit: Type.Optional(Type.Number({ description: "Return only the last N messages. Omit for all." })),
+    }),
+    async execute(_toolCallId, params) {
+      const projectId = params.projectId.trim();
+      const roomId = params.roomId.trim();
+      const room = await readRoom(projectId, roomId);
+      if (room === undefined) throw new Error(`room_not_found: no room "${roomId}" under project "${projectId}"`);
+      const messages = await readRoomMessages({ projectId, roomId, ...(params.limit !== undefined && params.limit > 0 ? { limit: Math.floor(params.limit) } : {}) });
+      if (messages.length === 0) {
+        return {
+          content: [{ type: "text" as const, text: `Room "${roomId}"（${room.title}）还没有消息。` }],
+          details: { room: { id: room.id, title: room.title }, messages: [], total: 0 },
+        };
+      }
+      const body = messages.map((message) => {
+        const author = message.authorKind === "user" ? `用户(${message.authorId})` : message.authorId;
+        const mention = message.mention !== undefined ? `（@${message.mention.agentId}）` : "";
+        return `- [${message.at}] ${author}${mention}: ${message.body}`;
+      }).join("\n");
+      return {
+        content: [{ type: "text" as const, text: `Room "${roomId}"（${room.title}）的消息，共 ${messages.length} 条（旧 → 新）：\n${body}` }],
+        details: { room: { id: room.id, title: room.title }, messages, total: messages.length },
+      };
+    },
+  });
+
   const roomAttachSession = defineTool({
     name: "lifeos_room_attach_session",
     label: "Attach an existing session to a room",
@@ -1762,7 +1809,7 @@ export function createAgentTools(ctx: ToolContext) {
 
   // 能力过滤：feature 写工具只在有能力时注册（不存在，而非调了被拒）。
   // 建自己的 feature 是默认能力 → featureCreate 恒在；跨 agent 的两个工具需 feature-admin。
-  const all = [create, remove, taskCreate, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, mediaCatalog, mediaAvatarSet, roomCreate, roomGet, roomMembers, roomSessions, roomAddMember, roomRemoveMember, roomAttachSession, featureCreate];
+  const all = [create, remove, taskCreate, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, mediaCatalog, mediaAvatarSet, roomCreate, roomGet, roomMembers, roomSessions, roomMessages, roomAddMember, roomRemoveMember, roomAttachSession, featureCreate];
   if (has("feature-admin")) all.push(featureAddMember, featureAddTask);
   return all;
 }
