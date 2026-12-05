@@ -149,7 +149,7 @@ const seedRoom = async (home, projectId, { id, title, members, sessions, supervi
   }
 };
 
-test("T7 IO 组装：绑了房间的会话产出正确输入；没绑 → []；多房按加入时间新→旧", async () => {
+test("T7 IO 组装：绑了房间的会话产出正确输入；没绑 → []（T-F6c 锁多房排序，这里不重复）", async () => {
   const home = await mkdtemp(join(tmpdir(), "lifeos-rooms-io-"));
   process.env.LIFEOS_HOME = home;
   try {
@@ -164,7 +164,8 @@ test("T7 IO 组装：绑了房间的会话产出正确输入；没绑 → []；�
       ],
     });
     const { roomContextInputsOf, roomsSectionOf } = await fresh("assembly-rooms");
-    const inputs = await roomContextInputsOf("coder", "sess-main");
+    const { inputs, degraded } = await roomContextInputsOf("coder", "sess-main");
+    assert.equal(degraded, false, "正常读取不降级");
     assert.equal(inputs.length, 1);
     assert.equal(inputs[0].roomId, "r-roomone123");
     assert.equal(inputs[0].projectId, "workspace");
@@ -178,7 +179,47 @@ test("T7 IO 组装：绑了房间的会话产出正确输入；没绑 → []；�
     assert.match(section, /最近一条房间消息：arch: 收到，我来协调（共 2 条/);
 
     // 没绑房间的会话 → []（验收句 4 的数据侧）
-    assert.deepEqual(await roomContextInputsOf("coder", "sess-not-in-room"), []);
+    assert.deepEqual(await roomContextInputsOf("coder", "sess-not-in-room"), { inputs: [], degraded: false });
+  } finally {
+    delete process.env.LIFEOS_HOME;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("T7b IO 降级（P2-4）：messages.jsonl 读不了 → degraded=true + 注入段带降级标注，不再静默空", async () => {
+  const home = await mkdtemp(join(tmpdir(), "lifeos-rooms-degraded-"));
+  process.env.LIFEOS_HOME = home;
+  try {
+    await installHome(process.cwd(), home);
+    await seedRoom(home, "workspace", {
+      id: "r-degraded1", title: "坏消息文件房",
+      members: ["arch", "coder"],
+      sessions: [{ agentId: "coder", sessionId: "sess-main", via: "manual" }],
+      messages: [{ authorKind: "user", authorId: "xu", body: "写得好好的一条" }],
+    });
+    // 制造真 IO 失败：把 messages.jsonl 换成目录（readFile → EISDIR，不是 ENOENT）。
+    // 修复前：.catch(() => []) 把它折叐成"房间没说过话"——静默、无痕迹。
+    const msgFile = join(home, "projects", "workspace", "rooms", "r-degraded1", "messages.jsonl");
+    await rm(msgFile);
+    await mkdir(msgFile);
+
+    const { roomContextInputsOf, roomsSectionOf } = await fresh("assembly-rooms");
+    const { inputs, degraded } = await roomContextInputsOf("coder", "sess-main");
+    assert.equal(degraded, true, "读了但失败必须升为可见的 degraded（backend 2.9）");
+    assert.equal(inputs.length, 1, "房间元数据仍在——降级不是把整个房间抹掉");
+    assert.equal(inputs[0].messageCount, 0, "消息读不到 → 计 0，但房间身份保留");
+
+    const section = roomsSectionOf(inputs, "coder", degraded);
+    assert.match(section, /房间上下文暂时不可用/, "注入段尾部带降级标注：用户/模型都看得见");
+    assert.match(section, /坏消息文件房/, "元数据行保留");
+
+    // 对照：无失败时无标注（防标注恒在的退化）
+    assert.doesNotMatch(roomsSectionOf(inputs, "coder", false), /不可用/);
+
+    // 反查本身失败（病态但可达）→ 空原料 + degraded → 注入段只有降级说明，不再静默 undefined
+    const emptyDegraded = roomsSectionOf([], "coder", true);
+    assert.match(emptyDegraded, /房间上下文暂时不可用/);
+    assert.equal(roomsSectionOf([], "coder"), undefined, "无失败且无房间仍零注入（既有语义不变）");
   } finally {
     delete process.env.LIFEOS_HOME;
     await rm(home, { recursive: true, force: true });

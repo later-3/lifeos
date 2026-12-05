@@ -283,9 +283,12 @@ async function createHostedSession(
     const currentTaskId = scope.taskId !== "" ? scope.taskId : activeTaskOf(sessionManager) ?? taskId;
     const base = await buildPromptParts(agentId, projectId, currentTaskId, scope.featureId);
     const origin = currentOriginOf(sessionManager);
+    // 房间注入（Task 0052）：失败在 roomContextInputsOf 内部已升级为可见（log.warn + degraded），
+    // 这里按标记拼段；外层 try/catch 保留作兜底（万一未来有未内化的 IO），不作为主路径。
     let roomsSection: string | undefined;
     try {
-      roomsSection = roomsSectionOf(await roomContextInputsOf(agentId, sessionManager.getSessionId()), agentId);
+      const { inputs, degraded } = await roomContextInputsOf(agentId, sessionManager.getSessionId());
+      roomsSection = roomsSectionOf(inputs, agentId, degraded);
     } catch (error: unknown) {
       const detail = error instanceof Error ? error.message : String(error);
       void log.warn("agent-host", "getParts", "房间上下文装配失败（本轮不注入）", {
