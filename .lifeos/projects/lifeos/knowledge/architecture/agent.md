@@ -137,6 +137,8 @@
 |---|---|
 | `preamble` | `identity.md`（包 `<lifeos_identity>`）→ **替换** Pi 默认的"编码 agent"前言 |
 | `lifeos_interaction_harness` | 协议正文 · 协议目录说明 · **规范层**（Agent 本身 → 共享 workspace → 共享项目 → Agent × 项目 → Task，逐层追加）· **当前 Task 的 `AGENTS.md` 与 `task.md`** 与类型规则（`task-types/<类型>/AGENTS.md`，只有指针指向的那一个）· **说明文件索引**（只列位置与内容，不注入正文）· 项目仓库 `AGENTS.md`（外部项目）。记忆规则并入协议 §3.11，不再单独注入 |
+| `lifeos_current_speaker` | 本轮发起方身份（Task 0014）：每轮从最新 `lifeos_turn_origin` 重算；Agent 轮带任务归属（Task 0052）：back 回执透传执行者当时的 `initiatorTaskId`，显示「· 回执自 task NNNN」，缺省不显示不猜 |
+| `lifeos_rooms` | 房间上下文（Task 0052 · 方案三）：会话绑了房间才注入（`src/assembly-rooms.ts` 反查 + `roomsSectionOf` 纯函数）；元数据 + 一行摘要（最后一条 + 总数）+ `lifeos_room_messages` 指路；>3 房收缩为名字列表；**未绑房间的会话键缺席，装配字节零增加**；房间消息正文不注入（信息交接靠 task 文档 + send，房间记录是查阅层） |
 | `tools` / `rules` | Pi 默认渲染结果**原样回填**（不手写，自动跟随 Pi 更新）；`<docs>` 有意舍弃 |
 
 实测（2026-10-18，真实家 + 真实一轮的落盘 system 条目）：sections = `preamble(identity) · skills · cwd · tools · rules · lifeos_interaction_harness`。
