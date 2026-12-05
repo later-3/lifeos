@@ -127,7 +127,10 @@ async function deliverBackReceipt(
   if (snapshot.state === "missing") {
     throw new Error(`session_not_found: no session "${route.sessionId}" under agent "${route.agentId}"（派活方会话已不存在，无法回执）`);
   }
-  // 回执的 origin：执行者是发起方，地址随消息走（对方再 back 时解析到的就是本会话——对称）
+  // 回执的 origin：执行者是发起方，地址随消息走。`receipt: true` 标记这一轮是
+  // 回执到达而不是新派活（Task 0057）：接收方的 receiptRouteOf 会跳过它——
+  // 对方再 back 时解析到的是对方自己最近一次**派活**的发起方，回执永远回不到
+  // 子 Agent 手里（多跳链形见 receipt-route 测试 R-11）。
   const selfName = ((await readAgent(ctx.agentId))?.name ?? "").trim();
   const origin = {
     kind: "agent" as const,
@@ -136,6 +139,7 @@ async function deliverBackReceipt(
     via: "lifeos_send",
     initiatorSessionId: ctx.sessionId,
     callId: toolCallId,
+    receipt: true as const,
   };
   const queued = snapshot.state === "running";
   let queuedNow = queued;

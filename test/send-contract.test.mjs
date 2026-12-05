@@ -222,6 +222,7 @@ test("B-2 back 全链路（排队路径）：路由到派活方会话、不新�
   assert.equal(queued[0]?.from.kind, "agent");
   assert.equal(queued[0]?.from.agentId, "coder", "来源是执行者");
   assert.equal(queued[0]?.from.initiatorSessionId, coderSid, "队列项带执行者会话（arch 再 back 时解析到它）");
+  assert.equal(queued[0]?.from.receipt, true, "回执项带 receipt 标记：arch 侧这一轮是回执到达不是新派活（Task 0057）");
 
   // 放行 arch 第一轮 → 队列自动下发 → 回执成为新 turn；再放行回执轮收尾
   for (const resolve of archReleases) resolve();
@@ -233,7 +234,8 @@ test("B-2 back 全链路（排队路径）：路由到派活方会话、不新�
   assert.equal(backTurnOrigin?.kind, "agent");
   assert.equal(backTurnOrigin?.agentId, "coder", "回执轮的 origin 是执行者");
   assert.equal(backTurnOrigin?.name, "coder", "back 的 origin.name 也是发起方（执行者）自己的名字");
-  assert.equal(backTurnOrigin?.initiatorSessionId, coderSid, "地址对称：arch 再 back 解析到执行者会话");
+  assert.equal(backTurnOrigin?.initiatorSessionId, coderSid, "地址随消息走：执行者会话在 origin 上");
+  assert.equal(backTurnOrigin?.receipt, true, "回执轮落盘带 receipt 标记（Task 0057）：接收方 receiptRouteOf 跳过它");
 
   for (const resolve of archReleases) resolve();
   await waitForIt(async () => (await readQueue("arch", archSid)).items.length === 0, "回执队列消费完");
