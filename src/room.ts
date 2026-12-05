@@ -143,8 +143,8 @@ export type RoomMember = {
 export type RoomSession = {
   agentId: string;
   sessionId: string;
-  /** `root` = 根会话；`ask` / `send` = 由工具产生；`manual` = 手动关联。 */
-  via: "root" | "ask" | "send" | "manual";
+  /** `root` = 根会话；`ask` / `send` / `delegate` = 由工具产生；`manual` = 手动关联。 */
+  via: "root" | "ask" | "send" | "manual" | "delegate";
   addedAt: string;
   /** 谁把它带进来的（Agent id）。root 时等于 root 的 agentId。 */
   addedBy?: string;
@@ -247,7 +247,7 @@ export async function readRoom(projectId: string, roomId: string): Promise<Room 
       if (typeof value !== "object" || value === null) return undefined;
       const item = value as Record<string, unknown>;
       if (!isText(item.agentId) || !isText(item.sessionId)) return undefined;
-      if (item.via !== "root" && item.via !== "ask" && item.via !== "send" && item.via !== "manual") return undefined;
+      if (item.via !== "root" && item.via !== "ask" && item.via !== "send" && item.via !== "manual" && item.via !== "delegate") return undefined;
       return {
         agentId: item.agentId,
         sessionId: item.sessionId,
@@ -854,7 +854,7 @@ export function relationOf(session: RoomSession, who: string): SessionRelation {
  */
 export function inferPeerAgentId(session: RoomSession): string | undefined {
   if (typeof session.peerAgentId === "string" && session.peerAgentId !== "") return session.peerAgentId;
-  if ((session.via === "ask" || session.via === "send") && typeof session.addedBy === "string" && session.addedBy !== "") {
+  if ((session.via === "ask" || session.via === "send" || session.via === "delegate") && typeof session.addedBy === "string" && session.addedBy !== "") {
     return session.addedBy;
   }
   return undefined;
