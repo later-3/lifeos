@@ -19,10 +19,14 @@
 // ## 结构
 //
 // - `roomsSectionOf()`：**纯函数**——拼装判定可穷举（backend 2.7 / architecture 2.5）；
-// - `roomContextInputsOf()`：IO 组装——roomsOfSession（缓存版反查）+ readRoomMessages，
-//   失败返回空（room.ts / room-messages.ts 的既有语义），调用方再兜一层 try/catch。
-import { readRoomMessages, summarizeRoomText, type RoomMessage } from "./room-messages.ts";
+// - `roomContextInputsOf()`：IO 组装——roomsOfSession（缓存版反查）+ readRoomMessagesChecked。
+//   读取失败**不再静默**（backend 2.9 · Task 0052 P2-4）：log.warn 带 roomId/原因，
+//   返回值带 `degraded` 标记，注入段尾部标注降级——用户/模型都能看见降级。
+//   已知边界（登记 todo，不在此修）：room.json 损坏时 readRoom 返 undefined，
+//   房间从反查结果里无声消失，这条失败面在 room.ts 的既有读契约里。
+import { readRoomMessagesChecked, summarizeRoomText, type RoomMessage } from "./room-messages.ts";
 import { roomsOfSession } from "./room.ts";
+import { log } from "./logging.ts";
 
 /** 注入段的原料：一个房间的元数据 + 摘要所需的最后一条消息。 */
 export type RoomSectionInput = {
@@ -38,7 +42,13 @@ export type RoomSectionInput = {
   messageCount: number;
 };
 
-/** 超过这个数量就收缩为名字列表——防装配膨胀（拍板护栏值，无实测依据，写在测试里可调）。 */
+/** 超过这个数量就收缩为名字列表——防装配膨胀。
+ *
+ * 拍板值：调度方 2026-12-04 交接简报拍板（「超出 3 个房间只注房间名列表」），
+ * 暂无实测曲线——specs 3.13 的证据链断点在此诚实标注，不伪装实测；
+ * 实测曲线登记 todo（有数据后再调）。机制参考 ds-bot goalBlock
+ * （~/.lifeos/reference/ds-bot goals.js:523-541，每轮全量注入、无多房收缩对应物）。
+ * 调整时同步 assembly-rooms.test.mjs 的贴边断言（testing 2.23）。 */
 const MAX_FULL_ROOMS = 3;
 
 /** 摘要行作者标注：user → 用户(id)；agent → id（装配层不查显示名，保持轻）。 */
@@ -53,14 +63,19 @@ function authorLabel(message: Pick<RoomMessage, "authorKind" | "authorId">): str
  * 输出是 `<lifeos_current_speaker>` 同款的 raw 串——外层 tag 由装配层给（`lifeos_rooms`），
  * 这里不带，保持与 `speakerSection` 的分工一致（后者自己带 tag，历史原因）。
  */
-export function roomsSectionOf(inputs: readonly RoomSectionInput[], viewerAgentId: string): string | undefined {
-  if (inputs.length === 0) return undefined;
+export function roomsSectionOf(inputs: readonly RoomSectionInput[], viewerAgentId: string, degraded = false): string | undefined {
+  // 降级标注（Task 0052 P2-4）：读了但失败 ≠ 没有房间，用户/模型都要能看见。
+  const tail = degraded ? "\n（房间上下文暂时不可用：部分房间数据读取失败，以上信息可能不完整）" : "";
+  if (inputs.length === 0) {
+    // 空列表 + degraded = 房间反查本身就失败了：是否绑定了房间未知，注入一行降级说明而不是静默装没看见。
+    return degraded ? "你所在的房间：（房间上下文暂时不可用——本轮读取失败，无法确认是否绑定了房间）" : undefined;
+  }
   if (inputs.length > MAX_FULL_ROOMS) {
     const lines = [
       `你所在的房间（${inputs.length} 个，超出注入上限只列名字；详情用 lifeos_room_sessions(projectId, roomId) 逐房看）：`,
       ...inputs.map((room) => `- 「${room.title}」(${room.roomId})`),
     ];
-    return lines.join("\n");
+    return lines.join("\n") + tail;
   }
   const lines: string[] = ["你所在的房间："];
   for (const room of inputs) {
@@ -77,21 +92,44 @@ export function roomsSectionOf(inputs: readonly RoomSectionInput[], viewerAgentI
         : `  最近一条房间消息：${authorLabel(room.lastMessage)}: ${summarizeRoomText(room.lastMessage.body)}（共 ${room.messageCount} 条；用 lifeos_room_messages(${room.projectId}, ${room.roomId}) 读全文）`,
     );
   }
-  return lines.join("\n");
+  return lines.join("\n") + tail;
 }
+
+/** 注入原料的读取结果：inputs + degraded（backend 2.9 · Task 0052 P2-4：吞错必须可见）。 */
+export type RoomContextInputs = {
+  inputs: RoomSectionInput[];
+  /** true = 至少一处读取失败（房间反查或消息读取），注入段带降级标注。 */
+  degraded: boolean;
+};
 
 /**
  * 从会话事实反查房间并汇总注入原料。
  *
  * 为什么在这里做 IO 而 getParts 不直接做：roomsOfSession 会扫全部 project 的房间
- * （有缓存），readRoomMessages 读每个房间的 messages.jsonl——集中在这一个函数里，
- * 调用方只需要一层 try/catch，装配失败不阻断回合。
+ * （有缓存），消息读取读每个房间的 messages.jsonl——集中在这一个函数里，
+ * 调用方拿 `{inputs, degraded}` 一个返回值就能装配；失败在本函数内升级为可见
+ * （log.warn + degraded 标记，Task 0052 P2-4），不再要求调用方各自 try/catch。
  */
-export async function roomContextInputsOf(agentId: string, sessionId: string): Promise<RoomSectionInput[]> {
-  const rooms = await roomsOfSession(agentId, sessionId).catch(() => []);
+export async function roomContextInputsOf(agentId: string, sessionId: string): Promise<RoomContextInputs> {
+  let degraded = false;
+  const rooms = await roomsOfSession(agentId, sessionId).catch((error: unknown) => {
+    degraded = true;
+    void log.warn("assembly-rooms", "roomContextInputsOf", "房间反查失败（降级注入）", {
+      agentId,
+      details: { sessionId, message: error instanceof Error ? error.message : String(error) },
+    });
+    return [];
+  });
   const out: RoomSectionInput[] = [];
   for (const room of rooms) {
-    const messages = await readRoomMessages({ projectId: room.projectId, roomId: room.id }).catch(() => []);
+    const { messages, failed } = await readRoomMessagesChecked({ projectId: room.projectId, roomId: room.id });
+    if (failed !== undefined) {
+      degraded = true;
+      void log.warn("assembly-rooms", "roomContextInputsOf", "房间消息读取失败（降级注入）", {
+        agentId,
+        details: { roomId: room.id, projectId: room.projectId, message: failed },
+      });
+    }
     const lastMessage = messages.at(-1);
     out.push({
       roomId: room.id,
@@ -105,5 +143,5 @@ export async function roomContextInputsOf(agentId: string, sessionId: string): P
       messageCount: messages.length,
     });
   }
-  return out;
+  return { inputs: out, degraded };
 }

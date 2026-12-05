@@ -17,18 +17,25 @@ export type ReceiptRoute =
   | { ok: false; reason: "no_agent_origin" | "no_initiator_session" };
 
 /**
- * 从一个会话的 origin 流里解析回执地址：**最后一条** `kind:"agent"` 的 origin。
+ * 从一个会话的 origin 流里解析回执地址：**最近一条"派活指令"**（`kind:"agent"` 且非回执）。
  *
- * - 取最后一条而不是第一条：多次派活/插话之后，回执回到**最近一次**派活的发起方
+ * - 找的是"派活指令"而不是"任意 agent origin"（Task 0057）：back 回执到达也会在
+ *   会话里落一条 agent origin（地址对称），但它不是新的派活——回执是路过会话的消息。
+ *   多跳编排（arch→coder、coder→reviewer、reviewer back 给 coder）里，
+ *   coder 再 back 必须回 arch（总派活方），不能被 reviewer 的回执带偏。
+ * - 取最近一条而不是第一条：多次派活/插话之后，回执回到**最近一次派活**的发起方
  *   （"地址随最近一轮走"，与 `lastOriginOf` 同一手法）。
- * - 中间的 user origin 不打断查找：调度者中途插话不改变"最近一次派活是谁"。
+ * - 中间的 user origin 与回执 origin（`receipt: true`）都不打断查找：
+ *   调度者插话、子 Agent 回执到达，都不改变"最近一次派活是谁"。
  * - `initiatorSessionId` 缺失/空 → `no_initiator_session`（老数据或登记不完整：宁可报错，不猜）。
- * - 流里根本没有 agent origin → `no_agent_origin`（这个会话不是被派活的会话）。
+ * - 流里没有派活 origin → `no_agent_origin`（这个会话从未被派活过；
+ *   老数据的回执轮没有 `receipt` 标记，会按旧语义被当成派活——不猜，不迁移）。
  */
 export function receiptRouteOf(origins: readonly TurnOrigin[]): ReceiptRoute {
   for (let i = origins.length - 1; i >= 0; i -= 1) {
     const origin = origins[i];
     if (origin?.kind !== "agent") continue;
+    if (origin.receipt === true) continue; // 回执到达 ≠ 派活指令：跳过，继续往前找（Task 0057）
     const sessionId = origin.initiatorSessionId;
     if (sessionId === undefined || sessionId === "") return { ok: false, reason: "no_initiator_session" };
     return { ok: true, agentId: origin.agentId, sessionId };

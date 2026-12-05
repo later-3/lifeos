@@ -155,12 +155,40 @@ export async function readRoomMessages(input: {
   roomId: string;
   limit?: number;
 }): Promise<RoomMessage[]> {
+  return (await readRoomMessagesChecked(input)).messages;
+}
+
+/** 带失败信息的读取结果：`failed` 非 undefined = 文件在但读不到（Task 0052 · P2-4）。 */
+export type RoomMessagesRead = {
+  messages: RoomMessage[];
+  /** 读取失败原因（IO 错误）。ENOENT（还没有消息文件）**不算失败**，是正常空。 */
+  failed?: string;
+};
+
+/**
+ * 可检版读取：区分「没有消息」（ENOENT → 正常空）与「读了但失败」（其他 IO 错 → failed）。
+ *
+ * 为什么要有它（backend 2.9 · Task 0052 P2-4）：`readRoomMessages` 把两种结局都折叠成
+ * `[]`，调用方无法区分“房间还没有消息”与“消息文件读不了”——后者静默表现为
+ * “房间里什么都没说过”，事后无从排查。注入链（assembly-rooms）用它把失败升为
+ * 可见的 degraded 标注；其余调用方继续用薄壳版不受影响（同一件事一处实现，api 2.7）。
+ */
+export async function readRoomMessagesChecked(input: {
+  projectId: string;
+  roomId: string;
+  limit?: number;
+}): Promise<RoomMessagesRead> {
   const projectId = input.projectId.trim();
   const roomId = input.roomId.trim();
-  if (!isSafeSegment(projectId) || !isSafeSegment(roomId)) return [];
+  if (!isSafeSegment(projectId) || !isSafeSegment(roomId)) return { messages: [] };
 
-  const text = await readFile(messagesFileOf(projectId, roomId), "utf8").catch(() => undefined);
-  if (text === undefined) return [];
+  let text: string;
+  try {
+    text = await readFile(messagesFileOf(projectId, roomId), "utf8");
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return { messages: [] };
+    return { messages: [], failed: error instanceof Error ? error.message : String(error) };
+  }
 
   const out: RoomMessage[] = [];
   for (const line of text.split("\n")) {
@@ -169,8 +197,8 @@ export async function readRoomMessages(input: {
     if (parsed !== undefined) out.push(parsed);
   }
   // `limit` 取**最后** N 条（最近的消息），与聊天的直觉一致
-  if (input.limit !== undefined && input.limit > 0 && out.length > input.limit) return out.slice(-input.limit);
-  return out;
+  if (input.limit !== undefined && input.limit > 0 && out.length > input.limit) return { messages: out.slice(-input.limit) };
+  return { messages: out };
 }
 
 /** 解析一行；形状不对返回 undefined（跳过）。 */
