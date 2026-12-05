@@ -9,6 +9,7 @@ import type { ImageAttachment } from "./image-input.ts";
 import { readLimits, recordObservedToFile, resolveBudget, type Budget } from "./payload-limit.ts";
 import { buildPromptParts, createLifeOsImageBudgetExtension, createLifeOsPromptExtension, createLifeOsReadPathExtension, resolveModelChoice } from "./assembly.ts";
 import { roomContextInputsOf, roomsSectionOf } from "./assembly-rooms.ts";
+import { appendRoomTimelineForTurn } from "./room-timeline.ts";
 
 import { ensureDailyShard, ensureDefaultTask, listTasks } from "./tasks.ts";
 import { cwdOfProject, readProjectManifests } from "./projects.ts";
@@ -1203,6 +1204,18 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     // 但 `sessionSlots` 没人减 → **永久残留一个绿色数字，没有绿点**（用户截图）。
     const { onSession } = recordCompletion(agentId, sessionId, aborted, projectIdForLog, failedKind, failedDetail);
     /*
+     * 房间时间线（Task 0056）：绑了房间的会话，回合终态追加一行系统事实（完成/失败 + 摘要）。
+     * 打断（aborted）不算完成——与 recordCompletion 同一语义，不写行；void fire-and-forget 不打扰
+     * （不发通知不起回合，房间内成员靠 0052 的装配摘要行自然看到）；内部失败只 log.warn。
+     */
+    if (!aborted) {
+      void appendRoomTimelineForTurn({
+        agentId, sessionId, manager: target.session.sessionManager, projectId: projectIdForLog, turnId,
+        state: failedKind !== undefined ? "error" : "done",
+        ...(failedKind !== undefined ? { failureKind: failedKind } : {}),
+      });
+    }
+    /*
      * 完成不再自动叫醒发起方（Task 0051 · 用户 2026-12-04 拍板）：回执改由执行者
      * 自己调 `lifeos_send({kind:"back"})` 发——send 返回值即送达确认；
      * 执行者忘了发时，调度者不会被叫醒，兑底是下面的通知中心（用户能看到「完成了」）。
@@ -1253,6 +1266,11 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     // 先算出分类：终态索引要它（recordCompletion），行补丁也要它——只算一次，两处用同一个值
     const kind = classifyFailure({ errorMessage: message, hasContent: false }) ?? "unknown";
     const { onSession: failedOnSession } = recordCompletion(agentId, sessionId, false, projectIdForLog, kind, message);
+    // 房间时间线（Task 0056）：异常路径同写失败行；无成功文本可摘，不传 summary。
+    void appendRoomTimelineForTurn({
+      agentId, sessionId, manager: target.session.sessionManager, projectId: projectIdForLog, turnId,
+      state: "error", failureKind: kind,
+    });
     // 失败同样不自动叫醒（Task 0051）：用户通知（下面 appendNotice）是唯一兑底。
     void log.error("agent-host", "runTurn", "回合失败", { sessionId, turnId, agentId, projectId: projectIdForLog, details: { message } });
     // 队列下发（E-4）：异常结束 → **不自动发**，队列保留（结局记下来，finally 之后处理）。

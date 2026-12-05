@@ -54,5 +54,9 @@
 | 44 | Task 0017 · P6 把 `frontend/src/` 分成 `api/`（纯逻辑 66）与 `views/`（组件 26），根目录只剩 7 个入口文件。但 **`frontend/src/use-*.ts` / `useColumnWidth.ts` / `useFilePanel.ts` 四个 hook 仍平铺在根**（它们被 `App.tsx` 直接 import，挪动会牵动 P5 正在拆的边界） | 目录分层收尾：hook 也进 `hooks/` | 等 Task 0017 todo#6（`useSessionLifecycle` / `useTurnRuntime`）拆完后一起做：把 4 个旧 hook 移进 `hooks/`，根目录只留 `App.tsx` / `main.tsx` / `*.d.ts` |
 
 | 46 | Task 0052 交付的房间注入段只带「最后一条 + 总数」摘要（用户 2026-12-04 拍板第一版从简）；成员看不出"有没有没看过的" | **房间精确未读追踪**（RoomSession.lastRead 那套） | RoomSession 加 `lastRead` + 装配摘要行按未读数生成；等用户裁决再立项；落地后更新 `knowledge/architecture/agent.md` 注入表的 `lifeos_rooms` 行 |
+| 47 | Task 0054 的 delegate 账本没有超时/budget 仲裁（ds-bot 的 no-progress 检测没借）：child 不回执 → call 永远 open，supervisor 永远等不到汇合 | **delegate 的超时/无进展仲裁** | call 加 deadline 或 no-progress 判据（参考 ds-bot `coordination-db.js` 的 stagnation 检测）；到期把该 child 标 failed 并照常汇合（失败如实）；阈值必须有依据（协议 §3.13），不能拍脑袋 |
+| 48 | Task 0054 的循环依赖检测只有 1 层（同项目内直接回环，`delegateSelfLoopOf`）；跨项目不覆盖、≥3 节点环（A→B→C→A）不覆盖 | **全图 BFS 环检测** | 参考 ds-bot `detectWaitCycle`（coordination-db.js:1069-1099）的 BFS；需要先把账本查询做成跨项目（现在按 parent 项目分文件）；第一版直接报错给人的策略不变 |
+| 49 | Task 0054 的汇合通知投递失败只 log.error + `settledAt` 缺席，第一版不重试；supervisor 永远收不到这次汇合 | **汇合通知投递失败的重试** | 最小方案：runTurn 起跑成功但回合失败的场景由账本标记重投；或启动时扫 `settledAt` 缺席的全终态 call 补投一次；要防重复投递（幂等键 = call.id） |
+| 50 | `dispatchPeerTurn`（Task 0054 收拢的投递唯一实现）继承了一个既有竞态边缘：判忙/占位之后到 `queueSessionInput` 之间若会话翻面空闲，queue 报 `session_idle` 时消息既没进队也没起跑，调用方按"已受理"报告（send/back/delegate 三条路径同源） | **投递竞态窗口的闭环** | `session_idle` 分支改为重试一次 `reserveTurn`，仍失败则如实报 `failed`；三处调用方（send/back/delegate child）的失败文案要同步；加并发窗口回归测试 |
 
 - [ ] 可选：用 Tauri/Electron 薄壳包住 Life OS 现有 Web 地址做桌面应用（零架构改动，用户想要桌面图标时再做）

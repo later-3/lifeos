@@ -24,7 +24,7 @@
 //   返回值带 `degraded` 标记，注入段尾部标注降级——用户/模型都能看见降级。
 //   已知边界（登记 todo，不在此修）：room.json 损坏时 readRoom 返 undefined，
 //   房间从反查结果里无声消失，这条失败面在 room.ts 的既有读契约里。
-import { readRoomMessagesChecked, type RoomMessage } from "./room-messages.ts";
+import { readRoomMessagesChecked, summarizeRoomText, type RoomMessage } from "./room-messages.ts";
 import { roomsOfSession } from "./room.ts";
 import { log } from "./logging.ts";
 
@@ -50,19 +50,6 @@ export type RoomSectionInput = {
  * （~/.lifeos/reference/ds-bot goals.js:523-541，每轮全量注入、无多房收缩对应物）。
  * 调整时同步 assembly-rooms.test.mjs 的贴边断言（testing 2.23）。 */
 const MAX_FULL_ROOMS = 3;
-
-/** 摘要行截断宽度：先压空白再截断（一字一字符，中英文同判）。
- *
- * 拍板值：调度方 2026-12-04 交接简报拍板（「前 60 字」），暂无实测曲线（3.13 断点，诚实标注）。
- * 机制参考 ds-bot headOf（text.js:385，含代理对保护）；我们的 slice **未做**代理对保护
- * （emoji 尾字可能切成乱码），登记 todo 与实测曲线同批处理。 */
-const SUMMARY_MAX_CHARS = 60;
-
-/** 摘要正文压成单行：换行/连续空白 → 单空格；超宽截断加省略号。 */
-function summarize(body: string): string {
-  const oneLine = body.replace(/\s+/g, " ").trim();
-  return oneLine.length > SUMMARY_MAX_CHARS ? `${oneLine.slice(0, SUMMARY_MAX_CHARS)}…` : oneLine;
-}
 
 /** 摘要行作者标注：user → 用户(id)；agent → id（装配层不查显示名，保持轻）。 */
 function authorLabel(message: Pick<RoomMessage, "authorKind" | "authorId">): string {
@@ -102,7 +89,7 @@ export function roomsSectionOf(inputs: readonly RoomSectionInput[], viewerAgentI
     lines.push(
       room.lastMessage === undefined
         ? "  最近一条房间消息：（还没有）"
-        : `  最近一条房间消息：${authorLabel(room.lastMessage)}: ${summarize(room.lastMessage.body)}（共 ${room.messageCount} 条；用 lifeos_room_messages(${room.projectId}, ${room.roomId}) 读全文）`,
+        : `  最近一条房间消息：${authorLabel(room.lastMessage)}: ${summarizeRoomText(room.lastMessage.body)}（共 ${room.messageCount} 条；用 lifeos_room_messages(${room.projectId}, ${room.roomId}) 读全文）`,
     );
   }
   return lines.join("\n") + tail;

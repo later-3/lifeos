@@ -33,11 +33,16 @@ import {
   peerSessionTitle, peerSnapshot, resolvePeer,
 } from "./peer.ts";
 import { appendPeerCall, peerProgressDetails, type PeerToolDetails, type SessionEntryWriter } from "./peer-call.ts";
-import { originsOf } from "./turn-origin.ts";
+import { originsOf, type TurnOrigin } from "./turn-origin.ts";
 import { activeScopeOf } from "./session-scope.ts";
 import { receiptRouteErrorText, receiptRouteOf } from "./receipt-route.ts";
-import { addMember, attachSession, createRoom, readRoom, removeMember, roomOfSession, roomsOfSession, sessionsRelatedTo, type Room } from "./room.ts";
+import { addMember, attachSession, createRoom, readRoom, removeMember, roomOfSession, roomsOfSession, sessionsRelatedTo, type Room, type RoomSession } from "./room.ts";
 import { readRoomMessages } from "./room-messages.ts";
+import {
+  applyChildVerdict, convergenceTextOf, delegateSelfLoopOf, markCallSettled,
+  newCallId, openCallsForParent, readCalls, registerCall,
+  type DelegateCall, type DelegateChild,
+} from "./delegate-coordination.ts";
 import { getSession, queueSessionInput, reserveTurn, runTurn, sessionExists } from "./agent-host.ts";
 import { isRunning } from "./session-runtime.ts";
 import { resolveHome } from "./home.ts";
@@ -88,8 +93,144 @@ function logFailureNote(failure: string | undefined): string {
   return failure === undefined ? "" : `\n⚠️ 房间日志 log.md 没写上（${failure}）—— 成员已生效，但那条记录缺了。`;
 }
 
+/*
+ * 投递块的唯一实现（Task 0054 · api 2.7）：send / back 回执 / delegate 派发与汇合，四条路径同一套
+ * 双路径投递（在跑 → 队列；空闲 → 占位起跑；占位失败 → 补偿进队）。
+ * 上一版 send 与 back 各写一份（差一个文案前缀），delegate 汇合是第三处 —— 不再抄第四遍。
+ *
+ * 返回 `{ queued }` 或 `{ failed }`；调用方决定 failed 怎么报（send/back 抛错，delegate 标 child 失败）。
+ * `session_idle`（占位/判忙之后竞态翻面）按已受理报告 —— 与被替换的两份旧行为一致；
+ * 这个竞态窗口的残余风险（消息可能没进队也没起跑）是既有行为，登记 todo 不在本 Task 修。
+ */
+type DispatchOutcome = { queued: boolean } | { failed: string };
+
+async function dispatchPeerTurn(
+  agentId: string,
+  sessionId: string,
+  text: string,
+  origin: TurnOrigin,
+  logLabel: string,
+): Promise<DispatchOutcome> {
+  const snapshot = await peerSnapshot(agentId, sessionId);
+  if (snapshot.state === "missing") return { failed: "session_not_found" };
+  if (snapshot.state === "running") {
+    const verdict = await queueSessionInput(agentId, sessionId, text, origin);
+    if ("code" in verdict && verdict.code !== "session_idle") {
+      return { failed: verdict.code === "error" ? verdict.message : verdict.code };
+    }
+    return { queued: true };
+  }
+  const slot = reserveTurn(agentId, sessionId);
+  if (slot === undefined) {
+    // 撞上"已受理未开跑"的窗口 → 补偿进队，绝不谎报已投递（与原 send/back 同一条纪律）
+    const verdict = await queueSessionInput(agentId, sessionId, text, origin);
+    if ("code" in verdict && verdict.code !== "session_idle") {
+      return { failed: verdict.code === "error" ? verdict.message : verdict.code };
+    }
+    return { queued: true };
+  }
+  const turn = runTurn(agentId, sessionId, text, { origin, reserved: slot });
+  void turn.then((result) => {
+    if (result.ok) return;
+    slot.release();
+    // 两种 reason 分开报（reviewer 0005 · P7-c r3 的 P1-N2）：上一版把"没装载"也当 busy，
+    // 日志写"理论上不可达"——于是这类事故从诞生起就没被当真过。
+    void log.error("agent-tools", logLabel, `后台回合没有起来（${result.reason}）`, {
+      details: { agent: agentId, sessionId, reason: result.reason },
+    });
+  }).catch((error: unknown) => {
+    void log.error("agent-tools", logLabel, "后台回合启动失败", {
+      details: { agent: agentId, sessionId, message: error instanceof Error ? error.message : String(error) },
+    });
+  });
+  return { queued: false };
+}
+
 /** back 回执的分支条目形状（与 agent-host 读侧同一形状，仅用于解析）。 */
 type OriginEntryLike = { type?: string; customType?: string; data?: unknown };
+
+/*
+ * delegate 核销分叉（Task 0054 · 单次汇合的核心）：当前会话若是某条 delegate call 的 child
+ *（按 origin.callId 精确配对——子 id `<delegateToolCallId>#<n>` 不会与普通 send 的裸 toolCallId 相撞），
+ * back 回执**不再投递**给 parent：只核销账本；全部 children 终态时向 parent 恰一次汇合通知（附全部摘要）。
+ *
+ * 为什么挂在回执而不是回合终态："完成"以回执为准（0051 拍板：删自动唤醒，改工具回执）。
+ * child 不回执 → call 永远 open —— 超时/budget 仲裁是明确的 todo（task-brief D5），
+ * 不在这里发明第二种"完成"判定（一个事实一套规则）。
+ *
+ * 未命中（普通 send 的 back）→ undefined，走原投递路径，零行为变化。
+ */
+async function settleDelegateReceiptIfMatched(
+  ctx: ToolContext,
+  origins: TurnOrigin[],
+  receiptText: string,
+  onUpdate: ((result: AgentToolResult<PeerToolDetails>) => void) | undefined,
+): Promise<AgentToolResult<PeerToolDetails> | undefined> {
+  if (ctx.sessionId === undefined || ctx.sessionId === "") return undefined;
+  // 取最后一条 kind:"agent" 的 origin（与 receiptRouteOf 同一手法）；缺 callId/initiatorSessionId → 非 delegate 形态
+  let parentAgentId = "";
+  let parentSessionId = "";
+  let childCallId = "";
+  for (let i = origins.length - 1; i >= 0; i -= 1) {
+    const origin = origins[i];
+    if (origin?.kind !== "agent") continue;
+    parentAgentId = origin.agentId;
+    parentSessionId = origin.initiatorSessionId ?? "";
+    childCallId = origin.callId ?? "";
+    break;
+  }
+  if (childCallId === "" || parentSessionId === "") return undefined;
+  const applied = await applyChildVerdict(ctx.projectId, parentAgentId, parentSessionId, childCallId, {
+    status: "done", receiptText,
+  });
+  if (!applied.ok) {
+    if (applied.reason === "already_terminal") {
+      // 重复回执：幂等，不报错也不二次投递（第一次摘要已入库，第二次不比它更真）
+      return {
+        content: [{ type: "text", text: `这个子任务（${childCallId}）已经核销过了；本次回执没有重复入账，也没有再次通知派活方。` }],
+        details: { agent: parentAgentId, sessionId: parentSessionId, conversationCreated: false, queued: false, completionWillArriveIn: null, direction: "back" },
+      };
+    }
+    return undefined; // call_not_found → 普通 send 的 back，走原路径
+  }
+  const call = applied.call;
+  const remaining = openCallsForParent(applied.file.calls, call.parentAgentId, call.parentSessionId);
+  const settledNote = remaining.length === 0 ? undefined : `还剩 ${remaining.reduce((n, r) => n + r.children.length, 0)} 个子任务未完成`;
+  if (remaining.length === 0) {
+    /*
+     * 全部终态 → 恰一次汇合。origin 用最后核销 child 的身份 + via=lifeos_delegate，
+     * **不带 initiatorSessionId**：这轮不是派活，parent 对汇合通知调 back 会得到
+     * no_initiator_session（可行动报错），不会把回执地址错挂到汇合通知上。
+     */
+    const selfName = ((await readAgent(ctx.agentId))?.name ?? "").trim();
+    const origin: TurnOrigin = {
+      kind: "agent",
+      agentId: ctx.agentId,
+      ...(selfName !== "" ? { name: selfName } : {}),
+      via: "lifeos_delegate",
+    };
+    const dispatched = await dispatchPeerTurn(call.parentAgentId, call.parentSessionId, convergenceTextOf(call), origin, "lifeos_delegate");
+    if ("failed" in dispatched) {
+      // 失败必须可见（backend 2.9）：settledAt 不写（账本保持"未通知"事实），第一版不重试（todo）
+      void log.error("agent-tools", "lifeos_delegate", `汇合通知投递失败（call ${call.id}）`, {
+        details: { agent: call.parentAgentId, sessionId: call.parentSessionId, message: dispatched.failed },
+      });
+    } else {
+      await markCallSettled(ctx.projectId, call.id, new Date().toISOString());
+    }
+  }
+  const text = remaining.length === 0
+    ? `已核销（call ${call.id}）：全部子任务已终态。汇合通知（含全部回执摘要）已送达派活方 ${call.parentAgentId}（会话 ${call.parentSessionId}）——你的回执文本已入账，无需再发。`
+    : `已核销（call ${call.id}，${settledNote}）：回执已入账，**不要**再向派活方单独发回执——全部子任务完成后系统会发一次汇合通知（含全部摘要）。`;
+  onUpdate?.({
+    content: [{ type: "text", text: remaining.length === 0 ? `delegate 汇合（call ${call.id}）已送达 ${call.parentAgentId}` : `delegate child 已核销（call ${call.id}）` }],
+    details: { agent: call.parentAgentId, sessionId: call.parentSessionId, conversationCreated: false, queued: false, completionWillArriveIn: null, direction: "back" },
+  });
+  return {
+    content: [{ type: "text", text }],
+    details: { agent: call.parentAgentId, sessionId: call.parentSessionId, conversationCreated: false, queued: false, completionWillArriveIn: null, direction: "back" },
+  };
+}
 
 /*
  * back 回执（Task 0051）：投回**派活给当前会话的那条会话**。
@@ -119,6 +260,12 @@ async function deliverBackReceipt(
   const origins = originsOf(state.session.sessionManager.getBranch() as ReadonlyArray<OriginEntryLike>);
   const route = receiptRouteOf(origins);
   if (!route.ok) throw new Error(receiptRouteErrorText(route.reason));
+  /*
+   * delegate 核销分叉（Task 0054）：命中 delegate call 的 child → 只核销不投递（全部终态时由这里
+   * 向派活方恰一次汇合）；未命中 → 继续下面的普通 back 投递，零行为变化。
+   */
+  const delegateSettled = await settleDelegateReceiptIfMatched(ctx, origins, message, onUpdate);
+  if (delegateSettled !== undefined) return delegateSettled;
   // ⑥ 存在性照走（回执不新建会话——派活方会话没了就是没了，不猜不迁就）
   const exists = await sessionExists(route.agentId, route.sessionId).catch(() => false);
   if (!exists) {
@@ -147,38 +294,11 @@ async function deliverBackReceipt(
     callId: toolCallId,
     receipt: true as const,
   };
-  const queued = snapshot.state === "running";
-  let queuedNow = queued;
-  if (queued) {
-    const verdict = await queueSessionInput(route.agentId, route.sessionId, message, origin);
-    if ("code" in verdict && verdict.code !== "session_idle") {
-      throw new Error(`Could not queue the receipt for ${route.agentId}: ${verdict.code === "error" ? verdict.message : verdict.code}`);
-    }
+  const dispatched = await dispatchPeerTurn(route.agentId, route.sessionId, message, origin, "lifeos_send");
+  if ("failed" in dispatched) {
+    throw new Error(`Could not queue the receipt for ${route.agentId}: ${dispatched.failed}`);
   }
-  else {
-    const slot = reserveTurn(route.agentId, route.sessionId);
-    if (slot === undefined) {
-      // 撞上"已受理未开跑"的窗口 → 补偿进队，绝不谎报已投递（与普通 send 同一条纪律）
-      const verdict = await queueSessionInput(route.agentId, route.sessionId, message, origin);
-      if ("code" in verdict && verdict.code !== "session_idle") {
-        throw new Error(`Could not queue the receipt for ${route.agentId}: ${verdict.code === "error" ? verdict.message : verdict.code}`);
-      }
-      queuedNow = true;
-    } else {
-      const turn = runTurn(route.agentId, route.sessionId, message, { origin, reserved: slot });
-      void turn.then((result) => {
-        if (result.ok) return;
-        slot.release();
-        void log.error("agent-tools", "lifeos_send", `back 回执的回合没有起来（${result.reason}）`, {
-          details: { agent: route.agentId, sessionId: route.sessionId, reason: result.reason },
-        });
-      }).catch((error: unknown) => {
-        void log.error("agent-tools", "lifeos_send", "back 回执的回合启动失败", {
-          details: { agent: route.agentId, sessionId: route.sessionId, message: error instanceof Error ? error.message : String(error) },
-        });
-      });
-    }
-  }
+  const queuedNow = dispatched.queued;
   // 记进本会话的 peer 调用链（前端工具块「查看对话过程」的句柄，与 send/ask 同一落点）
   appendPeerCall(ctx.sessionEntries, { toolCallId, peerSessionId: route.sessionId, peerAgentId: route.agentId });
   onUpdate?.({
@@ -634,7 +754,7 @@ export function createAgentTools(ctx: ToolContext) {
    * 名字和 `RoomSession.peerAgentId`（对端）重名，就是那次填反的入口。**别改回这个名字。**
    */
   const attachNewSessionToRoom = async (input: {
-    ownerAgentId: string; sessionId: string; created: boolean; via: "ask" | "send";
+    ownerAgentId: string; sessionId: string; created: boolean; via: "ask" | "send" | "delegate";
   }): Promise<{ roomId: string; projectId: string; alsoIn?: Array<{ roomId: string; projectId: string }> } | undefined> => {
     if (!input.created) return undefined;
     if (ctx.sessionId === undefined) return undefined;
@@ -903,8 +1023,8 @@ export function createAgentTools(ctx: ToolContext) {
        */
 
       // 重入守卫（T8）：目标正在跑 → 进**我们自己的队列**（E 阶段；不再用 Pi 的 followUp）。
+      // 投递双路径收在 dispatchPeerTurn 里（Task 0054 · api 2.7：send/back/delegate 同一份）。
       const before = await peerSnapshot(peer.conversation.agentId, sessionId, taskId);
-      const queued = before.state === "running";
       /*
        * 回执地址随消息走（阶段 C）：`initiatorSessionId` + `callId` 写进目标会话的 turn origin。
        *
@@ -921,46 +1041,11 @@ export function createAgentTools(ctx: ToolContext) {
         ...(ctx.sessionId !== undefined ? { initiatorSessionId: ctx.sessionId } : {}),
         callId: toolCallId,
       };
-      let queuedNow = queued;
-      if (queued) {
-        /*
-         * 会话在跑 → 进队。`origin` 整份进队列项：它带着 `initiatorSessionId` + `callId`，
-         * 下发时原样交给 `runTurn`，所以"排队的那一轮跑完 → 叫醒我"与直接发的那条完全一样。
-         */
-        const verdict = await queueSessionInput(peer.conversation.agentId, sessionId, params.message, origin);
-        if ("code" in verdict && verdict.code !== "session_idle") {
-          throw new Error(`Could not queue the message for ${targetAgent}: ${verdict.code === "error" ? verdict.message : verdict.code}`);
-        }
+      const dispatched = await dispatchPeerTurn(peer.conversation.agentId, sessionId, params.message, origin, "lifeos_send");
+      if ("failed" in dispatched) {
+        throw new Error(`Could not queue the message for ${targetAgent}: ${dispatched.failed}`);
       }
-      else {
-        // `send` 的语义是"发出去就返回"：先同步占位判胜负，再后台跑整轮（不 await 整轮）。
-        // 占位失败 = 刚好撞上"已受理未开跑"的窗口（02-design L1）→ 补偿进队，绝不谎报已投递。
-        const slot = reserveTurn(peer.conversation.agentId, sessionId);
-        if (slot === undefined) {
-          const verdict = await queueSessionInput(peer.conversation.agentId, sessionId, params.message, origin);
-          if ("code" in verdict && verdict.code !== "session_idle") {
-            throw new Error(`Could not queue the message for ${targetAgent}: ${verdict.code === "error" ? verdict.message : verdict.code}`);
-          }
-          queuedNow = true;
-        } else {
-          const turn = runTurn(peer.conversation.agentId, sessionId, params.message, { origin, reserved: slot });
-          void turn.then((result) => {
-            if (result.ok) return;
-            slot.release();
-            /*
-             * 两种 reason 分开报（reviewer 0005 · P7-c r3 的 P1-N2）：上一版把"没装载"也当 busy，
-             * 日志写"理论上不可达"——于是这类事故从诞生起就没被当真过。
-             */
-            void log.error("agent-tools", "lifeos_send", `后台回合没有起来（${result.reason}）`, {
-              details: { agent: peer.conversation.agentId, sessionId, reason: result.reason },
-            });
-          }).catch((error: unknown) => {
-            void log.error("agent-tools", "lifeos_send", "后台回合启动失败", {
-              details: { agent: peer.conversation.agentId, sessionId, message: error instanceof Error ? error.message : String(error) },
-            });
-          });
-        }
-      }
+      const queuedNow = dispatched.queued;
 
       /*
        * 到这里消息**确实投递了**（已排队 或 已占位起跑），才记进房间。
@@ -986,6 +1071,194 @@ export function createAgentTools(ctx: ToolContext) {
           completionWillArriveIn: ctx.sessionId ?? null,
           projectId: projectIdParam, featureId: featureIdParam, taskId,
           ...(hints !== undefined ? { room: hints } : {}),
+        },
+      };
+    },
+  });
+
+  /*
+   * lifeos_delegate（Task 0054）：多子任务派发 + 单次汇合。
+   * 与 lifeos_send 的分工：单个子任务用 send；一批子任务、全部完成后才要一次唤醒，用 delegate。
+   * 每条 child 复用 send 的校验与投递链（api 2.7 一处实现）：resolvePeer / cwdOfProject /
+   * validateScope / peerConversation / dispatchPeerTurn —— 不写第二份。
+   * child 恒新会话（并行隔离：协作规范 §3「并行写各自独立 worktree」；一 child 一会话一任务边界）。
+   */
+  const delegateParameters = Type.Object({
+    children: Type.Array(Type.Object({
+      agent: Type.String({ description: "Target Life OS agent id (e.g. 'coder')." }),
+      message: Type.String({ description: "The task for this child, with everything it needs to start. Do not pass large content — write handoff docs, send the path." }),
+      projectId: Type.Optional(Type.String({ description: "Project for this child. Defaults to your current project." })),
+      featureId: Type.Optional(Type.String({ description: "Feature this child works on. Must be paired with taskId; omit both to dispatch without a task scope." })),
+      taskId: Type.Optional(Type.String({ description: "Four-digit task id. Must be paired with featureId." })),
+    }), { minItems: 1, description: "One or more child dispatches (each gets its own fresh session)." }),
+    roomIds: Type.Optional(Type.Array(Type.String(), { description: "Room ids (in your current project) to attach every child session to. Optional." })),
+  });
+
+  const delegate = defineTool({
+    name: "lifeos_delegate",
+    label: "Dispatch several children and get ONE convergence wake-up",
+    description:
+      "Dispatch one or more child tasks to other Life OS agents; each child gets its own fresh session and works in parallel. "
+      + "The difference from lifeos_send: send = one child, its receipt interrupts you when it finishes. "
+      + "delegate = N children, and you are woken exactly ONCE — a single convergence notice with every child's receipt summary, "
+      + "delivered after ALL children are settled (done or failed). Child receipts are consumed by the ledger, not delivered to you one by one. "
+      + "Each child must name agent (+ optional projectId; featureId/taskId must be paired if given). "
+      + "You get back a callId and the per-child dispatch status; a failed child is listed with its reason — retry it with lifeos_send if needed. "
+      + "When a child finishes it calls lifeos_send(kind=back) as usual; the ledger settles it silently. "
+      + "Do not poll children while waiting — the convergence notice will arrive in this conversation. "
+      + "IMPORTANT: do not pass large content in messages; write handoff documents and send paths.",
+    promptSnippet: "Dispatch multiple child tasks; you are woken once with all receipts when every child settles",
+    promptGuidelines: [
+      "Use lifeos_delegate for multi-child work where you want ONE wake-up instead of one per child; use lifeos_send for a single child.",
+      "Do not poll delegated children; the convergence notice (all receipt summaries) arrives in your conversation when every child is done or failed.",
+      "A failed child (bad feature/task/agent, or a dispatch error) is listed in the delegate result with its reason — retry that one with lifeos_send.",
+      "Circular-dispatch guard: if a child agent currently waits on you (it delegated to you and is unsettled), delegating back to it is rejected — wait for the convergence notice first.",
+    ],
+    parameters: delegateParameters,
+    async execute(toolCallId, params, _signal, onUpdate) {
+      /*
+       * 汇合通知要投回发起方会话——没有会话上下文的 delegate 等于 send×N（丢失"单次汇合"承诺），
+       * 所以这里比 send 更严格：sessionId 必须存在。
+       */
+      if (ctx.sessionId === undefined || ctx.sessionId === "") {
+        throw new Error("invalid_request: delegate 需要会话上下文（sessionId 缺失）——汇合通知要投回你的会话；请在你自己的会话里调用");
+      }
+      const selfName = ((await readAgent(ctx.agentId))?.name ?? "").trim();
+      const callId = newCallId();
+      const nowIso = () => new Date().toISOString();
+      const children: DelegateChild[] = [];
+      const report: string[] = [];
+      for (const [index, spec] of params.children.entries()) {
+        const childCallId = `${toolCallId}#${index + 1}`;
+        const childAgent = spec.agent?.trim() ?? "";
+        const childProject = spec.projectId?.trim() !== "" && spec.projectId?.trim() !== undefined ? spec.projectId.trim() : ctx.projectId;
+        const featureId = spec.featureId?.trim() ?? "";
+        const taskId = spec.taskId?.trim() ?? "";
+        // 失败收集：单个 child 校验/投递失败不中断整个 delegate——部分成功是正常形态，失败如实列出（task-brief D3）。
+        const failChildSpec = (reason: string) => {
+          children.push({
+            callId: childCallId, childAgentId: childAgent, childSessionId: "",
+            projectId: childProject, featureId, taskId, status: "failed", reason, receiptAt: nowIso(),
+          });
+          report.push(`- ❌ ${childAgent}: ${reason}`);
+        };
+        if (childAgent === "") {
+          failChildSpec("agent 缺失——每条 child 都要写目标 agent id");
+          continue;
+        }
+        if ((featureId === "") !== (taskId === "")) {
+          failChildSpec(`featureId/taskId 必须成对给出（现在 featureId=${featureId === "" ? "缺" : "有"}，taskId=${taskId === "" ? "缺" : "有"}）；要么都给，要么都不给（无 scope 派发）`);
+          continue;
+        }
+        // ② agent / ③ project / ④⑤ scope——与 send 同一套函数（api 2.7）
+        const resolved = await resolvePeer(ctx.agentId, childAgent);
+        if (!resolved.ok) {
+          failChildSpec(peerErrorText(resolved.code, childAgent));
+          continue;
+        }
+        const cwd = await cwdOfProject(ctx.agentId, childProject);
+        if (!cwd.ok) {
+          failChildSpec(`project_not_found: ${childProject}（${cwd.message}）`);
+          continue;
+        }
+        if (featureId !== "") {
+          const scopeVerdict = await validateScope({ projectId: childProject, featureId, taskId }, childAgent);
+          if (!scopeVerdict.ok) {
+            failChildSpec(`${scopeVerdict.code}: ${scopeVerdict.message}`);
+            continue;
+          }
+        }
+        // 循环依赖（task-brief D4 · 1 层）：目标正等你（它派给你的 open call 未结）时再派它 = 环，报错给人。
+        // 已知局限（02-design §4）：跨项目不覆盖、≥3 节点环不覆盖（全图 BFS 登记 todo）。
+        const ledger = await readCalls(ctx.projectId);
+        if (delegateSelfLoopOf(ledger.calls, ctx.agentId, childAgent)) {
+          failChildSpec(`循环依赖：${childAgent} 名下有一条未结的 call 派给了你——你再派它会形成环。先等它的汇合通知，或用 lifeos_session_read 查它的进度`);
+          continue;
+        }
+        // ⑥ 派发：恒新会话（并行隔离），投递与 send 同一套 dispatchPeerTurn
+        const peer = await peerConversation(ctx.agentId, childAgent, childProject, cwd.cwd, { newSession: true });
+        if (!peer.ok) {
+          failChildSpec(peerErrorText(peer.code, childAgent, peer.available, undefined, peer.message));
+          continue;
+        }
+        const { sessionId } = peer.conversation;
+        if (featureId !== "") {
+          const targetState = await getSession(childAgent, sessionId);
+          if (targetState !== undefined) {
+            await setSessionScope(targetState.session.sessionManager, { projectId: childProject, featureId, taskId }, childAgent);
+          }
+        }
+        const origin: TurnOrigin = {
+          kind: "agent",
+          agentId: ctx.agentId,
+          ...(selfName !== "" ? { name: selfName } : {}),
+          via: "lifeos_delegate",
+          initiatorSessionId: ctx.sessionId,
+          callId: childCallId,
+        };
+        const dispatched = await dispatchPeerTurn(childAgent, sessionId, spec.message, origin, "lifeos_delegate");
+        if ("failed" in dispatched) {
+          failChildSpec(`投递失败：${dispatched.failed}`);
+          continue;
+        }
+        children.push({
+          callId: childCallId, childAgentId: childAgent, childSessionId: sessionId,
+          projectId: childProject, featureId, taskId, status: "open", dispatchedAt: nowIso(),
+        });
+        report.push(`- ✅ ${childAgent} → 新会话 ${sessionId}${featureId !== "" ? `（${featureId}/${taskId}）` : ""}${dispatched.queued ? "（排队）" : ""}`);
+        // 自动记进房间（与 send 同一钩子，via=delegate）；显式 roomIds 逐个 attach
+        await attachNewSessionToRoom({ ownerAgentId: childAgent, sessionId, created: peer.conversation.created, via: "delegate" });
+        for (const roomId of params.roomIds ?? []) {
+          const attached = await attachSession(ctx.projectId, roomId, {
+            agentId: childAgent, sessionId, via: "delegate", addedBy: ctx.agentId, peerAgentId: ctx.agentId,
+          });
+          if (!attached.ok) report.push(`  ⚠️ 房间 ${roomId} 关联失败（${attached.message}）——派发已生效，房间里看不到这条会话`);
+        }
+      }
+      const call: DelegateCall = {
+        id: callId,
+        parentAgentId: ctx.agentId,
+        parentSessionId: ctx.sessionId,
+        projectId: ctx.projectId,
+        children,
+        createdAt: nowIso(),
+        ...(params.roomIds !== undefined && params.roomIds.length > 0 ? { roomId: params.roomIds[0] } : {}),
+      };
+      /*
+       * 账本必须在 children 已投递之后写吗？不——先登记后投递会丢"实际投递结果"，
+       * 先投递后登记的话，登记失败（极端：盘满）会让核销匹配不到 call → child 回执退化成普通 back
+ * （逐条打断，丢"单次汇合"承诺但不丢消息）。这个降级必须大声说出来，不能静默。
+       */
+      try {
+        await registerCall(ctx.projectId, call);
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
+        void log.error("agent-tools", "lifeos_delegate", `账本写入失败（call ${callId}）——核销/汇合链不可用`, {
+          details: { callId, message },
+        });
+        report.push(`⚠️ 账本写入失败（${message}）：子任务已投递，但回执将逐条直达（没有单次汇合）；请把 callId ${callId} 报给用户排查磁盘。`);
+      }
+      const dispatchedCount = children.filter((c) => c.status === "open").length;
+      const failedCount = children.length - dispatchedCount;
+      const summaryLine = dispatchedCount === children.length
+        ? `已派发 ${dispatchedCount}/${children.length} 个子任务（call ${callId}，各自新会话）。`
+        : `已派发 ${dispatchedCount}/${children.length} 个子任务（call ${callId}），${failedCount} 条失败（原因见下）。`;
+      const convergenceLine = dispatchedCount > 0
+        ? "全部完成后系统会向本会话发一次汇合通知（含全部子任务回执摘要）——在那之前不要轮询单个 child。"
+        : "没有任何一条投递成功——没有汇合可等；请根据失败原因修正后重派（用 lifeos_send 或重新 delegate）。";
+      onUpdate?.({
+        content: [{ type: "text", text: `delegate（call ${callId}）：${dispatchedCount} 投递 / ${failedCount} 失败` }],
+        details: { callId, dispatched: dispatchedCount, failed: failedCount },
+      });
+      return {
+        content: [{ type: "text", text: `${summaryLine}\n${convergenceLine}\n${report.join("\n")}` }],
+        details: {
+          callId,
+          children: children.map((c) => ({
+            agent: c.childAgentId, sessionId: c.childSessionId, status: c.status,
+            ...(c.reason !== undefined ? { reason: c.reason } : {}),
+          })),
+          ...(params.roomIds !== undefined && params.roomIds.length > 0 ? { roomIds: params.roomIds } : {}),
         },
       };
     },
@@ -1809,7 +2082,7 @@ export function createAgentTools(ctx: ToolContext) {
 
   // 能力过滤：feature 写工具只在有能力时注册（不存在，而非调了被拒）。
   // 建自己的 feature 是默认能力 → featureCreate 恒在；跨 agent 的两个工具需 feature-admin。
-  const all = [create, remove, taskCreate, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, mediaCatalog, mediaAvatarSet, roomCreate, roomGet, roomMembers, roomSessions, roomMessages, roomAddMember, roomRemoveMember, roomAttachSession, featureCreate];
+  const all = [create, remove, taskCreate, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, mediaCatalog, mediaAvatarSet, roomCreate, roomGet, roomMembers, roomSessions, roomMessages, roomAddMember, roomRemoveMember, roomAttachSession, featureCreate];
   if (has("feature-admin")) all.push(featureAddMember, featureAddTask);
   return all;
 }

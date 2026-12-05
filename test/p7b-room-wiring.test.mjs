@@ -289,7 +289,7 @@ test("T-F2h【跨层】反查按真实 owner 命中；按发起方查不到（�
  *
  * 活性：把 `attachNewSessionToRoom` 挪回早退分支之前 → 本条红。
  */
-test("T-F2l【P2-N1】send 的自动关联在排队/占位判定之后（失败时不留下房间条目）", async () => {
+test("T-F2l【P2-N1】send 的自动关联在投递判定之后（失败时不留下房间条目）", async () => {
   const { readFile } = await import("node:fs/promises");
   const source = await readFile(new URL("../src/agent-tools.ts", import.meta.url), "utf8");
   const sendStart = source.indexOf('name: "lifeos_send"');
@@ -297,22 +297,19 @@ test("T-F2l【P2-N1】send 的自动关联在排队/占位判定之后（失败�
   assert.ok(sendStart > 0 && mediaStart > sendStart, "前置：找到 send 那一段");
   const send = source.slice(sendStart, mediaStart);
 
-  const firstQueueOrReserve = Math.min(
-    ...["await queueSessionInput(", "const slot = reserveTurn("]
-      .map((needle) => send.indexOf(needle))
-      .filter((at) => at >= 0),
-  );
   /*
-   * 找**第一处** attachNewSessionToRoom 调用，不找某个具体变量名 ——
-   * 第一版写成 `const hints = await attachNewSessionToRoom(`，而活性探针用的是 `const h = …`，
-   * 于是探针插在判定点之前、这条仍然绿（**断言认名字，就会漏掉改了名字的那一处**）。
+   * Task 0054 重构：投递双路径（queue / reserve / 补偿进队）收进 dispatchPeerTurn（api 2.7 一处实现），
+   * send 段的判定点变成那次调用；不变量不变 —— attach 必须在投递（含失败 throw）之后。
+   * helper 内部的 queue/reserve 顺序另由 delegate-flow 的 D 系列链路测试守住（投递失败 → child failed，
+   * 不会走到 attach）。
    */
+  const dispatchAt = send.indexOf("await dispatchPeerTurn(");
   const attachAt = send.indexOf("attachNewSessionToRoom(");
-  assert.ok(firstQueueOrReserve > 0, "前置：找到了排队/占位判定");
+  assert.ok(dispatchAt > 0, "前置：找到了投递调用");
   assert.ok(attachAt > 0, "前置：找到了关联调用");
-  assert.ok(attachAt > firstQueueOrReserve,
-    `send 的关联必须在排队/占位之后（实测 attachAt=${attachAt} / 判定点=${firstQueueOrReserve}）`
-    + " —— 放在之前，`queueSessionInput` 一 throw 就是「房间已记、消息没发」");
+  assert.ok(attachAt > dispatchAt,
+    `send 的关联必须在投递判定之后（实测 attachAt=${attachAt} / 判定点=${dispatchAt}）`
+    + " —— 放在之前，投递一 throw 就是「房间已记、消息没发」");
 });
 
 /*
