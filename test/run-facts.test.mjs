@@ -124,3 +124,30 @@ test("applyRunningFacts：服务端说在跑 → 补上并写归属", () => {
   assert.deepEqual(next.snapRunning, ["s9"]);
   assert.equal(next.meta.s9?.agentId, "a1");
 });
+
+/*
+ * Task 0029 · 复现（用户 2026-12-04：「打断了对话，消息队列还在，但没有办法手动发送了」）。
+ *
+ * 场景：页面加载时回合在跑（snapshot 把会话写进 snapRunning）→ 用户打断 →
+ * turn(done) 事件到达。turn 终态只更新 lastTurn，**不清 snapRunning**；
+ * isRunning = snapRunning.includes ∪ lastTurn.running，两个条件一真即真 →
+ * 打断后 isRunning 恒真（直到 30s 对账），QueueBar 一直显示「本轮结束后自动发出」
+ * 且**不渲染「继续发送」按钮**（queue-panel.tsx 只在 !running 时出按钮）——
+ * 而打断的队列永远不会自动发（queue-dispatch 打断结局=保留）。用户等一个不会来的自动发送。
+ */
+test("T0029 打断收敛：turn 终态必须把该会话从 snapRunning 摘掉（否则打断后按钮缺失）", () => {
+  // 页面加载时会话 A 在跑（快照写入 snapRunning）
+  let f = applyRunEvent(emptyRunFacts(), { type: "snapshot", running: [{ sessionId: "A" }] }, 0);
+  assert.equal(isRunning(f, "A"), true);
+  // 用户打断 → 服务端发 turn(done)（agent-host.ts 打断走 done 分支，done 事件带 aborted）
+  f = applyRunEvent(f, { sessionId: "A", type: "turn", turnId: "t1", state: "done" }, 1);
+  assert.equal(isRunning(f, "A"), false, "turn 终态后 isRunning 必须收敛 —— 否则打断后 QueueBar 永远不出「继续发送」按钮");
+  // 别的会话不受牵连：B 还在快照里就还在跑
+  let g = applyRunEvent(emptyRunFacts(), { type: "snapshot", running: [{ sessionId: "A" }, { sessionId: "B" }] }, 0);
+  g = applyRunEvent(g, { sessionId: "A", type: "turn", turnId: "t1", state: "done" }, 1);
+  assert.equal(isRunning(g, "B"), true, "终态只摘它自己的会话");
+  // 同一条断言对 error 终态也成立（异常结束同样要能手动续发）
+  let h = applyRunEvent(emptyRunFacts(), { type: "snapshot", running: [{ sessionId: "C" }] }, 0);
+  h = applyRunEvent(h, { sessionId: "C", type: "turn", turnId: "t2", state: "error" }, 1);
+  assert.equal(isRunning(h, "C"), false, "error 终态同样收敛");
+});

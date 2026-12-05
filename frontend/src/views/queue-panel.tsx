@@ -54,6 +54,8 @@ export type PendingActions = {
   onMove: (item: QueueItem, to: number) => void;
   onEdit: (item: QueueItem) => void;
   onRemove: (item: QueueItem) => void;
+  /** 立即发送这一条（Task 0029，用户拍板）：打断后用户心智在气泡上找发送，不在状态条。 */
+  onSendNow: (item: QueueItem) => void;
   /** 正在编辑的那一条（就地展开成输入框）。 */
   editing: { id: string; text: string } | undefined;
   onEditChange: (next: { id: string; text: string } | undefined) => void;
@@ -113,6 +115,18 @@ export function PendingMessage({ item, index, total, actions }: {
             <PendingImageStrip images={item.images} />
           </div>
           <span className="flex items-center gap-0.5">
+            {/**
+              * 立即发送（Task 0029，用户 2026-12-04 拍板）：用户心智在**这条消息**上找发送 ——
+              * 他没找到输入框上方状态条的小按钮（那是队列整体的出口，不是这条消息的）。
+              * 文字 MicroButton 而不是图标：可发现性就是本动作的目的，图标做不到；
+              * tone=accent 与 QueueBar 的「继续发送」同一视觉语义（都是"发出去"的主操作）。
+              * 发送逻辑在后端一个原子端点（`POST …/queue/:id/send`），不在这里拼 move+resume
+              * 两段请求（api 2.7：一个动作一处实现；中间态会让顺序被改了却没发出去）。
+              */}
+            <MicroButton tone="accent" disabled={actions.busy} data-testid="pending-send-now"
+              onClick={() => actions.onSendNow(item)}>
+              立即发送
+            </MicroButton>
             <IconButton label="上移" size="sm" disabled={actions.busy || index === 0}
               onClick={() => actions.onMove(item, index - 1)}>
               <AppIcon name="arrow-up" size={12} />

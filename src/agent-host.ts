@@ -34,7 +34,7 @@ import type { ModelRef } from "./model-follow-types.ts";
 // 不再依赖调用方传 notify，也不再产生 agents → agent-host 的循环 import（2026-10-20）。
 import { broadcast, isOnSession, publish, type AgentEvent } from "./events.ts";
 import { sessionViewsOf, sessionViewsReady, type TurnOutcome } from "./session-views.ts";
-import { dispatchNextAfterTurn, setQueueDispatcher } from "./queue-dispatch.ts";
+import { dispatchNextAfterTurn, dispatchQueuedItem, setQueueDispatcher } from "./queue-dispatch.ts";
 import { clearQueued, enqueue, setQueueChangeListener } from "./session-queue.ts";
 import { appendNotice, readNotices, setNoticeChangeListener, unreadCountOf } from "./notices.ts";
 import { titleFromFirstMessage } from "./session-title.ts";
@@ -1735,6 +1735,18 @@ export async function resumeQueue(agentId: string, sessionId: string): Promise<{
   if (sessionBusyOf(agentId, sessionId)) return { ok: false, code: "session_running", message: "会话正在跑，等它结束或先打断" };
   const sent = await dispatchNextAfterTurn({ agentId, sessionId, ending: "done" });
   return { ok: true, sent: sent === 1 };
+}
+
+/**
+ * 手动下发**指定的那一条**（Task 0029 单条立即发送）：用户心智在气泡上找发送 ——
+ * 点哪条发哪条，其余顺序不变。忙判定与 `resumeQueue` 共用 `sessionBusyOf`
+ * （backend 2.18：发言权只有一处判定）；下发走 `dispatchQueuedItem`（失败放回原位置）。
+ */
+export async function sendQueuedItemNow(agentId: string, sessionId: string, itemId: string): Promise<{ ok: true; sent: boolean } | { ok: false; code: string; message: string }> {
+  if (sessionBusyOf(agentId, sessionId)) return { ok: false, code: "session_running", message: "会话正在跑，等它结束或先打断" };
+  const result = await dispatchQueuedItem({ agentId, sessionId, itemId });
+  if (!result.ok) return { ok: false, code: "queue_item_not_found", message: "找不到这条排队消息" };
+  return { ok: true, sent: result.sent };
 }
 
 /** 压缩上下文（Pi `compact()`：会先 abort 当前 run）。 */

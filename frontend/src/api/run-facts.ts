@@ -85,6 +85,19 @@ export function applyRunEvent(facts: RunFacts, event: RunStreamEvent, now: numbe
      * 那之后队列仍然非空（还剩几条）。清不清由服务端 `queue_changed` 说了算 ——
      * 前端凭"这一轮结束了"猜一次，会让用户看到队列先消失再出现。
      */
+    /*
+     * 终态必须把该会话从 snapRunning 里摘掉（Task 0029）。
+     *
+     * snapRunning 只在连接建立/重连的 snapshot 与 30s 对账时整体替换 ——
+     * 页面加载时回合在跑的会话，终态事件到达后若不清，`isRunning = snapRunning ∪ lastTurn`
+     * 两个条件一真即真 → 打断/完成后 isRunning 恒真（最长 30s），QueueBar 因此不渲染
+     * 「继续发送」按钮（queue-panel 只在 !running 时出）—— 而打断的队列永远不会自动发，
+     * 用户在等一个不会来的自动发送（2026-12-04 用户实测「没有办法手动发送」）。
+     * 快照仲裁不受影响：snapshot 仍整体替换（T7f 兑底语义不变）。
+     */
+    if (event.state !== "running" && facts.snapRunning.includes(sid)) {
+      return { ...facts, snapRunning: facts.snapRunning.filter((running) => running !== sid), lastTurn, unread, meta };
+    }
     return { ...facts, lastTurn, unread, meta };
   }
   return facts;

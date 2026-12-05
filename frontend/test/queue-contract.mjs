@@ -222,6 +222,33 @@ try {
   await page.waitForTimeout(800);
   check("4d 继续发送：真的发了请求", queueRequests.some((item) => item.endsWith("/queue/resume")), queueRequests.slice(-3).join(" | "));
 
+  /* ── 8. 每条气泡上的「立即发送」（Task 0029，用户拍板）──────────── */
+
+  /*
+   * 用户 2026-12-04 的原话是「消息队列还在，但没有办法手动发送」——他没找到状态条的小按钮。
+   * 产品拍板：**在气泡上找发送**。所以每条 pending-message 必须有自己的「立即发送」，
+   * 且点下去发的是**那一条**的端点（`/queue/:itemId/send`），不是队首的 resume。
+   * 几何断言（testing 2.15）：按钮有真实盒子（不是 0×0 的假元素）。
+   */
+  const sendNowButtons = page.locator("[data-testid='pending-message'] [data-testid='pending-send-now']");
+  const sendNowCount = await sendNowButtons.count();
+  check("8a 每条气泡都有「立即发送」", sendNowCount === (await pending.count()),
+    `气泡 ${await pending.count()} 条，按钮 ${sendNowCount} 个`);
+  if (sendNowCount > 0) {
+    const sendBox = await sendNowButtons.first().boundingBox();
+    check("8b 「立即发送」有真实几何", sendBox !== null && sendBox.width > 30 && sendBox.height > 16,
+      sendBox !== null ? `${Math.round(sendBox.width)}×${Math.round(sendBox.height)}` : "无盒子");
+    /* 前面的动作流（删/resume）已消费队列到只剩一条。先记下它自己的 id 再点 ——
+       点击后这条会被消费（队列项真的被取出投递），取不到属性了。 */
+    const clickedId = await page.locator("[data-testid='pending-message']").first().getAttribute("data-queue-id");
+    await page.locator("[data-testid='pending-message']").first().locator("[data-testid='pending-send-now']").click();
+    await page.waitForTimeout(800);
+    const sendPath = queueRequests.find((item) => item.includes("/queue/") && item.endsWith("/send"));
+    check("8c 点某条 → 发的是它的 send 端点（不是 resume）",
+      sendPath !== undefined && clickedId !== null && sendPath.includes(`/${clickedId}/send`),
+      `${sendPath ?? queueRequests.slice(-3).join(" | ")}（点的是 ${clickedId ?? "?"}）`);
+  }
+
   /* ── 5. 刷新后仍在（落盘，不是内存） ───────────────────────── */
 
   const expected = await pending.count();
@@ -242,6 +269,81 @@ try {
     && (await page.locator("[data-testid='run-queue']").count()) === 0);
 
   check("7 页面无 JS 异常", pageErrors.length === 0, pageErrors.slice(0, 2).join(" | "));
+
+  /* ── 9. 打断后「继续发送」必须立即可见（Task 0029 · B 场景回归，全打桩）──────── */
+
+  /*
+   * 用户 2026-12-04 现场：页面加载时回合在跑（snapshot 写进 snapRunning）→ 打断 →
+   * turn(done) 事件到达 → **按钮必须在**（修复前：turn 终态不清 snapRunning，
+   * isRunning 恒真最长 30s，QueueBar 显示「自动发出」且无按钮 —— 用户等一个不会来的自动发送）。
+   *
+   * 用假 WebSocket 按时序推帧（testing 2.20）：先推 running 快照（在跑）→ 断言无按钮 →
+   * 推 turn(done) → 断言按钮出现且文案换挡。这条断言在修复前的实现下必红（活性验证）。
+   */
+  {
+    const { EVENT_CHANNEL_STUB } = await import("./event-channel-stub.mjs");
+    const ctx9 = await browser.newContext({ viewport: { width: 1400, height: 900 } });
+    const page9 = await ctx9.newPage();
+    const json = (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    const AGENT = { schemaVersion: 1, id: agentId, name: "A", description: "", defaultProjectId: "workspace", defaultSessionId: sessionId };
+    const PROJECT = { id: "workspace", name: "Workspace", isDefault: true };
+    const row = () => ({
+      sessionId, title: { raw: "S", display: "S" }, project: PROJECT, task: null, peer: null,
+      counts: { user: 1, assistant: 1, toolResult: 0, system: 0, total: 2 },
+      time: { createdAt: "2026-01-01T00:00:00.000Z", lastActivityAt: "2026-01-01T00:00:00.000Z", fileModifiedAt: "2026-01-01T00:00:00.000Z" },
+      activity: { state: "idle" }, isDefault: false,
+    });
+    const QUEUE_ITEM = { id: "q-1", text: "打断后要能手动发", from: { kind: "user" }, createdAt: "2026-12-04T00:00:00.000Z" };
+    await page9.route(/\/api\/agents.*$/, async (route) => {
+      const p = new URL(route.request().url()).pathname;
+      if (p === "/api/agents") return json(route, { items: [AGENT] });
+      if (/^\/api\/agents\/[^/]+\/projects$/.test(p)) return json(route, { items: [PROJECT] });
+      if (/^\/api\/agents\/[^/]+\/groups$/.test(p)) return json(route, { items: [{ project: PROJECT, sessions: [row()] }] });
+      if (/^\/api\/agents\/[^/]+\/sessions$/.test(p)) return json(route, { items: [row()] });
+      if (/\/queue$/.test(p)) return json(route, { items: [QUEUE_ITEM] });
+      if (/turns\/last$/.test(p)) return json(route, { turn: null });
+      if (/^\/api\/agents\/[^/]+\/config$/.test(p)) return json(route, { model: null, thinkingLevel: "medium" });
+      if (/^\/api\/agents\/[^/]+\/sessions\/[^/]+\//.test(p) || /^\/api\/agents\/[^/]+\/sessions\/[^/]+$/.test(p)) {
+        return json(route, { messages: [], meta: { running: false } });
+      }
+      return json(route, {});
+    });
+    await page9.route("**/api/profile", (r) => json(r, { name: "me" }));
+    await page9.route("**/api/runtime", (r) => json(r, { running: [], draining: false }));
+    await page9.route("**/api/events/focus", (r) => json(r, {}));
+    await page9.route("**/api/ui-prefs", (r) => json(r, {}));
+    await page9.route("**/api/media/catalog**", (r) => json(r, { items: [] }));
+    await page9.addInitScript(EVENT_CHANNEL_STUB);
+    let seq9 = 1;
+    const push9 = async (name, data) => page9.evaluate(([n, d]) => window.__ssePush?.(n, d), [name, JSON.stringify({ seq: seq9++, ...data })]);
+    await page9.goto(`${APP_URL}/?agent=${encodeURIComponent(agentId)}&project=workspace&session=${encodeURIComponent(sessionId)}`, { waitUntil: "domcontentloaded" });
+    await page9.waitForFunction(() => typeof window.__ssePush === "function", null, { timeout: 40_000 });
+    await page9.waitForSelector("[data-testid='run-queue']", { timeout: 20_000 });
+    // 前置断言（testing 2.26）：被测对象（待发送气泡）真的出现了
+    const pendingCount9 = await page9.locator("[data-testid='pending-message']").count();
+    check("9-pre 夹具送达：气泡与状态条都在", pendingCount9 === 1, `气泡 ${pendingCount9} 条`);
+
+    // 第 1 幕：回合在跑（snapshot 含该会话）→ 文案「自动发出」、无按钮
+    await push9("snapshot", { running: [{ sessionId, agentId, projectId: "workspace" }], unread: [], aggregate: [] });
+    await page9.waitForTimeout(600);
+    const bar9 = page9.locator("[data-testid='run-queue']");
+    const runningText = (await bar9.textContent()) ?? "";
+    const runningButtons = await bar9.getByRole("button", { name: "继续发送" }).count();
+    check("9a 在跑时：文案是「自动发出」且无按钮", runningText.includes("自动发出") && runningButtons === 0,
+      runningText.slice(0, 40));
+
+    // 第 2 幕：打断（turn done 事件到达）→ **按钮必须立刻出现**（不等 30s 对账）
+    await push9("turn", { agentId, projectId: "workspace", sessionId, turnId: "t-0029", state: "done" });
+    await page9.waitForTimeout(600);
+    const pausedText = (await bar9.textContent()) ?? "";
+    const resumeBtn = bar9.getByRole("button", { name: "继续发送" });
+    const resumeVisible = (await resumeBtn.count()) === 1 && (await resumeBtn.first().isEnabled());
+    const resumeBox = resumeVisible ? await resumeBtn.first().boundingBox() : null;
+    check("9b 打断收敛后：按钮立刻出现且可点（不等 30s 对账）", resumeVisible && pausedText.includes("已暂停"),
+      resumeBox !== null ? `${Math.round(resumeBox.width)}×${Math.round(resumeBox.height)}；${pausedText.slice(0, 30)}` : pausedText.slice(0, 40));
+
+    await ctx9.close();
+  }
 } finally {
   // 夹具清理：不把测试数据留在家目录里
   await seedQueue(agentId, sessionId, []).catch(() => undefined);

@@ -3388,6 +3388,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     onEdit: (item) => setQueueEditing({ id: item.id, text: item.text }),
     onRemove: (item) => void queueAction("remove", "已删除排队消息", { itemId: item.id }),
     onSaveEdit: (item, text) => void queueAction("edit", "已修改排队消息", { itemId: item.id, text }),
+    onSendNow: (item) => void queueAction("send", "已发送这条排队消息", { itemId: item.id }),
   }), [queueEditing, queueBusy]);
 
   /**
@@ -3399,7 +3400,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * **不乐观更新**：发完请求等服务端推 `queue_changed` 回来才更新界面 ——
    * 队列是服务端事实，本地先改再被推回纠正会让界面闪一下（api 2.7 的同一条纪律）。
    */
-  async function queueAction(kind: "move" | "edit" | "remove" | "resume", okText: string, payload?: { itemId?: string; to?: number; text?: string }): Promise<void> {
+  async function queueAction(kind: "move" | "edit" | "remove" | "resume" | "send", okText: string, payload?: { itemId?: string; to?: number; text?: string }): Promise<void> {
     /*
      * **读 ref，不读闭包**（实测缺陷，2026-12-02）：
      * 这个函数被 `pendingActions`（useMemo，依赖只有 `[queueEditing, queueBusy]`）捕获，
@@ -3418,7 +3419,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       : kind === "edit" ? { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: payload?.text ?? "" }) }
       : kind === "remove" ? { method: "DELETE" }
       : { method: "POST" };
-    const path = kind === "move" ? `${itemPath}/move` : kind === "resume" ? `${base}/resume` : itemPath;
+    const path = kind === "move" ? `${itemPath}/move`
+      : kind === "resume" ? `${base}/resume`
+      : kind === "send" ? `${itemPath}/send`
+      : itemPath;
 
     queueBusyRef.current = true;
     setQueueBusy(true);

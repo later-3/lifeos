@@ -422,10 +422,18 @@ Task 0028 的 `knowledge/ws-transport.md`（`agents/coder/projects/lifeos/tasks/
 
 - **下发必须在占位释放之后**：下发 = 起新的一轮 = 要 `reserveTurn`，而这一轮要到 `finally` 才释放。
   所以收尾分支只**记结局**（`queueEnding`），`finally` 之后才真正下发（写在分支里必然拿到 failed，实测）。
-- **下发失败 → 放回队首**（不是删掉、不是队尾）：它本来就该是下一条，用户没动过顺序；
-  同时写一条 `queue_failed` 通知。
-- **HTTP**：`GET/PATCH/DELETE …/queue[/:itemId]`、`POST …/queue/:itemId/move`、`POST …/queue/resume`、
-  `DELETE …/queue`。**没有"追加"端点** —— 入队只有一条路：`POST …/messages` 带 `behavior`（会话在跑时）。
+- **下发失败 → 放回原位**（不是删掉、不是队尾；落点**分路径**，Task 0029 打破单一路径）：
+  - **回合收尾的自动下发**（队首那条）→ 放回**队首**：它本来就该是下一条，用户没动过顺序；
+  - **手动单条发送**（`POST …/queue/:itemId/send`）→ 放回**原位置**（`takeQueued` 带回的 index，`restoreAt`）：
+    用户点的是第 2 条，失败后它还在第 2 条 —— 放回队首会把“点后面那条”变成“下一条”，
+    改了用户没让变的顺序。原位置超过现有条数（期间队列变短）→ 追加队尾，不夹取到中间造成错序
+    （`src/session-queue.ts` restoreAt / `src/queue-dispatch.ts` dispatchWithFallback，两条路径共享
+    “dispatch → 失败放回 → 通知”同一段流程，只差还原动作）。
+  两条路径都写一条 `queue_failed` 通知。
+- **HTTP**：`GET/PATCH/DELETE …/queue[/:itemId]`、`POST …/queue/:itemId/move`、`POST …/queue/:itemId/send`
+  （Task 0029：打断后「立即发送」）、`POST …/queue/resume`、`DELETE …/queue`。**没有“追加”端点** ——
+  入队只有一条路：`POST …/messages` 带 `behavior`（会话在跑时）。单条 `send` 的语义与 `resume` 同族：
+  忙 → 409（同一个打架语义）、条不在 → 404、受理 → 202 `{sent}`。
 - **事件**：`queue_changed`（整体快照，回合级）。服务端是唯一事实源，前端不本地累加。
 - **`behavior` 参数保留但不再区分**：现在只有一种队列；外部脚本还传它不会 400。
 - **前端呈现**：每条待发送消息是**消息流末尾的一个用户气泡**（中性底 + "待发送 N/M" + 来源），
