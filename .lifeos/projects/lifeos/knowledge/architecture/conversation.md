@@ -450,6 +450,27 @@ toast 是纯瞬时的（`design/toast.tsx` 2.6s / 8s 后从数组删），此前
 - 前端：头部铃铛 + 未读角标（14×14，有几何断言守着）+ 抽屉（相对时间 / 种类 / 正文 / 查看跳转）；
   toast 保留，两者并存：toast 说"刚刚发生了什么"，中心回答"之前发生过什么"。
 
+## 16b 房间时间线的回合终态行（2026-12-05 · Task 0056）
+
+房间关联的会话每轮终态（done/error）后，`src/room-timeline.ts` 往房间时间线追加一行**系统事实**
+（`[coder 完成了 task 0054：一句话摘要]` / `[coder 失败了：timeout]`）——房间时间线因此有
+"谁做了什么"的溯源（房间六维度的信息共享 + 溯源）；成员不被打扰（不发通知、不起回合），
+靠 0052 装配摘要行（`lifeos_rooms` 的"最近一条房间消息"）自然看到。
+
+- **写入口仍是 `appendRoomMessage`**（room-messages 唯一写入口，api 2.7）；`authorKind` 增
+  `"system"`（authorId=agentId；读侧 parse 白名单同步——**写读两侧都要认新 kind**，实测教训：
+  只改写侧类型时行写进去了但读回被 parse 丢弃，呈现"写入成功、读为空"）。
+- **不是内容副本**：Agent 的回复正文仍在会话里（room-messages 头注边界）；系统行是
+  "发生过什么"的事实，对齐 ds-bot 时间线的 done/notice 行（`groups.js:117-133` 方括号契约）。
+- **摘要** = 本轮末条 assistant 文本压空白单行截 60 字（`summarizeRoomText`，从 0052 的
+  assembly-rooms summarize 抽公共——同一"摘要"只有一套宽度/压空白规则）。
+- **挂点**：`agent-host.ts` 两处终态（done 分支含 stopReason error 判定 / catch 异常分支），
+  `void` fire-and-forget；**aborted（打断）不写行**（与 recordCompletion"打断不算完成"同语义）。
+- **幂等**：进程内 Set 按 `agentId␀sessionId␀turnId` 去重（回合不跨重启恢复运行，跨进程不设防）。
+- **无房间零写**：`roomsOfSession` 反查空 → 直接返回；多房间逐房都写（溯源事实）。
+- **边界**：用户消息路由进房间（@ 路由）与前端时间线展示是 ⑤ 步；不做通知；无超时仲裁
+  （时间线只记已发生的终态）。
+
 ## 12 开放决策
 
 1. 状态条位置：输入框上方（建议）还是 header 下？

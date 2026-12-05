@@ -21,7 +21,7 @@
 // - `roomsSectionOf()`：**纯函数**——拼装判定可穷举（backend 2.7 / architecture 2.5）；
 // - `roomContextInputsOf()`：IO 组装——roomsOfSession（缓存版反查）+ readRoomMessages，
 //   失败返回空（room.ts / room-messages.ts 的既有语义），调用方再兜一层 try/catch。
-import { readRoomMessages, type RoomMessage } from "./room-messages.ts";
+import { readRoomMessages, summarizeRoomText, type RoomMessage } from "./room-messages.ts";
 import { roomsOfSession } from "./room.ts";
 
 /** 注入段的原料：一个房间的元数据 + 摘要所需的最后一条消息。 */
@@ -40,15 +40,6 @@ export type RoomSectionInput = {
 
 /** 超过这个数量就收缩为名字列表——防装配膨胀（拍板护栏值，无实测依据，写在测试里可调）。 */
 const MAX_FULL_ROOMS = 3;
-
-/** 摘要行截断宽度：先压空白再截断（一字一字符，中英文同判）。 */
-const SUMMARY_MAX_CHARS = 60;
-
-/** 摘要正文压成单行：换行/连续空白 → 单空格；超宽截断加省略号。 */
-function summarize(body: string): string {
-  const oneLine = body.replace(/\s+/g, " ").trim();
-  return oneLine.length > SUMMARY_MAX_CHARS ? `${oneLine.slice(0, SUMMARY_MAX_CHARS)}…` : oneLine;
-}
 
 /** 摘要行作者标注：user → 用户(id)；agent → id（装配层不查显示名，保持轻）。 */
 function authorLabel(message: Pick<RoomMessage, "authorKind" | "authorId">): string {
@@ -83,7 +74,7 @@ export function roomsSectionOf(inputs: readonly RoomSectionInput[], viewerAgentI
     lines.push(
       room.lastMessage === undefined
         ? "  最近一条房间消息：（还没有）"
-        : `  最近一条房间消息：${authorLabel(room.lastMessage)}: ${summarize(room.lastMessage.body)}（共 ${room.messageCount} 条；用 lifeos_room_messages(${room.projectId}, ${room.roomId}) 读全文）`,
+        : `  最近一条房间消息：${authorLabel(room.lastMessage)}: ${summarizeRoomText(room.lastMessage.body)}（共 ${room.messageCount} 条；用 lifeos_room_messages(${room.projectId}, ${room.roomId}) 读全文）`,
     );
   }
   return lines.join("\n");

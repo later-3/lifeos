@@ -11,12 +11,14 @@
 //   └─ 只在**它自己的会话**里（不进房间消息）
 // ```
 //
-// **Agent 的回复不写进这里。** 理由：同一内容存两处 → 必然出现"会话里改了、房间还是旧的"。
-// 房间视图（P7-d）靠 `room.sessions[]` + 各会话的消息时间**合并**出来，不复制内容。
-//
+// **Agent 的回复正文不写进这里**（同一内容存两处 → 必然出现"会话里改了、房间还是旧的"）。
+// 但 Task 0056 给这里加了一类**系统行**（authorKind="system"）：回合终态的完成/失败事实
+// （"[coder 完成了 task NNNN：摘要]"）—— 它不是回复正文的副本，是**发生过什么**的事实记录
+// （对齐 ds-bot 时间线的 done/notice 行，groups.js:117-133）；房间视图（P7-d）合并会话正文的
+// 分工不变，系统行只是时间线上的事件点。
 // 所以 `08-房间模型.md` §1 那句「room 不产生任何消息」需要打一个补丁并标注：
 // 它说的是**对话**都在 session 里；而 R6「不 @ 只说话」这条场景本身需要一个地方存，
-// 且它不属于任何会话 —— 那一条落在这里。
+// 且它不属于任何会话 —— 那一条落在这里。回合终态行同样落在这里（0056）。
 //
 // ## 为什么 jsonl 而不是塞进 room.json
 //
@@ -47,7 +49,8 @@ import { isSafeSegment } from "./room.ts";
 export type RoomMessage = {
   id: string;
   at: string;
-  authorKind: "user" | "agent";
+  /** `user` = 人说的；`agent` = @ 路由的那条（与会话正文同源）；`system` = 回合终态事实行（Task 0056，非内容副本）。 */
+  authorKind: "user" | "agent" | "system";
   authorId: string;
   body: string;
   /**
@@ -65,6 +68,20 @@ export type RoomMessage = {
 
 export type RoomMessageErrorCode = "room_not_found" | "invalid_request";
 export type RoomMessageError = { ok: false; code: RoomMessageErrorCode; message: string };
+
+/** 摘要行截断宽度：先压空白再截断（一字一字符，中英文同判）。 */
+export const SUMMARY_MAX_CHARS = 60;
+
+/**
+ * 房间摘要正文压成单行：换行/连续空白 → 单空格；超宽截断加省略号。
+ *
+ * 唯一实现（Task 0056 从 assembly-rooms 抽出，api 2.7）：装配层的"最近一条房间消息"摘要行
+ * 与回合终态时间线行的摘要共用同一函数 —— 同一个"摘要"不能有两套宽度/压空白规则。
+ */
+export function summarizeRoomText(body: string): string {
+  const oneLine = body.replace(/\s+/g, " ").trim();
+  return oneLine.length > SUMMARY_MAX_CHARS ? `${oneLine.slice(0, SUMMARY_MAX_CHARS)}…` : oneLine;
+}
 
 const MESSAGE_ID_CHARS = 10;
 const ZBASE32 = "ybndrfg8ejkmcpqxot1uwisza345h769";
@@ -168,7 +185,7 @@ function parseMessage(line: string): RoomMessage | undefined {
   const item = raw as Record<string, unknown>;
   if (typeof item.id !== "string" || item.id === "") return undefined;
   if (typeof item.at !== "string" || item.at === "") return undefined;
-  if (item.authorKind !== "user" && item.authorKind !== "agent") return undefined;
+  if (item.authorKind !== "user" && item.authorKind !== "agent" && item.authorKind !== "system") return undefined;
   if (typeof item.authorId !== "string" || item.authorId === "") return undefined;
   if (typeof item.body !== "string") return undefined;
 
