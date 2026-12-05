@@ -58,5 +58,8 @@
 | 48 | Task 0054 的循环依赖检测只有 1 层（同项目内直接回环，`delegateSelfLoopOf`）；跨项目不覆盖、≥3 节点环（A→B→C→A）不覆盖 | **全图 BFS 环检测** | 参考 ds-bot `detectWaitCycle`（coordination-db.js:1069-1099）的 BFS；需要先把账本查询做成跨项目（现在按 parent 项目分文件）；第一版直接报错给人的策略不变 |
 | 49 | Task 0054 的汇合通知投递失败只 log.error + `settledAt` 缺席，第一版不重试；supervisor 永远收不到这次汇合 | **汇合通知投递失败的重试** | 最小方案：runTurn 起跑成功但回合失败的场景由账本标记重投；或启动时扫 `settledAt` 缺席的全终态 call 补投一次；要防重复投递（幂等键 = call.id） |
 | 50 | `dispatchPeerTurn`（Task 0054 收拢的投递唯一实现）继承了一个既有竞态边缘：判忙/占位之后到 `queueSessionInput` 之间若会话翻面空闲，queue 报 `session_idle` 时消息既没进队也没起跑，调用方按"已受理"报告（send/back/delegate 三条路径同源） | **投递竞态窗口的闭环** | `session_idle` 分支改为重试一次 `reserveTurn`，仍失败则如实报 `failed`；三处调用方（send/back/delegate child）的失败文案要同步；加并发窗口回归测试 |
+| 51 | Task 0001 房间前端的边界（拍板 D9 不做）：房间归档能力、peer 会话标记过滤、feature 层、房间精确未读（= #46）、supervisor 替换后房间移动、手机适配（手机上房间行/桶分组/mention 浮层都没适配） | **房间前端的第二批** | 按用户排期逐项立项；手机适配参考 `specs/frontend-mobile/mobile.md` 全屏表面 + 单主列 |
+| 52 | @ root 自己时前端不做乐观回显（房间端点投递后要等下轮 loadMessages 才看到那条 user 消息；空窗 1–2s 内只有运行态指示） | **房间发送的乐观回显补齐** | @ root 的发送本地补一条乐观 user 气泡（与 sendText 同手法），或房间端点受理后由 row 补丁驱动刷新；待用户报体验后再立项 |
+| 53 | 点会话行不改变分组头的选中项目（selectedProjectId 只由分组头/新建动作/URL 恢复设置）——Task 0015 在 `groups-panel.tsx` 的注释声称"点会话 → 同时选中它的项目"，实现里没有；多组环境在 `new-session-draft.mjs` 的折叠用例里暴露（该用例已按现状修，见 Task 0001 log） | **会话行点击是否应选中项目**（语义裁决） | 若裁决"应选中"：openSession 后 setSelectedProjectId(group.project.id)（一处）；若"不该"：修 groups-panel.tsx 里 Task 0015 的注释。两条路都要补一条多组环境的回归用例 |
 
 - [ ] 可选：用 Tauri/Electron 薄壳包住 Life OS 现有 Web 地址做桌面应用（零架构改动，用户想要桌面图标时再做）
