@@ -99,6 +99,9 @@ async function seed() {
   const dirA = join(HOME, "projects", "workspace", "rooms", roomA.id);
   await appendFile(join(dirA, "messages.jsonl"),
     `${JSON.stringify({ id: "m-done", at: new Date(Date.now() - 60_000).toISOString(), authorKind: "system", authorId: peerId, body: "[Peer X 完成了 task 0001：房间时间线可渲染]" })}\n`);
+  // Agent 发言行（Task 0002 · P3 发言者标注的数据源）：Peer X 在房间里发言
+  await appendFile(join(dirA, "messages.jsonl"),
+    `${JSON.stringify({ id: "m-agent", at: new Date(Date.now() - 30_000).toISOString(), authorKind: "agent", authorId: peerId, body: "看过了，时间线三类形状区分够清楚。" })}\n`);
 
   return { hostId, peerId, roomA, roomB };
 }
@@ -175,6 +178,39 @@ async function main() {
   const lineText = await line.textContent();
   check("T2-4 完成行正文 = 写入侧文案", lineText?.includes("完成了 task 0001") === true, lineText ?? "");
 
+  /* T2b 成员条（Task 0002 · P3）：房间头部的成员清单（testing 2.15：先等被测对象，再断言几何） */
+  await page.waitForSelector('[data-testid="room-members-bar"]', { timeout: 10_000 });
+  const bar = page.locator('[data-testid="room-members-bar"]');
+  const barBox = await bar.boundingBox();
+  check("T2b-1 成员条出现且有真实几何（高 ≥24）", barBox !== null && barBox.height >= 24, barBox === null ? "无布局盒" : `h=${barBox.height}`);
+  const memberItems = bar.locator('[role="listitem"]');
+  const memberCount = await memberItems.count();
+  check("T2b-2 成员行 = 你 + host + participant（3 项）", memberCount === 3, `count=${memberCount}`);
+  // 头像几何：每个成员行里恰好 1 个 ≥20×20 的头像盒（图片头像 img 或首字母色块 span）。
+  // host 徽标也带 rounded-full 但高 ~14px：计入命中但不算达标（严格计数防宽选择器恒绿）。
+  const avatars = bar.locator('[role="listitem"] .rounded-full');
+  const avatarCount = await avatars.count();
+  let avatarOk = 0;
+  for (let i = 0; i < avatarCount; i++) {
+    const box = await avatars.nth(i).boundingBox();
+    if (box !== null && box.width >= 20 && box.height >= 20) avatarOk += 1;
+  }
+  check("T2b-3 成员头像有真实几何（恰好 3 个 ≥20×20）", avatarOk === 3, `${avatarOk}/${avatarCount} 个达标（0 个 = 没测，testing 2.15）`);
+  const barText = await bar.textContent();
+  check("T2b-4 host 徽标与成员计数可见", barText?.includes("host") === true && barText?.includes("3 个成员") === true, barText ?? "");
+
+  /* T2c 发言者标注（Task 0002 · P3）：Agent 发言行带头像+名字，不再是匿名灰行 */
+  const agentLine = page.locator('[data-testid="room-timeline-line"][data-line-kind="agent"]').first();
+  check("T2c-1 Agent 发言行出现", (await agentLine.count()) >= 1);
+  const agentAvatarBox = await agentLine.locator(".rounded-full").first().boundingBox();
+  check("T2c-2 发言行头像有真实几何（≥20×20）", agentAvatarBox !== null && agentAvatarBox.width >= 20 && agentAvatarBox.height >= 20,
+    agentAvatarBox === null ? "无布局盒" : `${Math.round(agentAvatarBox.width)}x${Math.round(agentAvatarBox.height)}`);
+  const agentLineText = await agentLine.textContent();
+  check("T2c-3 发言者名字标注可见（Peer X）", agentLineText?.includes("Peer X") === true, agentLineText ?? "");
+  const agentBg = await agentLine.evaluate((node) => getComputedStyle(node).backgroundColor);
+  const bodyBg2 = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  check("T2c-4 发言行无灰底（与系统行形状区分，不新增色相）", agentBg === bodyBg2, `line=${agentBg} body=${bodyBg2}`);
+
   /* T3 @ 路由（D6）：结构化字段，route 拦截不让真模型跑 */
   let mentionBody;
   await page.route(`**/api/agents/${fixtures.hostId}/projects/workspace/rooms/${fixtures.roomA.id}/messages`, async (route) => {
@@ -205,6 +241,9 @@ async function main() {
       && mentionBody.text.includes("帮我看一下"), JSON.stringify(mentionBody ?? {}));
   const optimistic = page.locator('[data-testid="room-timeline-line"][data-line-kind="mention"]');
   check("T3-4 提及行乐观出现", (await optimistic.count()) >= 1);
+  const mentionAvatar = await optimistic.first().locator(".rounded-full").first().boundingBox();
+  check("T3-5 提及行带用户头像（≥20×20）", mentionAvatar !== null && mentionAvatar.width >= 20 && mentionAvatar.height >= 20,
+    mentionAvatar === null ? "无布局盒" : `${Math.round(mentionAvatar.width)}x${Math.round(mentionAvatar.height)}`);
   await page.unroute(`**/api/agents/${fixtures.hostId}/projects/workspace/rooms/${fixtures.roomA.id}/messages`);
 
   /* T4 新建房间（D5）：真端点提交（建房真链路 seed() 已验证过；这里验的是"建完出现在列表"） */

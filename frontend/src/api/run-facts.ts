@@ -110,6 +110,24 @@ export function isRunning(facts: RunFacts, sessionId?: string): boolean {
   return facts.lastTurn[sessionId]?.state === "running";
 }
 
+/**
+ * 正在工作的成员集（Task 0002 · P3，成员条状态点的数据源）：全局在跑会话的 agentId 去重集。
+ *
+ * **派生而非另存**（frontend 2.5 会话级状态只派生自事实）：snapRunning + meta 已是单一事实源
+ * （快照/对账/turn 事件三条路都经 withMeta 写归属），再加一份 agentId 集必然漂移。
+ * 语义取 ds-bot "Still at work"（`ds-bot@5af851b groups.js:3093`）：成员"工作中" =
+ * 它**任何**会话在跑（不区分是哪条——"正在干活"这件事本身就是状态）。
+ * 归属未知（meta 缺）的会话不计入：宁可少一个点，不猜（frontend 2.32 同一立场）。
+ */
+export function runningAgentsOf(facts: RunFacts): string[] {
+  const agents = new Set<string>();
+  for (const sessionId of facts.snapRunning) {
+    const agentId = facts.meta[sessionId]?.agentId;
+    if (agentId !== undefined && agentId !== "") agents.add(agentId);
+  }
+  return [...agents];
+}
+
 /** 该会话有没有"完成未读"。 */
 export function hasUnread(facts: RunFacts, sessionId?: string): boolean {
   if (sessionId === undefined) return false;

@@ -151,3 +151,37 @@ test("T0029 打断收敛：turn 终态必须把该会话从 snapRunning 摘掉�
   h = applyRunEvent(h, { sessionId: "C", type: "turn", turnId: "t2", state: "error" }, 1);
   assert.equal(isRunning(h, "C"), false, "error 终态同样收敛");
 });
+
+/* ── Task 0002 · P3：runningAgentsOf（成员条状态点的数据源，D6）── */
+import { runningAgentsOf } from "../frontend/src/api/run-facts.ts";
+
+test("RMB-1 派生：快照里在跑的会话按 meta 归属去重成 agentId 集", () => {
+  let f = emptyRunFacts();
+  f = applyRunningFacts(f, [
+    { sessionId: "s1", agentId: "coder" },
+    { sessionId: "s2", agentId: "coder" },   // 同一成员第二条在跑 → 去重
+    { sessionId: "s3", agentId: "reviewer" },
+  ], 0);
+  assert.deepEqual(runningAgentsOf(f).sort(), ["coder", "reviewer"]);
+});
+
+test("RMB-2 归属未知（meta 缺）的会话不计入：宁可少一个点，不猜", () => {
+  let f = emptyRunFacts();
+  f = applyRunEvent(f, { type: "snapshot", running: [{ sessionId: "ghost" }] }, 0);  // snapshot 事件只带 sessionId
+  assert.deepEqual(runningAgentsOf(f), [], "无归属 → 不计入");
+});
+
+test("RMB-3 会话结束（终态把 sid 从 snapRunning 摘掉）→ 成员退出工作集", () => {
+  let f = emptyRunFacts();
+  f = applyRunningFacts(f, [{ sessionId: "s1", agentId: "coder" }], 0);
+  assert.deepEqual(runningAgentsOf(f), ["coder"]);
+  const done = applyRunEvent(f, { sessionId: "s1", type: "turn", turnId: "t1", state: "done" }, 1);
+  assert.deepEqual(runningAgentsOf(done), [], "终态摘除后不再计入");
+});
+
+test("RMB-4 反例锁定：快照整体替换（不在跑的成员被移出）", () => {
+  let f = emptyRunFacts();
+  f = applyRunningFacts(f, [{ sessionId: "s1", agentId: "coder" }, { sessionId: "s2", agentId: "reviewer" }], 0);
+  const after = applyRunningFacts(f, [{ sessionId: "s1", agentId: "coder" }], 1);  // reviewer 的对账结果：不在跑了
+  assert.deepEqual(runningAgentsOf(after), ["coder"], "快照仲裁：reviewer 不再在跑");
+});

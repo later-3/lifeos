@@ -69,9 +69,11 @@ import {
 } from "./views/groups-panel";
 import { groupedEntriesOf, sessionEntryOf, roomEntryOf, roomOfRootSession } from "./api/session-grouping";
 import { roomLineOf, type RoomLine } from "./api/room-timeline-merge";
+import { runningAgentsOf } from "./api/run-facts";
 import type { RoomMessage } from "../../src/room-messages.ts";
 import { RoomTimelineLine } from "./views/room-timeline-line";
 import { RoomComposer } from "./views/room-composer";
+import { RoomMembersBar } from "./views/room-members-bar";
 import { layout } from "./design/layout";
 import { useFilePanel } from "./useFilePanel";
 import { CompactionCard, MessageView, type Block } from "./views/Message";
@@ -4839,6 +4841,18 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       name: agents.find((entry) => entry.id === member.agentId)?.name ?? member.agentId,
     }));
   }, [agent?.id, activeRoom?.id, activeRoom?.projectId, groups, agents]);
+  /*
+   * 房间成员条数据（Task 0002 · P3）：RoomRow.members 原样（含 role）；显示名/头像由组件解析。
+   * 与 @ 候选分开：一个要 role（host 徽标），一个不要——形状不同不硬共一份。
+   */
+  const roomMembersBarMembers = useMemo(() => {
+    if (activeRoom === undefined) return undefined;
+    const roomRow = (groups.find((group) => group.project.id === activeRoom.projectId)?.rooms ?? [])
+      .find((room) => room.id === activeRoom.id);
+    return roomRow?.members;
+  }, [activeRoom?.id, activeRoom?.projectId, groups]);
+  /** 正在工作的成员集（成员条状态点）：派生自 runFacts（runningAgentsOf），不自算聚合。 */
+  const roomRunningAgents = useMemo(() => runningAgentsOf(runFacts), [runFacts]);
   const leftColumns = (
     <>
       {!folded.nav && (
@@ -5602,6 +5616,16 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               改之前手机这里有第 6 个图标，标题被挤到 8px。 */}
         </header>
 
+        {/*
+          * 房间成员条（Task 0002 · P3）：房间视图时 header 下方的一条成员清单。
+          * 不进滚动区（成员是房间事实，不随消息滚走）；数据未就绪时整条缺席（不写结论，frontend 2.32）。
+          */}
+        {activeRoom !== undefined && roomMembersBarMembers !== undefined && (
+          <RoomMembersBar members={roomMembersBarMembers} agents={agents}
+            {...(profile !== undefined ? { profile } : {})}
+            runningAgents={roomRunningAgents} />
+        )}
+
         <div className="relative min-h-0 flex-1">
           {!settingsOpen && <main ref={scrollRef}
             onScroll={(event) => {
@@ -6075,6 +6099,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                   : EMPTY_ROOM_LINES;
                 const withRoomLines = (nodes: React.ReactNode[]) => {
                   if (roomLines.length === 0) return nodes;
+                  // 作者显示名：当前用户显"你"（用户拍板），Agent 显名字，查不到显 id（不猜）。
                   const authorOf = (id: string) => {
                     if (profile !== undefined && id === profile.id) return "你";
                     return agents.find((entry) => entry.id === id)?.name ?? id;
@@ -6085,11 +6110,16 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                     node: rendered[index],
                   })).filter((item) => item.node !== null);
                   roomLines.forEach((line, lineIndex) => {
+                    const author = agents.find((entry) => entry.id === line.authorId);
+                    const isSelf = profile !== undefined && line.authorId === profile.id;
                     items.push({
                       at: line.at ?? Number.MAX_SAFE_INTEGER,
                       order: messages.length + lineIndex,
                       node: <RoomTimelineLine key={line.id} line={line} authorLabel={authorOf(line.authorId)}
-                        {...(line.mention !== undefined ? { targetLabel: agents.find((entry) => entry.id === line.mention?.agentId)?.name } : {})} />,
+                        {...(line.mention !== undefined ? { targetLabel: agents.find((entry) => entry.id === line.mention?.agentId)?.name } : {})}
+                        {...(line.kind === "agent" && author?.avatar !== undefined ? { authorAvatar: author.avatar } : {})}
+                        {...(isSelf ? { isSelf: true } : {})}
+                        {...(isSelf && profile !== undefined ? { selfProfile: profile } : {})} />,
                     });
                   });
                   items.sort((a, b) => a.at - b.at || a.order - b.order);
