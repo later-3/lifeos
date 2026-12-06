@@ -72,9 +72,8 @@ test("RR-4 roomRowsOf：真实落盘的消息 → 行带活动时间与摘要；
   const rootSession = await createSession("host", process.cwd(), "workspace");
   const created = await createRoom({
     title: "联调房间", projectId: "workspace", members: ["coder"],
-    rootSessionId: rootSession,
     supervisorAgentId: "host",
-    caller: { agentId: "host", sessionId: rootSession },
+    caller: { agentId: "host" },
   });
   assert.equal(created.ok, true);
   const roomId = created.room.id;
@@ -92,7 +91,7 @@ test("RR-4 roomRowsOf：真实落盘的消息 → 行带活动时间与摘要；
   assert.equal(rows[0].lastActivityAt, written.message.at);
   assert.equal(rows[0].lastMessagePreview, "开工");
   assert.equal(rows[0].supervisorAgentId, "host");
-  assert.deepEqual(rows[0].root, { agentId: "host", sessionId: rootSession });
+  assert.deepEqual(rows[0].root, { agentId: "host", sessionId: created.room.root.sessionId }, "root 恒新建（2026-12-06 拍板），不再是预建的那条");
 });
 
 test("RR-6 归属过滤（拍板 D1）：workspace 是共享 project，房间的 root.owner 之外的 agent 看不到它", async () => {
@@ -106,8 +105,7 @@ test("RR-6 归属过滤（拍板 D1）：workspace 是共享 project，房间的
   const rootSession = await createSession("host", process.cwd(), "workspace");
   const created = await createRoom({
     title: "host 的房", projectId: "workspace", members: ["other"],
-    rootSessionId: rootSession,
-    caller: { agentId: "host", sessionId: rootSession },
+    caller: { agentId: "host" },
   });
   assert.equal(created.ok, true);
   const hostRows = await roomRowsOf("workspace", "host");

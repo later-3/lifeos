@@ -21,9 +21,9 @@ import { createAgent } from "../src/agents.ts";
 import { createAgentTools } from "../src/agent-tools.ts";
 import { getSession, createSession } from "../src/agent-host.ts";
 import { peerConversation } from "../src/peer.ts";
-import { clearRoomOfSessionCache, createRoom, readRoom } from "../src/room.ts";
+import { clearRoomOfSessionCache, createRoom, readRoom, attachSession } from "../src/room.ts";
 
-/** 起一个家目录 + 两个 Agent；并建房把 `peer-a` 的当前会话设为 root。 */
+/** 起一个家目录 + 两个 Agent；建房（root 恒新建）并把 `peer-a` 的当前会话 attach 进房间（房间语境）。 */
 const setup = async (options = {}) => {
   const home = await mkdtemp(join(tmpdir(), "lifeos-p7b-wire-"));
   // **先安装、再设 env**（cases/2026-11-24 C004）
@@ -55,10 +55,16 @@ const setup = async (options = {}) => {
   if (options.room !== false) {
     const created = await createRoom({
       title: "接线测试房间", projectId: "workspace", members: ["peer-b"],
-      caller: { agentId: "peer-a", sessionId },
+      caller: { agentId: "peer-a" },
     });
     assert.equal(created.ok, true, created.ok ? "" : `${created.code}: ${created.message}`);
     room = created.room;
+    /*
+     * root 解耦（2026-12-06 拍板）：发起者的会话不再是房间 root。要让它处于"房间语境"
+     * （send 产出自动归档），走显式 attach——与生产里 lifeos_room_attach_session 同一机制。
+     */
+    const attached = await attachSession("workspace", room.id, { agentId: "peer-a", sessionId, via: "manual", addedBy: "peer-a" });
+    assert.equal(attached.ok, true, attached.ok ? "" : `${attached.code}: ${attached.message}`);
   }
   return { home, sessionId, peerSessionId, peerState, room };
 };
@@ -133,7 +139,7 @@ test("T-F2b 【接线】复用房间**外**的已有会话 → 不把它搬进�
    */
   const { sessionId, peerSessionId, room } = await setup();
   const before = await readRoom("workspace", room.id);
-  assert.equal(before.sessions.length, 1, "前置：房间里只有 root 那一条");
+  assert.equal(before.sessions.length, 2, "前置：房间里 root（新建）+ 发起者 attach 的会话（root 解耦后）");
   assert.equal(
     before.sessions.some((s) => s.sessionId === peerSessionId), false,
     "前置：这条对端会话确实不在房间里（否则本用例测不到 created 判据）",
@@ -174,7 +180,7 @@ test("T-F2d 【接线】非 host 的成员发起 → 同样自动关联（任何
   // 手工造一个 room：peer-b 是 host，peer-a 的 session 被关联成成员会话
   const made = await createRoom({
     title: "别人建的房", projectId: "workspace", members: ["peer-a"],
-    caller: { agentId: "peer-b", sessionId: (await createSession("peer-b", process.cwd(), "workspace")) },
+    caller: { agentId: "peer-b" },
   });
   assert.equal(made.ok, true, made.ok ? "" : `${made.code}: ${made.message}`);
   const room = made.room;
@@ -272,7 +278,7 @@ test("T-F2h【跨层】反查按真实 owner 命中；按发起方查不到（�
   const fromInitiator = sessionsRelatedTo(onDisk, "peer-a");
   const rootRow = fromInitiator.find((s) => s.sessionId === sessionId);
   const peerRow = fromInitiator.find((s) => s.sessionId === newSessionId);
-  assert.equal(rootRow?.relation, "owner", "发起方自己的 root 是 owner");
+  assert.equal(rootRow?.relation, "owner", "发起方自己的会话（已 attach）在它视角是 owner");
   assert.equal(peerRow?.relation, "peer", "目标会话在发起方视角是 peer（不是 owner —— 那是别人的会话）");
 });
 

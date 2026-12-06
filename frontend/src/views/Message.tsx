@@ -234,6 +234,9 @@ export function MessageView({ role, blocks, busy, error, failure, align = "end",
     live?: boolean;
     waiting?: boolean;
     status?: { text: string };
+    /** 过程区受控展开（per-session 持久偏好；房间行用本地 state，见 RoomSpeechCard） */
+    processOpen?: boolean;
+    onToggleProcess?: () => void;
   } | undefined;
   /** MarkBar 的数据与动作（Task 0008 · P2）：undefined = 不渲染（无批注/peer 会话）。 */
   markBar?: {

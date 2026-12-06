@@ -63,7 +63,7 @@ const makeRoom = async (sessions, members = ["code", "test"]) => {
     title: "测试房间",
     projectId: "workspace",
     members,
-    caller: { agentId: "arch", sessionId: sessions.arch },
+    caller: { agentId: "arch" },
   });
   assert.equal(result.ok, true, result.ok ? "" : `${result.code}: ${result.message}`);
   return result.room;
@@ -92,8 +92,8 @@ test("T-F6 反查缓存：命中后不再扫盘（删了 room.json 仍能返回�
   const { sessions } = await setup();
   const room = await makeRoom(sessions);
 
-  const first = await roomOfSession("arch", sessions.arch);
-  assert.equal(first?.id, room.id, "第一次反查要命中 root 所在房间");
+  const first = await roomOfSession("arch", room.root.sessionId);
+  assert.equal(first?.id, room.id, "第一次反查要命中 root 所在房间（root 恒新建，见 2026-12-06 拍板）");
 
   /*
    * 第二次必须走缓存 —— 判据不是"快不快"（那会 flaky），而是**删了盘上文件也照样命中**。
@@ -102,7 +102,7 @@ test("T-F6 反查缓存：命中后不再扫盘（删了 room.json 仍能返回�
   const roomFile = join(process.env.LIFEOS_HOME, "projects", "workspace", "rooms", room.id, "room.json");
   const { rm } = await import("node:fs/promises");
   await rm(roomFile);
-  const cached = await roomOfSession("arch", sessions.arch);
+  const cached = await roomOfSession("arch", room.root.sessionId);
   assert.equal(cached?.id, room.id, "缓存命中：即使 room.json 已被删，仍返回同一个房间（说明这次没读盘）");
 });
 
@@ -135,18 +135,19 @@ test("T-F6d 缓存失效：关联一条新 session 之后，反查立刻能看�
   assert.equal(after?.id, room.id, "关联之后必须能反查到 —— 否则自动关联只会发生一次（缓存拿旧值）");
 });
 
-test("T-F6e 缓存失效：开新房把已经反查过的 session 当 root，也要能反查到", async () => {
+test("T-F6e 缓存失效：建房新建的 root 也要立即可反查（createRoom 后缓存不能是旧值）", async () => {
   /*
-   * 第二个失效点：`createRoom` 也要失效 root 那条的缓存。
-   * 现场：arch 先查过“我的会话属于哪个房间”（空）→ 之后建房把它当 root → 再查必须是新房。
+   * 失效点：`createRoom` 也要失效 root 那条的缓存。
+   * 现场（root 恒新建后）：arch 的会话先被反查过（空，进缓存）→ 建房新建 root →
+   * 新 root 必须立即可反查（否则 createRoom 没有维护缓存，反查拿到旧值）。
    */
   const { sessions } = await setup();
   const before = await roomOfSession("arch", sessions.arch);
-  assert.equal(before, undefined, "前置：建房前它不属于任何房间（空结果已进缓存）");
+  assert.equal(before, undefined, "前置：arch 的旧会话不属于任何房间（空结果已进缓存）");
 
   const room = await makeRoom(sessions);
-  const after = await roomOfSession("arch", sessions.arch);
-  assert.equal(after?.id, room.id, "建房后必须立刻能反查到新房");
+  const after = await roomOfSession("arch", room.root.sessionId);
+  assert.equal(after?.id, room.id, "建房后新 root 必须立刻能反查到");
 });
 
 test("T-F6b 缓存未命中：不在任何房间 → undefined，且不写任何文件", async () => {
@@ -173,16 +174,18 @@ test("T-F6c 一个 session 属于多个房间：反查按加入时间新→旧�
    */
   const { sessions } = await setup();
   const roomA = await makeRoom(sessions, ["code"]);
-  // 第二条房间同样把 arch 的这条 session 当 root —— 两个房间都关联它
   const roomBResult = await createRoom({
     title: "第二个房间", projectId: "workspace", members: ["test"],
-    caller: { agentId: "arch", sessionId: sessions.arch },
+    caller: { agentId: "arch" },
   });
   assert.equal(roomBResult.ok, true);
   const roomB = roomBResult.room;
   assert.notEqual(roomA.id, roomB.id);
 
+  // root 解耦后：同一条 session 进多个房间改为显式 attach（把 arch 的旧会话挂进两个房间）
   clearRoomOfSessionCache();
+  await attachSession("workspace", roomA.id, { agentId: "arch", sessionId: sessions.arch, via: "manual", addedBy: "arch" });
+  await attachSession("workspace", roomB.id, { agentId: "arch", sessionId: sessions.arch, via: "manual", addedBy: "arch" });
   const all = await roomsOfSession("arch", sessions.arch);
   assert.equal(all.length, 2, `两个房间都关联了这条 session（实测 ${all.length}）`);
   assert.deepEqual(new Set(all.map((r) => r.id)), new Set([roomA.id, roomB.id]));
@@ -250,11 +253,14 @@ test("T-F2e 命中多个房间时，关联进的是最近加入的那个", async
   const roomA = await makeRoom(sessions, ["code"]);
   const roomBResult = await createRoom({
     title: "后建的房间", projectId: "workspace", members: ["test"],
-    caller: { agentId: "arch", sessionId: sessions.arch },
+    caller: { agentId: "arch" },
   });
   assert.equal(roomBResult.ok, true);
   const roomB = roomBResult.room;
 
+  // root 解耦后：同一条 session 进两个房间改为显式 attach
+  await attachSession("workspace", roomA.id, { agentId: "arch", sessionId: sessions.arch, via: "manual", addedBy: "arch" });
+  await attachSession("workspace", roomB.id, { agentId: "arch", sessionId: sessions.arch, via: "manual", addedBy: "arch" });
   clearRoomOfSessionCache();
   const rooms = await roomsOfSession("arch", sessions.arch);
   assert.equal(rooms.length, 2, "前置：两个房间都关联了这条 session");
@@ -526,7 +532,7 @@ test("T-F6f 缓存失效按 sessionId 全清（不只清被写的那个 agentId 
   const bSession = await createSession("peer-b", process.cwd(), "workspace");
   const created = await createRoom({
     title: "缓存粒度", projectId: "workspace", members: ["peer-b"],
-    caller: { agentId: "peer-a", sessionId: aSession },
+    caller: { agentId: "peer-a" },
   });
   assert.equal(created.ok, true);
   const roomId = created.room.id;

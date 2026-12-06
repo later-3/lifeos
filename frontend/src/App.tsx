@@ -68,10 +68,14 @@ import {
   RoomRow, DateBucketHeader,
 } from "./views/groups-panel";
 import { groupedEntriesOf, sessionEntryOf, roomEntryOf, roomOfRootSession } from "./api/session-grouping";
-import { roomLineOf, type RoomLine } from "./api/room-timeline-merge";
+import { roomMessageViewOf, roomProcessOf, type RoomMessageView } from "./api/room-message-view";
+import { rowMeParticipantOf } from "./api/session-row-participants";
+import { runningAgentsOf } from "./api/run-facts";
 import type { RoomMessage } from "../../src/room-messages.ts";
-import { RoomTimelineLine } from "./views/room-timeline-line";
+import { RoomSystemLine } from "./views/room-system-line";
+import { RoomSpeechCard } from "./views/room-speech-card";
 import { RoomComposer } from "./views/room-composer";
+import { RoomMembersBar } from "./views/room-members-bar";
 import { layout } from "./design/layout";
 import { useFilePanel } from "./useFilePanel";
 import { CompactionCard, MessageView, type Block } from "./views/Message";
@@ -262,6 +266,9 @@ type SessionMeta = {
   activeTaskId?: string | null; usage?: UsageSummary; context?: { percent: number | null; window: number } | null;
   /** 请求体画像（Task 0012 P1）：图片/文本字节 + 上限来源 */
   payload?: { images: number; text: number; estimated: number; effective?: number; limit: number | null; source: string | null; triggerBytes: number | null; targetBytes: number | null };
+  /** 房间归属（Task 0002 返工验收补）：本会话是某房间的 root 时由服务端反查给出（roomsOfSession）；
+   *  title/members 一起给——刷新/直达恢复时成员条与标题不依赖本地 groups 缓存（验收实测的窗口缺陷） */
+  room?: { id: string; projectId: string; rootSessionId: string; title: string; members: ReadonlyArray<{ agentId: string; role: "host" | "participant" }> };
 };
 /**
  * 会话行（任务 0005）：**直接复用后端的 SessionRow 类型**，前端不再自己拼一份投影。
@@ -489,11 +496,19 @@ export default function App() {
   /*
    * 房间上下文（Task 0001 · D3/D4）：当前打开的会话若是某房间的 root，就进入房间视图 ——
    * 取房间时间线并与会话流合并渲染。
-   * 反查是纯函数（roomOfRootSession），点房间行与刷新恢复走同一条路，没有第二种状态。
+   *
+   * 两条来源（2026-12-06 返工验收补：调度方实测踩到反查 miss 的退化）：
+   * - **点房间行**（确定性入口）：行上就有 room 数据 → 显式带入 override；
+   * - **刷新恢复/URL 直达**：roomOfRootSession 反查 groups。groups 是"缓存优先、接口回填"
+   *   的数据——seed 重建/换 root 的窗口里缓存 miss，反查拿不到；此时用 override 兜底，
+   *   接口回来后反查命中（同一房间），两者一致。
+   * 反查命中优先（它是服务端确认的事实）；override 只在反查拿不到时兜底。
    */
+  const [activeRoomOverride, setActiveRoomOverride] = useState<{ id: string; projectId: string; rootSessionId: string; title?: string; members?: ReadonlyArray<{ agentId: string; role: "host" | "participant" }> } | undefined>();
   const activeRoom = useMemo(
-    () => roomOfRootSession(groups, sessionId),
-    [groups, sessionId],
+    () => roomOfRootSession(groups, sessionId)
+      ?? (sessionId !== undefined && activeRoomOverride?.rootSessionId === sessionId ? activeRoomOverride : undefined),
+    [groups, sessionId, activeRoomOverride],
   );
   /** 房间消息（room_messages 时间线）。只在打开/切换房间时取一次；流式期间不重取（frontend 2.31 邻接约束）。 */
   const [roomMessages, setRoomMessages] = useState<RoomMessage[]>([]);
@@ -1981,6 +1996,15 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     setAtBottom(true);
     setMessages(data.messages ?? []);
     trail(`load-messages:${(data.messages ?? []).length}`);
+    /*
+     * 房间归属兜底（Task 0002 返工验收补）：刷新/URL 直达恢复没有点行 override，
+     * 而 groups 缓存过期的窗口里反查会 miss（房间视图退化成纯会话流——调度方实测现场）。
+     * 服务端在 meta.room 给出权威归属（roomsOfSession 反查），拿到就写入 override。
+     * 反查命中时两者一致（同一房间）；切到别的会话靠 rootSessionId===sessionId 守卫自然失效。
+     */
+    if (data.meta?.room !== undefined && data.meta.room.rootSessionId === sid) {
+      setActiveRoomOverride(data.meta.room);
+    }
     /*
      * 种子（见 `streamSeed` 的注释）：尾部是"还在跑"的 assistant 时，把它的块记下来。
      * 只有这样，随后到达的增量才会**接在**这些块后面，而不是把它们覆盖掉。
@@ -4539,7 +4563,9 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * `resolving` 期间标题留空（Task 0019）：恢复/切换还没落定，写「新会话」是一个会被推翻的结论。
    * 留空不是缺陷——它精确表示"还没有确定的事实"，200ms 后填上真名字。
    */
-  const headerTitle = headerTitleOf({ sessionId, displayTitle: sessionTitle, resolving });
+  const headerTitle = activeRoom !== undefined && activeRoomOverride?.id === activeRoom.id && activeRoomOverride.title !== undefined && activeRoomOverride.title !== ""
+    ? activeRoomOverride.title
+    : headerTitleOf({ sessionId, displayTitle: sessionTitle, resolving });
   /** 聊天区表面（Task 0019）：纯函数判定，页面只按结论画。 */
   const surfaceMode = coldStart ? "cold" as const : "navigate" as const;
   const chatSurface = chatSurfaceOf({
@@ -4633,15 +4659,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   const isIdFallback = (item?: SessionItem) => (item?.title.raw ?? "").trim() === "";
   /** 当前打开的会话：上面 `findSessionRow(groups, sessionId)` 已算好（跨项目查找，唯一一处）。 */
 
-  /**
-   * 会话列表里的"我"这一方（Task 0015 · T17）：用户本人。
-   * 不引入"用户 Agent"实体——用户就是用户，头像走 /api/profile（Task 0014 已定）。
+  /*
+   * 会话列表里的"我"这一方（Task 0015 · T17 修订 → Task 0002 补充缺陷再修订）：
+   * 原实现恒传用户本人——它假设"所有会话 = 用户↔对端"。但 Agent↔Agent 会话
+   * （coder 派活给 fd 产生）的两方是两个 Agent，用户没参与——叠头像却显出用户头像
+   * （2026-12-06 用户实测截图）。判定抽成纯函数 rowMeParticipantOf：
+   * 有对端（peer !== null）→ me = 当前侧栏 Agent；用户会话 → 用户本人（现状不变）。
+   * 不引入"用户 Agent"实体——用户就是用户（Task 0014 已定，不变）。
    */
-  const meParticipant = {
-    id: profile?.id ?? "user",
-    name: profile?.name ?? "我",
-    kind: "user" as const,
-  };
 
   /**
    * 会话的对端是谁（Task 0015 · T17）。
@@ -4839,6 +4864,20 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       name: agents.find((entry) => entry.id === member.agentId)?.name ?? member.agentId,
     }));
   }, [agent?.id, activeRoom?.id, activeRoom?.projectId, groups, agents]);
+  /*
+   * 房间成员条数据（Task 0002 · P3）：RoomRow.members 原样（含 role）；显示名/头像由组件解析。
+   * 与 @ 候选分开：一个要 role（host 徽标），一个不要——形状不同不硬共一份。
+   */
+  const roomMembersBarMembers = useMemo(() => {
+    if (activeRoom === undefined) return undefined;
+    // 点行/直达恢复带入的 override 自带 members（不依赖 groups——缓存过期窗口里反查 miss，验收实测）
+    if (activeRoomOverride?.id === activeRoom.id && activeRoomOverride.members !== undefined) return activeRoomOverride.members;
+    const roomRow = (groups.find((group) => group.project.id === activeRoom.projectId)?.rooms ?? [])
+      .find((room) => room.id === activeRoom.id);
+    return roomRow?.members;
+  }, [activeRoom?.id, activeRoom?.projectId, groups, activeRoomOverride]);
+  /** 正在工作的成员集（成员条状态点）：派生自 runFacts（runningAgentsOf），不自算聚合。 */
+  const roomRunningAgents = useMemo(() => runningAgentsOf(runFacts), [runFacts]);
   const leftColumns = (
     <>
       {!folded.nav && (
@@ -4994,6 +5033,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                                       if (agent === undefined) return;
                                       // root 的 owner = 建房者 = 当前 Agent（拍板 D1 的结构保证）；查表只防御不一致数据
                                       const rootAgent = agents.find((item) => item.id === room.root.agentId) ?? agent;
+                                      // 显式带入房间上下文：groups 缓存过期的窗口里反查会 miss（2026-12-06 验收教训）
+                                      setActiveRoomOverride({ id: room.id, projectId: room.projectId, rootSessionId: room.root.sessionId, title: room.title, members: room.members });
                                       void openSession(rootAgent, room.root.sessionId);
                                     }} />
                                 );
@@ -5035,7 +5076,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                               onRenameCommit={(value) => void commitRename(item, value)}
                               onRenameCancel={() => setRenaming(undefined)}
                               participants={<ParticipantToken
-                                me={meParticipant}
+                                me={rowMeParticipantOf({
+                                  hasPeer: item.peer !== null,
+                                  ...(agent !== undefined ? { sidebarAgent: { id: agent.id, name: agent.name } } : {}),
+                                  ...(profile !== undefined ? { profile: { id: profile.id, name: profile.name } } : {}),
+                                })}
                                 them={peer === undefined ? undefined : { id: peer.id, name: peer.name, ...(peer.avatar !== undefined ? { avatar: peer.avatar } : {}) }}
                                 showMe={item.peer !== null}
                                 ringClass={item.sessionId === sessionId ? "ring-2 ring-surface" : "ring-2 ring-sunken"} />}
@@ -5602,6 +5647,16 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               改之前手机这里有第 6 个图标，标题被挤到 8px。 */}
         </header>
 
+        {/*
+          * 房间成员条（Task 0002 · P3）：房间视图时 header 下方的一条成员清单。
+          * 不进滚动区（成员是房间事实，不随消息滚走）；数据未就绪时整条缺席（不写结论，frontend 2.32）。
+          */}
+        {activeRoom !== undefined && roomMembersBarMembers !== undefined && (
+          <RoomMembersBar members={roomMembersBarMembers} agents={agents}
+            {...(profile !== undefined ? { profile } : {})}
+            runningAgents={roomRunningAgents} />
+        )}
+
         <div className="relative min-h-0 flex-1">
           {!settingsOpen && <main ref={scrollRef}
             onScroll={(event) => {
@@ -6065,41 +6120,43 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                     actions={pendingActions} />
                 ));
                 /*
-                 * 房间时间线交错（Task 0001 · D4）：rendered[i] 与 messages[i] 一对一（未渲染项为 null），
-                 * 把非 null 项与房间行合成 {at, order, node} 按时间**稳定排序**——
+                 * 房间时间线交错（Task 0001 · D4；Task 0002 返工改呈现层）：rendered[i] 与 messages[i] 一对一（未渲染项为 null），
+                 * 把非 null 项与房间项合成 {at, order, node} 按时间**稳定排序**——
                  * key 全部保持原引用，流式期间本层只追加不重排（frontend 2.31）；
-                 * 房间行不进 messages 数组（行级窗口/折叠/结论宿主的索引机制不受影响）。
+                 * 房间项不进 messages 数组（行级窗口/折叠/结论宿主的索引机制不受影响）。
+                 *
+                 * 返工（用户 2026-12-06："为什么不沿用现在的对话风格、复用组件？"）：
+                 * 呈现层**完全复用 MessageView**——用户发言右侧气泡、Agent 发言左侧 assistant 卡片
+                 * （头像·名字·时间头部、md 正文、过程折叠只看最终回复），头部作者按 authorId 取；
+                 * 系统事实行降级为居中小字条。本模块只做数据转换（roomMessageViewOf，纯函数）。
                  */
-                const roomLines = activeRoom?.rootSessionId === sessionId
-                  ? roomMessages.map((roomMsg) => roomLineOf(roomMsg, sessionId ?? ""))
-                  : EMPTY_ROOM_LINES;
-                const withRoomLines = (nodes: React.ReactNode[]) => {
-                  if (roomLines.length === 0) return nodes;
-                  const authorOf = (id: string) => {
-                    if (profile !== undefined && id === profile.id) return "你";
-                    return agents.find((entry) => entry.id === id)?.name ?? id;
-                  };
+                const roomViews = activeRoom?.rootSessionId === sessionId
+                  ? roomMessages.map((roomMsg) => roomMessageViewOf(roomMsg))
+                  : EMPTY_ROOM_VIEWS;
+                const withRoomViews = (nodes: React.ReactNode[]) => {
+                  if (roomViews.length === 0) return nodes;
+                  // 头像尺寸与主链路同源同档（字号缩放联动，用户 2026-11-02）。
+                  const roomAvatarSize = avatarSizeOf(22, prefs.font.scale);
                   const items = messages.map((message, index) => ({
                     at: message.at ?? Number.MAX_SAFE_INTEGER,
                     order: index,
                     node: rendered[index],
                   })).filter((item) => item.node !== null);
-                  roomLines.forEach((line, lineIndex) => {
+                  roomViews.forEach((view, viewIndex) => {
                     items.push({
-                      at: line.at ?? Number.MAX_SAFE_INTEGER,
-                      order: messages.length + lineIndex,
-                      node: <RoomTimelineLine key={line.id} line={line} authorLabel={authorOf(line.authorId)}
-                        {...(line.mention !== undefined ? { targetLabel: agents.find((entry) => entry.id === line.mention?.agentId)?.name } : {})} />,
+                      at: view.at ?? Number.MAX_SAFE_INTEGER,
+                      order: messages.length + viewIndex,
+                      node: roomViewNode(view, { agents, profile, avatarSize: roomAvatarSize }),
                     });
                   });
                   items.sort((a, b) => a.at - b.at || a.order - b.order);
                   return items.map((item) => item.node);
                 };
-                const roomHeader = roomMessagesFailed !== undefined && roomLines.length === 0
+                const roomHeader = roomMessagesFailed !== undefined && roomViews.length === 0
                   ? [<div key="room-timeline-failed" role="status"
                     className="my-1 rounded-control bg-danger-soft px-2 py-1 text-micro text-danger">房间动态取不到：{roomMessagesFailed}</div>]
                   : [];
-                const tail = [...roomHeader, ...withRoomLines(rendered), ...pendingNodes];
+                const tail = [...roomHeader, ...withRoomViews(rendered), ...pendingNodes];
 
                 if (!windowStart.hasMore && !hasOlderMessages) return tail;
                 return [
@@ -6558,7 +6615,22 @@ const EMPTY_QUEUE: QueueItem[] = [];
 /** 空通知列表的稳定引用（同 `EMPTY_QUEUE` 的理由）。 */
 const EMPTY_NOTICES: Notice[] = [];
 /** 空房间时间线的稳定引用（同 `EMPTY_QUEUE` 的理由；Task 0001）。 */
-const EMPTY_ROOM_LINES: RoomLine[] = [];
+const EMPTY_ROOM_VIEWS: RoomMessageView[] = [];
+
+/**
+ * 房间项 → 渲染节点（Task 0002 返工）：呈现组件**全复用**——
+ * 发言走 MessageView（气泡对齐/md/头部/过程折叠全套），系统行走 RoomSystemLine。
+ * 头部作者按 authorId 解析（agent 清单查不到显 id，不猜）；用户行 = 用户档案（与主链路同款）。
+ * @ 的发言头部拼「… @落点名」（与旧 mention 行的信息量一致）。
+ */
+function roomViewNode(
+  view: RoomMessageView,
+  ctx: { agents: ReadonlyArray<{ id: string; name: string; avatar?: import("./hooks/types").Agent["avatar"] }>; profile?: import("./views/user-avatar").UserProfile; avatarSize: number },
+): React.ReactElement {
+  if (view.kind === "system") return <RoomSystemLine key={view.id} body={view.body} />;
+  // 发言走 RoomSpeechCard（MessageView 薄包装：补过程区的受控展开状态）
+  return <RoomSpeechCard view={view} ctx={ctx} />;
+}
 import { routeEvent, type RouteAction, type RouteEvent, type RouteFocus } from "./api/event-router";
 import { deriveStatus, projectKey, type StatusFacts } from "./api/status-map";
 import { nextSlotEntry, reconcileRunningSlots, slotOfActivity, staleRunningSlots, type SlotEntry } from "./api/session-slots";

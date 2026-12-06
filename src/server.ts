@@ -10,6 +10,7 @@ import { peerMarkerOf } from "./peer.ts";
 import { drainingForMs, expireDrainIfStale, isDraining, runningOf, setDraining } from "./session-runtime.ts";
 import { sessionRowsOf, sessionsByTask } from "./session-rows.ts";
 import { roomRowsOf } from "./room-rows.ts";
+import { roomsOfSession } from "./room.ts";
 import { sessionViewsOf } from "./session-views.ts";
 import { basename, join } from "node:path";
 import { computeReviewDiff, locateSources, readReviewBlob, readReviewRaw, type ReviewError } from "./review.ts";
@@ -639,7 +640,21 @@ app.use(async (c, next) => {
       hasOlder: slice.hasOlder,
       ...(slice.olderCursor !== undefined ? { olderCursor: slice.olderCursor } : {}),
       // payload 是观测（Task 0012 P1）：图片/文本字节 + 上限从哪来；limit=null 表示该 provider 未声明上限
-      meta: { ...sessionMeta(agent.id, state), payload: await payloadMetaOf(state) },
+      // room 归属（Task 0002 返工验收补）：会话是不是某房间的 root，由服务端反查（roomsOfSession，带缓存）——
+      // 前端刷新/URL 直达恢复时拿它进房间视图，不依赖本地 groups 缓存（缓存过期的窗口里反查会 miss）
+      meta: {
+        ...sessionMeta(agent.id, state),
+        payload: await payloadMetaOf(state),
+        ...(await (async () => {
+          const rooms = await roomsOfSession(agent.id, c.req.param("sessionId"));
+          const hit = rooms[0];
+          // 带 title/members：前端刷新/直达恢复时成员条与标题直接用（不依赖本地 groups 缓存——
+          // 它过期/失败的窗口里反查会 miss，验收实测）
+          return hit !== undefined
+            ? { room: { id: hit.id, projectId: hit.projectId, rootSessionId: hit.root.sessionId, title: hit.title, members: hit.members } }
+            : {};
+        })()),
+      },
       ...(integrity !== undefined ? { integrity } : {}),
     });
   });

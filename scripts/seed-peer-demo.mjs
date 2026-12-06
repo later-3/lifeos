@@ -1,0 +1,38 @@
+#!/usr/bin/env node
+// peer 会话演示夹具（Task 0002 · 补充缺陷的真机验证用，与 seed-room-demo.mjs 同族）。
+//
+// 造一条「Life Agent → Frontend Developer」的 peer 会话（会话建在 fd 名下、对端 = Life Agent），
+// 标题走 Pi API（appendSessionInfo）。用途：验证会话行参与者头像（Agent↔Agent 的 me 一侧
+// 应是 owner Agent，不是用户）与标题方向（与 <发起方> 的对话）。
+//
+//   LIFEOS_HOME=~/.lifeos-dev/0002 API_URL=http://127.0.0.1:43143 node scripts/seed-peer-demo.mjs
+import { peerConversation } from "../src/peer.ts";
+import { getSession } from "../src/agent-host.ts";
+
+const home = process.env.LIFEOS_HOME ?? "";
+const API_URL = process.env.API_URL ?? "http://127.0.0.1:43143";
+const real = (await import("node:os")).homedir() + "/.lifeos";
+const { resolve } = await import("node:path");
+if (home === "" || home === "/" || home === resolve(real) || home.startsWith(resolve(real) + "/") || !home.includes(".lifeos-dev")) {
+  throw new Error(`LIFEOS_HOME 只认 ~/.lifeos-dev/<task> 形态，拒绝：${home || "(空)"}`);
+}
+
+const list = await (await fetch(`${API_URL}/api/agents`)).json();
+let fd = (list.items ?? []).find((agent) => agent.name === "Frontend Developer");
+if (fd === undefined) {
+  fd = await (await fetch(`${API_URL}/api/agents`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name: "Frontend Developer", description: "演示成员 fd" }),
+  })).json();
+}
+const fdId = fd.id;
+console.log("fd:", fdId, fd.name);
+const host = (list.items ?? []).find((agent) => agent.name === "Life Agent");
+const source = host === undefined ? "demo-coder" : host.id;
+const conv = await peerConversation(source, fdId, "workspace", home, { newSession: true });
+if (!conv.ok) throw new Error(JSON.stringify(conv));
+const sid = conv.conversation.sessionId;
+const state = await getSession(fdId, sid, home);
+state?.session.sessionManager.appendSessionInfo(`与 ${host?.name ?? source} 的对话`);
+state?.session.sessionManager.appendMessage({ role: "user", content: [{ type: "text", text: "看看你的 peer 会话行头像" }], timestamp: Date.now() });
+console.log(`peer 会话已造：${fdId}/${sid}（对端=${source}，标题=与 ${host?.name ?? source} 的对话）`);

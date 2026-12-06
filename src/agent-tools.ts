@@ -997,9 +997,16 @@ export function createAgentTools(ctx: ToolContext) {
       // 同一 lane 里第几条 → 标题带序号（T3：同对端多条会话时列表能区分）
       const ordinal = await laneCount(ctx.agentId, peer.conversation.agentId, ctx.projectId, taskId)
         .catch(() => 1);
+      /*
+       * 标题 = 「与 <发起方> 的对话」（Task 0002 补充缺陷，2026-12-06 用户实测）。
+       * 会话建在**目标 Agent** 名下（createPeerConversation 的 targetAgentId），它的对端是
+       * 发起方（peer 标记的 peerAgentId）——所以标题该用发起方名字。
+       * 反例（修前）：resolved.name 是目标 Agent 自己的名字 → fd 名下显示「与 Frontend Developer 的对话」。
+       */
+      const initiatorName = ((await readAgent(ctx.agentId))?.name ?? "").trim();
       namePeerSession(
         await getSession(peer.conversation.agentId, sessionId),
-        resolved.name,
+        initiatorName !== "" ? initiatorName : ctx.agentId,
         peer.conversation.created ? ordinal : Math.max(1, ordinal),
       );
 
@@ -1713,7 +1720,7 @@ export function createAgentTools(ctx: ToolContext) {
     description:
       "Create a room: a set of participants (you + other agents) plus a root session. "
       + "Rooms are an **upper-layer management/view concept** — conversations still happen in each session; a room produces no messages. "
-      + "The root session defaults to your current one. The project is FIXED at creation (create a new room to use another project). "
+      + "A fresh root session is always created for the room (never your current session). The project is FIXED at creation (create a new room to use another project). "
       + "Use it when the user agrees to pull other agents into the current work, or when you decide to orchestrate several agents yourself.",
     promptSnippet: "Create a room: participants + root session (project is fixed)",
     promptGuidelines: [
@@ -1725,15 +1732,14 @@ export function createAgentTools(ctx: ToolContext) {
       title: Type.String({ description: "Room title (human-readable; the id is opaque and stable)." }),
       projectId: Type.String({ description: "Global project id (defaults are NOT applied — pass the project this work belongs to). Fixed after creation." }),
       members: Type.Array(Type.String(), { description: "Agent ids to include. You are always included; at least one other agent is required." }),
-      rootSessionId: Type.Optional(Type.String({ description: "Session to use as the root. Omit to use your current session." })),
     }),
     async execute(_toolCallId, params) {
+      // root session 恒新建（2026-12-06 架构师拍板）：不再复用调用者当前会话
       const result = await createRoom({
         title: params.title,
         projectId: params.projectId,
         members: params.members,
-        ...(params.rootSessionId !== undefined ? { rootSessionId: params.rootSessionId } : {}),
-        caller: { agentId: ctx.agentId, ...(ctx.sessionId !== undefined ? { sessionId: ctx.sessionId } : {}) },
+        caller: { agentId: ctx.agentId },
       });
       if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
       const room = result.room;

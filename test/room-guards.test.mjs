@@ -86,7 +86,7 @@ test("T-R21【P0 门禁】路径逃逸：带 `..` 的 projectId / roomId 读与�
   // ① 写逃逸被拒
   const writeEscape = await createRoom({
     title: "写逃逸", projectId: "../../outside/manifest", members: ["code"],
-    caller: { agentId: "arch", sessionId: archSession },
+    caller: { agentId: "arch" },
   });
   assert.equal(writeEscape.ok, false, "带 `..` 的 projectId 必须被拒");
   assert.equal(writeEscape.code, "invalid_request");
@@ -103,7 +103,7 @@ test("T-R21【P0 门禁】路径逃逸：带 `..` 的 projectId / roomId 读与�
   // ④ 正常 id 仍然能建（防止白名单把功能一刀切死）
   const normal = await createRoom({
     title: "正常", projectId: "workspace", members: ["code"],
-    caller: { agentId: "arch", sessionId: archSession },
+    caller: { agentId: "arch" },
   });
   assert.equal(normal.ok, true, normal.ok ? "" : `${normal.code}: ${normal.message}`);
 });
@@ -158,42 +158,22 @@ test("T-R23 建房失败不许留下副作用：成员绑定要挪到校验之�
   const { listAgentProjects } = await import("../src/projects.ts");
 
   const before = (await listAgentProjects("code")).map((p) => p.id);
-  const missing = "01a20000-0000-7000-8000-deadbeef0002";
+  // 失败触发器（root 恒新建后"root 不存在"不再可能）：归档成员——纯校验、发生在绑定之前
+  const { readAgent: readAgentX } = await import("../src/agents.ts");
+  const dir = join(home, "agents", "code", "agent.json");
+  const raw = JSON.parse(await readFile(dir, "utf8"));
+  await writeFile(dir, JSON.stringify({ ...raw, archivedAt: new Date().toISOString() }, null, 2) + "\n");
+  assert.ok((await readAgentX("code"))?.archivedAt !== undefined, "夹具：code 已归档");
+
   const failed = await createRoom({
-    title: "失败不该留痕", projectId: projX.id, members: ["code"], rootSessionId: missing,
-    caller: { agentId: "arch", sessionId: archSession },
+    title: "失败不该留痕", projectId: projX.id, members: ["code"],
+    caller: { agentId: "arch" },
   });
-  assert.equal(failed.ok, false, "root 不存在 → 建房必须失败");
+  assert.equal(failed.ok, false, "成员已归档 → 建房必须失败");
   const after = (await listAgentProjects("code")).map((p) => p.id);
   assert.deepEqual(after, before, `失败路径不许留下绑定副作用（before=${before.join(",")} after=${after.join(",")}）`);
 });
 
-test("T-R27 root 在别人的 session 上：区分 root_not_member 与 root_session_not_found", async () => {
-  /*
-   * reviewer 0005 · P7-a 的 5.1：`RoomErrorCode` 有 `root_not_member`，但**没有任何路径产生它**
-   * （两种失败都报 `root_session_not_found`），而阶段文档 §9.2 的表格是分开写的。
-   * 两种都不误放行，区别只在错误信息能不能行动（"不存在" vs "存在但不是我们的人"）。
-   */
-  const { sessions } = await setup();
-  await createAgent({ id: "outsider", name: "outsider" });
-  const outsiderSession = await createSession("outsider", process.cwd(), "workspace");
-
-  const notMember = await createRoom({
-    title: "root 不是成员", projectId: "workspace", members: ["code"], rootSessionId: outsiderSession,
-    caller: { agentId: "arch", sessionId: sessions.arch },
-  });
-  assert.equal(notMember.ok, false);
-  assert.equal(notMember.code, "root_not_member", `session 存在但不属于成员 → root_not_member（实测 ${notMember.code}）`);
-  assert.match(notMember.message, /outsider/, "错误信息要点名是谁的 session");
-
-  const missing = "01a20000-0000-7000-8000-deadbeef0003";
-  const notFound = await createRoom({
-    title: "root 不存在", projectId: "workspace", members: ["code"], rootSessionId: missing,
-    caller: { agentId: "arch", sessionId: sessions.arch },
-  });
-  assert.equal(notFound.ok, false);
-  assert.equal(notFound.code, "root_session_not_found", "真不存在 → root_session_not_found");
-});
 
 /* ══════════════════════ P2：并发 / 说明文件 / 坏文件 ══════════════════════ */
 
@@ -205,7 +185,7 @@ test("T-R24【P2-1】attachSession 并发：20 轮双路并发不许丢条目", 
   const { sessions } = await setup();
   const result = await createRoom({
     title: "并发", projectId: "workspace", members: ["code", "test"],
-    caller: { agentId: "arch", sessionId: sessions.arch },
+    caller: { agentId: "arch" },
   });
   assert.equal(result.ok, true);
   const roomId = result.room.id;
@@ -250,7 +230,7 @@ test("T-R25【P2-3】建房后 home:check 不新增错误（rooms/ 这一层也�
   const before = await checkHome(home);
   const result = await createRoom({
     title: "check 后", projectId: "workspace", members: ["code"],
-    caller: { agentId: "arch", sessionId: sessions.arch },
+    caller: { agentId: "arch" },
   });
   assert.equal(result.ok, true);
   const after = await checkHome(home);
@@ -404,7 +384,7 @@ test("T-R29【P2-B】注释承诺与实现一致：assertWithinProjects 只防�
 
   const viaSymlink = await createRoom({
     title: "软链", projectId: "linked", members: ["code"],
-    caller: { agentId: "arch", sessionId: archSession },
+    caller: { agentId: "arch" },
   });
   // 当前行为：软链**不被拦**（所以注释改成"只防字符串穿越"）。这条断言是"事实记录"，
   // 不是"应该这样"—— 若将来补了 realpath，把它反过来即可。

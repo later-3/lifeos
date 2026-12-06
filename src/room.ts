@@ -24,7 +24,7 @@ import { writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { writeTextAtomic } from "./atomic-file.ts";
 import { readAgent, listAgents } from "./agents.ts";
-import { sessionExists } from "./agent-host.ts";
+import { sessionExists, getSession, createSession } from "./agent-host.ts";
 import { listAgentProjects, bindProject } from "./projects.ts";
 import { readGlobalProject } from "./project-registry.ts";
 import { resolveHome } from "./home.ts";
@@ -193,11 +193,8 @@ export type RoomErrorCode =
   | "member_not_found"
   | "member_archived"
   | "member_project_unbindable"
-  | "root_session_not_found"
-  | "root_not_member"
   | "host_already_left"
-  /** `attach_session` 的入参 session 不存在（P7-b）。与 `root_session_not_found` 分开：
-   *  一个是"当根那条不存在"，一个是"要关联的那条不存在"，报错要能行动（api.md 2.3）。 */
+  /** `attach_session` 的入参 session 不存在（P7-b）。创建房间的 root 恒新建，不再有"当根的那条不存在"。 */
   | "session_not_found";
 
 export type RoomError = { ok: false; code: RoomErrorCode; message: string };
@@ -424,19 +421,22 @@ export type CreateRoomInput = {
   projectId: string;
   /** 至少一个（含调用者自己）。 */
   members: string[];
-  /** 省略 = 用 `caller.sessionId`。 */
-  rootSessionId?: string;
   /** 省略/空白 = 不登记 supervisor（room.json 不留空键）。 */
   supervisorAgentId?: string;
-  caller: { agentId: string; sessionId?: string; userId?: string };
+  /** `sessionId` 已不再参与建房（架构师拍板 2026-12-06）：root 恒新建独立 session，
+   *  永不复用调用者的当前会话（P1-B：插入 caller 的 toolCall/toolResult 对之间）。 */
+  caller: { agentId: string; userId?: string };
 };
 
 /**
  * 建房间（`phases/P7-a-建房与查询.md` §4 T1）。
  *
  * 顺序很重要（reviewer 0005 · P7-a 的 P2-4）：校验（纯判定）→ 落盘前的一切副作用（成员绑定）→ 落盘。
- * 原来的顺序把 `ensureMemberProject()`（会**真的** `bindProject`）放在 root 校验之前，
+ * 原来的顺序把 `ensureMemberProject()`（会**真的** `bindProject`）放在 root 新建之前，
  * 于是建房失败时也留下了"成员被永久绑进这个 project"的脏副作用。
+ *
+ * root session 恒新建（2026-12-06 架构师拍板）：CreateRoomInput 不再接受 rootSessionId，
+ * 调用者当前会话永远不会被房间占用（P1-A/B）。
  */
 export async function createRoom(input: CreateRoomInput): Promise<{ ok: true; room: Room } | RoomError> {
   const title = input.title.trim();
@@ -469,42 +469,26 @@ export async function createRoom(input: CreateRoomInput): Promise<{ ok: true; ro
     if (agent.archivedAt !== undefined) return { ok: false, code: "member_archived", message: `Agent "${agentId}" 已归档，不能加入房间` };
   }
 
-  // root session 校验（§9.2）：省略 = 调用者当前 session；给了就要存在、且属于某个成员。
-  const rootSessionId = (input.rootSessionId ?? input.caller.sessionId)?.trim();
-  if (rootSessionId === undefined || rootSessionId === "") {
-    return { ok: false, code: "invalid_request", message: "调用方没有当前 session，且未提供 rootSessionId" };
-  }
-  const rootOwner = await findSessionOwner(memberIds, rootSessionId);
-  if (rootOwner === undefined) {
-    /*
-     * 区分两种失败（reviewer 0005 · P7-a 的 5.1）：本函数原来全都报 `root_session_not_found`，
-     * 而 `root_not_member` 这个 code 从没被产生过 —— 阶段文档 §9.2 的表格是分开写的，实现要跟上。
-     * 两种失败都不会误放行，区别只在**错误信息能不能行动**（"不存在" vs "存在但不是我们的人"）。
-     */
-    const existsAnywhere = await findSessionOwnerAnywhere(rootSessionId);
-    if (existsAnywhere !== undefined) {
-      return {
-        ok: false,
-        code: "root_not_member",
-        message: `session "${rootSessionId}" 属于 Agent "${existsAnywhere}"，而它不在成员列表（${memberIds.join(" / ")}）里`,
-      };
-    }
-    return {
-      ok: false,
-      code: "root_session_not_found",
-      message: `找不到 session "${rootSessionId}"（不在成员 ${memberIds.join(" / ")} 名下）`,
-    };
-  }
-
   /*
    * 成员的项目绑定（`08-房间模型.md` §9.2）：**放在所有纯校验之后**。
-   * 这一步会真的 `bindProject`（永久副作用），放在 root 校验之前的话，
+   * 这一步会真的 `bindProject`（永久副作用），放在 root 新建之前的话，
    * 建房失败也会把成员永久绑进去（reviewer 0005 · P7-a 的 P2-4 实测）。
    */
   for (const agentId of memberIds) {
     const bound = await ensureMemberProject(agentId, projectId);
     if (!bound.ok) return bound;
   }
+
+  /*
+   * root session 恒新建（架构师拍板 2026-12-06 · P1-A/B 统一修法）：房间的 root 是
+   * 房间自己的对话空间，与发起者的当前对话解耦——永不复用 caller.sessionId
+   * （P1-B：写入会插进 caller 会话的 toolCall/toolResult 对之间，违反 Pi 形状不变量）。
+   * cwd 推导与路由层 ctx.sessionCwd 同语义：workspace = 家目录，外部项目 = 项目 path。
+   */
+  const rootCwd = projectId === "workspace"
+    ? resolveHome()
+    : ((project as { path?: string }).path ?? resolveHome());
+  const rootSessionId = await createSession(input.caller.agentId, rootCwd, projectId);
 
   /*
    * 用户参与者（reviewer 0005 · P7-a 的 P1-2）：`08-房间模型.md` §10.2 要求有
@@ -523,13 +507,13 @@ export async function createRoom(input: CreateRoomInput): Promise<{ ok: true; ro
     id: roomId,
     title,
     projectId,
-    root: { agentId: rootOwner, sessionId: rootSessionId },
+    root: { agentId: input.caller.agentId, sessionId: rootSessionId },
     members: memberIds.map((agentId) => ({
       agentId,
       role: agentId === input.caller.agentId ? "host" : "participant",
       joinedAt: now,
     })),
-    sessions: [{ agentId: rootOwner, sessionId: rootSessionId, via: "root", addedAt: now, addedBy: input.caller.agentId }],
+    sessions: [{ agentId: input.caller.agentId, sessionId: rootSessionId, via: "root", addedAt: now, addedBy: input.caller.agentId }],
     participants: [
       ...(userId !== undefined && userId !== "" ? [{ kind: "user" as const, id: userId }] : []),
       ...memberIds.map((agentId) => ({ kind: "agent" as const, id: agentId })),
@@ -543,7 +527,87 @@ export async function createRoom(input: CreateRoomInput): Promise<{ ok: true; ro
   await persistRoom(room);
   // 新房间的 root 那条 session 现在属于它了（P7-b）：缓存里可能有"它不属于任何房间"的旧结果。
   forgetRoomOfSession(room.root.sessionId);
+  /*
+   * 房间公告（Task 0002 · P1，缺陷 1 修复）：向 root session 追加一条 assistant 公告消息。
+   * 两个职责：① Pi 只在会话含 user/assistant message 时创建文件（`_hasConversation()`，
+   * session-manager.js:801-803）——没有这条，root session 只在内存，重启即废；
+   * ② 它是房间时间线的"创始消息"（ds-bot notice 行同款语义）。
+   * 放在 persistRoom 之后：room.json 已落盘，公告失败不产生孤儿房间，也不回滚建房。
+   */
+  await appendRootAnnouncement(room);
   return { ok: true, room };
+}
+
+/**
+ * 公告正文（纯函数，穷举用例见 test/room-root-persist.test.mjs）：
+ * `[房间由 <host 显示名> 创建，成员：<a、b、c>]`（ds-bot notice 行同款：方括号 + 事实）。
+ */
+export function rootAnnouncementBody(hostLabel: string, memberLabels: readonly string[]): string {
+  return `[房间由 ${hostLabel} 创建，成员：${memberLabels.join("、")}]`;
+}
+
+/**
+ * 向 root session 写公告（缺陷 1 修复的落盘动作）。
+ *
+ * - assistant role 的理由：user role 会被 LLM 当作用户输入（上下文污染 + 前端渲染成用户气泡）；
+ *   assistant 在 LLM 看来是"我自己开场说过房间公告"——恰好是理想的房间背景上下文。
+ * - 合成消息的 api/provider/model/usage 是**零值占位**：它不是模型输出（没有真实模型调用），
+ *   usage 零值对统计无污染；读侧（convertToLlm/渲染）只消费 content 文本。
+ * - 任何失败 log.error 不抛（backend 2.9：错误可见；建房已成功，公告缺失可容忍但必须留痕）。
+ * - root 不在内存也不在磁盘（理论上只发生在异常时序）：同样 error 留痕，不静默。
+ */
+/*
+ * 房间公告（Task 0002 · P1；2026-12-06 架构师拍板改为 **user 公告**）：向 root session 追加一条 user 消息。
+ *
+ * 为什么是 user 而不是 assistant（撤销 1d4996d 的 assistant 方案）：assistant 消息有 Pi 形状不变量
+ * （它代表一次真实的模型响应，合成形状是 wire 风险）；user 公告满足 Pi 的落盘判据（首条 user 满足 wire），
+ * 且 root 已恒新建（不碰 caller 会话），插入无风险。零消息污染的 appendSessionInfo 实测**无法让空 session 落盘**
+ * （_hasConversation 只认 user/assistant message，session-manager.js:801-803，本任务实测）——按拍板退路执行。
+ *
+ * 职责：①让 root session 文件落盘（重启后房间仍可打开）；②房间时间线的"创始消息"
+ * （ds-bot notice 行同款语义，方括号事实）。
+ * 放在 persistRoom 之后：room.json 已落盘，公告失败不产生孤儿房间，也不回滚建房。
+ */
+async function appendRootAnnouncement(room: Room): Promise<void> {
+  try {
+    const host = await readAgent(room.createdBy.id);
+    if (host === undefined) {
+      // 建房前已逐个校验成员存在（member_not_found），走到这里说明数据被并发改了：不编公告
+      void log.warn("room", "appendRootAnnouncement", "host 读取不到，公告未写入", { details: { roomId: room.id, hostId: room.createdBy.id } });
+      return;
+    }
+    const labels: string[] = [];
+    for (const member of room.members) {
+      const agent = await readAgent(member.agentId);
+      labels.push(agent?.name ?? member.agentId);
+    }
+    const body = rootAnnouncementBody(host.name, labels);
+    const loaded = await getSession(room.root.agentId, room.root.sessionId, undefined);
+    if (loaded === undefined) {
+      void log.error("room", "appendRootAnnouncement", "root session 无法装载，公告未写入（root 将不落盘）", {
+        details: { roomId: room.id, agentId: room.root.agentId, sessionId: room.root.sessionId },
+      });
+      return;
+    }
+    /*
+     * root session 的展示名 = 房间标题（Task 0002 返工补遗，用户看截图第一眼就是列表行）。
+     * 只在**没有名字时**写（appendSessionInfo 是追加制、最新一条生效——
+     * 工具路径的 root 是调用者既有会话，已有自己的名字，不得覆盖）。
+     */
+    if (loaded.session.sessionManager.getSessionName() === undefined) {
+      loaded.session.sessionManager.appendSessionInfo(room.title);
+    }
+    // user 公告（拍板退路）：首条 user 满足 wire 与落盘判据；Pi 的 convertToLlm 原样透传（user role）
+    loaded.session.sessionManager.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: body }],
+      timestamp: Date.now(),
+    });
+  } catch (error: unknown) {
+    void log.error("room", "appendRootAnnouncement", "公告写入失败（root 可能不落盘）", {
+      details: { roomId: room.id, message: error instanceof Error ? error.message : String(error) },
+    });
+  }
 }
 
 /**
@@ -777,32 +841,6 @@ async function appendRoomLog(room: Room, line: string): Promise<string | undefin
     void log.warn("room", "appendRoomLog", "房间日志追加失败", { details: { roomId: room.id, message } });
     return message;
   }
-}
-
-/**
- * 在给定成员里找 session 的归属 Agent（`session_not_found` 的对立面）。
- *
- * 为什么判据是"属于某个成员"而不是"属于调用者"：创建者可以指定**别人的** session 当 root
- * （例如 A 建房，把 C↔A 设为 root）。所以只要这条 session 在某个成员名下就合法。
- */
-async function findSessionOwner(memberIds: string[], sessionId: string): Promise<string | undefined> {
-  for (const agentId of memberIds) {
-    if (await sessionExists(agentId, sessionId).catch(() => false)) return agentId;
-  }
-  return undefined;
-}
-
-/**
- * 在所有**已存在的 Agent** 里找 session 的归属（不限于成员）。
- *
- * 只用来区分错误类型：这条 session 到底是不存在，还是存在但不是房间成员的人。
- * 找不到就返回 undefined（交给调用方报 `root_session_not_found`）。
- */
-async function findSessionOwnerAnywhere(sessionId: string): Promise<string | undefined> {
-  for (const agent of await listAgents()) {
-    if (await sessionExists(agent.id, sessionId).catch(() => false)) return agent.id;
-  }
-  return undefined;
 }
 
 /**

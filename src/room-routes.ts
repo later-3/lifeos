@@ -45,8 +45,6 @@ const CREATE_ROOM_STATUS: Record<RoomErrorCode, 400 | 404> = {
   member_not_found: 404,
   member_archived: 400,
   member_project_unbindable: 400,
-  root_session_not_found: 404,
-  root_not_member: 400,
   host_already_left: 400,
   session_not_found: 404,
   room_not_found: 404,
@@ -123,23 +121,16 @@ export function registerRoomRoutes(app: Hono, ctx: RoomRoutesContext): void {
       const error = problem("invalid_request", "members 需要是 Agent id 的数组（至少一个其他成员）", 400);
       return c.json(error.body, error.status);
     }
-    // root 的新会话目录：与 messages POST 的建会话同一处推导（P1-N1：算不出就不发）。
-    const cwd = await ctx.sessionCwd(agent.id, pid);
-    if (!cwd.ok) {
-      const error = problem(cwd.code, cwd.message, cwd.code === "project_not_found" ? 404 : 400);
-      return c.json(error.body, error.status);
-    }
-    const rootSessionId = await createSession(agent.id, cwd.cwd, pid);
+    // root session 由 createRoom 内部恒新建（2026-12-06 架构师拍板：永不复用调用者会话）。
     const userId = (await readProfile(resolveHome())).id ?? undefined;
     const result = await createRoom({
       title: body.title,
       projectId: pid,
       members: body.members,
-      rootSessionId,
       ...(typeof body.supervisorAgentId === "string" && body.supervisorAgentId.trim() !== ""
         ? { supervisorAgentId: body.supervisorAgentId.trim() }
         : {}),
-      caller: { agentId: agent.id, sessionId: rootSessionId, ...(userId !== undefined ? { userId } : {}) },
+      caller: { agentId: agent.id, ...(userId !== undefined ? { userId } : {}) },
     });
     if (!result.ok) {
       const error = problem(result.code, result.message, CREATE_ROOM_STATUS[result.code]);

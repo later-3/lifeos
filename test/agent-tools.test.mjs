@@ -404,7 +404,7 @@ test("lifeos_room_messages：房间不存在 → room_not_found；limit 取最�
     const { createSession } = await import("../src/agent-host.ts");
     const rootSessionId = await createSession("lifeosagent", home, "workspace");
     const create = tools.find((tool) => tool.name === "lifeos_room_create");
-    const created = await run(create, { title: "联调", projectId: "workspace", members: ["lifeosagent", "room-peer"], rootSessionId });
+    const created = await run(create, { title: "联调", projectId: "workspace", members: ["lifeosagent", "room-peer"] });
     const roomId = created.details.room.id;
     const { appendRoomMessage } = await import("../src/room-messages.ts");
     for (let i = 1; i <= 5; i += 1) {
@@ -422,7 +422,7 @@ test("lifeos_room_messages：房间不存在 → room_not_found；limit 取最�
     assert.ok(!limited.content[0].text.includes("消息3"), "limit 取最后 N 条，不含更早的");
 
     // 空房间：可读，不报错
-    const created2 = await run(create, { title: "空房", projectId: "workspace", members: ["lifeosagent", "room-peer"], rootSessionId });
+    const created2 = await run(create, { title: "空房", projectId: "workspace", members: ["lifeosagent", "room-peer"] });
     const empty = await run(messages, { projectId: "workspace", roomId: created2.details.room.id });
     assert.match(empty.content[0].text, /还没有消息/);
   } finally { await import("node:fs/promises").then(({ rm }) => rm(home, { recursive: true, force: true })); }
