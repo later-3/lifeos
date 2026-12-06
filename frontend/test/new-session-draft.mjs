@@ -170,12 +170,21 @@ try {
     if (withSession === null) {
       check("折叠组点 ＋ 会展开该组（没有含会话的组，跳过）", true);
     } else {
-      // 在该组里打开一条会话（点第一行），使该组的 ＋ 不再处于"草稿禁用"状态
+      // 在该组里打开一条会话（点第一行），使该组的 ＋ 不再处于"草稿禁用"状态。
+      // Task 0001 之后组内有日期桶（date-bucket 容器/组头）——取"无 aria-expanded 的主点击区"
+      // （桶头的 ClickableRow 带 aria-expanded，行主点击区没有），不再假设"第一个 data-testid 是行"。
       await page.locator(`[data-testid="group-header"][data-group-name="${withSession}"]`).first().click();
       await page.waitForTimeout(300);
       const body = page.locator(`[data-testid="group-header"][data-group-name="${withSession}"]`).first().locator("xpath=following-sibling::div[1]");
-      const firstRow = body.locator("[data-testid]").first();
+      const firstRow = body.locator('[data-testid="date-bucket"] [role="button"]:not([aria-expanded])').first();
       if (await firstRow.count() > 0) { await firstRow.click(); await page.waitForTimeout(600); }
+      /*
+       * 该组此时未必是当前项目：分组头的选中态只由分组头自身 / 新建动作设置，
+       * 点会话行不改变它（现状事实，多组环境才暴露）。未选中时组头的第一次点击是
+       * "选中"（Task 0015 的主作用语义）而不是折叠——先点一次选中，再折叠。
+       */
+      const groupSelected = await page.locator(`[data-testid="group-header"][data-group-name="${withSession}"] button[aria-current="true"]`).count() > 0;
+      if (!groupSelected) { await headerBtn(withSession).click(); await page.waitForTimeout(400); }
       // 折叠该组（此时它已选中，点一次即折叠）
       if ((await headerBtn(withSession).getAttribute("aria-expanded")) === "true") {
         await headerBtn(withSession).click();

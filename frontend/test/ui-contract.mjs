@@ -1056,12 +1056,12 @@ async function auditResizeColumns(page, sceneSetup) {
    * 实测 300ms 时 `rows=0`、500ms 才有行。改为**等行真的出现**再量（更稳，也更快）。
    * 这不是放宽：量之前必须确认被测对象存在（`testing.md` 2.15「0 个 = 没测」）。
    */
-  await rowPage.waitForSelector('[data-shot-mask="session-rows"] [data-testid]:not([data-testid="group-header"])', { timeout: 15000 });
+  await rowPage.waitForSelector('[data-shot-mask="session-rows"] [data-testid]:has(> [role="button"]):not([data-testid="group-header"]):not([data-testid="date-bucket"])', { timeout: 15000 });
   await rowPage.waitForTimeout(200);
   // 结构（2026-11-09）：行容器 > [主点击区(role=button), 状态槽]。动作区在槽内绝对定位。
   // 所以"行"取容器（带 data-testid 的那个 div），主点击区是它的**第一个**子元素。
   const probe = async () => await rowPage.evaluate(() => {
-    const row = document.querySelector('[data-shot-mask="session-rows"] [data-testid]:not([data-testid="group-header"])');
+    const row = document.querySelector('[data-shot-mask="session-rows"] [data-testid]:has(> [role="button"]):not([data-testid="group-header"]):not([data-testid="date-bucket"])');
     if (row === null) return { debug: { url: location.href, rows: document.querySelectorAll('[data-shot-mask="session-rows"] [data-testid]').length, body: document.body.innerText.slice(0, 80) } };
     const inner = row.querySelector(':scope > [role="button"]') ?? row.firstElementChild;
     const slot = row.lastElementChild;
@@ -1297,7 +1297,7 @@ if (before !== null) {
 // 会话行动作区可见性（Task 0005）：悬停出现、移开消失、点击不钉死、隐藏不可误点、键盘可达。
 // 规范：code.md 2.4（opacity + pointer-events、键盘焦点强制可见）+ frontend-spec §5。
 const actionState = () => page.evaluate(() => {
-  const row = document.querySelector('[data-shot-mask="session-rows"] [data-testid]:not([data-testid="group-header"])');
+  const row = document.querySelector('[data-shot-mask="session-rows"] [data-testid]:has(> [role="button"]):not([data-testid="group-header"]):not([data-testid="date-bucket"])');
   const btn = row === null ? null : row.querySelector('[aria-label="删除会话"]');
   if (row === null || btn === null) return null;
   const wrap = btn.parentElement;
@@ -1309,7 +1309,7 @@ const actionState = () => page.evaluate(() => {
     hitIsAction: hit !== null && (hit === btn || btn.contains(hit)),
   };
 });
-const sessionRow = page.locator('[data-shot-mask="session-rows"] [data-testid]:not([data-testid="group-header"])').first();
+const sessionRow = page.locator('[data-shot-mask="session-rows"] [data-testid]:has(> [role="button"]):not([data-testid="group-header"]):not([data-testid="date-bucket"])').first();
 if (await sessionRow.count() === 0) {
   check("会话行动作区：默认隐藏且不可点", false, "找不到会话行样本");
   check("会话行动作区：悬停出现", false, "找不到会话行样本");
@@ -1336,12 +1336,12 @@ if (await sessionRow.count() === 0) {
 
   // 键盘：行获得焦点后 Tab 进入动作区（focus-visible）→ 必须显现（code.md 2.4）
   await page.evaluate(() => {
-    document.querySelector('[data-shot-mask="session-rows"] [data-testid]:not([data-testid="group-header"])')?.focus();
+    document.querySelector('[data-shot-mask="session-rows"] [data-testid]:has(> [role="button"]):not([data-testid="group-header"]):not([data-testid="date-bucket"])')?.focus();
   });
   await page.keyboard.press("Tab");
   await page.waitForTimeout(280);
   const kb = await page.evaluate(() => {
-    const row = document.querySelector('[data-shot-mask="session-rows"] [data-testid]:not([data-testid="group-header"])');
+    const row = document.querySelector('[data-shot-mask="session-rows"] [data-testid]:has(> [role="button"]):not([data-testid="group-header"]):not([data-testid="date-bucket"])');
     const btn = row === null ? null : row.querySelector('[aria-label="会话历史"]');
     return btn === null ? null : { opacity: getComputedStyle(btn.parentElement).opacity, focusVisible: btn.matches(":focus-visible") };
   });

@@ -20,12 +20,12 @@
 import type { ReactNode } from "react";
 import { AgentAvatar, type AgentAvatarSpec } from "./agent-avatar";
 import { UserAvatar } from "./user-avatar";
-import { Button, IconButton, Label, SessionRow, ClickableRow } from "../design/ui";
+import { Button, IconButton, Label, Row, SessionRow, ClickableRow } from "../design/ui";
 import { avatarBoxStyle, avatarOverlapOffset } from "../api/avatar-style";
 import { AppIcon } from "../design/icons";
 
 /** 分组头（项目）：section 字级 + 28 折叠列 + 右侧计数药丸（可点开概览卡）。 */
-export function GroupHeader({ name, count, open, onToggle, onSelect, selected = false, onNewSession, onNewSessionDisabled = false, onOverview, actions }: {
+export function GroupHeader({ name, count, open, onToggle, onSelect, selected = false, onNewSession, onNewSessionDisabled = false, onNewRoom, onOverview, actions }: {
   name: string;
   count: number;
   open: boolean;
@@ -51,6 +51,8 @@ export function GroupHeader({ name, count, open, onToggle, onSelect, selected = 
   onNewSession?: () => void;
   /** 已经在这个项目的草稿里：本组按钮禁用（其他组照常可点，点了切过去）。 */
   onNewSessionDisabled?: boolean;
+  /** 在这个项目下新建房间（Task 0001 · D5）：undefined = 不渲染按钮（无 agent 上下文时）。 */
+  onNewRoom?: () => void;
   /**
    * 打开项目概览卡（Task 0010）。参数 = 概览钮元素（浮层定位的锚）。
    * 入口 = **同格互换的 ⓘ 钮**（用户 2026-11-13 拍板）：与助手行/会话行同一套
@@ -114,6 +116,14 @@ export function GroupHeader({ name, count, open, onToggle, onSelect, selected = 
           <IconButton size="sm" label={`在 ${name} 新建会话`} onClick={onNewSession}
             {...(onNewSessionDisabled === true ? { disabled: true } : {})}>
             <AppIcon name="plus" size={14} />
+          </IconButton>
+        </span>
+      )}
+      {/* 新建房间（Task 0001 · D5）：与「＋会话」同区（动作集中在分组头，frontend-spec §5） */}
+      {onNewRoom !== undefined && (
+        <span className="shrink-0">
+          <IconButton size="sm" label={`在 ${name} 新建房间`} onClick={onNewRoom} data-testid="new-room-button">
+            <AppIcon name="message-circle" size={14} />
           </IconButton>
         </span>
       )}
@@ -188,6 +198,112 @@ function ThemAvatar({ id, name, avatar, size }: { id: string; name: string; avat
   return <AgentAvatar id={id} name={name} avatar={avatar} size={size} />;
 }
 
+
+/* ────────────────────────── 房间行（Task 0001 · 拍板 D1/D7） ──────────────────────────
+ *
+ * 参考语义（逐行对照 ds-bot `ds-bot/src/client/sidebar.js:192-229` @5af851b）：
+ * - 房间行 = button 行 + 成员叠头像（RoomAvatar 的作用）+ 第二行 preview（最近摘要）；
+ * - 点行开 root session（我们传 root.sessionId 由 App 的 openSession 承担）。
+ * 不借：pinned / 拖拽 / 右键菜单（本批范围外，拍板 D9）。
+ */
+
+/** 成员叠头像：最多 3 个，溢出显 +N（房间成员数 >3 时）。 */
+export function RoomMembersToken({ members, agents, size = 16 }: {
+  members: ReadonlyArray<{ agentId: string; role: "host" | "participant" }>;
+  /** id → 展示信息（App 的 agents 清单查不到的成员显首字符，不猜名字）。 */
+  agents: ReadonlyArray<{ id: string; name: string; avatar?: AgentAvatarSpec }>;
+  size?: number;
+}) {
+  const shown = members.slice(0, 3);
+  const overflow = members.length - shown.length;
+  const gap = avatarOverlapOffset(size);
+  return (
+    <span className="relative flex shrink-0 items-center" aria-hidden
+      style={{ width: size + gap * (shown.length - 1) + (overflow > 0 ? 12 : 0), height: size }}>
+      {shown.map((member, index) => {
+        const info = agents.find((agent) => agent.id === member.agentId);
+        return (
+          <span key={member.agentId} className="absolute top-0" style={{ left: gap * index, borderRadius: "var(--radius-full)" }}>
+            {info !== undefined
+              ? <AgentAvatar id={info.id} name={info.name} {...(info.avatar !== undefined ? { avatar: info.avatar } : {})} size={size} />
+              : <span className="flex items-center justify-center rounded-full bg-accent font-medium text-white"
+                style={avatarBoxStyle(size)}>{member.agentId.slice(0, 1)}</span>}
+          </span>
+        );
+      })}
+      {overflow > 0 && (
+        <span className="absolute top-0 flex items-center justify-center rounded-full bg-wash-chip text-micro leading-none text-nav-muted"
+          style={{ left: gap * shown.length, width: 12, height: size }}>+{overflow}</span>
+      )}
+    </span>
+  );
+}
+
+/**
+ * 房间行：**Row 的薄包装**（frontend 2.28：只有一份行实现；房间行不画第二套底色/槽位）。
+ * 与 SessionRow 的差别只在内容槽：participants = 成员叠头像，meta = 摘要 + 「建于 X 日」。
+ */
+export function RoomRow({ selected, title, preview, members, agents, builtAt, status, onSelect, testId }: {
+  selected: boolean;
+  title: string;
+  /** 最近一条消息的单行摘要（可能空：还没有消息的房间只显元信息）。 */
+  preview: string;
+  members: ReadonlyArray<{ agentId: string; role: "host" | "participant" }>;
+  agents: ReadonlyArray<{ id: string; name: string; avatar?: AgentAvatarSpec }>;
+  /** 创建日期（ISO）；显示「建于 M/D」。 */
+  builtAt: string;
+  status: ReactNode;
+  onSelect: () => void;
+  testId?: string;
+}) {
+  const built = new Date(builtAt);
+  const builtLabel = Number.isNaN(built.getTime()) ? "" : `${built.getMonth() + 1}/${built.getDate()}`;
+  return (
+    <Row variant="two-line" selected={selected} testId={testId}
+      title={title} titleFallback={title === ""}
+      participants={
+        <span className="flex items-center gap-1">
+          <AppIcon name="message-circle" size={12} className="shrink-0 text-nav-muted" aria-hidden="true" />
+          <RoomMembersToken members={members} agents={agents} />
+        </span>
+      }
+      meta={
+        <>
+          {preview !== "" ? <span className="text-ink-700" title={preview}>{preview}</span> : <span>还没有消息</span>}
+          <span> · </span>
+          <span title={`房间创建于 ${builtAt.slice(0, 10)}`}>建于 {builtLabel}</span>
+        </>
+      }
+      status={status}
+      onClick={onSelect}
+    />
+  );
+}
+
+/**
+ * 日期组头（拍板 D2）：micro 标签 + 数量 + 折叠箭头；比项目分组头轻一级
+ * （它折叠的是时间，不是选择目标，所以没有选中态/动作区）。
+ */
+export function DateBucketHeader({ label, count, open, onToggle }: {
+  label: string;
+  count: number;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <ClickableRow shape="row" onClick={onToggle} aria-expanded={open}
+      aria-label={`${label}，${open ? "折叠" : "展开"}，${count} 条`}
+      data-testid="date-bucket-header" data-bucket-label={label}
+      className="h-7 min-w-0 hover:bg-wash-hover">
+      <span className="flex h-7 w-7 shrink-0 items-center justify-center text-ink-500">
+        {open ? <AppIcon name="chevron-right" size={12} className="rotate-90" /> : <AppIcon name="chevron-right" size={12} />}
+      </span>
+      <span className="min-w-0 shrink truncate text-micro font-medium text-nav-muted">{label}</span>
+      <span aria-hidden data-testid="date-bucket-count"
+        className="ml-1 shrink-0 text-micro leading-none tabular-nums text-nav-muted">{count}</span>
+    </ClickableRow>
+  );
+}
 
 /** 空态行（组内没有会话，或整列没有项目）。 */
 export function PanelEmpty({ title, hint, action }: { title: string; hint?: string; action?: ReactNode }) {

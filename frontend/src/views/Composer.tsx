@@ -85,6 +85,12 @@ export type ComposerHandle = {
    * 只能请 Composer 打开。
    */
   openPalette: (items: readonly ComposerCommand[]) => void;
+  /**
+   * 结构化 @（Task 0001 · D6）：用户点了成员选择器后记录的 agentId。
+   * 发送时 App 读一次（并 clearMention）—— 它**不进正文**（正文里的 @名字 是人读的展示）。
+   */
+  getMention: () => string | undefined;
+  clearMention: () => void;
 };
 
 type Props = {
@@ -110,6 +116,11 @@ type Props = {
   /** 检视评论引用 chip。 */
   commentRefs: readonly CommentRef[];
   onRemoveCommentRef: (id: string) => void;
+  /**
+   * 房间模式（Task 0001 · D6）：有值时输入 `@` 弹成员选择器。
+   * 选中的 agentId 由 handle 的 getMention 交给 App；正文只保留人读的 `@名字`。
+   */
+  mentionMembers?: readonly { agentId: string; name: string }[];
   busy: boolean;
   isMobile: boolean;
   /** 桌面上图片入口在 SessionBar 里；空会话时 SessionBar 不渲染，入口回落到输入框（既有行为）。 */
@@ -169,13 +180,23 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer({
   onSend, onAbort, onStop, onCommandDisabled, onPickImages,
   attachments, onRemoveAttachment, commentRefs, onRemoveCommentRef,
   busy, isMobile, showAttachButton, draftMode, canSendWithoutText, projectSelected, placeholder, onComposingChange,
+  mentionMembers,
 }, ref) {
   /** 逐键变化的就是这一个（+ 与它同源的 palette）。 */
   const [text, setTextState] = useState(() => readDraft(draftKey));
   const [palette, setPalette] = useState<{ items: readonly ComposerCommand[]; index: number } | undefined>();
+  /*
+   * @ 成员选择（Task 0001 · D6）：mentionQuery 有值 = 浮层开着（start=@ 在文本里的下标）；
+   * mentionPick = 已选中的结构化 agentId（发送时交给 App）。切草稿即清（@ 不跨会话）。
+   */
+  const [mentionQuery, setMentionQuery] = useState<{ start: number; query: string; index: number } | undefined>();
+  const [mentionPick, setMentionPick] = useState<string>();
 
   const textRef = useRef(text);
   textRef.current = text;
+  /** 结构化 @ 的即时值（App 发送时经 handle 读取；同 textRef 手法，避免闭包读到旧值）。 */
+  const mentionPickRef = useRef<string | undefined>(undefined);
+  mentionPickRef.current = mentionPick;
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -213,6 +234,8 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer({
     setTextState(readDraft(draftKey));
     historyCursorRef.current = NO_HISTORY_CURSOR;
     setPalette(undefined);
+    setMentionQuery(undefined);
+    setMentionPick(undefined);
   }, [draftKey]);
 
   /*
@@ -268,6 +291,12 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer({
     openPalette(items: readonly ComposerCommand[]) {
       setPalette(items.length === 0 ? undefined : { items, index: 0 });
     },
+    getMention() {
+      return mentionPickRef.current;
+    },
+    clearMention() {
+      setMentionPick(undefined);
+    },
   }), [setText]);
 
   /** 关掉面板并执行命令；命令返回数组时打开二级面板。 */
@@ -277,6 +306,18 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer({
     const sub = item.run();
     if (Array.isArray(sub)) setPalette({ items: sub, index: 0 });
   }, [onCommandDisabled]);
+
+  /**
+   * 点选/回车选中成员：把光标处的 `@串` 替换为 `@名字 `，并记下结构化 agentId（D6：不进正文协议）。
+   */
+  const pickMention = (member: { agentId: string; name: string }) => {
+    const start = mentionQuery?.start ?? text.length;
+    const cursor = textareaRef.current?.selectionStart ?? text.length;
+    setText(`${text.slice(0, start)}@${member.name} ${text.slice(cursor)}`);
+    setMentionPick(member.agentId);
+    setMentionQuery(undefined);
+    textareaRef.current?.focus();
+  };
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     // 调色板打开时：↑/↓ 选择、Enter 执行、Esc 关闭
@@ -301,6 +342,28 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer({
         return;
       }
       if (event.key === "Escape") { event.preventDefault(); setPalette(undefined); return; }
+    }
+    // @ 成员选择浮层（Task 0001 · D6）：同一套键盘语义（↑↓/Enter/Esc）
+    if (mentionQuery !== undefined && mentionMembers !== undefined) {
+      const filtered = mentionMembers.filter((member) =>
+        member.name.toLowerCase().includes(mentionQuery.query.toLowerCase())
+        || member.agentId.toLowerCase().includes(mentionQuery.query.toLowerCase()));
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        if (filtered.length > 0) {
+          const delta = event.key === "ArrowDown" ? 1 : -1;
+          const next = (mentionQuery.index + delta + filtered.length) % filtered.length;
+          setMentionQuery({ ...mentionQuery, index: next });
+        }
+        return;
+      }
+      if ((event.key === "Enter" || event.key === "Tab") && filtered.length > 0) {
+        event.preventDefault();
+        const member = filtered[mentionQuery.index] ?? filtered[0];
+        if (member !== undefined) pickMention(member);
+        return;
+      }
+      if (event.key === "Escape") { event.preventDefault(); setMentionQuery(undefined); return; }
     }
     /*
      * 输入历史：↑/↓ 浏览**本会话**发过的消息（chat.md §3.5）。
@@ -356,6 +419,29 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer({
       onDragOver={(event) => { if (event.dataTransfer.types.includes("Files")) { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; } }}
       onDrop={onDrop}
       className="relative flex flex-col rounded-panel bg-surface ring-1 ring-line focus-within:ring-accent">
+      {/* @ 成员选择浮层（Task 0001 · D6）：palette 同款容器与行样式；结构化 agentId 走 handle */}
+      {mentionQuery !== undefined && mentionMembers !== undefined && (() => {
+        const filtered = mentionMembers.filter((member) =>
+          member.name.toLowerCase().includes(mentionQuery.query.toLowerCase())
+          || member.agentId.toLowerCase().includes(mentionQuery.query.toLowerCase()));
+        if (filtered.length === 0) return null;
+        return (
+          <div aria-label="选择要 @ 的成员" data-testid="mention-palette"
+            className="max-h-56 overflow-y-auto overflow-hidden rounded-t-panel border-b border-line bg-sunken p-1">
+            {filtered.map((member, index) => (
+              <ClickableRow key={member.agentId}
+                onMouseEnter={() => setMentionQuery({ ...mentionQuery, index })}
+                onClick={() => pickMention(member)}
+                data-testid={`mention-member-${member.agentId}`}
+                className={`gap-2 px-2 py-1.5 text-meta ${index === mentionQuery.index ? "bg-hover text-ink-900" : "text-ink-700"}`}>
+                <span className="shrink-0">@</span>
+                <span className="min-w-0 truncate">{member.name}</span>
+                <span className="ml-auto min-w-0 truncate text-micro text-ink-500">{member.agentId}</span>
+              </ClickableRow>
+            ))}
+          </div>
+        );
+      })()}
       {palette !== undefined && (
         <div aria-label="斜杠命令" className="max-h-56 overflow-y-auto overflow-hidden rounded-t-panel border-b border-line bg-sunken p-1">
           {/* 草稿态：一句说明放在面板顶部，下面各行只留命令名（不逐行重复“发送后可用”） */}
@@ -442,6 +528,20 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer({
               setPalette(items.length === 0 ? undefined : { items, index: 0 });
             } else if (palette !== undefined && !next.startsWith("/")) {
               setPalette(undefined);
+            }
+            /*
+             * @ 成员选择（Task 0001 · D6）：光标前紧邻的 `@串` 决定浮层开不开。
+             * 判据用**光标位置**（selectionStart），不是“文本里有 @”——历史消息里的 @ 不算。
+             */
+            if (mentionMembers !== undefined && mentionMembers.length > 0) {
+              const cursor = event.target.selectionStart ?? next.length;
+              const before = next.slice(0, cursor);
+              const match = /@([^@\s]*)$/.exec(before);
+              if (match !== null) {
+                setMentionQuery({ start: cursor - match[0].length, query: match[1] ?? "", index: 0 });
+              } else if (mentionQuery !== undefined) {
+                setMentionQuery(undefined);
+              }
             }
           }}
           onPaste={onPaste}

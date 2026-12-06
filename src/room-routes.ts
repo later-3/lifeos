@@ -34,7 +34,23 @@ import { parseMention, resolveMentionTarget, roomForMention } from "./room-menti
 import { ensurePeerProject } from "./peer.ts";
 import { readProfile } from "./profile.ts";
 import { resolveHome } from "./home.ts";
-import { attachSession } from "./room.ts";
+import { attachSession, createRoom, type RoomErrorCode } from "./room.ts";
+import { roomRowsOf } from "./room-rows.ts";
+import { resolveProjectTarget } from "./projects.ts";
+
+/** createRoom 的错误 code → HTTP 状态（api 规范 2.3：409 打架 / 400 参数 / 404 真不存在）。 */
+const CREATE_ROOM_STATUS: Record<RoomErrorCode, 400 | 404> = {
+  invalid_request: 400,
+  project_not_found: 404,
+  member_not_found: 404,
+  member_archived: 400,
+  member_project_unbindable: 400,
+  root_session_not_found: 404,
+  root_not_member: 400,
+  host_already_left: 400,
+  session_not_found: 404,
+  room_not_found: 404,
+};
 
 /** 房间消息端点要注入的上下文（`server.ts` 已有的能力，不重复实现）。 */
 export type RoomRoutesContext = {
@@ -54,6 +70,84 @@ export type RoomRoutesContext = {
 };
 
 export function registerRoomRoutes(app: Hono, ctx: RoomRoutesContext): void {
+  /**
+   * 房间行列表（Task 0001 · P1-b）：会话列表混排的"房间"一侧。
+   *
+   * 归属（用户拍板 D1）：房间挂在**创建者 Agent × project** 下 —— 本端点按"该 Agent 绑定的
+   * project"校验（与 `/projects/:pid/sessions` 同一条 `resolveProjectTarget`），前端只在
+   * 对应分组里渲染。行形状唯一来源 `roomRowsOf()`（api 2.7），这里不拼字段。
+   */
+  app.get("/api/agents/:id/projects/:pid/rooms", async (c) => {
+    const agent = await readAgent(c.req.param("id"));
+    if (agent === undefined) {
+      const error = problem("agent_not_found", "找不到这个 Agent", 404);
+      return c.json(error.body, error.status);
+    }
+    const pid = c.req.param("pid");
+    if (await resolveProjectTarget(agent.id, pid) === undefined) {
+      const error = problem("project_not_found", "找不到这个 project（未注册或未绑定）", 404);
+      return c.json(error.body, error.status);
+    }
+    return c.json({ items: await roomRowsOf(pid, agent.id) });
+  });
+
+  /**
+   * 建房间（Task 0001 · P1-b）：`createRoom` 的 HTTP 外壳（backend 2.6：业务在共享模块）。
+   *
+   * body: `{ title: string, members: string[], supervisorAgentId?: string }`
+   * → 201 `{ room }` / 4xx `{error:{code,message}}`。
+   *
+   * host = 路径 `:id`（房间的创建者 Agent，room.json 的 host 成员与 root 的 owner）。
+   * root：用户从前端建房时手里没有现成会话 —— **新建一条**（cwd 与普通建会话同一处推导
+   * `ctx.sessionCwd`，算不出就 4xx 不建房，不让会话落在家目录里跑）。
+   *
+   * 不过 `guard()`（draining）：建房不跑回合，drain 只挡"会跑模型"的路径。
+   */
+  app.post("/api/agents/:id/projects/:pid/rooms", async (c) => {
+    const agent = await readAgent(c.req.param("id"));
+    if (agent === undefined) {
+      const error = problem("agent_not_found", "找不到这个 Agent", 404);
+      return c.json(error.body, error.status);
+    }
+    const pid = c.req.param("pid");
+    if (await resolveProjectTarget(agent.id, pid) === undefined) {
+      const error = problem("project_not_found", "找不到这个 project（未注册或未绑定）", 404);
+      return c.json(error.body, error.status);
+    }
+    const body = await c.req.json().catch(() => undefined) as { title?: unknown; members?: unknown; supervisorAgentId?: unknown } | undefined;
+    if (body === undefined || typeof body.title !== "string" || body.title.trim() === "") {
+      const error = problem("invalid_request", "需要 title 字段（非空字符串）", 400);
+      return c.json(error.body, error.status);
+    }
+    if (!Array.isArray(body.members) || body.members.some((item) => typeof item !== "string")) {
+      const error = problem("invalid_request", "members 需要是 Agent id 的数组（至少一个其他成员）", 400);
+      return c.json(error.body, error.status);
+    }
+    // root 的新会话目录：与 messages POST 的建会话同一处推导（P1-N1：算不出就不发）。
+    const cwd = await ctx.sessionCwd(agent.id, pid);
+    if (!cwd.ok) {
+      const error = problem(cwd.code, cwd.message, cwd.code === "project_not_found" ? 404 : 400);
+      return c.json(error.body, error.status);
+    }
+    const rootSessionId = await createSession(agent.id, cwd.cwd, pid);
+    const userId = (await readProfile(resolveHome())).id ?? undefined;
+    const result = await createRoom({
+      title: body.title,
+      projectId: pid,
+      members: body.members,
+      rootSessionId,
+      ...(typeof body.supervisorAgentId === "string" && body.supervisorAgentId.trim() !== ""
+        ? { supervisorAgentId: body.supervisorAgentId.trim() }
+        : {}),
+      caller: { agentId: agent.id, sessionId: rootSessionId, ...(userId !== undefined ? { userId } : {}) },
+    });
+    if (!result.ok) {
+      const error = problem(result.code, result.message, CREATE_ROOM_STATUS[result.code]);
+      return c.json(error.body, error.status);
+    }
+    return c.json({ room: result.room }, 201);
+  });
+
   /**
    * 读房间消息。
    *

@@ -65,7 +65,13 @@ import { DEFAULT_REVIEW_RATIO, MIN_REVIEW, reviewRatioOfPx } from "./design/layo
 import { useColumnWidth } from "./useColumnWidth";
 import {
   AddProjectButton, GroupBody, GroupHeader, GroupsColumnHeader, PanelEmpty, PanelFooter, ParticipantToken,
+  RoomRow, DateBucketHeader,
 } from "./views/groups-panel";
+import { groupedEntriesOf, sessionEntryOf, roomEntryOf, roomOfRootSession } from "./api/session-grouping";
+import { roomLineOf, type RoomLine } from "./api/room-timeline-merge";
+import type { RoomMessage } from "../../src/room-messages.ts";
+import { RoomTimelineLine } from "./views/room-timeline-line";
+import { RoomComposer } from "./views/room-composer";
 import { layout } from "./design/layout";
 import { useFilePanel } from "./useFilePanel";
 import { CompactionCard, MessageView, type Block } from "./views/Message";
@@ -307,7 +313,8 @@ type Message = {
    */
   stopReason?: string;
 };
-type Group = { project: Project; sessions: SessionItem[] };
+/** Group 只在 hooks/types 一处（Task 0001：加 rooms 时不再复制第二份形状，api 2.7 同源）。 */
+type Group = import("./hooks/types").Group;
 // 流事件（思考/文本/工具）与运行边界（done/error）都在一条 SSE 上；事件名 = 事件类型。
 type TurnEventSegment = { type: "turn"; turnId: string; state: "running" | "done" | "error" };
 type AgentEvent = { seq: number; agentId?: string; sessionId?: string } & (StreamEvent | { type: "done" } | { type: "error"; message?: string } | { type: "agents_changed" } | TurnEventSegment);
@@ -479,6 +486,18 @@ export default function App() {
   const [coldStart, setColdStart] = useState(true);
   const [sessionId, setSessionId] = useState<string>();
   const [messages, setMessages] = useState<Message[]>([]);
+  /*
+   * 房间上下文（Task 0001 · D3/D4）：当前打开的会话若是某房间的 root，就进入房间视图 ——
+   * 取房间时间线并与会话流合并渲染。
+   * 反查是纯函数（roomOfRootSession），点房间行与刷新恢复走同一条路，没有第二种状态。
+   */
+  const activeRoom = useMemo(
+    () => roomOfRootSession(groups, sessionId),
+    [groups, sessionId],
+  );
+  /** 房间消息（room_messages 时间线）。只在打开/切换房间时取一次；流式期间不重取（frontend 2.31 邻接约束）。 */
+  const [roomMessages, setRoomMessages] = useState<RoomMessage[]>([]);
+  const [roomMessagesFailed, setRoomMessagesFailed] = useState<string>();
   /**
    * 已选中会话、消息还在路上（Task 0019）。**取代** Task 0016 的 `sessionLoading`
    * （两者语义相同，0019 把它挪进纯函数 `chatSurfaceOf` 并补了"内容优先"的顺序规则）——
@@ -757,6 +776,13 @@ export default function App() {
   const [runFacts, setRunFacts] = useState(emptyRunFacts);
   /** 每秒 +1：只为让"运行耗时"重算（不触发任何请求、不改数据）。 */
   const [elapsedTick, setElapsedTick] = useState(0);
+  /**
+   * 日期桶折叠（Task 0001 · 拍板 D2）：键 = `${projectId}:${bucket}`。
+   * 不持久化：桶键随日期迁移（今天建的明天变"昨天"），昨天的折叠状态对今天的桶无意义。
+   */
+  const [collapsedDateBuckets, setCollapsedDateBuckets] = useState<Record<string, boolean>>({});
+  /** 新建房间模态（Task 0001 · D5）：锚定在当前选中的 agent × project。 */
+  const [roomComposer, setRoomComposer] = useState<{ agentId: string; projectId: string; projectName: string } | undefined>();
   /** 服务端给的跨 Agent 聚合（P8-3）；未收到快照前为空，此时只靠当前 Agent 的行。 */
   /** 每会话"上次是否在跑"（只在翻转时改聚合数字，避免节流重复补丁导致重复加）。 */
   const runningRef = useRef(new Map<string, boolean>());
@@ -1742,6 +1768,8 @@ export default function App() {
 const SESSION_LOAD_TIMEOUT_MS = 15_000;
 /** 列表聚合（`/groups`）：单个响应更大（全部项目的会话摘要），但仍远小于会话详情，取同一档。 */
 const GROUPS_LOAD_TIMEOUT_MS = 15_000;
+/** 房间时间线取数超时（frontend 2.33：其余读路径 10s；房间消息小且少）。 */
+const ROOM_MESSAGES_TIMEOUT_MS = 10_000;
 /** 排队区：与它同类（读路径 10s 档，frontend 2.33）。 */
 const QUEUE_LOAD_TIMEOUT_MS = 10_000;
 /** 对账端点与思考正文：小响应、非关键路径，10s 足够且更快给出出口。 */
@@ -2379,6 +2407,35 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   // 行上的点同理：它由 `groups[].activity.state` 派生（不是 `runFacts`），所以对账发现不一致时
   // 要重取一次列表 —— 否则会出现"数字对了、点还在呼吸"的反向不一致（与 2026-11-05 那个
   // "点在有数字没有"同一族，两次都是两条呈现路径各自为政）。重取只在**真不一致**时发生。
+  /*
+   * 房间消息取数（Task 0001 · D4）：打开/切换房间时取一次 room_messages 时间线。
+   * 失败可观察（backend 2.9 / frontend 2.33）：roomMessagesFailed 置原因，
+   * 时间线区给一行提示 —— 不让“取不到”装成“没有说过”。
+   * 流式期间不重取（房间事实不随 delta 变化）；发送房间消息后的乐观补行在 sendRoom 里。
+   */
+  useEffect(() => {
+    if (agent === undefined || activeRoom === undefined) {
+      setRoomMessages([]); setRoomMessagesFailed(undefined); return;
+    }
+    const aid = agent.id; const roomId = activeRoom.id; const pid = activeRoom.projectId;
+    let cancelled = false;
+    void (async () => {
+      const result = await fetchJsonWithTimeout<{ items?: RoomMessage[] }>(
+        `/api/agents/${aid}/projects/${pid}/rooms/${roomId}/messages`,
+        ROOM_MESSAGES_TIMEOUT_MS,
+        "room-messages",
+      );
+      if (cancelled) return;
+      if (!result.ok) {
+        setRoomMessages([]); setRoomMessagesFailed(failureTextOf(result.failure));
+        logFailure(result.failure);
+        return;
+      }
+      setRoomMessages(result.value.items ?? []); setRoomMessagesFailed(undefined);
+    })();
+    return () => { cancelled = true; };
+  }, [agent?.id, activeRoom?.id, activeRoom?.projectId]);
+
   useEffect(() => {
     let cancelled = false;
     const reconcileRunning = async () => {
@@ -3858,6 +3915,45 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     if (added > 0) { setAttachments(next); attachmentsRef.current = { key: draftKey, images: next }; }
   }
 
+  /*
+   * 房间发送（Task 0001 · D6）：当前会话是房间 root 时，发送走房间端点。
+   * - 不 @：只落房间消息（服务端不唤醒任何人）；
+   * - @ 成员：mentionAgentId 走**结构化字段**（正文里的 @名字 是人读的展示，不参与路由判定）。
+   * 409 = 被住的成员正在跑：服务端 message 已写明三种出口，原样 toast。
+   * 乐观补行：不 @ 或 @ 别的成员时补一条时间线行；@ root 自己的那条由会话流承担（同源去重会跳过房间行）。
+   */
+  async function sendRoom(raw: string, mentionAgentId: string | undefined) {
+    const aid = agent?.id;
+    const room = activeRoom;
+    const sid = sessionId;
+    if (aid === undefined || room === undefined || sid === undefined) return;
+    const roomRow = (groups.flatMap((group) => group.rooms ?? []).find((item) => item.id === room.id));
+    try {
+      const response = await fetch(`/api/agents/${aid}/projects/${room.projectId}/rooms/${room.id}/messages`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: raw, ...(mentionAgentId !== undefined ? { mentionAgentId } : {}) }),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => undefined) as { error?: { message?: string } } | undefined;
+        toast(body?.error?.message ?? `发送失败（${response.status}）`, "error");
+        return;
+      }
+      const rootOwnsMention = mentionAgentId !== undefined && mentionAgentId === (roomRow?.root.agentId ?? aid);
+      if (!rootOwnsMention) {
+        setRoomMessages((previous) => [...previous, {
+          id: `local-${Date.now()}`,
+          at: new Date().toISOString(),
+          authorKind: "user",
+          authorId: profile?.id ?? "user",
+          body: raw,
+          ...(mentionAgentId !== undefined ? { mention: { agentId: mentionAgentId, sessionId: "", via: "new" as const } } : {}),
+        }]);
+      }
+    } catch {
+      toast("发送失败（网络错误）", "error");
+    }
+  }
+
   async function sendText(raw: string) {
     const text = raw.trim();
     const pending = pendingImages();      // 本次发送携带的图片（发送成功才真正清空）
@@ -4361,6 +4457,16 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   function send() {
     // 只在**动作发生时**读一次（不进渲染、不进依赖表）：Composer 持有文字。
     const raw = (composerRef.current?.getText() ?? "").trim();
+    // 房间路由（Task 0001 · D6）：当前会话是房间 root 时，发送走房间端点；
+    // 斜杠命令/批注/评论引用是会话功能，房间视图暂不合成（房间里没有批注锚点）。
+    if (activeRoom !== undefined && activeRoom.rootSessionId === sessionId && !raw.startsWith("/")) {
+      if (raw !== "") {
+        void sendRoom(raw, composerRef.current?.getMention());
+        composerRef.current?.clearMention();
+        clearInput();
+      }
+      return;
+ }
     // 斜杠命令优先：有命令就走命令，不掺批注（命令是会话动作，不是对话内容）
     if (raw.startsWith("/")) { clearInput(); void runSlash(raw); return; }
 
@@ -4720,6 +4826,19 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   const sessionRowCount = groups.reduce((sum, group) => sum + group.sessions.length, 0);
   const agentSurface = listSurfaceOf({ ready: agentsReady, count: agents.length, mode: surfaceMode });
   const sessionSurface = listSurfaceOf({ ready: groupsReady, count: groups.length, mode: surfaceMode });
+  /** 日期分桶的 now：每次渲染取一次（跨天后的首次重渲染自动迁移桶，拍板 D2）。 */
+  const now = new Date();
+  /** 房间模式的 @ 候选（Task 0001 · D6）：当前房间成员的名字/头像解析；非房间视图为 undefined。 */
+  const roomMentionMembers = useMemo(() => {
+    if (agent === undefined || activeRoom === undefined) return undefined;
+    const roomRow = (groups.find((group) => group.project.id === activeRoom.projectId)?.rooms ?? [])
+      .find((room) => room.id === activeRoom.id);
+    if (roomRow === undefined) return undefined;
+    return roomRow.members.map((member) => ({
+      agentId: member.agentId,
+      name: agents.find((entry) => entry.id === member.agentId)?.name ?? member.agentId,
+    }));
+  }, [agent?.id, activeRoom?.id, activeRoom?.projectId, groups, agents]);
   const leftColumns = (
     <>
       {!folded.nav && (
@@ -4816,14 +4935,30 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               {sessionSurface === "ready" && groups.map((group) => {
                 const open = collapsedGroups[group.project.id] !== true;
                 const status = derived.projects[projectKey(agent?.id ?? "", group.project.id)];
+                /* 房间行（Task 0001 · 拍板 D1/D2）：与会话同级混排，按最后活动日期分桶。 *
+                 * 混排/分组是纯函数（session-grouping.ts，穷举锁定）；这里只负责把桶渲染出来。 */
+                const rooms = group.rooms ?? [];
+                const sessionById = new Map(group.sessions.map((item) => [item.sessionId, item]));
+                const roomById = new Map(rooms.map((room) => [room.id, room]));
+                const buckets = groupedEntriesOf([
+                  ...group.sessions.map(sessionEntryOf),
+                  ...rooms.map(roomEntryOf),
+                ], now);
+                const dateKey = (bucket: string) => `${group.project.id}:${bucket}`;
+                // 拍板 D2：「今天」默认展开，其余默认折叠（不持久化：桶键随日期迁移，旧键无意义）
+                const dateOpen = (bucket: string) =>
+                  bucket === "today" ? collapsedDateBuckets[dateKey(bucket)] !== true : collapsedDateBuckets[dateKey(bucket)] === true;
+                const toggleDate = (bucket: string) =>
+                  setCollapsedDateBuckets((previous) => ({ ...previous, [dateKey(bucket)]: !(dateOpen(bucket)) }));
                 return (
                   <div key={group.project.id} data-project-id={group.project.id}>
-                    <GroupHeader name={group.project.name} count={group.sessions.length} open={open}
+                    <GroupHeader name={group.project.name} count={group.sessions.length + rooms.length} open={open}
                       selected={group.project.id === selectedProjectId}
                       onToggle={() => setCollapsedGroups((previous) => ({ ...previous, [group.project.id]: open }))}
                       onSelect={() => { setSelectedProjectId(group.project.id); setCollapsedGroups((previous) => ({ ...previous, [group.project.id]: false })); }}
                       onNewSession={() => newSessionIn(group.project)}
                       onNewSessionDisabled={group.project.id === selectedProjectId && sessionId === undefined}
+                      onNewRoom={agent !== undefined ? () => setRoomComposer({ agentId: agent.id, projectId: group.project.id, projectName: group.project.name }) : undefined}
                       // 概览卡入口 = 计数药丸（Task 0010）：锚 = 药丸按钮本身。
                       onOverview={(anchor) => {
                         if (agent === undefined) return;
@@ -4833,10 +4968,35 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                       actions={<StatusMarks status={status} unit="会话" />} />
                     {open && (
                       <GroupBody>
-                        {group.sessions.length === 0 && (
+                        {group.sessions.length === 0 && rooms.length === 0 && (
                           <p className="px-1 py-2 text-micro text-nav-muted">该项目还没有会话 · 在右下输入框发消息即可新建</p>
                         )}
-                        {group.sessions.map((item) => {
+                        {buckets.map((bucket) => (
+                          <div key={bucket.key} data-testid="date-bucket" data-bucket={bucket.key}>
+                            <DateBucketHeader label={bucket.label} count={bucket.entries.length}
+                              open={dateOpen(bucket.key)} onToggle={() => toggleDate(bucket.key)} />
+                            {dateOpen(bucket.key) && bucket.entries.map((entry) => {
+                              if (entry.kind === "room") {
+                                const room = roomById.get(entry.id);
+                                if (room === undefined) return null;   // 混排与源数据不同步（理论不可达）：跳过不崩溃
+                                return (
+                                  <RoomRow key={room.id} testId={`room-${room.id}`}
+                                    selected={room.root.sessionId === sessionId}
+                                    title={room.title !== "" ? room.title : room.id}
+                                    preview={room.lastMessagePreview}
+                                    members={room.members} agents={agents}
+                                    builtAt={room.createdAt}
+                                    status={<span className="text-micro text-nav-muted">{timeAgo(entry.lastActivityAt)}</span>}
+                                    onSelect={() => {
+                                      if (agent === undefined) return;
+                                      // root 的 owner = 建房者 = 当前 Agent（拍板 D1 的结构保证）；查表只防御不一致数据
+                                      const rootAgent = agents.find((item) => item.id === room.root.agentId) ?? agent;
+                                      void openSession(rootAgent, room.root.sessionId);
+                                    }} />
+                                );
+                              }
+                              const item = sessionById.get(entry.id);
+                              if (item === undefined) return null;
                           // 会话行的三态**只认 `item.activity`**（Task 0005）。
                           // 它同时被两处维护：列表请求（服务端 rowActivityOf 四态）+ SSE `row` 补丁
                           // （applyRowPatch 只重建这一行）。此前这里还叠了 runFacts 一套，
@@ -4908,8 +5068,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                                   : unread
                                     ? <span className="h-1.5 w-1.5 rounded-full bg-success" title="完成未读（查看后消失）" />
                                     : <span className="text-micro text-nav-muted">{timeAgo(item.time.lastActivityAt)}</span>} />
-                          );
-                        })}
+                            );
+                            })}
+                          </div>
+                        ))}
                       </GroupBody>
                     )}
                   </div>
@@ -5899,7 +6061,42 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                   <PendingMessage key={`pending-${item.id}`} item={item} index={pendingIndex} total={pending.length}
                     actions={pendingActions} />
                 ));
-                const tail = [...rendered, ...pendingNodes];
+                /*
+                 * 房间时间线交错（Task 0001 · D4）：rendered[i] 与 messages[i] 一对一（未渲染项为 null），
+                 * 把非 null 项与房间行合成 {at, order, node} 按时间**稳定排序**——
+                 * key 全部保持原引用，流式期间本层只追加不重排（frontend 2.31）；
+                 * 房间行不进 messages 数组（行级窗口/折叠/结论宿主的索引机制不受影响）。
+                 */
+                const roomLines = activeRoom?.rootSessionId === sessionId
+                  ? roomMessages.map((roomMsg) => roomLineOf(roomMsg, sessionId ?? ""))
+                  : EMPTY_ROOM_LINES;
+                const withRoomLines = (nodes: React.ReactNode[]) => {
+                  if (roomLines.length === 0) return nodes;
+                  const authorOf = (id: string) => {
+                    if (profile !== undefined && id === profile.id) return "你";
+                    return agents.find((entry) => entry.id === id)?.name ?? id;
+                  };
+                  const items = messages.map((message, index) => ({
+                    at: message.at ?? Number.MAX_SAFE_INTEGER,
+                    order: index,
+                    node: rendered[index],
+                  })).filter((item) => item.node !== null);
+                  roomLines.forEach((line, lineIndex) => {
+                    items.push({
+                      at: line.at ?? Number.MAX_SAFE_INTEGER,
+                      order: messages.length + lineIndex,
+                      node: <RoomTimelineLine key={line.id} line={line} authorLabel={authorOf(line.authorId)}
+                        {...(line.mention !== undefined ? { targetLabel: agents.find((entry) => entry.id === line.mention?.agentId)?.name } : {})} />,
+                    });
+                  });
+                  items.sort((a, b) => a.at - b.at || a.order - b.order);
+                  return items.map((item) => item.node);
+                };
+                const roomHeader = roomMessagesFailed !== undefined && roomLines.length === 0
+                  ? [<div key="room-timeline-failed" role="status"
+                    className="my-1 rounded-control bg-danger-soft px-2 py-1 text-micro text-danger">房间动态取不到：{roomMessagesFailed}</div>]
+                  : [];
+                const tail = [...roomHeader, ...withRoomLines(rendered), ...pendingNodes];
 
                 if (!windowStart.hasMore && !hasOlderMessages) return tail;
                 return [
@@ -6063,6 +6260,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               canSendWithoutText={hasSendableAnnotation(anno.annotations) || commentRefs.length > 0}
               projectSelected={selectedProjectId !== undefined}
               placeholder={isMobile ? "输入消息" : "输入消息 · Enter 发送 · Esc 打断 · / 命令"}
+              mentionMembers={roomMentionMembers}
               onComposingChange={(composing) => { composingRef.current = composing; }}
             />
           </div>
@@ -6257,6 +6455,19 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           onConfirm={() => { const run = confirm.run; setConfirm(undefined); run(); }} />
       )}
 
+      {/* 新建房间（Task 0001 · D5）：建完刷新列表并打开 root session */}
+      {roomComposer !== undefined && agent !== undefined && (
+        <RoomComposer projectId={roomComposer.projectId} projectName={roomComposer.projectName}
+          agentId={roomComposer.agentId} agents={agents}
+          onClose={() => setRoomComposer(undefined)}
+          onCreated={(room) => {
+            setRoomComposer(undefined);
+            toast(`房间「${room.title}」已创建`, "success");
+            void reloadGroups();
+            void openSession(agent, room.root.sessionId);
+          }} />
+      )}
+
       {/* 窄窗口：左三列浮层（点空白处收起全部；参照 Pi Web / 通用 AppShell 的 overlay 抽屉） */}
       {!isMobile && box.overlayLeft && anyLeftOpen && (
         <>
@@ -6343,6 +6554,8 @@ import type { QueueItem } from "./api/run-facts";
 const EMPTY_QUEUE: QueueItem[] = [];
 /** 空通知列表的稳定引用（同 `EMPTY_QUEUE` 的理由）。 */
 const EMPTY_NOTICES: Notice[] = [];
+/** 空房间时间线的稳定引用（同 `EMPTY_QUEUE` 的理由；Task 0001）。 */
+const EMPTY_ROOM_LINES: RoomLine[] = [];
 import { routeEvent, type RouteAction, type RouteEvent, type RouteFocus } from "./api/event-router";
 import { deriveStatus, projectKey, type StatusFacts } from "./api/status-map";
 import { nextSlotEntry, reconcileRunningSlots, slotOfActivity, staleRunningSlots, type SlotEntry } from "./api/session-slots";
