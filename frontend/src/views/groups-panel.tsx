@@ -189,8 +189,10 @@ export function ParticipantToken({ me, them, showMe, size = 16, ringClass }: {
 }
 
 function MeAvatar({ spec, size }: { spec: { id: string; name: string; kind: "user" | "agent" }; size: number }) {
-  if (spec.kind === "user") return <UserAvatar profile={{ id: spec.id, name: spec.name, avatar: null }} size={size} />;
-  return <span className="flex shrink-0 items-center justify-center rounded-full bg-accent font-medium text-white"
+  // data-kind：契约断言的锦点（testing 2.15 按语义属性断言，不比 class）——
+  // Task 0002 补充缺陷（Agent↔Agent 行混入用户头像）的回归锁靠它区分两种形态。
+  if (spec.kind === "user") return <span data-kind="user" className="contents"><UserAvatar profile={{ id: spec.id, name: spec.name, avatar: null }} size={size} /></span>;
+  return <span data-kind="agent" className="flex shrink-0 items-center justify-center rounded-full bg-accent font-medium text-white"
     style={avatarBoxStyle(size)}>{spec.name.slice(0, 1)}</span>;
 }
 

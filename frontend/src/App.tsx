@@ -69,6 +69,7 @@ import {
 } from "./views/groups-panel";
 import { groupedEntriesOf, sessionEntryOf, roomEntryOf, roomOfRootSession } from "./api/session-grouping";
 import { roomLineOf, type RoomLine } from "./api/room-timeline-merge";
+import { rowMeParticipantOf } from "./api/session-row-participants";
 import { runningAgentsOf } from "./api/run-facts";
 import type { RoomMessage } from "../../src/room-messages.ts";
 import { RoomTimelineLine } from "./views/room-timeline-line";
@@ -4635,15 +4636,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   const isIdFallback = (item?: SessionItem) => (item?.title.raw ?? "").trim() === "";
   /** 当前打开的会话：上面 `findSessionRow(groups, sessionId)` 已算好（跨项目查找，唯一一处）。 */
 
-  /**
-   * 会话列表里的"我"这一方（Task 0015 · T17）：用户本人。
-   * 不引入"用户 Agent"实体——用户就是用户，头像走 /api/profile（Task 0014 已定）。
+  /*
+   * 会话列表里的"我"这一方（Task 0015 · T17 修订 → Task 0002 补充缺陷再修订）：
+   * 原实现恒传用户本人——它假设"所有会话 = 用户↔对端"。但 Agent↔Agent 会话
+   * （coder 派活给 fd 产生）的两方是两个 Agent，用户没参与——叠头像却显出用户头像
+   * （2026-12-06 用户实测截图）。判定抽成纯函数 rowMeParticipantOf：
+   * 有对端（peer !== null）→ me = 当前侧栏 Agent；用户会话 → 用户本人（现状不变）。
+   * 不引入"用户 Agent"实体——用户就是用户（Task 0014 已定，不变）。
    */
-  const meParticipant = {
-    id: profile?.id ?? "user",
-    name: profile?.name ?? "我",
-    kind: "user" as const,
-  };
 
   /**
    * 会话的对端是谁（Task 0015 · T17）。
@@ -5049,7 +5049,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                               onRenameCommit={(value) => void commitRename(item, value)}
                               onRenameCancel={() => setRenaming(undefined)}
                               participants={<ParticipantToken
-                                me={meParticipant}
+                                me={rowMeParticipantOf({
+                                  hasPeer: item.peer !== null,
+                                  ...(agent !== undefined ? { sidebarAgent: { id: agent.id, name: agent.name } } : {}),
+                                  ...(profile !== undefined ? { profile: { id: profile.id, name: profile.name } } : {}),
+                                })}
                                 them={peer === undefined ? undefined : { id: peer.id, name: peer.name, ...(peer.avatar !== undefined ? { avatar: peer.avatar } : {}) }}
                                 showMe={item.peer !== null}
                                 ringClass={item.sessionId === sessionId ? "ring-2 ring-surface" : "ring-2 ring-sunken"} />}
