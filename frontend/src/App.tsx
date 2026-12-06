@@ -4946,8 +4946,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 ], now);
                 const dateKey = (bucket: string) => `${group.project.id}:${bucket}`;
                 // 拍板 D2：「今天」默认展开，其余默认折叠（不持久化：桶键随日期迁移，旧键无意义）
+                /* 折叠状态：存「是否展开」（true=展开）。默认（拍板 D2）：今天展开、其余折叠。
+                 * 修复（0058）：旧实现写入语义（open 取反）与读取语义（!==true 当折叠）相反，
+                 * 导致「今天」点击折叠永远无效——今天恒展开。统一为：读 = 显式值 ?? 默认；写 = 翻转当前值。 */
                 const dateOpen = (bucket: string) =>
-                  bucket === "today" ? collapsedDateBuckets[dateKey(bucket)] !== true : collapsedDateBuckets[dateKey(bucket)] === true;
+                  collapsedDateBuckets[dateKey(bucket)] ?? (bucket === "today");
                 const toggleDate = (bucket: string) =>
                   setCollapsedDateBuckets((previous) => ({ ...previous, [dateKey(bucket)]: !(dateOpen(bucket)) }));
                 return (

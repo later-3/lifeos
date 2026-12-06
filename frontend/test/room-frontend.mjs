@@ -151,6 +151,17 @@ async function main() {
   await page.waitForTimeout(200);
   check("T1-9 再点折叠回去", (await page.locator('[data-bucket="week"] [data-testid^="room-"]').count()) === 0);
 
+  /* T1-10 「今天」组也可折叠（0058）：旧实现写入/读取语义相反，点「今天」永远无效 */
+  const todayRoomCount = await page.locator('[data-bucket="today"] [data-testid^="room-"]').count();
+  await page.locator('[data-bucket="today"] [data-testid="date-bucket-header"]').click();
+  await page.waitForTimeout(200);
+  check("T1-10a 点「今天」组头 → 折叠（行消失）",
+    (await page.locator('[data-bucket="today"] [data-testid^="room-"]').count()) === 0);
+  await page.locator('[data-bucket="today"] [data-testid="date-bucket-header"]').click();
+  await page.waitForTimeout(200);
+  check("T1-10b 再点 → 展开（行回来，房间 A 可见）",
+    (await page.locator('[data-bucket="today"] [data-testid^="room-"]').count()) === todayRoomCount);
+
   /* T2 房间视图：点房间行 → root session + 合并时间线 */
   await roomARow.click();
   await page.waitForSelector('[data-testid="room-timeline-line"]', { timeout: 30_000 });
