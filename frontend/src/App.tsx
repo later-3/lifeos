@@ -266,8 +266,9 @@ type SessionMeta = {
   activeTaskId?: string | null; usage?: UsageSummary; context?: { percent: number | null; window: number } | null;
   /** 请求体画像（Task 0012 P1）：图片/文本字节 + 上限来源 */
   payload?: { images: number; text: number; estimated: number; effective?: number; limit: number | null; source: string | null; triggerBytes: number | null; targetBytes: number | null };
-  /** 房间归属（Task 0002 返工验收补）：本会话是某房间的 root 时由服务端反查给出（roomsOfSession） */
-  room?: { id: string; projectId: string; rootSessionId: string };
+  /** 房间归属（Task 0002 返工验收补）：本会话是某房间的 root 时由服务端反查给出（roomsOfSession）；
+   *  title/members 一起给——刷新/直达恢复时成员条与标题不依赖本地 groups 缓存（验收实测的窗口缺陷） */
+  room?: { id: string; projectId: string; rootSessionId: string; title: string; members: ReadonlyArray<{ agentId: string; role: "host" | "participant" }> };
 };
 /**
  * 会话行（任务 0005）：**直接复用后端的 SessionRow 类型**，前端不再自己拼一份投影。
@@ -503,7 +504,7 @@ export default function App() {
    *   接口回来后反查命中（同一房间），两者一致。
    * 反查命中优先（它是服务端确认的事实）；override 只在反查拿不到时兜底。
    */
-  const [activeRoomOverride, setActiveRoomOverride] = useState<{ id: string; projectId: string; rootSessionId: string } | undefined>();
+  const [activeRoomOverride, setActiveRoomOverride] = useState<{ id: string; projectId: string; rootSessionId: string; title?: string; members?: ReadonlyArray<{ agentId: string; role: "host" | "participant" }> } | undefined>();
   const activeRoom = useMemo(
     () => roomOfRootSession(groups, sessionId)
       ?? (sessionId !== undefined && activeRoomOverride?.rootSessionId === sessionId ? activeRoomOverride : undefined),
@@ -4562,7 +4563,9 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * `resolving` 期间标题留空（Task 0019）：恢复/切换还没落定，写「新会话」是一个会被推翻的结论。
    * 留空不是缺陷——它精确表示"还没有确定的事实"，200ms 后填上真名字。
    */
-  const headerTitle = headerTitleOf({ sessionId, displayTitle: sessionTitle, resolving });
+  const headerTitle = activeRoom !== undefined && activeRoomOverride?.id === activeRoom.id && activeRoomOverride.title !== undefined && activeRoomOverride.title !== ""
+    ? activeRoomOverride.title
+    : headerTitleOf({ sessionId, displayTitle: sessionTitle, resolving });
   /** 聊天区表面（Task 0019）：纯函数判定，页面只按结论画。 */
   const surfaceMode = coldStart ? "cold" as const : "navigate" as const;
   const chatSurface = chatSurfaceOf({
@@ -4867,10 +4870,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    */
   const roomMembersBarMembers = useMemo(() => {
     if (activeRoom === undefined) return undefined;
+    // 点行/直达恢复带入的 override 自带 members（不依赖 groups——缓存过期窗口里反查 miss，验收实测）
+    if (activeRoomOverride?.id === activeRoom.id && activeRoomOverride.members !== undefined) return activeRoomOverride.members;
     const roomRow = (groups.find((group) => group.project.id === activeRoom.projectId)?.rooms ?? [])
       .find((room) => room.id === activeRoom.id);
     return roomRow?.members;
-  }, [activeRoom?.id, activeRoom?.projectId, groups]);
+  }, [activeRoom?.id, activeRoom?.projectId, groups, activeRoomOverride]);
   /** 正在工作的成员集（成员条状态点）：派生自 runFacts（runningAgentsOf），不自算聚合。 */
   const roomRunningAgents = useMemo(() => runningAgentsOf(runFacts), [runFacts]);
   const leftColumns = (
@@ -5029,7 +5034,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                                       // root 的 owner = 建房者 = 当前 Agent（拍板 D1 的结构保证）；查表只防御不一致数据
                                       const rootAgent = agents.find((item) => item.id === room.root.agentId) ?? agent;
                                       // 显式带入房间上下文：groups 缓存过期的窗口里反查会 miss（2026-12-06 验收教训）
-                                      setActiveRoomOverride({ id: room.id, projectId: room.projectId, rootSessionId: room.root.sessionId });
+                                      setActiveRoomOverride({ id: room.id, projectId: room.projectId, rootSessionId: room.root.sessionId, title: room.title, members: room.members });
                                       void openSession(rootAgent, room.root.sessionId);
                                     }} />
                                 );

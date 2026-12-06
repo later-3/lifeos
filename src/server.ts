@@ -648,7 +648,11 @@ app.use(async (c, next) => {
         ...(await (async () => {
           const rooms = await roomsOfSession(agent.id, c.req.param("sessionId"));
           const hit = rooms[0];
-          return hit !== undefined ? { room: { id: hit.id, projectId: hit.projectId, rootSessionId: hit.root.sessionId } } : {};
+          // 带 title/members：前端刷新/直达恢复时成员条与标题直接用（不依赖本地 groups 缓存——
+          // 它过期/失败的窗口里反查会 miss，验收实测）
+          return hit !== undefined
+            ? { room: { id: hit.id, projectId: hit.projectId, rootSessionId: hit.root.sessionId, title: hit.title, members: hit.members } }
+            : {};
         })()),
       },
       ...(integrity !== undefined ? { integrity } : {}),

@@ -83,6 +83,16 @@ export function entryTargetOf(input: {
    *    `wantProject` 与它不一致 → 提示一句并**真的切到会话所属项目**（不是只提示不动）。
    */
   if (wantSession !== undefined) {
+    /*
+     * ②' 列表数据不可用（groups 空集 = 接口失败/空返回）：列表"没看到"**不等于**"不存在"。
+     *    URL 点名的会话直接开——存在与否交给消息层验证（loadMessages 的失败出口可见，不静默）。
+     *    实测（Task 0002 返工验收）：groups 空集时直达 root session 会被当成"不存在"落到别的会话，
+     *    连 meta.room 的房间恢复都够不着（页面只剩一条公告）。
+     *    为什么不等列表：列表与消息是两条链路，列表的失败不该拖死点名的会话。
+     */
+    if (groups.length === 0) {
+      return { projectId: wantProject, sessionId: wantSession, draft: false, notice: undefined };
+    }
     const owner = groupOfSession(wantSession);
     if (owner !== undefined) {
       const notice = wantProject !== undefined && wantProject !== owner.project.id

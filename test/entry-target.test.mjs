@@ -110,3 +110,24 @@ test("latestOf：按 lastActivityAt 取最新，空列表给 undefined", () => {
   assert.equal(latestOf([row("a", "2026-01-01T00:00:00Z"), row("b", "2026-02-01T00:00:00Z")]), "b");
   assert.equal(latestOf([]), undefined);
 });
+
+/* ── Task 0002 返工验收：groups 空集（列表不可用）≠ 会话不存在 ── */
+
+test("ET-9 groups 空集 + URL 点名会话 → 直接开它（列表没看到 ≠ 不存在；meta.room 恢复的前提）", () => {
+  const target = entryTargetOf({ wantProject: "workspace", wantSession: "01a24ba2-root", groups: [], remembered: undefined });
+  assert.deepEqual(target, { projectId: "workspace", sessionId: "01a24ba2-root", draft: false, notice: undefined },
+    "groups 不可用时点名的会话必须直接开，落到别的会话 = 调度方实测的退化现场");
+});
+
+test("ET-10 groups 空集 + 未点名会话 → 维持原语义（无可落点，不编）", () => {
+  const target = entryTargetOf({ wantProject: undefined, wantSession: undefined, groups: [], remembered: undefined });
+  assert.equal(target.draft, false);
+  assert.equal(target.sessionId, undefined);
+});
+
+test("ET-11 活性：把空集直开分支删掉（回到 ② 落别处）→ ET-9 必红", () => {
+  // 反证：groups 非空且点名会话在其中 → 正常 owner 分支（确保新分支没有劫持正常路径）
+  const groups = [{ project: { id: "workspace", name: "workspace", isDefault: true }, sessions: [{ sessionId: "s-in", time: { lastActivityAt: "2026-12-06T00:00:00Z" } }] }];
+  const target = entryTargetOf({ wantProject: "workspace", wantSession: "s-in", groups, remembered: undefined });
+  assert.deepEqual(target, { projectId: "workspace", sessionId: "s-in", draft: false, notice: undefined });
+});
