@@ -997,9 +997,16 @@ export function createAgentTools(ctx: ToolContext) {
       // 同一 lane 里第几条 → 标题带序号（T3：同对端多条会话时列表能区分）
       const ordinal = await laneCount(ctx.agentId, peer.conversation.agentId, ctx.projectId, taskId)
         .catch(() => 1);
+      /*
+       * 标题 = 「与 <发起方> 的对话」（Task 0002 补充缺陷，2026-12-06 用户实测）。
+       * 会话建在**目标 Agent** 名下（createPeerConversation 的 targetAgentId），它的对端是
+       * 发起方（peer 标记的 peerAgentId）——所以标题该用发起方名字。
+       * 反例（修前）：resolved.name 是目标 Agent 自己的名字 → fd 名下显示「与 Frontend Developer 的对话」。
+       */
+      const initiatorName = ((await readAgent(ctx.agentId))?.name ?? "").trim();
       namePeerSession(
         await getSession(peer.conversation.agentId, sessionId),
-        resolved.name,
+        initiatorName !== "" ? initiatorName : ctx.agentId,
         peer.conversation.created ? ordinal : Math.max(1, ordinal),
       );
 
