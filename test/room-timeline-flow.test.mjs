@@ -68,7 +68,7 @@ async function setup() {
   const { createRoom, attachSession } = await import("../src/room.ts");
   const created = await createRoom({
     title: "协作房", projectId: "workspace", members: ["arch", "coder"],
-    caller: { agentId: "arch", sessionId: archSid },
+    caller: { agentId: "arch" },
   });
   assert.ok(created.ok, "前置：房间创建成功");
   const room = created.room;
