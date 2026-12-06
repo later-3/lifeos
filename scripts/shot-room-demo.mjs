@@ -88,6 +88,13 @@ async function main() {
   await mkdir(OUT, { recursive: true, mode: 0o700 });
   await page.screenshot({ path: join(OUT, "room-demo-viewport.png") });
   await page.screenshot({ path: join(OUT, "room-demo-full.png"), fullPage: true });
+  // 滚动到 reviewer 的发言卡（验收争议点：不同 authorId 的 agent 发言都要可见）单独截一张
+  const reviewerCard = page.locator('[data-testid="message"][data-role="assistant"]', { hasText: "看过了。系统行降级为居中小字条" }).first();
+  if (await reviewerCard.count() > 0) {
+    await reviewerCard.scrollIntoViewIfNeeded();
+    await page.waitForTimeout(300);
+    await page.screenshot({ path: join(OUT, "room-demo-reviewer-card.png") });
+  }
   console.log(`截图完成：${join(OUT, "room-demo-viewport.png")} / room-demo-full.png（房间 ${room.id}）`);
   await browser.close();
 }

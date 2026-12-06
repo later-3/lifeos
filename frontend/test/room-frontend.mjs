@@ -113,6 +113,16 @@ async function seed() {
         { type: "text", text: "看过了，房间发言的形状区分够清楚。" },
       ],
     })}\n`);
+  // 第二个**不同 authorId** 的 agent 发言（验收教训：多成员发言逐个断言，防"映射缺失降级丢行"）
+  await appendFile(join(dirA, "messages.jsonl"),
+    `${JSON.stringify({
+      id: "m-agent-host", at: new Date(Date.now() - 20_000).toISOString(), authorKind: "agent", authorId: hostId,
+      body: "我也确认一下：成员条和发言卡的呈现没问题。",
+      blocks: [
+        { type: "thinking", text: "从 host 视角核对一遍" },
+        { type: "text", text: "我也确认一下：成员条和发言卡的呈现没问题。" },
+      ],
+    })}\n`);
 
   return { hostId, peerId, roomA, roomB };
 }
@@ -223,6 +233,12 @@ async function main() {
   // 收起态 = 摘要行（N 次工具）+「查看过程」按钮；点开才见分组（与主会话同一交互）
   const cardBar = agentCard.locator('[data-testid="response-bar"]').first();
   check("T2c-6 收起态有过程摘要（1 次工具）", (await cardBar.textContent())?.includes("1 次工具") === true, await cardBar.textContent() ?? "");
+  /* T2c-8/9 穷举（验收教训）：不同 authorId 的 agent 发言**每个都要渲染**——
+     映射缺失时组件降级（首字母+id）但仍渲染，任何一条缺席都算缺陷 */
+  const hostCard = page.locator('[data-testid="message"][data-role="assistant"]', { hasText: "成员条和发言卡的呈现没问题" });
+  check("T2c-8 第二位作者的 agent 发言也渲染（Host A 卡片）", (await hostCard.count()) === 1, `count=${await hostCard.count()}`);
+  const hostHeaderText = await hostCard.locator('[data-testid="message-header"]').first().textContent();
+  check("T2c-9 第二位作者的头部标注正确（Host A）", hostHeaderText?.includes("Host A") === true, hostHeaderText ?? "");
   await cardBar.locator("button").first().click();
   await agentCard.locator('[data-testid="activity-group"]').first().waitFor({ timeout: 5_000 });
   check("T2c-7 点开过程区见折叠分组（activity-group ≥1）", (await agentCard.locator('[data-testid="activity-group"]').count()) >= 1);
