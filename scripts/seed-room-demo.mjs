@@ -43,7 +43,7 @@ const API_URL = process.env.API_URL ?? "http://127.0.0.1:43143";
 const ROOM_TITLE = "房间视图演示（0002）";
 const roomsDir = join(home, "projects", "workspace", "rooms");
 
-/** 删演示房（按标题匹配——房间 id 是随机串，标题是 seed 可控的锚）。 */
+/** 删演示房（按标题匹配——房间 id 是随机串，标题是 seed 可控的锚）；顺带删房 root session 文件（防孤儿行）。 */
 async function clean() {
   if (!existsSync(roomsDir)) { console.log("rooms/ 不存在，无需清理"); return; }
   let removed = 0;
@@ -53,11 +53,43 @@ async function clean() {
     try {
       const room = JSON.parse(await readFile(file, "utf8"));
       if (room.title !== ROOM_TITLE) continue;
+      // root session 文件一并删（不删的话 sessions/ 里留下一排「会话 <id>」孤儿行）
+      if (typeof room.root?.sessionId === "string" && typeof room.root?.agentId === "string") {
+        const sessionsDir = join(home, "agents", room.root.agentId, "projects", room.projectId ?? "workspace", "sessions");
+        for (const name of await readdir(sessionsDir).catch(() => [])) {
+          if (name.endsWith(`_${room.root.sessionId}.jsonl`)) {
+            await rm(join(sessionsDir, name), { force: true });
+            break;
+          }
+        }
+      }
       await rm(join(roomsDir, entry), { recursive: true, force: true });
       removed += 1;
     } catch { /* 坏 room.json 跳过（不是演示房） */ }
   }
-  console.log(`已删 ${removed} 个演示房`);
+  console.log(`已删 ${removed} 个演示房（含 root session 文件）`);
+
+  // 清扫历史孤儿（早期 clean 不删 session 留下的）：含建房公告特征、且没有任何房间引用它的 root session
+  const roomsAll = await readdir(roomsDir).catch(() => []);
+  const referenced = new Set();
+  for (const entry of roomsAll) {
+    try {
+      const room = JSON.parse(await readFile(join(roomsDir, entry, "room.json"), "utf8"));
+      if (typeof room.root?.sessionId === "string") referenced.add(room.root.sessionId);
+    } catch { /* 坏文件跳过 */ }
+  }
+  const sessionsDir = join(home, "agents", "lifeosagent", "projects", "workspace", "sessions");
+  let orphaned = 0;
+  for (const name of await readdir(sessionsDir).catch(() => [])) {
+    if (!name.endsWith(".jsonl")) continue;
+    const sid = name.match(/_([0-9a-f-]+)\.jsonl$/)?.[1];
+    if (sid === undefined || referenced.has(sid)) continue;
+    const text = await readFile(join(sessionsDir, name), "utf8").catch(() => "");
+    if (!text.includes("房间由 Life Agent 创建")) continue;   // 只删我们的公告孤儿，不碰别的
+    await rm(join(sessionsDir, name), { force: true });
+    orphaned += 1;
+  }
+  if (orphaned > 0) console.log(`已清扫 ${orphaned} 个孤儿 root session（早期 clean 留下）`);
 }
 
 const json = async (response) => {
@@ -87,15 +119,33 @@ async function userIdOf() {
   return profile.id;
 }
 
-/* ── 场景脚本：每行 [偏移分钟, authorKind, authorId, body, mention?] ── */
+/* ── 场景脚本：每行 [偏移分钟, authorKind, authorId, body, 额外字段?] ── */
 function sceneLines(userId, coderId, reviewerId, rootSessionId) {
   const t = (minutes) => new Date(Date.now() + minutes * 60_000).toISOString();
+  /*
+   * Agent 发言的过程块（Task 0002 返工）：演示"过程可折叠只看最终回复"——
+   * thinking + toolCall + text 三个块；最终回复与 body 同文本（折叠后正文区只剩它）。
+   */
+  const coderProcess = (toolName, toolArgs, thinking, final) => ([
+    { type: "thinking", text: thinking },
+    { type: "toolCall", name: toolName, arguments: toolArgs, result: "已读取，共 42 行，成员条数据源确认无误。", durationMs: 1200 },
+    { type: "text", text: final },
+  ]);
   const rows = [
     [2, "user", userId, "大家看一下这个房间的演示数据，我按七类场景铺的，看完在房间里说结论就行"],
-    [4, "agent", coderId, "收到。root 落盘那个缺陷我已经修了：建房时会写一条初始化公告（就是这条会话的第一行），重启不再丢。"],
+    [4, "agent", coderId, "收到。root 落盘那个缺陷我已经修了：建房时会写一条初始化公告（就是这条会话的第一行），重启不再丢。", {
+      blocks: coderProcess("read", { path: "src/room.ts" }, "先看一眼建房链路里 root session 的落盘时机", "收到。root 落盘那个缺陷我已经修了：建房时会写一条初始化公告（就是这条会话的第一行），重启不再丢。"),
+    }],
     [5, "system", coderId, "[Coder 完成了 task 0001：建房后 root session 落盘，重启后房间仍可打开]"],
-    [8, "user", userId, "@Reviewer 时间线三类的样式麻烦把把关，特别是发言者头像的灰度", { agentId: reviewerId, sessionId: `seed-${reviewerId}`, via: "new" }],
-    [10, "agent", reviewerId, "看过了。系统行保持灰底无头像、发言行带头像+名字，形状区分够清楚；我补了两条深色模式下的对比建议。"],
+    [8, "user", userId, "@Reviewer 时间线三类的样式麻烦把把关，特别是发言者头像的灰度", { mention: { agentId: reviewerId, sessionId: `seed-${reviewerId}`, via: "new" } }],
+    [10, "agent", reviewerId, "看过了。系统行降级为居中小字条、发言行复用气泡与卡片，形状区分够清楚；我补了两条深色模式下的对比建议。", {
+      blocks: [
+        { type: "thinking", text: "对照 frontend 2.30 的方向条款逐行看三类呈现" },
+        { type: "toolCall", name: "grep", arguments: { pattern: "bg-hover", path: "frontend/src/views" }, result: "8 处命中，全部走 token。", durationMs: 300 },
+        { type: "toolCall", name: "read", arguments: { path: "frontend/src/views/Message.tsx" }, result: "复用点确认：气泡、md、过程折叠都在。", durationMs: 800 },
+        { type: "text", text: "看过了。系统行降级为居中小字条、发言行复用气泡与卡片，形状区分够清楚；我补了两条深色模式下的对比建议。" },
+      ],
+    }],
     [12, "system", reviewerId, "[Reviewer 完成了 task 0002：时间线三类视觉可分，未新增色相]"],
     [15, "system", coderId, "[Coder 的回执：缺陷修复已提交，测试 4/4 绿，重启复验通过]"],
     [18, "system", userId, "[Frontend Developer 发起了 delegate：2 个子任务 → Coder、Reviewer]"],
@@ -103,19 +153,19 @@ function sceneLines(userId, coderId, reviewerId, rootSessionId) {
     [23, "system", reviewerId, "[Reviewer 完成了 delegate 子任务 2：发言者标注的对比度核对]"],
     [25, "system", userId, "[delegate 汇合：2/2 完成，0 失败]"],
     [28, "user", userId, "成员展示这条主因解决了，接下来我截图给大家看"],
-    [31, "user", userId, "补充：@Coder 把派发行的文案也统一成方括号事实行，跟完成行一族", { agentId: coderId, sessionId: `seed-${coderId}`, via: "reuse" }],
-    [33, "agent", coderId, "统一了：派发/汇合都是方括号系统行，视觉与完成行同族。"],
+    [31, "user", userId, "补充：@Coder 把派发行的文案也统一成方括号事实行，跟完成行一族", { mention: { agentId: coderId, sessionId: `seed-${coderId}`, via: "reuse" } }],
+    [33, "agent", coderId, "统一了：派发/汇合都是居中小字条，视觉与完成行同族。", {
+      blocks: coderProcess("read", { path: "frontend/src/views/room-system-line.tsx" }, "确认系统行的呈现形状", "统一了：派发/汇合都是居中小字条，视觉与完成行同族。"),
+    }],
     [35, "system", coderId, "[Coder 完成了 task 0004：派发行文案统一为方括号事实行]"],
   ];
-  return rows.map(([offset, authorKind, authorId, body, mention], index) => ({
+  return rows.map(([offset, authorKind, authorId, body, extra], index) => ({
     id: `seed-${String(index + 1).padStart(2, "0")}`,
     at: t(offset),
     authorKind,
     authorId,
     body,
-    ...(mention !== undefined
-      ? { mention: { ...mention, sessionId: mention.sessionId === "ROOT" ? rootSessionId : mention.sessionId } }
-      : {}),
+    ...(extra !== undefined ? extra : {}),
   }));
 }
 

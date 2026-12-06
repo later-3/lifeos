@@ -68,11 +68,12 @@ import {
   RoomRow, DateBucketHeader,
 } from "./views/groups-panel";
 import { groupedEntriesOf, sessionEntryOf, roomEntryOf, roomOfRootSession } from "./api/session-grouping";
-import { roomLineOf, type RoomLine } from "./api/room-timeline-merge";
+import { roomMessageViewOf, roomProcessOf, type RoomMessageView } from "./api/room-message-view";
 import { rowMeParticipantOf } from "./api/session-row-participants";
 import { runningAgentsOf } from "./api/run-facts";
 import type { RoomMessage } from "../../src/room-messages.ts";
-import { RoomTimelineLine } from "./views/room-timeline-line";
+import { RoomSystemLine } from "./views/room-system-line";
+import { RoomSpeechCard } from "./views/room-speech-card";
 import { RoomComposer } from "./views/room-composer";
 import { RoomMembersBar } from "./views/room-members-bar";
 import { layout } from "./design/layout";
@@ -6093,47 +6094,43 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                     actions={pendingActions} />
                 ));
                 /*
-                 * 房间时间线交错（Task 0001 · D4）：rendered[i] 与 messages[i] 一对一（未渲染项为 null），
-                 * 把非 null 项与房间行合成 {at, order, node} 按时间**稳定排序**——
+                 * 房间时间线交错（Task 0001 · D4；Task 0002 返工改呈现层）：rendered[i] 与 messages[i] 一对一（未渲染项为 null），
+                 * 把非 null 项与房间项合成 {at, order, node} 按时间**稳定排序**——
                  * key 全部保持原引用，流式期间本层只追加不重排（frontend 2.31）；
-                 * 房间行不进 messages 数组（行级窗口/折叠/结论宿主的索引机制不受影响）。
+                 * 房间项不进 messages 数组（行级窗口/折叠/结论宿主的索引机制不受影响）。
+                 *
+                 * 返工（用户 2026-12-06："为什么不沿用现在的对话风格、复用组件？"）：
+                 * 呈现层**完全复用 MessageView**——用户发言右侧气泡、Agent 发言左侧 assistant 卡片
+                 * （头像·名字·时间头部、md 正文、过程折叠只看最终回复），头部作者按 authorId 取；
+                 * 系统事实行降级为居中小字条。本模块只做数据转换（roomMessageViewOf，纯函数）。
                  */
-                const roomLines = activeRoom?.rootSessionId === sessionId
-                  ? roomMessages.map((roomMsg) => roomLineOf(roomMsg, sessionId ?? ""))
-                  : EMPTY_ROOM_LINES;
-                const withRoomLines = (nodes: React.ReactNode[]) => {
-                  if (roomLines.length === 0) return nodes;
-                  // 作者显示名：当前用户显"你"（用户拍板），Agent 显名字，查不到显 id（不猜）。
-                  const authorOf = (id: string) => {
-                    if (profile !== undefined && id === profile.id) return "你";
-                    return agents.find((entry) => entry.id === id)?.name ?? id;
-                  };
+                const roomViews = activeRoom?.rootSessionId === sessionId
+                  ? roomMessages.map((roomMsg) => roomMessageViewOf(roomMsg))
+                  : EMPTY_ROOM_VIEWS;
+                const withRoomViews = (nodes: React.ReactNode[]) => {
+                  if (roomViews.length === 0) return nodes;
+                  // 头像尺寸与主链路同源同档（字号缩放联动，用户 2026-11-02）。
+                  const roomAvatarSize = avatarSizeOf(22, prefs.font.scale);
                   const items = messages.map((message, index) => ({
                     at: message.at ?? Number.MAX_SAFE_INTEGER,
                     order: index,
                     node: rendered[index],
                   })).filter((item) => item.node !== null);
-                  roomLines.forEach((line, lineIndex) => {
-                    const author = agents.find((entry) => entry.id === line.authorId);
-                    const isSelf = profile !== undefined && line.authorId === profile.id;
+                  roomViews.forEach((view, viewIndex) => {
                     items.push({
-                      at: line.at ?? Number.MAX_SAFE_INTEGER,
-                      order: messages.length + lineIndex,
-                      node: <RoomTimelineLine key={line.id} line={line} authorLabel={authorOf(line.authorId)}
-                        {...(line.mention !== undefined ? { targetLabel: agents.find((entry) => entry.id === line.mention?.agentId)?.name } : {})}
-                        {...(line.kind === "agent" && author?.avatar !== undefined ? { authorAvatar: author.avatar } : {})}
-                        {...(isSelf ? { isSelf: true } : {})}
-                        {...(isSelf && profile !== undefined ? { selfProfile: profile } : {})} />,
+                      at: view.at ?? Number.MAX_SAFE_INTEGER,
+                      order: messages.length + viewIndex,
+                      node: roomViewNode(view, { agents, profile, avatarSize: roomAvatarSize }),
                     });
                   });
                   items.sort((a, b) => a.at - b.at || a.order - b.order);
                   return items.map((item) => item.node);
                 };
-                const roomHeader = roomMessagesFailed !== undefined && roomLines.length === 0
+                const roomHeader = roomMessagesFailed !== undefined && roomViews.length === 0
                   ? [<div key="room-timeline-failed" role="status"
                     className="my-1 rounded-control bg-danger-soft px-2 py-1 text-micro text-danger">房间动态取不到：{roomMessagesFailed}</div>]
                   : [];
-                const tail = [...roomHeader, ...withRoomLines(rendered), ...pendingNodes];
+                const tail = [...roomHeader, ...withRoomViews(rendered), ...pendingNodes];
 
                 if (!windowStart.hasMore && !hasOlderMessages) return tail;
                 return [
@@ -6592,7 +6589,22 @@ const EMPTY_QUEUE: QueueItem[] = [];
 /** 空通知列表的稳定引用（同 `EMPTY_QUEUE` 的理由）。 */
 const EMPTY_NOTICES: Notice[] = [];
 /** 空房间时间线的稳定引用（同 `EMPTY_QUEUE` 的理由；Task 0001）。 */
-const EMPTY_ROOM_LINES: RoomLine[] = [];
+const EMPTY_ROOM_VIEWS: RoomMessageView[] = [];
+
+/**
+ * 房间项 → 渲染节点（Task 0002 返工）：呈现组件**全复用**——
+ * 发言走 MessageView（气泡对齐/md/头部/过程折叠全套），系统行走 RoomSystemLine。
+ * 头部作者按 authorId 解析（agent 清单查不到显 id，不猜）；用户行 = 用户档案（与主链路同款）。
+ * @ 的发言头部拼「… @落点名」（与旧 mention 行的信息量一致）。
+ */
+function roomViewNode(
+  view: RoomMessageView,
+  ctx: { agents: ReadonlyArray<{ id: string; name: string; avatar?: import("./hooks/types").Agent["avatar"] }>; profile?: import("./views/user-avatar").UserProfile; avatarSize: number },
+): React.ReactElement {
+  if (view.kind === "system") return <RoomSystemLine key={view.id} body={view.body} />;
+  // 发言走 RoomSpeechCard（MessageView 薄包装：补过程区的受控展开状态）
+  return <RoomSpeechCard view={view} ctx={ctx} />;
+}
 import { routeEvent, type RouteAction, type RouteEvent, type RouteFocus } from "./api/event-router";
 import { deriveStatus, projectKey, type StatusFacts } from "./api/status-map";
 import { nextSlotEntry, reconcileRunningSlots, slotOfActivity, staleRunningSlots, type SlotEntry } from "./api/session-slots";

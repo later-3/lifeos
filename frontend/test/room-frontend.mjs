@@ -99,9 +99,20 @@ async function seed() {
   const dirA = join(HOME, "projects", "workspace", "rooms", roomA.id);
   await appendFile(join(dirA, "messages.jsonl"),
     `${JSON.stringify({ id: "m-done", at: new Date(Date.now() - 60_000).toISOString(), authorKind: "system", authorId: peerId, body: "[Peer X 完成了 task 0001：房间时间线可渲染]" })}\n`);
-  // Agent 发言行（Task 0002 · P3 发言者标注的数据源）：Peer X 在房间里发言
+  // 用户发言行（返工后 = 右侧气泡）：T2d 的数据源
   await appendFile(join(dirA, "messages.jsonl"),
-    `${JSON.stringify({ id: "m-agent", at: new Date(Date.now() - 30_000).toISOString(), authorKind: "agent", authorId: peerId, body: "看过了，时间线三类形状区分够清楚。" })}\n`);
+    `${JSON.stringify({ id: "m-chat", at: new Date(Date.now() - 45_000).toISOString(), authorKind: "user", authorId: "xu", body: "大家看一下这个房间的演示数据，用户消息应该走右侧气泡" })}\n`);
+  // Agent 发言（返工后复用 MessageView）：带过程块（thinking+toolCall+text）——过程折叠断言的数据源
+  await appendFile(join(dirA, "messages.jsonl"),
+    `${JSON.stringify({
+      id: "m-agent", at: new Date(Date.now() - 30_000).toISOString(), authorKind: "agent", authorId: peerId,
+      body: "看过了，房间发言的形状区分够清楚。",
+      blocks: [
+        { type: "thinking", text: "对照三类行的呈现逐条看" },
+        { type: "toolCall", name: "read", arguments: { path: "room-frontend.mjs" }, result: "契约 31 条确认。", durationMs: 900 },
+        { type: "text", text: "看过了，房间发言的形状区分够清楚。" },
+      ],
+    })}\n`);
 
   return { hostId, peerId, roomA, roomB };
 }
@@ -165,18 +176,17 @@ async function main() {
   check("T1-10b 再点 → 展开（行回来，房间 A 可见）",
     (await page.locator('[data-bucket="today"] [data-testid^="room-"]').count()) === todayRoomCount);
 
-  /* T2 房间视图：点房间行 → root session + 合并时间线 */
+  /* T2 系统事实行（返工）：降级为居中小字条，不再是全宽灰行。
+     先点房间行进房间视图（T1 结束时在列表页）。 */
   await roomARow.click();
-  await page.waitForSelector('[data-testid="room-timeline-line"]', { timeout: 30_000 });
-  const line = page.locator('[data-testid="room-timeline-line"][data-line-kind="done"]').first();
-  check("T2-1 房间时间线完成行出现", (await line.count()) === 1);
-  const lineBox = await line.boundingBox();
-  check("T2-2 时间线行有真实几何（高 ≥20）", lineBox !== null && lineBox.height >= 20, lineBox === null ? "无布局盒" : `h=${lineBox.height}`);
-  const lineBg = await line.evaluate((node) => getComputedStyle(node).backgroundColor);
-  const bodyBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
-  check("T2-3 完成行是灰底（与页面底不同色，frontend 2.30 方向）", lineBg !== bodyBg, `line=${lineBg} body=${bodyBg}`);
-  const lineText = await line.textContent();
-  check("T2-4 完成行正文 = 写入侧文案", lineText?.includes("完成了 task 0001") === true, lineText ?? "");
+  await page.waitForSelector('[data-testid="room-system-line"]', { timeout: 30_000 });
+  const sysline = page.locator('[data-testid="room-system-line"]').first();
+  check("T2-1 系统事实行（居中小字条）出现", (await sysline.count()) >= 1);
+  const sysBox = await sysline.boundingBox();
+  check("T2-2 字条有真实几何（高 ≥16）", sysBox !== null && sysBox.height >= 16, sysBox === null ? "无布局盒" : `h=${sysBox.height}`);
+  check("T2-3 字条居中布局（justify-center）", await sysline.evaluate((node) => getComputedStyle(node).justifyContent) === "center");
+  const sysText = await sysline.textContent();
+  check("T2-4 字条正文 = 写入侧文案", sysText?.includes("完成了 task 0001") === true, sysText ?? "");
 
   /* T2b 成员条（Task 0002 · P3）：房间头部的成员清单（testing 2.15：先等被测对象，再断言几何） */
   await page.waitForSelector('[data-testid="room-members-bar"]', { timeout: 10_000 });
@@ -199,17 +209,29 @@ async function main() {
   const barText = await bar.textContent();
   check("T2b-4 host 徽标与成员计数可见", barText?.includes("host") === true && barText?.includes("3 个成员") === true, barText ?? "");
 
-  /* T2c 发言者标注（Task 0002 · P3）：Agent 发言行带头像+名字，不再是匿名灰行 */
-  const agentLine = page.locator('[data-testid="room-timeline-line"][data-line-kind="agent"]').first();
-  check("T2c-1 Agent 发言行出现", (await agentLine.count()) >= 1);
-  const agentAvatarBox = await agentLine.locator(".rounded-full").first().boundingBox();
-  check("T2c-2 发言行头像有真实几何（≥20×20）", agentAvatarBox !== null && agentAvatarBox.width >= 20 && agentAvatarBox.height >= 20,
-    agentAvatarBox === null ? "无布局盒" : `${Math.round(agentAvatarBox.width)}x${Math.round(agentAvatarBox.height)}`);
-  const agentLineText = await agentLine.textContent();
-  check("T2c-3 发言者名字标注可见（Peer X）", agentLineText?.includes("Peer X") === true, agentLineText ?? "");
-  const agentBg = await agentLine.evaluate((node) => getComputedStyle(node).backgroundColor);
-  const bodyBg2 = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
-  check("T2c-4 发言行无灰底（与系统行形状区分，不新增色相）", agentBg === bodyBg2, `line=${agentBg} body=${bodyBg2}`);
+  /* T2c Agent 发言（返工核心）：复用 MessageView——左侧 assistant 卡片 + 头部作者 + md 正文 + 过程折叠 */
+  const agentCard = page.locator('[data-testid="message"][data-role="assistant"]', { hasText: "形状区分够清楚" });
+  await agentCard.first().waitFor({ timeout: 10_000 });
+  check("T2c-1 agent 发言是 assistant 卡片（MessageView，不是纯文本行）", (await agentCard.count()) === 1, `count=${await agentCard.count()}`);
+  const cardBox = await agentCard.first().boundingBox();
+  check("T2c-2 卡片有真实几何（高 ≥60：头部+正文）", cardBox !== null && cardBox.height >= 60, cardBox === null ? "无布局盒" : `h=${cardBox.height}`);
+  const headerText = await agentCard.locator('[data-testid="message-header"]').first().textContent();
+  check("T2c-3 头部作者 = 发言的那个 Agent（Peer X）", headerText?.includes("Peer X") === true, headerText ?? "");
+  check("T2c-4 正文走 md 渲染（.md-body）", (await agentCard.locator(".md-body").count()) >= 1);
+  // 过程折叠（seed 的 agent 行带 thinking + toolCall + text）：只看最终回复
+  check("T2c-5 过程折叠存在（data-process=folded）", (await agentCard.first().getAttribute("data-process")) === "folded");
+  // 收起态 = 摘要行（N 次工具）+「查看过程」按钮；点开才见分组（与主会话同一交互）
+  const cardBar = agentCard.locator('[data-testid="response-bar"]').first();
+  check("T2c-6 收起态有过程摘要（1 次工具）", (await cardBar.textContent())?.includes("1 次工具") === true, await cardBar.textContent() ?? "");
+  await cardBar.locator("button").first().click();
+  await agentCard.locator('[data-testid="activity-group"]').first().waitFor({ timeout: 5_000 });
+  check("T2c-7 点开过程区见折叠分组（activity-group ≥1）", (await agentCard.locator('[data-testid="activity-group"]').count()) >= 1);
+  // 用户发言 = 右侧气泡（seed 的 user 行）
+  const userBubble = page.locator('[data-testid="message"][data-role="user"]', { hasText: "大家看一下这个房间的演示数据" });
+  check("T2d-1 用户发言是右侧气泡（align end）", (await userBubble.count()) === 1
+    && await userBubble.first().evaluate((node) => node.className.includes("items-end")));
+  check("T2d-2 气泡样式复用（data-message-kind=user）",
+    (await userBubble.first().locator('[data-message-kind="user"]').count()) === 1);
 
   /* T3 @ 路由（D6）：结构化字段，route 拦截不让真模型跑 */
   let mentionBody;
@@ -239,11 +261,12 @@ async function main() {
   check("T3-3 发送 body 带结构化 mentionAgentId（不依赖正文解析）",
     mentionBody !== undefined && mentionBody.mentionAgentId === fixtures.peerId
       && mentionBody.text.includes("帮我看一下"), JSON.stringify(mentionBody ?? {}));
-  const optimistic = page.locator('[data-testid="room-timeline-line"][data-line-kind="mention"]');
-  check("T3-4 提及行乐观出现", (await optimistic.count()) >= 1);
-  const mentionAvatar = await optimistic.first().locator(".rounded-full").first().boundingBox();
-  check("T3-5 提及行带用户头像（≥20×20）", mentionAvatar !== null && mentionAvatar.width >= 20 && mentionAvatar.height >= 20,
-    mentionAvatar === null ? "无布局盒" : `${Math.round(mentionAvatar.width)}x${Math.round(mentionAvatar.height)}`);
+  const optimistic = page.locator('[data-testid="message"][data-role="user"]', { hasText: "帮我看一下" });
+  await optimistic.first().waitFor({ timeout: 5_000 });
+  check("T3-4 提及以用户气泡乐观出现（右侧，不再是 mention 灰行）", (await optimistic.count()) >= 1
+    && await optimistic.first().evaluate((node) => node.className.includes("items-end")));
+  const mentionHeader = await optimistic.first().locator('[data-testid="message-header"]').first().textContent();
+  check("T3-5 提及气泡头部带 @ 落点标注（你 @Peer X）", mentionHeader?.includes("@Peer X") === true, mentionHeader ?? "");
   await page.unroute(`**/api/agents/${fixtures.hostId}/projects/workspace/rooms/${fixtures.roomA.id}/messages`);
 
   /* T4 新建房间（D5）：真端点提交（建房真链路 seed() 已验证过；这里验的是"建完出现在列表"） */

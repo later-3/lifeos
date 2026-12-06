@@ -68,6 +68,8 @@ async function main() {
   const playwright = await loadPlaywright();
   const browser = await playwright.chromium.launch();
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  // 清掉 localStorage（上次跑的 groups/会话缓存会让截图拍到旧列表与裸 id 行）
+  await page.addInitScript(() => { localStorage.clear(); });
   await page.addInitScript(([id]) => { localStorage.setItem("lifeos.lastAgent", id); }, [host.id]);
   await page.goto(APP_URL, { waitUntil: "domcontentloaded" });
   // 等已知元素 + 被测对象出现（testing 2.20/2.26）
@@ -75,7 +77,12 @@ async function main() {
   await page.waitForSelector(`[data-testid="room-${room.id}"]`, { timeout: 30_000 });
   await page.locator(`[data-testid="room-${room.id}"]`).click();
   await page.waitForSelector('[data-testid="room-members-bar"]', { timeout: 30_000 });
-  await page.waitForSelector('[data-testid="room-timeline-line"][data-line-kind="agent"]', { timeout: 30_000 });
+  // 返工后：agent 发言 = MessageView 卡片（等第一条房间投影的 assistant 消息）
+  await page.waitForSelector('[data-testid="message"][data-role="assistant"]', { timeout: 30_000 });
+  await page.waitForSelector('[data-testid="room-system-line"]', { timeout: 30_000 });
+  /* 等**新 seed 内容**渲染出来（testing 2.17：不等到就截图会拍到恢复的旧会话缓存——实测踩过） */
+  await page.waitForSelector('[data-testid="message"]', { state: "attached", timeout: 30_000 })
+    .then(() => page.locator('[data-testid="message-text"]', { hasText: "大家看一下这个房间的演示数据" }).first().waitFor({ timeout: 30_000 }));
   await page.waitForTimeout(600);
 
   await mkdir(OUT, { recursive: true, mode: 0o700 });
