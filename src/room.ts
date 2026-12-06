@@ -22,9 +22,10 @@ import { appendFile, mkdir, readdir, readFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { writeTextAtomic } from "./atomic-file.ts";
 import { readAgent, listAgents } from "./agents.ts";
-import { sessionExists } from "./agent-host.ts";
+import { sessionExists, getSession } from "./agent-host.ts";
 import { listAgentProjects, bindProject } from "./projects.ts";
 import { readGlobalProject } from "./project-registry.ts";
 import { resolveHome } from "./home.ts";
@@ -543,7 +544,72 @@ export async function createRoom(input: CreateRoomInput): Promise<{ ok: true; ro
   await persistRoom(room);
   // 新房间的 root 那条 session 现在属于它了（P7-b）：缓存里可能有"它不属于任何房间"的旧结果。
   forgetRoomOfSession(room.root.sessionId);
+  /*
+   * 房间公告（Task 0002 · P1，缺陷 1 修复）：向 root session 追加一条 assistant 公告消息。
+   * 两个职责：① Pi 只在会话含 user/assistant message 时创建文件（`_hasConversation()`，
+   * session-manager.js:801-803）——没有这条，root session 只在内存，重启即废；
+   * ② 它是房间时间线的"创始消息"（ds-bot notice 行同款语义）。
+   * 放在 persistRoom 之后：room.json 已落盘，公告失败不产生孤儿房间，也不回滚建房。
+   */
+  await appendRootAnnouncement(room);
   return { ok: true, room };
+}
+
+/**
+ * 公告正文（纯函数，穷举用例见 test/room-root-persist.test.mjs）：
+ * `[房间由 <host 显示名> 创建，成员：<a、b、c>]`（ds-bot notice 行同款：方括号 + 事实）。
+ */
+export function rootAnnouncementBody(hostLabel: string, memberLabels: readonly string[]): string {
+  return `[房间由 ${hostLabel} 创建，成员：${memberLabels.join("、")}]`;
+}
+
+/**
+ * 向 root session 写公告（缺陷 1 修复的落盘动作）。
+ *
+ * - assistant role 的理由：user role 会被 LLM 当作用户输入（上下文污染 + 前端渲染成用户气泡）；
+ *   assistant 在 LLM 看来是"我自己开场说过房间公告"——恰好是理想的房间背景上下文。
+ * - 合成消息的 api/provider/model/usage 是**零值占位**：它不是模型输出（没有真实模型调用），
+ *   usage 零值对统计无污染；读侧（convertToLlm/渲染）只消费 content 文本。
+ * - 任何失败 log.error 不抛（backend 2.9：错误可见；建房已成功，公告缺失可容忍但必须留痕）。
+ * - root 不在内存也不在磁盘（理论上只发生在异常时序）：同样 error 留痕，不静默。
+ */
+async function appendRootAnnouncement(room: Room): Promise<void> {
+  try {
+    const host = await readAgent(room.createdBy.id);
+    if (host === undefined) {
+      // 建房前已逐个校验成员存在（member_not_found），走到这里说明数据被并发改了：不编公告
+      void log.warn("room", "appendRootAnnouncement", "host 读取不到，公告未写入", { details: { roomId: room.id, hostId: room.createdBy.id } });
+      return;
+    }
+    const labels: string[] = [];
+    for (const member of room.members) {
+      const agent = await readAgent(member.agentId);
+      labels.push(agent?.name ?? member.agentId);
+    }
+    const body = rootAnnouncementBody(host.name, labels);
+    const loaded = await getSession(room.root.agentId, room.root.sessionId, undefined);
+    if (loaded === undefined) {
+      void log.error("room", "appendRootAnnouncement", "root session 无法装载，公告未写入（root 将不落盘）", {
+        details: { roomId: room.id, agentId: room.root.agentId, sessionId: room.root.sessionId },
+      });
+      return;
+    }
+    const announcement: AssistantMessage = {
+      role: "assistant",
+      content: [{ type: "text", text: body }],
+      api: "lifeos",
+      provider: "lifeos",
+      model: "room-notice",
+      stopReason: "stop",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      timestamp: Date.now(),
+    };
+    loaded.session.sessionManager.appendMessage(announcement);
+  } catch (error: unknown) {
+    void log.error("room", "appendRootAnnouncement", "公告写入失败（root 可能不落盘）", {
+      details: { roomId: room.id, message: error instanceof Error ? error.message : String(error) },
+    });
+  }
 }
 
 /**
