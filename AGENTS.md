@@ -12,6 +12,8 @@
 |---|---|
 | 前端改动 | `.lifeos/projects/lifeos/specs/frontend-development/process.md`（固定四步）→ `.lifeos/projects/lifeos/specs/frontend-development/frontend-spec.md` →（碰手机时）`.lifeos/projects/lifeos/specs/frontend-mobile/mobile.md` → `.lifeos/projects/lifeos/knowledge/design/<页面>.md` → `.lifeos/projects/lifeos/specs/code/frontend/code.md` |
 | 后端 / 会话改动 | `.lifeos/projects/lifeos/knowledge/architecture/agent.md`、`.lifeos/projects/lifeos/knowledge/architecture/conversation.md`（先读事实）→ `.lifeos/projects/lifeos/specs/code/backend/code.md` |
+| 参考项目（登记：有哪些 / 在哪 / 什么版本 / 哪个面） | `.lifeos/projects/lifeos/knowledge/references/index.md`（唯一参考根 `~/.lifeos/reference/`；拉新副本前先查同 remote；引用格式 `名字 @ commit` + 仓内相对路径；体检 `pnpm reference:check`） |
+| 参考基线（借什么 / 不借什么，按场景分面） | `.lifeos/projects/lifeos/knowledge/references/baseline.md`（A 前端 / B 后端架构 / C 测试 / D 文档素材 / E 方法论 / F 元；找不到场景行先补行） |
 | 参考图 / 视觉参考 | `frontend/resources/AGENTS.md`（**先读索引**：每张图的内容/布局/风格/可借/不可借 + 四级读取阶梯）→ 需要细节再看联系表/单张缩略 → 最后才读原图 |
 | 接口 / 事件改动 | `.lifeos/projects/lifeos/knowledge/architecture/agent.md`、`.lifeos/projects/lifeos/knowledge/architecture/conversation.md`（先读事实）→ `.lifeos/projects/lifeos/specs/code/api/api.md` |
 | **Agent 间协作 / 队列 / 通知** | `knowledge/architecture/conversation.md` §15（会话队列：三结局判定、下发必须在占位释放之后、失败放回队首）/ §16（通知中心：四个 kind、判据复用 `onSession`、标已读不删历史）→ `knowledge/architecture/agent.md`（`lifeos_send` 六参数与完成唤醒、`lifeos_session_read`）→ `knowledge/architecture/tasks.md` §1.1（Task 属 feature）/ §1.2（`lifeos_active_scope`） |
@@ -23,7 +25,7 @@
 | 家目录结构 / 安装 | `.lifeos/projects/lifeos/knowledge/architecture/directory-structure.md` → `.lifeos/projects/lifeos/knowledge/architecture/foundation.md` → `pnpm home:check` |
 | 起并行开发实例（worktree / 端口 / 独立家目录） | `.lifeos/projects/lifeos/specs/development-harness/development-harness.md` §7（规则）→ `.lifeos/projects/lifeos/tools/dev-port/AGENTS.md`（命令与排障） |
 | 记忆 | `.lifeos/projects/lifeos/knowledge/architecture/agent-memory.md` + `.lifeos/projects/lifeos/knowledge/requirements/agent-memory.md` |
-| 新参考场景 | `.lifeos/projects/lifeos/knowledge/reference-baseline.md`：找不到场景行先补行，**不许用"行业惯例"当依据** |
+| 新参考场景 | `.lifeos/projects/lifeos/knowledge/references/baseline.md`：找不到场景行先补行（新项目同时登记进同目录 `index.md`），**不许用"行业惯例"当依据** |
 | **README / 配图 / 宣传片素材** | `scripts/readme-studio/MAINTAINING.md`（维护流程 + 门禁 + 5 个反面案例 + 症状→原因）→ `DIRECTOR.md`（素材怎么演）→ `AGENTS.md`（工具箱怎么跑、坑） |
 | 远程访问 | 公开机制 `.lifeos/projects/lifeos/knowledge/architecture/remote-access.md`；本机运维记录 `~/.lifeos/projects/lifeos/runbook/`（仅本机，不进仓库） |
 | 还没实现的东西 | `.lifeos/projects/lifeos/todo/todo.md` 一句话登记；实现后删除登记，把事实写进对应文档 |

@@ -278,7 +278,7 @@ open-webui `ResizableSidePanel.svelte`（`dx` 直接换算宽）；详细对比�
     `accent-soft` 深色档 L*≤30 与页面底（L*≈29）同亮度，深色下选区=隐形；
   - 百分比数只允许写在 `tokens.css::selection` 注释引用的行号处（Gitea light/dark 两档），不在组件里。
 - 依据：2026-11-10 用户（暗色拖选不可见）；参考与数值出自
-  `knowledge/reference-baseline.md`「文字选区」行（Gitea `base.css:269` /
+  `knowledge/references/baseline.md`「文字选区」行（Gitea `base.css:269` /
   `codeeditor.css:177`、Rocket.Chat `codeBlockStyles.ts:13`、LobeChat `chatPanel.css.ts:544`）。
 - 机器检查：`test/design-system.test.mjs`（tokens.css 结构断言 + 白字 × accent-solid 5 预设 × 深浅色 ≥4.5 矩阵）。
 

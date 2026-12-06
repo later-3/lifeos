@@ -17,6 +17,7 @@
   "scripts": {
     "home:install": "node --experimental-strip-types src/install.ts",
     "home:check": "node --experimental-strip-types src/check-home.ts",
+    "reference:check": "node scripts/reference-check.mjs",
     "dev": "node scripts/dev-supervisor.mjs",
     "dev:web": "pnpm --dir frontend dev",
     "build": "esbuild src/main.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/server.mjs && pnpm --dir frontend build",
