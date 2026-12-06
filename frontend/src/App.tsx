@@ -266,6 +266,8 @@ type SessionMeta = {
   activeTaskId?: string | null; usage?: UsageSummary; context?: { percent: number | null; window: number } | null;
   /** 请求体画像（Task 0012 P1）：图片/文本字节 + 上限来源 */
   payload?: { images: number; text: number; estimated: number; effective?: number; limit: number | null; source: string | null; triggerBytes: number | null; targetBytes: number | null };
+  /** 房间归属（Task 0002 返工验收补）：本会话是某房间的 root 时由服务端反查给出（roomsOfSession） */
+  room?: { id: string; projectId: string; rootSessionId: string };
 };
 /**
  * 会话行（任务 0005）：**直接复用后端的 SessionRow 类型**，前端不再自己拼一份投影。
@@ -493,11 +495,19 @@ export default function App() {
   /*
    * 房间上下文（Task 0001 · D3/D4）：当前打开的会话若是某房间的 root，就进入房间视图 ——
    * 取房间时间线并与会话流合并渲染。
-   * 反查是纯函数（roomOfRootSession），点房间行与刷新恢复走同一条路，没有第二种状态。
+   *
+   * 两条来源（2026-12-06 返工验收补：调度方实测踩到反查 miss 的退化）：
+   * - **点房间行**（确定性入口）：行上就有 room 数据 → 显式带入 override；
+   * - **刷新恢复/URL 直达**：roomOfRootSession 反查 groups。groups 是"缓存优先、接口回填"
+   *   的数据——seed 重建/换 root 的窗口里缓存 miss，反查拿不到；此时用 override 兜底，
+   *   接口回来后反查命中（同一房间），两者一致。
+   * 反查命中优先（它是服务端确认的事实）；override 只在反查拿不到时兜底。
    */
+  const [activeRoomOverride, setActiveRoomOverride] = useState<{ id: string; projectId: string; rootSessionId: string } | undefined>();
   const activeRoom = useMemo(
-    () => roomOfRootSession(groups, sessionId),
-    [groups, sessionId],
+    () => roomOfRootSession(groups, sessionId)
+      ?? (sessionId !== undefined && activeRoomOverride?.rootSessionId === sessionId ? activeRoomOverride : undefined),
+    [groups, sessionId, activeRoomOverride],
   );
   /** 房间消息（room_messages 时间线）。只在打开/切换房间时取一次；流式期间不重取（frontend 2.31 邻接约束）。 */
   const [roomMessages, setRoomMessages] = useState<RoomMessage[]>([]);
@@ -1985,6 +1995,15 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     setAtBottom(true);
     setMessages(data.messages ?? []);
     trail(`load-messages:${(data.messages ?? []).length}`);
+    /*
+     * 房间归属兜底（Task 0002 返工验收补）：刷新/URL 直达恢复没有点行 override，
+     * 而 groups 缓存过期的窗口里反查会 miss（房间视图退化成纯会话流——调度方实测现场）。
+     * 服务端在 meta.room 给出权威归属（roomsOfSession 反查），拿到就写入 override。
+     * 反查命中时两者一致（同一房间）；切到别的会话靠 rootSessionId===sessionId 守卫自然失效。
+     */
+    if (data.meta?.room !== undefined && data.meta.room.rootSessionId === sid) {
+      setActiveRoomOverride(data.meta.room);
+    }
     /*
      * 种子（见 `streamSeed` 的注释）：尾部是"还在跑"的 assistant 时，把它的块记下来。
      * 只有这样，随后到达的增量才会**接在**这些块后面，而不是把它们覆盖掉。
@@ -5009,6 +5028,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                                       if (agent === undefined) return;
                                       // root 的 owner = 建房者 = 当前 Agent（拍板 D1 的结构保证）；查表只防御不一致数据
                                       const rootAgent = agents.find((item) => item.id === room.root.agentId) ?? agent;
+                                      // 显式带入房间上下文：groups 缓存过期的窗口里反查会 miss（2026-12-06 验收教训）
+                                      setActiveRoomOverride({ id: room.id, projectId: room.projectId, rootSessionId: room.root.sessionId });
                                       void openSession(rootAgent, room.root.sessionId);
                                     }} />
                                 );
