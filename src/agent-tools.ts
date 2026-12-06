@@ -1720,7 +1720,7 @@ export function createAgentTools(ctx: ToolContext) {
     description:
       "Create a room: a set of participants (you + other agents) plus a root session. "
       + "Rooms are an **upper-layer management/view concept** — conversations still happen in each session; a room produces no messages. "
-      + "The root session defaults to your current one. The project is FIXED at creation (create a new room to use another project). "
+      + "A fresh root session is always created for the room (never your current session). The project is FIXED at creation (create a new room to use another project). "
       + "Use it when the user agrees to pull other agents into the current work, or when you decide to orchestrate several agents yourself.",
     promptSnippet: "Create a room: participants + root session (project is fixed)",
     promptGuidelines: [
@@ -1732,15 +1732,14 @@ export function createAgentTools(ctx: ToolContext) {
       title: Type.String({ description: "Room title (human-readable; the id is opaque and stable)." }),
       projectId: Type.String({ description: "Global project id (defaults are NOT applied — pass the project this work belongs to). Fixed after creation." }),
       members: Type.Array(Type.String(), { description: "Agent ids to include. You are always included; at least one other agent is required." }),
-      rootSessionId: Type.Optional(Type.String({ description: "Session to use as the root. Omit to use your current session." })),
     }),
     async execute(_toolCallId, params) {
+      // root session 恒新建（2026-12-06 架构师拍板）：不再复用调用者当前会话
       const result = await createRoom({
         title: params.title,
         projectId: params.projectId,
         members: params.members,
-        ...(params.rootSessionId !== undefined ? { rootSessionId: params.rootSessionId } : {}),
-        caller: { agentId: ctx.agentId, ...(ctx.sessionId !== undefined ? { sessionId: ctx.sessionId } : {}) },
+        caller: { agentId: ctx.agentId },
       });
       if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
       const room = result.room;
