@@ -63,6 +63,12 @@ test("RP-1 建房后 root session 文件落盘，公告含 host 与成员名", a
   assert.ok(announcement !== undefined, "root session 应有一条 assistant 公告");
   assert.ok(announcement.includes("房间由 Host 创建"), `公告含 host 显示名：${announcement}`);
   assert.ok(announcement.includes("Coder"), `公告含成员显示名：${announcement}`);
+
+  // 返工补遗：root 的展示名 = 房间标题（列表行不再是裸 sessionId）
+  const entriesRead = await readSessionEntries("host", rootSession);
+  assert.ok(entriesRead !== undefined);
+  const hasTitleEntry = entriesRead.entries.some((e) => e.type === "session_info" && e.name === "演示房");
+  assert.ok(hasTitleEntry, "应有一条 session_info 标题条目（= 房间标题）");
 });
 
 test("RP-2 公告只写 root session，不写房间时间线（同一事实不落两处）", async () => {

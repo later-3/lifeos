@@ -45,6 +45,18 @@ import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
 import { isSafeSegment } from "./room.ts";
 
+/**
+ * 房间消息的过程块（Task 0002 返工：Agent 发言要能"过程折叠只看最终回复"）。
+ *
+ * 这是前端 `Message.tsx` Block 的**安全子集**（text/thinking/toolCall 三种、全量给不 deferred）：
+ * - 真实写入路径（当前只有 seed 直写文件）不填时整个字段缺席，老数据零影响；
+ * - 形状校验从严：多一个未知 type 整行判坏（与 mention 同一手法）。
+ */
+export type RoomMessageBlock =
+  | { type: "text"; text: string }
+  | { type: "thinking"; text: string }
+  | { type: "toolCall"; name: string; arguments?: unknown; result?: string; durationMs?: number };
+
 /** 一条房间消息。 */
 export type RoomMessage = {
   id: string;
@@ -53,6 +65,12 @@ export type RoomMessage = {
   authorKind: "user" | "agent" | "system";
   authorId: string;
   body: string;
+  /**
+   * 发言的过程块（Task 0002 返工）：只有 `authorKind: "agent"` 的发言可能带。
+   * 带了 → 前端投影成 MessageView 的 blocks（过程折叠、md 渲染全套复用）；
+   * 不带 → 投影为单个 text 块（body）。
+   */
+  blocks?: RoomMessageBlock[];
   /**
    * 这条消息 @ 了谁、落到了哪条会话。**不 @ 时整个字段缺席**（不是 `null`）。
    *
@@ -111,6 +129,7 @@ export async function appendRoomMessage(input: {
   authorKind: RoomMessage["authorKind"];
   authorId: string;
   body: string;
+  blocks?: RoomMessageBlock[];
   mention?: RoomMessage["mention"];
 }): Promise<{ ok: true; message: RoomMessage } | RoomMessageError> {
   const projectId = input.projectId.trim();
@@ -129,6 +148,7 @@ export async function appendRoomMessage(input: {
     authorKind: input.authorKind,
     authorId,
     body,
+    ...(input.blocks !== undefined && input.blocks.length > 0 ? { blocks: input.blocks } : {}),
     ...(input.mention !== undefined ? { mention: input.mention } : {}),
   };
 
@@ -217,6 +237,18 @@ function parseMessage(line: string): RoomMessage | undefined {
   if (typeof item.authorId !== "string" || item.authorId === "") return undefined;
   if (typeof item.body !== "string") return undefined;
 
+  let blocks: RoomMessageBlock[] | undefined;
+  if (item.blocks !== undefined) {
+    if (!Array.isArray(item.blocks)) return undefined;
+    blocks = [];
+    for (const rawBlock of item.blocks) {
+      const parsedBlock = parseBlock(rawBlock);
+      if (parsedBlock === undefined) return undefined;
+      blocks.push(parsedBlock);
+    }
+    if (blocks.length === 0) blocks = undefined;
+  }
+
   let mention: RoomMessage["mention"];
   if (item.mention !== undefined) {
     const rawMention = item.mention as Record<string, unknown> | null;
@@ -234,6 +266,32 @@ function parseMessage(line: string): RoomMessage | undefined {
     authorKind: item.authorKind,
     authorId: item.authorId,
     body: item.body,
+    ...(blocks !== undefined ? { blocks } : {}),
     ...(mention !== undefined ? { mention } : {}),
   };
+}
+
+/** 解析一个过程块；形状不对返回 undefined（整行判坏，从严）。 */
+function parseBlock(raw: unknown): RoomMessageBlock | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const item = raw as Record<string, unknown>;
+  if (item.type === "text") {
+    if (typeof item.text !== "string" || item.text === "") return undefined;
+    return { type: "text", text: item.text };
+  }
+  if (item.type === "thinking") {
+    if (typeof item.text !== "string" || item.text === "") return undefined;
+    return { type: "thinking", text: item.text };
+  }
+  if (item.type === "toolCall") {
+    if (typeof item.name !== "string" || item.name === "") return undefined;
+    return {
+      type: "toolCall",
+      name: item.name,
+      ...(item.arguments !== undefined ? { arguments: item.arguments } : {}),
+      ...(typeof item.result === "string" ? { result: item.result } : {}),
+      ...(typeof item.durationMs === "number" && Number.isFinite(item.durationMs) ? { durationMs: item.durationMs } : {}),
+    };
+  }
+  return undefined;
 }

@@ -15,7 +15,7 @@
 // 被 reviewer 推翻。**"我试过 N 种都不行"只等于"我没找到"，写 N 种时要交代它们的共同前提。**
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, appendFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installHome } from "../src/home.ts";
@@ -604,5 +604,34 @@ test("T-M25【P1-N2】重启后 @ 一条**只存在于磁盘**的会话 → 真�
     const after = await sessionMessageCount(home, "peer-b", previousProcessSession);
     assert.ok(after > before, `那一轮必须真的写进会话（磁盘消息 ${before} → ${after}）`);
     releaseAll();
+  } finally { await cleanup(); }
+});
+
+/* ── Task 0002 返工：过程块（RoomMessage.blocks）── */
+test("RMB-2 agent 发言可带过程块：落盘读回同形；坏块整行判坏；空数组=缺席", async () => {
+  const { base, home, room, cleanup } = await setup();
+  try {
+    const dir = join(home, "projects", "workspace", "rooms", room.id);
+    // 直写文件（seed 的落盘路径；appendRoomMessage 的 HTTP 外壳不收 blocks）
+    const good = {
+      id: "m-blocks", at: new Date().toISOString(), authorKind: "agent", authorId: "peer-b",
+      body: "看过了，结论如下",
+      blocks: [
+        { type: "thinking", text: "先核对成员条的数据源" },
+        { type: "toolCall", name: "read", arguments: { path: "a.ts" }, result: "ok", durationMs: 1200 },
+        { type: "text", text: "看过了，结论如下" },
+      ],
+    };
+    await appendFile(join(dir, "messages.jsonl"), `${JSON.stringify(good)}\n`);
+    const bad = { id: "m-bad", at: new Date().toISOString(), authorKind: "agent", authorId: "peer-b", body: "x", blocks: [{ type: "unknown" }] };
+    await appendFile(join(dir, "messages.jsonl"), `${JSON.stringify(bad)}\n`);
+    const empty = { id: "m-empty", at: new Date().toISOString(), authorKind: "agent", authorId: "peer-b", body: "y", blocks: [] };
+    await appendFile(join(dir, "messages.jsonl"), `${JSON.stringify(empty)}\n`);
+    const { items } = await (await fetch(`${base}/api/agents/peer-a/projects/workspace/rooms/${room.id}/messages`)).json();
+    const found = items.find((m) => m.id === "m-blocks");
+    assert.equal(found?.blocks?.length, 3, "好块读回同形");
+    assert.equal(items.some((m) => m.id === "m-bad"), false, "未知 type 整行判坏（跳过）");
+    const emptyMsg = items.find((m) => m.id === "m-empty");
+    assert.equal(emptyMsg?.blocks, undefined, "空数组 = 缺席（不是 []）");
   } finally { await cleanup(); }
 });

@@ -594,6 +594,14 @@ async function appendRootAnnouncement(room: Room): Promise<void> {
       });
       return;
     }
+    /*
+     * root session 的展示名 = 房间标题（Task 0002 返工补遗，用户看截图第一眼就是列表行）。
+     * 只在**没有名字时**写（appendSessionInfo 是追加制、最新一条生效——
+     * 工具路径的 root 是调用者既有会话，已有自己的名字，不得覆盖）。
+     */
+    if (loaded.session.sessionManager.getSessionName() === undefined) {
+      loaded.session.sessionManager.appendSessionInfo(room.title);
+    }
     const announcement: AssistantMessage = {
       role: "assistant",
       content: [{ type: "text", text: body }],
