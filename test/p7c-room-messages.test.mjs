@@ -65,7 +65,7 @@ const setup = async () => {
 
   const created = await createRoom({
     title: "P7-c 房间", projectId: "workspace", members: ["peer-b"],
-    caller: { agentId: "peer-a", sessionId: rootSessionId },
+    caller: { agentId: "peer-a" },
   });
   assert.equal(created.ok, true, created.ok ? "" : `${created.code}: ${created.message}`);
   const room = created.room;

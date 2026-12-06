@@ -57,8 +57,7 @@ test("T-SV1 建房带 supervisorAgentId → room.json 有这个字段", async ()
     title: "带 supervisor 的房间",
     projectId: "workspace",
     members: ["code", "test"],
-    rootSessionId: sessions.arch,
-    caller: { agentId: "arch", sessionId: sessions.arch },
+    caller: { agentId: "arch" },
     supervisorAgentId: "code",
   });
 
@@ -73,8 +72,7 @@ test("T-SV2 建房不带 supervisorAgentId → room.json 没有这个键（不�
     title: "无 supervisor 的房间",
     projectId: "workspace",
     members: ["code", "test"],
-    rootSessionId: sessions.arch,
-    caller: { agentId: "arch", sessionId: sessions.arch },
+    caller: { agentId: "arch" },
   });
 
   const raw = JSON.parse(await readFile(roomJsonPath(home, "workspace", room.id), "utf8"));
@@ -91,8 +89,7 @@ test("T-SV3 supervisorOf 返回正确值 / undefined", async () => {
     title: "查询-有",
     projectId: "workspace",
     members: ["code", "test"],
-    rootSessionId: sessions.arch,
-    caller: { agentId: "arch", sessionId: sessions.arch },
+    caller: { agentId: "arch" },
     supervisorAgentId: "test",
   });
   assert.equal(supervisorOf(withSupervisor), "test");
@@ -101,8 +98,7 @@ test("T-SV3 supervisorOf 返回正确值 / undefined", async () => {
     title: "查询-无",
     projectId: "workspace",
     members: ["code", "test"],
-    rootSessionId: sessions.arch,
-    caller: { agentId: "arch", sessionId: sessions.arch },
+    caller: { agentId: "arch" },
   });
   assert.equal(supervisorOf(without), undefined);
 });
@@ -113,8 +109,7 @@ test("T-SV4 readRoom 读回后字段保留（含空白值不写键）", async ()
     title: "读回保留",
     projectId: "workspace",
     members: ["code", "test"],
-    rootSessionId: sessions.arch,
-    caller: { agentId: "arch", sessionId: sessions.arch },
+    caller: { agentId: "arch" },
     supervisorAgentId: "code",
   });
 
@@ -131,8 +126,7 @@ test("T-SV5 建房传空白 supervisorAgentId → 不写键（与'只在有值�
       title: `空白值 ${JSON.stringify(blank)}`,
       projectId: "workspace",
       members: ["code", "test"],
-      rootSessionId: sessions.arch,
-      caller: { agentId: "arch", sessionId: sessions.arch },
+      caller: { agentId: "arch" },
       supervisorAgentId: blank,
     });
     const raw = JSON.parse(await readFile(roomJsonPath(home, "workspace", room.id), "utf8"));

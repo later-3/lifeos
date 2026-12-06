@@ -106,7 +106,7 @@ test("T-M20【P1-N1】path 完好时三条路径的 cwd 一致（房间 / 普通
   const { ext, projectId, root } = await setup();
   const created = await createRoom({
     title: "cwd 一致性", projectId, members: ["peer-b"],
-    caller: { agentId: "peer-a", sessionId: root },
+    caller: { agentId: "peer-a" },
   });
   assert.equal(created.ok, true, created.ok ? "" : `${created.code}: ${created.message}`);
 
@@ -183,7 +183,7 @@ test("T-M22【P1-N1】`ask`/`send` 建的 peer 会话 cwd = 项目 path（不是
 
   const created = await createRoom({
     title: "ask cwd", projectId, members: ["peer-b"],
-    caller: { agentId: "peer-a", sessionId: root },
+    caller: { agentId: "peer-a" },
   });
   assert.equal(created.ok, true, created.ok ? "" : `${created.code}: ${created.message}`);
 
@@ -226,7 +226,7 @@ test("T-M24【P1-N1 行为】identity 残缺时房间 @ **报错**，不建会�
 
   const created = await createRoom({
     title: "identity 残缺", projectId, members: ["peer-b"],
-    caller: { agentId: "peer-a", sessionId: root },
+    caller: { agentId: "peer-a" },
   });
   assert.equal(created.ok, true, created.ok ? "" : `${created.code}: ${created.message}`);
 
