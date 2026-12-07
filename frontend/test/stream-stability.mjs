@@ -307,15 +307,36 @@ if (RUN === "all" || RUN === "T1b") {
   const readFolded = () => app.page.evaluate(() => {
     const bodyTexts = [...document.querySelectorAll('[data-testid="message"][data-role="assistant"] [data-testid="message-text"]')]
       .filter((el) => el.closest('[data-testid="process-body"]') === null).map((el) => (el.textContent ?? "").trim());
+    /*
+     * 过程区的正文递归两层（2026-12-07 · Task 0001）。
+     *
+     * 2026-11-30（Task 0042 P2）给过程区加了**二级折叠**：工具/思考/正文按"动作"分组，
+     * 而**只有正在跑的那组默认展开**（`api/activity-group.ts` 的 `groupStartsOpen`）。
+     * 已结束的一轮里所有组都是收起的 —— 于是过渡语虽然在 `process-body` 里，
+     * 却不在"直接子元素"这一层，旧写法（只数一层）会得到 0 条。
+     *
+     * 断言要证明的是"没丢"，所以要**穿透两层**数：先展开组（下面一步点开），再取文字。
+     * 这不是放宽：如果过渡语真的丢了（没渲染），穿透后仍然是 0 条 —— 红。
+     */
     const processTexts = [...document.querySelectorAll('[data-testid="process-body"] [data-testid="message-text"]')]
       .map((el) => (el.textContent ?? "").trim());
-    return { bodyTexts, processTexts };
+    const groups = [...document.querySelectorAll('[data-testid="process-body"] [data-testid="activity-group"]')]
+      .map((el) => ({ kind: el.getAttribute("data-group-kind"), size: el.getAttribute("data-group-size") }));
+    return { bodyTexts, processTexts, groups };
   });
   // 完成后过程区默认收起（用户 2026-11-02 定案）——先展开再查
   const collapsed = await readFolded();
   check("T1b 已结束的多段回复照样折叠：正文只留最后一段", collapsed.bodyTexts.length === 1 && collapsed.bodyTexts[0].includes("过渡语三"), JSON.stringify(collapsed.bodyTexts));
   await app.page.evaluate(() => {
     document.querySelector('[data-testid="response-bar"] button[aria-controls]')?.click();
+  });
+  await app.page.waitForTimeout(400);
+  // 二级折叠：把每个活动组也展开（它们默认收起，原因见 readFolded 的注释）
+  await app.page.evaluate(() => {
+    for (const group of document.querySelectorAll('[data-testid="process-body"] [data-testid="activity-group"]')) {
+      const row = group.querySelector('button');
+      if (row !== null && (group.textContent ?? "").includes("展开")) row.click();
+    }
   });
   await app.page.waitForTimeout(400);
   const opened = await readFolded();

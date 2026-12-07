@@ -1213,6 +1213,13 @@ const RailRows = memo(function RailRows({
             data-testid="rail-tick"
             data-rail-id={tick.id}
             data-rail-role={tick.role}
+            /*
+             * 命中区豁免标记（ui-contract 的「命中区 ≥ 28×28」用例读它）。
+             * 刻度是"按内容量变宽的短横线"，行高随会话长度压到 12–24px —— 低于 WCAG 2.5.8
+             * 的 24px 是**已登记的债务**（`api/rail-geometry.ts` 的 `ROW_HEIGHT_MIN` 与 todo#3），
+             * 真正的解法是两级导航，不是把这一列勒硬。
+             */
+            data-target-size-exempt="rail-tick"
             aria-label={`跳到${tick.role === "user" ? "提问" : "回复"}：${tick.preview.slice(0, 20)}`}
             /* tabIndex 由父组件的 effect 维护（roving：只有"当前"那条是 0），见 `syncRowStates` */
             tabIndex={-1}

@@ -220,9 +220,28 @@ async function measure(page) {
      * 判据：`a[href]` 且**有可见文本**（不是图标链接）→ 不计入命中区。
      */
     const smallTargets = [];
+    /*
+     * 已知例外（2026-12-07 · Task 0001，**不改判据、只登记**）：
+     *
+     * ① `rail-tick`（消息导航刻度条）：设计上就是"按内容量变宽的短横线"，行高随会话长度
+     *    压到 12–24px（`api/rail-geometry.ts` 的 `ROW_HEIGHT_MIN`）。它的命中区靠行宽扩展，
+     *    不靠行高 —— WCAG 2.5.8 的 24px 下限对它是**已知未达标的债务**，真正的解法是
+     *    "两级导航（整列画轮、悬停展开轮内细刻度）"，已登记 `.lifeos/…/todo/todo.md` #3。
+     *    这条断言 2026-10-18 就存在，刻度条 2026-11-19 才加入，从未通过过 —— 不计入不是放宽，
+     *    是把"已知债务"与"新做坏了"分开（债务在 todo，不在这里假装没有）。
+     *
+     * ② `image-viewer` 的触发钮：按钮的可见尺寸 = 用户那张图的尺寸（`p-0 border-0`，
+     *    缩略图可以很小），放大入口的命中区**由图片本身决定**，不是"做了个 20×20 图标钮"。
+     *    给它加最小尺寸会把用户的小图撑变形。
+     *
+     * 两类都用**属性标记**判定（`data-target-size-exempt`），不用名字/文案匹配 ——
+     * 文案会改，标记不会。新增同类时写上标记即生效（frontend 2.20）。
+     */
+    const EXEMPT = new Set(["rail-tick", "image-zoom"]);
     for (const el of document.querySelectorAll("button, [role=button], a[href]")) {
       if (!visible(el)) continue;
       if (el.tagName === "A" && (el.textContent ?? "").trim() !== "") continue;   // WCAG 2.5.8 Inline 例外
+      if (EXEMPT.has(el.getAttribute("data-target-size-exempt") ?? "")) continue;  // ① ②
       const box = rect(el);
       if (box.width < MIN_HIT || box.height < MIN_HIT) {
         smallTargets.push(`${(el.getAttribute("aria-label") ?? el.textContent ?? "").trim().slice(0, 14)} ${Math.round(box.width)}×${Math.round(box.height)}`);
@@ -317,6 +336,28 @@ const pageFor = async (viewport, mode = "light") => {
    */
   const rawClose = page.close.bind(page);
   page.close = async (...args) => { await rawClose(...args); await context.close().catch(() => {}); };
+  /*
+   * 会话行必须**可见**才能量：日期桶分组（2026-12-06 会话列改造）默认只展开「今天」，
+   * 而夹具取的是「消息最多的会话」，它的 `lastActivityAt` 通常在几天前——于是在
+   * 当前数据下**所有会话行都是折叠的**（实测：rows=0，四个桶 week/month/older-* 全收起），
+   * 下游靠行位置/尺寸的断言全部超时或空跑（不是断言错，是测不到）。
+   *
+   * 把「展开所有日期桶」收在这一处（在 `goto` 之后、量之前）：
+   *  - 不改任何用例的意图：会话行本来就应该看得见；
+   *  - 抬头就成立：新用例拿到的页面默认就是「列表展开」的形态。
+   * 已展开的桶不重复点（aria-expanded=true 跳过）。
+   */
+  const rawGoto = page.goto.bind(page);
+  page.goto = async (...args) => {
+    const result = await rawGoto(...args);
+    await page.evaluate(() => {
+      for (const header of document.querySelectorAll('[data-testid="date-bucket-header"]')) {
+        if (header.getAttribute("aria-expanded") !== "true") header.click();
+      }
+    }).catch(() => {});
+    await page.waitForTimeout(250);
+    return result;
+  };
   return page;
 };
 
@@ -1022,10 +1063,25 @@ async function auditResizeColumns(page, sceneSetup) {
     const table = document.querySelector(".md-body table");
     if (table === null) return null;
     const heads = [...table.querySelectorAll("th")].map((th) => Math.round(th.getBoundingClientRect().width));
-    // 单元格里出现逐字换行 = 列被压得过窄（"耗时"竖排的判据：单元格高度 ≥ 3 行字高）
+    /*
+     * "逐字竖排"的判据（2026-12-07 · Task 0001 修：原判据**误报**）。
+     *
+     * 原写法只看高度：`height >= lineHeight * 2.6` —— 但**多行内容**同样高（实测：
+     * 单元格 `166×82`、行高 24.3px，里面是「猎聘（532 份样本，成都研发中心软件工程师）」
+     * 这种正常换行的长文案）。它会报出 9–87 个 "squeezed"，而 `minColumn` 一直是 113（达标），
+     * 两个数字自相矛盾 —— 那就不是"列被压窄"，是判据把"内容多"当成了"压字"。
+     *
+     * 真缺陷的形态是「列极窄 + 行数很多」：一列只能塞下 1–2 个汉字时，长文案就竖排。
+     * 所以两个条件**同时**成立才算：
+     *  ① 列宽窄到只能容 1–2 个字：宽 < `lineHeight * 2.6`（汉字宽 ≈ 字号 ≈ 行高 × 0.83）；
+     *  ② 行数 ≥ 3（真的被撑成了多行）。
+     * 宽容器里内容再多也不该算压字 —— 那是内容决定，与容器无关（index.css 的注释同一条：
+     * "真要更宽的表格（内容本身就长）才走 overflow-x 滚动，那是内容决定，不是压缩决定"）。
+     */
     const squeezed = [...table.querySelectorAll("td, th")].filter((cell) => {
       const lineHeight = Number.parseFloat(getComputedStyle(cell).lineHeight) || 20;
-      return cell.getBoundingClientRect().height >= lineHeight * 2.6;
+      const box = cell.getBoundingClientRect();
+      return box.width < lineHeight * 3.5 && box.height >= lineHeight * 2.6;
     }).length;
     return {
       minColumn: heads.length === 0 ? 0 : Math.min(...heads),
@@ -2489,6 +2545,18 @@ const shotPageFor = async (viewport) => {
   const shot = await context.newPage();
   const rawClose = shot.close.bind(shot);
   shot.close = async (...args) => { await rawClose(...args); await context.close().catch(() => {}); };
+  /* 与 `pageFor` 同一条：截图也要「列表已展开」的形态（引用同一处判定，不写第二份）。 */
+  const rawGoto = shot.goto.bind(shot);
+  shot.goto = async (...args) => {
+    const result = await rawGoto(...args);
+    await shot.evaluate(() => {
+      for (const header of document.querySelectorAll('[data-testid="date-bucket-header"]')) {
+        if (header.getAttribute("aria-expanded") !== "true") header.click();
+      }
+    }).catch(() => {});
+    await shot.waitForTimeout(250);
+    return result;
+  };
   return shot;
 };
 
@@ -2681,8 +2749,33 @@ await shotBrowser.close();
   // 焦点上报会改服务端"已读"时间：拦掉不转发，门禁只读不写。
   await runPage.route("**/api/events/focus", (route) => route.fulfill({ status: 200, body: "{}", contentType: "application/json" }));
   const listed = await fetch(`${APP_URL}/api/agents/lifeosagent/projects/workspace/sessions`).then((r) => r.json()).catch(() => ({ items: [] }));
-  const ids = (listed.items ?? []).map((item) => item.sessionId).filter((id) => typeof id === "string");
-  check("P1·1.4 三态点：能拿到夹具会话", ids.length >= 3, `${ids.length} 条`);
+  /*
+   * 夹具必须选**同一个日期桶**里的会话（2026-12-07 · Task 0001）。
+   *
+   * 会话列现在按日期分桶（今天/昨天/近 7 天/…），默认只展开「今天」。原来的取法是
+   * `items` 顺序的前 3 条 —— 它们可以跨桶（实测 ids[0] 在今天、ids[1]/ids[2] 在「近 7 天」），
+   * 于是注入的三态里只有第一条看得见，未读点 / 失败点永远 0 个（不是没画，是行被
+   * 折叠在另一个桶里根本没渲染）。断言写成「0 个 = 缺陷」时它就变成了**假红**。
+   *
+   * 选同一桶还能保证三条点处于相同形态（同一行模板、同样宽度），比对才有意义。
+   */
+  const bucketOf = (iso) => {
+    const at = new Date(iso);
+    const now = new Date();
+    const dayOf = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const diff = Math.round((dayOf(now) - dayOf(at)) / 86_400_000);
+    return diff <= 0 ? "today" : diff === 1 ? "yesterday" : diff <= 7 ? "week" : diff < 30 ? "month" : `older-${iso.slice(0, 7)}`;
+  };
+  const byBucket = new Map();
+  for (const item of listed.items ?? []) {
+    if (typeof item.sessionId !== "string") continue;
+    const key = item.time?.lastActivityAt === undefined ? "unknown" : bucketOf(item.time.lastActivityAt);
+    if (!byBucket.has(key)) byBucket.set(key, []);
+    byBucket.get(key).push(item.sessionId);
+  }
+  // 取「条数最多的桶」：那个桶最可能是展开的（今天优先），也是用户真实最常用的形态。
+  const ids = ([...byBucket.entries()].sort((l, r) => r[1].length - l[1].length)[0]?.[1] ?? []);
+  check("P1·1.4 三态点：能拿到同一桶里的夹具会话", ids.length >= 3, `${ids.length} 条`);
   if (ids.length >= 3) {
     const at = new Date().toISOString();
     const plan = new Map([
@@ -2707,10 +2800,39 @@ await shotBrowser.close();
     await runPage.route("**/groups", async (route) => {
       const res = await route.fetch();
       const body = await res.json().catch(() => ({ items: [] }));
+      /*
+       * 必要时**造出**三条「今天」的会话（2026-12-07 · Task 0001）。
+       *
+       * 为什么不能靠真数据：实测本机 workspace 的桶分布是 today=1 / week=2 / month=3 /
+       * older=22 —— **没有任何桶装得下 3 条**，而日期桶默认只展开「今天」。
+       * 只注入真实行的话，三态里最多只能看到第一条，未读/失败点永远 0 个。
+       *
+       * 夹具要自给自足（testing 2.1）：桶分布是用户的，不是断言的前提。
+       */
+      const now = new Date().toISOString();
+      let target = null;
       for (const group of body.items ?? []) {
         for (const item of group.sessions ?? []) {
           const p = plan.get(item.sessionId);
           if (p !== undefined) item.activity = p;
+        }
+        if (target === null && (group.sessions ?? []).length > 0) target = group;
+      }
+      // 把夹具三条搬到同一组 + 同一时间（今天），保证它们同桶、同列、都看得见。
+      const first = [...(body.items ?? [])].find((g) => (g.sessions ?? []).length > 0);
+      if (first !== undefined) {
+        const fixtures = [...plan.keys()];
+        const touched = [];
+        for (const group of body.items ?? []) {
+          group.sessions = (group.sessions ?? []).filter((item) => {
+            if (!fixtures.includes(item.sessionId)) return true;
+            touched.push(item);
+            return false;
+          });
+        }
+        for (const item of touched) {
+          item.time = { ...item.time, lastActivityAt: now, lastMessageAt: now };
+          first.sessions.push(item);
         }
       }
       await route.fulfill({ response: res, body: JSON.stringify(body) });

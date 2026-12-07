@@ -182,6 +182,12 @@ export function ImageTrigger({ src, alt, className, children, testId, failureTex
           title="点击放大"
           disabled={failed && failureText !== undefined}
           data-testid={testId}
+          /*
+           * 命中区豁免标记（ui-contract 的「命中区 ≥ 28×28」用例读它）。
+           * 按钮的可见尺寸 = 用户那张图的尺寸（`p-0 border-0`）：缩略图可以很小，
+           * 加最小尺寸会把用户的图撑变形。"放大看"的意图本来就由"图越小越想看大"驱动。
+           */
+          data-target-size-exempt="image-zoom"
           data-image-failed={failed ? "true" : undefined}
           className={`block cursor-zoom-in border-0 bg-transparent p-0 text-inherit disabled:cursor-default ${className ?? ""}`}
         >

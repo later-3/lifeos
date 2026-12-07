@@ -44,6 +44,12 @@ venv-mlx/
 
 # 任务参考克隆（外部仓库副本，集中放一处，随时可整目录删）
 # 注意：只忽略 tasks 下的 reference/ 与 evidence/ 的克隆；specs/reference/ 是规范正文，必须入库
+# 家目录根的 reference/（协议 §5.4「`reference/<repo>/`：Task 调研用的外部仓库克隆」）也必须忽略。
+# 2026-12-02 的「精确化」把 `reference/` 收窄成 `tasks/**/reference/`，漏掉了家目录根那一份 ——
+# 代价是 `~/.lifeos/reference/<clone>/` 变成 git 看得见的未跟踪目录（实测 6 个克隆整个出现在
+# `git status`），而写入守卫的第 ④ 条判据「git 完全看不见 = 忽略且未 tracked → 允许」随之失效：
+# 三个守卫用例（G3 / E3 / M1）在 2026-12-07 全红，写参考克隆的合法路径被拒。
+/reference/
 tasks/**/reference/
 evidence/refs/
 
