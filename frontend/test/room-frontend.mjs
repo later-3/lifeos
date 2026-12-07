@@ -186,17 +186,34 @@ async function main() {
   check("T1-10b 再点 → 展开（行回来，房间 A 可见）",
     (await page.locator('[data-bucket="today"] [data-testid^="room-"]').count()) === todayRoomCount);
 
-  /* T2 系统事实行（返工）：降级为居中小字条，不再是全宽灰行。
-     先点房间行进房间视图（T1 结束时在列表页）。 */
+  /* T2 系统（历史）事实行：完成行机制已删（对话即回执），历史数据保留不改写、照常渲染。
+     夹具里的 m-done 是"历史形态"样本。先点房间行进房间视图（T1 结束时在列表页）。 */
   await roomARow.click();
   await page.waitForSelector('[data-testid="room-system-line"]', { timeout: 30_000 });
   const sysline = page.locator('[data-testid="room-system-line"]').first();
-  check("T2-1 系统事实行（居中小字条）出现", (await sysline.count()) >= 1);
+  check("T2-1 历史系统行（居中小字条）照常渲染", (await sysline.count()) >= 1);
   const sysBox = await sysline.boundingBox();
   check("T2-2 字条有真实几何（高 ≥16）", sysBox !== null && sysBox.height >= 16, sysBox === null ? "无布局盒" : `h=${sysBox.height}`);
   check("T2-3 字条居中布局（justify-center）", await sysline.evaluate((node) => getComputedStyle(node).justifyContent) === "center");
   const sysText = await sysline.textContent();
-  check("T2-4 字条正文 = 写入侧文案", sysText?.includes("完成了 task 0001") === true, sysText ?? "");
+  check("T2-4 历史行正文 = 原写入文案（不改写）", sysText?.includes("完成了 task 0001") === true, sysText ?? "");
+
+  /* T2-x 双高亮互斥（2026-12-06 用户拍板）：点房间行 → 房间行亮、同 root 的会话行不亮 */
+  const roomRowSel = await roomARow.getAttribute("aria-current");
+  check("T2x-1 打开房间 → 房间行持有高亮（aria-current=true）", roomRowSel === "true", `aria-current=${roomRowSel}`);
+  const sessionRow = page.locator(`[data-testid="${fixtures.roomA.root.sessionId}"]`);
+  if ((await sessionRow.count()) >= 1) {
+    const sessionRowSel = await sessionRow.getAttribute("aria-current");
+    check("T2x-2 同 root 的会话行不进选中态（互斥）", sessionRowSel !== "true", `aria-current=${sessionRowSel}`);
+    // 互为参照：再点会话行（普通会话、非任何房间 root 时）→ 会话行亮、房间行不亮——
+    // 但此夹具的会话行就是房间 root（恒互斥），这里断言"点它仍由房间行持有"
+    await sessionRow.click();
+    await page.waitForTimeout(300);
+    check("T2x-3 点 root 会话行 → 高亮仍由房间行持有", (await roomARow.getAttribute("aria-current")) === "true"
+      && (await sessionRow.getAttribute("aria-current")) !== "true");
+  } else {
+    check("T2x-2 同 root 的会话行不进选中态（互斥）", false, "root 会话行不在列表（夹具缺前置）");
+  }
 
   /* T2b 成员条（Task 0002 · P3）：房间头部的成员清单（testing 2.15：先等被测对象，再断言几何） */
   await page.waitForSelector('[data-testid="room-members-bar"]', { timeout: 10_000 });

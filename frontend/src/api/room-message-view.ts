@@ -4,7 +4,7 @@
 // （气泡对齐、md 渲染、头像·名字·时间头部、过程折叠全套），本模块只做数据层转换：
 // RoomMessage → 发言（speech，进 MessageView）或系统事实行（system，居中小字条）。
 //
-// 判定（与旧 roomLineOf 的 kinds 一一对应，形状换掉）：
+// 判定（2026-12-06 返工：呈现复用 MessageView，旧 RoomTimelineLine/roomLineOf 已删，形状换掉）：
 // - authorKind "user" → speech role=user（渲染 align end，右侧气泡）；
 // - authorKind "agent" → speech role=assistant（渲染 align start，左侧卡片）；
 // - authorKind "system" → system（完成/回执/delegate 派发/汇合——发生过什么的事实）。

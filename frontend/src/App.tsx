@@ -67,7 +67,7 @@ import {
   AddProjectButton, GroupBody, GroupHeader, GroupsColumnHeader, PanelEmpty, PanelFooter, ParticipantToken,
   RoomRow, DateBucketHeader,
 } from "./views/groups-panel";
-import { groupedEntriesOf, sessionEntryOf, roomEntryOf, roomOfRootSession } from "./api/session-grouping";
+import { groupedEntriesOf, sessionEntryOf, roomEntryOf, roomOfRootSession, isRoomRootSession } from "./api/session-grouping";
 import { roomMessageViewOf, roomProcessOf, type RoomMessageView } from "./api/room-message-view";
 import { rowMeParticipantOf } from "./api/session-row-participants";
 import { runningAgentsOf } from "./api/run-facts";
@@ -5041,6 +5041,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                               }
                               const item = sessionById.get(entry.id);
                               if (item === undefined) return null;
+                              /*
+                               * selected 互斥（2026-12-06 用户拍板）：该会话若是某房间的 root，
+                               * 高亮由房间行持有（房间行 selected=root.sessionId===sessionId），
+                               * 普通会话行不进入选中态——不隐藏行（保留可观察性），只消双高亮。
+                               */
+                              const isRoomRoot = isRoomRootSession(groups.flatMap((group) => group.rooms ?? []), item.sessionId);
                           // 会话行的三态**只认 `item.activity`**（Task 0005）。
                           // 它同时被两处维护：列表请求（服务端 rowActivityOf 四态）+ SSE `row` 补丁
                           // （applyRowPatch 只重建这一行）。此前这里还叠了 runFacts 一套，
@@ -5059,7 +5065,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                             : formatElapsed(Math.max(0, Date.now() - Date.parse(runningSince)), elapsedTick);
                           return (
                             <SessionRow key={item.sessionId} testId={item.sessionId}
-                              selected={item.sessionId === sessionId}
+                              selected={item.sessionId === sessionId && !isRoomRoot}
                               title={titleOf(item)} titleFallback={isIdFallback(item)}
                               onSelect={() => agent !== undefined && void openSession(agent, item.sessionId)}
                               onHistory={() => openHistory(item.sessionId, titleOf(item))}

@@ -131,33 +131,29 @@ function sceneLines(userId, coderId, reviewerId, rootSessionId) {
     { type: "toolCall", name: toolName, arguments: toolArgs, result: "已读取，共 42 行，成员条数据源确认无误。", durationMs: 1200 },
     { type: "text", text: final },
   ]);
+  /*
+   * 场景行（2026-12-06 用户拍板「对话即回执」后重排）：完成行/回执行/delegate 行等
+   * system 行不再产生（room-timeline 机制已删）——派了什么、回了什么都在对话消息里。
+   * 历史数据（房间目录下已有的 system 行）保留不改写，前端仍渲染。
+   */
   const rows = [
-    [2, "user", userId, "大家看一下这个房间的演示数据，我按七类场景铺的，看完在房间里说结论就行"],
+    [2, "user", userId, "大家看一下这个房间的演示数据，我按对话场景铺的：派活、干活的中间过程、回复结论，全在对话流里"],
     [4, "agent", coderId, "收到。root 落盘那个缺陷我已经修了：建房时会写一条初始化公告（就是这条会话的第一行），重启不再丢。", {
       blocks: coderProcess("read", { path: "src/room.ts" }, "先看一眼建房链路里 root session 的落盘时机", "收到。root 落盘那个缺陷我已经修了：建房时会写一条初始化公告（就是这条会话的第一行），重启不再丢。"),
     }],
-    [5, "system", coderId, "[Coder 完成了 task 0001：建房后 root session 落盘，重启后房间仍可打开]"],
     [8, "user", userId, "@Reviewer 时间线三类的样式麻烦把把关，特别是发言者头像的灰度", { mention: { agentId: reviewerId, sessionId: `seed-${reviewerId}`, via: "new" } }],
     [10, "agent", reviewerId, "看过了。系统行降级为居中小字条、发言行复用气泡与卡片，形状区分够清楚；我补了两条深色模式下的对比建议。", {
       blocks: [
-        { type: "thinking", text: "对照 frontend 2.30 的方向条款逐行看三类呈现" },
+        { type: "thinking", text: "对照三类行的呈现逐条看" },
         { type: "toolCall", name: "grep", arguments: { pattern: "bg-hover", path: "frontend/src/views" }, result: "8 处命中，全部走 token。", durationMs: 300 },
         { type: "toolCall", name: "read", arguments: { path: "frontend/src/views/Message.tsx" }, result: "复用点确认：气泡、md、过程折叠都在。", durationMs: 800 },
         { type: "text", text: "看过了。系统行降级为居中小字条、发言行复用气泡与卡片，形状区分够清楚；我补了两条深色模式下的对比建议。" },
       ],
     }],
-    [12, "system", reviewerId, "[Reviewer 完成了 task 0002：时间线三类视觉可分，未新增色相]"],
-    [15, "system", coderId, "[Coder 的回执：缺陷修复已提交，测试 4/4 绿，重启复验通过]"],
-    [18, "system", userId, "[Frontend Developer 发起了 delegate：2 个子任务 → Coder、Reviewer]"],
-    [21, "system", coderId, "[Coder 完成了 delegate 子任务 1：成员条组件与运行状态接入]"],
-    [23, "system", reviewerId, "[Reviewer 完成了 delegate 子任务 2：发言者标注的对比度核对]"],
-    [25, "system", userId, "[delegate 汇合：2/2 完成，0 失败]"],
-    [28, "user", userId, "成员展示这条主因解决了，接下来我截图给大家看"],
-    [31, "user", userId, "补充：@Coder 把派发行的文案也统一成方括号事实行，跟完成行一族", { mention: { agentId: coderId, sessionId: `seed-${coderId}`, via: "reuse" } }],
-    [33, "agent", coderId, "统一了：派发/汇合都是居中小字条，视觉与完成行同族。", {
-      blocks: coderProcess("read", { path: "frontend/src/views/room-system-line.tsx" }, "确认系统行的呈现形状", "统一了：派发/汇合都是居中小字条，视觉与完成行同族。"),
-    }],
-    [35, "system", coderId, "[Coder 完成了 task 0004：派发行文案统一为方括号事实行]"],
+    [15, "agent", coderId, "回执：缺陷修复已提交，测试 4/4 绿，重启复验通过。reviewer 说的深色对比建议我记下了，一起在下一批改。"],
+    [18, "user", userId, "成员展示这条主因解决了，接下来我截图给大家看"],
+    [21, "user", userId, "补充：@Coder 系统行的通用渲染能力留着，以后有真正的系统事件再用", { mention: { agentId: coderId, sessionId: `seed-${coderId}`, via: "reuse" } }],
+    [24, "agent", coderId, "好：能力保留，当前无生产者；历史数据里的系统行照常显示，不会丢。"],
   ];
   return rows.map(([offset, authorKind, authorId, body, extra], index) => ({
     id: `seed-${String(index + 1).padStart(2, "0")}`,
