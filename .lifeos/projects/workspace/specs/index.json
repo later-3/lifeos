@@ -1,6 +1,13 @@
 {
   "schemaVersion": 1,
   "specs": [
-    { "id": "agent-collaboration", "path": "agent-collaboration/agent-collaboration.md" }
+    {
+      "id": "agent-collaboration",
+      "path": "agent-collaboration/agent-collaboration.md"
+    },
+    {
+      "id": "agent-universal",
+      "path": "agent-universal/agent-universal.md"
+    }
   ]
 }

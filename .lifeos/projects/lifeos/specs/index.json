@@ -53,6 +53,10 @@
     {
       "id": "review",
       "path": "review/review.md"
+    },
+    {
+      "id": "code-testing-e2e",
+      "path": "code/testing/e2e-runbook.md"
     }
   ]
 }
