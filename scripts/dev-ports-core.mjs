@@ -9,7 +9,9 @@
 // 协议 §3.7：Task ID **只在 Agent × Project 内唯一**。原来用裸编号当键（`instances["0003"]`），
 // 于是两个 Agent 的同号 Task 会撞同一组端口 —— 这不是理论问题：同一台机器上 coder 的 0003 与
 // frontend-developer 的 0003 都是 2026-11 里真实存在的 Task。
-// 新键与协议 §3.7 的**分支名**同构（`dev/<agent>/<project>/<NNNN>`），一眼能对上。
+// 新键与协议 §3.7 的**分支名**同构（`dev/<agent>/<project>/[<feature>/]<NNNN>`）；
+// Task 0031 起分支名多一段 feature，本键**不带** feature —— 端口是按 Task 实例分配的，
+// 一条 Task 只有一个编号，带 feature 会让同一 Task 出现两个键。
 import { createServer } from "node:net";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -85,7 +87,14 @@ export function parseTaskKey(key) {
  * 反推不出来就返回 undefined —— 迁移时**丢弃**这条登记（登记表只是"这张纸"，权威是活进程）。
  */
 export function parseTaskRef(worktree) {
-  const withFeature = /\/agents\/([^/]+)\/projects\/([^/]+)\/feature\/[^/]+\/tasks\/(\d{4})-/.exec(worktree ?? "");
+  /*
+   * 目录名是 features（复数，协议 §6.5 / src/feature.ts 的公式）；
+   * 修前这里写的是 /feature/（单数）→ parseTaskRef(真实路径) 恒为 null
+   * （reviewer P2-5，既有缺陷：dev-port claim --worktree 真实路径 反推不出来，
+   *  只能退回必须给全 agent/project/task 三个参数）。
+   * 单数也留着：存量登记表里可能保存过那个形状的路径，读侧不猜、两种都认。
+   */
+  const withFeature = /\/agents\/([^/]+)\/projects\/([^/]+)\/features?\/[^/]+\/tasks\/(\d{4})-/.exec(worktree ?? "");
   const match = withFeature ?? /\/agents\/([^/]+)\/projects\/([^/]+)\/tasks\/(\d{4})-/.exec(worktree ?? "");
   if (match === null) return undefined;
   return { agentId: match[1], projectId: match[2], taskId: match[3] };

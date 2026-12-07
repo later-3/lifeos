@@ -132,8 +132,8 @@
 
 | 工作区 | 位置 | 分支 |
 |---|---|---|
-| 项目仓 | `<taskDir>/repo/` | `dev/<agent>/<project>/<NNNN>`（历史 Task 为 `evidence/worktree/`） |
-| 家目录仓 | `<taskDir>/home/` | `task/<agent>/<project>/<NNNN>` |
+| 项目仓 | `<taskDir>/repo/` | `dev/<agent>/<project>/<feature>/<NNNN>`（历史 Task 为 `evidence/worktree/`） |
+| 家目录仓 | `<taskDir>/home/` | `task/<agent>/<project>/<feature>/<NNNN>` |
 
 > 分支名带 agent 与 project 是协议 §3.7 的要求（Task ID 只在 Agent × Project 内唯一）；
 > 本文 2026-11-10 版写的是 `dev/<NNNN>-<slug>`，与实现不符，本次对账更正。
