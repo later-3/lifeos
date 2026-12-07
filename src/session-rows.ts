@@ -24,13 +24,29 @@ import { sessionViewsOf } from "./session-views.ts";
 import { pendingSessions } from "./agent-host.ts";
 import { PEER_ENTRY } from "./peer.ts";
 import { displayTitleOf, rowActivityOf, type RowActivity } from "./row-activity.ts";
+import { DEFAULT_FEATURE_ID } from "./feature.ts";
+import { ACTIVE_SCOPE_ENTRY } from "./session-scope.ts";
+import { TURN_ORIGIN_ENTRY, parseOrigin, type StoredOrigin, type TurnOrigin } from "./turn-origin.ts";
 
 export type { RowActivity, RowPhase } from "./row-activity.ts";
 
 export type RowAvatar = { kind?: string; file?: string; revision?: number };
 export type RowTitle = { raw: string; display: string };
 export type RowProject = { id: string; name: string; icon?: string };
-export type RowTask = { id: string; title: string; status: string; type: string };
+export type RowTask = {
+  id: string;
+  title: string;
+  status: string;
+  type: string;
+  /**
+   * 这个 Task 属于哪个 feature（协议 §3.7 四元组）。
+   *
+   * 来源：会话自己的 `lifeos_active_scope` 优先（那是"这条会话在做什么"的事实），
+   * 没有就退回 Task 目录所属的 feature（`TaskSummary.featureId`），再没有就是 `f-default`。
+   * 前端用它显示 feature 名（Task 0061 · F6），不显示 `f-default`。
+   */
+  featureId: string;
+};
 export type RowPeer = { kind: "agent"; id: string; name: string; avatar?: RowAvatar };
 export type RowCounts = { user: number; assistant: number; toolResult: number; system: number; total: number };
 
@@ -51,6 +67,15 @@ export type SessionRow = {
   project: RowProject;
   task: RowTask | null;
   peer: RowPeer | null;
+  /**
+   * 父会话（Task 0005 · P1-2）：这条会话是"被派活开出来的"时，指向派活方的会话。
+   *
+   * 判据见 `scanSessionFile()` 的注释：取**第 1 轮的 origin**，且必须 agent 发起、
+   * 不是回执、带非空 `initiatorSessionId`。用户自己开的会话永远是 undefined。
+   * 缺省（而不是 null）= 没有父，与 `task: null` 的"显式缺失"语义不同 ——
+   * 前端 `treeOf()` 只需要"有没父"，没有“父不存在”这回事。
+   */
+  parentSessionId?: string;
   counts: RowCounts;
   time: RowTime;
   activity: RowActivity;
@@ -60,7 +85,7 @@ export type SessionRow = {
 type RawEntry = {
   type?: string; id?: string; name?: string; timestamp?: string; customType?: string;
   message?: { role?: string; content?: unknown; stopReason?: string; errorMessage?: string };
-  data?: { taskId?: unknown; peerAgentId?: unknown };
+  data?: { taskId?: unknown; peerAgentId?: unknown; featureId?: unknown; projectId?: unknown; kind?: unknown; receipt?: unknown; initiatorSessionId?: unknown };
 };
 
 export type ScannedSession = {
@@ -72,6 +97,10 @@ export type ScannedSession = {
   lastMessageAt?: string;
   fileModifiedAt: string;
   activeTaskId?: string;
+  /** 会话自己的 feature 指针（来自 `lifeos_active_scope`；老会话没有）。 */
+  activeFeatureId?: string;
+  /** 父会话 id（判据见 `scanSessionFile()`）；用户自己开的会话没有。 */
+  parentSessionId?: string;
   peerAgentId?: string;
   failure?: { kind: FailureKind; detail: string; at?: string };
   /**
@@ -145,7 +174,19 @@ async function scanSessionFile(path: string): Promise<ScannedSession | undefined
   let sessionId = "";
   let displayName = "";
   let firstUserText = "";
-  let activeTaskId: string | undefined;
+  /*
+   * 新旧两种作用域指针（Task 0005 · P1-1）。
+   *
+   * 旧：`lifeos_active_task`（只有 taskId，2026-11 之前的会话）。
+   * 新：`lifeos_active_scope`（projectId + featureId + taskId，一条原子写；协议 §7）。
+   *
+   * **新指针优先**：两者同时在时以新为准（旧的那条是兼容残留）。只读旧指针的后果
+   * 实测过：会话文件里写着 `f-5x5c34tk4m3g / 0004`，列表行的 `task` 却是 `null`
+   * —— 因为新会话根本不写旧那种条目了。
+   */
+  let legacyTaskId: string | undefined;
+  let scopeTaskId: string | undefined;
+  let scopeFeatureId: string | undefined;
   let peerAgentId: string | undefined;
   let createdAt: string | undefined;
   let firstMessageAt: string | undefined;
@@ -155,6 +196,27 @@ async function scanSessionFile(path: string): Promise<ScannedSession | undefined
   const userDayAt = new Map<string, string>();
   // 失败态：只有"最后一条 assistant 以 error 结束"才算（历史失败不盖当前状态）。
   let failing: { kind: FailureKind; detail: string; at?: string } | undefined;
+  /*
+   * 父会话判定（Task 0005 · P1-2）：只取**第 1 轮的 origin**。
+   *
+   * ## 为什么必须是第 1 轮（实测：309 个真实会话）
+   *
+   * 取"最后一条非回执 origin"会造出 **2 个真环**：一条会话第 1 轮是用户发起的，
+   * 后来被 9 个 Agent 派过活 —— 最后一条 origin 是某个子会话的派活，于是父 = 子，
+   * 而子会话的父又是它 → 环。取第 1 轮 → **0 环**。
+   *
+   * ## 为什么第 1 轮是 user 就不能挂父
+   *
+   * 用户自己开的会话不是"被派活开出来的"。给它挂一个后面才出现的派活方，
+   * 会让这条会话在树里跑到别人下面去 —— 而它本来就是树根。
+   *
+   * ## 为什么要排除 `receipt: true`
+   *
+   * 回执那一轮的发起方是"派活给我的人"，但**那一轮是路过**（Task 0057）；
+   * 会话本身不是它开出来的。
+   */
+  let firstTurnOrigin: TurnOrigin | undefined;
+  let sawFirstUserMessage = false;
 
   for (const line of lines) {
     let entry: RawEntry;
@@ -170,13 +232,29 @@ async function scanSessionFile(path: string): Promise<ScannedSession | undefined
       continue;
     }
     if (entry.type === "custom") {
-      if (entry.customType === "lifeos_active_task" && typeof entry.data?.taskId === "string") activeTaskId = entry.data.taskId;
+      if (entry.customType === "lifeos_active_task" && typeof entry.data?.taskId === "string") legacyTaskId = entry.data.taskId;
+      if (entry.customType === ACTIVE_SCOPE_ENTRY) {
+        // 读侧只取出这三个字段能对上的部分；形状不对不猜（与 `parseOrigin` 同一纪律）。
+        const taskId = typeof entry.data?.taskId === "string" ? entry.data.taskId.trim() : "";
+        const featureId = typeof entry.data?.featureId === "string" ? entry.data.featureId.trim() : "";
+        if (taskId !== "") scopeTaskId = taskId;
+        if (featureId !== "") scopeFeatureId = featureId;
+      }
+      /*
+       * 父会话：只记**首条 user 消息之前**的那条 origin（= 第 1 轮的发起方）。
+       * 已经见过 user 消息就不再覆盖 —— 那是后来的第 N 轮，与"这条会话是谁开的"无关。
+       */
+      if (entry.customType === TURN_ORIGIN_ENTRY && !sawFirstUserMessage) {
+        const parsed = parseOrigin(entry.data as StoredOrigin | undefined);
+        if (parsed !== undefined) firstTurnOrigin = parsed;
+      }
       if (entry.customType === PEER_ENTRY && typeof entry.data?.peerAgentId === "string") peerAgentId = entry.data.peerAgentId;
       continue;
     }
     if (entry.type !== "message") continue;
 
     const role = entry.message?.role;
+    if (role === "user") sawFirstUserMessage = true;
     if (role === "user") counts.user += 1;
     else if (role === "assistant") counts.assistant += 1;
     else if (role === "toolResult") counts.toolResult += 1;
@@ -209,6 +287,24 @@ async function scanSessionFile(path: string): Promise<ScannedSession | undefined
     }
   }
   if (sessionId === "") return undefined;
+  /*
+   * 两个指针的合并（P1-1）：新 `active_scope` 优先，旧 `active_task` 作兼容回落。
+   *
+   * 只在最后合并、不在循环里"谁后写谁赢"：两者是**不同代际**的同一个事实，
+   * 按行号先后排序会把"新会话里恰好残留一条旧条目"判错。代际优先才是对的。
+   */
+  const activeTaskId = scopeTaskId ?? legacyTaskId;
+  // featureId：新 scope 里有就用它；老会话没有 → 不给（行对象上落到 Task 自己的 feature，再没有就是 f-default）。
+  const activeFeatureId = scopeFeatureId;
+  /*
+   * 父会话（P1-2）：只看第 1 轮 origin，且必须 agent 发起・非回执・带非空 initiatorSessionId。
+   * `parseOrigin` 已经把空串的 initiatorSessionId 滤掉了，这里只再挡 kind 与 receipt。
+   */
+  const parentSessionId = firstTurnOrigin?.kind === "agent"
+    && firstTurnOrigin.receipt !== true
+    && firstTurnOrigin.initiatorSessionId !== undefined
+    ? firstTurnOrigin.initiatorSessionId
+    : undefined;
   const scanned: ScannedSession = {
     sessionId,
     rawTitle: displayName !== "" ? displayName : firstUserText,
@@ -219,6 +315,8 @@ async function scanSessionFile(path: string): Promise<ScannedSession | undefined
     fileModifiedAt: (info?.mtime ?? new Date(0)).toISOString(),
     userDays: [...userDayAt.entries()].map(([date, at]) => ({ date, at })).sort((a, b) => (a.date < b.date ? -1 : 1)),
     ...(activeTaskId !== undefined ? { activeTaskId } : {}),
+    ...(activeFeatureId !== undefined ? { activeFeatureId } : {}),
+    ...(parentSessionId !== undefined ? { parentSessionId } : {}),
     ...(peerAgentId !== undefined ? { peerAgentId } : {}),
     ...(failing !== undefined ? { failure: failing } : {}),
   };
@@ -231,7 +329,8 @@ async function scanSessionFile(path: string): Promise<ScannedSession | undefined
 async function taskIndexOf(agentId: string, projectId: string): Promise<Map<string, RowTask>> {
   const tasks = await listTasks({ agentId, projectId }).catch(() => []);
   const map = new Map<string, RowTask>();
-  for (const task of tasks) map.set(task.id, { id: task.id, title: task.title, status: task.status, type: task.type });
+  // `featureId` 从这里带上去（`TaskSummary` 早就有，只是行对象没暴露）—— Task 0061 · F6 要用。
+  for (const task of tasks) map.set(task.id, { id: task.id, title: task.title, status: task.status, type: task.type, featureId: task.featureId });
   return map;
 }
 
@@ -345,12 +444,23 @@ export async function sessionRowsOf(agentId: string, projectId: string, options:
   for (const item of scanned) {
     const runningEntry = running.get(item.sessionId);
     const unreadItem = unread.get(`${agentId}\u0000${item.sessionId}`);
+    const taskEntry = item.activeTaskId !== undefined ? tasks.get(item.activeTaskId) ?? null : null;
     rows.push({
       sessionId: item.sessionId,
       title: { raw: item.rawTitle, display: displayTitleOf(item.rawTitle) },
       project,
-      task: item.activeTaskId !== undefined ? tasks.get(item.activeTaskId) ?? null : null,
+      /*
+       * featureId 的来源优先级（协议 §7 读侧规则）：
+       *   1. 会话自己的 `lifeos_active_scope.featureId` —— "这条会话在做什么需求"的直接事实；
+       *   2. 退回 Task 目录所属的 feature（`TaskSummary.featureId`，目录即归属）；
+       *   3. `f-default` = 没有需求归属。
+       * 第 1 条与第 2 条在正常数据上相同；不同时以会话自己的指针为准（它才是"当前在做什么"）。
+       */
+      task: taskEntry !== null
+        ? { ...taskEntry, featureId: item.activeFeatureId ?? taskEntry.featureId ?? DEFAULT_FEATURE_ID }
+        : null,
       peer: item.peerAgentId !== undefined ? await peerOf(item.peerAgentId, peerCache) : null,
+      ...(item.parentSessionId !== undefined ? { parentSessionId: item.parentSessionId } : {}),
       counts: item.counts,
       time: {
         createdAt: item.createdAt ?? item.fileModifiedAt,

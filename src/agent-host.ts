@@ -1775,7 +1775,7 @@ export async function setSessionTask(agentId: string, sessionId: string, taskId:
   const task = tasks.find((item) => item.id === taskId);
   if (task !== undefined) {
     rowPatches().pushNow(agentId, sessionId, projectId, {
-      task: { id: task.id, title: task.title, status: task.status, type: task.type },
+      task: { id: task.id, title: task.title, status: task.status, type: task.type, featureId: task.featureId },
     });
   }
   return { ok: true, taskId };

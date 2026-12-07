@@ -111,7 +111,7 @@ test("T17 标题与 Task 补丁立即发，不参与运行态节流", () => {
   h.publisher.pushRunning("agent", "s1", "workspace", { since: "T0", phase: "text" });
   h.advance(10);
   h.publisher.pushNow("agent", "s1", "workspace", { title: { raw: "新名字", display: "新名字" } });
-  h.publisher.pushNow("agent", "s1", "workspace", { task: { id: "0007", title: "改造", status: "进行中", type: "development" } });
+  h.publisher.pushNow("agent", "s1", "workspace", { task: { id: "0007", title: "改造", status: "进行中", type: "development", featureId: "f-default" } });
   assert.equal(h.sent.length, 3, "两个 pushNow 都立即发出");
   assert.deepEqual(h.sent[1].patch.title, { raw: "新名字", display: "新名字" });
   assert.equal(h.sent[2].patch.task.id, "0007");
