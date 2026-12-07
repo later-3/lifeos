@@ -41,6 +41,7 @@
 // 与 `specs/review/review.md` §4 交互交付四问一致 —— 用户看到"被拒了"之后要能立刻行动。
 // HTTP 版还有第三条"带 behavior 进队列"，本模块没有队列，所以只给两条。
 import { getSession, nameSessionFromFirstMessage, reserveTurn, runTurn } from "./agent-host.ts";
+import type { ImageAttachment } from "./image-input.ts";
 import { log } from "./logging.ts";
 import type { TurnOrigin } from "./turn-origin.ts";
 
@@ -51,6 +52,13 @@ export type DispatchInput = {
   text: string;
   /** 这一轮由谁发起。缺省 = 用户（`runTurn` 的既有默认，不在这里另造一个默认值）。 */
   origin?: TurnOrigin;
+  /**
+   * 随这一轮发出的图片（HTTP 的 `POST …/messages` 有这条通道）。
+   *
+   * 为什么放在这里而不是让每个调用方自己传：调用方一旦要"先占位再跑"，就必须把
+   * `runTurn` 的全部载荷交给同一个地方 —— 漏一个字段就是"排队/直发两条路行为不同"。
+   */
+  images?: ImageAttachment[];
   /**
    * 只在调用方**刚建出**这条会话时为 true：同步命名，让 202 返回时标题已经生效（backend 2.16）。
    *
@@ -100,6 +108,7 @@ export async function dispatchToSession(input: DispatchInput): Promise<DispatchR
   const turn = runTurn(agentId, sessionId, text, {
     reserved: slot,
     ...(input.origin !== undefined ? { origin: input.origin } : {}),
+    ...(input.images !== undefined && input.images.length > 0 ? { images: input.images } : {}),
   });
   void turn.then((result) => {
     if (result.ok) return;

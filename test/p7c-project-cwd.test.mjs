@@ -318,8 +318,11 @@ test("T-M30【P2-A】消费方必须按 reason 分级：`not_found` 记 error，
    * 活性：把任一处改回无条件 `log.error` → 本条红。
    */
   const { readFile } = await import("node:fs/promises");
-  // 消费方两处：HTTP 的 messages 路由与从 room 抽出的投递模块（Task 0005 · A-1）。
-  const consumers = ["src/session-dispatch.ts", "src/server.ts"];
+  /*
+   * 消费方现在**只有一处**：HTTP 的 messages 路由已改为调 `dispatchToSession`（Task 0005 · 接线），
+   * 自己那段 reserveTurn/runTurn/失败分级被删掉了 —— 这正是 api 2.7 要的结果（第二份实现消失）。
+   */
+  const consumers = ["src/session-dispatch.ts"];
   for (const file of consumers) {
     const text = await readFile(new URL(`../${file}`, import.meta.url), "utf8");
     assert.match(text, /result\.reason === "not_found" \? "error" as const : "warn" as const/,
@@ -332,7 +335,7 @@ test("T-M30【P2-A】消费方必须按 reason 分级：`not_found` 记 error，
    * 判据写成"逐行看它是不是注释"而不是"整个文件里有没有这个词"：
    * 后者会因为"注释里回顾这段历史"而误红（我第一版就是这么写的，当场被自己的用例抓住）。
    */
-  for (const file of ["src/agent-tools.ts", "src/session-dispatch.ts", "src/server.ts", "src/agent-host.ts"]) {
+  for (const file of ["src/agent-tools.ts", "src/session-dispatch.ts", "src/agent-host.ts"]) {
     const text = await readFile(new URL(`../${file}`, import.meta.url), "utf8");
     for (const line of text.split("\n")) {
       if (!line.includes("理论上不可达")) continue;

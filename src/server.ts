@@ -21,7 +21,7 @@ import { resolveTaskDir } from "./tasks.ts";
 import {
   abortRetryOf, abortSession, annotationsOf, appendAnnotation, consumeAnnotations, toStoredAnnotation,
   applyAgentDefaultModel, broadcast, compactSession, createSession, deleteSession, getSession, displayMessagesOf, sessionImageBytesOf, pendingSessions,
-  applyAgentDefaultThinking, cwdForSession, nameSessionFromFirstMessage, pruneSessionViewsOnce, reserveTurn, resumeQueue, sendQueuedItemNow, sessionExists, sessionIntegrity, turnLastOf, queueSessionInput, readSessionEntries, renameSession, runTurn, sessionCwd, sessionMeta, payloadMetaOf,
+  applyAgentDefaultThinking, cwdForSession, pruneSessionViewsOnce, resumeQueue, sendQueuedItemNow, sessionExists, sessionIntegrity, turnLastOf, queueSessionInput, readSessionEntries, renameSession, sessionCwd, sessionMeta, payloadMetaOf,
   setSessionModel, setSessionThinking, globalSnapshot, THINKING_LEVELS, markSessionViewed, projectIdOfSession,
 } from "./agent-host.ts";
 import { browse, listTree, readContent, readRoots, registerRoot } from "./fs.ts";
@@ -146,6 +146,7 @@ async function readModelsProviders(): Promise<Record<string, string[]>> {
 const agentConfigPath = (id: string) => join(agentsRoot(), id, "projects", "workspace", "config.json");
 
 import { problem } from "./problem.ts";
+import { dispatchToSession } from "./session-dispatch.ts";
 import { clearQueued, moveQueued, readQueue, removeQueued, updateQueued } from "./session-queue.ts";
 import { markNoticesRead, readNotices, unreadCountOf } from "./notices.ts";
 import { isSafeSegment } from "./safe-segment.ts";
@@ -886,26 +887,35 @@ app.use(async (c, next) => {
       }
       return c.json({ queued: true }, 202);
     }
-    // 新回合：先**同步占位**拿到判决（202 / 409），再后台跑整轮。
-    const slot = reserveTurn(agent.id, sessionId);
-    if (slot === undefined) {
-      const error = problem("session_running",
-        "这一轮还没结束，新消息没有发出：等它跑完再发 / 带 behavior 发送（进队列，本轮结束后自动发）/ 打断后重发", 409);
+    /*
+     * 新回合：**投递链只有一处实现**（`dispatchToSession`，Task 0005 · A-1）。
+     *
+     * 这里原来自己写了一遍「reserveTurn → 409 → 命名 → runTurn → 失败分级日志」——
+     * 与 `session-dispatch.ts` 逐行同义，属于 api 2.7 的第二份实现（C201 同型）。
+     * 收口之后，本路由只负责 HTTP 特有的三件事：`behavior` 进队列、图片校验/能力门控、错误码映射。
+     *
+     * 409 的文案仍用 route 这一版：它比 dispatch 多一条出口（`behavior` 进队列是 HTTP 才有的能力），
+     * 直接搬 dispatch 的通用文案会把用户唯一能立刻用的那条路说没了。
+     */
+    const dispatched = await dispatchToSession({
+      agentId: agent.id,
+      sessionId,
+      text: body.text,
+      origin: turnOrigin,
+      images: images.images,
+      nameFromFirstMessage: true,
+    });
+    if (!dispatched.ok) {
+      if (dispatched.code === "session_running") {
+        const error = problem("session_running",
+          "这一轮还没结束，新消息没有发出：等它跑完再发 / 带 behavior 发送（进队列，本轮结束后自动发）/ 打断后重发", 409);
+        return c.json(error.body, error.status);
+      }
+      const error = problem("session_not_found", "找不到这个会话", 404);
       return c.json(error.body, error.status);
     }
-    nameSessionFromFirstMessage(agent.id, sessionId, body.text);
-    const turn = runTurn(agent.id, sessionId, body.text, { images: images.images, reserved: slot, origin: turnOrigin });
-    void turn.then((result) => {
-      if (result.ok) return;
-      slot.release();
-      const level = result.reason === "not_found" ? "error" as const : "warn" as const;
-      void log[level]("http", "messages", `占位成功但 runTurn 回报 ${result.reason}`, { sessionId, agentId: agent.id });
-    }).catch((error: unknown) => {
-      void log.error("http", "messages", "runTurn 抛出未捕获错误", {
-        sessionId, agentId: agent.id, details: { message: error instanceof Error ? error.message : String(error) },
-      });
-    });
-    return c.json({ accepted: true, images: images.images.length, turnId: slot.turnId }, 202);
+    // 202 立刻带回 turnId：调用方（前端/工具/排查工具）要用它认领这一轮（Task 0014 · L4）。
+    return c.json({ accepted: true, images: images.images.length, turnId: dispatched.turnId }, 202);
   });
 
   // ── 通知中心（E2）：通知要有历史（用户 2026-11-30：「现在是通知了一会儿就消失了，没法查看历史的」）──
