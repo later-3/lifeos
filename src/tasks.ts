@@ -446,7 +446,7 @@ export async function createTask(ctx: TaskContext, input: {
    * `fatal: a branch named 'task/…/0001' already exists`；非 git 家目录则更糟——不报错，
    * 两条写进同一目录（`task.md` 用 `flag:"wx"` 不覆盖，后建的那条**没有文档**）。
    */
-  return await (async () => {
+  return await withNumberLock(`${ctx.agentId}\u0000${ctx.projectId}\u0000${featureId}`, async () => {
     const number = await nextTaskNumber(ctx, featureId);
     const id = String(number).padStart(4, "0");
     const dirName = `${id}-${sanitizeSegment(title)}`;
@@ -525,7 +525,7 @@ export async function createTask(ctx: TaskContext, input: {
     // 工作区没建出来 / 提交身份没写进去的原因一并交上去：都是**不报错但会默默变坏**的情况，
     // 静默跳过会让 Agent 以为自己在工作区里提交、实际落成用户的全局身份（协议 §3.7 提交与署名）。
     return { task, ...(skipped.length === 0 ? {} : { skipped }) };
-  })();
+  });
 }
 
 // 同一项目并发取默认 Task 时只造一个（进程内串行；跨进程不是本版目标）。

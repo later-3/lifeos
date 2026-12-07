@@ -2,8 +2,12 @@
 //
 // | 工作区 | 位置 | 分支 | 内容 |
 // |---|---|---|---|
-// | 项目仓 | `<taskDir>/repo/` | `dev/<NNNN>-<slug>` | 被开发项目的完整检出（不裁剪） |
-// | 家目录仓 | `<taskDir>/home/` | `task/<NNNN>-<slug>` | `~/.lifeos` 的检出，按 Agent 可见范围裁剪 |
+// | 项目仓 | `<taskDir>/repo/` | `dev/<agent>/<project>/<feature>/<NNNN>` | 被开发项目的完整检出（不裁剪） |
+// | 家目录仓 | `<taskDir>/home/` | `task/<agent>/<project>/<feature>/<NNNN>` | `~/.lifeos` 的检出，按 Agent 可见范围裁剪 |
+//
+// 分支名带 feature（2026-12-07 · Task 0031 · P1-2）：Task 编号在 feature 内连续，
+// 两个 feature 下各有一条 0001 是合法形态 —— 不带 feature 就撞分支。旧位置（`tasks/<NNNN>/`）
+// 反推不到 feature，那一段就不出现（与存量分支名一致）。
 //
 // 三条硬约束（都在实测里踩过或验过）：
 // 1. `git worktree add` 只从 **commit** 检出——基线脏不影响，但未提交的东西进不去。
@@ -267,9 +271,19 @@ export async function createHomeWorktree(input: {
   const home = resolveHome();
   if (!await isGitRepo(home)) return { skipped: "家目录不是 git 仓（没有 init 过），跳过家目录工作区" };
   const path = join(input.taskDir, HOME_DIR);
-  // 分支名带 agent × project：Task ID 只在 Agent × Project 内唯一（协议 §3.7），
-  // 裸 `task/0004` 会让两个 Agent 的 0004 撞在同一个分支上。
-  const branch = `task/${input.agentId}/${input.projectId}/${input.taskId}`;
+  /*
+   * 分支名带 agent × project × **feature**（reviewer P1-2）。
+   *
+   * 为什么必须有 feature：Task 编号是**在 feature 内**连续的（协议 §6.5），
+   * 所以两个 feature 下各有一条 0001 是**合法且常见**的形态。分支名不带 feature 时，
+   * 第二条会直接抛 `branch 'task/…/0001' already exists`（实测），而那是业务上合法的操作。
+   *
+   * `featureId` 从 Task 目录反推（`featureDirNameOf`）——与 `docRoot` 同一手来源，
+   * 不由调用方传第二个值（两个值不一致时不会报错，只会把分支建错地方）。
+   * 反推不到（旧位置 `tasks/<NNNN>/`）→ 不带这一段，与存量行为一致。
+   */
+  const featureId = featureDirNameOf(input.taskDir);
+  const branch = `task/${input.agentId}/${input.projectId}${featureId !== undefined ? `/${featureId}` : ""}/${input.taskId}`;
   const base = await baseRefOf(home);
   const archiving = await archiveIfDirty(home);
   await git(home, ["worktree", "add", "--no-checkout", path, "-b", branch, base]);
@@ -314,7 +328,9 @@ export async function createProjectWorktree(input: {
 }): Promise<WorktreeResult> {
   if (!await isGitRepo(input.projectPath)) return { skipped: "项目目录不是 git 仓，跳过项目工作区" };
   const path = join(input.taskDir, REPO_DIR);
-  const branch = `dev/${input.agentId}/${input.projectId}/${input.taskId}`;
+  // 分支名带 feature（同 home 那条同一个理由与同一个反推来源）。
+  const featureId = featureDirNameOf(input.taskDir);
+  const branch = `dev/${input.agentId}/${input.projectId}${featureId !== undefined ? `/${featureId}` : ""}/${input.taskId}`;
   const base = await baseRefOf(input.projectPath);
   await git(input.projectPath, ["worktree", "add", path, "-b", branch, base]);
   try {
