@@ -136,3 +136,25 @@ test("A-6 tasks[] 解析不复制：features.ts 不得再自己 Array.isArray(ra
   assert.ok(feature.includes("export function tasksOf"), "tasksOf 必须在 feature.ts 里（一处实现）");
   assert.ok(feature.includes("export function withTask"), "withTask 必须在 feature.ts 里");
 });
+
+test("A-7 withTask 不丢字段：addedAt 与 brief 都要原样带回（reviewer P2-①）", async () => {
+  // 现场：类型里声明了 addedAt?: string，但 withTask 的 map 与新条目都只搬 brief →
+  // 每追加一条 Task，**所有老条目的 addedAt 都静默消失**（生产数据 0 条只说明还没人依赖，不代表可以丢）。
+  const { tasksOf, withTask } = await import("../src/feature.ts");
+  const manifest = {
+    schemaVersion: 1, id: "f-x", title: "T", projectId: "workspace",
+    tasks: [
+      { agentId: "a", projectId: "workspace", taskId: "0001", brief: "老条目", addedAt: "2026-12-01T00:00:00.000Z" },
+    ],
+  };
+  const next = withTask(manifest, {
+    agentId: "a", projectId: "workspace", taskId: "0002", addedAt: "2026-12-07T00:00:00.000Z",
+  });
+  const tasks = tasksOf(next);
+  assert.equal(tasks.length, 2);
+  assert.equal(tasks[0].addedAt, "2026-12-01T00:00:00.000Z", "老条目的 addedAt 必须保留");
+  assert.equal(tasks[0].brief, "老条目", "老条目的 brief 也必须保留");
+  assert.equal(tasks[1].addedAt, "2026-12-07T00:00:00.000Z", "新条目自己的 addedAt 要写进去");
+  // 入参不被修改（纯函数）
+  assert.equal(manifest.tasks.length, 1, "withTask 不得改入参");
+});

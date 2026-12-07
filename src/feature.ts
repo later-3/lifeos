@@ -102,7 +102,7 @@ export type SharedFeatureManifest = {
   synthetic?: boolean;
   members?: string[];
   docs?: string[];
-  tasks?: Array<{ agentId: string; projectId: string; taskId: string; brief?: string }>;
+  tasks?: Array<{ agentId: string; projectId: string; taskId: string; brief?: string; addedAt?: string }>;
   createdBy?: string;
   createdAt?: string;
 };
@@ -164,7 +164,9 @@ export function withTask(
       agentId: item.agentId,
       projectId: item.projectId,
       taskId: item.taskId,
+      // 每个已知字段都要原样带回：漏一个就是"改一条、悄悄清掉另一条上的字段"（reviewer P2-①）
       ...(item.brief !== undefined ? { brief: item.brief } : {}),
+      ...(item.addedAt !== undefined ? { addedAt: item.addedAt } : {}),
     }));
   return {
     ...manifest,
@@ -173,6 +175,7 @@ export function withTask(
       projectId: entry.projectId,
       taskId: entry.taskId,
       ...(entry.brief !== undefined ? { brief: entry.brief } : {}),
+      ...(entry.addedAt !== undefined ? { addedAt: entry.addedAt } : {}),
     }],
   };
 }
