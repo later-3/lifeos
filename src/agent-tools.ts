@@ -111,7 +111,14 @@ async function dispatchPeerTurn(
   origin: TurnOrigin,
   logLabel: string,
 ): Promise<DispatchOutcome> {
+  /* 探测日志（0058 · 回合静默不启动的定位）：进入路径 */
+  void log.info("agent-tools", logLabel, "dispatchPeerTurn 进入", {
+    details: { agentId, sessionId, originKind: origin.kind, textLen: text.length },
+  });
   const snapshot = await peerSnapshot(agentId, sessionId);
+  void log.info("agent-tools", logLabel, "dispatchPeerTurn snapshot", {
+    details: { state: snapshot.state },
+  });
   if (snapshot.state === "missing") return { failed: "session_not_found" };
   if (snapshot.state === "running") {
     const verdict = await queueSessionInput(agentId, sessionId, text, origin);
