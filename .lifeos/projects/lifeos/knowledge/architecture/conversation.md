@@ -458,6 +458,27 @@ toast 是纯瞬时的（`design/toast.tsx` 2.6s / 8s 后从数组删），此前
 - 前端：头部铃铛 + 未读角标（14×14，有几何断言守着）+ 抽屉（相对时间 / 种类 / 正文 / 查看跳转）；
   toast 保留，两者并存：toast 说"刚刚发生了什么"，中心回答"之前发生过什么"。
 
+## 16c 跨 Agent 子树：边在父会话，行在各自 Agent（2026-12-08 · Task 0005）
+
+派活给另一个 Agent 时，子会话建在**对方名下**（子会话文件落在那个 Agent 的 projects 目录里），
+A 的列表天然看不到它。前端的会话树只认 `SessionRow.parentSessionId`，所以子会话要在 A 那边
+有一行 —— 那需要一条**可被授权的边**。
+
+- **边记在父会话里**：`lifeos_child_link {sessionId, agentId, projectId?, origin: tool|manual|backfill, toolCallId?, at?}`。
+  `origin=tool` 由 `lifeos_send` / `lifeos_delegate` 写；`manual` 由 `lifeos_session_attach` 写；
+  `backfill` 由启动迁移写。
+- **为什么不是“子会话声明父亲”**：子会话的第 1 轮 origin 只回答“它是怎么被开出来的”，
+  回答不了“父想看见哪些子”。放在父这一侧才是**授权**（否则任何会话都能把自己挂到别人的树上）。
+- **读侧两代都认**：旧的 `lifeos_peer_call`（`{toolCallId, sessionId, peerAgentId}`）已经有这条事实，
+  只读新条目会让存量边静默消失（真实数据 22/26 条跨 Agent 边靠它）。按 `(agentId, sessionId)` 去重、新代优先。
+- **启动迁移**（`src/child-link-backfill.ts`）：扫所有 Agent × project，按每个会话的
+  `parentSessionId`（= 第 1 轮 origin 判据）给父会话补 `origin:"backfill"` 的边；
+  写完成标记（`state/child-links-backfill.json`），幂等，失败不阻断启动。
+  **必须走 `appendCustomEntry`** —— 直接往运行中会话的 JSONL 追加会写断 parent 链（C117 同族）。
+- **组装**：`sessionRowsWithChildren()` 先组本列表行，再对“不在本列表里的”边按 Agent 分组
+  调 `sessionRowsOf(..., { ids })`。四条护栏（边=授权 / 行组装一处 / 对方数据只读 / 不可达是结局）
+  写在 `src/session-rows.ts` 的头注里，测试在 `test/session-rows-subtree.test.mjs`。
+
 ## 16b 房间时间线的回合终态行 —— **已随 room 停用删除**（2026-12-07 · Task 0005）
 
 这一节原来描述「房间关联的会话每轮终态后往房间时间线追加一行系统事实」
