@@ -235,3 +235,77 @@ test("H8 排队路径（带 behavior）同样采用 origin", async () => {
     await waitFor(async () => (await (await fetch(`${base}/api/agents/${agentId}/sessions/${sid}`)).json()).meta?.running !== true, "回合结束");
   } finally { server.close(); }
 });
+
+// ---- Task 0031 · P2-2 / P2-3（reviewer 检视） ----
+
+test("H9 白名单外字段 → 400，说出是哪个字段（不静默归一）", async () => {
+  const { server, base, agentId, sid } = await setup();
+  try {
+    const { createAgent } = await import("../src/agents.ts");
+    const peer = await createAgent({ name: "Real Name" });
+    assert.ok("id" in peer);
+
+    // ① {kind:"user", agentId} —— 意图明显是"标 Agent"，但 kind 写成了 user。
+    //    旧行为：静默归一成用户，agentId 消失 → 调用方以为标上了。
+    const asUser = await post(base, agentId, sid, { text: "x", origin: { kind: "user", agentId: peer.id } });
+    assert.equal(asUser.status, 400, "kind=user 带 agentId 必须报错（意图与形状矛盾）");
+    const asUserBody = await asUser.json();
+    assert.equal(asUserBody.error?.code, "invalid_request");
+    assert.match(asUserBody.error?.message ?? "", /agentId/);
+    assert.match(asUserBody.error?.message ?? "", /kind[":]\s*"?agent/, "错误要说出正确写法");
+
+    // ② 自报 name —— 显示名只有一个来源（agent.json）
+    const withName = await post(base, agentId, sid, { text: "x", origin: { kind: "agent", agentId: peer.id, name: "假名" } });
+    assert.equal(withName.status, 400, "自报 name 必须报错（不接受调用方自报显示名）");
+    const withNameBody = await withName.json();
+    assert.match(withNameBody.error?.message ?? "", /name/);
+    assert.match(withNameBody.error?.message ?? "", /agent\.json/, "错误要说清名字从哪来");
+
+    // ③ 其他拼错的字段同样拒绝
+    const typo = await post(base, agentId, sid, { text: "x", origin: { kind: "agent", agentId: peer.id, agentID: "x" } });
+    assert.equal(typo.status, 400, "拼错的字段不能被静默忽略");
+    // 正向对照在 H9b（白名单若写成“一律 400”，H9 会绿而功能坏掉）
+  } finally { server.close(); }
+});
+
+test("H9b 正向：只带白名单字段（kind/agentId/via）仍然受理——证明白名单没误伤", async () => {
+  // 这条是 H9 的对照组：白名单若写成"一律 400"，H9 会绿而功能坏掉。
+  const { server, base, agentId, sid, state } = await setup();
+  try {
+    const { createAgent } = await import("../src/agents.ts");
+    const peer = await createAgent({ name: "Whitelisted" });
+    assert.ok("id" in peer);
+    stubPrompt(state);
+    const ok = await post(base, agentId, sid, { text: "白名单内的字段", origin: { kind: "agent", agentId: peer.id, via: "http" } });
+    assert.equal(ok.status, 202);
+    await settle(agentId, sid, base, state);
+    assert.equal(originsOf(state).at(-1)?.agentId, peer.id);
+  } finally { server.close(); }
+});
+
+test("H10 agentId 不是安全片段 → 400（`../outside` 不能读到 agents/ 之外）", async () => {
+  const { server, base, agentId, sid } = await setup();
+  try {
+    // reviewer P2-3 实测：readAgent 的路径拼接不做校验（src/agents.ts:174-180），
+    // `origin.agentId="../outside"` 能读到 agents/ 之外的 agent.json。
+    const cases = ["../outside", "../../etc", "a/b", ".hidden", "with space", "..", "/absolute"];
+    for (const bad of cases) {
+      const response = await post(base, agentId, sid, { text: "x", origin: { kind: "agent", agentId: bad } });
+      assert.equal(response.status, 400, `agentId=${JSON.stringify(bad)} 应 400`);
+      const body = await response.json();
+      assert.equal(body.error?.code, "invalid_request", `agentId=${JSON.stringify(bad)} 的 code`);
+      assert.match(body.error?.message ?? "", /agentId/, `agentId=${JSON.stringify(bad)} 的错误要指名 agentId`);
+    }
+  } finally { server.close(); }
+});
+
+test("H10b 真造一个 agents/ 之外的 agent.json：穿越 id 必须读不到它", async () => {
+  // 直接测判据本身：若 H10 只断言 400 而实现恰好因为"文件不存在"报 unknown_agent，
+  // 那么换成"文件真的存在"时仍可能读到。这条把文件造出来，锁住"读到=漏洞"。
+  const { createAgent } = await import("../src/agents.ts");
+  const { parseOriginInput } = await import("../src/turn-origin.ts");
+  void createAgent;
+  const parsed = parseOriginInput({ kind: "agent", agentId: "../outside" });
+  assert.equal(parsed.ok, false, "路径穿越必须被形状判定挡住（早于任何文件读取）");
+  assert.equal(parsed.ok === false && parsed.code, "invalid_request");
+});

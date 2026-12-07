@@ -129,21 +129,37 @@ export async function appendFeatureTaskEntry(input: {
   const taskId = input.taskId.trim();
   if (!/^\d{4}$/.test(taskId)) return { code: "invalid_request", message: `taskId 应为四位编号：${taskId}` };
   let added = false;
-  const next = await mutateManifest(input.projectId, input.featureId, (m) => {
-    const rawTasks = (m as unknown as { tasks?: unknown }).tasks;
-    const list: Array<{ agentId?: string; projectId?: string; taskId?: string; brief?: string; addedAt?: string }> =
-      Array.isArray(rawTasks) ? rawTasks as typeof list : [];
-    const hit = list.some((task) => task.agentId === input.agentId
-      && task.projectId === input.projectId && task.taskId === taskId);
-    if (hit) return m;   // 幂等：同一三元组不追加第二条（backend 2.3）
-    added = true;
+  /*
+   * 失败一律变成 `FeatureError` 返回，**不抛**（reviewer P2-1）。
+   *
+   * 为什么：调用方 `createTask` 的注释承诺“登记失败走 skipped 通道、不把建 Task 说成失败”，
+   * 而 `mutateManifest` 里的 `readSharedFeature` / `writeTextAtomic` 会**抛**（实测：共享 feature
+   * 目录只读 → `atomic-file.ts:34` 的 rename 抛 EACCES）——异常直接穿透 createTask，
+   * 模型看到“建 Task 失败”就会重试，造出第二份 Task。
+   * 所以两条路径（磁盘错误 / 形状错误）在这里归成同一个返回类型，注释才兑现得了。
+   */
+  try {
+    const next = await mutateManifest(input.projectId, input.featureId, (m) => {
+      const rawTasks = (m as unknown as { tasks?: unknown }).tasks;
+      const list: Array<{ agentId?: string; projectId?: string; taskId?: string; brief?: string; addedAt?: string }> =
+        Array.isArray(rawTasks) ? rawTasks as typeof list : [];
+      const hit = list.some((task) => task.agentId === input.agentId
+        && task.projectId === input.projectId && task.taskId === taskId);
+      if (hit) return m;   // 幂等：同一三元组不追加第二条（backend 2.3）
+      added = true;
+      return {
+        ...m,
+        tasks: [...list, { agentId: input.agentId, projectId: input.projectId, taskId, addedAt: new Date().toISOString() }],
+      } as SharedFeatureManifest;
+    });
+    if ("code" in next) return next;
+    return { added };
+  } catch (error) {
     return {
-      ...m,
-      tasks: [...list, { agentId: input.agentId, projectId: input.projectId, taskId, addedAt: new Date().toISOString() }],
-    } as SharedFeatureManifest;
-  });
-  if ("code" in next) return next;
-  return { added };
+      code: "feature_write_failed",
+      message: `写共享层 feature.json 失败：${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
 }
 
 

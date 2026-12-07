@@ -23,9 +23,10 @@
 // - Open WebUI `backend/open_webui/models/chats.py:438`：`message.user_id or chat.user_id`（有就记、没有就回落、不猜）。
 // 详见 Task 0014 的 `07-references.md` §2。
 
+import { isSafeSegment } from "./safe-segment.ts";
+
 /** 会话里记录"这一轮谁发起"的自定义条目类型。 */
 export const TURN_ORIGIN_ENTRY = "lifeos_turn_origin";
-
 /** 一轮的发起者。`kind: "user"` = 用户本人（含经 HTTP 发送的一切）；`kind: "agent"` = 另一个 Agent 用工具发起。 */
 export type TurnOrigin =
   | { kind: "user" }
@@ -175,6 +176,17 @@ type OriginInputResult =
 /** HTTP `origin` 入参里**禁止**出现的字段（回执地址链的载体，只由派活工具写）。 */
 const ORIGIN_INPUT_FORBIDDEN = ["initiatorSessionId", "callId", "initiatorTaskId", "receipt"] as const;
 
+/**
+ * HTTP `origin` 入参的**全部合法字段**（白名单）。
+ *
+ * 为什么要白名单而不只是黑名单（reviewer P2-2）：黑名单只能拦住"危险字段"，
+ * 拦不住"写错了但无害"的字段 —— 实测 `{kind:"user", agentId:"coder"}` 会被归一成用户
+ * 而 `agentId` 静默消失；`{kind:"agent", agentId, name:"假名"}` 的 `name` 也被丢掉。
+ * 调用方拿到的是一个"看起来成功"的响应，但它的意图没生效。
+ * 白名单让这类错误**当场变成 400**，并说出是哪个字段。
+ */
+const ORIGIN_INPUT_ALLOWED = ["kind", "agentId", "via"] as const;
+
 export function parseOriginInput(raw: unknown): OriginInputResult {
   if (raw === undefined || raw === null) return { ok: true, origin: USER_ORIGIN };   // 缺省 = 用户（与今天逐字一致）
   if (typeof raw !== "object" || Array.isArray(raw)) {
@@ -188,7 +200,34 @@ export function parseOriginInput(raw: unknown): OriginInputResult {
       message: `origin.${field} 不能从 HTTP 写（回执地址只由派活工具写入）；要投回执请让执行方用 lifeos_send({session:{kind:\"back\"}})`,
     };
   }
-  if (input.kind === "user") return { ok: true, origin: USER_ORIGIN };
+  /*
+   * 白名单：没被点名的字段一律 400（**不是静默丢弃**，reviewer P2-2）。
+   * `name` 刻意不在白名单里：显示名只有一个来源（agent.json），见下。
+   */
+  const unknown = Object.keys(input).filter((key) => !(ORIGIN_INPUT_ALLOWED as readonly string[]).includes(key));
+  if (unknown.length > 0) {
+    return {
+      ok: false, code: "invalid_request",
+      message: `origin 不接受字段 ${unknown.join("、")}（只接受 ${ORIGIN_INPUT_ALLOWED.join(" / ")}）`
+        + (unknown.includes("name") ? "；显示名由服务端从 agent.json 取，不要自报" : ""),
+    };
+  }
+  if (input.kind === "user") {
+    /*
+     * `kind:"user"` 时**只允许** `kind`（reviewer P2-2 的具体现场）：
+     * `{kind:"user", agentId:"coder"}` 的意图显然是“标 Agent 但 kind 写错”，
+     * 旧行为把它静默归一成用户 —— 调用方以为成功了。
+     * 不能靠上面那张全局白名单：`agentId` 对 agent 形态是合法的，只在这里不对。
+     */
+    const extra = Object.keys(input).filter((key) => key !== "kind");
+    if (extra.length > 0) {
+      return {
+        ok: false, code: "invalid_request",
+        message: `origin.kind="user" 时不能带 ${extra.join("、")}；要标 Agent 请用 {kind:"agent", agentId}`,
+      };
+    }
+    return { ok: true, origin: USER_ORIGIN };
+  }
   if (input.kind !== "agent") {
     return { ok: false, code: "invalid_request", message: `origin.kind 只能是 "user" 或 "agent"（收到 ${JSON.stringify(input.kind)}）` };
   }
@@ -196,11 +235,18 @@ export function parseOriginInput(raw: unknown): OriginInputResult {
   if (agentId === "") {
     return { ok: false, code: "invalid_request", message: "origin.kind=\"agent\" 需要非空 agentId" };
   }
+  /*
+   * agentId 必须是**安全片段**（reviewer P2-3）：它会被拿去 `join(agentsRoot(), id, "agent.json")`，
+   * 而 `readAgent` 的路径拼接不做校验（`agents.ts:174-180`）。
+   * 实测：`origin.agentId="../outside"` 能读到 `agents/` 之外的 `agent.json`。
+   * 用与 `room`/`session-queue` 同一个判据（`safe-segment.ts`），不另写一套正则。
+   */
+  if (!isSafeSegment(agentId)) {
+    return { ok: false, code: "invalid_request", message: `origin.agentId 不是合法的 Agent id：${JSON.stringify(agentId)}` };
+  }
   const via = typeof input.via === "string" && input.via.trim() !== "" ? input.via.trim() : undefined;
-  // `name` 故意不收：由调用方从 agent.json 取（传了也不读，见头注）。
   return {
     ok: true,
-    // 只搬白名单字段：即使调用方多传了 name 之类的字段，也不会进落盘形状。
     origin: { kind: "agent", agentId, ...(via !== undefined ? { via } : {}) },
   };
 }
