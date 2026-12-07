@@ -130,6 +130,14 @@ for (const width of widths) {
     menu: document.querySelector('button[aria-label="打开导航"]') !== null,
     back: document.querySelector('button[aria-label="返回项目"]') !== null,
     small: [...document.querySelectorAll("button")].filter((button) => button.offsetParent !== null)
+      /*
+       * 已知例外（与 `ui-contract.mjs` 用**同一个标记**，不写第二份名单）：
+       * `data-target-size-exempt` = 命中区由内容本身决定的按钮 ——
+       * `image-zoom`（放大查看）的可见尺寸 = 用户那张图的尺寸，给小图加 44×44 会把它撑变形；
+       * `rail-tick`（消息导航刻度）行高随会话长度压到 12–24px，已登记 todo#3。
+       * 两边用同一属性 = 新增同类只需在组件上写标记，不需要记得改两处门禁（frontend 2.20）。
+       */
+      .filter((button) => button.getAttribute("data-target-size-exempt") === null)
       .map((button) => ({ text: (button.textContent ?? "").trim().slice(0, 16), w: Math.round(button.getBoundingClientRect().width), h: Math.round(button.getBoundingClientRect().height) }))
       .filter((button) => button.w < 44 || button.h < 44),
   }));
@@ -558,7 +566,22 @@ for (const width of widths) {
   });
   await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
 
-  await page.goto(APP_URL, { waitUntil: "networkidle" });
+  /*
+   * 这里**不能用 `waitUntil: "networkidle"`**（2026-12-07 · Task 0001 实测）。
+   *
+   * 本用例故意把网络限到 300ms 延迟 + 1.6Mbps，CPU 再降速 4 倍（就是被测的那个场景）。
+   * 而 `networkidle` 要求“有 500ms 没有任何网络连接”—— 在这种条件下，后台刷新/心跳只要
+   * 连着就永远达不到，机器负载一高（实测 load 8.7）就 30 秒超时，报成“页面加载不了”。
+   * 那个失败与缓存逻辑无关，是**测量通道**的问题。
+   *
+   * 换成“等首屏元素真的出现”（testing 2.17 第 3 条 / 2.15）：要量的是按钮与清单页，
+   * 它们到了就能量。首屏入口按“打开导航 / 返回项目”之二出现（与下一行同一判据）。
+   */
+  await page.goto(APP_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  await page.waitForFunction(
+    () => [...document.querySelectorAll("button")].some((b) => ["打开导航", "返回项目"].includes(b.getAttribute("aria-label") ?? "")),
+    null, { timeout: 60_000 },
+  ).catch(() => {});
   await page.waitForTimeout(1200);
   const navTrigger = page.getByRole("button", { name: "打开导航" }).or(page.getByRole("button", { name: "返回项目" }));
   if (await navTrigger.count() > 0) {

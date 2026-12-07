@@ -248,7 +248,19 @@ let seqNo = 0;
     { id: "a-2", role: "assistant", text: "再看看", blocks: [{ type: "text", text: "再看看" }], at: Date.now() - 4000 },
     {
       id: "a-3", role: "assistant", text: "正在写", blocks: [{ type: "text", text: "正在写" }],
-      failure: "aborted", error: "This operation was aborted", stopReason: "aborted", at: Date.now() - 3000,
+      /*
+       * 2026-12-07（Task 0001 修）：尾巴从 `aborted` 改成真失败（`error`）。
+       *
+       * 本用例的**前提**是「这一轮不折叠」，而 `foldDecisionOf` 的判据是
+       * 「这一轮**以失败结束**」（`api/turn-fold.ts` 的 `endedInFailure`）。
+       * 2026-12-04（Task 0027 · 用户裁决）“打断不算失败结局”之后，
+       * `failure === "aborted"` 不再使该轮展开 —— 旧夹具因此变成了“折叠的轮”，
+       * I8 的前提断言随之红（replies=1 而非 3）。
+       *
+       * 这不是放宽：真失败（`error`）仍算失败结局，不折叠的前提**依然被显式保住**。
+       * 若将来判据再变，I8 会继续红 —— 它本来就是为了这件事存在的活性闸。
+       */
+      failure: "error", error: "upstream 520", stopReason: "error", at: Date.now() - 3000,
     },
   ];
   const app = await openApp({ messages, running: true });

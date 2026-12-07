@@ -118,7 +118,18 @@ for (const preset of THEMES) {
   const list = zones.length === 0 ? ZONES_FALLBACK.map((id) => ({ id, hover: false })) : zones;
 
   for (const zone of list) {
+    /*
+     * 先把取景框滚进视口，再取坐标（2026-12-07 · Task 0001）。
+     *
+     * 为什么必须滚：下面的裁剪用**页面坐标的整数 clip**，而 `page.screenshot({ clip })`
+     * 的坐标是**视口坐标**（相对滚动位置）。先滚到固定位置，坐标才与「谁在跑这次」无关。
+     *
+     * 另外：不能为了拿到 `fullPage` 截图去改视口（那会让 `:hover` 失效 —— 实测 hover 帧
+     * 的悬停底色 25339 px 全部变成普通底色，差异从「平移 1px 后 0.00%」变成 64%。
+     */
     const locator = page.locator(`[data-shot-zone="${zone.id}"]`).first();
+    await locator.scrollIntoViewIfNeeded();
+    await page.waitForTimeout(150);   // 滚动结束再量，否则 box 是滚动中的中间态
     if (zone.hover) {
       // 悬停取景框里的那一行（真实鼠标坐标：`:hover` 只在指针真的落在元素上时成立）
       const target = page.locator(`[data-shot-zone="${zone.id}"] [data-shot-hover]`).first();
@@ -130,7 +141,30 @@ for (const preset of THEMES) {
       await page.waitForTimeout(120);
     }
     const file = `${zone.id}-${preset.id}.png`;
-    const buffer = await locator.screenshot({ animations: "disabled", caret: "hide" });
+    /*
+     * 裁剪必须落在**整数像素**上（2026-12-07 · Task 0001 实测）。
+     *
+     * `locator.screenshot()` 用元素的 bounding box 裁剪，而取景框的 y 是**小数**
+     * （实测 `676.046875`）——它来自标题行 `line-height: 22.95px`（`--text-title` 17px × 1.35），
+     * 一路累积到取景框。Chromium 对小数边界取整的方向会随渲染而变：同一份代码两次跑，
+     * 有时按 3168 裁、有时按 3169 裁，裁出来的内容整体差 1px（高度也会差 1px：48 vs 49）。
+     *
+     * 后果是门禁**恒红且与代码无关**：48 张里 48 张报差异，而把「本次」整体上移 1px 后
+     * 与基线的差异是 **0.00%**（等于像素内容一模一样，只是裁剪原点差了一行）。
+     * 这种红不能靠刷基线解决 —— 刷完下一次跑又会因取整方向相反而红。
+     *
+     * 修法：自己算 clip 的**整数**矩形。取整方向由我们决定，与 Chromium 的取整无关。
+     * 不用 `fullPage: true`：它会让 `:hover` 失效（改动视口 → 指针不再落在元素上）。
+     */
+    const box = await locator.boundingBox();
+    if (box === null) throw new Error(`取景框 ${zone.id} 没有几何盒（没渲染出来）`);
+    const buffer = await page.screenshot({
+      animations: "disabled", caret: "hide",
+      clip: {
+        x: Math.round(box.x), y: Math.round(box.y),
+        width: Math.round(box.width), height: Math.round(box.height),
+      },
+    });
     writeFileSync(join(SHOTS, file), buffer);
 
     const basePath = join(BASELINE, file);
