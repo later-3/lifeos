@@ -449,12 +449,14 @@ export function createAgentTools(ctx: ToolContext) {
       "Create a numbered task in the current project: a task directory with task.md (single source of truth), the shared task structure and the documents its type declares. "
       + "The type is open-ended: it names a folder under task-types/ that holds the type's template and rules (e.g. development, general). "
       + "If no existing type fits, discuss it with the user and add a new type template instead of forcing one. daily is reserved for the system's default task. "
-      + "Creating a task also makes it the current task of this conversation (applied from the next turn).",
+      + "By default the task is created **in your own space** and becomes the current task of this conversation (applied from the next turn). "
+      + "Pass `agent` to create it under another agent instead — that requires the feature-admin capability and does **not** switch your own pointer.",
     promptSnippet: "Create a numbered task of a declared type (task-types/<type>) with task.md and its documents",
     promptGuidelines: [
       "Use lifeos_task_create when the user asks for real work — then fill the background first, with facts, before planning.",
       "Pick the type whose template fits the work; if none fits, discuss a new type with the user first.",
       "Keep task.md as the single place for status; update 当前指针 as you go. Status is a record, not a lock: the user may reopen a finished task at any time.",
+      "Pass `agent` when you are dispatching to another agent and it has no task yet — otherwise ask that agent to create its own with lifeos_task_create.",
     ],
     parameters: Type.Object({
       title: Type.String({ description: "Task title, e.g. '文件面板：删除已注册根'. Chinese is fine; it becomes the directory name." }),
@@ -468,9 +470,48 @@ export function createAgentTools(ctx: ToolContext) {
       featureId: Type.Optional(Type.String({
         description: "Feature (需求) this task belongs to. Omit = f-default (no requirement). A real feature must already exist — the task is registered in its feature.json.tasks[] so lifeos_send can dispatch to it.",
       })),
+      agent: Type.Optional(Type.String({
+        description: "Target agent id. Omit = create in your own space. Creating in another agent's space requires feature-admin.",
+      })),
     }),
     async execute(_toolCallId, params) {
-      const result = await createTask(ctx, {
+      /*
+       * 跨 Agent 建 Task（Task 0005 · Part B）。
+       *
+       * 判据只有一条：**目标 Agent 是谁**（`targetAgent`）。其余行为全部是它的函数：
+       * - 是自己的话 → 既有行为逐字不变（建完切指针）；
+       * - 是别人的话 → 用目标 Agent 的 ctx 调同一个 `createTask`，且**不切自己的指针**。
+       *
+       * 为什么不新写一条 `createTaskFor()`：`createTask(ctx, …)` 的 ctx 决定了全部落点
+       * （目录 `tasksRootOfFeature`、工作区分支 `createTaskWorktrees({agentId})`、项目 path
+       * `readProjectManifest(ctx.agentId)`、feature 登记 `appendFeatureTaskEntry({agentId})`）。
+       * 换 ctx 就是换落点，一行都不用改；新写一份会立刻分叉出四处第二实现。
+       */
+      const wanted = (params.agent ?? "").trim();
+      const targetAgent = wanted === "" ? ctx.agentId : wanted;
+      const isForeign = targetAgent !== ctx.agentId;
+      if (isForeign && !has("feature-admin")) {
+        /*
+         * 与 `lifeos_feature_create` 跨 project、`lifeos_feature_add_task` 跨 Agent **同一个能力位**
+         * （协议 §8：同一个 capability 管同一类越权）。不引入第二套。
+         *
+         * 文案要可行动（review 规范 §4）：说清需要什么、现在是什么、下一步能做什么。
+         */
+        throw new Error(
+          `feature_forbidden: 在别的 Agent（${targetAgent}）名下建 task 需要 feature-admin（当前 Agent ${ctx.agentId} 没有这个能力位）。`
+          + `两种做法：① 让用户在 agents/${ctx.agentId}/agent.json 的 capabilities 里加 "feature-admin"；`
+          + `② 改成派活给 ${targetAgent}，让它自己用 lifeos_task_create 建（然后你再 lifeos_feature_add_task 登记）。`,
+        );
+      }
+      if (isForeign) {
+        // 目标必须真实存在、且未归档 —— 否则会建出一个谁都打不开的目录。
+        const target = await readAgent(targetAgent);
+        if (target === undefined) throw new Error(`unknown_agent: 找不到 Agent "${targetAgent}"（用 lifeos_agent_list 看可用的 id）`);
+        if (target.archivedAt !== undefined) throw new Error(`unknown_agent: Agent "${targetAgent}" 已归档：先恢复它，或换一个目标`);
+      }
+      // 目标 ctx：projectId 不变（feature 决定 project，调用方传的 featureId 必须在这个 project 里）。
+      const targetCtx = isForeign ? { agentId: targetAgent, projectId: ctx.projectId } : ctx;
+      const result = await createTask(targetCtx, {
         title: params.title,
         ...(params.type !== undefined ? { type: params.type } : {}),
         category: params.category,
@@ -479,25 +520,36 @@ export function createAgentTools(ctx: ToolContext) {
       });
       if ("code" in result) throw new Error(result.message);
       const task = result.task;
-      await ctx.onEnterTask?.(task.id);
+      /*
+       * 指针：**只有用自己的空间时才切**。
+       *
+       * 理由（协议 §7）：active_scope 回答「**这条会话**下一轮按哪个 Task 装配」。
+       * 给别的 Agent 建 task 时，那条 task 不是"我在做的工作"，把它写进我的指针会让我
+       * 下一轮拿着别人的 task.md 干活。
+       */
+      if (!isForeign) await ctx.onEnterTask?.(task.id);
       const files = task.docs ?? [];
       // 工作区 / 提交身份没建起来必须让人看见（协议 §3.7 «提交与署名»）：
       // 静默的话 Agent 会以为自己在工作区里提交，实际落成用户的全局身份。
       const skipped = result.skipped ?? [];
+      const where = isForeign ? ` under agent ${targetAgent}` : "";
       return {
         content: [{
           type: "text" as const,
           // **给的必须是文档路径**（协议 §3.7「给模型的 Task 路径」）：`task.path` 是两个工作区的
           // 挂载点，主区那份没有文档（新建的 Task 更是连目录都没有），照着写就是凭空造文件或绕过检视。
-          text: `Created task ${task.id} (${task.type} · ${task.category}) at ${task.docPath}\n`
+          text: `Created task ${task.id} (${task.type} · ${task.category})${where} at ${task.docPath}\n`
             + `(write documents here; ${task.path} is the mount point in the main area — do not write there)\n`
             + `Files: task.md${files.length > 0 ? ` · ${files.join(" · ")}` : ""}\n`
             + (skipped.length > 0 ? `⚠ ${skipped.join("\n⚠ ")}\n` : "")
-            + `This conversation now works in task ${task.id} (takes effect from the next turn). Next: fill the background with current facts, then the plan.`,
+            + (isForeign
+              ? `This task belongs to ${targetAgent}; **your own conversation pointer is unchanged** (you are still working in your previous task). `
+                + `Hand it over with lifeos_send (feature ${task.featureId}, task ${task.id}).`
+              : `This conversation now works in task ${task.id} (takes effect from the next turn). Next: fill the background with current facts, then the plan.`),
         }],
         // 字段名自解释：`mountPath` 一眼看得出是挂载点（不要往这写），`docPath` 才是写的地方。
         // 不给裸 `path`——名字中立，模型与人都容易拿错（reviewer 建议，Task 0004 · P2.5）。
-        details: { id: task.id, number: task.number, docPath: task.docPath, mountPath: task.path, type: task.type, skipped },
+        details: { id: task.id, number: task.number, docPath: task.docPath, mountPath: task.path, type: task.type, skipped, ownerAgentId: targetAgent, entered: !isForeign },
       };
     },
   });
