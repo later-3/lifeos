@@ -4545,6 +4545,19 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   };
   /** 这一行是不是"没有名字、只能显示 id"（决定要不要加等宽/弱色）。 */
   const isIdFallback = (item?: SessionItem) => (item?.title.raw ?? "").trim() === "";
+  /*
+   * 会话属于哪个 feature（Task 0006 · F6「行上要能看见 feature」）。
+   *
+   * **前向兼容读法**：`RowTask` 目前只有 `{id,title,status,type}`（`src/session-rows.ts:33`），
+   * `featureId` 由后端那条线（0005）补。在这里按可选字段读，合并前自动为 `undefined`
+   * （不显示任何东西），合并后**无需改前端**就出现 —— 且不编一个假字段、不写 `as any`。
+   * `f-default` 不显示：那是"没有需求归属"，显示反而是噪音（01-background D0-4）。
+   */
+  const featureIdOf = (item?: SessionItem): string | undefined => {
+    const task = item?.task as (SessionItem["task"] & { featureId?: string }) | null | undefined;
+    const featureId = task?.featureId;
+    return featureId === undefined || featureId === "" || featureId === "f-default" ? undefined : featureId;
+  };
   /** 当前打开的会话：上面 `findSessionRow(groups, sessionId)` 已算好（跨项目查找，唯一一处）。 */
 
   /*
@@ -4888,7 +4901,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                         )}
                         {buckets.map((bucket) => (
                           <div key={bucket.key} data-testid="date-bucket" data-bucket={bucket.key}>
-                            <DateBucketHeader label={bucket.label} count={bucket.entries.length}
+                            {/*
+                              * 桶计数 = **这个桶里渲染出的会话行数**（不是 entry 数）。
+                              * D1 之后每条 entry 是一整棵树（根+后代），用 `entries.length` 会把
+                              * 一棵 3 行的树报成 "1" —— 与分组头的会话数对不上，用户会以为丢了两条
+                              * （2026-12-08 在隔离实例的截图上抓到）。
+                              */}
+                            <DateBucketHeader label={bucket.label}
+                              count={bucket.entries.reduce((n, e) => n + 1 + (blockByRoot.get(e.id)?.descendants.length ?? 0), 0)}
                               open={dateOpen(bucket.key)} onToggle={() => toggleDate(bucket.key)} />
                             {dateOpen(bucket.key) && bucket.entries.map((entry) => {
                               /*
@@ -4959,6 +4979,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                                       右栏里的会话全部属于当前 Agent，把它的名字每行写一遍没有信息增量；
                                       只有 Agent ↔ Agent 的会话，"对方是谁"才是新信息（T17）。 */}
                                   {item.peer !== null && <><span className="text-ink-700">{peer?.name ?? item.peer.id}</span><span> · </span></>}
+                                  {/* 所属 feature（Task 0006 · F6）：与 Task 并排，因为两者回答同一个问题
+                                      "这条会话在办哪件事"。`f-default` = 没有需求归属 → 不显示（D0-4）。
+                                      feature 还没有名字可取（`src/server.ts` 无 /api/features 端点），
+                                      所以显示短 id —— 宁可给 id，也不显示一个猜的名字。 */}
+                                  {featureIdOf(item) !== undefined && (
+                                    <><span className="shrink-0 rounded-control bg-wash-chip px-1 text-micro text-nav-muted"
+                                      title={`所属需求：${featureIdOf(item)}`} data-feature-id={featureIdOf(item)}>{featureIdOf(item)}</span><span> · </span></>
+                                  )}
                                   {/* 任务 0005：Task 名现在直接来自行对象（一次请求即得），不再额外打 /tasks。
                                       编号 + 名字都给：编号用于对照 Task 文档，名字用于人读。 */}
                                   {item.task !== null && <span title={`${item.task.id} ${item.task.title}（${item.task.status}）`}>{item.task.id} {item.task.title}</span>}
