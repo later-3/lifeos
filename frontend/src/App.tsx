@@ -69,6 +69,7 @@ import {
 } from "./views/groups-panel";
 import { groupedEntriesOf, sessionEntryOf } from "./api/session-grouping";
 import { treeOf, blocksOf } from "./api/session-tree";
+import { anomalyLogEntriesOf } from "./api/session-tree-log";
 import { rowMeParticipantOf } from "./api/session-row-participants";
 import { runningAgentsOf } from "./api/run-facts";
 import { layout } from "./design/layout";
@@ -834,6 +835,28 @@ export default function App() {
   const [loadFailure, setLoadFailure] = useState<LoadFailure | undefined>();
   /** 会话列表（`/groups`）失败：有缓存时只是提示，无缓存时列表出错误态。 */
   const [groupsFailure, setGroupsFailure] = useState<LoadFailure | undefined>();
+  /**
+   * 会话树异常的**去重登记**（Task 0006 · reviewer P1）：孤儿是常态，每次列表重建都会重新算出同一批，
+   * 不设闸就是刷屏。只放 sessionId，不做业务判断；`anomalyLogEntriesOf` 是纯函数，这里只持有 Set。
+   */
+  const seenTreeOrphansRef = useRef<Set<string>>(new Set());
+  /*
+   * 把 `treeOf()` 的 anomalies 送进日志通道（否则那三条记录是死数据）。
+   *
+   * 为什么放在 effect 里而不是渲染过程中：渲染会因任何状态变化重跑（输入框每按一键都算），
+   * 在渲染里写日志等于把日志变成"按键次数"的函数。这里只在 `groups` 变化时算一次。
+   * 分级：orphan → info（常态，首次即止）；cycle / unreachable → warn（数据异常，必可见）。
+   */
+  useEffect(() => {
+    for (const group of groups) {
+      const { anomalies } = treeOf(group.sessions);
+      if (anomalies.length === 0) continue;
+      for (const entry of anomalyLogEntriesOf(anomalies, seenTreeOrphansRef.current)) {
+        if (entry.level === "warn") logger.warn("ui", entry.msg, entry.details);
+        else logger.info("ui", entry.msg, entry.details);
+      }
+    }
+  }, [groups]);
   const [turnStep, setTurnStep] = useState<TurnStep>(1);
 
   const turnStartedAtRef = useRef(0);

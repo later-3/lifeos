@@ -189,3 +189,58 @@ test("B3 blocksOf：空输入 / 单行 / 全是孤儿", () => {
   const orphans = blocksOf(treeOf([row("A", "X"), row("B", "Y")]).rows);
   assert.equal(orphans.length, 2, "两个孤儿 = 两块，各自独立分桶");
 });
+
+// ───────────────────── 合并集合（本 Agent + 跨 Agent 子行） ─────────────────────
+//
+// 后端（0005）返回的是「本 Agent 的行 + 跨 Agent 的子行」，去重由后端保证。
+// 树只认 `parentSessionId` —— 这三条锁住"混合集合上的既有语义不变"。
+
+test("M1 合并集合里的跨 Agent 子行：父不在本集合 → 孤儿降级为顶层（不隐藏）", () => {
+  const input = [row("mine"), row("foreign-child", "their-root")];
+  const result = treeOf(input);
+  assert.deepEqual(depths(result), ["mine@0", "foreign-child@0"], "跨 Agent 子行也必须出现在列表里");
+  assert.deepEqual(result.anomalies, [{ kind: "orphan", sessionId: "foreign-child", parentSessionId: "their-root" }]);
+  assertConserved(input, result);
+});
+
+test("M2 合并集合里的子树照常成树（父与子都来自别的 Agent 也一样）", () => {
+  const input = [row("mine"), row("foreign-root"), row("foreign-child", "foreign-root"), row("deep", "foreign-child")];
+  const result = treeOf(input);
+  assert.deepEqual(depths(result), ["mine@0", "foreign-root@0", "foreign-child@1", "deep@2"]);
+  assert.deepEqual(result.anomalies, [], "同一集合内的父子关系正常，不算孤儿");
+  assertConserved(input, result);
+});
+
+test("M3 树**不**拿 ownerAgentId 当判据：归属不同但父指针成立时照样成树", () => {
+  /*
+   * 合并集合的每行可能带 `ownerAgentId`（我的 / 别的 Agent 的）。
+   * 用户拍板是"展示位置挪动"，存储不变 —— 所以归属与层级是两件事：
+   * 归属不同**不得**阻止成树，归属相同也**不得**强行拉平。
+   */
+  const input = [
+    { sessionId: "root", ownerAgentId: "frontend-developer" },
+    { sessionId: "kid", parentSessionId: "root", ownerAgentId: "coder" },          // 归属不同、父指针成立 → 成树
+    { sessionId: "lonely", parentSessionId: "nobody", ownerAgentId: "frontend-developer" }, // 归属相同、父不在 → 孤儿
+  ];
+  const result = treeOf(input);
+  assert.deepEqual(depths(result), ["root@0", "kid@1", "lonely@0"]);
+  assert.deepEqual(result.anomalies, [{ kind: "orphan", sessionId: "lonely", parentSessionId: "nobody" }]);
+  assertConserved(input, result);
+});
+
+test("M4 rootIdOf / blocksOf 在混合集合上仍成立", () => {
+  const input = [
+    { sessionId: "mine", ownerAgentId: "frontend-developer" },
+    { sessionId: "foreign-root", ownerAgentId: "coder" },
+    { sessionId: "foreign-kid", parentSessionId: "foreign-root", ownerAgentId: "reviewer" },
+    { sessionId: "orphan", parentSessionId: "gone", ownerAgentId: "coder" },
+  ];
+  assert.equal(rootIdOf(input, "foreign-kid"), "foreign-root", "子行的根是它自己的父，不受归属影响");
+  assert.equal(rootIdOf(input, "orphan"), "orphan", "孤儿自己是顶");
+
+  const blocks = blocksOf(treeOf(input).rows);
+  assert.deepEqual(blocks.map((b) => b.root.row.sessionId), ["mine", "foreign-root", "orphan"]);
+  assert.deepEqual(blocks[1].descendants.map((d) => d.row.sessionId), ["foreign-kid"]);
+  const flat = blocks.flatMap((b) => [b.root, ...b.descendants]);
+  assert.equal(flat.length, input.length, "切块不丢行");
+});

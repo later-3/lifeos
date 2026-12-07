@@ -19,8 +19,10 @@ export const RAIL = 44;
  * 16 = 「一眼看得出层级 + 一列仍放得下标题」：`c2` 默认 300、几何下限 240（`WIDTH_LIMITS.c2`），
  * 缩进 3 层后 240 − 44(行内左缘) − 48 = 148px 仍够放一个中文标题的可见前缀。
  *
- * 为什么是「层」而不是像素（断言口径）：`ui-contract` 用**相对关系**锁层级
- * （child.left − parent.left === SESSION_TREE_INDENT），不写死像素，改值不用改断言。
+ * 为什么是「层」而不是像素（断言口径）：门禁 `frontend/test/session-tree.mjs`（`pnpm test:tree`）
+ * 用**相对关系**锁层级（子行根左缘 − 父行根左缘 === SESSION_TREE_INDENT + 竖线），
+ * 不写死像素、也不在测试里复制第二份常量（测试从本文件读值），改值不用改断言。
+ * 注意：`ui-contract` 只管宽度（`actionsInsideRow`/`innerW`），不管层级 —— 别把它当成这条的守卫。
  */
 export const SESSION_TREE_INDENT = 16;
 /**
