@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// peer 会话演示夹具（Task 0002 · 补充缺陷的真机验证用，与 seed-room-demo.mjs 同族）。
+// peer 会话演示夹具（Task 0002 · 补充缺陷的真机验证用）。
 //
 // 造一条「Life Agent → Frontend Developer」的 peer 会话（会话建在 fd 名下、对端 = Life Agent），
 // 标题走 Pi API（appendSessionInfo）。用途：验证会话行参与者头像（Agent↔Agent 的 me 一侧

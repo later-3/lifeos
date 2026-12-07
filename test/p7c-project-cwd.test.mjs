@@ -1,14 +1,20 @@
 // P1-N1：建会话时"工具在哪个目录跑"必须只有一处判据，且算不出来就报错、不猜。
 //
 // 覆盖（reviewer 0005 · P7-c 复审 r2 的 P1-N1）：
-// - T-M19 共享层 `project.json` 丢 `path` → 房间 @ **报错**，不回落家目录、不建会话
-// - T-M20 同一条链在 `path` 完好时 → cwd = 项目 path（不是家目录）
+// - T-M19 共享层 `project.json` 丢 `path` → `cwdOfProject` **报错**，不回落家目录
 // - T-M21 `ensurePeerProject` 与 cwd 判据同源：identity 残缺时它**不再**说"已经绑了"
 // - T-M22 `ask`/`send` 建 peer 会话的 cwd = 项目 path（上一版写死 `resolveHome()`）
 // - T-M23 内部项目（没有全局身份、只有绑定目录）仍可用，cwd = 绑定目录（**不许回归**）
+// - T-M26/27 会话 cwd 的四步（读了头里的 cwd，不落 `process.cwd()`）
+// - T-M28 内部项目不注册成全局项目
+// - T-M29/30 `runTurn` 的 not_found / busy 必须分开，消费方按 reason 分级
+// - T-M31 `peerSnapshot()` 自己装载会话
 //
-// 为什么单独一个文件：它测的是"三条建会话路径共用一处判据"，与房间消息的 CRUD 无关；
-// 混在 `p7c-room-messages.test.mjs` 里会让那份文件的夹具（原型打桩）变成负担。
+// 为什么单独一个文件：它测的是"建会话的工具根只有一处判据"，与任何 CRUD 无关。
+//
+// **房间相关的那几条（T-M20 的房间对照、T-M24）已随 room 停用删除**（Task 0005 · Part A）：
+// 它们测的是「房间 @ 在 identity 残缺时必须报错」，而被测的端点已经不存在。
+// 判据本身（`cwdOfProject` 报错、不猜）由 T-M19 继续守着 —— 那条才是根。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
@@ -19,7 +25,6 @@ import { createAgent } from "../src/agents.ts";
 import { createSession, getSession } from "../src/agent-host.ts";
 import { bindProject, cwdOfProject, readProjectManifest } from "../src/projects.ts";
 import { ensurePeerProject, peerConversation } from "../src/peer.ts";
-import { createRoom } from "../src/room.ts";
 import { startOn } from "./server-harness.mjs";
 
 /** 全新家目录 + 两个 Agent + 一个绑到外部目录的项目（两边都绑上）。 */
@@ -96,44 +101,6 @@ test("T-M23【P1-N1 不许回归】内部项目（无全局身份、只有绑定
   } finally { /* 临时目录由 OS 回收 */ }
 });
 
-test("T-M20【P1-N1】path 完好时三条路径的 cwd 一致（房间 / 普通 HTTP / ask）", async () => {
-  /*
-   * 这条断言的是**一致性**本身，不是某一个值：上一版的三个入口各算一套，
-   * 于是"同一个项目"能给出三个不同的 cwd。判据收敛后它们必须相同。
-   *
-   * 活性：让房间那条重新回落家目录（或让 ask 那条写死 `resolveHome()`）→ 本条红。
-   */
-  const { ext, projectId, root } = await setup();
-  const created = await createRoom({
-    title: "cwd 一致性", projectId, members: ["peer-b"],
-    caller: { agentId: "peer-a" },
-  });
-  assert.equal(created.ok, true, created.ok ? "" : `${created.code}: ${created.message}`);
-
-  const { server, base } = await startOn(process.env.LIFEOS_HOME);
-  try {
-    // 甲：普通 HTTP 建会话
-    const httpResponse = await fetch(`${base}/api/agents/peer-b/projects/${projectId}/sessions`, { method: "POST" });
-    assert.equal(httpResponse.status, 200);
-    const httpSessionId = (await httpResponse.json()).sessionId;
-    const httpCwd = (await getSession("peer-b", httpSessionId, ext))?.session.sessionManager.getCwd();
-
-    // 乙：房间 @（走 room-routes 注入的 sessionCwd）
-    const roomResponse = await fetch(`${base}/api/agents/peer-a/projects/${projectId}/rooms/${created.room.id}/messages`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "@peer-b 在吗" }),
-    });
-    const roomBody = await roomResponse.json();
-    assert.equal(roomResponse.status, 202, `房间 @ 应当受理：${JSON.stringify(roomBody)}`);
-
-    // 丙：ask 走的同一个函数
-    const verdict = await cwdOfProject("peer-a", projectId);
-
-    assert.equal(httpCwd, ext, "普通 HTTP 建会话：cwd = 项目 path");
-    assert.equal(roomBody.mention?.sessionId !== undefined, true, "房间 @ 要给落点");
-    assert.equal(verdict.ok ? verdict.cwd : undefined, ext, "ask/send 用的同一个判据：cwd = 项目 path");
-  } finally { server.close(); }
-});
-
 /* ══════════════════ 判据同源（ensurePeerProject） ══════════════════ */
 
 test("T-M21【P1-N1】identity 残缺时 `ensurePeerProject` 不再说\"已经绑了\"", async () => {
@@ -171,21 +138,12 @@ test("T-M22【P1-N1】`ask`/`send` 建的 peer 会话 cwd = 项目 path（不是
    *
    * 第一版就是直接调的 —— 于是把 `agent-tools.ts` 的两处改回 `resolveHome()` 它**仍然绿**
    * （实测，见 `evidence/p7c/alive-r2.mjs` 的第一版输出）。它测的是"底层函数能收 cwd"，
-   * 而缺陷在**调用点传了什么**。这正是 Phase 002 那条家法：接线测试要单独走入口
-   * （`test/p7b-room-wiring.test.mjs` 头注同族）。
+   * 而缺陷在**调用点传了什么**。这正是 Phase 002 那条家法：接线测试要单独走入口。
    *
    * 活性：把 `agent-tools.ts` 两处 `cwd.cwd` 改回 `resolveHome()` → 本条红。
    */
   const { home, ext, projectId, root } = await setup();
   const { createAgentTools } = await import("../src/agent-tools.ts");
-  const { clearRoomOfSessionCache } = await import("../src/room.ts");
-  clearRoomOfSessionCache();
-
-  const created = await createRoom({
-    title: "ask cwd", projectId, members: ["peer-b"],
-    caller: { agentId: "peer-a" },
-  });
-  assert.equal(created.ok, true, created.ok ? "" : `${created.code}: ${created.message}`);
 
   const tools = createAgentTools({ agentId: "peer-a", projectId, sessionId: root });
   const send = tools.find((tool) => tool.name === "lifeos_send");
@@ -204,63 +162,6 @@ test("T-M22【P1-N1】`ask`/`send` 建的 peer 会话 cwd = 项目 path（不是
   assert.equal(state?.session.sessionManager.getCwd(), ext,
     "ask/send 建的 peer 会话 cwd 必须是项目 path（上一版是家目录）");
   assert.notEqual(state?.session.sessionManager.getCwd(), home, "不能是家目录");
-});
-
-/* ══════════════════ 行为（不只是判据）：房间 @ 真的会拒绝 ══════════════════ */
-
-test("T-M24【P1-N1 行为】identity 残缺时房间 @ **报错**，不建会话、不写房间消息", async () => {
-  /*
-   * T-M19 测的是判据本身（`cwdOfProject` 返回 ok:false）。
-   * 这条测的是**它真的被用上了**：上一版 `room-routes.ts` 拿到的是裸字符串，
-   * 根本没有"失败"这个可能，于是照样 `createSession(home)` + 202。
-   *
-   * 三个断言缺一不可：
-   * ① 状态码非 2xx（用户能看见）；
-   * ② 没有在错目录里建出会话（`listAgentProjects` 数不变 / 会话数不变）；
-   * ③ 房间消息**没有**新增（没发出去的事不该留痕）。
-   *
-   * 活性：把 `sessionCwd` 的返回类型退回 `Promise<string>` 并回落家目录 → 本条红（202）。
-   */
-  const { home, projectId, root } = await setup();
-  await dropSharedPath(home, projectId);
-
-  const created = await createRoom({
-    title: "identity 残缺", projectId, members: ["peer-b"],
-    caller: { agentId: "peer-a" },
-  });
-  assert.equal(created.ok, true, created.ok ? "" : `${created.code}: ${created.message}`);
-
-  const { readRoomMessages } = await import("../src/room-messages.ts");
-  // `readRoomMessages` 返回**数组**（读不到就是空数组，不是判决对象）。
-  const before = await readRoomMessages({ projectId, roomId: created.room.id });
-
-  const { server, base } = await startOn(home);
-  try {
-    const response = await fetch(`${base}/api/agents/peer-a/projects/${projectId}/rooms/${created.room.id}/messages`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "@peer-b 在吗" }),
-    });
-    const body = await response.json();
-    assert.notEqual(response.status, 202, `不许静默受理（实测 ${response.status}）：${JSON.stringify(body)}`);
-    assert.equal(response.status >= 400 && response.status < 500, true, "应当是 4xx 而不是 5xx");
-    /*
-     * 错误码：**先被 `ensurePeerProject` 拦下**（`member_project_unbindable`），
-     * 到不了后面的 `project_path_missing` —— 这更好：拦得越早，越不会留下半成品。
-     * 两个码都指向同一个病根（成员的项目身份不可用），所以本条接受两者，
-     * 但**必须**在 message 里说到 `path`（用户得知道去修什么）。
-     */
-    assert.ok(
-      body.error?.code === "member_project_unbindable" || body.error?.code === "project_path_missing",
-      `错误码要能指到病根，实测 ${String(body.error?.code)}`,
-    );
-    assert.match(String(body.error?.message ?? ""), /path/, "错误信息要说到具体坏在哪个字段");
-
-    const after = await readRoomMessages({ projectId, roomId: created.room.id });
-    assert.equal(after.length, before.length, "没发出去 → 房间消息不许 +1");
-
-    // 目标 Agent 那边不许新出现会话（没有在错目录里跑）
-    const sessions = await fetch(`${base}/api/agents/peer-b/projects/${projectId}/sessions`).then((r) => r.json());
-    assert.equal((sessions.items ?? []).length, 0, "不许在 identity 残缺的项目里建出会话");
-  } finally { server.close(); }
 });
 
 /* ══════════════════ 会话 cwd 的四步（P1-N3） ══════════════════ */
@@ -417,7 +318,8 @@ test("T-M30【P2-A】消费方必须按 reason 分级：`not_found` 记 error，
    * 活性：把任一处改回无条件 `log.error` → 本条红。
    */
   const { readFile } = await import("node:fs/promises");
-  const consumers = ["src/room-routes.ts", "src/server.ts"];
+  // 消费方两处：HTTP 的 messages 路由与从 room 抽出的投递模块（Task 0005 · A-1）。
+  const consumers = ["src/session-dispatch.ts", "src/server.ts"];
   for (const file of consumers) {
     const text = await readFile(new URL(`../${file}`, import.meta.url), "utf8");
     assert.match(text, /result\.reason === "not_found" \? "error" as const : "warn" as const/,
@@ -430,7 +332,7 @@ test("T-M30【P2-A】消费方必须按 reason 分级：`not_found` 记 error，
    * 判据写成"逐行看它是不是注释"而不是"整个文件里有没有这个词"：
    * 后者会因为"注释里回顾这段历史"而误红（我第一版就是这么写的，当场被自己的用例抓住）。
    */
-  for (const file of ["src/agent-tools.ts", "src/room-routes.ts", "src/server.ts", "src/agent-host.ts"]) {
+  for (const file of ["src/agent-tools.ts", "src/session-dispatch.ts", "src/server.ts", "src/agent-host.ts"]) {
     const text = await readFile(new URL(`../${file}`, import.meta.url), "utf8");
     for (const line of text.split("\n")) {
       if (!line.includes("理论上不可达")) continue;

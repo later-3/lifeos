@@ -9,8 +9,7 @@ import { MAX_WATCHING, setFocusOf, subscribeBus } from "./events.ts";
 import { peerMarkerOf } from "./peer.ts";
 import { drainingForMs, expireDrainIfStale, isDraining, runningOf, setDraining } from "./session-runtime.ts";
 import { sessionRowsOf, sessionsByTask } from "./session-rows.ts";
-import { roomRowsOf } from "./room-rows.ts";
-import { roomsOfSession } from "./room.ts";
+
 import { sessionViewsOf } from "./session-views.ts";
 import { basename, join } from "node:path";
 import { computeReviewDiff, locateSources, readReviewBlob, readReviewRaw, type ReviewError } from "./review.ts";
@@ -151,7 +150,7 @@ import { clearQueued, moveQueued, readQueue, removeQueued, updateQueued } from "
 import { markNoticesRead, readNotices, unreadCountOf } from "./notices.ts";
 import { isSafeSegment } from "./safe-segment.ts";
 import { parseOriginInput } from "./turn-origin.ts";
-import { registerRoomRoutes } from "./room-routes.ts";
+
 
 /** 某 project 的会话目录：结构即事实（`agents/<id>/projects/<pid>/sessions/`，协议 §12.1）。 */
 function projectSessionsDir(agentId: string, projectId: string): string {
@@ -321,9 +320,11 @@ app.use(async (c, next) => {
    * 这 3 次是**串行 RTT**，用户等的是 ≈0.9 s 而不是 0.31 s —— 字节不多，往返太多。
    *
    * 形状纪律（api 规范 2.7：一个对象一处实现）：项目用 `listAgentProjects`、
-   * 行用 `rowsOf → sessionRowsOf`、房间用 `roomRowsOf`（Task 0001 · 拍板 D1：房间
-   * 挂创建者 Agent × project 下与会话同级混排），**这里不拼任何字段**，只是把三次
-   * 调用合成一个响应。所以它们不会成为"第二份形状"，将来加字段也自动跟着。
+   * 行用 `rowsOf → sessionRowsOf`，**这里不拼任何字段**，只是把两次调用合成一个响应。
+   * 所以它们不会成为"第二份形状"，将来加字段也自动跟着。
+   *
+   * 房间行字段已随 room 停用删除（Task 0005 · Part A）——房间里那套「上层管理概念」
+   * 不再存在，会话本身照旧在这里返回。
    */
   app.get("/api/agents/:id/groups", async (c) => {
     const agent = await readAgent(c.req.param("id"));
@@ -332,7 +333,6 @@ app.use(async (c, next) => {
     const items = await Promise.all(projects.map(async (project) => ({
       project,
       sessions: await rowsOf(agent, project.id),
-      rooms: await roomRowsOf(project.id, agent.id),
     })));
     return c.json({ items });
   });
@@ -640,20 +640,10 @@ app.use(async (c, next) => {
       hasOlder: slice.hasOlder,
       ...(slice.olderCursor !== undefined ? { olderCursor: slice.olderCursor } : {}),
       // payload 是观测（Task 0012 P1）：图片/文本字节 + 上限从哪来；limit=null 表示该 provider 未声明上限
-      // room 归属（Task 0002 返工验收补）：会话是不是某房间的 root，由服务端反查（roomsOfSession，带缓存）——
-      // 前端刷新/URL 直达恢复时拿它进房间视图，不依赖本地 groups 缓存（缓存过期的窗口里反查会 miss）
+      // `meta.room`（房间根归属反查）已随 room 停用删除（Task 0005 · Part A）。
       meta: {
         ...sessionMeta(agent.id, state),
         payload: await payloadMetaOf(state),
-        ...(await (async () => {
-          const rooms = await roomsOfSession(agent.id, c.req.param("sessionId"));
-          const hit = rooms[0];
-          // 带 title/members：前端刷新/直达恢复时成员条与标题直接用（不依赖本地 groups 缓存——
-          // 它过期/失败的窗口里反查会 miss，验收实测）
-          return hit !== undefined
-            ? { room: { id: hit.id, projectId: hit.projectId, rootSessionId: hit.root.sessionId, title: hit.title, members: hit.members } }
-            : {};
-        })()),
       },
       ...(integrity !== undefined ? { integrity } : {}),
     });
@@ -2028,35 +2018,6 @@ app.use(async (c, next) => {
     },
   };
   app.use("/*", serveStatic(distOptions));
-  /*
-   * 房间消息（P7-c）：`/rooms/:roomId/messages` 的 GET / POST。
-   *
-   * 单独一个模块（`src/room-routes.ts`）而不是又往这个文件里堆 —— `server.ts` 已经 1700+ 行、
-   * 35+ 条路由（`specs/review/review.md` §7 的存量缺口），新功能不再加进来。
-   *
-   * ctx 只注入两件本文件已有的能力：开跑的闸（draining）与建会话的 cwd 推导 ——
-   * 房间模块不反向依赖 server 的状态。
-   */
-  registerRoomRoutes(app, {
-    guard: () => (isDraining()
-      ? { code: "backend_draining", message: "后端正在等待重启（开发热更新）：正在跑的回合结束后会自动重启，请稍后再发", status: 503 as const }
-      : undefined),
-    /*
-     * cwd 与普通建会话**同一处实现**（`cwdOfProject()`）。
-     *
-     * 上一版这里是本地闭包 + `return resolveHome()` 兜底，注释写"回落家目录是安全的"，
-     * 理由是"cwd 只决定工具在哪个目录跑"。**那一句恰好把最要紧的部分说轻了** ——
-     * cwd 就是 Agent 的 `read`/`bash`/`edit` 的根。
-     * 实测（reviewer 0005 · P7-c 的 P1-N1 / `evidence/p7c/complaint-p1n1.mjs`）：
-     * 共享层 `project.json` 丢 `path` 时，`ensurePeerProject` 说"已经绑了"、这里说"查不到"，
-     * 两条判据分叉 → 新会话落在**家目录**里跑，无 warn、无日志、接口照样 202。
-     */
-    sessionCwd: async (agentId, projectId) => {
-      const verdict = await cwdOfProject(agentId, projectId);
-      if (!verdict.ok) return { ok: false, code: verdict.code, message: verdict.message };
-      return { ok: true, cwd: verdict.cwd };
-    },
-  });
 
   // 页面回退只给**看起来不是文件**的路径（前端状态全在 query 里，没有路径路由）。
   app.get("/*", async (c, next) => {

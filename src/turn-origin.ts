@@ -239,7 +239,7 @@ export function parseOriginInput(raw: unknown): OriginInputResult {
    * agentId 必须是**安全片段**（reviewer P2-3）：它会被拿去 `join(agentsRoot(), id, "agent.json")`，
    * 而 `readAgent` 的路径拼接不做校验（`agents.ts:174-180`）。
    * 实测：`origin.agentId="../outside"` 能读到 `agents/` 之外的 `agent.json`。
-   * 用与 `room`/`session-queue` 同一个判据（`safe-segment.ts`），不另写一套正则。
+   * 用与 `session-queue`/`session-read` 同一个判据（`safe-segment.ts`），不另写一套正则。
    */
   if (!isSafeSegment(agentId)) {
     return { ok: false, code: "invalid_request", message: `origin.agentId 不是合法的 Agent id：${JSON.stringify(agentId)}` };
