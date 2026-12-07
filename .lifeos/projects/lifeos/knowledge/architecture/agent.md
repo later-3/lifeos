@@ -30,7 +30,7 @@
   - **回执（Task 0051 · 用户 2026-12-04 拍板）：删了自动唤醒** —— 完成/失败都**不再**自动叫醒发起方；执行者完成后自己调 `lifeos_send({kind:"back"})` 把回执投回派活方。地址随消息走：派活那一刻 `initiatorSessionId` 已随 `lifeos_turn_origin` 落盘在执行者会话里，back 用 `receiptRouteOf()`（纯函数，`src/receipt-route.ts`）从本会话 origin 流取**最后一条 kind:"agent"** 解析出目标 —— 模型全程不知道、也不需要知道派活方的 session id。send 的返回值即送达确认（已投递 / 已排队都算；目标在跑时进队列）。投递不经 lane（回执目标必然已存在，不新建、不写 scope、不重命名）。
   - **回执正文由执行者自己组织**：back 的 message 就是执行者写的话（结论 + 去哪读详情）；执行者忘了发回执时，调度者不会被叫醒，兑底是通知中心的用户提醒（`conversation.md` §16）。
   - **origin.name 写发起方自己的名字**（0051 修正）：`send` 与 `back` 写 origin 时 `name` 都是发起方（`ctx.agentId` 那个 Agent）的名字；原来 send 写的是目标的名字，`speakerSection` 因此显示成目标。
-  - **`lifeos_delegate`（2026-12-05 起 · Task 0054）：多子任务派发 + 单次汇合**。参数 `children: [{agent, message, projectId?, featureId?, taskId?}]`（≥1，featureId/taskId 成对可选）+ 可选 `roomIds`；每条 child **恒新会话**（并行隔离），校验/投递与 send 同一套函数（`resolvePeer` / `cwdOfProject` / `validateScope` / `dispatchPeerTurn`——投递双路径收在这一个 helper，send/back/delegate 三处共用）。
+  - **`lifeos_delegate`（2026-12-05 起 · Task 0054）：多子任务派发 + 单次汇合**。参数 `children: [{agent, message, projectId?, featureId?, taskId?}]`（≥1，featureId/taskId 成对可选）；每条 child **恒新会话**（并行隔离），校验/投递与 send 同一套函数（`resolvePeer` / `cwdOfProject` / `validateScope` / `dispatchPeerTurn`——投递双路径收在这一个 helper，send/back/delegate 三处共用）。
   - **delegate 账本**（`src/delegate-coordination.ts`）：一条 delegate = 一条 call（`dc-<rand>`，含 N 个 children，子 id `<delegateToolCallId>#<n>`），落 `projects/<pid>/state/delegate-calls.json`（运行数据，程序写；`writeTextAtomic` + 按项目串行锁，与 `state/notices/` 同族）。child 状态 `open/done/failed`；failed = 没派出去且不可当前重试（校验失败/环拒绝/投递彻底失败，原因如实）。
   - **单次汇合**：child 的 back 回执在 `deliverBackReceipt` 里按 origin.callId 精确配对（`applyChildVerdict`）——命中 delegate call 的 child **只核销不投递**；`openCallsForParent` 归零（全部终态，failed 也算终态）才向派活方**恰一次**汇合通知（`convergenceTextOf` 文本含全部 child 状态与回执原文；busy → 队列 / idle → 起跑）。汇合通知的 origin 是最后核销 child 的身份 + `via:"lifeos_delegate"`，**不带 `initiatorSessionId`**（对它 back 会得到 `no_initiator_session` 可行动报错）。重复回执幂等（不覆盖首次摘要、不二次汇合）。回执被账本消费后 child 的工具回执会告知「不要再单独发回执」。
   - **循环依赖（1 层）**：delegate 时若目标名下有 open call 派给发起方（目标正等发起方汇合）→ 拒并报错给人（`delegateSelfLoopOf`）；跨项目与 ≥3 节点环不覆盖（全图 BFS 是 todo）。**没有超时/budget 仲裁**（child 不回执 → call 永远 open，登记 todo）；汇合投递失败只 log.error + `settledAt` 缺席（第一版不重试，登记 todo）。
@@ -38,6 +38,7 @@
 - **落点**：`agents/<id>/projects/<项目名>/tasks/<NNNN>-<标题>/`（**per-project 连续编号，中文标题允许**；目录平铺，日期写在 `task.md` 的 `日期：YYYY-MM-DD`，不建日期目录）。
 - **默认 Task（协议 §6.1，2026-10-23 更新）**：每个 Agent × 项目一个，目录 `tasks/0001-default/`，类型 `daily`；新建会话与每次交互时 `ensureDailyShard` 取/建默认 Task 并确保当天的 `daily/<日期>.md` 存在；会话用自定义条目 `lifeos_active_task` 记录 `activeTaskId`（存 Task ID `NNNN`），普通会话共享默认 Task，不是绑定。
 - **进入/接手 Task（2026-10-26 修正）**：切换只发生在对话里——Agent 用 `lifeos_task_create`（建即进入）或 `lifeos_task_enter`（接手已有）写会话的 `ACTIVE_TASK_ENTRY` 指针，下一轮装配生效；没有独立的 UI 切换命令，也没有 `PUT …/task` 端点（原先那条是自造的，已删）。
+- **跨 Agent 建 Task（2026-12-07 · Task 0005）**：`lifeos_task_create` 的可选参数 `agent`：省略或等于 `ctx.agentId` → 行为不变（建完切指针）；是别人 → 需要 `feature-admin`（与 `lifeos_feature_create` 跨 project 同一个能力位），用**目标 Agent 的 `TaskContext`** 调同一个 `createTask`（目录 / 工作区 / 分支 / 项目 path / feature 登记全部自动跟着目标走，因为这些落点都取自 `ctx.agentId`），且**不切创建者自己的指针**（`details.entered=false`）。无能力位 → `feature_forbidden`。
 - **模板选择（选一份，不合并，协议 §3.7）**：`agents/<id>/projects/<pid>/task-types/<type>/` → `projects/<pid>/task-types/<type>/` → `interaction-harness/task-types/<type>/`。
 - **`task.md` 是唯一状态源**（`ID: NNNN`、类型 daily/development/general、类别、状态、负责人、目标、必需文档、当前指针）+ **「本任务遵守」**（协议 · 类型规则 · 共享 workspace 规范 · 项目共享规范 · Agent × 项目规范 · 项目仓库 `AGENTS.md` 存在才写）。
 - **类型 + 类别一起决定必需文档**（照 `task-types/<type>/template.json`，`TEMPLATE.md` 是给人读的说明；类型由目录声明、装配时按目录加载）：
@@ -142,10 +143,11 @@
 | `preamble` | `identity.md`（包 `<lifeos_identity>`）→ **替换** Pi 默认的"编码 agent"前言 |
 | `lifeos_interaction_harness` | 协议正文 · 协议目录说明 · **规范层**（Agent 本身 → 共享 workspace → 共享项目 → Agent × 项目 → Task，逐层追加）· **当前 Task 的 `AGENTS.md` 与 `task.md`** 与类型规则（`task-types/<类型>/AGENTS.md`，只有指针指向的那一个）· **说明文件索引**（只列位置与内容，不注入正文）· 项目仓库 `AGENTS.md`（外部项目）。记忆规则并入协议 §3.11，不再单独注入 |
 | `lifeos_current_speaker` | 本轮发起方身份（Task 0014）：每轮从最新 `lifeos_turn_origin` 重算；Agent 轮带任务归属（Task 0052）：back 回执透传执行者当时的 `initiatorTaskId`，显示「· 回执自 task NNNN」，缺省不显示不猜 |
-| `lifeos_rooms` | 房间上下文（Task 0052 · 方案三）：会话绑了房间才注入（`src/assembly-rooms.ts` 反查 + `roomsSectionOf` 纯函数）；元数据 + 一行摘要（最后一条 + 总数）+ `lifeos_room_messages` 指路；>3 房收缩为名字列表；**未绑房间的会话键缺席，装配字节零增加**；房间消息正文不注入（信息交接靠 task 文档 + send，房间记录是查阅层） |
 | `tools` / `rules` | Pi 默认渲染结果**原样回填**（不手写，自动跟随 Pi 更新）；`<docs>` 有意舍弃 |
 
 实测（2026-10-18，真实家 + 真实一轮的落盘 system 条目）：sections = `preamble(identity) · skills · cwd · tools · rules · lifeos_interaction_harness`。
+
+**`lifeos_rooms` 段已删**（2026-12-07 · Task 0005 · Part A）：房间这一层停用，`src/room.ts` / `room-routes.ts` / `room-messages.ts` / `room-mention.ts` / `room-rows.ts` / `assembly-rooms.ts` 六个模块与八个 `lifeos_room_*` 工具全部删除。通用能力先抽出再删：投递链 → `src/session-dispatch.ts`，`parseMention` → `src/mention.ts`。
 **Pi 的上下文文件读取已显式关闭**（`createHostedResourceLoader({ noContextFiles: true })`，2026-10-18 用户定）：Pi 默认会把 cwd **及其所有父目录**的 `AGENTS.md`/`CLAUDE.md` 读进 `<project_context>` 区——「向上继承父目录规范」不是我们的设计。项目规范只走我们自己的通道（写进 harness 区，标题里标了来源，可反查）：
   ① `agents/<id>/projects/<pid>/AGENTS.md`＝**Agent 私有约定**（这个 Agent 对这个项目的规定）；
   ② `<项目目录>/AGENTS.md`＝**项目公共约定**（外部项目才读，**只读项目目录自己这一份，不继承父目录**）。
