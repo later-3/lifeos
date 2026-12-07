@@ -97,6 +97,22 @@ test("T0032-3 登记键的拼装与解析是同一个形状（含斜杠与四位
   assert.throws(() => taskKeyOf({ agentId: "", projectId: "p", taskId: "0032" }), /需要 agentId/);
   assert.throws(() => taskKeyOf({ agentId: "a", projectId: "p", taskId: "32" }), /四位数字/);
   assert.deepEqual(parseTaskRef("/x/agents/a/projects/p/tasks/0007-t/repo"), { agentId: "a", projectId: "p", taskId: "0007" });
+  /*
+   * reviewer P2-⑤：真实路径的目录名是 `features`（**复数**），而修前的正则要求 `/feature/`（单数）
+   * → `parseTaskRef(真实路径)` 恒为 null（`dev-port claim --worktree <真实路径>` 反推不出来）。
+   * 下面三条锁住"三种形状都认"：正式位置（复数）、存量单数、旧位置。
+   */
+  assert.deepEqual(
+    parseTaskRef("/x/agents/fd/projects/lifeos/features/f-5x5c34tk4m3g/tasks/0001-房间前端/repo"),
+    { agentId: "fd", projectId: "lifeos", taskId: "0001" },
+    "正式位置是 features（复数）—— 修前这里返回 undefined",
+  );
+  assert.deepEqual(
+    parseTaskRef("/x/agents/fd/projects/lifeos/feature/f-x/tasks/0003-单数/repo"),
+    { agentId: "fd", projectId: "lifeos", taskId: "0003" },
+    "存量登记表里可能存过单数形状，读侧两种都认",
+  );
+  assert.equal(parseTaskRef("/x/elsewhere/tasks/0003-t/repo"), undefined, "反推不出来就是不猜");
 });
 
 test("T0032-4 存量裸编号键：能按 worktree 反推的迁移，推不出的丢弃（纯函数）", () => {

@@ -115,3 +115,46 @@ test("A-5 能力过滤：普通 Agent 看不到 add_member/add_task，feature-ad
   assert.ok(admin.includes("lifeos_feature_add_member"));
   assert.ok(admin.includes("lifeos_feature_add_task"));
 });
+
+// ---- Task 0031 · P2-④：tasks[] 的取法与幂等判据只有一处实现 ----
+
+test("A-6 tasks[] 解析不复制：features.ts 不得再自己 Array.isArray(rawTasks)，判据走 feature.ts", async () => {
+  // 上两轮各提过一次的同一件事：两条写路径各自声明匿名结构与各自的 Array.isArray。
+  // 这条守结构（行为断言在 A-3/A-3b 与 task-feature-registration 里）。
+  const { readFile } = await import("node:fs/promises");
+  const features = await readFile(new URL("../src/features.ts", import.meta.url), "utf8");
+  const code = features.split("\n").filter((line) => {
+    const t = line.trim();
+    return !t.startsWith("*") && !t.startsWith("//") && !t.startsWith("/*");
+  }).join("\n");
+  assert.equal(code.includes("Array.isArray(rawTasks)"), false,
+    "features.ts 不得再自己解析 tasks[]（用 feature.ts 的 tasksOf）");
+  assert.ok(code.includes("tasksOf("), "必须用共享的 tasksOf");
+  assert.ok(code.includes("sameFeatureTask("), "幂等判据必须用共享的 sameFeatureTask");
+
+  const feature = await readFile(new URL("../src/feature.ts", import.meta.url), "utf8");
+  assert.ok(feature.includes("export function tasksOf"), "tasksOf 必须在 feature.ts 里（一处实现）");
+  assert.ok(feature.includes("export function withTask"), "withTask 必须在 feature.ts 里");
+});
+
+test("A-7 withTask 不丢字段：addedAt 与 brief 都要原样带回（reviewer P2-①）", async () => {
+  // 现场：类型里声明了 addedAt?: string，但 withTask 的 map 与新条目都只搬 brief →
+  // 每追加一条 Task，**所有老条目的 addedAt 都静默消失**（生产数据 0 条只说明还没人依赖，不代表可以丢）。
+  const { tasksOf, withTask } = await import("../src/feature.ts");
+  const manifest = {
+    schemaVersion: 1, id: "f-x", title: "T", projectId: "workspace",
+    tasks: [
+      { agentId: "a", projectId: "workspace", taskId: "0001", brief: "老条目", addedAt: "2026-12-01T00:00:00.000Z" },
+    ],
+  };
+  const next = withTask(manifest, {
+    agentId: "a", projectId: "workspace", taskId: "0002", addedAt: "2026-12-07T00:00:00.000Z",
+  });
+  const tasks = tasksOf(next);
+  assert.equal(tasks.length, 2);
+  assert.equal(tasks[0].addedAt, "2026-12-01T00:00:00.000Z", "老条目的 addedAt 必须保留");
+  assert.equal(tasks[0].brief, "老条目", "老条目的 brief 也必须保留");
+  assert.equal(tasks[1].addedAt, "2026-12-07T00:00:00.000Z", "新条目自己的 addedAt 要写进去");
+  // 入参不被修改（纯函数）
+  assert.equal(manifest.tasks.length, 1, "withTask 不得改入参");
+});

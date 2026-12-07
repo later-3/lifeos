@@ -42,7 +42,8 @@ test("有 home/ 工作区：文档源指向它；未跟踪的新文档出现在 
   const sources = await locateSources(task.path);
   const docSource = sources.find((source) => source.kind === "lifeos");
   assert.equal(docSource.path, join(task.path, "home"));
-  assert.equal(docSource.branch, `task/${ctx.agentId}/${ctx.projectId}/${task.id}`);
+  assert.equal(docSource.branch, `task/${ctx.agentId}/${ctx.projectId}/${task.featureId}/${task.id}`,
+    "分支名带 feature（Task 0031 · P1-2）：Task 编号在 feature 内连续，不同 feature 的 0001 合法共存");
 
   // 主区里这个 Task 的文档全是未跟踪的（Checkout 时还不存在）→ 必须靠“含未跟踪”的 diff 才看得见
   const diff = await computeReviewDiff(task.path);

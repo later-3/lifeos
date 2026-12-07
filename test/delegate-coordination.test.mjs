@@ -205,3 +205,75 @@ test("childByCallId：精确取；取不到 undefined（不兜底）", () => {
   assert.equal(childByCallId(c, "t#1")?.callId, "t#1");
   assert.equal(childByCallId(c, "t#2"), undefined);
 });
+
+// ---- Task 0031 · P2-②：`applyChildVerdict` 的可选归属校验（**函数层**） ----
+//
+// ⚠️ 读这组用例前必须知道（reviewer 第三轮 P1）：
+// 这些用例用 `ownSessionId="s-arch-other"` —— **真实链路不存在的组合**。
+// 生产路径上 `child.childSessionId === ctx.sessionId` 恒等，所以这个参数**挡不住确认语**；
+// 判据后来换成了"本轮 origin 是否由 delegate 派发写入"（见 `delegate-confirm-vs-deliver.test.mjs` 的 R3 系列，
+// 那里用真实会话值、并按三种形态各一条）。
+//
+// 保留这组用例的理由：`applyChildVerdict` 的 ownSessionId 参数仍是公开 API（可选、有测试），
+// 将来谁要按归属校验可以用它。但它们**不代表生产路径的语义** —— 不要再拿它们当"确认 vs 交付"的证据。
+
+/** 写一个临时家目录 + 一条已登记的 call（applyChildVerdict 是落盘的，必须走真实路径）。 */
+async function callFixture(childSessionId = "s-arch") {
+  const { mkdtemp } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const home = await mkdtemp(join(tmpdir(), "lifeos-settle-"));
+  process.env.LIFEOS_HOME = home;
+  const { registerCall, applyChildVerdict } = await import("../src/delegate-coordination.ts");
+  await registerCall("workspace", {
+    id: "dc-r2", parentAgentId: "architect", parentSessionId: "s-architect",
+    projectId: "workspace", createdAt: now,
+    children: [{
+      callId: "dc-r2#1", childAgentId: "arch", childSessionId,
+      projectId: "workspace", featureId: "", taskId: "",
+      status: "open", dispatchedAt: now,
+    }],
+  });
+  return { home, applyChildVerdict };
+}
+
+test("S-1 本会话就是该 child → 核销成功（正向对照，证明校验没把正常路径挡掉）", async () => {
+  const { applyChildVerdict } = await callFixture("s-arch");
+  const verdict = await applyChildVerdict("workspace", "architect", "s-architect", "dc-r2#1",
+    { status: "done", receiptText: "真的做完了" }, "s-arch");
+  assert.equal(verdict.ok, true, JSON.stringify(verdict));
+  assert.equal(verdict.ok === true && verdict.child.status, "done");
+  assert.equal(verdict.ok === true && verdict.child.summary, "真的做完了");
+});
+
+test("S-2 别的会话 → not_this_child，不核销（reviewer 的「确认 vs 交付」分界）", async () => {
+  // 现场：arch 收到汇合通知后 back，锚点往前找到「architect 派 arch」那条 origin。
+  // 那一轮跑在 arch 的**另一个会话**里（或根本是别的会话），不是被派活的那条 ——
+  // 一句确认语不能把 architect 的 call 结掉。
+  const { applyChildVerdict } = await callFixture("s-arch");
+  const verdict = await applyChildVerdict("workspace", "architect", "s-architect", "dc-r2#1",
+    { status: "done", receiptText: "收到汇合通知：coder 已完成，我继续处理剩余部分。" }, "s-arch-other");
+  assert.equal(verdict.ok, false);
+  assert.equal(verdict.ok === false && verdict.reason, "not_this_child",
+    "必须是 not_this_child（与 call_not_found 分开：账本里有这条 call，只是不归你）");
+});
+
+test("S-3 not_this_child 之后账本仍是 open（没有被静默结掉）", async () => {
+  const { applyChildVerdict } = await callFixture("s-arch");
+  const wrong = await applyChildVerdict("workspace", "architect", "s-architect", "dc-r2#1",
+    { status: "done", receiptText: "确认语" }, "s-somewhere-else");
+  assert.equal(wrong.ok, false);
+
+  // 再用正确的会话核销 → 应当仍然可行（证明上一步真的没动账本）
+  const right = await applyChildVerdict("workspace", "architect", "s-architect", "dc-r2#1",
+    { status: "done", receiptText: "真的做完了" }, "s-arch");
+  assert.equal(right.ok, true, "错误的确认语不该污染账本");
+  assert.equal(right.ok === true && right.child.summary, "真的做完了");
+});
+
+test("S-4 不传 ownSessionId → 不校验（老调用零行为变化）", async () => {
+  const { applyChildVerdict } = await callFixture("s-arch");
+  const verdict = await applyChildVerdict("workspace", "architect", "s-architect", "dc-r2#1",
+    { status: "done", receiptText: "老调用" });
+  assert.equal(verdict.ok, true, "不传就不校验，与修前一致（不悄悄改变调用方语义）");
+});

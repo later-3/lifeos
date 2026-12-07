@@ -49,17 +49,36 @@ test("R-5 无 origin（空流）→ no_agent_origin", async () => {
   assert.deepEqual(receiptRouteOf([]), { ok: false, reason: "no_agent_origin" });
 });
 
-test("R-6 最后一条 agent origin 的 initiatorSessionId 为空 → no_initiator_session（不猜）", async () => {
+test("R-6 最新一条 agent origin 无地址、但更早有一条带地址的派活 → 取那条（Task 0031 · P1-3 补）", async () => {
   const { receiptRouteOf } = await fresh("receipt-route");
-  // 老数据：登记了 agentId 但没写发起方会话 id
+  // 旧语义（修前）：这里报 no_initiator_session。
+  // 新语义：无地址的 agent origin 不是派活（HTTP 直投的身份标注就是这种形状），
+  // 它不能遮住前面的派活地址——否则 [派活, HTTP agent origin] 就把回执弄丢了（reviewer 实测）。
+  // 完整场景与活性见 R-16。
   const route = receiptRouteOf([agentOrigin("arch", "sess-arch-1"), { kind: "agent", agentId: "arch" }]);
+  assert.deepEqual(route, { ok: true, agentId: "arch", sessionId: "sess-arch-1" });
+});
+
+test("R-6b 全部 agent origin 都没有地址（无任何带地址的派活）→ no_initiator_session（不猜）", async () => {
+  const { receiptRouteOf } = await fresh("receipt-route");
+  // 真·老数据：登记了 agentId 但全流没有发起方会话 id。
+  // 这个出口必须保留：它与 no_agent_origin（压根没被派活过）是两种病，文案不同。
+  const route = receiptRouteOf([{ kind: "agent", agentId: "arch" }, { kind: "agent", agentId: "coder" }]);
   assert.deepEqual(route, { ok: false, reason: "no_initiator_session" });
 });
 
-test("R-7 空串 initiatorSessionId 同样按缺失处理（parseOrigin 已 trim，这里锁行为）", async () => {
+test("R-7 空串 initiatorSessionId 同样不是派活（跳过，直到找到有地址的）", async () => {
   const { receiptRouteOf } = await fresh("receipt-route");
-  const route = receiptRouteOf([{ kind: "agent", agentId: "arch", initiatorSessionId: "" }]);
-  assert.deepEqual(route, { ok: false, reason: "no_initiator_session" });
+  // 空串与缺失同义（parseOrigin 已 trim）。修前这里报 no_initiator_session；
+  // 现在它是“无地址 → 继续往前找”，而本流里没有更早的派活，所以仍然是 no_initiator_session。
+  const alone = receiptRouteOf([{ kind: "agent", agentId: "arch", initiatorSessionId: "" }]);
+  assert.deepEqual(alone, { ok: false, reason: "no_initiator_session" }, "空串不算地址，全流也没别的派活");
+  // 正向对照：空串那条之后/之前有一条真派活时，取真派活。
+  const withReal = receiptRouteOf([
+    agentOrigin("arch", "sess-arch-1"),
+    { kind: "agent", agentId: "coder", initiatorSessionId: "" },
+  ]);
+  assert.deepEqual(withReal, { ok: true, agentId: "arch", sessionId: "sess-arch-1" });
 });
 
 test("R-8 originsOf：从分支条目按顺序收集，坏行跳过（turn-origin 的入口）", async () => {
@@ -178,4 +197,154 @@ test("R-15 parseOrigin：receipt 标记只在显式 true 时出现（老数据�
     parseOrigin({ kind: "agent", agentId: "coder", initiatorSessionId: "s1", receipt: "yes" }),
     { kind: "agent", agentId: "coder", initiatorSessionId: "s1" },
   );
+});
+
+// ---- Task 0031 · P1-3：HTTP agent origin（无回执地址）不得遮住派活地址 ----
+
+const httpAgentOrigin = (agentId) => ({ kind: "agent", agentId, via: "http" });
+
+test("R-16 [派活origin, HTTP agent origin] → 回执发得出去（跳过无地址的那条，reviewer 实测的现场）", async () => {
+  // 现场（reviewer）：调度方用 HTTP 直投并标了 origin:{kind:"agent"}（Task 0031 新增的能力），
+  // 于是会话里最后一条 agent origin 是"HTTP 身份"，没有 initiatorSessionId。
+  // 旧实现找到它就立刻 no_initiator_session，不再往前找 → 回执发不出去。
+  const { receiptRouteOf } = await fresh("receipt-route");
+  const route = receiptRouteOf([
+    agentOrigin("arch", "s-arch"),   // ① 派活（带地址）
+    httpAgentOrigin("reviewer"),      // ② HTTP 直投的 agent 身份（无地址，不是派活）
+  ]);
+  assert.deepEqual(route, { ok: true, agentId: "arch", sessionId: "s-arch" },
+    "无回执地址的 agent origin 不是派活，必须继续往前找");
+});
+
+test("R-16b 多条 HTTP agent origin 夹在中间也不打断", async () => {
+  const { receiptRouteOf } = await fresh("receipt-route");
+  const route = receiptRouteOf([
+    agentOrigin("arch", "s-arch"),
+    httpAgentOrigin("coder"),
+    httpAgentOrigin("reviewer"),
+  ]);
+  assert.deepEqual(route, { ok: true, agentId: "arch", sessionId: "s-arch" });
+});
+
+test("R-16c 最近的派活优先：HTTP 身份在派活之后，仍取最近那条有地址的派活", async () => {
+  const { receiptRouteOf } = await fresh("receipt-route");
+  const route = receiptRouteOf([
+    agentOrigin("arch", "s-arch"),
+    agentOrigin("frontend-developer", "s-fd"),
+    httpAgentOrigin("coder"),
+  ]);
+  assert.deepEqual(route, { ok: true, agentId: "frontend-developer", sessionId: "s-fd" });
+});
+
+test("R-16d 全部 agent origin 都没有地址 → no_initiator_session（真的没有地址时才报错）", async () => {
+  // 必须保留这个出口：否则调用方会收到 no_agent_origin（"你不是被派活的会话"），
+  // 而事实是"你被派活过，但记录里没有地址"——两种病要分开说（api 2.3 的同一条道理）。
+  const { receiptRouteOf } = await fresh("receipt-route");
+  const route = receiptRouteOf([httpAgentOrigin("arch"), { kind: "agent", agentId: "coder" }]);
+  assert.deepEqual(route, { ok: false, reason: "no_initiator_session" });
+});
+
+test("R-16e 回执 origin（receipt:true）与无地址 origin 同时存在时，仍然跳过两者", async () => {
+  const { receiptRouteOf } = await fresh("receipt-route");
+  const route = receiptRouteOf([
+    agentOrigin("arch", "s-arch"),
+    httpAgentOrigin("coder"),
+    { kind: "agent", agentId: "reviewer", initiatorSessionId: "s-rev", receipt: true },
+  ]);
+  assert.deepEqual(route, { ok: true, agentId: "arch", sessionId: "s-arch" });
+});
+
+// ---- Task 0031 · P1-3 delegate：无 callId 的 agent origin 不得遮住 delegate 锚点 ----
+
+test("R-17 delegateAnchorOf：跳过 HTTP 身份标注，取真 delegate 派活（reviewer 现场）", async () => {
+  const { delegateAnchorOf } = await fresh("receipt-route");
+  const anchor = delegateAnchorOf([
+    { kind: "agent", agentId: "arch", initiatorSessionId: "s-arch", callId: "dc-1#1" },
+    httpAgentOrigin("reviewer"),   // HTTP 直投的身份（无 callId）——旧实现取到它就当非 delegate
+  ]);
+  assert.deepEqual(anchor, { parentAgentId: "arch", parentSessionId: "s-arch", callId: "dc-1#1" },
+    "无 callId 的 origin 不是 delegate 派发，跳过它继续往前找");
+});
+
+test("R-17b delegateAnchorOf：最近一条带 callId 的优先（多次派活）", async () => {
+  const { delegateAnchorOf } = await fresh("receipt-route");
+  const anchor = delegateAnchorOf([
+    { kind: "agent", agentId: "arch", initiatorSessionId: "s-arch", callId: "dc-1#1" },
+    httpAgentOrigin("coder"),
+    { kind: "agent", agentId: "frontend-developer", initiatorSessionId: "s-fd", callId: "dc-2#3" },
+  ]);
+  assert.deepEqual(anchor, { parentAgentId: "frontend-developer", parentSessionId: "s-fd", callId: "dc-2#3" });
+});
+
+test("R-17c delegateAnchorOf：没有 callId 的 origin → undefined（普通 send 的 back，零行为变化）", async () => {
+  const { delegateAnchorOf } = await fresh("receipt-route");
+  assert.equal(delegateAnchorOf([agentOrigin("arch", "s-arch"), httpAgentOrigin("coder")]), undefined);
+  assert.equal(delegateAnchorOf([]), undefined);
+});
+
+test("R-17d delegateAnchorOf：回执到达的 origin 同样跳过（receipt:true 不是派发）", async () => {
+  const { delegateAnchorOf } = await fresh("receipt-route");
+  const anchor = delegateAnchorOf([
+    { kind: "agent", agentId: "arch", initiatorSessionId: "s-arch", callId: "dc-1#1" },
+    { kind: "agent", agentId: "reviewer", initiatorSessionId: "s-rev", callId: "dc-9#1", receipt: true },
+  ]);
+  assert.deepEqual(anchor, { parentAgentId: "arch", parentSessionId: "s-arch", callId: "dc-1#1" });
+});
+
+// ---- Task 0031 · P2-②：多跳场景下"对汇合通知 back"的完整语义 ----
+
+test("R-18 多跳：汇合通知那一轮的 back 能解析到更早的派活方（这是改进，旧语义下中层无法向上回执）", async () => {
+  // 现场（reviewer probe-0031r2-convergence-back2.mjs 的 ②）：architect 派活给 arch，
+  // arch 又派给 coder；coder 回执后 arch 收到**汇合通知**（无地址无 callId）。
+  // arch 对汇合通知 back：
+  //   修前 → no_initiator_session（architect 的 call 永远 open，上层盲等）
+  //   修后 → 投给 architect（多跳链能收口）
+  const { receiptRouteOf } = await fresh("receipt-route");
+  const route = receiptRouteOf([
+    agentOrigin("architect", "s-architect"),          // ① architect 派活给 arch（带地址 + callId）
+    { kind: "agent", agentId: "coder", via: "lifeos_delegate" }, // ② 汇合通知到达（无地址无 callId）
+  ]);
+  assert.deepEqual(route, { ok: true, agentId: "architect", sessionId: "s-architect" },
+    "多跳：中层收到汇合通知后能向上回执（旧语义下报错，architect 永远等不到）");
+});
+
+test("R-18b 单跳：没有更早的派活 → 仍然是 no_initiator_session（与上一条不矛盾）", async () => {
+  // 单跳会话里只有"汇合通知"这一条 agent origin（它自己没被任何人派活过）→ 真没有地址。
+  const { receiptRouteOf } = await fresh("receipt-route");
+  const route = receiptRouteOf([{ kind: "agent", agentId: "coder", via: "lifeos_delegate" }]);
+  assert.deepEqual(route, { ok: false, reason: "no_initiator_session" });
+});
+
+test("R-18c 多跳时核销锚点指向『别人派本会话』那条，但核销要求 child 属于本会话（P2-② 的分界）", async () => {
+  // 这条把"锚点找得到"与"能不能核销"分开：
+  // 锚点确实找到 architect 的 callId（R-18 的路线），但那条 child 的会话是 s-arch，
+  // 若这一轮跑在别的会话里 → applyChildVerdict 的 ownSessionId 校验会挡住（见 S-2/S-3）。
+  const { delegateAnchorOf } = await fresh("receipt-route");
+  const anchor = delegateAnchorOf([
+    { kind: "agent", agentId: "architect", initiatorSessionId: "s-architect", callId: "dc-0#1" },
+    { kind: "agent", agentId: "coder", via: "lifeos_delegate" },
+  ]);
+  assert.deepEqual(anchor, { parentAgentId: "architect", parentSessionId: "s-architect", callId: "dc-0#1" },
+    "锚点自己看不出归属 —— 归属由 applyChildVerdict(ownSessionId) 判（两条断言合起来才是完整语义）");
+});
+
+test("R-18d 活性（接线）：settleDelegateReceiptIfMatched 必须用「本轮 origin」判据（不是往后扫）", async () => {
+  // 纯函数层（S-1…S-4）守的是 applyChildVerdict 的判据；这条守**调用方有没有用上它**。
+  // 没有这条，把 `}, ctx.sessionId)` 改回 `})` 之后纯函数测试全绿而生产路径已经没有归属校验
+  // （本轮第一次活性验证就是这样失败的 —— 见 log 2026-12-07 第三轮）。
+  /*
+   * 判据在 reviewer 第三轮改过一次（P1）：ownSessionId 在真实链路里恒真，换成本轮 origin 的 receipt 形状。
+   * 这条接线断言跟着改，但**守的东西没变**：核销入口必须真的调用那个判据，
+   * 不能"函数写好了、生产路径没用上"（C006 的教训）。
+   */
+  const { readFile } = await import("node:fs/promises");
+  const source = await readFile(new URL("../src/agent-tools.ts", import.meta.url), "utf8");
+  const fn = source.slice(source.indexOf("async function settleDelegateReceiptIfMatched"),
+    source.indexOf("async function ", source.indexOf("async function settleDelegateReceiptIfMatched") + 10));
+  assert.match(fn, /isDeliveryTurnOf\(/, "核销必须调用 isDeliveryTurnOf（本轮 origin 判据）");
+  assert.match(fn, /origins\.at\(-1\)/, "判据必须读**本轮** origin（最后一条），不能往后扫");
+  const callSite = fn.slice(fn.indexOf("const applied = await applyChildVerdict("));
+  const call = callSite.slice(0, callSite.indexOf(");") + 2);
+  assert.equal(call.includes("ownSessionId"), false, "ownSessionId 判据已废弃（真实链路里恒真）");
+  assert.match(call, /childCallId/, `核销必须用本轮 origin 的 callId：实际 ${call.replace(/\s+/g, " ")}`);
 });
