@@ -102,3 +102,23 @@ test("G-9 投影：会话行与房间行都归一到 ListEntry；房间无活动
   const fromRoom = roomEntryOf({ id: "r-1", createdAt: "2026-12-02T00:00:00", lastActivityAt: null });
   assert.equal(fromRoom.lastActivityAt, "2026-12-02T00:00:00", "null 活动时间退回创建时间（拍板 D2/D7 的降级语义）");
 });
+
+/* ── Task 0002 · 双高亮互斥（2026-12-06 用户拍板：房间行持有高亮，会话行不进选中态）── */
+import { isRoomRootSession } from "../frontend/src/api/session-grouping.ts";
+
+test("RS-1 是房间 root + 当前打开 → 判定 true（会话行退出选中态，房间行亮）", () => {
+  const rooms = [{ id: "r-1", root: { sessionId: "s-root" } }];
+  assert.equal(isRoomRootSession(rooms, "s-root"), true, "root 会话的行不进选中态（高亮由房间行持有）");
+});
+
+test("RS-2 普通会话（非任何房间 root）+ 当前打开 → 判定 false（会话行正常高亮）", () => {
+  const rooms = [{ id: "r-1", root: { sessionId: "s-root" } }];
+  assert.equal(isRoomRootSession(rooms, "s-other"), false);
+});
+
+test("RS-3 非当前打开 → 恒 false（undefined 或别的会话都不亮）", () => {
+  const rooms = [{ id: "r-1", root: { sessionId: "s-root" } }, { id: "r-2", root: { sessionId: "s-root-2" } }];
+  assert.equal(isRoomRootSession(rooms, undefined), false);
+  assert.equal(isRoomRootSession(rooms, "s-root-2"), true, "第二个房间的 root 互不影响、各自判定");
+  assert.equal(isRoomRootSession(undefined, "s-root"), false, "无房间数据 → 恒 false");
+});

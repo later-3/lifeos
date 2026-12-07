@@ -141,6 +141,22 @@ export function roomEntryOf(row: { id: string; createdAt: string; lastActivityAt
  * 键 = `root.sessionId`（一个房间只有一条 root）；找不到 = undefined（普通会话视图）。
  * 纯函数：groups 是已加载的列表事实，不另发请求。
  */
+
+/**
+ * 该会话是否是某个房间的 root（2026-12-06 用户拍板：房间行与会话行并排渲染、selected 互斥）。
+ *
+ * 背景：存量房间的 root = 创建者的当前会话（root 恒新建之前的房间）——同一 session 同时
+ * 生成房间行与会话行，点开时**两行同时命中 selected**（双高亮，用户实测）。
+ * 用户拍板：不隐藏任何行（保留可观察性），只修互斥——**房间行优先持有高亮**，
+ * 同 session 的普通会话行不进入选中态。判定纯函数 + 穷举（test/session-grouping.test.mjs 的 RS 族）。
+ */
+export function isRoomRootSession(
+  rooms: ReadonlyArray<{ root: { sessionId: string } }> | undefined,
+  sessionId: string | undefined,
+): boolean {
+  if (rooms === undefined || sessionId === undefined) return false;
+  return rooms.some((room) => room.root.sessionId === sessionId);
+}
 export function roomOfRootSession(
   groups: ReadonlyArray<{ rooms?: ReadonlyArray<{ id: string; projectId: string; root: { sessionId: string } }> }> | undefined,
   sessionId: string | undefined,
