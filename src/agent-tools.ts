@@ -429,6 +429,9 @@ export function createAgentTools(ctx: ToolContext) {
         description: "Category as declared by the type's template (e.g. development: A / B / C; general: G).",
       }),
       goal: Type.Optional(Type.String({ description: "One-line verifiable goal. Defaults to the title; editable later." })),
+      featureId: Type.Optional(Type.String({
+        description: "Feature (需求) this task belongs to. Omit = f-default (no requirement). A real feature must already exist — the task is registered in its feature.json.tasks[] so lifeos_send can dispatch to it.",
+      })),
     }),
     async execute(_toolCallId, params) {
       const result = await createTask(ctx, {
@@ -436,6 +439,7 @@ export function createAgentTools(ctx: ToolContext) {
         ...(params.type !== undefined ? { type: params.type } : {}),
         category: params.category,
         ...(params.goal !== undefined ? { goal: params.goal } : {}),
+        ...(params.featureId !== undefined ? { featureId: params.featureId } : {}),
       });
       if ("code" in result) throw new Error(result.message);
       const task = result.task;

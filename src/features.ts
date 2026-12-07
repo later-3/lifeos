@@ -79,21 +79,73 @@ export async function createFeature(input: {
   return { featureId, sharedPath: sharedDir, agentPath: agentDir, created: true };
 }
 
-/** 读+改共享层 manifest（原子写，失败不改盘）。 */
+/**
+ * 同一份 `feature.json` 的读改写必须串行（与 `review-comments.ts:301-310` 同一手法）。
+ *
+ * 为什么必须有：`mutateManifest` 是 read-modify-write，两个并发调用（并发建两条 Task、
+ * 或 createTask 与 `lifeos_feature_add_task` 撞在一起）会各自读到同一份旧值，后写的那个
+ * **静默覆盖**前一个 —— 不报错、没有日志，只表现为"另一条登记不见了"。
+ * 键到 feature（projectId + featureId）：不同 feature 的文件互不相干，不互相排队。
+ */
+const featureChains = new Map<string, Promise<void>>();
+function serializeFeature<T>(key: string, work: () => Promise<T>): Promise<T> {
+  const prev = featureChains.get(key) ?? Promise.resolve();
+  const next = prev.then(work, work);
+  featureChains.set(key, next.then(() => undefined, () => undefined));
+  return next;
+}
+
+/** 读+改共享层 manifest（原子写，失败不改盘）。同一 feature 的读写串行，避免并发丢改。 */
 async function mutateManifest(
   projectId: string,
   featureId: string,
   mutate: (m: SharedFeatureManifest) => SharedFeatureManifest | FeatureError,
 ): Promise<SharedFeatureManifest | FeatureError> {
   if (!isSafeFeatureId(featureId)) return { code: "invalid_feature_id", message: `featureId 非法：${featureId}` };
-  const current = await readSharedFeature(projectId, featureId);
-  if (current === undefined) return { code: "feature_not_found", message: `找不到 feature ${featureId}（project ${projectId}）` };
-  const next = mutate(current);
-  if ("code" in next) return next;
-  const file = join(sharedFeatureDirOf(projectId, featureId), "feature.json");
-  await writeTextAtomic(file, JSON.stringify(next, null, 2) + "\n");
-  return next;
+  return await serializeFeature(`${projectId}\u0000${featureId}`, async () => {
+    const current = await readSharedFeature(projectId, featureId);
+    if (current === undefined) return { code: "feature_not_found", message: `找不到 feature ${featureId}（project ${projectId}）` };
+    const next = mutate(current);
+    if ("code" in next) return next;
+    const file = join(sharedFeatureDirOf(projectId, featureId), "feature.json");
+    await writeTextAtomic(file, JSON.stringify(next, null, 2) + "\n");
+    return next;
+  });
 }
+
+/**
+ * 只登记 `tasks[]`：`createTask` 建完 Task 就调它（协议 §6.0「两处同时」）。
+ *
+ * 与 `addFeatureTask` 共用 `mutateManifest`（**同一份写实现**，api 2.7）；区别只有两处：
+ * - **不校验 Task 是否存在**：调用方刚把它建出来，再 `listTasks()` 一遍是多余的读；
+ * - `task.md` 的 `Feature:` 行由 `materialize` 直接写，这里不碰文档。
+ */
+export async function appendFeatureTaskEntry(input: {
+  projectId: string;
+  featureId: string;
+  agentId: string;
+  taskId: string;
+}): Promise<{ added: boolean } | FeatureError> {
+  const taskId = input.taskId.trim();
+  if (!/^\d{4}$/.test(taskId)) return { code: "invalid_request", message: `taskId 应为四位编号：${taskId}` };
+  let added = false;
+  const next = await mutateManifest(input.projectId, input.featureId, (m) => {
+    const rawTasks = (m as unknown as { tasks?: unknown }).tasks;
+    const list: Array<{ agentId?: string; projectId?: string; taskId?: string; brief?: string; addedAt?: string }> =
+      Array.isArray(rawTasks) ? rawTasks as typeof list : [];
+    const hit = list.some((task) => task.agentId === input.agentId
+      && task.projectId === input.projectId && task.taskId === taskId);
+    if (hit) return m;   // 幂等：同一三元组不追加第二条（backend 2.3）
+    added = true;
+    return {
+      ...m,
+      tasks: [...list, { agentId: input.agentId, projectId: input.projectId, taskId, addedAt: new Date().toISOString() }],
+    } as SharedFeatureManifest;
+  });
+  if ("code" in next) return next;
+  return { added };
+}
+
 
 /** 加成员：幂等；给该 Agent 建 Agent 层指针目录。 */
 export async function addFeatureMember(input: {

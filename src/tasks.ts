@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { resolveHome } from "./home.ts";
 import { readProjectManifest, sanitizeSegment } from "./projects.ts";
 import { ensureTaskSkeleton, skeletonText, ensureDefaultFeature } from "./project-skeleton.ts";
+import { appendFeatureTaskEntry } from "./features.ts";
 import { createTaskWorktrees } from "./task-worktree.ts";
 import { taskDocRootOf } from "./task-doc-path.ts";
 import {
@@ -18,6 +19,7 @@ import {
   featuresRootOf,
   isSafeFeatureId,
   legacyTasksRootOf,
+  readSharedFeature,
   tasksRootOfFeature,
 } from "./feature.ts";
 
@@ -379,6 +381,29 @@ export async function createTask(ctx: TaskContext, input: {
   if (!isSafeFeatureId(featureId)) {
     return { code: "invalid_feature_id", message: `featureId 不能用作目录名：${featureId}` };
   }
+  /*
+   * 协议 §6.0「必须先有 feature 才有 Task」：非 f-default 的 feature 必须真存在。
+   *
+   * 为什么现在才补：旧代码会在 `features/<不存在的 fid>/tasks/` 下把 Task 建出来——
+   * 目录建成功、task.md 写成功、什么也不报，而 `pnpm home:check` 会把它报成
+   * 「feature 缺少 feature.json」（home-check.ts:281），派发也会 `task_not_in_feature`。
+   * 措辞要可行动：告诉调用方先用 `lifeos_feature_create`（或显式 `f-default`）。
+   */
+  if (featureId !== DEFAULT_FEATURE_ID) {
+    const feature = await readSharedFeature(ctx.projectId, featureId);
+    if (feature === undefined) {
+      return {
+        code: "feature_not_found",
+        message: `找不到 feature ${featureId}（project ${ctx.projectId}）：先用 lifeos_feature_create 建它，或者不传 featureId 归到 f-default`,
+      };
+    }
+    if (feature.projectId !== ctx.projectId) {
+      return {
+        code: "feature_project_mismatch",
+        message: `feature ${featureId} 属于 project ${feature.projectId}，不是 ${ctx.projectId}`,
+      };
+    }
+  }
   const number = await nextTaskNumber(ctx, featureId);
   const id = String(number).padStart(4, "0");
   const dirName = `${id}-${sanitizeSegment(title)}`;
@@ -404,9 +429,27 @@ export async function createTask(ctx: TaskContext, input: {
     typeRulesDir: resolved.source,
     pointer: "（下一步做什么 / 卡在哪——状态只写在这里）",
   }, worktrees.docRoot);
+  /*
+   * 协议 §6.0「必须同时写两处」的后半：`feature.json.tasks[]`（权威）。
+   *
+   * `f-default` 跳过：它是 synthetic，成员是**算出来的**（没登记在别处的那些，§6.4），
+   * 给它写 `tasks[]` 等于把一条可算的规则固态化成需要维护的数据。
+   *
+   * 登记失败**不能**把建 Task 说成失败（文档与工作区已经建好了）：走 `skipped` 通道告知调用方，
+   * 因为它不报错的后果是“转身 lifeos_send 就 task_not_in_feature”，很难联想到是登记没写成。
+   */
+  const skipped: string[] = [...worktrees.skipped];
+  if (featureId !== DEFAULT_FEATURE_ID) {
+    const registered = await appendFeatureTaskEntry({
+      projectId: ctx.projectId, featureId, agentId: ctx.agentId, taskId: id,
+    });
+    if ("code" in registered) {
+      skipped.push(`feature.json.tasks[] 没登记上（${registered.code}: ${registered.message}）—— Task 已建好，但派发会报 task_not_in_feature；用 lifeos_feature_add_task 补登记`);
+    }
+  }
   // 工作区没建出来 / 提交身份没写进去的原因一并交上去：都是**不报错但会默默变坏**的情况，
   // 静默跳过会让 Agent 以为自己在工作区里提交、实际落成用户的全局身份（协议 §3.7 提交与署名）。
-  return { task, ...(worktrees.skipped.length === 0 ? {} : { skipped: worktrees.skipped }) };
+  return { task, ...(skipped.length === 0 ? {} : { skipped }) };
 }
 
 // 同一项目并发取默认 Task 时只造一个（进程内串行；跨进程不是本版目标）。
