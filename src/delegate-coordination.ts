@@ -329,16 +329,34 @@ export async function registerCall(projectId: string, call: DelegateCall): Promi
 
 export type ApplyChildVerdict =
   | { ok: true; file: DelegateCallsFile; call: DelegateCall; child: DelegateChild }
-  // unknown_child 理论不可达（先 findIndex 后 settle），但类型上诚实收下
-  | { ok: false; reason: "call_not_found" | "unknown_child" | "already_terminal" };
+  /**
+   * `not_this_child` = callId 找到了，但那条 child 的会话**不是**当前会话
+   * （reviewer P2-② 的"确认 vs 交付"分界）。
+   */
+  | { ok: false; reason: "call_not_found" | "unknown_child" | "already_terminal" | "not_this_child" };
 
-/** 核销/标失败一个 child 并落盘（串行）。按 call.id + child.callId 精确配对。 */
+/**
+ * 核销/标失败一个 child 并落盘（串行）。按 call.id + child.callId 精确配对。
+ *
+ * ## `ownSessionId`：把"确认"与"交付"分开（reviewer P2-②，架构师裁决）
+ *
+ * 多跳链（architect → arch → coder）里，arch 收到**汇合通知**后调 `back`。
+ * 那次 back 的 `delegateAnchorOf` 会往前找到「architect 派 arch」那条 origin
+ * （它带 callId 与地址），于是看起来像"arch 在交付"。修前它真的会被当成交付核销 ——
+ * 一句"收到汇合通知，我继续处理"就把 architect 的 call 结掉并触发一次汇合，
+ * 链越长上层越早收到"完成"（reviewer `probe-0031r2-convergence-ledger.mjs` 实锤）。
+ *
+ * 判据不是"这条 origin 有没有 callId"（那是**派发时**的事实），而是
+ * **"这条 callId 对应的 child 是不是本会话"**。传了 `ownSessionId` 就校验这一点；
+ * 不传（老调用）不校验 —— 行为与之前一致，不悄悄改变调用方的语义。
+ */
 export async function applyChildVerdict(
   projectId: string,
   parentAgentId: string,
   parentSessionId: string,
   childCallId: string,
   verdict: { status: "done"; receiptText: string } | { status: "failed"; reason: string },
+  ownSessionId?: string,
 ): Promise<ApplyChildVerdict> {
   return await serial(projectId, async () => {
     const file = await readCalls(projectId);
@@ -347,6 +365,17 @@ export async function applyChildVerdict(
       && c.children.some((ch) => ch.callId === childCallId),
     );
     if (callIndex < 0) return { ok: false as const, reason: "call_not_found" as const };
+    /*
+     * 归属校验：这条 child 必须**属于本会话**。
+     * 不满足时返回 `not_this_child`（而不是 call_not_found）——
+     * 调用方据此区分"这不是我的账"与"账本里压根没有"，并给出不同的处置。
+     */
+    if (ownSessionId !== undefined && ownSessionId !== "") {
+      const child = file.calls[callIndex]!.children.find((ch) => ch.callId === childCallId);
+      if (child === undefined || child.childSessionId !== ownSessionId) {
+        return { ok: false as const, reason: "not_this_child" as const };
+      }
+    }
     const call = file.calls[callIndex]!;
     const applied = verdict.status === "done"
       ? settleChild(call, childCallId, verdict.receiptText, new Date().toISOString())

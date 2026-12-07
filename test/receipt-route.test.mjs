@@ -290,3 +290,51 @@ test("R-17d delegateAnchorOf：回执到达的 origin 同样跳过（receipt:tru
   ]);
   assert.deepEqual(anchor, { parentAgentId: "arch", parentSessionId: "s-arch", callId: "dc-1#1" });
 });
+
+// ---- Task 0031 · P2-②：多跳场景下"对汇合通知 back"的完整语义 ----
+
+test("R-18 多跳：汇合通知那一轮的 back 能解析到更早的派活方（这是改进，旧语义下中层无法向上回执）", async () => {
+  // 现场（reviewer probe-0031r2-convergence-back2.mjs 的 ②）：architect 派活给 arch，
+  // arch 又派给 coder；coder 回执后 arch 收到**汇合通知**（无地址无 callId）。
+  // arch 对汇合通知 back：
+  //   修前 → no_initiator_session（architect 的 call 永远 open，上层盲等）
+  //   修后 → 投给 architect（多跳链能收口）
+  const { receiptRouteOf } = await fresh("receipt-route");
+  const route = receiptRouteOf([
+    agentOrigin("architect", "s-architect"),          // ① architect 派活给 arch（带地址 + callId）
+    { kind: "agent", agentId: "coder", via: "lifeos_delegate" }, // ② 汇合通知到达（无地址无 callId）
+  ]);
+  assert.deepEqual(route, { ok: true, agentId: "architect", sessionId: "s-architect" },
+    "多跳：中层收到汇合通知后能向上回执（旧语义下报错，architect 永远等不到）");
+});
+
+test("R-18b 单跳：没有更早的派活 → 仍然是 no_initiator_session（与上一条不矛盾）", async () => {
+  // 单跳会话里只有"汇合通知"这一条 agent origin（它自己没被任何人派活过）→ 真没有地址。
+  const { receiptRouteOf } = await fresh("receipt-route");
+  const route = receiptRouteOf([{ kind: "agent", agentId: "coder", via: "lifeos_delegate" }]);
+  assert.deepEqual(route, { ok: false, reason: "no_initiator_session" });
+});
+
+test("R-18c 多跳时核销锚点指向『别人派本会话』那条，但核销要求 child 属于本会话（P2-② 的分界）", async () => {
+  // 这条把"锚点找得到"与"能不能核销"分开：
+  // 锚点确实找到 architect 的 callId（R-18 的路线），但那条 child 的会话是 s-arch，
+  // 若这一轮跑在别的会话里 → applyChildVerdict 的 ownSessionId 校验会挡住（见 S-2/S-3）。
+  const { delegateAnchorOf } = await fresh("receipt-route");
+  const anchor = delegateAnchorOf([
+    { kind: "agent", agentId: "architect", initiatorSessionId: "s-architect", callId: "dc-0#1" },
+    { kind: "agent", agentId: "coder", via: "lifeos_delegate" },
+  ]);
+  assert.deepEqual(anchor, { parentAgentId: "architect", parentSessionId: "s-architect", callId: "dc-0#1" },
+    "锚点自己看不出归属 —— 归属由 applyChildVerdict(ownSessionId) 判（两条断言合起来才是完整语义）");
+});
+
+test("R-18d 活性（接线）：settleDelegateReceiptIfMatched 必须把本会话传进核销", async () => {
+  // 纯函数层（S-1…S-4）守的是 applyChildVerdict 的判据；这条守**调用方有没有用上它**。
+  // 没有这条，把 `}, ctx.sessionId)` 改回 `})` 之后纯函数测试全绿而生产路径已经没有归属校验
+  // （本轮第一次活性验证就是这样失败的 —— 见 log 2026-12-07 第三轮）。
+  const { readFile } = await import("node:fs/promises");
+  const source = await readFile(new URL("../src/agent-tools.ts", import.meta.url), "utf8");
+  const callSite = source.slice(source.indexOf("const applied = await applyChildVerdict("));
+  const call = callSite.slice(0, callSite.indexOf(");") + 2);
+  assert.match(call, /ctx\.sessionId/, `核销必须带上本会话（ownSessionId）：实际调用为 ${call.replace(/\s+/g, " ")}`);
+});

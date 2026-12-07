@@ -141,11 +141,20 @@ test("D-1 两个 child：一回执不唤醒，全回执恰一次汇合（含两�
     assert.match(convergence.text, /\[完成\] reviewer/, "含 reviewer 摘要");
     assert.equal(archPrompts().length, before + 1, "汇合恰好一次（不逐条打断）");
 
-    // 汇合回合的 origin：最后核销 child 的身份 + via=lifeos_delegate + 无回执地址（防误 back）
+    /*
+     * 汇合回合的 origin：最后核销 child 的身份 + via=lifeos_delegate + 无回执地址 + 无 callId。
+     *
+     * 断言口径在 Task 0031 · P2-② 改过一次（reviewer 指出旧断言描述的行为已不存在）：
+     * 修前这里写「parent 对它 back 会得到可行动报错」，而 P1-3 之后**无地址的 origin 只是"继续往前找"**，
+     * 所以单跳场景报错、多跳场景会投给更早的派活方。两条各自成立、互不矛盾：
+     * 单跳没有更早的派活 → no_initiator_session；多跳有 → 投出去（这是**改进**，见下一条用例）。
+     * 本断言只管"汇合通知自己不带地址与 callId"这件事（它不该冒充派活）。
+     */
     const archOrigin = originsOfState(archState).at(-1);
     assert.equal(archOrigin?.via, "lifeos_delegate");
     assert.equal(archOrigin?.agentId, "reviewer", "origin 用最后核销 child 的身份");
-    assert.equal(archOrigin?.initiatorSessionId, undefined, "汇合通知不带回执地址（parent 对它 back 会得到可行动报错）");
+    assert.equal(archOrigin?.initiatorSessionId, undefined, "汇合通知自己不带回执地址（不冒充派活）");
+    assert.equal(archOrigin?.callId, undefined, "汇合通知自己不带 callId（否则会被当成 child 派发）");
 
     // 账本：settledAt 落盘
     const file2 = await callsFileOf(home);

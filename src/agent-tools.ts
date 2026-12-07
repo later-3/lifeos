@@ -185,9 +185,18 @@ async function settleDelegateReceiptIfMatched(
   const anchor = delegateAnchorOf(origins);
   if (anchor === undefined) return undefined;
   const { parentAgentId, parentSessionId, callId: childCallId } = anchor;
+  /*
+   * `ownSessionId` = **本会话**：核销要求这条 callId 对应的 child 就是本会话
+   * （reviewer P2-② 的"确认 vs 交付"分界，架构师裁决）。
+   *
+   * 为什么必须有：多跳链（architect → arch → coder）里，arch 收到**汇合通知**后 back。
+   * 那次 back 的锚点往前找到的是「architect 派 arch」那条 origin（带 callId 与地址），
+   * 不校验的话一句"收到汇合通知，我继续处理"会被当成交付回执核销掉 architect 的 call
+   * 并立刻触发一次汇合 —— 链越长上层越早收到"完成"（reviewer 探针实锤）。
+   */
   const applied = await applyChildVerdict(ctx.projectId, parentAgentId, parentSessionId, childCallId, {
     status: "done", receiptText,
-  });
+  }, ctx.sessionId);
   if (!applied.ok) {
     if (applied.reason === "already_terminal") {
       // 重复回执：幂等，不报错也不二次投递（第一次摘要已入库，第二次不比它更真）
@@ -196,7 +205,12 @@ async function settleDelegateReceiptIfMatched(
         details: { agent: parentAgentId, sessionId: parentSessionId, conversationCreated: false, queued: false, completionWillArriveIn: null, direction: "back" },
       };
     }
-    return undefined; // call_not_found → 普通 send 的 back，走原路径
+    /*
+     * `not_this_child`：找到了 callId，但那条 child 的会话**不是本会话** ——
+     * 说明这一轮 back 是"确认"（比如对汇合通知的答复），不是"交付"。
+     * 走普通回执投递（回到派活方），**不核销**别人的 call。
+     */
+    return undefined; // call_not_found / not_this_child → 普通 send 的 back，走原路径
   }
   const call = applied.call;
   const remaining = openCallsForParent(applied.file.calls, call.parentAgentId, call.parentSessionId);
@@ -204,8 +218,19 @@ async function settleDelegateReceiptIfMatched(
   if (remaining.length === 0) {
     /*
      * 全部终态 → 恰一次汇合。origin 用最后核销 child 的身份 + via=lifeos_delegate，
-     * **不带 initiatorSessionId**：这轮不是派活，parent 对汇合通知调 back 会得到
-     * no_initiator_session（可行动报错），不会把回执地址错挂到汇合通知上。
+     * **不带 initiatorSessionId 与 callId**：这轮不是派活，也不是"派给某人"。
+     *
+     * 修前这里写着「parent 对汇合通知调 back 会得到 no_initiator_session」——
+     * 那句话在 Task 0031 · P1-3 之后**已经不成立**（reviewer P2-② 实测）：
+     * 无地址的 origin 现在只是"继续往前找"，于是多跳链里 parent 若曾被别人派活过，
+     * back 会解析到**那条更早的派活**并投出去。
+     *
+     * 现行为（架构师裁决保留）：**能投** —— 这点是对的，旧语义下多跳链的中层
+     * （architect → arch → coder 里的 arch）收到汇合通知后**根本没法向上回执**，
+     * architect 的 call 永远 open。
+     * 风险已封在核销侧：`settleDelegateReceiptIfMatched` 要求 callId 对应的 child
+     * **就是本会话**（`applyChildVerdict(..., ownSessionId)`），所以"收到汇合通知后的确认语"
+     * 只会作为普通回执投递，不会核销别人的 call、也不会提前触发汇合。
      */
     const selfName = ((await readAgent(ctx.agentId))?.name ?? "").trim();
     const origin: TurnOrigin = {
