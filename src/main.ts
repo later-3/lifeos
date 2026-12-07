@@ -7,6 +7,7 @@ import { createApp } from "./server.ts";
 import { initLogs } from "./logging.ts";
 import { ensureMediaDir } from "./media.ts";
 import { backfillUserLayer } from "./user-layer-backfill.ts";
+import { backfillChildLinksOnce } from "./child-link-backfill.ts";
 import { syncCompactionSettings } from "./compaction-settings-file.ts";
 import { log } from "./logging.ts";
 
@@ -28,6 +29,20 @@ await ensureMediaDir(home);   // 媒体库目录与说明文件（协议 §5.2�
 // 用户层回填（协议 §4.2.1 · Task 0035）：存量全局项目不会重走注册，所以这里补一次。
 // create-only、幂等；失败只留一条 warn（不阻断启动，home:check 会把缺口报出来）。
 await backfillUserLayer(home);
+/*
+ * 子边回填（Task 0005 · 跨 Agent 子树）：把历史派活关系补成父会话里的 `lifeos_child_link`。
+ * 一次性（写标记，跑过就跳过）；幂等；失败只 warn —— 补边是**加速器**，不是启动前提：
+ * 就算它没跑成，新派活照旧写边，只是老数据在树里暂时看不见。
+ */
+const childLinks = await backfillChildLinksOnce({ home }).catch((error: unknown) => {
+  void log.warn("main", "startup", "子边回填失败（不影响启动）", {
+    details: { message: error instanceof Error ? error.message : String(error) },
+  });
+  return undefined;
+});
+if (childLinks !== undefined && !childLinks.skipped) {
+  console.log(`子边回填：扫描 ${childLinks.scanned} 条会话，补 ${childLinks.linked} 条边${childLinks.failed > 0 ? `，${childLinks.failed} 条失败` : ""}`);
+}
 /*
  * 压缩阈值同步（Task 0041 · S2 · D4）：把 `reserveTokens = max(窗口 × 0.15, 32000)` 按模型写进
  * `config/settings.json` 的 `compaction.modelOverrides`。
