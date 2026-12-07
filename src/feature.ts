@@ -107,6 +107,76 @@ export type SharedFeatureManifest = {
   createdAt?: string;
 };
 
+/**
+ * 一个 Task 登记在 `tasks[]` 里的**宽松形状**（写侧用：容忍老数据缺字段）。
+ *
+ * 为什么用宽松形状而不是 `SharedFeatureManifest["tasks"][number]`（严格三元组）：
+ * 写侧要做的是"读出来 → 改 → 写回去"，读出来的东西必须能原样带回去；
+ * 严格类型会把"缺 projectId 的老条目"变成编出来的值（那是猜）。
+ * 严格形状留给读侧（`readSharedFeature` 已经过滤成严格三元组）。
+ */
+export type FeatureTaskEntry = {
+  agentId?: string;
+  projectId?: string;
+  taskId?: string;
+  brief?: string;
+  addedAt?: string;
+};
+
+/**
+ * 从 manifest 里取 `tasks[]`（**写侧唯一取法**）。
+ *
+ * 为什么抽出来（reviewer P2-④，上轮与这轮各提过一次）：`appendFeatureTaskEntry` 与
+ * `addFeatureTask` 各自写了一遍 `Array.isArray(rawTasks) ? rawTasks as … : []` 与各自的匿名结构。
+ * 两份实现不会报错，只会慢慢漂 —— 其中一处下次加字段（比如 `addedAt` 的格式）另一处就跟不上，
+ * 而"登记"是一个跨两条路径的事实（建 Task / 事后补登记），漂了很难发现。
+ */
+export function tasksOf(manifest: { tasks?: unknown }): FeatureTaskEntry[] {
+  const raw = manifest.tasks;
+  return Array.isArray(raw) ? raw.filter((item): item is FeatureTaskEntry => typeof item === "object" && item !== null) : [];
+}
+
+/** 同一三元组（agent × project × task）是否已登记 —— 幂等判据只有这一处。 */
+export function sameFeatureTask(entry: FeatureTaskEntry, wanted: { agentId: string; projectId: string; taskId: string }): boolean {
+  return entry.agentId === wanted.agentId
+    && entry.projectId === wanted.projectId
+    && entry.taskId === wanted.taskId;
+}
+
+/** `tasks[]` 的**严格**形状（写回时用：`readSharedFeature` 读出来的就是它）。 */
+type StrictFeatureTask = NonNullable<SharedFeatureManifest["tasks"]>[number];
+
+/**
+ * 在 `tasks[]` 里追加一条（调用方负责先判幂等；纯函数，不改入参）。
+ *
+ * 入参用宽松形状（`FeatureTaskEntry`）是为了能原样带回老条目；
+ * 出口用严格形状是为了让 `SharedFeatureManifest` 的 `exactOptionalPropertyTypes` 成立 ——
+ * 这不是强转，而是"老条目里缺的字段本来就不该被我们编出来"。
+ */
+export function withTask(
+  manifest: SharedFeatureManifest,
+  entry: FeatureTaskEntry & { agentId: string; projectId: string; taskId: string },
+): SharedFeatureManifest {
+  const kept: StrictFeatureTask[] = tasksOf(manifest)
+    .filter((item): item is FeatureTaskEntry & { agentId: string; projectId: string; taskId: string } =>
+      typeof item.agentId === "string" && typeof item.projectId === "string" && typeof item.taskId === "string")
+    .map((item) => ({
+      agentId: item.agentId,
+      projectId: item.projectId,
+      taskId: item.taskId,
+      ...(item.brief !== undefined ? { brief: item.brief } : {}),
+    }));
+  return {
+    ...manifest,
+    tasks: [...kept, {
+      agentId: entry.agentId,
+      projectId: entry.projectId,
+      taskId: entry.taskId,
+      ...(entry.brief !== undefined ? { brief: entry.brief } : {}),
+    }],
+  };
+}
+
 /** 读共享层 `feature.json`；读不到或形状不对 → `undefined`（由调用方决定报什么错）。 */
 export async function readSharedFeature(projectId: string, featureId: string): Promise<SharedFeatureManifest | undefined> {
   if (!isSafeFeatureId(featureId)) return undefined;

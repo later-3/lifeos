@@ -22,8 +22,12 @@ import {
   isSafeFeatureId,
   newFeatureId,
   readSharedFeature,
+  sameFeatureTask,
   sharedFeatureDirOf,
   sharedFeaturesRootOf,
+  tasksOf,
+  withTask,
+  type FeatureTaskEntry,
   type SharedFeatureManifest,
 } from "./feature.ts";
 import { listTasks } from "./tasks.ts";
@@ -140,17 +144,11 @@ export async function appendFeatureTaskEntry(input: {
    */
   try {
     const next = await mutateManifest(input.projectId, input.featureId, (m) => {
-      const rawTasks = (m as unknown as { tasks?: unknown }).tasks;
-      const list: Array<{ agentId?: string; projectId?: string; taskId?: string; brief?: string; addedAt?: string }> =
-        Array.isArray(rawTasks) ? rawTasks as typeof list : [];
-      const hit = list.some((task) => task.agentId === input.agentId
-        && task.projectId === input.projectId && task.taskId === taskId);
-      if (hit) return m;   // 幂等：同一三元组不追加第二条（backend 2.3）
+      // 取法与幂等判据都来自 feature.ts（一处实现，reviewer P2-④）
+      const wanted = { agentId: input.agentId, projectId: input.projectId, taskId };
+      if (tasksOf(m).some((entry) => sameFeatureTask(entry, wanted))) return m;   // 幂等（backend 2.3）
       added = true;
-      return {
-        ...m,
-        tasks: [...list, { agentId: input.agentId, projectId: input.projectId, taskId, addedAt: new Date().toISOString() }],
-      } as SharedFeatureManifest;
+      return withTask(m, { ...wanted, addedAt: new Date().toISOString() });
     });
     if ("code" in next) return next;
     return { added };
@@ -219,20 +217,25 @@ export async function addFeatureTask(input: {
   const brief = input.brief?.trim() ?? "";
   let added = false;
   const next = await mutateManifest(input.projectId, input.featureId, (m) => {
-    const rawTasks = (m as unknown as { tasks?: unknown }).tasks;
-    const list: Array<{ agentId?: string; projectId?: string; taskId?: string; brief?: string; addedAt?: string }> =
-      Array.isArray(rawTasks) ? rawTasks as typeof list : [];
-    const idx = list.findIndex((t) => t.agentId === input.agentId && t.projectId === input.projectId && t.taskId === taskId);
-    if (idx >= 0) {
-      const list2 = [...list];
-      list2[idx] = { ...list2[idx], ...(brief !== "" ? { brief } : {}) };
-      return { ...m, tasks: list2 } as SharedFeatureManifest;
+    // 同一份取法/判据（feature.ts）：这条路径与 appendFeatureTaskEntry 共用，不再各写一遍
+    const wanted = { agentId: input.agentId, projectId: input.projectId, taskId };
+    const existing = tasksOf(m).find((entry) => sameFeatureTask(entry, wanted));
+    if (existing !== undefined) {
+      if (brief === "") return m;   // 已登记且没给新 brief → 原样返回
+      // 只更新那一条的 brief：用 withTask 会追加，所以这里显式重建整表但走同一份 tasksOf
+      const kept = tasksOf(m)
+        .filter((entry): entry is FeatureTaskEntry & { agentId: string; projectId: string; taskId: string } =>
+          typeof entry.agentId === "string" && typeof entry.projectId === "string" && typeof entry.taskId === "string")
+        .map((entry) => (sameFeatureTask(entry, wanted)
+          ? { agentId: entry.agentId, projectId: entry.projectId, taskId: entry.taskId, brief }
+          : {
+            agentId: entry.agentId, projectId: entry.projectId, taskId: entry.taskId,
+            ...(entry.brief !== undefined ? { brief: entry.brief } : {}),
+          }));
+      return { ...m, tasks: kept };
     }
     added = true;
-    return {
-      ...m,
-      tasks: [...list, { agentId: input.agentId, projectId: input.projectId, taskId, ...(brief !== "" ? { brief } : {}), addedAt: new Date().toISOString() }],
-    } as SharedFeatureManifest;
+    return withTask(m, { ...wanted, ...(brief !== "" ? { brief } : {}), addedAt: new Date().toISOString() });
   });
   if ("code" in next) return next;
 

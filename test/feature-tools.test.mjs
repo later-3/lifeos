@@ -115,3 +115,24 @@ test("A-5 能力过滤：普通 Agent 看不到 add_member/add_task，feature-ad
   assert.ok(admin.includes("lifeos_feature_add_member"));
   assert.ok(admin.includes("lifeos_feature_add_task"));
 });
+
+// ---- Task 0031 · P2-④：tasks[] 的取法与幂等判据只有一处实现 ----
+
+test("A-6 tasks[] 解析不复制：features.ts 不得再自己 Array.isArray(rawTasks)，判据走 feature.ts", async () => {
+  // 上两轮各提过一次的同一件事：两条写路径各自声明匿名结构与各自的 Array.isArray。
+  // 这条守结构（行为断言在 A-3/A-3b 与 task-feature-registration 里）。
+  const { readFile } = await import("node:fs/promises");
+  const features = await readFile(new URL("../src/features.ts", import.meta.url), "utf8");
+  const code = features.split("\n").filter((line) => {
+    const t = line.trim();
+    return !t.startsWith("*") && !t.startsWith("//") && !t.startsWith("/*");
+  }).join("\n");
+  assert.equal(code.includes("Array.isArray(rawTasks)"), false,
+    "features.ts 不得再自己解析 tasks[]（用 feature.ts 的 tasksOf）");
+  assert.ok(code.includes("tasksOf("), "必须用共享的 tasksOf");
+  assert.ok(code.includes("sameFeatureTask("), "幂等判据必须用共享的 sameFeatureTask");
+
+  const feature = await readFile(new URL("../src/feature.ts", import.meta.url), "utf8");
+  assert.ok(feature.includes("export function tasksOf"), "tasksOf 必须在 feature.ts 里（一处实现）");
+  assert.ok(feature.includes("export function withTask"), "withTask 必须在 feature.ts 里");
+});

@@ -79,12 +79,25 @@ test("F3 f-default 不登记（协议 §6.4：成员是算出来的，不是登�
   assert.ok(!("code" in created));
   assert.equal(created.task.featureId, "f-default", "前置：没传 featureId 就归 f-default");
 
+  /*
+   * 上一版这条包在 `if (await exists(file))` 里（reviewer P2-③ 上轮与这轮各提过一次）：
+   * 文件不存在就整条跳过 → 恒真断言。它守不住"不该登记"这件事。
+   *
+   * 现在的口径：
+   *   ① 共享层文件**必须存在**（`ensureDefaultTask`/建 Task 会 ensure 它）——
+   *      不存在就说明前置没成立，必须先红（testing 2.26：先断言被测对象存在）；
+   *   ② 存在时 `tasks[]` **必须为空**。
+   * 两步都用 assert（不是 if），所以任何一步不成立都变红。
+   */
   const file = join(home, "projects", "workspace", "features", "f-default", "feature.json");
-  if (await exists(file)) {
-    const manifest = JSON.parse(await readFile(file, "utf8"));
-    const hit = (manifest.tasks ?? []).some((task) => task.taskId === created.task.id && task.agentId === "lifeosagent");
-    assert.equal(hit, false, "f-default.tasks[] 不该写入（那会把可算的规则固化成要维护的数据）");
-  }
+  assert.ok(await exists(file), `前置：共享层 f-default 的 feature.json 必须存在（${file}）`);
+  const manifest = JSON.parse(await readFile(file, "utf8"));
+  assert.ok(Array.isArray(manifest.tasks) || manifest.tasks === undefined,
+    `tasks 字段形状异常：${JSON.stringify(manifest.tasks)}`);
+  assert.deepEqual(manifest.tasks ?? [], [],
+    `f-default.tasks[] 必须为空（实际 ${JSON.stringify(manifest.tasks)}）—— 它的成员是算出来的，不是登记的`);
+  // 而且那条 Task 确实建出来了（证明上面"没登记"不是因为它压根没建成功）
+  assert.ok(await exists(join(created.task.docPath, "task.md")), "前置：Task 本身必须建出来了");
 });
 
 test("F4 feature 不存在 → feature_not_found，且不留下孤儿 Task 目录", async () => {
