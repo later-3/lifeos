@@ -35,7 +35,7 @@ import {
 import { appendPeerCall, peerProgressDetails, type PeerToolDetails, type SessionEntryWriter } from "./peer-call.ts";
 import { originsOf, type TurnOrigin } from "./turn-origin.ts";
 import { activeScopeOf } from "./session-scope.ts";
-import { delegateAnchorOf, receiptRouteErrorText, receiptRouteOf } from "./receipt-route.ts";
+import { delegateAnchorOf, isDeliveryTurnOf, receiptRouteErrorText, receiptRouteOf } from "./receipt-route.ts";
 import { addMember, attachSession, createRoom, readRoom, removeMember, roomOfSession, roomsOfSession, sessionsRelatedTo, type Room, type RoomSession } from "./room.ts";
 import { readRoomMessages } from "./room-messages.ts";
 import {
@@ -167,7 +167,7 @@ type OriginEntryLike = { type?: string; customType?: string; data?: unknown };
  *
  * 未命中（普通 send 的 back）→ undefined，走原投递路径，零行为变化。
  */
-async function settleDelegateReceiptIfMatched(
+export async function settleDelegateReceiptIfMatched(
   ctx: ToolContext,
   origins: TurnOrigin[],
   receiptText: string,
@@ -175,28 +175,36 @@ async function settleDelegateReceiptIfMatched(
 ): Promise<AgentToolResult<PeerToolDetails> | undefined> {
   if (ctx.sessionId === undefined || ctx.sessionId === "") return undefined;
   /*
-   * 取核销锛点（**跳过无 callId 的 agent origin**）——与 `receiptRouteOf` 同一套判据，
-   * 实现只有一份（`delegateAnchorOf`，receipt-route.ts）。
+   * 判据一（reviewer 第三轮 P1）：**这一轮必须是"别人派活给我"**，否则不算交付。
    *
-   * 修前：这里取**最后一条 kind:"agent"** 就 break —— HTTP 直投的 `{kind:"agent", via:"http"}`
-   * 没有 callId，于是 `childCallId === ""` → 当普通 send 处理 → 真正的 delegate 回执核销不了，
-   * call 永远 open（reviewer P1-3 的 delegate 同根因）。
+   * 上一轮的判据是 `child.childSessionId === ctx.sessionId`，而两者在真实链路里**恒等**
+   * （`childSessionId` 就是子 Agent 调 back 时所在的那条会话），所以它永不触发 ——
+   * arch 对汇合通知的一句确认语照样被核销成交付（reviewer 3 跳实测）。
+   *
+   * 现在读**本轮 origin**（分支里最后一条）的形状：`isDeliveryTurnOf()` 一处判定，
+   * 三种形态各有可辨字段（无 receipt 且有 callId / 无 callId / 有 receipt / user）。
    */
-  const anchor = delegateAnchorOf(origins);
-  if (anchor === undefined) return undefined;
-  const { parentAgentId, parentSessionId, callId: childCallId } = anchor;
   /*
-   * `ownSessionId` = **本会话**：核销要求这条 callId 对应的 child 就是本会话
-   * （reviewer P2-② 的"确认 vs 交付"分界，架构师裁决）。
+   * **单一判据**（reviewer 第三轮 P1）：锚点只能是**本轮 origin**，而且它必须是"派活给我"。
    *
-   * 为什么必须有：多跳链（architect → arch → coder）里，arch 收到**汇合通知**后 back。
-   * 那次 back 的锚点往前找到的是「architect 派 arch」那条 origin（带 callId 与地址），
-   * 不校验的话一句"收到汇合通知，我继续处理"会被当成交付回执核销掉 architect 的 call
-   * 并立刻触发一次汇合 —— 链越长上层越早收到"完成"（reviewer 探针实锤）。
+   * 为什么不再用 `delegateAnchorOf()`（往后扫）：它找的是"最近一条有 callId 的 agent origin"，
+   * 在"汇合通知"那一轮会**跳过本轮**、找到更早的派活 —— 那正是确认语被当成交付的路径。
+   * 上一轮用 `ownSessionId` 兜，但 `childSessionId === ctx.sessionId` 在真实链路里恒等，兜不住。
+   *
+   * 现在两件事合并成一件事：**这一轮是谁发起的（最后一条 origin）**。
+   * - 派活给我（有 callId、无 receipt）→ 核销，锚点就是它自己；
+   * - 汇合通知（无 callId）/ 收到回执（receipt）/ 用户 → 不核销。
+   * 一处判定（`isDeliveryTurnOf`）、一处取锚点（本轮 origin），没有第二个可以漂的地方。
    */
+  const currentTurn = origins.at(-1);
+  if (currentTurn === undefined || currentTurn.kind !== "agent") return undefined;
+  if (!isDeliveryTurnOf(currentTurn)) return undefined;
+  const { agentId: parentAgentId, callId: childCallId } = currentTurn;
+  const parentSessionId = currentTurn.initiatorSessionId ?? "";
+  if (childCallId === undefined || childCallId === "" || parentSessionId === "") return undefined;
   const applied = await applyChildVerdict(ctx.projectId, parentAgentId, parentSessionId, childCallId, {
     status: "done", receiptText,
-  }, ctx.sessionId);
+  });
   if (!applied.ok) {
     if (applied.reason === "already_terminal") {
       // 重复回执：幂等，不报错也不二次投递（第一次摘要已入库，第二次不比它更真）
@@ -206,11 +214,20 @@ async function settleDelegateReceiptIfMatched(
       };
     }
     /*
-     * `not_this_child`：找到了 callId，但那条 child 的会话**不是本会话** ——
-     * 说明这一轮 back 是"确认"（比如对汇合通知的答复），不是"交付"。
-     * 走普通回执投递（回到派活方），**不核销**别人的 call。
+     * 走到这里的三种情形，**后续行为取决于 receiptRouteOf**（不是统一的"走普通投递"，reviewer P2-③）：
+     *
+     * - `call_not_found`：这个 callId 不在**这条 parent 会话**的账本里 ——
+     *   通常是普通 send 的 back（不是 delegate child），投给派活方，零行为变化。
+     * - `not_this_child`：账本里有这条 callId，但 child 的会话不是本会话。
+     *   现在**理论上不可达**（判据一已经用 receipt 把"答复"挡在外面，见上），
+     *   保留它是为了"将来出现新形状时挡在核销之外，而不是默默核销一个不相干的 call"。
+     * - `unknown_child` / `already_terminal` 已在上面各自处理。
+     *
+     * 返回 undefined 之后，调用方（deliverBackReceipt）会用 `receiptRouteOf` 继续解析地址：
+     *   单跳 + 汇合通知 → 没有更早的派活 → `no_initiator_session`（可行动报错）
+     *   多跳 + 汇合通知 → 投给更早的派活方（能投，但不核销 —— 这是 review 认可的语义）
      */
-    return undefined; // call_not_found / not_this_child → 普通 send 的 back，走原路径
+    return undefined;
   }
   const call = applied.call;
   const remaining = openCallsForParent(applied.file.calls, call.parentAgentId, call.parentSessionId);
@@ -228,9 +245,19 @@ async function settleDelegateReceiptIfMatched(
      * 现行为（架构师裁决保留）：**能投** —— 这点是对的，旧语义下多跳链的中层
      * （architect → arch → coder 里的 arch）收到汇合通知后**根本没法向上回执**，
      * architect 的 call 永远 open。
-     * 风险已封在核销侧：`settleDelegateReceiptIfMatched` 要求 callId 对应的 child
-     * **就是本会话**（`applyChildVerdict(..., ownSessionId)`），所以"收到汇合通知后的确认语"
-     * 只会作为普通回执投递，不会核销别人的 call、也不会提前触发汇合。
+     *
+     * 风险封在核销侧，判据是**本轮 origin**（reviewer 第三轮 P1 修正后的口径）：
+     *
+     * | 本轮 origin | back 的去向 | 核销吗 |
+     * |---|---|---|
+     * | ① `{agent, initiatorSessionId, callId}`（派活给我，无 receipt） | 投给派活方 | **核销** |
+     * | ② `{agent, via:"lifeos_delegate"}`（**汇合通知**，无 callId） | 单跳报 no_initiator_session / 多跳投给更早派活方 | 不核销 |
+     * | ③ `{..., callId, receipt:true}`（收到别人的回执） | 投给派活方 | 不核销 |
+     * | ④ `{kind:"user"}`（用户发起） | 投给派活方 | 不核销 |
+     *
+     * 上一轮用 `childSessionId === ctx.sessionId` 兜，但两者在真实链路里恒等（childSessionId
+     * 就是子 Agent 调 back 时所在的会话），所以它永不触发 —— ②的确认语照样被核销成交付。
+     * 现在判据合并成**一处**：`isDeliveryTurnOf(本轮 origin)`，三种形态各有可辨字段。
      */
     const selfName = ((await readAgent(ctx.agentId))?.name ?? "").trim();
     const origin: TurnOrigin = {

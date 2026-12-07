@@ -67,6 +67,42 @@ export function receiptRouteErrorText(reason: "no_agent_origin" | "no_initiator_
 }
 
 /**
+ * 这一轮（`origin` = 会话分支里**最后一条** origin）是不是"别人派活给我"——
+ * 即：这一轮 back 算不算**交付**。
+ *
+ * ## 为什么必须有它（reviewer 第三轮 P1）
+ *
+ * 上一轮的判据是 `child.childSessionId === ctx.sessionId`。两者**在真实链路里恒等**：
+ * `childSessionId` 是派发时写进账本的"子 Agent 干活的那条会话"（`agent-tools.ts:1246`），
+ * 而 `ctx.sessionId` 是子 Agent 调 back 时所在的会话 —— 同一个值。
+ * 于是校验永不触发，arch 对汇合通知的一句确认语照样被核销成交付（reviewer 3 跳实测）。
+ *
+ * ## 判据：看**本轮 origin 的形状**（三种形态各有可辨字段）
+ *
+ * | 本轮 origin | 谁发起的 | back 算交付吗 |
+ * |---|---|---|
+ * | `{kind:"agent", agentId, initiatorSessionId, callId}`（**无 receipt**） | 别人**派活给我** | **算** |
+ * | `{kind:"agent", agentId, via:"lifeos_delegate"}`（**无 callId**） | **汇合通知** | 不算 |
+ * | `{..., callId, receipt:true}` | 收到**别人的回执** | 不算（我在答复） |
+ * | `{kind:"user"}` | 用户 | 不算 |
+ *
+ * 关键：必须读**最后一条** origin（= 本轮），不能往后扫。
+ * 上一轮 `delegateAnchorOf` 是往后扫的，于是在"汇合通知"那一轮会跳过本轮、
+ * 找到更早的派活 origin，把确认语当成交付 —— 这是同一件事的两个视角，
+ * 而"本轮是谁发起的"只有最后一条 origin 能回答（`lastOriginOf` 的语义）。
+ *
+ * `callId` 的存在说明"这条 origin 由 delegate 派发写入"；`receipt` 的存在说明
+ * "这条 origin 由回执投递写入"（`agent-tools.ts:325`，Task 0057）。
+ * 两者都是**已有标记**，不需要发明新字段（api 2.13 的正向用法）。
+ */
+export function isDeliveryTurnOf(origin: TurnOrigin | undefined): boolean {
+  if (origin === undefined || origin.kind !== "agent") return false;
+  if (origin.receipt === true) return false;                 // ③ 收到别人的回执：我在答复，不是交付
+  if (origin.callId === undefined || origin.callId === "") return false;  // ② 汇合通知 / HTTP 身份：没有派活锚点
+  return true;                                               // ① 派活给我
+}
+
+/**
  * delegate child 的**核销锚点**：从 origin 流里取`(parentAgentId, parentSessionId, callId)`。
  *
  * 与 `receiptRouteOf` 同一套判据（同类事实不用两套规则，reviewer P1-3 的 delegate 同根因）：

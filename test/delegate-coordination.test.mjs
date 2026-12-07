@@ -206,7 +206,16 @@ test("childByCallId：精确取；取不到 undefined（不兜底）", () => {
   assert.equal(childByCallId(c, "t#2"), undefined);
 });
 
-// ---- Task 0031 · P2-②：核销要求 child 属于本会话（"确认"与"交付"分开） ----
+// ---- Task 0031 · P2-②：`applyChildVerdict` 的可选归属校验（**函数层**） ----
+//
+// ⚠️ 读这组用例前必须知道（reviewer 第三轮 P1）：
+// 这些用例用 `ownSessionId="s-arch-other"` —— **真实链路不存在的组合**。
+// 生产路径上 `child.childSessionId === ctx.sessionId` 恒等，所以这个参数**挡不住确认语**；
+// 判据后来换成了"本轮 origin 是否由 delegate 派发写入"（见 `delegate-confirm-vs-deliver.test.mjs` 的 R3 系列，
+// 那里用真实会话值、并按三种形态各一条）。
+//
+// 保留这组用例的理由：`applyChildVerdict` 的 ownSessionId 参数仍是公开 API（可选、有测试），
+// 将来谁要按归属校验可以用它。但它们**不代表生产路径的语义** —— 不要再拿它们当"确认 vs 交付"的证据。
 
 /** 写一个临时家目录 + 一条已登记的 call（applyChildVerdict 是落盘的，必须走真实路径）。 */
 async function callFixture(childSessionId = "s-arch") {

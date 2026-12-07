@@ -328,13 +328,23 @@ test("R-18c 多跳时核销锚点指向『别人派本会话』那条，但核�
     "锚点自己看不出归属 —— 归属由 applyChildVerdict(ownSessionId) 判（两条断言合起来才是完整语义）");
 });
 
-test("R-18d 活性（接线）：settleDelegateReceiptIfMatched 必须把本会话传进核销", async () => {
+test("R-18d 活性（接线）：settleDelegateReceiptIfMatched 必须用「本轮 origin」判据（不是往后扫）", async () => {
   // 纯函数层（S-1…S-4）守的是 applyChildVerdict 的判据；这条守**调用方有没有用上它**。
   // 没有这条，把 `}, ctx.sessionId)` 改回 `})` 之后纯函数测试全绿而生产路径已经没有归属校验
   // （本轮第一次活性验证就是这样失败的 —— 见 log 2026-12-07 第三轮）。
+  /*
+   * 判据在 reviewer 第三轮改过一次（P1）：ownSessionId 在真实链路里恒真，换成本轮 origin 的 receipt 形状。
+   * 这条接线断言跟着改，但**守的东西没变**：核销入口必须真的调用那个判据，
+   * 不能"函数写好了、生产路径没用上"（C006 的教训）。
+   */
   const { readFile } = await import("node:fs/promises");
   const source = await readFile(new URL("../src/agent-tools.ts", import.meta.url), "utf8");
-  const callSite = source.slice(source.indexOf("const applied = await applyChildVerdict("));
+  const fn = source.slice(source.indexOf("async function settleDelegateReceiptIfMatched"),
+    source.indexOf("async function ", source.indexOf("async function settleDelegateReceiptIfMatched") + 10));
+  assert.match(fn, /isDeliveryTurnOf\(/, "核销必须调用 isDeliveryTurnOf（本轮 origin 判据）");
+  assert.match(fn, /origins\.at\(-1\)/, "判据必须读**本轮** origin（最后一条），不能往后扫");
+  const callSite = fn.slice(fn.indexOf("const applied = await applyChildVerdict("));
   const call = callSite.slice(0, callSite.indexOf(");") + 2);
-  assert.match(call, /ctx\.sessionId/, `核销必须带上本会话（ownSessionId）：实际调用为 ${call.replace(/\s+/g, " ")}`);
+  assert.equal(call.includes("ownSessionId"), false, "ownSessionId 判据已废弃（真实链路里恒真）");
+  assert.match(call, /childCallId/, `核销必须用本轮 origin 的 callId：实际 ${call.replace(/\s+/g, " ")}`);
 });
