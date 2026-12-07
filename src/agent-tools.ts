@@ -43,7 +43,9 @@ import {
   newCallId, openCallsForParent, readCalls, registerCall,
   type DelegateCall, type DelegateChild,
 } from "./delegate-coordination.ts";
-import { getSession, queueSessionInput, reserveTurn, runTurn, sessionExists } from "./agent-host.ts";
+import { getSession, queueSessionInput, reserveTurn, runTurn, sessionExists, resumeQueue } from "./agent-host.ts";
+import { readQueue } from "./session-queue.ts";
+import { dispatchGateOf } from "./dispatch-gate.ts";
 import { isRunning } from "./session-runtime.ts";
 import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
@@ -120,10 +122,37 @@ async function dispatchPeerTurn(
     details: { state: snapshot.state },
   });
   if (snapshot.state === "missing") return { failed: "session_not_found" };
-  if (snapshot.state === "running") {
+  /*
+   * 「要不要排队」的判据 = **running ∪ 队列非空**（#66 / 2026-12-07 用户报告）。
+   *
+   * 判据本体在 `src/dispatch-gate.ts`（纯函数、可穷举）；这里只取事实并执行。
+   * 上一版只看 `snapshot.state === "running"`，于是 abort（队列保留）之后再来一条新消息时
+   * 它会**越过**队首直接起跑（用户：「感觉你都没排队」）。完整时间线见 `dispatch-gate.ts` 头注。
+   *
+   * 第三种出口 `queue-then-start` 是本次新增：空闲但队列非空 → 入队且**立刻下发队首**，
+   * 否则队首与新的都躺着（用户以为消息丢了）。下发走 `resumeQueue`，它内部复判 `sessionBusyOf`
+   * （backend 2.18：发言权只有一处判定）。
+   */
+  const pendingQueue = await readQueue(agentId, sessionId).catch(() => undefined);
+  const gate = dispatchGateOf(
+    snapshot.state === "running" ? "running" : "idle",
+    pendingQueue?.items.length ?? 0,
+  );
+  if (gate !== "run-now") {
     const verdict = await queueSessionInput(agentId, sessionId, text, origin);
     if ("code" in verdict && verdict.code !== "session_idle") {
       return { failed: verdict.code === "error" ? verdict.message : verdict.code };
+    }
+    /*
+     * idle + 队列非空（abort/error 后队列保留）→ 入队后必须把队首发出去。
+     * 这一步失败不影响「已入队」这个事实（消息没丢），所以只记日志、仍回 queued:true。
+     */
+    if (gate === "queue-then-start") {
+      void resumeQueue(agentId, sessionId).catch((error: unknown) => {
+        void log.warn("agent-tools", logLabel, "入队后下发队首失败（消息仍在队列里）", {
+          details: { agentId, sessionId, message: error instanceof Error ? error.message : String(error) },
+        });
+      });
     }
     return { queued: true };
   }
