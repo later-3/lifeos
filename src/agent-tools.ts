@@ -43,7 +43,7 @@ import {
   newCallId, openCallsForParent, readCalls, registerCall,
   type DelegateCall, type DelegateChild,
 } from "./delegate-coordination.ts";
-import { getSession, queueSessionInput, reserveTurn, runTurn, sessionExists, stateOf } from "./agent-host.ts";
+import { getSession, queueSessionInput, reserveTurn, runTurn, sessionExists } from "./agent-host.ts";
 import { isRunning } from "./session-runtime.ts";
 import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
@@ -111,10 +111,9 @@ async function dispatchPeerTurn(
   origin: TurnOrigin,
   logLabel: string,
 ): Promise<DispatchOutcome> {
-  /* 探测日志（0058 · 回合静默不启动的定位）：进入路径 + 内存装载状态 */
-  const __probeInMemory = stateOf(agentId).sessions.has(sessionId);
+  /* 探测日志（0058 · 回合静默不启动的定位）：进入路径 */
   void log.info("agent-tools", logLabel, "dispatchPeerTurn 进入", {
-    details: { agentId, sessionId, originKind: origin.kind, textLen: text.length, inMemory: __probeInMemory },
+    details: { agentId, sessionId, originKind: origin.kind, textLen: text.length },
   });
   const snapshot = await peerSnapshot(agentId, sessionId);
   void log.info("agent-tools", logLabel, "dispatchPeerTurn snapshot", {
