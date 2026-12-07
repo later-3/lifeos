@@ -1,5 +1,6 @@
 // 进程内 Agent 宿主：会话 id 用 Pi 生成的 id；一轮的输出进“按 Agent 的事件流”（带序号，可续传）。
 // 默认会话不是运行时生成的：出厂即随模板预置在 workspace/sessions/（协议 §12.2），这里只负责加载。
+import { statSync } from "node:fs";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, sessionEntryToContextMessages, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { planElision } from "./image-budget.ts";
 import { isSlimmable, slimArguments } from "./tool-payload.ts";
@@ -415,13 +416,21 @@ export async function readSessionEntries(agentId: string, sessionId: string): Pr
 export async function findSessionFile(agentId: string, sessionId: string): Promise<{ path: string; dir: string } | undefined> {
   const root = join(resolveHome(), "agents", agentId, "projects");
   const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
+  /* 同 sessionId 可能有多份文件（Pi 轮转/中断残留）：readdir 顺序不保证，
+   * 必须选 mtime 最新的（主文件）——选错空文件会把整个会话读成空/旧内容
+   * （0058 · 用户实测：fd 0002 的消息全在 123Z 主文件，151Z 空文件被 readdir 顺序选中时前端只显示到旧消息）。 */
+  let best: { path: string; dir: string; mtimeMs: number } | undefined;
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const dir = join(root, entry.name, "sessions");
-    const file = (await readdir(dir).catch(() => [] as string[])).find((name) => name.endsWith(`_${sessionId}.jsonl`));
-    if (file !== undefined) return { path: join(dir, file), dir };
+    const candidates = (await readdir(dir).catch(() => [] as string[])).filter((name) => name.endsWith(`_${sessionId}.jsonl`));
+    for (const name of candidates) {
+      const full = join(dir, name);
+      const mtimeMs = statSync(full).mtimeMs;
+      if (best === undefined || mtimeMs > best.mtimeMs) best = { path: full, dir, mtimeMs };
+    }
   }
-  return undefined;
+  return best === undefined ? undefined : { path: best.path, dir: best.dir };
 }
 
 /** 旧 URL 的 uuid 可能已被懒迁移成可读目录：入口先解析到当前绑定 id（会话/任务不能落旧目录）。 */
