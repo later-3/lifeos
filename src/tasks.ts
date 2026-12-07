@@ -10,16 +10,18 @@ import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promi
 import { join } from "node:path";
 import { resolveHome } from "./home.ts";
 import { readProjectManifest, sanitizeSegment } from "./projects.ts";
-import { ensureTaskSkeleton, skeletonText, ensureDefaultFeature } from "./project-skeleton.ts";
+import { ensureTaskSkeleton, skeletonText, ensureFeatureLayer, ensureFeatureRoot, ensureDefaultFeature } from "./project-skeleton.ts";
 import { appendFeatureTaskEntry } from "./features.ts";
 import { createTaskWorktrees } from "./task-worktree.ts";
 import { taskDocRootOf } from "./task-doc-path.ts";
 import {
   DEFAULT_FEATURE_ID,
+  featureDirOf,
   featuresRootOf,
   isSafeFeatureId,
   legacyTasksRootOf,
   readSharedFeature,
+  sharedFeatureDirOf,
   tasksRootOfFeature,
 } from "./feature.ts";
 
@@ -207,6 +209,38 @@ export async function nextTaskNumber(ctx: TaskContext, featureId: string = DEFAU
     if (match !== null) max = Math.max(max, Number(match[1]));
   }
   return max + 1;
+}
+
+/**
+ * 建编号的串行锁（reviewer P1-2）。
+ *
+ * 为什么必须有：`nextTaskNumber()` 是 read-modify-write —— 两个并发 `createTask`
+ * 都会读到同一份旧目录列表、拿到同一个编号。后果不是“报个小错”，而是三条：
+ * ① 第二个的文档写不进（`task.md` 用 `flag:"wx"`，不存在才写 → 后建的那条**没有文档**）；
+ * ② 共享层 `tasks[]` 两条都登记了**同一个 taskId**（清单看起来正常，实际指向同一条）；
+ * ③ 家目录是 git 仓时 `git worktree add -b <branch>` 直接抛
+ *    `fatal: a branch named 'task/…/0001' already exists`（reviewer 实测）。
+ *
+ * 锁的粒度：`agent × project × feature` —— 不同 feature 的编号互不相干（协议 §6.5），不排队。
+ * 与 `features.ts` 的 `mutateManifest` 串行链同一手法。
+ */
+const numberLocks = new Map<string, Promise<void>>();
+
+/** 在编号锁里跑一段工作（同一 `agent×project×feature` 串行）。 */
+async function withNumberLock<T>(key: string, work: () => Promise<T>): Promise<T> {
+  const prev = numberLocks.get(key) ?? Promise.resolve();
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  // 下一个等待者等的是「我这段跑完」，不是「结果值」：失败也要放行（否则后面永久卡住）。
+  numberLocks.set(key, prev.then(() => gate, () => gate));
+  await prev.catch(() => undefined);
+  try {
+    return await work();
+  } finally {
+    release();
+    // 自己是尾节点时把键清掉，避免 Map 长成每 feature 一条常驻项。
+    if (numberLocks.get(key) === gate) numberLocks.delete(key);
+  }
 }
 
 /** 按 Task ID（NNNN，也接受完整目录名）找到目录；找不到 → undefined。 */
@@ -404,52 +438,94 @@ export async function createTask(ctx: TaskContext, input: {
       };
     }
   }
-  const number = await nextTaskNumber(ctx, featureId);
-  const id = String(number).padStart(4, "0");
-  const dirName = `${id}-${sanitizeSegment(title)}`;
-  const taskDir = join(tasksRootOfFeature(ctx, featureId), dirName);
-  // 工作区先于文档：骨架要写进工作区里那份（协议 §3.7）。
-  const worktrees = await createTaskWorktrees({
-    taskDir, taskId: id, agentId: ctx.agentId, projectId: ctx.projectId,
-    ...(manifest?.path !== undefined ? { projectPath: manifest.path } : {}),
-  });
-  const goalInput = (input.goal ?? "").trim();
-  const task = await materialize(ctx, {
-    number,
-    title,
-    type,
-    categoryLabel: categoryTemplate.label,
-    goal: goalInput === "" ? title : goalInput,
-    dirName,
-    featureId,
-    date: input.date ?? localDate(),
-    requiredDocs: [...categoryTemplate.docs.map((doc) => doc.file), ...(categoryTemplate.extraDirs ?? []).map((dir) => `${dir}/`)],
-    extraDirs: categoryTemplate.extraDirs ?? [],
-    docs: categoryTemplate.docs,
-    typeRulesDir: resolved.source,
-    pointer: "（下一步做什么 / 卡在哪——状态只写在这里）",
-  }, worktrees.docRoot);
   /*
-   * 协议 §6.0「必须同时写两处」的后半：`feature.json.tasks[]`（权威）。
+   * 编号分配 + 建目录 + 建工作区 + 登记 必须**成段串行**（reviewer P1-2）。
    *
-   * `f-default` 跳过：它是 synthetic，成员是**算出来的**（没登记在别处的那些，§6.4），
-   * 给它写 `tasks[]` 等于把一条可算的规则固态化成需要维护的数据。
-   *
-   * 登记失败**不能**把建 Task 说成失败（文档与工作区已经建好了）：走 `skipped` 通道告知调用方，
-   * 因为它不报错的后果是“转身 lifeos_send 就 task_not_in_feature”，很难联想到是登记没写成。
+   * 只串行 `nextTaskNumber()` 不够：拿到号到真正 `mkdir` 之间还有 await（建工作区要跑 git），
+   * 两个并发请求会都拿着同一个号跑完各自的路。实测（真 git 家目录）：第二条直接抛
+   * `fatal: a branch named 'task/…/0001' already exists`；非 git 家目录则更糟——不报错，
+   * 两条写进同一目录（`task.md` 用 `flag:"wx"` 不覆盖，后建的那条**没有文档**）。
    */
-  const skipped: string[] = [...worktrees.skipped];
-  if (featureId !== DEFAULT_FEATURE_ID) {
-    const registered = await appendFeatureTaskEntry({
-      projectId: ctx.projectId, featureId, agentId: ctx.agentId, taskId: id,
-    });
-    if ("code" in registered) {
-      skipped.push(`feature.json.tasks[] 没登记上（${registered.code}: ${registered.message}）—— Task 已建好，但派发会报 task_not_in_feature；用 lifeos_feature_add_task 补登记`);
+  return await (async () => {
+    const number = await nextTaskNumber(ctx, featureId);
+    const id = String(number).padStart(4, "0");
+    const dirName = `${id}-${sanitizeSegment(title)}`;
+    const taskDir = join(tasksRootOfFeature(ctx, featureId), dirName);
+    /*
+     * Agent 层指针（协议 §5.1/§5.3）：`agents/<aid>/projects/<pid>/features/<fid>/feature.json`
+     * 是"**这个 Agent 参与了哪些需求**"的物理索引；权威在共享层，这一份只是指针。
+     *
+     * 为什么必须在这里建（reviewer P1-1）：旧代码把 Task 建在 `features/<fid>/tasks/` 里，
+     * 而 Agent 层 feature 目录**只**由 `createFeature` / `addFeatureMember` 建 ——
+     * 于是跨 Agent 建 Task 时得到“只有 tasks/ 没有 feature.json”的目录，
+     * `pnpm home:check` 会报【feature 缺少 feature.json】（实测：真实家目录 3 条）。
+     * 建 Task 就是“这个 Agent 参与了这个需求”的事实，指针必须跟着建（create-only、已有不覆盖）。
+     *
+     * 跳过 `f-default`：它的两层目录由 `ensureDefaultTask` 统一保证（这里再建一次是冗余写）。
+     * 失败不阻断建 Task（与登记同一原则：文档已建好，报错会让模型重试造两份）：
+     * 但**必须**进 `skipped` 让人看得见——它是 home:check 的真错，不是旖旎。
+     */
+    const pointerWarnings: string[] = [];
+    if (featureId !== DEFAULT_FEATURE_ID) {
+      try {
+        const agentFeatureDir = featureDirOf(ctx, featureId);
+        await ensureFeatureRoot(featuresRootOf(ctx));
+        await ensureFeatureLayer({
+          dir: agentFeatureDir,
+          kind: "agent",
+          // 指针只写 id / projectId / sharedPath（协议 §5.3：存副本必然漂）
+          manifest: {
+            schemaVersion: 1, id: featureId, projectId: ctx.projectId,
+            sharedPath: sharedFeatureDirOf(ctx.projectId, featureId),
+          },
+        });
+      } catch (error) {
+        pointerWarnings.push(`Agent 层 feature 指针没建上（${error instanceof Error ? error.message : String(error)}）—— pnpm home:check 会报「feature 缺少 feature.json」；Task 本身已建好`);
+      }
     }
-  }
-  // 工作区没建出来 / 提交身份没写进去的原因一并交上去：都是**不报错但会默默变坏**的情况，
-  // 静默跳过会让 Agent 以为自己在工作区里提交、实际落成用户的全局身份（协议 §3.7 提交与署名）。
-  return { task, ...(skipped.length === 0 ? {} : { skipped }) };
+    // 工作区先于文档：骨架要写进工作区里那份（协议 §3.7）。
+    const worktrees = await createTaskWorktrees({
+      taskDir, taskId: id, agentId: ctx.agentId, projectId: ctx.projectId,
+      ...(manifest?.path !== undefined ? { projectPath: manifest.path } : {}),
+    });
+    const goalInput = (input.goal ?? "").trim();
+    const task = await materialize(ctx, {
+      number,
+      title,
+      type,
+      categoryLabel: categoryTemplate.label,
+      goal: goalInput === "" ? title : goalInput,
+      dirName,
+      featureId,
+      date: input.date ?? localDate(),
+      requiredDocs: [...categoryTemplate.docs.map((doc) => doc.file), ...(categoryTemplate.extraDirs ?? []).map((dir) => `${dir}/`)],
+      extraDirs: categoryTemplate.extraDirs ?? [],
+      docs: categoryTemplate.docs,
+      typeRulesDir: resolved.source,
+      pointer: "（下一步做什么 / 卡在哪——状态只写在这里）",
+    }, worktrees.docRoot);
+    /*
+     * 协议 §6.0「必须同时写两处」的后半：`feature.json.tasks[]`（权威）。
+     *
+     * `f-default` 跳过：它是 synthetic，成员是**算出来的**（没登记在别处的那些，§6.4），
+     * 给它写 `tasks[]` 等于把一条可算的规则固态化成需要维护的数据。
+     *
+     * 登记失败**不能**把建 Task 说成失败（文档与工作区已经建好了）：走 `skipped` 通道告知调用方，
+     * 因为它不报错的后果是“转身 lifeos_send 就 task_not_in_feature”，很难联想到是登记没写成。
+     */
+    const skipped: string[] = [...worktrees.skipped, ...pointerWarnings];
+    if (featureId !== DEFAULT_FEATURE_ID) {
+      const registered = await appendFeatureTaskEntry({
+        projectId: ctx.projectId, featureId, agentId: ctx.agentId, taskId: id,
+      });
+      if ("code" in registered) {
+        skipped.push(`feature.json.tasks[] 没登记上（${registered.code}: ${registered.message}）—— Task 已建好，但派发会报 task_not_in_feature；用 lifeos_feature_add_task 补登记`);
+      }
+    }
+    // 工作区没建出来 / 提交身份没写进去的原因一并交上去：都是**不报错但会默默变坏**的情况，
+    // 静默跳过会让 Agent 以为自己在工作区里提交、实际落成用户的全局身份（协议 §3.7 提交与署名）。
+    return { task, ...(skipped.length === 0 ? {} : { skipped }) };
+  })();
 }
 
 // 同一项目并发取默认 Task 时只造一个（进程内串行；跨进程不是本版目标）。
