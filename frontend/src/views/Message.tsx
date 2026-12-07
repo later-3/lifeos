@@ -234,7 +234,7 @@ export function MessageView({ role, blocks, busy, error, failure, align = "end",
     live?: boolean;
     waiting?: boolean;
     status?: { text: string };
-    /** 过程区受控展开（per-session 持久偏好；房间行用本地 state，见 RoomSpeechCard） */
+    /** 过程区受控展开（per-session 持久偏好，由宿主决定是否受控） */
     processOpen?: boolean;
     onToggleProcess?: () => void;
   } | undefined;

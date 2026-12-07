@@ -1,0 +1,191 @@
+// session-tree：会话树序的穷举（Task 0006 · f-5x5c34tk4m3g）。
+//
+// ## 活性（testing 2.4：把实现改坏，这些断言必须红）
+//
+// - L1 把「孤儿」改成丢弃（不 push 到 roots）→ T3 行数守恒断言红；
+// - L2 去掉环检测 → T4/T5 **超时**（node --test 默认超时即失败），证明为什么必须检测；
+// - L3 把顶层顺序改成按 id 排序 → T1/T2 的顺序断言红；
+// - L4 去掉「不可达兜底」（第 4 步）→ T4 行数守恒断言红（A↔B 两行都会消失）。
+//
+// 全部纯函数、不依赖时钟/网络/真实数据（testing 2.25 的精神）。
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { treeOf, rootIdOf, blocksOf } from "../frontend/src/api/session-tree.ts";
+
+/** 最小行：只给树要的两个字段（真实调用传的是完整 SessionRow，结构化子类型）。 */
+const row = (sessionId, parentSessionId) => ({ sessionId, ...(parentSessionId !== undefined ? { parentSessionId } : {}) });
+const ids = (result) => result.rows.map((item) => item.row.sessionId);
+const depths = (result) => result.rows.map((item) => `${item.row.sessionId}@${item.depth}`);
+
+/** 行数守恒：**任何**输入下输出行数 === 输入行数（"用户永远找得到自己的会话"的机器表达）。 */
+function assertConserved(input, result) {
+  assert.equal(result.rows.length, input.length, `行数守恒：out=${result.rows.length} in=${input.length}`);
+  assert.deepEqual([...ids(result)].sort(), input.map((item) => item.sessionId).sort(), "每一行都还在，且只出现一次");
+}
+
+test("T0 空输入 → 空结果（不是 undefined、不抛）", () => {
+  const result = treeOf([]);
+  assert.deepEqual(result.rows, []);
+  assert.deepEqual(result.anomalies, []);
+});
+
+test("T1 单链 A→B→C：深度优先，depth 递增，根 id 传下去", () => {
+  const input = [row("A"), row("B", "A"), row("C", "B")];
+  assert.ok(input.length > 0, "夹具非空（0 个命中的断言是恒绿的）");
+  const result = treeOf(input);
+  assert.deepEqual(depths(result), ["A@0", "B@1", "C@2"]);
+  assert.deepEqual(result.anomalies, [], "健康数据不报异常");
+  assert.deepEqual(result.rows.map((item) => item.rootId), ["A", "A", "A"]);
+  // childIds 按入参序
+  assert.deepEqual(result.rows[0].childIds, ["B"]);
+  assert.deepEqual(result.rows[1].childIds, ["C"]);
+  assert.deepEqual(result.rows[2].childIds, []);
+  assertConserved(input, result);
+});
+
+test("T2 多子 A→B/C/D：子序 = 入参序（不重排）", () => {
+  const input = [row("A"), row("D", "A"), row("B", "A"), row("C", "A")];
+  const result = treeOf(input);
+  assert.deepEqual(depths(result), ["A@0", "D@1", "B@1", "C@1"], "子节点顺序必须沿用入参顺序");
+  assert.deepEqual(result.rows[0].childIds, ["D", "B", "C"]);
+  assert.deepEqual(result.anomalies, []);
+  assertConserved(input, result);
+});
+
+test("T3 孤儿（父不在列表）→ 当顶层 + orphan 异常，**绝不隐藏**", () => {
+  const input = [row("B", "X"), row("A")];
+  const result = treeOf(input);
+  assert.deepEqual(depths(result), ["B@0", "A@0"], "孤儿降级为顶层，且保持入参顺序");
+  assert.equal(result.anomalies.length, 1);
+  assert.deepEqual(result.anomalies[0], { kind: "orphan", sessionId: "B", parentSessionId: "X" });
+  assert.equal(result.rows[0].rootId, "B", "孤儿自己就是这棵树的顶");
+  assertConserved(input, result);
+});
+
+test("T4 环 A↔B：不无限递归、两行都在、有记录（哪条边断开不作断言）", () => {
+  const input = [row("A", "B"), row("B", "A")];
+  const result = treeOf(input);
+  assertConserved(input, result);                      // ← L4 活性锚点：去掉不可达兜底就红
+  assert.ok(result.anomalies.length >= 1, "环必须被记录，不静默");
+  assert.ok(result.anomalies.every((item) => item.kind === "cycle" || item.kind === "unreachable"));
+  /*
+   * 必须识别成 `cycle`，不是被兜底掩盖成 `unreachable`（Task 0006 · 活性 L2 实测的教训）：
+   * 两者对调用方的意思不同 —— `cycle` = "数据真的成环了，该去查上游"，
+   * `unreachable` = "我走到一半没路了"。把前者报成后者会让真缺陷永远看不见。
+   */
+  assert.ok(result.anomalies.some((item) => item.kind === "cycle"), `环必须报告为 cycle，实际 ${JSON.stringify(result.anomalies)}`);
+  // 不断言"断哪条边"（实现选择），只断言至少一层的父子关系成立
+  assert.deepEqual(result.rows.map((item) => item.depth).sort(), [0, 1], "一行顶层、一行挂在它下面");
+});
+
+test("T5 自环 A→A：当顶层 + cycle 异常，不递归", () => {
+  const input = [row("A", "A")];
+  const result = treeOf(input);
+  assert.deepEqual(depths(result), ["A@0"]);
+  assert.deepEqual(result.anomalies, [{ kind: "cycle", sessionId: "A", parentSessionId: "A" }]);
+  assertConserved(input, result);
+});
+
+test("T6 混合：A↔B 环 + C→A（链进环）→ 全部输出、行数守恒、有异常", () => {
+  const input = [row("A", "B"), row("B", "A"), row("C", "A")];
+  const result = treeOf(input);
+  assertConserved(input, result);
+  assert.ok(result.anomalies.some((item) => item.kind === "cycle"), `链进环同样要报 cycle，实际 ${JSON.stringify(result.anomalies)}`);
+  assert.equal(result.rows[0].depth, 0, "第一行必是顶层");
+});
+
+test("T7 **形态 5**：第 1 轮是用户 origin 的会话（parent 为空）→ 顶层，绝不挂到自己的子会话下", () => {
+  // 真实数据复刻（`01a21597`，Task 0006 · log.md）：用户建的会话，后来派了 3 个子会话。
+  // 后端若错误地把「最后一条 origin」当父，它会被挂到自己的子会话下 —— 本用例锁的是
+  // 「parent 为空 ⇒ 顶层」，即用户拍板的判据在树这一层的结果。
+  const input = [row("root", undefined), row("kid1", "root"), row("kid2", "root"), row("kid3", "root")];
+  const result = treeOf(input);
+  assert.deepEqual(depths(result), ["root@0", "kid1@1", "kid2@1", "kid3@1"]);
+  assert.equal(result.rows[0].rootId, "root");
+  assert.deepEqual(result.anomalies, []);
+  assertConserved(input, result);
+});
+
+test("T8 父指针的三种「没有」写法等价：undefined / null / 空串", () => {
+  const input = [{ sessionId: "A" }, { sessionId: "B", parentSessionId: null }, { sessionId: "C", parentSessionId: "" }];
+  const result = treeOf(input);
+  assert.deepEqual(depths(result), ["A@0", "B@0", "C@0"]);
+  assert.deepEqual(result.anomalies, [], "空指针不算孤儿（没有父 vs 父不在列表，是两件事）");
+});
+
+test("T9 顶层顺序 = 入参顺序（不按 id 排、不按深度排）", () => {
+  const input = [row("z"), row("y", "z"), row("m", "y"), row("a"), row("b")];
+  const result = treeOf(input);
+  assert.deepEqual(ids(result), ["z", "y", "m", "a", "b"], "顶层保持入参序，子树紧跟它的根");
+  assertConserved(input, result);
+});
+
+test("T10 幂等：同一输入两次调用结果深相等", () => {
+  const input = [row("A"), row("B", "A"), row("C", "A"), row("D", "X"), row("E", "F"), row("F", "E")];
+  assert.deepEqual(treeOf(input), treeOf(input));
+});
+
+test("T11 结构：父一定出现在它的子之前（健康数据）", () => {
+  const input = [row("A"), row("B", "A"), row("C", "B"), row("D", "A")];
+  const result = treeOf(input);
+  const indexOf = new Map(ids(result).map((id, index) => [id, index]));
+  for (const item of result.rows) {
+    const parent = item.row.parentSessionId;
+    if (parent === undefined || !indexOf.has(parent)) continue;
+    assert.ok(indexOf.get(parent) < indexOf.get(item.row.sessionId), `${parent} 必须排在 ${item.row.sessionId} 之前`);
+  }
+});
+
+// ───────────────────────────── rootIdOf ─────────────────────────────
+
+test("R1 rootIdOf：链上任意一行都指回同一个根", () => {
+  const input = [row("A"), row("B", "A"), row("C", "B"), row("Z")];
+  assert.equal(rootIdOf(input, "A"), "A");
+  assert.equal(rootIdOf(input, "B"), "A");
+  assert.equal(rootIdOf(input, "C"), "A");
+  assert.equal(rootIdOf(input, "Z"), "Z");
+});
+
+test("R2 rootIdOf：孤儿 → 自己；环 → 停在第一个重复节点（不无限循环）", () => {
+  const input = [row("B", "X"), row("A", "B"), row("C", "A")];
+  assert.equal(rootIdOf(input, "B"), "B", "父不在列表 → 自己是顶");
+  assert.equal(rootIdOf(input, "A"), "B");
+  assert.equal(rootIdOf(input, "C"), "B");
+
+  const cyclic = [row("A", "B"), row("B", "A")];
+  const root = rootIdOf(cyclic, "A");
+  assert.ok(root === "A" || root === "B", `环上必须返回环内某个节点，实际 ${root}`);
+});
+
+test("R3 rootIdOf：不在列表的 id / 空 id → 返回自身（不抛）", () => {
+  assert.equal(rootIdOf([row("A")], "nope"), "nope");
+  assert.equal(rootIdOf([row("A")], ""), "");
+});
+
+// ────────────────────────── blocksOf（D1：分桶在树之后） ──────────────────────────
+
+test("B1 blocksOf：一个根 + 它的全部后代 = 一块；块序 = 顶层序", () => {
+  const input = [row("A"), row("B", "A"), row("C", "B"), row("D", "A"), row("Z")];
+  const blocks = blocksOf(treeOf(input).rows);
+  assert.equal(blocks.length, 2, "A 一棵树 + Z 一棵树");
+  assert.deepEqual(blocks[0].root.row.sessionId, "A");
+  assert.deepEqual(blocks[0].descendants.map((item) => item.row.sessionId), ["B", "C", "D"]);
+  assert.deepEqual(blocks[1].root.row.sessionId, "Z");
+  assert.deepEqual(blocks[1].descendants, []);
+});
+
+test("B2 blocksOf：深度优先序里 depth>0 连续成段（块的根永远是 depth 0）", () => {
+  const input = [row("A"), row("B", "A"), row("C", "A"), row("X"), row("Y", "X")];
+  const rows = treeOf(input).rows;
+  const blocks = blocksOf(rows);
+  for (const block of blocks) assert.equal(block.root.depth, 0);
+  const flat = blocks.flatMap((block) => [block.root, ...block.descendants]);
+  assert.deepEqual(flat.map((item) => item.row.sessionId), ids({ rows }), "切块不丢行、不改序");
+});
+
+test("B3 blocksOf：空输入 / 单行 / 全是孤儿", () => {
+  assert.deepEqual(blocksOf([]), []);
+  assert.equal(blocksOf(treeOf([row("A")]).rows).length, 1);
+  const orphans = blocksOf(treeOf([row("A", "X"), row("B", "Y")]).rows);
+  assert.equal(orphans.length, 2, "两个孤儿 = 两块，各自独立分桶");
+});
