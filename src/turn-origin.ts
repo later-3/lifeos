@@ -147,6 +147,65 @@ export function originLabel(origin: TurnOrigin): string {
 }
 
 /**
+ * HTTP 入参里的 `origin` 解析（todo #56）。**纯函数**：只判形状，不读盘、不猜名字。
+ *
+ * ## 为什么需要这一条
+ *
+ * `TurnOrigin` 原来只有工具入口（`lifeos_send` 派发时自己组装）。绕过工具直接
+ * `POST …/messages`（本地脚本/排障）时无法标发起方，后端一律记 `{kind:"user"}` ——
+ * 界面把 Agent 的指令显示成用户的气泡，**模型侧也当用户指令**（`speakerSection()`）。
+ *
+ * ## 为什么只接受 `{kind, agentId, via}`
+ *
+ * `initiatorSessionId` / `callId` / `initiatorTaskId` / `receipt` 是**回执地址与 delegate 汇合**
+ * 的载体（`receipt-route.ts:29-46`、`agent-tools.ts:161-219`）。它们在协议里只由派活工具在
+ * "拿到真实会话 id 那一刻"写入；允许 HTTP 写它们 = 任何人都能把对端的回执改投到别处。
+ *
+ * 它们被**显式拒绝**而不是静默忽略：静默忽略会让调用方以为自己标上了。
+ *
+ * ## 为什么不接受 `name`
+ *
+ * 显示名只有一个来源（`agent.json`），由调用方（server）填 —— 自报名字会和真实名字漂移
+ * （Task 0051 的同类缺陷：`origin.name` 写了目标的名字，界面显示成"来自被派活的人"）。
+ */
+type OriginInputResult =
+  | { ok: true; origin: TurnOrigin }
+  | { ok: false; code: "invalid_request"; message: string };
+
+/** HTTP `origin` 入参里**禁止**出现的字段（回执地址链的载体，只由派活工具写）。 */
+const ORIGIN_INPUT_FORBIDDEN = ["initiatorSessionId", "callId", "initiatorTaskId", "receipt"] as const;
+
+export function parseOriginInput(raw: unknown): OriginInputResult {
+  if (raw === undefined || raw === null) return { ok: true, origin: USER_ORIGIN };   // 缺省 = 用户（与今天逐字一致）
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, code: "invalid_request", message: "origin 必须是对象：{kind:\"user\"} 或 {kind:\"agent\", agentId, via?}" };
+  }
+  const input = raw as Record<string, unknown>;
+  for (const field of ORIGIN_INPUT_FORBIDDEN) {
+    if (input[field] === undefined) continue;
+    return {
+      ok: false, code: "invalid_request",
+      message: `origin.${field} 不能从 HTTP 写（回执地址只由派活工具写入）；要投回执请让执行方用 lifeos_send({session:{kind:\"back\"}})`,
+    };
+  }
+  if (input.kind === "user") return { ok: true, origin: USER_ORIGIN };
+  if (input.kind !== "agent") {
+    return { ok: false, code: "invalid_request", message: `origin.kind 只能是 "user" 或 "agent"（收到 ${JSON.stringify(input.kind)}）` };
+  }
+  const agentId = typeof input.agentId === "string" ? input.agentId.trim() : "";
+  if (agentId === "") {
+    return { ok: false, code: "invalid_request", message: "origin.kind=\"agent\" 需要非空 agentId" };
+  }
+  const via = typeof input.via === "string" && input.via.trim() !== "" ? input.via.trim() : undefined;
+  // `name` 故意不收：由调用方从 agent.json 取（传了也不读，见头注）。
+  return {
+    ok: true,
+    // 只搬白名单字段：即使调用方多传了 name 之类的字段，也不会进落盘形状。
+    origin: { kind: "agent", agentId, ...(via !== undefined ? { via } : {}) },
+  };
+}
+
+/**
  * 模型侧的身份段。**每一轮都有**（用户轮也写），这样"本轮谁在说"永远有明文答案，
  * 不依赖模型从历史里推断。
  *

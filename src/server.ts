@@ -150,7 +150,7 @@ import { problem } from "./problem.ts";
 import { clearQueued, moveQueued, readQueue, removeQueued, updateQueued } from "./session-queue.ts";
 import { markNoticesRead, readNotices, unreadCountOf } from "./notices.ts";
 import { isSafeSegment } from "./safe-segment.ts";
-import { USER_ORIGIN } from "./turn-origin.ts";
+import { parseOriginInput } from "./turn-origin.ts";
 import { registerRoomRoutes } from "./room-routes.ts";
 
 /** 某 project 的会话目录：结构即事实（`agents/<id>/projects/<pid>/sessions/`，协议 §12.1）。 */
@@ -811,9 +811,35 @@ app.use(async (c, next) => {
     }
     const agent = await readAgent(c.req.param("id"));
     if (agent === undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
-    const body = await c.req.json().catch(() => undefined) as { text?: unknown; behavior?: unknown; images?: unknown } | undefined;
+    const body = await c.req.json().catch(() => undefined) as { text?: unknown; behavior?: unknown; images?: unknown; origin?: unknown } | undefined;
     if (body === undefined || typeof body.text !== "string" || body.text.trim() === "") {
       const error = problem("invalid_request", "需要 text 字段（非空字符串）", 400); return c.json(error.body, error.status);
+    }
+    /*
+     * 发起方（todo #56）：`origin` 可选，缺省 = 用户。
+     *
+     * 为什么要这条通道：绕过 `lifeos_send` 直接 POST（本地脚本/排障）时，这一轮
+     * 原来一律记成 `{kind:"user"}` —— 界面把 Agent 的指令显示成用户的气泡，
+     * **模型侧也当用户指令**（`speakerSection()` 写进系统提示）。
+     *
+     * 形状校验在 `parseOriginInput()`（纯函数，可穷举）；这里只把 agentId 换成一个**真实存在**的
+     * Agent 并补上显示名：名字只有一个来源（agent.json），不接受调用方自报（Task 0051 同族缺陷）。
+     * 标错必须报错，**不得静默回落成用户** —— 静默回落就是这个缺陷本身。
+     */
+    const parsedOrigin = parseOriginInput(body.origin);
+    if (!parsedOrigin.ok) {
+      const error = problem(parsedOrigin.code, parsedOrigin.message, 400); return c.json(error.body, error.status);
+    }
+    let turnOrigin = parsedOrigin.origin;
+    if (turnOrigin.kind === "agent") {
+      const originAgent = await readAgent(turnOrigin.agentId);
+      if (originAgent === undefined || originAgent.archivedAt !== undefined) {
+        const error = problem("unknown_agent",
+          `origin.agentId 指向的 Agent 不存在或已归档：${turnOrigin.agentId}`, 400);
+        return c.json(error.body, error.status);
+      }
+      const originName = (originAgent.name ?? "").trim();
+      turnOrigin = { ...turnOrigin, ...(originName !== "" ? { name: originName } : {}), via: turnOrigin.via ?? "http" };
     }
     const sessionId = c.req.param("sessionId");
     const state = await getSession(agent.id, sessionId, await cwdOfSession(agent, sessionId));
@@ -851,7 +877,7 @@ app.use(async (c, next) => {
     if (behavior !== undefined) {
       // `images` 随消息排队（2026-12-02 缺陷修复）：之前这里只传 text，
       // 用户附图 + 会话在跑 → 图被静默丢弃（校验已在上面的 validateImages 做过）。
-      const verdict = await queueSessionInput(agent.id, sessionId, body.text, USER_ORIGIN, images.images);
+      const verdict = await queueSessionInput(agent.id, sessionId, body.text, turnOrigin, images.images);
       if ("code" in verdict) {
         if (verdict.code === "session_not_found") { const error = problem("session_not_found", "找不到这个会话", 404); return c.json(error.body, error.status); }
         if (verdict.code === "session_idle") {
@@ -878,7 +904,7 @@ app.use(async (c, next) => {
       return c.json(error.body, error.status);
     }
     nameSessionFromFirstMessage(agent.id, sessionId, body.text);   // 同步命名：返回 202 时标题已生效（会话维护，提交 a08a21e）
-    const turn = runTurn(agent.id, sessionId, body.text, { images: images.images, reserved: slot });
+    const turn = runTurn(agent.id, sessionId, body.text, { images: images.images, reserved: slot, origin: turnOrigin });
     void turn.then((result) => {
       if (result.ok) return;
       /*
