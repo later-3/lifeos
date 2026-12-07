@@ -8,7 +8,7 @@ import { createBoundedSink } from "./bounded-sink.ts";
 import { MAX_WATCHING, setFocusOf, subscribeBus } from "./events.ts";
 import { peerMarkerOf } from "./peer.ts";
 import { drainingForMs, expireDrainIfStale, isDraining, runningOf, setDraining } from "./session-runtime.ts";
-import { sessionRowsOf, sessionsByTask } from "./session-rows.ts";
+import { sessionRowsWithChildren, sessionsByTask } from "./session-rows.ts";
 
 import { sessionViewsOf } from "./session-views.ts";
 import { basename, join } from "node:path";
@@ -269,8 +269,13 @@ app.use(async (c, next) => {
 
   // 四个端点（/sessions ×2、/rows ×2）只差"哪个项目"，其余一律同一份组装：
   // SessionRow 是**一个形状一处实现**（Task 0005 的核心目标），HTTP 层不得各拼一次。
+  /*
+   * 列表行 = 本 Agent 的会话 + 它们**登记过的**子会话（Task 0005 · 跨 Agent 子树）。
+   * 内部就是 `sessionRowsOf`（先用它组本列表行），跨 Agent 那部分只对"不在本列表里的"多跑一次 ——
+   * 行组装仍然只有一处（护栏二）。`rowsOf` 仍是这四个端点唯一的入口。
+   */
   const rowsOf = (agent: { id: string; defaultSessionId?: string | undefined }, projectId: string) =>
-    sessionRowsOf(agent.id, projectId, {
+    sessionRowsWithChildren(agent.id, projectId, {
       ...(agent.defaultSessionId !== undefined ? { defaultSessionId: agent.defaultSessionId } : {}),
     });
 
@@ -320,7 +325,8 @@ app.use(async (c, next) => {
    * 这 3 次是**串行 RTT**，用户等的是 ≈0.9 s 而不是 0.31 s —— 字节不多，往返太多。
    *
    * 形状纪律（api 规范 2.7：一个对象一处实现）：项目用 `listAgentProjects`、
-   * 行用 `rowsOf → sessionRowsOf`，**这里不拼任何字段**，只是把两次调用合成一个响应。
+   * 行用 `rowsOf → sessionRowsWithChildren`（内部是 `sessionRowsOf`），**这里不拼任何字段**，
+   * 只是把两次调用合成一个响应。
    * 所以它们不会成为"第二份形状"，将来加字段也自动跟着。
    *
    * 房间行字段已随 room 停用删除（Task 0005 · Part A）——房间里那套「上层管理概念」
@@ -881,28 +887,16 @@ app.use(async (c, next) => {
       return c.json({ queued: true }, 202);
     }
     // 新回合：先**同步占位**拿到判决（202 / 409），再后台跑整轮。
-    // 只 `await runTurn()` 是不可行的（实测 300s 超时）：它是 async，会连带等整轮结束，
-    // 202 就一直不返回。所以占位与执行分开（02-design L1/L2）。
     const slot = reserveTurn(agent.id, sessionId);
     if (slot === undefined) {
-      /*
-       * 三种出口（api 2.11）：等它跑完 / 带 `behavior` 发（进队列，本轮结束后自动发）/ 打断后重发。
-       * **不再有"插话"**（用户 2026-11-30：动作只有"发消息"和"打断"两个）。
-       */
       const error = problem("session_running",
         "这一轮还没结束，新消息没有发出：等它跑完再发 / 带 behavior 发送（进队列，本轮结束后自动发）/ 打断后重发", 409);
       return c.json(error.body, error.status);
     }
-    nameSessionFromFirstMessage(agent.id, sessionId, body.text);   // 同步命名：返回 202 时标题已生效（会话维护，提交 a08a21e）
+    nameSessionFromFirstMessage(agent.id, sessionId, body.text);
     const turn = runTurn(agent.id, sessionId, body.text, { images: images.images, reserved: slot, origin: turnOrigin });
     void turn.then((result) => {
       if (result.ok) return;
-      /*
-       * 占位成功但回合没起来。两种 reason 分开（reviewer 0005 · P7-c r3 的 P1-N2）：
-       * `busy` = 撞上"已受理未开跑"的窗口（warn，重发即可）；
-       * `not_found` = 会话没装载（**这里不可能**：上面 `getSession()` 刚装载过，
-       * 除非这期间被删 —— 那属于缺陷级，记 error）。
-       */
       slot.release();
       const level = result.reason === "not_found" ? "error" as const : "warn" as const;
       void log[level]("http", "messages", `占位成功但 runTurn 回报 ${result.reason}`, { sessionId, agentId: agent.id });
@@ -911,7 +905,6 @@ app.use(async (c, next) => {
         sessionId, agentId: agent.id, details: { message: error instanceof Error ? error.message : String(error) },
       });
     });
-    // 202 立刻带回 turnId：调用方（前端/工具/排查工具）要用它认领这一轮（Task 0014 · L4）。
     return c.json({ accepted: true, images: images.images.length, turnId: slot.turnId }, 202);
   });
 
