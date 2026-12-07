@@ -27,20 +27,36 @@ export type ReceiptRoute =
  *   （"地址随最近一轮走"，与 `lastOriginOf` 同一手法）。
  * - 中间的 user origin 与回执 origin（`receipt: true`）都不打断查找：
  *   调度者插话、子 Agent 回执到达，都不改变"最近一次派活是谁"。
- * - `initiatorSessionId` 缺失/空 → `no_initiator_session`（老数据或登记不完整：宁可报错，不猜）。
+ * - `initiatorSessionId` 缺失/空 **且流里再没有带地址的 agent origin** → `no_initiator_session`
+ *   （真·老数据/登记不完整：宁可报错，不猜）。
+ * - **无地址的 agent origin 不遮住派活地址**（Task 0031 · P1-3）：HTTP 直投的
+ *   `{kind:"agent", via:"http"}` 本来就没有 `initiatorSessionId`（它不是派活，是身份标注）。
+ *   旧实现找到它就立刻报 `no_initiator_session`、不再往前找 —— 实测现场
+ *   `[派活origin, HTTP agent origin]` → 回执发不出去。所以这两类都只是「继续往前找」，
+ *   而不是「结束查找」：派活（有地址）、回执到达（receipt）、身份标注（无地址）三者
+ *   只有第一类能回答"回执发给谁"。
  * - 流里没有派活 origin → `no_agent_origin`（这个会话从未被派活过；
  *   老数据的回执轮没有 `receipt` 标记，会按旧语义被当成派活——不猜，不迁移）。
  */
 export function receiptRouteOf(origins: readonly TurnOrigin[]): ReceiptRoute {
+  // `no_initiator_session` 只在“找到过 agent origin、但都没有地址”时给出：
+  // 它与 `no_agent_origin`（压根没被派活过）是两种病，不可合并（文案也不同）。
+  let sawAgentOriginWithoutAddress = false;
   for (let i = origins.length - 1; i >= 0; i -= 1) {
     const origin = origins[i];
     if (origin?.kind !== "agent") continue;
     if (origin.receipt === true) continue; // 回执到达 ≠ 派活指令：跳过，继续往前找（Task 0057）
     const sessionId = origin.initiatorSessionId;
-    if (sessionId === undefined || sessionId === "") return { ok: false, reason: "no_initiator_session" };
+    if (sessionId === undefined || sessionId === "") {
+      // 身份标注（HTTP 直投）/ 老数据：没有地址就不可能是派活，继续往前找（Task 0031 · P1-3）
+      sawAgentOriginWithoutAddress = true;
+      continue;
+    }
     return { ok: true, agentId: origin.agentId, sessionId };
   }
-  return { ok: false, reason: "no_agent_origin" };
+  return sawAgentOriginWithoutAddress
+    ? { ok: false, reason: "no_initiator_session" }
+    : { ok: false, reason: "no_agent_origin" };
 }
 
 /** back 报错的可行动文案（工具回执与测试共用一份，改文案两处同步）。 */
@@ -48,4 +64,32 @@ export function receiptRouteErrorText(reason: "no_agent_origin" | "no_initiator_
   return reason === "no_agent_origin"
     ? "invalid_request: back：这个会话不是被派活的会话（找不到发起方地址）——回执只能发给派活给你的那条会话；要主动派活请用 session.kind='new' 或 'id'"
     : "invalid_request: back：这个会话的派活记录里没有发起方会话地址（老数据）——回执发不出去；请直接用 lifeos_send(agent, session:{kind:\"id\"}) 显式指定";
+}
+
+/**
+ * delegate child 的**核销锚点**：从 origin 流里取`(parentAgentId, parentSessionId, callId)`。
+ *
+ * 与 `receiptRouteOf` 同一套判据（同类事实不用两套规则，reviewer P1-3 的 delegate 同根因）：
+ * - 跳过 user / 回执到达（`receipt:true`）；
+ * - **跳过没有 `callId` 的 agent origin**：HTTP 直投的身份标注（`{kind:"agent", via:"http"}`）
+ *   没有 callId，它不是 delegate 派发；旧实现取到它就当作"非 delegate 形态"返回 undefined，
+ *   于是真正的 delegate 回执核销不了 → call 永远 open。
+ * - 取最近一条**同时有 callId 与 initiatorSessionId** 的 agent origin。
+ *
+ * 缺任何一项 → `undefined`（普通 send 的 back，调用方走原投递路径，零行为变化）。
+ */
+export function delegateAnchorOf(
+  origins: readonly TurnOrigin[],
+): { parentAgentId: string; parentSessionId: string; callId: string } | undefined {
+  for (let i = origins.length - 1; i >= 0; i -= 1) {
+    const origin = origins[i];
+    if (origin?.kind !== "agent") continue;
+    if (origin.receipt === true) continue;
+    const callId = origin.callId;
+    const sessionId = origin.initiatorSessionId;
+    if (callId === undefined || callId === "") continue;   // 无 callId 的不是 delegate 派发
+    if (sessionId === undefined || sessionId === "") continue;
+    return { parentAgentId: origin.agentId, parentSessionId: sessionId, callId };
+  }
+  return undefined;
 }

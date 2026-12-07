@@ -35,7 +35,7 @@ import {
 import { appendPeerCall, peerProgressDetails, type PeerToolDetails, type SessionEntryWriter } from "./peer-call.ts";
 import { originsOf, type TurnOrigin } from "./turn-origin.ts";
 import { activeScopeOf } from "./session-scope.ts";
-import { receiptRouteErrorText, receiptRouteOf } from "./receipt-route.ts";
+import { delegateAnchorOf, receiptRouteErrorText, receiptRouteOf } from "./receipt-route.ts";
 import { addMember, attachSession, createRoom, readRoom, removeMember, roomOfSession, roomsOfSession, sessionsRelatedTo, type Room, type RoomSession } from "./room.ts";
 import { readRoomMessages } from "./room-messages.ts";
 import {
@@ -174,19 +174,17 @@ async function settleDelegateReceiptIfMatched(
   onUpdate: ((result: AgentToolResult<PeerToolDetails>) => void) | undefined,
 ): Promise<AgentToolResult<PeerToolDetails> | undefined> {
   if (ctx.sessionId === undefined || ctx.sessionId === "") return undefined;
-  // 取最后一条 kind:"agent" 的 origin（与 receiptRouteOf 同一手法）；缺 callId/initiatorSessionId → 非 delegate 形态
-  let parentAgentId = "";
-  let parentSessionId = "";
-  let childCallId = "";
-  for (let i = origins.length - 1; i >= 0; i -= 1) {
-    const origin = origins[i];
-    if (origin?.kind !== "agent") continue;
-    parentAgentId = origin.agentId;
-    parentSessionId = origin.initiatorSessionId ?? "";
-    childCallId = origin.callId ?? "";
-    break;
-  }
-  if (childCallId === "" || parentSessionId === "") return undefined;
+  /*
+   * 取核销锛点（**跳过无 callId 的 agent origin**）——与 `receiptRouteOf` 同一套判据，
+   * 实现只有一份（`delegateAnchorOf`，receipt-route.ts）。
+   *
+   * 修前：这里取**最后一条 kind:"agent"** 就 break —— HTTP 直投的 `{kind:"agent", via:"http"}`
+   * 没有 callId，于是 `childCallId === ""` → 当普通 send 处理 → 真正的 delegate 回执核销不了，
+   * call 永远 open（reviewer P1-3 的 delegate 同根因）。
+   */
+  const anchor = delegateAnchorOf(origins);
+  if (anchor === undefined) return undefined;
+  const { parentAgentId, parentSessionId, callId: childCallId } = anchor;
   const applied = await applyChildVerdict(ctx.projectId, parentAgentId, parentSessionId, childCallId, {
     status: "done", receiptText,
   });
