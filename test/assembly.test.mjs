@@ -73,7 +73,7 @@ test("会话装配：8 内置 + 全部默认可用的 Life OS 自有工具启用
     "lifeos_memory_search", "lifeos_memory_record", "lifeos_memory_delete",
     "lifeos_send", "lifeos_delegate", "lifeos_agent_list", "lifeos_ask_list",
     "lifeos_review_state", "lifeos_review_open", "lifeos_review_comments", "lifeos_review_comment_add", "lifeos_review_comment_reply", "lifeos_review_comment_resolve",
-    "lifeos_session_read", "lifeos_media_catalog", "lifeos_media_avatar_set",
+    "lifeos_session_read", "lifeos_session_attach", "lifeos_media_catalog", "lifeos_media_avatar_set",
     // 普通 Agent（无 feature-admin）默认只有 feature_create；add_member/add_task 需能力位
     "lifeos_feature_create"].sort(),
     "8 个内置 + 默认可用的 Life OS 工具全部启用（白名单内才生效；feature-admin 工具按能力裁剪）");

@@ -33,6 +33,7 @@ import {
   peerSessionTitle, peerSnapshot, resolvePeer,
 } from "./peer.ts";
 import { appendPeerCall, peerProgressDetails, type PeerToolDetails, type SessionEntryWriter } from "./peer-call.ts";
+import { appendChildLink, childLinksFromBranch } from "./child-link.ts";
 import { originsOf, type TurnOrigin } from "./turn-origin.ts";
 import { activeScopeOf } from "./session-scope.ts";
 import { delegateAnchorOf, isDeliveryTurnOf, receiptRouteErrorText, receiptRouteOf } from "./receipt-route.ts";
@@ -554,6 +555,77 @@ export function createAgentTools(ctx: ToolContext) {
     },
   });
 
+  /**
+   * 把一条已有会话挂到**当前会话**下面（Task 0005 · 跨 Agent 子树的 manual 边）。
+   *
+   * 用户的话：「也可以把之前创建的其他 session 显示在这里（用户主动触发）」。
+   * 与工具派活的边同形同落点（`lifeos_child_link` 写在父会话里），只是 `origin: "manual"`。
+   *
+   * 为什么不自动收编：自动挂在"谁的会话里写了我的 id"上，等于任何会话都能把自己挂到别人的树上
+   * （architect 的护栏一：边 = 授权，只认父会话显式登记的）。
+   */
+  const sessionAttach = defineTool({
+    name: "lifeos_session_attach",
+    label: "Attach an existing session under this one",
+    description:
+      "Attach an existing session (possibly owned by another agent) under the current session, so it shows up in this "
+      + "session's tree. Writes one `lifeos_child_link` entry (origin=manual) into the current session; the child session "
+      + "itself is not modified. Idempotent — attaching the same session twice is a no-op.",
+    promptSnippet: "Attach an existing session under this one (manual child link)",
+    promptGuidelines: [
+      "Use it when the user asks to bring an earlier session into the current one's tree.",
+      "The entry is written on the parent side: the child session's own file stays untouched.",
+    ],
+    parameters: Type.Object({
+      sessionId: Type.String({ description: "Session id to attach (the child)." }),
+      agentId: Type.Optional(Type.String({ description: "Which agent owns that session. Defaults to you." })),
+      projectId: Type.Optional(Type.String({ description: "Project the child session lives in. Optional — it is derived from the file location when omitted." })),
+    }),
+    async execute(_toolCallId, params) {
+      if (ctx.sessionId === undefined || ctx.sessionId === "") {
+        throw new Error("invalid_request: 需要在某个会话里调用（当前调用没有 sessionId）——子边记在父会话上");
+      }
+      const childAgent = (params.agentId ?? ctx.agentId).trim();
+      const childSessionId = params.sessionId.trim();
+      if (childSessionId === "") throw new Error("invalid_request: sessionId 不能为空");
+      const child = await readAgent(childAgent);
+      if (child === undefined) throw new Error(`unknown_agent: 找不到 Agent "${childAgent}"`);
+      if (child.archivedAt !== undefined) throw new Error(`unknown_agent: Agent "${childAgent}" 已归档——先恢复它，或换一个来源`);
+      // 存证：挂一条不存在的会话，以后每次组装都要处理一条永远读不到的边（错要错在写入时）。
+      const exists = await sessionExists(childAgent, childSessionId).catch(() => false);
+      if (!exists) throw new Error(`session_not_found: no session "${childSessionId}" under agent "${childAgent}"`);
+      if (childAgent === ctx.agentId && childSessionId === ctx.sessionId) {
+        throw new Error("invalid_request: 不能把会话挂到它自己下面");
+      }
+      /*
+       * 幂等（协议 §2.3）：已经登记过就什么都不写。判据读**父会话的分支**（内存 + 已落盘），
+       * 与组装行时的读法同一份（`childLinksFromBranch`）。
+       */
+      const branch = (await getSession(ctx.agentId, ctx.sessionId))?.session.sessionManager.getBranch() ?? [];
+      const already = childLinksFromBranch(branch as ReadonlyArray<{ type?: unknown; customType?: unknown; data?: unknown }>)
+        .some((link) => link.agentId === childAgent && link.sessionId === childSessionId);
+      if (already) {
+        return {
+          content: [{ type: "text" as const, text: `Session ${childSessionId} (${childAgent}) is already attached under this session (nothing changed).` }],
+          details: { sessionId: childSessionId, agentId: childAgent, attached: false },
+        };
+      }
+      const projectId = params.projectId?.trim();
+      appendChildLink(ctx.sessionEntries, {
+        sessionId: childSessionId,
+        agentId: childAgent,
+        ...(projectId !== undefined && projectId !== "" ? { projectId } : {}),
+        origin: "manual",
+      });
+      return {
+        content: [{ type: "text" as const, text:
+          `Attached session ${childSessionId} (${childAgent}) under this session.\n`
+          + `The child session itself was not modified — the link is one entry in this session's own file.` }],
+        details: { sessionId: childSessionId, agentId: childAgent, ...(projectId !== undefined && projectId !== "" ? { projectId } : {}), attached: true },
+      };
+    },
+  });
+
   const taskList = defineTool({
     name: "lifeos_task_list",
     label: "List Life OS tasks",
@@ -1000,6 +1072,16 @@ export function createAgentTools(ctx: ToolContext) {
       };
       onUpdate?.(progress);
       appendPeerCall(ctx.sessionEntries, { toolCallId, peerSessionId: sessionId, peerAgentId: targetAgent });
+      /*
+       * 子边（Task 0005 · 跨 Agent 子树）：记在**我的会话**里，指向目标 Agent 下的那条会话。
+       *
+       * 与 `appendPeerCall` 并存而不是取代它：那一份是「这次工具调用的对端是谁」（前端工具块
+       * 「查看对话过程」的句柄，按 toolCallId 配对）；这一份是「我的子树里有哪些会话」，
+       * 两种用途、两种读法。读侧（`childLinksOf`）会把两者按 (agentId, sessionId) 去重。
+       */
+      appendChildLink(ctx.sessionEntries, {
+        sessionId, agentId: targetAgent, projectId: projectIdParam, origin: "tool", toolCallId,
+      });
       // 同一 lane 里第几条 → 标题带序号（T3：同对端多条会话时列表能区分）
       const ordinal = await laneCount(ctx.agentId, peer.conversation.agentId, ctx.projectId, taskId)
         .catch(() => 1);
@@ -1205,6 +1287,11 @@ export function createAgentTools(ctx: ToolContext) {
           projectId: childProject, featureId, taskId, status: "open", dispatchedAt: nowIso(),
         });
         report.push(`- ✅ ${childAgent} → 新会话 ${sessionId}${featureId !== "" ? `（${featureId}/${taskId}）` : ""}${dispatched.queued ? "（排队）" : ""}`);
+        // 子边（Task 0005 · 跨 Agent 子树）：一条 child 一条边，`toolCallId` 用**本工具调用**的 id
+        // （同一次 delegate 的 N 条 child 共享它；ch 的 id 是 `${toolCallId}#n`，那对边没有意义）。
+        appendChildLink(ctx.sessionEntries, {
+          sessionId, agentId: childAgent, projectId: childProject, origin: "tool", toolCallId,
+        });
       }
       const call: DelegateCall = {
         id: callId,
@@ -1759,7 +1846,7 @@ export function createAgentTools(ctx: ToolContext) {
 
   // 能力过滤：feature 写工具只在有能力时注册（不存在，而非调了被拒）。
   // 建自己的 feature 是默认能力 → featureCreate 恒在；跨 agent 的两个工具需 feature-admin。
-  const all = [create, remove, taskCreate, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, mediaCatalog, mediaAvatarSet, featureCreate];
+  const all = [create, remove, taskCreate, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionAttach, mediaCatalog, mediaAvatarSet, featureCreate];
   if (has("feature-admin")) all.push(featureAddMember, featureAddTask);
   return all;
 }
