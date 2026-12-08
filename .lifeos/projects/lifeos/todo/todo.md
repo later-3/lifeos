@@ -66,5 +66,6 @@
 | 56 | `lifeos_task_create` 跨 Agent 建 task 时**不校验**目标 Agent 是否在 feature 的 members[] 里（靠 `appendFeatureTaskEntry` 把 tasks[] 写上当作"参与了这个需求"的事实） | **跨 Agent 建 task 的成员语义** | 若用户认为"必须在 members[] 里才算参与"，则加一道隐式补写 + 一条测试；当前判断是不加（多两次调用、且 tasks[] 本身已是事实），等用户裁决 |
 | 57 | `scripts/readme-shots.mjs` 的 `06-room` mockup 仍是一段房间界面的静态 HTML（不 import 任何模块，只产 README 图） | **README 素材里的房间设计稿** | Task 0061 删前端 room 时决定：删掉这张图，或改成 root session 子树的稿；在此之前它不影响任何代码路径 |
 | 58 | ~~`src/session-dispatch.ts` 没有生产调用方~~ **已接线**（2026-12-08 · Task 0005：messages 路由改调它，第二份实现删掉）。`src/mention.ts` 也已删除（@ 暂缓，见 #67） | ~~投递模块的接线~~ → 剩一件事：@ 功能本身仍暂缓 | 等用户重新提出 @ 需求时，在 `dispatchToSession` 之上接入解析与入口；能力已在，不需要重建 |
+| 59 | 子边回填是一次性全量扫（所有 Agent × 所有 project 的会话）。实测 **228 个会话 ≈ +3.4s**；已改成**后台跑不阻塞启动**并打耗时日志（2026-12-08 · Task 0005），但扫描本身仍是全量 | **回填在会话数上千时的启动成本** | 需要时改分批/增量：按 agent×project 分片、每片之间让出事件循环；或只扫「可能产生边」的时间窗（按文件 mtime 过滤）。**先看日志里的 elapsedMs 到多少再定阈值**（§3.13：不拍数字） |
 
 - [ ] 可选：用 Tauri/Electron 薄壳包住 Life OS 现有 Web 地址做桌面应用（零架构改动，用户想要桌面图标时再做）

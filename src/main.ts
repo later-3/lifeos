@@ -34,15 +34,19 @@ await backfillUserLayer(home);
  * 一次性（写标记，跑过就跳过）；幂等；失败只 warn —— 补边是**加速器**，不是启动前提：
  * 就算它没跑成，新派活照旧写边，只是老数据在树里暂时看不见。
  */
-const childLinks = await backfillChildLinksOnce({ home }).catch((error: unknown) => {
+/*
+ * **不 await**（reviewer 第 5 轮 P2-3）：实测 228 个会话全量扫描 ≈ +3.4s，而用户家目录只会更大。
+ * 补边是加速器、不是启动前提 —— 这一行只负责"排队去做"，失败只 warn。
+ * 耗时进日志：以后"启动是不是又慢了"有据可查（todo 登记了上千会话时的分批方案）。
+ */
+void backfillChildLinksOnce({ home }).then((result) => {
+  if (result.skipped) return;
+  console.log(`子边回填：扫描 ${result.scanned} 条会话，补 ${result.linked} 条边${result.failed > 0 ? `，${result.failed} 条失败` : ""}（${result.elapsedMs}ms）`);
+}).catch((error: unknown) => {
   void log.warn("main", "startup", "子边回填失败（不影响启动）", {
     details: { message: error instanceof Error ? error.message : String(error) },
   });
-  return undefined;
 });
-if (childLinks !== undefined && !childLinks.skipped) {
-  console.log(`子边回填：扫描 ${childLinks.scanned} 条会话，补 ${childLinks.linked} 条边${childLinks.failed > 0 ? `，${childLinks.failed} 条失败` : ""}`);
-}
 /*
  * 压缩阈值同步（Task 0041 · S2 · D4）：把 `reserveTokens = max(窗口 × 0.15, 32000)` 按模型写进
  * `config/settings.json` 的 `compaction.modelOverrides`。

@@ -24,6 +24,18 @@
 //
 // 子会话的第 1 轮 origin。**这正是 `scanSessionFile()` 已经在算的 `parentSessionId`**
 // （取首条 user 消息之前那条 agent origin，且非回执）—— 同一份判据，不另写一个。
+//
+// ## 为什么这不违反「边 = 授权」（reviewer 第 5 轮 P1-1 裁决：一次性豁免）
+//
+// 组装行时拒绝"扫全库找谁认我当父"，是因为**运行时**任何会话都可能被派的活挂上别人的树。
+// 回填不一样：它读的是子会话自己的第 1 轮 origin，而 `initiatorSessionId` **只能由派活工具写** ——
+// `parseOriginInput()` 把它列进 `ORIGIN_INPUT_FORBIDDEN`（`src/turn-origin.ts:177`），
+// 从 HTTP 传进来会被 **400 拒**（同文件 `:196-203`）。用户无法伪造这个字段，所以：
+//
+//   · 运行时：边必须由父会话**显式登记**（否则谁都能挂到别人树下）；
+//   · 回填：读系统事实（工具自己写下的第 1 轮 origin）反推历史边，**只此一次**、写完就标记。
+//
+// 这条豁免只给回填，不给任何运行时路径。
 import { readdir, readFile, mkdir, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -77,19 +89,31 @@ export type BackfillResult = {
   scanned: number;
   linked: number;
   failed: number;
+  /** 这一趟花了多久（启动日志用它，也是"家目录变大后要不要分批"的依据）。 */
+  elapsedMs: number;
 };
 
 /**
  * 跑一次迁移。**幂等**：标记存在就直接返回；已经补过的边不会被重复写（第二次进入同一条父会话时判重）。
  *
- * @param options.force 忽略标记重跑（排障用；仍然不会重复写边）
+ * ## 调用方式：后台跑，不阻塞启动（reviewer 第 5 轮 P2-3）
+ *
+ * 实测：228 个会话全量扫描约 **+3.4s** 启动时间。用户家目录只会越来越大，所以：
+ * - `main.ts` 里**不 await**（`void` 挂掉，失败只 warn）—— 补边是加速器，不是启动前提；
+ * - 返回值带 `elapsedMs`，启动日志打一行耗时，便于以后判断"是不是又慢了"。
+ *
+ * @param options.force 忽略标记重跑（排障用；仍然不会重复写边）。
+ *   **别在有人跑回合时用**：每条边都是一次 `SessionManager.open` + append，对正在写的会话
+ *   并发打开是没验证过的形态（Pi 的落盘是 append，理论上安全，但没有实测背书）。
+ *   要重跑就在没人用的时候跑，或者只对具体会话手工补。
  */
 export async function backfillChildLinksOnce(options: { force?: boolean; home?: string } = {}): Promise<BackfillResult> {
+  const startedAt = Date.now();
   const home = options.home ?? resolveHome();
   const markerPath = childLinkMarkerPath(home);
   if (options.force !== true) {
     const done = await readMarker(markerPath);
-    if (done !== undefined) return { skipped: true, scanned: done.scanned, linked: done.linked, failed: 0 };
+    if (done !== undefined) return { skipped: true, scanned: done.scanned, linked: done.linked, failed: 0, elapsedMs: 0 };
   }
 
   // 1) 扫出所有会话的父指针（scanProject 走的就是列表那份扫描，缓存按指纹失效）
@@ -165,8 +189,9 @@ export async function backfillChildLinksOnce(options: { force?: boolean; home?: 
         details: { path: markerPath, message: error instanceof Error ? error.message : String(error) },
       });
     });
-  void log.info("child-link", "backfillChildLinksOnce", "子边回填完成", { details: { scanned, linked, failed } });
-  return { skipped: false, scanned, linked, failed };
+  const elapsedMs = Date.now() - startedAt;
+  void log.info("child-link", "backfillChildLinksOnce", "子边回填完成", { details: { scanned, linked, failed, elapsedMs } });
+  return { skipped: false, scanned, linked, failed, elapsedMs };
 }
 
 /** 打开会话需要 cwd（`SessionManager.open(path, dir, cwd)`）；读头的 `cwd`，读不到就家目录。 */
