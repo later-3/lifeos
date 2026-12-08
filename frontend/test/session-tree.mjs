@@ -142,6 +142,28 @@ page.on("request", (request) => {
   if (url.includes("/api/agents/") && url.includes("/sessions/")) sessionRequests.push(url);
 });
 
+
+/*
+ * **先证明测量通道在工作，再测行为**（reviewer 第 6 轮补充；与 testing 2.26 同族）。
+ *
+ * 为什么必须有：`page.on("request")` 是带 filter 的捕获器。若 filter 写错、或注册晚于导航，
+ * `sessionRequests` 会**恒为 0** —— 此时负断言（"不得出现某请求"）**恒真**，
+ * 整个 P0/P1 用例就在"什么都没抓到"的情况下报绿。这是标准的假绿形态。
+ *
+ * 做法：清空后**主动发一条已知请求**（故意用能匹配 filter 的 URL，服务器会 404，但我们只要"被抓到"），
+ * 断言它真的进了数组。用固定 URL 而不是"靠页面加载碰巧抓到"，是因为后者依赖自动打开会话的行为，
+ * 换台机器/换个状态就可能 0 条——那时红的原因会指向错误的地方。
+ */
+async function assertCapturerWorks(label) {
+  sessionRequests.length = 0;
+  await page.evaluate(() => fetch("/api/agents/__capture-canary__/sessions/__capture-canary__").catch(() => undefined));
+  await page.waitForTimeout(200);
+  const captured = sessionRequests.length;
+  check(`${label}：捕获器有效（发一条已知请求必须被抓到；捕获 0 条 = 测量通道坏了，负断言会恒真）`,
+    captured > 0, `captured=${captured}`);
+  sessionRequests.length = 0;   // 清掉 canary，不污染后面的断言
+}
+
 await page.goto(`${APP_URL}/`, { waitUntil: "networkidle" });
 await page.waitForSelector('[data-shot-mask="session-rows"] [data-tree-depth]', { timeout: 15000 });
 await page.waitForTimeout(300);
@@ -231,7 +253,7 @@ check("桶计数按会话行数算（4 行报 4，不是 2 棵树）", bucketCou
 
 /* ── P0：跨 Agent 子行必须用**所有者**拼 URL ── */
 if (child !== undefined) {
-  sessionRequests.length = 0;
+  await assertCapturerWorks("P0");
   await page.click(`[data-testid="${CHILD_ID}"] [role="button"]`);
   await page.waitForTimeout(900);
   const ownerHit = sessionRequests.find((u) => u.includes(`/api/agents/${OTHER_AGENT}/sessions/${CHILD_ID}`));
@@ -271,7 +293,7 @@ if (degraded !== undefined) {
   await page.reload({ waitUntil: "networkidle" });
   await page.waitForSelector('[data-shot-mask="agent-rows"] [role="button"]', { timeout: 15000 });
   await page.waitForTimeout(300);
-  sessionRequests.length = 0;
+  await assertCapturerWorks("P1");
   await page.locator('[data-shot-mask="agent-rows"] [role="button"]').first().click();
   await page.waitForTimeout(1200);
 
