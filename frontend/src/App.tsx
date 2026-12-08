@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import {
   addImage, attachmentSummary, IMAGE_MIME_TYPES, removeImage, scaledSize, shouldCompressImage,
@@ -19,7 +19,7 @@ import { OPTIMISTIC_TTL_MS, insertRow, mergeServerRows, optimisticRowOf, removeR
 import { featureLabelOf } from "./api/feature-label";
 import { rebuildHighlightStyles } from "./api/annotations";
 import { useToast } from "./design/toast";
-import { AgentConfigModal } from "./views/AgentConfig";
+import { LazyPanel, PanelLoadingOverlay } from "./views/lazy-panel";
 import { AgentAvatar, type AgentAvatarSpec } from "./views/agent-avatar";
 import { UserAvatar, type UserProfile } from "./views/user-avatar";
 import { DisplayPrefsPanel } from "./views/display-prefs-panel";
@@ -33,9 +33,6 @@ import { fetchUiPrefs, persistBadgePrefs, persistDisplayPrefs, persistTheme, per
 import type { SelectionPrefs } from "./api/selection-prefs";
 import { quoteDraftOf } from "./api/selection-quote";
 import { SelectionToolbar } from "./views/selection-toolbar";
-import { SettingsSurface } from "./views/settings-surface";
-import { WorkbenchSurface } from "./views/workbench";
-import { WorkbenchCompose } from "./views/workbench-compose";
 import { calculatePalette, hex, saveTheme, type ThemeState } from "./design/theme";
 import {
   avatarSizeOf, fontVars, parsePrefs, widthVar, type DisplayPrefs,
@@ -60,11 +57,8 @@ import {
 } from "./api/history-pager";
 
 import { lastUserAtMs, turnWallMsOf } from "./api/turn-duration";
-import { DirectoryPicker } from "./views/DirectoryPicker";
 import { ImageTrigger } from "./design/image-viewer";
-import { FileTree } from "./views/FileTree";
-import { FilePanel } from "./views/FilePanel";
-import { ReviewPanel, type ReviewData, type TaskCandidateView } from "./views/ReviewPanel";
+import type { ReviewData, TaskCandidateView } from "./views/ReviewPanel";
 import { DEFAULT_REVIEW_RATIO, MIN_REVIEW, reviewRatioOfPx, SESSION_TREE_INDENT, SESSION_TREE_MAX_INDENT_LEVELS } from "./design/layout";
 import { useColumnWidth } from "./useColumnWidth";
 import {
@@ -100,8 +94,7 @@ import { NoticesPanel } from "./views/notices-panel";
 import { applyNotices, emptyNoticeState, markAllRead as markAllNoticesRead, markOneRead, unreadOf, type Notice, type NoticeState } from "./api/notice-state";
 import { loadToolPayload } from "./api/tool-payload";
 import { applyCompactionEvent, compactionLabelOf, IDLE_COMPACTION, reasonTextOf, type CompactionState } from "./api/compaction-state";
-import { TurnInspector } from "./views/SessionHistory";
-import { PeerPanel, type PeerTarget } from "./views/PeerPanel";
+import type { PeerTarget } from "./views/PeerPanel";
 import { NavRail } from "./design/rail";
 import { DragHandle, ResizeColumn } from "./design/resize-column";
 import { ConfirmDialog } from "./design/overlay";
@@ -117,6 +110,28 @@ import { mergeOlderPage } from "../../src/session-page.ts";
 import { useCopyOnSelect } from "./use-copy-on-select";
 import { CopyFeedbackToast } from "./views/copy-toast";
 import { ProjectOverviewCard } from "./views/project-overview";
+
+/*
+ * 重面板延迟加载（Task 0003 · P4）。
+ *
+ * 依据 P1 实测（evidence/p1/attribute.md）：首屏入口里 ReviewPanel 占 6.6%、settings 2.1%、
+ * SessionHistory 1.3%、AgentConfig 1.1%、工作台树 ~2%——它们都是"点了才会打开"的面板，
+ * 却因为顶层 import 与首屏一起下载。改成 `lazy(() => import(...))` 后，首屏只保留壳
+ * （rail、会话列表、消息区、输入框）与它们的同步依赖。
+ *
+ * 不拆 App 结构：每处用法仍写原组件名，外面只多一层 `<LazyPanel>`（Suspense + 错误边界）。
+ * 类型仍从原模块 `import type`，不会把模块拉回首屏。
+ */
+const ReviewPanel = lazy(() => import("./views/ReviewPanel").then((m) => ({ default: m.ReviewPanel })));
+const SettingsSurface = lazy(() => import("./views/settings-surface").then((m) => ({ default: m.SettingsSurface })));
+const WorkbenchSurface = lazy(() => import("./views/workbench").then((m) => ({ default: m.WorkbenchSurface })));
+const WorkbenchCompose = lazy(() => import("./views/workbench-compose").then((m) => ({ default: m.WorkbenchCompose })));
+const AgentConfigModal = lazy(() => import("./views/AgentConfig").then((m) => ({ default: m.AgentConfigModal })));
+const TurnInspector = lazy(() => import("./views/SessionHistory").then((m) => ({ default: m.TurnInspector })));
+const FilePanel = lazy(() => import("./views/FilePanel").then((m) => ({ default: m.FilePanel })));
+const FileTree = lazy(() => import("./views/FileTree").then((m) => ({ default: m.FileTree })));
+const DirectoryPicker = lazy(() => import("./views/DirectoryPicker").then((m) => ({ default: m.DirectoryPicker })));
+const PeerPanel = lazy(() => import("./views/PeerPanel").then((m) => ({ default: m.PeerPanel })));
 
 // 三级级联菜单：第1列 Agent → 第2列 其 Projects → 第3列 该项目的所有事情 → 主区聊天。
 // 折叠态统一走 44px 单轨（design/rail.tsx），成本不随层数增长；宽度全部由 design/layout.ts 计算。
@@ -6609,8 +6624,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
             onStart={(event) => beginDrag("c5", event)}
             className={`border-l border-nav-line ${isMobile ? `fixed inset-0 ${LAYER_CLASS.drawer} bg-surface` : ""}`}>
             <div className="flex min-w-0 flex-1 overflow-hidden">
-              <TurnInspector agentId={history.agentId ?? agent?.id ?? ""} sessionId={history.sessionId} title={history.title}
-                agentName={agent?.name ?? "助手"} avatar={agent?.avatar} onClose={closeHistory} />
+              <LazyPanel>
+                <TurnInspector agentId={history.agentId ?? agent?.id ?? ""} sessionId={history.sessionId} title={history.title}
+                  agentName={agent?.name ?? "助手"} avatar={agent?.avatar} onClose={closeHistory} />
+              </LazyPanel>
             </div>
           </ResizeColumn>
         </>
@@ -6624,19 +6641,25 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
             className={`border-l border-nav-line bg-surface ${isMobile ? `fixed inset-0 ${LAYER_CLASS.drawer}` : ""}`}>
             {activePeer !== undefined ? (
               <div className="min-w-0 flex-1 overflow-hidden">
-                <PeerPanel target={activePeer} liveEvents={liveEvents} loadThinking={thinkingLoaderFor(activePeer.agentId, activePeer.sessionId)} loadToolPayload={toolPayloadLoaderFor(activePeer.agentId, activePeer.sessionId)} onOpen={() => { closePeerPanel(); void openFromNotice(activePeer.agentId, activePeer.sessionId); }} onClose={closePeerPanel} />
+                <LazyPanel>
+                  <PeerPanel target={activePeer} liveEvents={liveEvents} loadThinking={thinkingLoaderFor(activePeer.agentId, activePeer.sessionId)} loadToolPayload={toolPayloadLoaderFor(activePeer.agentId, activePeer.sessionId)} onOpen={() => { closePeerPanel(); void openFromNotice(activePeer.agentId, activePeer.sessionId); }} onClose={closePeerPanel} />
+                </LazyPanel>
               </div>
             ) : isMobile ? (
               showTree ? (
                 <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-                  <FileTree onOpenFile={(path, name) => { openFile(path, name); setShowTree(false); }}
-                    onHide={closeFilePanel} hideLabel="关闭文件面板" />
+                  <LazyPanel>
+                    <FileTree onOpenFile={(path, name) => { openFile(path, name); setShowTree(false); }}
+                      onHide={closeFilePanel} hideLabel="关闭文件面板" />
+                  </LazyPanel>
                 </div>
               ) : (
                 <div className="min-w-0 flex-1 overflow-hidden">
-                  <FilePanel tabs={fileTabs} activeId={activeFileTabId}
-                    onSelectTab={setActiveFileTabId} onCloseTab={closeFileTab} onPrefsChange={updateTabPrefs}
-                    onClose={closeFilePanel} onShowTree={() => setShowTree(true)} />
+                  <LazyPanel>
+                    <FilePanel tabs={fileTabs} activeId={activeFileTabId}
+                      onSelectTab={setActiveFileTabId} onCloseTab={closeFileTab} onPrefsChange={updateTabPrefs}
+                      onClose={closeFilePanel} onShowTree={() => setShowTree(true)} />
+                  </LazyPanel>
                 </div>
               )
             ) : (
@@ -6652,7 +6675,9 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                       as="div" className="min-w-0 flex-col">
                       {/* 裁切留在内层：ResizeColumn 自己是 overflow-visible（否则把手会被裁掉一半） */}
                       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-                        <FileTree onOpenFile={openFile} onHide={() => setShowTree(false)} />
+                        <LazyPanel>
+                          <FileTree onOpenFile={openFile} onHide={() => setShowTree(false)} />
+                        </LazyPanel>
                       </div>
                     </ResizeColumn>
                   </>
@@ -6662,9 +6687,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                   </nav>
                 )}
                 <div className="min-w-0 flex-1 overflow-hidden">
-                  <FilePanel tabs={fileTabs} activeId={activeFileTabId}
-                    onSelectTab={setActiveFileTabId} onCloseTab={closeFileTab} onPrefsChange={updateTabPrefs}
-                    onClose={closeFilePanel} onShowTree={() => setShowTree(true)} />
+                  <LazyPanel>
+                    <FilePanel tabs={fileTabs} activeId={activeFileTabId}
+                      onSelectTab={setActiveFileTabId} onCloseTab={closeFileTab} onPrefsChange={updateTabPrefs}
+                      onClose={closeFilePanel} onShowTree={() => setShowTree(true)} />
+                  </LazyPanel>
                 </div>
               </>
             )}
@@ -6676,22 +6703,26 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           参照 Twenty/LobeHub：设置是独立页面，不是叠在对话上的浮层。 */}
       {settingsOpen && !isMobile && (
         <div className={`absolute inset-y-0 right-0 left-11 ${LAYER_CLASS.drawer}`}>
-          <SettingsSurface section={settingsSection} onSection={setSettingsSection} selection={selectionPrefs} onSelection={setSelectionPrefsAndPersist}
-            theme={theme} onTheme={setTheme}
-            prefs={prefs} badges={badges} viewport={viewportWidth} onPrefs={setPrefs}
-            onPrefsReset={() => setPrefs(parsePrefs({}))}
-            onBadges={setBadges} onBadgesReset={() => setBadges(BADGE_DEFAULTS)}
-            onClose={() => setSettingsOpen(false)} />
+          <LazyPanel>
+            <SettingsSurface section={settingsSection} onSection={setSettingsSection} selection={selectionPrefs} onSelection={setSelectionPrefsAndPersist}
+              theme={theme} onTheme={setTheme}
+              prefs={prefs} badges={badges} viewport={viewportWidth} onPrefs={setPrefs}
+              onPrefsReset={() => setPrefs(parsePrefs({}))}
+              onBadges={setBadges} onBadgesReset={() => setBadges(BADGE_DEFAULTS)}
+              onClose={() => setSettingsOpen(false)} />
+          </LazyPanel>
         </div>
       )}
       {settingsOpen && isMobile && (
         <div className={`fixed inset-0 ${LAYER_CLASS.drawer} bg-surface`}>
-          <SettingsSurface section={settingsSection} onSection={setSettingsSection} selection={selectionPrefs} onSelection={setSelectionPrefsAndPersist}
-            theme={theme} onTheme={setTheme}
-            prefs={prefs} badges={badges} viewport={viewportWidth} onPrefs={setPrefs}
-            onPrefsReset={() => setPrefs(parsePrefs({}))}
-            onBadges={setBadges} onBadgesReset={() => setBadges(BADGE_DEFAULTS)}
-            onClose={() => setSettingsOpen(false)} />
+          <LazyPanel>
+            <SettingsSurface section={settingsSection} onSection={setSettingsSection} selection={selectionPrefs} onSelection={setSelectionPrefsAndPersist}
+              theme={theme} onTheme={setTheme}
+              prefs={prefs} badges={badges} viewport={viewportWidth} onPrefs={setPrefs}
+              onPrefsReset={() => setPrefs(parsePrefs({}))}
+              onBadges={setBadges} onBadgesReset={() => setBadges(BADGE_DEFAULTS)}
+              onClose={() => setSettingsOpen(false)} />
+          </LazyPanel>
         </div>
       )}
 
@@ -6699,18 +6730,22 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           rail 上「我」是入口；工作台开着时右栏（月历）参与预算（layout() 的 rightOpen）。 */}
       {workbenchOpen && !isMobile && (
         <div className={`absolute inset-y-0 right-0 left-11 ${LAYER_CLASS.drawer}`}>
-          <WorkbenchSurface agents={agents} profile={profile} isMobile={false}
-            right={{ width: box.right, mode: box.rightMode, budget: box.rightBudget }}
-            onRightResizeStart={(event) => beginDrag("right", event)}
-            onClose={() => setWorkbenchOpen(false)} />
+          <LazyPanel>
+            <WorkbenchSurface agents={agents} profile={profile} isMobile={false}
+              right={{ width: box.right, mode: box.rightMode, budget: box.rightBudget }}
+              onRightResizeStart={(event) => beginDrag("right", event)}
+              onClose={() => setWorkbenchOpen(false)} />
+          </LazyPanel>
         </div>
       )}
       {workbenchOpen && isMobile && (
         <div className={`fixed inset-0 ${LAYER_CLASS.drawer} bg-surface`} style={{ height: "var(--app-height, 100dvh)" }}>
-          <WorkbenchSurface agents={agents} profile={profile} isMobile
-            right={{ width: 0, mode: "overlay", budget: 0 }}
-            onRightResizeStart={() => {}}
-            onClose={() => dismissMobile(() => setWorkbenchOpen(false))} />
+          <LazyPanel>
+            <WorkbenchSurface agents={agents} profile={profile} isMobile
+              right={{ width: 0, mode: "overlay", budget: 0 }}
+              onRightResizeStart={() => {}}
+              onClose={() => dismissMobile(() => setWorkbenchOpen(false))} />
+          </LazyPanel>
         </div>
       )}
 
@@ -6724,20 +6759,22 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       {reviewOpen && isMobile && (
         <div className={`fixed inset-0 ${LAYER_CLASS.drawer} flex flex-col bg-surface sm:hidden`}
           style={{ height: "var(--app-height, 100dvh)" }}>
-          <ReviewPanel taskDir={reviewTask ?? ""} data={reviewData}
-            mobile
-            loading={reviewLoading} failed={reviewFailed} onReload={() => { if (reviewTask !== undefined) void loadReview(reviewTask); }}
-            onClose={closeReview}
-            onSwitchTask={(taskDir) => openReview(taskDir)}
-            candidates={reviewCandidates}
-            candidatesLoading={reviewCandidatesLoading}
-            currentTaskId={reviewCandidates.find((item) => item.taskDir === reviewTask)?.taskId}
-            onAttachComments={(refs) => {
-              const usable = refs.filter((ref) => attachableComment(ref));
-              if (usable.length === 0) return;
-              setCommentRefs((prev) => usable.reduce((list, ref) => addCommentRef(list, ref), prev));
-              focusComposer();
-            }} />
+          <LazyPanel>
+            <ReviewPanel taskDir={reviewTask ?? ""} data={reviewData}
+              mobile
+              loading={reviewLoading} failed={reviewFailed} onReload={() => { if (reviewTask !== undefined) void loadReview(reviewTask); }}
+              onClose={closeReview}
+              onSwitchTask={(taskDir) => openReview(taskDir)}
+              candidates={reviewCandidates}
+              candidatesLoading={reviewCandidatesLoading}
+              currentTaskId={reviewCandidates.find((item) => item.taskDir === reviewTask)?.taskId}
+              onAttachComments={(refs) => {
+                const usable = refs.filter((ref) => attachableComment(ref));
+                if (usable.length === 0) return;
+                setCommentRefs((prev) => usable.reduce((list, ref) => addCommentRef(list, ref), prev));
+                focusComposer();
+              }} />
+          </LazyPanel>
         </div>
       )}
       {reviewOpen && !isMobile && box.review > 0 && (
@@ -6747,41 +6784,49 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               放进 aside（relative）内部 + !left-0 收进面板，aside 的 overflow-hidden 才不裁它。 */}
           <aside ref={reviewRef} style={{ width: box.review }} data-testid="review-aside" className="relative flex shrink-0 overflow-hidden">
             <DragHandle onStart={(event) => beginReviewDrag(event)} side="left" className="!left-0" />
-            <ReviewPanel taskDir={reviewTask ?? ""} data={reviewData}
-              loading={reviewLoading} failed={reviewFailed} onReload={() => { if (reviewTask !== undefined) void loadReview(reviewTask); }}
-              onClose={closeReview}
-              /* D31：换检视对象（候选由 App 拉，面板不认识 agentId/projectId） */
-              onSwitchTask={(taskDir) => openReview(taskDir)}
-              candidates={reviewCandidates}
-              candidatesLoading={reviewCandidatesLoading}
-              currentTaskId={reviewCandidates.find((item) => item.taskDir === reviewTask)?.taskId}
-              /* A8/G3：把评论作为**结构化引用**挂到输入框（chip 可逐条移除）；发送时才合成文本，不自动发 */
-              onAttachComments={(refs) => {
-                const usable = refs.filter((ref) => attachableComment(ref));
-                if (usable.length === 0) return;
-                setCommentRefs((prev) => usable.reduce((list, ref) => addCommentRef(list, ref), prev));
-                focusComposer();
-              }} />
+            <LazyPanel>
+              <ReviewPanel taskDir={reviewTask ?? ""} data={reviewData}
+                loading={reviewLoading} failed={reviewFailed} onReload={() => { if (reviewTask !== undefined) void loadReview(reviewTask); }}
+                onClose={closeReview}
+                /* D31：换检视对象（候选由 App 拉，面板不认识 agentId/projectId） */
+                onSwitchTask={(taskDir) => openReview(taskDir)}
+                candidates={reviewCandidates}
+                candidatesLoading={reviewCandidatesLoading}
+                currentTaskId={reviewCandidates.find((item) => item.taskDir === reviewTask)?.taskId}
+                /* A8/G3：把评论作为**结构化引用**挂到输入框（chip 可逐条移除）；发送时才合成文本，不自动发 */
+                onAttachComments={(refs) => {
+                  const usable = refs.filter((ref) => attachableComment(ref));
+                  if (usable.length === 0) return;
+                  setCommentRefs((prev) => usable.reduce((list, ref) => addCommentRef(list, ref), prev));
+                  focusComposer();
+                }} />
+            </LazyPanel>
           </aside>
         </>
       )}
 
       {configAgent !== undefined && (
-        <AgentConfigModal agent={configAgent}
-          onSaved={(updated) => {
-            setAgents((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
-            if (agent?.id === updated.id) setAgent(updated);
-          }}
-          onClose={() => setConfigAgent(undefined)} />
+        <LazyPanel loading={<PanelLoadingOverlay />}>
+          <AgentConfigModal agent={configAgent}
+            onSaved={(updated) => {
+              setAgents((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+              if (agent?.id === updated.id) setAgent(updated);
+            }}
+            onClose={() => setConfigAgent(undefined)} />
+        </LazyPanel>
       )}
 
       {/* 「写一条」（rail ⊞，Task 0023 · S1 骨架）：发布 S2 接 Agent 工具；字段与交互现在定形 */}
       {composeOpen && (
-        <WorkbenchCompose onClose={() => setComposeOpen(false)} />
+        <LazyPanel loading={<PanelLoadingOverlay />}>
+          <WorkbenchCompose onClose={() => setComposeOpen(false)} />
+        </LazyPanel>
       )}
 
       {addingProject && (
-        <DirectoryPicker onCancel={() => setAddingProject(false)} onSelect={registerProject} />
+        <LazyPanel loading={<PanelLoadingOverlay />}>
+          <DirectoryPicker onCancel={() => setAddingProject(false)} onSelect={registerProject} />
+        </LazyPanel>
       )}
 
       {confirm !== undefined && (
