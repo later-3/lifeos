@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { installHome } from "../src/home.ts";
 import { buildPromptParts } from "../src/assembly.ts";
 import { createSession, getSession, deleteSession } from "../src/agent-host.ts";
@@ -109,18 +109,47 @@ test("共享 workspace 是全局特殊项目：无 path，且不会把顶层 pro
   assert.equal("path" in manifest, false);
 });
 
-test("规范不跨项目泄漏：LifeOS 的 code specs 只进 lifeos 项目；共享 workspace 规范按设计跨项目", async () => {
+test("规范不跨项目泄漏：LifeOS 的 code specs 只进 lifeos 项目（0064 后按需=只给索引）；共享 workspace 规范按设计跨项目", async () => {
   const home = await freshHome();
+  // Task 0064（63b3d13）把 lifeos 的 code specs 标成 required:false：只进「按需规范索引」一行
+  // （路径 + 大小），正文不注入。本用例同时钉住两件事：
+  // - 原性质：lifeos 项目层的规范不跨项目泄漏；共享 workspace 的协作规范按设计跨项目；
+  // - 0064 的形态：lifeos 项目内有索引行、没有正文。
+  // 断言用**真实文件内容**与**绝对路径**，不用标题/正文措辞：规范改写不会误伤，也不会让否定断言假绿。
+  const lifeosSpecs = join(home, "projects", "lifeos", "specs");
+  const frontendPath = join(lifeosSpecs, "code", "frontend", "code.md");
+  const backendPath = join(lifeosSpecs, "code", "backend", "code.md");
+  const frontendText = (await readFile(frontendPath, "utf8")).trim();
+  const backendText = (await readFile(backendPath, "utf8")).trim();
+  const lifeosSourcesOf = (parts) => parts.sources.filter((path) => path.startsWith(lifeosSpecs + sep));
+
   const other = await buildPromptParts("lifeosagent", "demo-external");
-  assert.doesNotMatch(other.harnessSection, /生成状态由显式事件/, "code/frontend 不进其他项目");
-  assert.doesNotMatch(other.harnessSection, /运行日志前后端一致/, "code/backend 不进其他项目");
-  assert.doesNotMatch(other.harnessSection, /前端开发的固定流程/, "项目层流程规范不进其他项目");
+  assert.ok(!other.harnessSection.includes(frontendPath), "code/frontend 的索引行不进其他项目");
+  assert.ok(!other.harnessSection.includes(backendPath), "code/backend 的索引行不进其他项目");
+  assert.ok(!other.harnessSection.includes(frontendText), "code/frontend 正文不进其他项目");
+  assert.ok(!other.harnessSection.includes(backendText), "code/backend 正文不进其他项目");
+  assert.deepEqual(lifeosSourcesOf(other), [], "其他项目不读取 lifeos 项目层的规范");
   assert.match(other.harnessSection, /多 Agent 协作规范/, "共享 workspace 的协作规范按设计跨项目");
+
   const ws = await buildPromptParts("lifeosagent", "workspace");
-  assert.doesNotMatch(ws.harnessSection, /生成状态由显式事件/, "workspace 会话也不带生活项目 code specs");
+  assert.ok(!ws.harnessSection.includes(frontendPath), "workspace 会话也不带 lifeos code specs 的索引行");
+  assert.ok(!ws.harnessSection.includes(frontendText), "workspace 会话也不带 lifeos code specs 正文");
+  assert.deepEqual(lifeosSourcesOf(ws), [], "workspace 会话不读取 lifeos 项目层的规范");
+
   const lifeos = await buildPromptParts("lifeosagent", "lifeos");
-  assert.match(lifeos.harnessSection, /生成状态由显式事件/, "code/frontend 正文在 lifeos 项目内可用");
-  assert.match(lifeos.harnessSection, /运行日志前后端一致/, "code/backend 正文在 lifeos 项目内可用");
+  assert.match(lifeos.harnessSection, /## 按需规范索引/, "required:false 的规范要有一个索引段承载");
+  assert.ok(lifeos.harnessSection.includes(frontendPath), "索引行必须能指到 code/frontend 的路径");
+  assert.ok(lifeos.harnessSection.includes(backendPath), "索引行必须能指到 code/backend 的路径");
+  assert.ok(!lifeos.harnessSection.includes(frontendText), "required:false → code/frontend 正文不注入（Task 0064）");
+  assert.ok(!lifeos.harnessSection.includes(backendText), "required:false → code/backend 正文不注入（Task 0064）");
+  assert.ok(!lifeos.sources.includes(frontendPath), "正文没被读，sources 里就不该有 code/frontend");
+  assert.ok(!lifeos.sources.includes(backendPath), "正文没被读，sources 里就不该有 code/backend");
+
+  // 对照：缺省必读的协作规范正文可见，证明「没有 code specs 正文」是因为 required:false，
+  // 不是 lifeos 项目的装配整体没生效。
+  const collaboration = join(home, "projects", "workspace", "specs", "agent-collaboration", "agent-collaboration.md");
+  assert.ok(lifeos.sources.includes(collaboration), "必读规范要记进 sources");
+  assert.match(lifeos.harnessSection, /多 Agent 协作规范/, "必读的正文可见");
 });
 
 test("任务入口逐文件点名：lifeos 项目建 Task → task.md 列出五份 code specs + 项目规范/流程；不写不存在的路径", async () => {
