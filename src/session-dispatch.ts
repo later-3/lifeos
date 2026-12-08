@@ -53,6 +53,13 @@ export type DispatchInput = {
   /** 这一轮由谁发起。缺省 = 用户（`runTurn` 的既有默认，不在这里另造一个默认值）。 */
   origin?: TurnOrigin;
   /**
+   * 调用方**刚装载好**的那份会话状态（HTTP 路由为了校验图片/取 cwd 已经 `getSession()` 过）。
+   *
+   * 给它是为了不重复装载（reviewer 第 5 轮 P2-7）；不给就自己装载。
+   * 「先装载再占位」这条纪律不变：两种都保证占位时内存里已有这条会话 —— 区别只是谁去读的。
+   */
+  session?: Awaited<ReturnType<typeof getSession>>;
+  /**
    * 随这一轮发出的图片（HTTP 的 `POST …/messages` 有这条通道）。
    *
    * 为什么放在这里而不是让每个调用方自己传：调用方一旦要"先占位再跑"，就必须把
@@ -82,7 +89,7 @@ export async function dispatchToSession(input: DispatchInput): Promise<DispatchR
   const { agentId, sessionId, text } = input;
 
   // ① 先装载（顺序见头注）。装载失败 = 会话没了，不是"忙"。
-  const loaded = await getSession(agentId, sessionId);
+  const loaded = input.session ?? await getSession(agentId, sessionId);
   if (loaded === undefined) {
     return {
       ok: false,

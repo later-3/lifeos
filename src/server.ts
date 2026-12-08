@@ -904,6 +904,8 @@ app.use(async (c, next) => {
       origin: turnOrigin,
       images: images.images,
       nameFromFirstMessage: true,
+      // 上面为了校验图片/取 cwd 已经装载过，直接交进去（reviewer 第 5 轮 P2-7：别再装载一次）
+      session: state,
     });
     if (!dispatched.ok) {
       if (dispatched.code === "session_running") {
