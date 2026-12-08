@@ -100,13 +100,19 @@ test("A-3b addFeatureTask：task 不存在 → task_not_found", async () => {
   assert.equal("code" in r && r.code, "task_not_found");
 });
 
-test("A-5 能力过滤：普通 Agent 看不到 add_member/add_task，feature-admin 看得到", async () => {
+test("A-5 能力过滤（Task 0063 临时放开）：普通 Agent 与 feature-admin 都看得到 add_member/add_task", async () => {
   await freshHome(false);
   const { createAgentTools: plainTools } = await import(`../src/agent-tools.ts?p=${Date.now()}`);
   const plain = plainTools({ agentId: "lifeosagent", projectId: "workspace" }).map((t) => t.name);
   assert.ok(plain.includes("lifeos_feature_create"));
-  assert.ok(!plain.includes("lifeos_feature_add_member"));
-  assert.ok(!plain.includes("lifeos_feature_add_task"));
+  /*
+   * 改前：普通 Agent **看不到**这两个工具（只有 feature-admin 才有）。
+   * 改后（用户 2026-12-08 拍板临时放开）：都能看到——`architect` 的 agent.json 没有 capabilities，
+   * 而架构师牵头需求必须能把 task 登记进 feature。
+   * 收紧时机：F2 落定后本条改回两个 `assert.ok(!plain.includes(...))`。
+   */
+  assert.ok(plain.includes("lifeos_feature_add_member"), "Task 0063 临时放开：普通 Agent 也看得到");
+  assert.ok(plain.includes("lifeos_feature_add_task"), "Task 0063 临时放开：普通 Agent 也看得到");
 
   const home = await freshHome(true);
   void home;

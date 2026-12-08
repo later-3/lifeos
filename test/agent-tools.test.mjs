@@ -31,9 +31,12 @@ test("工具定义：名字钉死、英文描述、参数 schema 齐全；删除
     assert.ok(at >= cursor, `工具顺序与全集一致：${name} 应在 ${LIFEOS_TOOL_NAMES[cursor]} 之后`);
     cursor = at + 1;
   }
-  // 普通 Agent 一定有 feature_create（默认能力）；feature_add_* 需 feature-admin，普通 Agent 没有。
+  // 普通 Agent 一定有 feature_create（默认能力）。
+  // feature_add_* 原本“需 feature-admin 才注册”；
+  // **Task 0063（2026-12-08 用户拍板）临时放开**：所有 Agent 都有（架构师要给别的 Agent 建 task 并登记）。
+  // 收紧时机：F2（删 capabilities、跨 Agent 建 task 拆成独立 admin-only 工具）落定后改回断言“不该有”。
   assert.ok(names.includes("lifeos_feature_create"), "建自己的 feature 是默认能力");
-  assert.ok(!names.includes("lifeos_feature_add_member"), "普通 Agent 不该有加成员工具");
+  assert.ok(names.includes("lifeos_feature_add_member"), "Task 0063 临时放开：普通 Agent 也有加成员工具");
   for (const tool of tools) {
     assert.ok(tool.description.length > 60, `${tool.name} 描述要让模型知道能干什么`);
     assert.ok(typeof tool.promptSnippet === "string", `${tool.name} 要有 promptSnippet（进默认 prompt 的工具清单）`);
