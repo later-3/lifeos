@@ -424,11 +424,25 @@ async function fakeWorktreeReason(home: string, scope: GuardScope, taskId: strin
     + (hint === undefined ? "当前会话没有 Task 指针。" : `本 Task 的文档请写在：${hint.docRoot}`);
 }
 
+/**
+ * 写拒时的“那该写到哪里”提示（Task 0069）。纯函数，可穷举。
+ *
+ * `evidence/` 的落点与其它文档**相反**：它在家目录仓里被 `.lifeos/.gitignore`
+ * 的 tasks 子目录 evidence 规则挡掉 → 写在家目录**工作区**里合并后就没了
+ * （Task 0008 就丢过一次证据）。而 `log.md` 这类文档在工作区里合并会带过来。
+ * 改前不论路径一律说“请写在工作区”，正好把人往会丢的那一边引。
+ */
+export function denyHintOf(hint: TaskDocContext, target: string): string {
+  if (isUnder(join(hint.taskDir, "evidence"), target)) {
+    return `**证据不要写工作区**：evidence/ 不在版本控制里，写在工作区里合并后会丢。\n`
+      + `请直接写到主区：${join(hint.taskDir, "evidence")}`;
+  }
+  return `本 Task 的文档请写在工作区：${hint.docRoot}`;
+}
+
 async function denyReason(home: string, scope: GuardScope, taskId: string | undefined, target: string): Promise<string> {
   const hint = taskId === undefined ? undefined : await taskDocContextOf(home, scope, taskId);
-  const where = hint === undefined
-    ? "当前会话没有 Task 指针"
-    : `本 Task 的文档请写在工作区：${hint.docRoot}`;
+  const where = hint === undefined ? "当前会话没有 Task 指针" : denyHintOf(hint, target);
   return `拒绝写入 ${target}\n原因：Task 的文档与共享层只由**合并**写入主区；直接写会绕过检视，\n`
     + `而且与工作区分支并发时会被 git 静默冲掉（主区未提交的改动 merge 不设防）。\n${where}`;
 }
