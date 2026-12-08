@@ -25,7 +25,7 @@ import {
   setSessionModel, setSessionThinking, globalSnapshot, THINKING_LEVELS, markSessionViewed, projectIdOfSession,
 } from "./agent-host.ts";
 import { browse, listTree, readContent, readRoots, registerRoot } from "./fs.ts";
-import { loadAttachmentForServe } from "./attachment-serve.ts";
+import { loadAttachmentForServe, needsReferencedSet } from "./attachment-serve.ts";
 import { referencedImagePaths } from "./attachment-references.ts";
 import { railTicksOf } from "./rail-ticks.ts";
 import { pageSlice } from "./session-page.ts";
@@ -1957,10 +1957,16 @@ app.use(async (c, next) => {
      * 放行判据 = "在已注册根内" **或** "被某个会话的引用行提到过"（P3 修正）。
      *
      * 只按根判会误杀工具 `read` 读过的图（实测：73 张里 0 张在根内 → 全 403 → 界面碎图）。
-     * 被引用过的路径本来就属于用户自己的会话数据；扫描结果按 mtime 签名缓存。
+     * 被引用过的路径本来就属于用户自己的会话数据。
+     *
+     * **只在真需要时才算那份集合**（Task 0054）：集合只用于**越界路径**的放行，
+     * 而家目录是默认根 —— `~/.lifeos/**` 的图（用户附件、任务证据）自足。
+     * 旧实现在这里无条件 `await referencedImagePaths(...)`，让每张图付 2.98 s 全库扫描，
+     * 6 张并发 21 s，把浏览器同源 6 条连接占满 → 会话/列表 15 s「加载超时」。
      */
-    const referenced = await referencedImagePaths(resolveHome());
-    const result = await loadAttachmentForServe(raw, referenced);
+    const roots = await readRoots();
+    const referenced = needsReferencedSet(raw, roots) ? await referencedImagePaths(resolveHome()) : undefined;
+    const result = await loadAttachmentForServe(raw, referenced, roots);
     if ("code" in result) {
       log.warn("http", "attachment", "图片取回被拒", { details: { code: result.code } });
       const error = problem(result.code, result.message, result.status);

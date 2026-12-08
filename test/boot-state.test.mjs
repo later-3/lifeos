@@ -59,6 +59,24 @@ test("列头计数：没就绪且为 0 时不显 0（0 会被读成「这里没�
   assert.equal(columnCountOf({ ready: true, count: 0 }), 0, "确实为空时 0 是事实");
 });
 
+test("列表：**失败且没内容** = failed（不写「还没有项目」这个结论，Task 0054）", () => {
+  // 实况：groups 超时 → fetchGroups 返回 []，而 ready 照样被置 true（为了不永久挂骨架）,
+  // 旧判定把 "ready + 0 条" 当成真空态 → 同一帧里既说"你没有项目"又说"加载超时"。
+  assert.equal(listSurfaceOf({ ready: true, count: 0, failed: true }), "failed", "失败也 ready：不能当成真空态");
+  assert.equal(listSurfaceOf({ ready: false, count: 0, failed: true }), "failed", "失败比骨架更准确：骨架会一直挂着");
+  assert.equal(listSurfaceOf({ ready: false, count: 0, failed: true, mode: "navigate" }), "failed", "导航态也一样");
+});
+
+test("列表：失败但**有内容** = 照旧画内容（一次失败的刷新不盖掉已画出的行）", () => {
+  assert.equal(listSurfaceOf({ ready: true, count: 2, failed: true }), "ready");
+  assert.equal(listSurfaceOf({ ready: true, count: 2, failed: false }), "ready");
+});
+
+test("列头计数：失败且为 0 不写「0」（与列表同一口径）", () => {
+  assert.equal(columnCountOf({ ready: true, count: 0, failed: true }), undefined);
+  assert.equal(columnCountOf({ ready: true, count: 4, failed: true }), 4, "有真实数字时照常显示");
+});
+
 // ---------- 聊天区：加载 / 三种空 / 内容 ----------
 
 const idle = {

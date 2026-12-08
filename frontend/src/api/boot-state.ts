@@ -35,7 +35,7 @@
  * 时长有界（实测切 Agent 175ms + 会话详情 ~200ms），画骨架反而制造"卡了一下"的观感。
  * 冷启动仍用 `loading`（那时用户不知道要等多久，需要一点"在动"的反馈）。
  */
-export type ListSurface = "loading" | "empty" | "ready" | "blank";
+export type ListSurface = "loading" | "empty" | "ready" | "blank" | "failed";
 
 /**
  * 这一帧的等待是哪种。
@@ -54,8 +54,23 @@ export type SurfaceMode = "cold" | "navigate";
  * 这也顺手修掉了另一个方向的缺陷：缓存命中后 `ready` 可能因故回到 false，
  * 若按 `ready` 决定画不画，已经显示出来的行会被骨架**盖住**（内容 → 加载，最刺眼的一种回退）。
  */
-export function listSurfaceOf(input: { ready: boolean; count: number; mode?: SurfaceMode }): ListSurface {
-  if (input.count > 0) return "ready";
+export function listSurfaceOf(input: {
+  ready: boolean;
+  count: number;
+  mode?: SurfaceMode;
+  /**
+   * 这一列**已经明确加载失败**（Task 0054）：超时 / 网络错 / http 错且手里没有内容。
+   *
+   * 为什么是第三个输入而不是把 `ready` 置 false：`ready` 的语义是"请求结束了"，
+   * 失败也结束 —— 代码里正是"失败也 `setGroupsReady(true)`"（为了不永久挂骨架），
+   * 于是 `ready=true + count=0` 被当成"服务端确认这里什么都没有"，界面上出现
+   * 「还没有项目」与「加载超时」**同帧**（用户 2026-12-08 截图）。
+   * 失败是第三种状态（`frontend/code.md` 2.32），不能被写成"空"。
+   */
+  failed?: boolean;
+}): ListSurface {
+  if (input.count > 0) return "ready";          // 内容优先：一次失败的刷新不盖掉已画出的行
+  if (input.failed === true) return "failed";   // 没内容 + 失败 = 不写「空」这个结论
   if (input.ready) return "empty";
   return input.mode === "navigate" ? "blank" : "loading";
 }
@@ -66,8 +81,9 @@ export function listSurfaceOf(input: { ready: boolean; count: number; mode?: Sur
  * 0 是一个事实陈述（"这列什么都没有"），未加载时它只是数组的默认长度。
  * 实测那一帧里「会话 0」挂在一个马上要变成 15 的列上。
  */
-export function columnCountOf(input: { ready: boolean; count: number }): number | undefined {
-  if (!input.ready && input.count === 0) return undefined;
+export function columnCountOf(input: { ready: boolean; count: number; failed?: boolean }): number | undefined {
+  // 未就绪 / 失败且为 0：不写「0」（那是"这里确实没有"的结论，Task 0054 与上面同一条道理）
+  if (input.count === 0 && (input.failed === true || !input.ready)) return undefined;
   return input.count;
 }
 
