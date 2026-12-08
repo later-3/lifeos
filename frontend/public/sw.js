@@ -17,7 +17,9 @@
  * - put 失败必须可见（console.warn），不静默吞（前端规范 2.9 在 SW 侧的延伸）。
  */
 const CACHE = "lifeos-shell-__LIFEOS_SW_BUILD__";
-/** 预缓存清单（构建期注入）：install 时尽力预存，首次访问即有完整断线兜底。 */
+/** 预缓存清单（构建期注入）：**只含壳与首屏必需文件**（Task 0003 · P3）。
+ * 为什么不是全部 assets：sourcemap 与"没打开过的面板"会被无谓地下载，
+ * 实测曾是 36 个文件 / 5.8MB，每次发布每台设备重下。懒加载的 chunk 走运行时缓存。 */
 const PRECACHE = __LIFEOS_PRECACHE__;
 
 self.addEventListener("install", (event) => {

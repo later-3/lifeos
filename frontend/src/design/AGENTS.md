@@ -17,7 +17,7 @@
 <!-- design-manifest:auto BEGIN -->
 ## 组件清单（自动生成，pnpm design:list）
 
-共 134 项：
+共 137 项：
 
 - **alphaVar**（const）— `src/design/wash.ts`
 - **AppIcon**（function）— `src/design/icons.tsx`
@@ -52,6 +52,7 @@
 - **dragWidth**（function）— `src/design/layout.ts`
 - **elevationOf**（function）— `src/design/theme.ts`
 - **EmptyState**（function）— `src/design/ui.tsx`
+- **ensureIconSet**（function）— `src/design/icon-sets.tsx`
 - **extractVscodeSeed**（function）— `src/design/theme-translators.ts`
 - **Field**（function）— `src/design/ui.tsx`
 - **fitSize**（function）— `src/design/image-zoom.ts`
@@ -65,6 +66,7 @@
 - **ICONS**（const）— `src/design/icons.tsx`
 - **IconSetContext**（const）— `src/design/icon-context.tsx`
 - **iconSetCoverage**（function）— `src/design/icon-sets.tsx`
+- **iconSetLoaded**（function）— `src/design/icon-sets.tsx`
 - **ImageTrigger**（function）— `src/design/image-viewer.tsx`
 - **ImageViewer**（function）— `src/design/image-viewer.tsx`
 - **isHexColor**（function）— `src/design/theme-package.ts`
@@ -143,6 +145,7 @@
 - **useDialogFocus**（function）— `src/design/overlay.tsx`
 - **useFold**（function）— `src/design/fold.ts`
 - **useIconSet**（function）— `src/design/icon-context.tsx`
+- **useIconSetState**（function）— `src/design/icon-context.tsx`
 - **useToast**（function）— `src/design/toast.tsx`
 - **validateThemePack**（function）— `src/design/theme-package.ts`
 - **VAR**（const）— `src/design/theme.ts`

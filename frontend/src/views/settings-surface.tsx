@@ -25,7 +25,7 @@ import {
 import { Button, IconButton, Segmented, ClickableRow, ToggleChip } from "../design/ui";
 import { LAYER_CLASS } from "../design/surface";
 import { ThemePreview } from "../design/theme-preview";
-import { ICON_SET_LABELS, iconSetCoverage, type IconSetId } from "../design/icon-sets";
+import { ICON_SET_LABELS, ensureIconSet, iconSetCoverage, type IconSetId } from "../design/icon-sets";
 import type { IconName } from "../design/icons";
 import type { SelectionPrefs } from "../api/selection-prefs";
 import { AppIcon } from "../design/icons";
@@ -636,6 +636,14 @@ function TypographyAndIconCard({ theme, onTheme }: { theme: ThemeState; onTheme:
   const [iconSet, setIconSetState] = useSt<IconSetId>(() => {
     try { return (localStorage.getItem("lifeos.iconSet") as IconSetId) ?? "tabler"; } catch { return "tabler"; }
   });
+
+  /* 用户已经打开到“字体与图标”这一节：把非默认两套先拉下来，点切换时立即生效（无需再等网络）。
+     失败不阻塞设置页（切换时 AppIcon 继续用 tabler）。 */
+  useEffect(() => {
+    for (const id of ["lucide", "phosphor"] as const) {
+      void ensureIconSet(id).catch((error: unknown) => console.error("[icons] 预加载图标集失败", id, error));
+    }
+  }, []);
 
   function applyFont(id: string) {
     setFontId(id);

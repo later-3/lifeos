@@ -1,6 +1,6 @@
 {
  "generated": "2026-12-08",
- "count": 134,
+ "count": 137,
  "entries": [
   {
    "name": "alphaVar",
@@ -168,6 +168,11 @@
    "file": "src/design/ui.tsx"
   },
   {
+   "name": "ensureIconSet",
+   "kind": "function",
+   "file": "src/design/icon-sets.tsx"
+  },
+  {
    "name": "extractVscodeSeed",
    "kind": "function",
    "file": "src/design/theme-translators.ts"
@@ -229,6 +234,11 @@
   },
   {
    "name": "iconSetCoverage",
+   "kind": "function",
+   "file": "src/design/icon-sets.tsx"
+  },
+  {
+   "name": "iconSetLoaded",
    "kind": "function",
    "file": "src/design/icon-sets.tsx"
   },
@@ -619,6 +629,11 @@
   },
   {
    "name": "useIconSet",
+   "kind": "function",
+   "file": "src/design/icon-context.tsx"
+  },
+  {
+   "name": "useIconSetState",
    "kind": "function",
    "file": "src/design/icon-context.tsx"
   },

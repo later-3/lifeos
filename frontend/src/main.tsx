@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import App from "./App.tsx";
 import { ToastProvider } from "./design/toast";
 import { IconSetContext } from "./design/icon-context";
+import { ensureIconSet, iconSetLoaded } from "./design/icon-sets";
 import preloadedThemes from "./design/preloaded-themes.json";
 import type { IconSetId } from "./design/icon-sets";
 import { primeEmojiShortcodes } from "./api/emoji-catalog";
@@ -29,11 +30,23 @@ if (import.meta.env.PROD && "serviceWorker" in navigator) {
   });
 }
 
-/** 图标集（S3）：从 localStorage 读，切换时由设置页写并触发重渲染。 */
+/** 图标集（S3）：从 localStorage 读，切换时由设置页写并触发重渲染。
+ * 非默认两套按需 `import()`（Task 0003 · P7）：加载完成前 ready=false，AppIcon 用 tabler 渲染；
+ * 完成后 bump 一次触发重渲染，所有图标换成目标集。 */
 function Root() {
   const [iconSet, setIconSet] = useState<IconSetId>(() => {
     try { return (localStorage.getItem("lifeos.iconSet") as IconSetId) ?? "tabler"; } catch { return "tabler"; }
   });
+  const [, bumpIconSetReady] = useState(0);
+  useEffect(() => {
+    if (iconSetLoaded(iconSet)) return;
+    let alive = true;
+    void ensureIconSet(iconSet).then(
+      () => { if (alive) bumpIconSetReady((tick) => tick + 1); },
+      (error: unknown) => { console.error("[icons] 图标集加载失败，继续用 tabler", iconSet, error); },
+    );
+    return () => { alive = false; };
+  }, [iconSet]);
   useEffect(() => {
     const onChange = (event: Event) => {
       const next = (event as CustomEvent<IconSetId>).detail;
@@ -44,7 +57,7 @@ function Root() {
     return () => window.removeEventListener("lifeos:icon-set", onChange);
   }, []);
   return (
-    <IconSetContext value={iconSet}>
+    <IconSetContext value={{ set: iconSet, ready: iconSetLoaded(iconSet) }}>
       <ToastProvider>
         <App />
       </ToastProvider>
