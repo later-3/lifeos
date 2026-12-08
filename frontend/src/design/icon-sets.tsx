@@ -17,15 +17,19 @@
  *
  * 现在：本文件**只保留两张事实表**（语义名 → 字符串名，人工维护），
  * 真正的具名 import 与三个静态对象由 `scripts/gen-icon-sets.mjs` 从这两张表 + `icons.tsx` 的 ICONS 生成，
- * 落在 `icon-sets.generated.ts`。改了表就 `pnpm gen:icons`；`pnpm lint:icons` 会检查两者一致。
+ * 拆在三份 `icon-sets.{tabler,lucide,phosphor}.generated.ts` 里。改了表就 `pnpm gen:icons`；`pnpm lint:icons` 会检查三者一致。
+ *
+ * 为什么拆三份（Task 0003 · P7）：只有 tabler 是默认集、首屏必需；lucide / phosphor 只在用户切换后需要，
+ * 由本文件 `import()` 按需加载（P1 实测两套合占首屏 ≈29.5 KB gzip）。加载完成前 `AppIcon` 回退 tabler，
+ * 加载完成后 context 的 `ready` 变化触发一次重渲染。
  *
  * 为什么是"两张字符串表 + 生成"而不是"手写 123 个具名 import"：
  * 手写会让"加一个语义名"变成三处手工同步的活（且忘了不报错）；
  * 生成 + `--check` 把这件事变成机器检查。
  */
 import type { IconName } from "./icons";
-import { LUCIDE_ICONS, PHOSPHOR_ICONS, TABLER_ICONS, type IconComponent } from "./icon-sets.generated";
-import { coverageOf, pickFrom } from "./icon-sets-resolve";
+import { TABLER_ICONS, type IconComponent } from "./icon-sets.tabler.generated";
+import { pickFrom } from "./icon-sets-resolve";
 
 export type IconSetId = "tabler" | "lucide" | "phosphor";
 
@@ -36,6 +40,30 @@ export const ICON_SET_LABELS: Record<IconSetId, string> = {
 };
 
 type AnyIcon = IconComponent;
+type LazySetId = "lucide" | "phosphor";
+
+/** 非默认两套的懒加载表：键存在 = 已加载（加载完成前 `iconOf` 返回 null，AppIcon 回退 tabler）。 */
+const lazyTables: Partial<Record<LazySetId, Readonly<Record<string, IconComponent | null>>>> = {};
+/** 正在进行的 `import()`：同一个集只发一次请求，失败后移除以便重试。 */
+const loading = new Map<LazySetId, Promise<void>>();
+
+/** 某图标集是否已可用（tabler 永远可用）。 */
+export function iconSetLoaded(set: IconSetId): boolean {
+  return set === "tabler" || lazyTables[set] !== undefined;
+}
+
+/** 按需加载非默认图标集；重复调用幂等。 */
+export function ensureIconSet(set: IconSetId): Promise<void> {
+  if (set === "tabler" || lazyTables[set] !== undefined) return Promise.resolve();
+  const pending = loading.get(set);
+  if (pending !== undefined) return pending;
+  const load = set === "lucide"
+    ? import("./icon-sets.lucide.generated").then((module) => { lazyTables.lucide = module.LUCIDE_ICONS; })
+    : import("./icon-sets.phosphor.generated").then((module) => { lazyTables.phosphor = module.PHOSPHOR_ICONS; });
+  const settled = load.finally(() => { loading.delete(set); });
+  loading.set(set, settled);
+  return settled;
+}
 
 /**
  * 语义名 → lucide 组件名（`null` = 该源缺此项，AppIcon 回退 tabler）。
@@ -131,21 +159,24 @@ const PHOSPHOR_MAP: Record<IconName, string | null> = {
 };
 
 /**
- * 三张表按 set id 索引（唯一映射处）。
- * 判定逻辑在 `icon-sets-resolve.ts`（零依赖、可离线单测）；这里只做"选表 + 查表"。
+ * 取某图标集下的组件；缺项返回 null（调用方回退 tabler）。
+ * 非默认集尚未加载时也返回 null——调用方先用 tabler 渲染，加载完成后重渲染。
  */
-const TABLES: Record<IconSetId, Readonly<Record<string, IconComponent | null>>> = {
-  tabler: TABLER_ICONS,
-  lucide: LUCIDE_ICONS,
-  phosphor: PHOSPHOR_ICONS,
-};
-
-/** 取某图标集下的组件；缺项返回 null（调用方回退 tabler）。 */
 export function iconOf(set: IconSetId, name: string): AnyIcon | null {
-  return pickFrom(TABLES[set], name);
+  const table = set === "tabler" ? TABLER_ICONS : lazyTables[set];
+  return table === undefined ? null : pickFrom(table, name);
 }
 
-/** 覆盖度报告：每个源缺哪些语义名（契约测试用；也用于设置页提示）。 */
+/**
+ * 覆盖度报告：每个源缺哪些语义名（契约测试用；也用于设置页提示）。
+ * 来源是**字符串表**而不是组件表：非默认套未加载时也要能报“缺哪几个”（设置页不需要先加载库）。
+ */
 export function iconSetCoverage(): Record<IconSetId, { total: number; missing: string[] }> {
-  return coverageOf(Object.keys(TABLER_ICONS), TABLES) as Record<IconSetId, { total: number; missing: string[] }>;
+  const names = Object.keys(TABLER_ICONS) as IconName[];
+  const missingOf = (map: Record<IconName, string | null>) => names.filter((name) => map[name] === null);
+  return {
+    tabler: { total: names.length, missing: [] },
+    lucide: { total: names.length, missing: missingOf(LUCIDE_MAP) },
+    phosphor: { total: names.length, missing: missingOf(PHOSPHOR_MAP) },
+  };
 }

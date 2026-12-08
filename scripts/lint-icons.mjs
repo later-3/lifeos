@@ -18,7 +18,13 @@ function walk(dir, acc = []) {
 }
 /* 例外：图标集注册表（icon-sets.tsx）就是"多个图标源的唯一汇聚处"——
  * 与 icons.tsx 同性质。页面层仍然只能经 AppIcon。 */
-const ALLOW = new Set(["design/icons.tsx", "design/icon-sets.tsx", "design/icon-sets.generated.ts"]);
+const ALLOW = new Set([
+  "design/icons.tsx",
+  "design/icon-sets.tsx",
+  "design/icon-sets.tabler.generated.ts",
+  "design/icon-sets.lucide.generated.ts",
+  "design/icon-sets.phosphor.generated.ts",
+]);
 const offenders = walk(SRC).filter((f) => !ALLOW.has(f.split("/").slice(-2).join("/"))).filter((f) => readFileSync(f, "utf8").includes(LIB));
 if (offenders.length) {
   console.error("✗ 图标直引（必须经 design/icons 的 AppIcon）：");
@@ -34,7 +40,7 @@ import { execFileSync } from "node:child_process";
 try {
   execFileSync(process.execPath, ["scripts/gen-icon-sets.mjs", "--check"], { stdio: "pipe" });
 } catch (error) {
-  console.error("✗ design/icon-sets.generated.ts 与源表不一致：运行 `pnpm gen:icons` 后提交");
+  console.error("✗ design/icon-sets.{tabler,lucide,phosphor}.generated.ts 与源表不一致：运行 `pnpm gen:icons` 后提交");
   console.error(String(error.stdout ?? "").trim() || String(error));
   process.exit(1);
 }

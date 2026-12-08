@@ -78,6 +78,13 @@ const PANELS = [
 ];
 const sourceOf = (panel) => resolve(root, "frontend/src", panel);
 
+/** P7：非默认两套图标集按需加载；默认 tabler 必须在首屏。 */
+const LAZY_MODULES = [
+  "design/icon-sets.lucide.generated.ts",
+  "design/icon-sets.phosphor.generated.ts",
+];
+const EAGER_MODULES = ["design/icon-sets.tabler.generated.ts"];
+
 const failures = [];
 const check = (name, ok, detail = "") => {
   console.log(`${ok ? "✔" : "✖"} ${name}${detail === "" ? "" : `  → ${detail}`}`);
@@ -89,6 +96,14 @@ for (const panel of PANELS) {
   const file = sourceOf(panel);
   check(`${panel} 不在首屏`, !firstSources.has(file));
   check(`${panel} 在动态 chunk`, dynamicSources.has(file));
+}
+for (const module of LAZY_MODULES) {
+  const file = sourceOf(module);
+  check(`${module} 不在首屏`, !firstSources.has(file));
+  check(`${module} 在动态 chunk`, dynamicSources.has(file));
+}
+for (const module of EAGER_MODULES) {
+  check(`${module} 在首屏（默认集）`, firstSources.has(sourceOf(module)));
 }
 
 /*
@@ -141,4 +156,4 @@ if (failures.length > 0) {
   console.error(`懒加载契约失败 ${failures.length} 项：重面板被并回首屏，或 lazy 声明被移除`);
   process.exit(1);
 }
-console.log(`懒加载契约通过（${PANELS.length} 个面板都不在首屏，且各有动态 chunk）`);
+console.log(`懒加载契约通过（${PANELS.length} 个面板 + ${LAZY_MODULES.length} 套非默认图标集都不在首屏；默认 tabler 在首屏）`);

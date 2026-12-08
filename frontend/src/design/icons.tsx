@@ -54,7 +54,7 @@ import {
 
 import type React from "react";
 import { iconOf } from "./icon-sets";
-import { useIconSet } from "./icon-context";
+import { useIconSetState } from "./icon-context";
 
 /** 语义名 → tabler 组件。唯一映射处。 */
 export const ICONS = {
@@ -106,14 +106,15 @@ type IconProps = React.ComponentProps<(typeof ICONS)[IconName]> & { name?: never
 
 /**
  * 页面层的唯一图标入口。props 全透传（size/stroke/className）。
- * S3：组件从**当前图标集**取（IconSetContext），缺项回退 tabler 并 warn。
+ * S3：组件从**当前图标集**取（IconSetContext）；缺项回退 tabler 并 warn。
+ * 非默认集尚未加载完（`ready=false`）时先用 tabler 渲染，加载完成后由 context 变化重渲染。
  */
 export function AppIcon({ name, ...rest }: { name: IconName } & Omit<IconProps, "name">) {
-  const set = useIconSet();
+  const { set, ready } = useIconSetState();
   // 三套都从生成好的静态对象取（不是命名空间导入的 `bag[name]`——那会让 tree-shaking 失效，
   // 三个库整包进首屏 8572 KB。见 scripts/gen-icon-sets.mjs 的头注）。
-  const fromSet = set === "tabler" ? null : iconOf(set, name);
-  if (set !== "tabler" && fromSet === null) {
+  const fromSet = set === "tabler" || !ready ? null : iconOf(set, name);
+  if (set !== "tabler" && ready && fromSet === null) {
     console.warn(`[icons] 图标集 ${set} 缺语义名 "${name}"，已回退 tabler`);
   }
   // tabler 也走生成表：这样三套的取法一致，且 ICONS 只作为"语义名 → 展示/覆盖度"的事实表。

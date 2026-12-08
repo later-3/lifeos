@@ -19,16 +19,14 @@
  *
  * ## 阈值从哪来（协议 §3.13：不自创数字）
  *
- * **首屏 gzip ≤ 250000 B（≈244.1 KiB）**：
- * - 实测（2026-12-09，P4 完成后）：entry + react + markdown = **243610 B（237.9 KiB）**
- *   （node gzip 默认档）；余量 2.6%。
+ * **首屏 gzip ≤ 230000 B**：
+ * - 这是 feature 的**第二步目标**（2026-12-09 架构决定，替换原「≤200KB」；见 01-background「第二步目标」）。
+ * - 实测（2026-12-09，P7 图标集延迟加载后）：entry + react + markdown = **215384 B（210.3 KiB）**
+ *   （node gzip 默认档）；较第一步 243623 B 降 28239 B。
  * - 公网 Caddy 的 gzip 比本地 node gzip 高 4.2%（实测 320463 / 307540 = 1.042）：
- *   243610 × 1.042 ≈ **253.8 kB 公网**，在 feature 验收的**第一步 ≤260KB** 内（余量 2.4%）。
- * - 阈值取 250000 B 而不是再加 10%：验收的线上边界是 260 kB，250000 × 1.042 ≈ 260.5 kB，
- *   已是这条线的边缘；再加 10% 等于门禁与验收脱钩。
- * - 第二步 ≤200KB 需要动"首屏固有成本"（react-dom ≈69KB、三套图标 ≈29KB gzip），
- *   属于产品/架构决策（C 类），见 Task 0003 的 todo 与收尾文档；本门禁先锁住第一步，
- *   等决策落地后再把这里收紧到 200KB 对应的本地值。
+ *   215384 × 1.042 ≈ **224.4 kB 公网**，在 230 kB 内（余量 2.4%）。
+ * - 为什么不加 10%：230 kB 是已拍板的线上目标，215384 已是它的 93.6%，再加 10% 等于把门禁放到目标之外。
+ * - 200KB 保留为后续可选目标（preact spike），不在本 Task；本门禁锁 230000 B。
  *
  * **SW 预缓存 ≤ 1 MiB（1048576 B），不得含 `.map`，且必须覆盖 index.html 引用的全部资源**：
  * - 1 MiB 是 feature 验收给定的上限；`.map` 是调试产物，浏览器正常不请求
@@ -51,7 +49,7 @@ import { join } from "node:path";
 
 /** 首屏 JS（script + modulepreload）的 gzip 合计上限；来源见头注。
  *  用**十进制字节**（与 feature 验收的 "KB" 同口径：旧包 320KB = 320463 B）。 */
-const MAX_FIRST_SCREEN_GZIP = 250 * 1000;
+const MAX_FIRST_SCREEN_GZIP = 230 * 1000;
 /** SW 预缓存清单的体积上限（验收给定）。 */
 const MAX_PRECACHE_BYTES = 1 * 1024 * 1024;
 
@@ -137,11 +135,11 @@ function violationsOf({ firstScreenGzip, precacheTotal, precacheUrls, firstScree
 if (argv.includes("--self-test")) {
   const cases = [
     // [说明, 输入, 期望是否红]
-    ["首屏 gzip 超限", { firstScreenGzip: 260000, precacheTotal: 800 * 1024, precacheUrls: ["/", "/assets/a.js"] }, true],
+    ["首屏 gzip 超限", { firstScreenGzip: 240000, precacheTotal: 800 * 1024, precacheUrls: ["/", "/assets/a.js"] }, true],
     ["预缓存超限", { firstScreenGzip: 240000, precacheTotal: 1.2 * 1024 * 1024, precacheUrls: ["/", "/assets/a.js"] }, true],
     ["预缓存含 .map", { firstScreenGzip: 240000, precacheTotal: 800 * 1024, precacheUrls: ["/", "/assets/a.js", "/assets/a.js.map"] }, true],
     ["首屏资源不在预缓存", { firstScreenGzip: 240000, precacheTotal: 800 * 1024, precacheUrls: ["/"], firstScreenUrls: ["/assets/a.js"] }, true],
-    ["全部在预算内（P4 实测量级）", { firstScreenGzip: 243610, precacheTotal: 800 * 1024, precacheUrls: ["/", "/assets/a.js", "/assets/index.css"], firstScreenUrls: ["/assets/a.js"] }, false],
+    ["全部在预算内（P7 实测量级）", { firstScreenGzip: 215384, precacheTotal: 800 * 1024, precacheUrls: ["/", "/assets/a.js", "/assets/index.css"], firstScreenUrls: ["/assets/a.js"] }, false],
   ];
   for (const [label, input, shouldFail] of cases) {
     const failed = violationsOf(input).length > 0;
