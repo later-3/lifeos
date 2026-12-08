@@ -3,60 +3,74 @@
   "specs": [
     {
       "id": "architect-lead",
-      "path": "architect-lead/lead.md"
+      "path": "architect-lead/lead.md",
+      "required": false
     },
     {
       "id": "code-api",
-      "path": "code/api/api.md"
+      "path": "code/api/api.md",
+      "required": false
     },
     {
       "id": "code-architecture",
-      "path": "code/architecture/architecture.md"
+      "path": "code/architecture/architecture.md",
+      "required": false
     },
     {
       "id": "code-backend",
-      "path": "code/backend/code.md"
+      "path": "code/backend/code.md",
+      "required": false
     },
     {
       "id": "code-frontend",
-      "path": "code/frontend/code.md"
+      "path": "code/frontend/code.md",
+      "required": false
     },
     {
       "id": "code-testing",
-      "path": "code/testing/testing.md"
+      "path": "code/testing/testing.md",
+      "required": false
     },
     {
       "id": "development-harness",
-      "path": "development-harness/development-harness.md"
+      "path": "development-harness/development-harness.md",
+      "required": false
     },
     {
       "id": "reference",
       "path": "reference/reference.md",
-      "title": "参考体系规范（设计/开发/测试/检视怎么对着参考做）"
+      "title": "参考体系规范（设计/开发/测试/检视怎么对着参考做）",
+      "required": false
     },
     {
       "id": "frontend-development",
-      "path": "frontend-development/process.md"
+      "path": "frontend-development/process.md",
+      "required": false
     },
     {
       "id": "frontend-mobile",
-      "path": "frontend-mobile/mobile.md"
+      "path": "frontend-mobile/mobile.md",
+      "required": false
     },
     {
       "id": "frontend-spec",
-      "path": "frontend-development/frontend-spec.md"
+      "path": "frontend-development/frontend-spec.md",
+      "required": false
     },
     {
       "id": "readme-maintenance",
-      "path": "readme-maintenance/readme.md"
+      "path": "readme-maintenance/readme.md",
+      "required": false
     },
     {
       "id": "review",
-      "path": "review/review.md"
+      "path": "review/review.md",
+      "required": false
     },
     {
       "id": "code-testing-e2e",
-      "path": "code/testing/e2e-runbook.md"
+      "path": "code/testing/e2e-runbook.md",
+      "required": false
     }
   ]
 }
