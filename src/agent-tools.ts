@@ -411,6 +411,30 @@ export function createAgentTools(ctx: ToolContext) {
   })();
   const has = (cap: string) => caps.includes(cap);
 
+  /*
+   * ── 临时开关：跨 Agent 的**协作类**操作先对所有人放开（Task 0063，2026-12-08 用户拍板）──
+   *
+   * 用户原话：「如果现在你没有创建跨 task 的能力的话，我们就先给它放开，然后我来合并，
+   * 然后我们再继续往下走，因为 architect 需要这些功能啊，等这个功能完全做好了之后，再给它收紧。」
+   *
+   * 为什么需要：`architect` 的 `agent.json` 没有 `capabilities`，于是
+   * ① `lifeos_task_create(agent=别人)` 抛 `feature_forbidden`；
+   * ② `lifeos_feature_add_member` / `lifeos_feature_add_task` **根本不注册**（`has()` 为假）。
+   * 而架构师牵头需求、必须能给别的 Agent 建 task 并登记进 feature —— 现在等于残废。
+   *
+   * 为什么用常量而不是直接删判据：权限模型马上要重做（F2：删掉 `capabilities`，
+   * 改成「工具权限是唯一闸」，跨 Agent 建 task 拆成独立工具 `lifeos_task_create_other`）。
+   * 这里留一个**具名开关**，收紧时改一处、`grep CROSS_AGENT_COLLAB_OPEN` 就能全找到；
+   * 直接删判据会散成四段无处可寻的空白。
+   *
+   * **不放开**的两处（刻意）：
+   * - `lifeos_project_add` 跨 project（`:1811`）—— 那是「把项目绑进某个 Agent」，不是协作；
+   * - 任何删除类操作。
+   */
+  const CROSS_AGENT_COLLAB_OPEN = true;
+  /** 跨 Agent 的协作操作是否放行：临时全开，或真的持有 `feature-admin`。 */
+  const allowsCrossAgentCollab = () => CROSS_AGENT_COLLAB_OPEN || has("feature-admin");
+
   const create = defineTool({
     name: "lifeos_agent_create",
     label: "Create Life OS agent",
@@ -526,7 +550,7 @@ export function createAgentTools(ctx: ToolContext) {
       const wanted = (params.agent ?? "").trim();
       const targetAgent = wanted === "" ? ctx.agentId : wanted;
       const isForeign = targetAgent !== ctx.agentId;
-      if (isForeign && !has("feature-admin")) {
+      if (isForeign && !allowsCrossAgentCollab()) {
         /*
          * 与 `lifeos_feature_create` 跨 project、`lifeos_feature_add_task` 跨 Agent **同一个能力位**
          * （协议 §8：同一个 capability 管同一类越权）。不引入第二套。
@@ -1838,7 +1862,7 @@ export function createAgentTools(ctx: ToolContext) {
     async execute(_toolCallId, params) {
       const projectId = (params.projectId ?? ctx.projectId).trim();
       const manifest = await readSharedFeature(projectId, params.featureId.trim());
-      const allowed = has("feature-admin") || manifest?.createdBy === ctx.agentId;
+      const allowed = allowsCrossAgentCollab() || manifest?.createdBy === ctx.agentId;
       if (!allowed) throw new Error(`feature_forbidden: 加成员需要 feature-admin 或是该 feature 的创建者`);
       const result = await addFeatureMember({ projectId, featureId: params.featureId, agentId: params.agentId });
       if ("code" in result) throw new Error(`${result.code}: ${result.message}`);
@@ -1866,7 +1890,7 @@ export function createAgentTools(ctx: ToolContext) {
     }),
     async execute(_toolCallId, params) {
       const projectId = (params.projectId ?? ctx.projectId).trim();
-      if (params.agentId.trim() !== ctx.agentId && !has("feature-admin")) {
+      if (params.agentId.trim() !== ctx.agentId && !allowsCrossAgentCollab()) {
         throw new Error(`feature_forbidden: 登记别的 Agent 的 task 需要 feature-admin`);
       }
       const result = await addFeatureTask({
@@ -1883,7 +1907,10 @@ export function createAgentTools(ctx: ToolContext) {
 
   // 能力过滤：feature 写工具只在有能力时注册（不存在，而非调了被拒）。
   // 建自己的 feature 是默认能力 → featureCreate 恒在；跨 agent 的两个工具需 feature-admin。
+  //
+  // Task 0063（临时）：跨 Agent 协作工具**一律注册**——`allowsCrossAgentCollab()` 现在是恒真的，
+  // 但不删判据，交给工具内部的同一条判据把守；F2 收紧时这里和判据一起改回。
   const all = [create, remove, taskCreate, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionAttach, mediaCatalog, mediaAvatarSet, featureCreate];
-  if (has("feature-admin")) all.push(featureAddMember, featureAddTask);
+  if (allowsCrossAgentCollab()) all.push(featureAddMember, featureAddTask);
   return all;
 }

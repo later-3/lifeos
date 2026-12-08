@@ -119,24 +119,34 @@ test("X-1 【活性·落点】跨 Agent 建的 task 目录在 agents/<target>/ �
 
 /* ══════════════════════ X-2 授权 ══════════════════════ */
 
-test("X-2 【活性·授权】无 feature-admin 跨 Agent 建 task → feature_forbidden，文案可行动", async () => {
+test("X-2 【Task 0063 · 临时放开】**无** feature-admin 也能跳 Agent 建 task（用户 2026-12-08 拍板）", async () => {
   await freshHome({ dispatcherCaps: undefined });   // 没有任何 capabilities
   try {
     const featureId = await makeFeature();
     const tool = await taskCreateTool("plain");
 
-    await rejects(run(tool, { title: "越权", category: "A", featureId, agent: "target" }), /feature_forbidden/);
+    /*
+     * 改前（Task 0063 之前）：这里抛 `feature_forbidden`。
+     * 改后（用户拍板临时放开）：能建。原因是 `architect` 的 agent.json 没有 capabilities →
+     * 架构师牵头需求时给不了别的 Agent 建 task，等于残废。
+     * 收紧时机：F2（删 capabilities、跳 Agent 建 task 拆成独立的 admin-only 工具）落定后，
+     * 本条要改回断言 `feature_forbidden`。
+     */
+    const result = await run(tool, { title: "架构师派活", category: "A", featureId, agent: "target" });
+    assert.ok(result !== undefined, "临时放开期间应当建成功");
+    assert.equal((await taskDirsOf("target", "lifeos", featureId)).length, 1,
+      "task 应当真的建在 target 名下");
+  } finally { await rm(process.env.LIFEOS_HOME, { recursive: true, force: true }); }
+});
 
-    // 文案要能告诉调用方下一步（review 规范 §4 交付四问）
-    await run(tool, { title: "越权2", category: "A", featureId, agent: "target" }).catch((error) => {
-      const message = String(error?.message ?? "");
-      assert.match(message, /feature-admin/, "要说清缺的是哪个能力位");
-      assert.match(message, /capabilities|agent\.json/, "要说清改哪里能开");
-      assert.match(message, /lifeos_task_create/, "要给出不越权的替代做法");
-    });
-
-    // 越权失败时**不许**留下任何 task 目录（错要错在写入前）
-    assert.deepEqual(await taskDirsOf("target", "lifeos", featureId), []);
+test("X-2c 【Task 0063 · 临时放开】feature 写工具在**无** feature-admin 时也注册", async () => {
+  await freshHome({ dispatcherCaps: undefined });
+  try {
+    const { createAgentTools } = await import("../src/agent-tools.ts");
+    const names = createAgentTools({ agentId: "plain", projectId: "lifeos" }).map((tool) => tool.name);
+    assert.ok(names.includes("lifeos_feature_add_member"),
+      "改前：无 feature-admin → 工具根本不注册；改后（临时放开）：必须注册");
+    assert.ok(names.includes("lifeos_feature_add_task"), "同上");
   } finally { await rm(process.env.LIFEOS_HOME, { recursive: true, force: true }); }
 });
 
