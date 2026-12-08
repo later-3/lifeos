@@ -1,5 +1,5 @@
 // 原子写文本文件（tmp + rename）：写到一半崩溃不会留下半截文件。
-// 由 server（身份/配置）、session-views（未读状态）、review-comments、room 等共用，
+// 由 server（身份/配置）、session-views（未读状态）、review-comments、tasks 等共用，
 // 避免多份实现漂移。
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";

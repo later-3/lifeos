@@ -113,7 +113,7 @@ test("latestOf：按 lastActivityAt 取最新，空列表给 undefined", () => {
 
 /* ── Task 0002 返工验收：groups 空集（列表不可用）≠ 会话不存在 ── */
 
-test("ET-9 groups 空集 + URL 点名会话 → 直接开它（列表没看到 ≠ 不存在；meta.room 恢复的前提）", () => {
+test("ET-9 groups 空集 + URL 点名会话 → 直接开它（列表没看到 ≠ 不存在；URL 直达恢复的前提）", () => {
   const target = entryTargetOf({ wantProject: "workspace", wantSession: "01a24ba2-root", groups: [], remembered: undefined });
   assert.deepEqual(target, { projectId: "workspace", sessionId: "01a24ba2-root", draft: false, notice: undefined },
     "groups 不可用时点名的会话必须直接开，落到别的会话 = 调度方实测的退化现场");

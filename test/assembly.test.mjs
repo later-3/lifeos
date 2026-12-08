@@ -73,9 +73,7 @@ test("会话装配：8 内置 + 全部默认可用的 Life OS 自有工具启用
     "lifeos_memory_search", "lifeos_memory_record", "lifeos_memory_delete",
     "lifeos_send", "lifeos_delegate", "lifeos_agent_list", "lifeos_ask_list",
     "lifeos_review_state", "lifeos_review_open", "lifeos_review_comments", "lifeos_review_comment_add", "lifeos_review_comment_reply", "lifeos_review_comment_resolve",
-    "lifeos_session_read", "lifeos_media_catalog", "lifeos_media_avatar_set",
-    "lifeos_room_create", "lifeos_room_get", "lifeos_room_members", "lifeos_room_sessions", "lifeos_room_messages",
-    "lifeos_room_add_member", "lifeos_room_remove_member", "lifeos_room_attach_session",
+    "lifeos_session_read", "lifeos_session_attach", "lifeos_media_catalog", "lifeos_media_avatar_set",
     // 普通 Agent（无 feature-admin）默认只有 feature_create；add_member/add_task 需能力位
     "lifeos_feature_create"].sort(),
     "8 个内置 + 默认可用的 Life OS 工具全部启用（白名单内才生效；feature-admin 工具按能力裁剪）");
@@ -174,33 +172,6 @@ test("方案 E 注入逻辑（离线）：identity 替换 preamble、Pi 的 tool
   assert.equal(options.sections.docs, undefined, "docs 有意舍弃");
   assert.equal(options.sections.existing_section, "keep-me", "不破坏其它区域");
   assert.equal(options.sections.lifeos_interaction_harness, parts.harnessSection, "harness 为独立区域");
-});
-
-// Task 0052 · P3：房间上下文段走同一注入机制；未绑房间的会话（roomsSection 缺席）键不存在。
-test("房间上下文注入（离线）：有 roomsSection 才有 lifeos_rooms 键，缺席则不注入", async () => {
-  await freshHome();
-  const parts = await buildPromptParts("lifeosagent", "workspace");
-  const extension = createLifeOsPromptExtension(parts);
-  let handler;
-  const pi = { on: (name, fn) => { if (name === "before_agent_start") handler = fn; } };
-  extension.factory(pi);
-  const makeEvent = () => ({ systemPrompt: "", systemPromptOptions: { customPrompt: undefined, sections: {} } });
-
-  // 未绑房间（buildPromptParts 产物无 roomsSection）→ 键缺席，装配字节零增加
-  const none = makeEvent();
-  await handler(none);
-  assert.equal(none.systemPromptOptions.sections.lifeos_rooms, undefined, "无房间 → 不注入（键不存在）");
-  assert.equal("lifeos_rooms" in none.systemPromptOptions.sections, false, "键缺席（不是空串）");
-
-  // 有房间 → 注入，且原文等于 parts.roomsSection
-  const roomsSection = "你所在的房间：\n- 房间「联调」(r-test) · supervisor: arch · 成员: arch, coder";
-  const withRooms = makeEvent();
-  const ext2 = createLifeOsPromptExtension({ ...parts, roomsSection });
-  let handler2;
-  const pi2 = { on: (name, fn) => { if (name === "before_agent_start") handler2 = fn; } };
-  ext2.factory(pi2);
-  await handler2(withRooms);
-  assert.equal(withRooms.systemPromptOptions.sections.lifeos_rooms, roomsSection, "房间段原文注入");
 });
 
 test("before_agent_start 每次重新取 parts：Task 切换后下一轮 harness 变化", async () => {

@@ -286,7 +286,13 @@ type RowPatchPayload = {
   failure?: { kind: RowFailureKind; detail: string; at?: string } | null;
   lastActivityAt?: string;
   title?: { raw: string; display: string };
-  task?: { id: string; title: string; status: string; type: string } | null;
+  /*
+   * `featureId` 必填（Task 0005 · P1-1）：服务端 `RowPatch["task"]` 已带上它。
+   * 不跟上的后果不是类型错，是**运行时**——补丁会整块替换 `task`，
+   * 于是切 Task 之后行上的 feature 会消失到下一次刷新。
+   * （这份声明是服务端形状的手抄本；Task 0061 重写这一块时一并收口。）
+   */
+  task?: { id: string; title: string; status: string; type: string; featureId: string } | null;
 };
 type TaskItem = { id: string; title: string; status: string; type: string; category: string; date?: string; isDefault?: boolean };
 /**

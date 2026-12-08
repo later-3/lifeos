@@ -1,6 +1,19 @@
-# 房间视图（会话列表房间行 + 房间会话合并时间线）
+# 房间视图（会话列表房间行 + 房间会话合并时间线）—— **已停用**
 
-> 角色：页面文档　类型：knowledge/design　状态：现行（Task 0001 · f-5x5c34tk4m3g，2026-12-05）
+> 角色：页面文档　类型：knowledge/design　状态：**历史（2026-12-07 停用）**（Task 0001 · f-5x5c34tk4m3g，2026-12-05）
+>
+> **这份文档现在只作历史记录。** 2026-12-07 用户拍板：房间这层停用，对话展示改成
+> 「root session 下挂子 session 的子树」（Task 0061 的背景文档有用户原话与完整模型）。
+>
+> 代码删除进度：**后端已删完**（Task 0005 · Part A：`src/room.ts` / `room-routes.ts` /
+> `room-messages.ts` / `room-mention.ts` / `room-rows.ts` / `assembly-rooms.ts` 六个模块 +
+> 八个 `lifeos_room_*` 工具 + `POST …/rooms/:roomId/messages`）。
+> **前端未删**（`frontend/src/api/room-message-view.ts`、`views/room-*.tsx`、`App.tsx` 的
+> `activeRoom` / `roomMessages` 等，属 Task 0061）。
+>
+> 保留它的理由：它记录了「归属=创建者 Agent×project、日期桶分组、点行开 root」这套
+> 交互模型与它们的取舍理由——子树模型将来如果要从"按会话"改成"按房间分组"，
+> 这些判断能直接重看，不用重新论证。**不要把它当现行规范引用。**
 
 ## 1 背景与意图
 
