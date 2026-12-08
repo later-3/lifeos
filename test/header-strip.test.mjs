@@ -150,6 +150,11 @@ test("头部标题：会话没名字时回落 `会话 <id8>`（与列表同一�
   assert.ok(!title.includes("Life OS"));
 });
 
+test("头部标题：恢复中且标题未到时留空（不先写 id 占位再改口）", () => {
+  assert.equal(headerTitleOf({ sessionId: "01a1aa92-9b5d", displayTitle: "", resolving: true }), "");
+  assert.equal(headerTitleOf({ sessionId: "01a1aa92-9b5d", displayTitle: "真名字", resolving: true }), "真名字");
+});
+
 test("头部标题：没有会话（草稿）显示「新会话」，不受 displayTitle 影响", () => {
   assert.equal(headerTitleOf({ sessionId: undefined, displayTitle: "" }), "新会话");
   assert.equal(headerTitleOf({ sessionId: undefined, displayTitle: "别的名字" }), "新会话");
