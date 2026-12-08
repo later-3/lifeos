@@ -221,8 +221,9 @@ export function Row({ selected = false, className = "", children, onClick, testI
    */
   actions?: ReactNode;
   /**
-   * 行尾常驻的槽内容（数量徽标、时间这类“状态”）。
-   * 与 actions 叠在同一格：hover 时淡出给动作区让位，不与动作争位。
+   * 行尾的槽内容（数量徽标、时间这类“状态”）。
+   * **槽宽由它决定**（Task 0010：不再预留动作区的 92px）；hover 时它 `opacity` 淡出、
+   * 动作区覆盖上来——布局不跟着变，但动作会压住标题尾部（预期行为，见槽位注释）。
    */
   status?: ReactNode;
   /**
@@ -346,15 +347,25 @@ export function Row({ selected = false, className = "", children, onClick, testI
         * 关闭时：完全沿用 Task 0017 的覆盖层与"不画底色"约定（底色由行根画一次）。
         */}
       {/*
-        * two-line 的槽宽 = **92**（= 3×28 图标 + 2×2 gap + 4 pr），不是 84。
+        * 槽宽 = **status 的内容宽**（Task 0010，2026-12-08 用户拍板 A）。不再预留固定宽度。
         *
-        * 2026-11-16（Task 0017 · P3 合并时实测）：`ui-contract` 有一条「动作区不压标题
-        * （静止时就有空位）」，判的是覆盖层左缘 ≤ 主点击区右缘。合并前 `SessionRow` 的槽是
-        * `w-21`(84)，而动作区实际是 84 + 2×2(gap) + 4(pr) = 92 → 覆盖层**向左溢出 8px**压在标题上
-        * （`gap: -8`）。原来没被发现，是因为会话行那三条几何断言恰好长期没跑通。
-        * 现在槽按动作区真实宽度给：92 = `w-23`。
+        * 为什么改（实测）：两行制行原来恒定 `w-23`(92)（= 3×28 图标 + 2×2 gap + 4 pr，
+        * 2026-11-16 Task 0017 按动作区真实宽度给的）。可静止时只显示状态——时间 ≈ 34px、
+        * 状态点 12px——于是 **58–80px 是空的**，标题被白白裁短。用户截图里的
+        * 「标题 ↔ 时间」大空白就是这个，且它违反 `specs/code/frontend/code.md` 2.28
+        * 「行尾动作 hover 出现，**不占常驻空间**」。
+        *
+        * 现在：槽宽跟着 status 走（opacity 淡出不释放布局 → hover 前后几何不变），
+        * 动作区仍是 `absolute right-0` + 92 宽（数值不变，只是不再常驻），
+        * **hover 时向左压住标题尾部** ≈ (92 − 槽宽)。
+        *
+        * **覆盖是预期行为，不是缺陷** —— 不要把它改回常驻占位：
+        * Slack / Discord / Linear 的行尾动作都压在内容上；用户 2026-12-08 在
+        * 「槽宽按内容、hover 时动作覆盖」与「常驻占位」之间选的是前者。
+        * 门禁是 `ui-contract`「静止时动作区不参与布局 + 槽宽 ≈ 状态宽」，
+        * **不再**断言「动作区不压标题」（那条断言的来历见 `frontend/test/ui-contract.mjs`）。
         */}
-      <span className={`relative flex shrink-0 items-center justify-end group/slot ${twoLine ? "w-23" : ""}`}>
+      <span className="relative flex shrink-0 items-center justify-end group/slot">
         {status !== undefined && (
           <span className={`flex min-w-0 items-center transition-opacity
             group-hover/row:opacity-0 group-has-[:focus-visible]/slot:opacity-0
@@ -510,7 +521,7 @@ export function Segmented<T extends string>({ value, options, onChange }: {
  * 结构（2026-11-09 两次审计的实证修正，迁移原样保留）：
  * - 双行 56：第一行只有标题；第二行 `[参与者头像] 对端 · Task · 状态`；
  * - 外层容器只管底色与 hover 分组；主点击区与动作区是**兄弟**（axe `nested-interactive`）；
- * - 状态槽与动作区叠同一格（槽宽 = 动作区 w-21）：hover 状态淡出、动作淡入，几何不随 hover 变；
+ * - 状态槽与动作区叠同一格（槽宽 = 状态内容宽，Task 0010）：hover 状态淡出、动作覆盖，几何不随 hover 变；
  * - 副行用 nav-muted（ink-500 在 nav-accent/nav-selected 上不达 AA）；
  * - 内联重命名（Enter 提交 / Esc / 失焦取消）。
  */
