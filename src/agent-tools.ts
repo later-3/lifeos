@@ -1152,11 +1152,22 @@ export function createAgentTools(ctx: ToolContext) {
        * 发起方（peer 标记的 peerAgentId）——所以标题该用发起方名字。
        * 反例（修前）：resolved.name 是目标 Agent 自己的名字 → fd 名下显示「与 Frontend Developer 的对话」。
        */
+      /*
+       * 标题（Task 0068）：以 **Task 名** 命名（用户 2026-12-08：「以任务名来命名，如果多个 session
+       * 对应一个任务，就有编号」）。同号 Task 靠 featureId 消歧（Task 0066）；
+       * 拿不到任务名 → `namePeerSession` 自己回落「与 X 的对话」，**不编名字**。
+       */
+      const taskTitle = taskId === ""
+        ? undefined
+        : (await listTasks({ agentId: ctx.agentId, projectId: ctx.projectId })
+            .then((tasks) => tasks.find((item) => item.id === taskId && item.featureId === featureIdParam)?.title)
+            .catch(() => undefined));
       const initiatorName = ((await readAgent(ctx.agentId))?.name ?? "").trim();
       namePeerSession(
         await getSession(peer.conversation.agentId, sessionId),
         initiatorName !== "" ? initiatorName : ctx.agentId,
         peer.conversation.created ? ordinal : Math.max(1, ordinal),
+        taskTitle,
       );
 
       /*
