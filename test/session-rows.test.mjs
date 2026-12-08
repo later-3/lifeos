@@ -187,6 +187,14 @@ test("T4b 空标题：raw 与 display 都是空串（后端不编名字）", asy
   assert.equal(rows[0].title.display, "");
 });
 
+test("T4c 每行带属主 agentId（reviewer 第 5 轮 P0：不带它，跨 Agent 行点不开）", async () => {
+  const { projectId } = await fixture([
+    { fileName: "2026-11-01T00-00-00-000Z_sess-owner.jsonl", content: sessionLines({ id: "sess-owner", entries: [userEntry("2026-11-01T00:01:00.000Z")] }) },
+  ]);
+  const rows = await sessionRowsOf("lifeosagent", projectId);
+  assert.equal(rows[0].agentId, "lifeosagent", "本列表行的属主就是当前 Agent（不留空让前端判）");
+});
+
 // —— T5 Task 名：来自 task.md，一次建映射，不读副本 ——
 test("T5 task：activeTaskId 指向的 Task 带出 title/status/type；改 task.md 标题，行跟着变", async () => {
   const { home, projectId } = await fixture([

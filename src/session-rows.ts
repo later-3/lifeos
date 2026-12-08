@@ -64,6 +64,15 @@ export type RowTime = {
 
 export type SessionRow = {
   sessionId: string;
+  /**
+   * 这条会话的**属主 Agent**（会话文件在谁名下）。
+   *
+   * 为什么必须有（reviewer 第 5 轮 P0）：前端打开一行用的是
+   * `GET /api/agents/{agent}/sessions/{id}`，而跨 Agent 子行的会话不在当前 Agent 的目录里 ——
+   * 不带属主就是“看得见、点不开”（实测 34 个列表里 26 条外来行，22 条按当前 Agent 取不到）。
+   * 它不是 `peer`：peer 是“对端”，这是“归谁”。
+   */
+  agentId: string;
   title: RowTitle;
   project: RowProject;
   task: RowTask | null;
@@ -472,9 +481,23 @@ async function scanSessionsByIds(agentId: string, ids: readonly string[]): Promi
   return out;
 }
 
-export async function sessionRowsOf(agentId: string, projectId: string, options: SessionRowsOptions = {}): Promise<SessionRow[]> {
-  const now = options.now ?? Date.now();
+type RowAssembly = {
+  project: RowProject;
+  tasks: Map<string, RowTask>;
+  running: Map<string, { startedAt: string }>;
+  unread: Map<string, { completedAt?: string; state?: string; failureKind?: string; failureDetail?: string }>;
+  now: number;
+};
+
+/**
+ * 组装一次要用的上下文（项目 / Task 映射 / 运行态 / 未读 / 时钟）。
+ *
+ * 为什么抽出来：本列表与"跨 Agent 子行"共用同一份口径；不抽的话跨 Agent 那半会自己再读一遍
+ * 项目与 Task 表 —— 两套口径就是下一次"两边说法不同"的来源（api 2.7）。
+ */
+async function assemblyOf(agentId: string, projectId: string, now: number): Promise<RowAssembly | undefined> {
   const project = await projectOf(projectId);
+  if (project === undefined) return undefined;   // 项目目录异常（manifest 缺失）：不编一个 {id, name:id}
   const tasks = await taskIndexOf(agentId, projectId);
   const running = new Map(runningOf(agentId).map((entry) => [entry.sessionId, entry] as const));
   const unread = new Map(
@@ -482,17 +505,38 @@ export async function sessionRowsOf(agentId: string, projectId: string, options:
     // 绝不能只用 `completedAt` —— 一个会话可能失败多次后成功，那样失败会被成功覆盖。
     sessionViewsOf().unread().map((item) => [`${item.agentId}\u0000${item.sessionId}`, item] as const),
   );
-  const peerCache = new Map<string, RowPeer>();
+  return { project, tasks, running, unread, now };
+}
 
-  // 未落盘的会话由 `scanProject` 合并（它已经做了这件事；原来这里还有一份一模一样的循环，
-  // 靠 `fileIds` 去重才没生效——两处各写一遍就是下一次漂移的来源，Task 0032 删掉重复）。
+/**
+ * **一次装载**（项目 + 扫描 + 行）。
+ *
+ * 为什么要返回扫描结果：`sessionRowsWithChildren()` 要在本列表之外再读各会话登记的边 ——
+ * 它必须用**这一遍**扫描的结果，不能自己再 `scanProject` 一次（reviewer 第 5 轮 P2-1：
+ * 同一项目扫两遍，228 个会话时是白花的一份 IO）。
+ */
+async function loadProjectRows(
+  agentId: string,
+  projectId: string,
+  options: SessionRowsOptions,
+): Promise<{ scanned: ScannedSession[]; rows: SessionRow[] } | undefined> {
+  const assembly = await assemblyOf(agentId, projectId, options.now ?? Date.now());
+  if (assembly === undefined) return undefined;
   const scanned = options.ids !== undefined
     ? await scanSessionsByIds(agentId, options.ids)
     : await scanProject(agentId, projectId);
+  return { scanned, rows: await rowsOfScanned(agentId, assembly, scanned, options) };
+}
 
-  // 项目目录异常（manifest 缺失）：不编一个 {id, name:id}，直接返回空。
-  if (project === undefined) return [];
-
+/** 扫描结果 → 行（唯一的行组装实现；本列表与跨 Agent 都走它）。 */
+async function rowsOfScanned(
+  agentId: string,
+  assembly: RowAssembly,
+  scanned: readonly ScannedSession[],
+  options: SessionRowsOptions,
+): Promise<SessionRow[]> {
+  const { project, tasks, running, unread, now } = assembly;
+  const peerCache = new Map<string, RowPeer>();
   const rows: SessionRow[] = [];
   for (const item of scanned) {
     const runningEntry = running.get(item.sessionId);
@@ -500,6 +544,15 @@ export async function sessionRowsOf(agentId: string, projectId: string, options:
     const taskEntry = item.activeTaskId !== undefined ? tasks.get(item.activeTaskId) ?? null : null;
     rows.push({
       sessionId: item.sessionId,
+      /*
+       * **属主 Agent**（reviewer 第 5 轮 P0）：会话文件在谁名下。
+       *
+       * 为什么必须暴露：前端拿 `openSession(当前 agent, sid)` 打开一行，而跨 Agent 子行的会话
+       * 不在当前 Agent 的目录里 —— 不带属主就是"看得见、点不开"（实测 34 个列表里 26 条外来行，
+       * 22 条按当前 Agent 取不到）。
+       * 注意它**不是** `peer`：peer 是"对端"，这是"这条会话归谁"。
+       */
+      agentId,
       title: { raw: item.rawTitle, display: displayTitleOf(item.rawTitle) },
       project,
       /*
@@ -541,6 +594,11 @@ export async function sessionRowsOf(agentId: string, projectId: string, options:
   return rows.sort((a, b) => (a.time.lastActivityAt < b.time.lastActivityAt ? 1 : -1));
 }
 
+/** 组装某一项目下**本 Agent 的**行（不含跨 Agent 子会话；列表用 `sessionRowsWithChildren`）。 */
+export async function sessionRowsOf(agentId: string, projectId: string, options: SessionRowsOptions = {}): Promise<SessionRow[]> {
+  return (await loadProjectRows(agentId, projectId, options))?.rows ?? [];
+}
+
 /**
  * 在一份列表行之外，把**本列表里那些会话登记过的子会话**也组装进来（Task 0005 · 跨 Agent 子树）。
  *
@@ -554,11 +612,15 @@ export async function sessionRowsOf(agentId: string, projectId: string, options:
  *
  * 1. **边 = 授权**：只读**本列表里这些会话**自己登记的 `lifeos_child_link` / `lifeos_peer_call`。
  *    不做"扫全库找谁认我当父" —— 那等于任何会话都能把自己挂到别人的树上。
- * 2. **行组装一处实现**：跨 Agent 行走的还是 `sessionRowsOf(..., { ids })`，没有第二份行组装。
+ *    **边界（reviewer 第 5 轮 P1-1 已裁决）**：启动回填**不受**这条限制 —— 它读的是子会话的
+ *    第 1 轮 origin，而那一条**只能由派活工具写**（`parseOriginInput` 把 `initiatorSessionId`
+ *    列为 HTTP 禁止字段，`src/turn-origin.ts:177/196-203`）→ 用户无法伪造，读它 = 读系统事实。
+ * 2. **行组装一处实现**：跨 Agent 行走的还是 `rowsOfScanned`（经 `sessionRowsOf(..., { ids })`），
+ *    没有第二份行组装。
  * 3. **对 B 的数据只读**：只按 id 定位、只读那几个文件；不写、不列它的目录内容
  *    （`findSessionFile` 的目录遍历只用于定位，那是它自己的契约）。
  * 4. **不可达是可显示结局**：文件被删 / Agent 被归档 / 项目身份不可用 → 给一条降级行
- *    （`unreachable` 说明原因），**不隐藏、不报错**。
+ *    （`unreachable` 说明原因），**不隐藏、不报错**；降级行也带 `agentId`（否则同样点不开）。
  *
  * ## 同 Agent 去重（4/26 条边）
  *
@@ -570,12 +632,25 @@ export async function sessionRowsWithChildren(
   projectId: string,
   options: SessionRowsOptions = {},
 ): Promise<SessionRow[]> {
-  const rows = await sessionRowsOf(agentId, projectId, options);
+  const loaded = await loadProjectRows(agentId, projectId, options);
+  if (loaded === undefined) return [];
+  return await expandChildrenRows(loaded);
+}
+
+/**
+ * 「本列表行 + 跨 Agent 子行」的唯一展开实现。
+ *
+ * 接收**已经装载好的**那次扫描（`loadProjectRows` 的结果）—— 本列表与 `/tasks` 的面板
+ * 共用它，两者都不会为此再扫一遍本项目的目录（reviewer 第 5 轮 P2-1/P2-8）。
+ */
+async function expandChildrenRows(loaded: { scanned: ScannedSession[]; rows: SessionRow[] }): Promise<SessionRow[]> {
+  const rows = loaded.rows;
   if (rows.length === 0) return rows;
-  // 扫描结果（缓存命中时只是 stat）里有本列表各会话登记的边。
-  const scanned = await scanProject(agentId, projectId);
+  // **复用这一遍扫描**（reviewer 第 5 轮 P2-1）：边就在扫描结果里，不再 scanProject 第二次。
+  const scanned = loaded.scanned;
   const present = new Set(rows.map((row) => row.sessionId));
   const lastActivityOf = new Map(rows.map((row) => [row.sessionId, row.time.lastActivityAt] as const));
+  const projectBySession = new Map(rows.map((row) => [row.sessionId, row.project] as const));
 
   /** 子会话 id → 它挂在哪条父会话下（同一子被多条边指向时取第一条，后面的忽略）。 */
   const parentOf = new Map<string, string>();
@@ -603,15 +678,20 @@ export async function sessionRowsWithChildren(
      * 反推不到（文件不在）就走降级行，下面统一处理。
      */
     const childProjectId = group.projectId ?? await projectIdOfSession(group.agentId, group.ids[0] ?? "").catch(() => undefined);
-    if (childProjectId === undefined) {
-      for (const id of group.ids) degraded.push(degradedRowOf(id, group.agentId, undefined, parentOf, lastActivityOf));
+    // 降级行的 project：读得到身份就用真名；读不到就退回**父行的项目**并标 `unreachable`（不拿空串冒充）。
+    const childProject = childProjectId !== undefined ? await projectOf(childProjectId) : undefined;
+    if (childProjectId === undefined || childProject === undefined) {
+      for (const id of group.ids) {
+        const fallback = projectBySession.get(parentOf.get(id) ?? "");
+        degraded.push(degradedRowOf({ sessionId: id, agentId: group.agentId, project: childProject ?? fallback, parentOf, lastActivityOf }));
+      }
       continue;
     }
     const childRows = await sessionRowsOf(group.agentId, childProjectId, { ids: group.ids });
     const got = new Set(childRows.map((row) => row.sessionId));
     children.push(...childRows);
     for (const id of group.ids) {
-      if (!got.has(id)) degraded.push(degradedRowOf(id, group.agentId, childProjectId, parentOf, lastActivityOf));
+      if (!got.has(id)) degraded.push(degradedRowOf({ sessionId: id, agentId: group.agentId, project: childProject, parentOf, lastActivityOf }));
     }
   }
 
@@ -644,23 +724,27 @@ export async function sessionRowsWithChildren(
 /**
  * 降级行：边在、子会话取不到（护栏四）。
  *
- * 只保证 `sessionId` / `parentSessionId` / `unreachable` 可用，其余是空值 —— **不编内容**。
+ * 只保证 `sessionId` / `agentId` / `parentSessionId` / `unreachable` 可用，
+ * 标题与计数是空值 —— **不编内容**。
+ * `project` 必须是一个**真形状**（`{id,name}`）：拿 `""` 冒充会让前端把它当成一个空项目名
+ * （reviewer 第 5 轮 P2-6）。这里优先用子会话项目自己的身份，读不到才退回父行的项目。
  * 时间取**父会话**的最后活动时间：一条坏边跟着它的父一起排，不会因为"1970"沉到列表底部看不见。
  */
-function degradedRowOf(
-  sessionId: string,
-  agentId: string,
-  projectId: string | undefined,
-  parentOf: ReadonlyMap<string, string>,
-  lastActivityOf: ReadonlyMap<string, string>,
-): SessionRow {
+function degradedRowOf(input: {
+  sessionId: string;
+  agentId: string;
+  project: RowProject | undefined;
+  parentOf: ReadonlyMap<string, string>;
+  lastActivityOf: ReadonlyMap<string, string>;
+}): SessionRow {
+  const { sessionId, agentId, project, parentOf, lastActivityOf } = input;
   const parent = parentOf.get(sessionId);
   const at = (parent !== undefined ? lastActivityOf.get(parent) : undefined) ?? new Date(0).toISOString();
-  const project = projectId ?? "";
   return {
     sessionId,
+    agentId,
     title: { raw: "", display: "" },
-    project: { id: project, name: project },
+    project: project ?? { id: "", name: "" },
     task: null,
     peer: null,
     ...(parent !== undefined ? { parentSessionId: parent } : {}),
@@ -678,24 +762,46 @@ function degradedRowOf(
  * 形状对齐 `sessionsOfTask()` 的返回，因为 `/tasks` 端点就是给它消费的；
  * 但排序键改用 `lastActivityAt`（不是 mtime）—— 与列表同口径，
  * 否则"Task 里的会话顺序"和"列表里的顺序"会不一致。
+ *
+ * **口径统一（reviewer 第 5 轮 P2-8）**：面板与四个列表端点必须看到同一批会话 ——
+ * 所以这里也把跨 Agent 子行算进来（按它们自己的 `task.id` 归组）。
+ * 本列表的行仍按**指针**归组（即使 task.md 不存在也归 —— T20 的既有语义），
+ * 跨 Agent 行只能按解析出来的 task 归（指针在那份文件里，没读就不猜）。
  */
 export async function sessionsByTask(
   agentId: string,
   projectId: string,
 ): Promise<Map<string, Array<{ sessionId: string; title?: string; lastActivityAt: string; running: boolean }>>> {
-  const scanned = await scanProject(agentId, projectId);
-  const runningSet = new Set(runningOf(agentId).map((entry) => entry.sessionId));
   const grouped = new Map<string, Array<{ sessionId: string; title?: string; lastActivityAt: string; running: boolean }>>();
-  for (const item of scanned) {
+  const push = (taskId: string, item: { sessionId: string; title?: string; lastActivityAt: string; running: boolean }) => {
+    const list = grouped.get(taskId) ?? [];
+    list.push(item);
+    grouped.set(taskId, list);
+  };
+
+  const loaded = await loadProjectRows(agentId, projectId, {});
+  if (loaded === undefined) return grouped;
+  const runningSet = new Set(runningOf(agentId).map((entry) => entry.sessionId));
+  const own = new Set<string>();
+  for (const item of loaded.scanned) {
+    own.add(item.sessionId);
     if (item.activeTaskId === undefined) continue;
-    const list = grouped.get(item.activeTaskId) ?? [];
-    list.push({
+    push(item.activeTaskId, {
       sessionId: item.sessionId,
       ...(item.rawTitle !== "" ? { title: item.rawTitle } : {}),
       lastActivityAt: item.lastMessageAt ?? item.createdAt ?? item.fileModifiedAt,
       running: runningSet.has(item.sessionId),
     });
-    grouped.set(item.activeTaskId, list);
+  }
+  // 跨 Agent 子行：与列表同一批（同一个展开实现），不再自己扫一遍本项目的目录。
+  for (const row of await expandChildrenRows(loaded)) {
+    if (own.has(row.sessionId) || row.task === null) continue;
+    push(row.task.id, {
+      sessionId: row.sessionId,
+      ...(row.title.raw !== "" ? { title: row.title.raw } : {}),
+      lastActivityAt: row.time.lastActivityAt,
+      running: row.activity.state === "running",
+    });
   }
   for (const list of grouped.values()) {
     list.sort((a, b) => (a.lastActivityAt < b.lastActivityAt ? 1 : -1));
