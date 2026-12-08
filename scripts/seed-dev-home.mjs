@@ -20,7 +20,7 @@
 //   LIFEOS_HOME=~/.lifeos-dev/0001 node scripts/seed-dev-home.mjs --clean       # 收尾：删独立家目录
 //
 // 种完**重启后端**（会话索引启动时扫描一次）；--clean 在停进程之后做。
-import { copyFileSync, existsSync, rmSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
