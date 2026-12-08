@@ -230,8 +230,13 @@ test("B-2 back 全链路（排队路径）：路由到派活方会话、不新�
   assert.equal(coderOrigin?.initiatorSessionId, archSid);
 
   // coder back → arch 在跑 → 排队（返回值即送达确认）
-  const coderSend = createAgentTools({ agentId: "coder", projectId: "workspace", sessionId: coderSid })
-    .find((t) => t.name === "lifeos_send");
+  //
+  // `sessionEntries` 是生产里 `createHostedSession` 一定传的 writer（`ctx.sessionEntries`）。
+  // 不传的话回执那条 `lifeos_peer_call` 静默不写 —— 下面 Task 0007 的三条断言就变成在测"没写"。
+  const coderSend = createAgentTools({
+    agentId: "coder", projectId: "workspace", sessionId: coderSid,
+    sessionEntries: coderState.session.sessionManager,
+  }).find((t) => t.name === "lifeos_send");
   const back = await coderSend.execute("b2-back", { message: "做完了：GET /api/feed 返回 200", session: { kind: "back" } });
   assert.equal(back.details.agent, "arch", "路由到派活方");
   assert.equal(back.details.sessionId, archSid, "回执进派活方的原会话，不新建");
@@ -245,6 +250,42 @@ test("B-2 back 全链路（排队路径）：路由到派活方会话、不新�
   assert.equal(queued[0]?.from.agentId, "coder", "来源是执行者");
   assert.equal(queued[0]?.from.initiatorSessionId, coderSid, "队列项带执行者会话（arch 再 back 时解析到它）");
   assert.equal(queued[0]?.from.receipt, true, "回执项带 receipt 标记：arch 侧这一轮是回执到达不是新派活（Task 0057）");
+
+  /*
+   * Task 0007：回执是**向上**边（执行者 → 派活方）。
+   *
+   * 现场：architect 的 `01a252b8`（被 coder 派活开出来）back 了 3 次，3 条 peer_call 全指向
+   * 自己的父 `01a21597`；读侧把它们当子边 → coder 的主会话出现在 architect 的列表里。
+   *
+   * 这里用真实工具链验证：回执落盘带 `direction:"back"`，且**上下文知道父是谁时**读不出子边。
+   */
+  {
+    const { childLinksFromBranch } = await import("../src/child-link.ts");
+    const coderBranch = coderState.session.sessionManager.getBranch();
+    const receiptEntry = coderBranch
+      .filter((entry) => entry.type === "custom" && entry.customType === "lifeos_peer_call")
+      .map((entry) => entry.data)
+      .find((data) => data?.toolCallId === "b2-back");
+    assert.ok(receiptEntry !== undefined, "回执必须落一条 peer_call（否则刷新后工具块没有句柄）");
+    assert.equal(receiptEntry.direction, "back", "回执的 peer_call 要显式标方向（与派活同形状，只有它能区分）");
+    assert.equal(receiptEntry.sessionId, archSid, "方向指向派活方");
+
+    assert.equal(
+      childLinksFromBranch(coderBranch).some((link) => link.sessionId === archSid), false,
+      "新数据仅靠方向标记就不成边（不依赖知道自己的父是谁）",
+    );
+    assert.equal(
+      childLinksFromBranch(coderBranch, { ownParentSessionId: archSid }).some((link) => link.sessionId === archSid), false,
+      "知道自己父是谁时也不成边（两道判据合一）—— 存量无 direction 的条目靠这条（S-13 锁）",
+    );
+
+    const { clearSessionScanCache, sessionRowsWithChildren } = await import("../src/session-rows.ts");
+    clearSessionScanCache();
+    const coderRows = await sessionRowsWithChildren("coder", "workspace");
+    assert.equal(coderRows.some((row) => row.sessionId === archSid), false,
+      "用户可见的现象：派活方的会话不能作为子行出现在执行者的列表里");
+  }
+
 // 归属透传（Task 0052）：执行者 back 时它自己的 active_scope（派活时写入的 taskId=0001）随消息走
   assert.equal(queued[0]?.from.initiatorTaskId, "0001", "队列项带执行者的任务归属");
 

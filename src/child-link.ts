@@ -28,6 +28,22 @@
 //
 // 与 `appendPeerCall` 同一条纪律：空 id、不存在的会话不落盘（配不上的条目没有意义）；
 // 写失败只 warn，不打断派活（元数据失败 ≠ 主操作失败，api 2.3）。
+//
+// ## 回执不是子边（Task 0007，2026-12-08）
+//
+// 同一个 `lifeos_peer_call` 形状被两个方向的调用共用：
+//
+// | 写入口 | 目标 | 方向 |
+// |---|---|---|
+// | `lifeos_send` 派活（`agent-tools.ts`） | 子会话 | 向下 ✓ |
+// | `deliverBackReceipt` 回执（`agent-tools.ts`） | **派活方**（父） | 向上 ✗ |
+//
+// 所以读侧有两条判据，互为兜底：
+// 1. **结构**：`childLinksOf(entries, { ownParentSessionId })` —— 目标是自己的父的边一律丢（能医存量）；
+// 2. **方向**：`childLinkFromEntry` 见到 `direction:"back"` 直接不成边（新数据显式，不靠父反推）。
+//
+// 反例（用户报的）：architect 的 `01a252b8`（被 coder 派活开出来）back 了 3 次 → 3 条边指向 coder 的
+// 主会话 `01a21597` → 它被拉进 architect 的列表，又因环保护（父的父是我）没被挂父，变成顶层行。
 import type { SessionManager } from "@earendil-works/pi-coding-agent";
 import { log } from "./logging.ts";
 import { PEER_CALL_ENTRY, peerCallOf } from "./peer-call.ts";
@@ -99,6 +115,14 @@ export function childLinkFromEntry(entry: { type?: unknown; customType?: unknown
   if (entry.customType === PEER_CALL_ENTRY) {
     const call = peerCallOf(entry.data);
     if (call === undefined) return undefined;
+    /*
+     * 方向（Task 0007）：`direction:"back"` 是**回执**——执行者发给派活方，是一条**向上**的边。
+     * 把它当子边会让派活方出现在执行者的列表里（真实数据：coder 的主会话 `01a21597`
+     * 出现在 architect 的列表且为顶层行，因为它反向指向的父正是那条 architect 会话）。
+     *
+     * 存量条目没有这个字段 → 靠 `childLinksOf` 的结构约束（父不可能是子）医。
+     */
+    if (call.direction === "back") return undefined;
     // 没有 peerAgentId 的老条目：不知道子会话在谁名下 → 不猜（这条边跳过，不是编一个 agentId）。
     if (call.peerAgentId === undefined) return undefined;
     return {
@@ -111,6 +135,17 @@ export function childLinkFromEntry(entry: { type?: unknown; customType?: unknown
   return undefined;
 }
 
+/** 收边时的上下文（自己不知道这些时就不传——宁可不过滤，也不凭空造一条“父”）。 */
+export type ChildLinksOptions = {
+  /**
+   * 本会话自己的父（第 1 轮 `lifeos_turn_origin.initiatorSessionId`）。
+   *
+   * 结构不变式：**一个会话的父，不可能是它的子**。目标是自己的父的边，方向反了
+   * （回执就是这种）→ 一律丢弃。这条能消掉**存量**回执边（`append-only` 改不掉历史条目）。
+   */
+  ownParentSessionId?: string;
+};
+
 /**
  * 从条目列表里收边，**按 (agentId, sessionId) 去重、新条目优先**。
  *
@@ -118,11 +153,23 @@ export function childLinkFromEntry(entry: { type?: unknown; customType?: unknown
  * 又有一条 `lifeos_child_link`（本次新增）—— 那是一次派活写下的两份**同一个事实**。
  * 两条都留下会让前端把同一行挂两次。
  */
-export function childLinksOf(entries: ReadonlyArray<{ type?: unknown; customType?: unknown; data?: unknown }>): ChildLink[] {
+export function childLinksOf(
+  entries: ReadonlyArray<{ type?: unknown; customType?: unknown; data?: unknown }>,
+  options: ChildLinksOptions = {},
+): ChildLink[] {
+  const ownParent = nonEmpty(options.ownParentSessionId);
   const out = new Map<string, ChildLink>();
   for (const entry of entries) {
     const link = childLinkFromEntry(entry);
     if (link === undefined) continue;
+    /*
+     * 结构不变式（Task 0007）：一个会话的父，不可能是它的子。
+     * 只看**直接父**：回执只会投向直接派活方（`receiptRouteOf` 取最近一次非回执 origin
+     * 的 `initiatorSessionId`），所以直接父就是全部拿得到的事实；更深的祖先交给组装层的环保护（兜底）。
+     *
+     * 两代条目一视同仁：`lifeos_child_link` 指向自己的父同样方向反了（manual 挂载也挡）。
+     */
+    if (ownParent !== undefined && link.sessionId === ownParent) continue;
     const key = `${link.agentId}\u0000${link.sessionId}`;
     const existing = out.get(key);
     // 新条目（有 origin 的那一代）覆盖旧的；同代后写的覆盖先写的（后者是更新的事实）
@@ -137,8 +184,11 @@ export function childLinksOf(entries: ReadonlyArray<{ type?: unknown; customType
  * 为什么用 `getBranch()` 而不是读文件：活会话在内存里可能比磁盘新（刚写的边还没落盘时
  * 也不能漏）—— 与 `originsOf()` 同一手法。
  */
-export function childLinksFromBranch(branch: ReadonlyArray<{ type?: unknown; customType?: unknown; data?: unknown }>): ChildLink[] {
-  return childLinksOf(branch);
+export function childLinksFromBranch(
+  branch: ReadonlyArray<{ type?: unknown; customType?: unknown; data?: unknown }>,
+  options: ChildLinksOptions = {},
+): ChildLink[] {
+  return childLinksOf(branch, options);
 }
 
 /**

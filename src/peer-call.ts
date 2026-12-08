@@ -39,11 +39,18 @@ export type StoredPeerCall = {
   toolCallId?: unknown;
   peerAgentId?: unknown;
   sessionId?: unknown;
+  /**
+   * 这条调用是**哪个方向**的对端（Task 0007）。
+   *
+   * 两代调用写法形状相同、方向相反：派活（向下，目标是我的子会话）与回执（`"back"`，向上，目标是派活给我的人）。
+   * 没有这个字段时读侧分不出 —— 子边读法（`child-link.ts`）只能靠"父是谁"兜底，而存量数据没有父信息时就出错。
+   */
+  direction?: unknown;
   at?: unknown;
 };
 
 /** 解析出来的条目：`toolCallId` 与 `sessionId` 缺一不可（缺了就配不上，宁可当作没有）。 */
-export type PeerCall = { toolCallId: string; sessionId: string; peerAgentId?: string };
+export type PeerCall = { toolCallId: string; sessionId: string; peerAgentId?: string; direction?: "back" };
 
 /**
  * 写会话条目的能力（结构性类型，不依赖具体类声明）。
@@ -99,7 +106,14 @@ export function peerCallOf(data: unknown): PeerCall | undefined {
   const { peerSessionId } = peerSessionIdOf({ details: data });
   if (toolCallId === undefined || peerSessionId === undefined) return undefined;
   const peerAgentId = typeof stored.peerAgentId === "string" && stored.peerAgentId !== "" ? stored.peerAgentId : undefined;
-  return { toolCallId, sessionId: peerSessionId, ...(peerAgentId !== undefined ? { peerAgentId } : {}) };
+  // 只认字面量 `"back"`：没定义过的值当作没有方向（不猜），与其它字段的"空串算没有"同一纪律。
+  const direction = stored.direction === "back" ? "back" as const : undefined;
+  return {
+    toolCallId,
+    sessionId: peerSessionId,
+    ...(peerAgentId !== undefined ? { peerAgentId } : {}),
+    ...(direction !== undefined ? { direction } : {}),
+  };
 }
 
 /** 投影里的条目形状（只用到 `sourceEntry`）。 */
@@ -135,7 +149,7 @@ export function peerCallsOf(entries: ReadonlyArray<ProjectedEntryLike>): Map<str
  */
 export function appendPeerCall(
   writer: SessionEntryWriter | undefined,
-  call: { toolCallId: string; peerSessionId: string; peerAgentId?: string },
+  call: { toolCallId: string; peerSessionId: string; peerAgentId?: string; direction?: "back" },
 ): void {
   if (writer === undefined) return;
   const toolCallId = call.toolCallId.trim();
@@ -147,6 +161,8 @@ export function appendPeerCall(
       toolCallId,
       sessionId,
       ...(peerAgentId !== undefined && peerAgentId !== "" ? { peerAgentId } : {}),
+      // 方向只写**定义过**的那一种：派活（向下）保持无字段，存量读法零变化。
+      ...(call.direction === "back" ? { direction: "back" } : {}),
       at: new Date().toISOString(),
     });
   } catch (error) {

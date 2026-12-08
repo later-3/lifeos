@@ -469,8 +469,14 @@ A 的列表天然看不到它。前端的会话树只认 `SessionRow.parentSessi
   `backfill` 由启动迁移写。
 - **为什么不是“子会话声明父亲”**：子会话的第 1 轮 origin 只回答“它是怎么被开出来的”，
   回答不了“父想看见哪些子”。放在父这一侧才是**授权**（否则任何会话都能把自己挂到别人的树上）。
-- **读侧两代都认**：旧的 `lifeos_peer_call`（`{toolCallId, sessionId, peerAgentId}`）已经有这条事实，
+- **读侧两代都认**：旧的 `lifeos_peer_call`（`{toolCallId, sessionId, peerAgentId, direction?}`）已经有这条事实，
   只读新条目会让存量边静默消失（真实数据 22/26 条跨 Agent 边靠它）。按 `(agentId, sessionId)` 去重、新代优先。
+- **回执不是子边**（Task 0007，2026-12-08）：`lifeos_peer_call` 被两个方向的调用共用 —— 派活（向下，目标是我的子会话）
+  与 `deliverBackReceipt` 回执（向上，目标是派活方 = 我的父）。读侧两条判据，互为兜底：
+  ① `direction:"back"` 的条目直接不成边；② `childLinksOf(entries, { ownParentSessionId })`
+  丢弃**指向自己父**的边（医存量 —— 历史条目 append-only 改不掉）。
+  反例：coder 的主会话 `01a21597` 因为 3 条回执边同时出现在 architect / frontend-developer / reviewer 的列表里，
+  且因环保护（父的父是我）没被挂父 → 顶层行（看起来像幽灵会话）。规范条文见 `specs/code/backend/code.md` 2.22。
 - **启动迁移**（`src/child-link-backfill.ts`）：扫所有 Agent × project，按每个会话的
   `parentSessionId`（= 第 1 轮 origin 判据）给父会话补 `origin:"backfill"` 的边；
   写完成标记（`state/child-links-backfill.json`），幂等，失败不阻断启动。
