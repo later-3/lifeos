@@ -105,8 +105,8 @@ export type RowPatch = {
   removed?: true;
   /** 删除时，这条会话**删除前**在聚合里占哪一格；客户端据此把对应数字减一（Task 0005）。 */
   was?: "running" | "unreadDone" | "unreadError";
-  /** Task 变化（切 Task、建 Task 即进入）。 */
-  task?: { id: string; title: string; status: string; type: string; featureId: string } | null;
+  /** Task 变化（切 Task、建 Task 即进入）。`featureTitle` 与列表行同义：读不到 = 缺席（前端回落 id）。 */
+  task?: { id: string; title: string; status: string; type: string; featureId: string; featureTitle?: string } | null;
 };
 
 /** 信封：全局序号 + 来源 Agent（agents_changed 等全局事件没有 agentId）。 */

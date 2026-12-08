@@ -210,3 +210,41 @@ export async function readSharedFeature(projectId: string, featureId: string): P
     };
   } catch { return undefined; }
 }
+
+/**
+ * 读某个 feature 的**人读标题**（共享层 `feature.json` 的 `title`）。
+ *
+ * 规则（Task 0009 · 用户拍板）：
+ * - 读不到 / 坏文件 / 标题为空 → `undefined`（调用方回落 id，**不编名字**）；
+ * - `f-default` 恒为 `undefined`：它的显示名是前端的常量「默认」，后端不读、也不为它造 title。
+ */
+export async function readFeatureTitle(projectId: string, featureId: string): Promise<string | undefined> {
+  if (featureId === DEFAULT_FEATURE_ID) return undefined;
+  const manifest = await readSharedFeature(projectId, featureId);
+  const title = manifest?.title.trim() ?? "";
+  return title !== "" ? title : undefined;
+}
+
+/**
+ * 一次列表组装内的 feature 标题读取器：同一个 `(projectId, featureId)` **只读一次**。
+ *
+ * 为什么必须缓存：一次列表里同一个 feature 可能占几十行（实测 coder 的项目列表里
+ * `f-default` 67 条、`f-5x5c34tk4m3g` 22 条）—— 逐行读就是几十次 `feature.json`，
+ * 而它们回答的是同一个问题。
+ *
+ * 导出是为了让测试用注入的 reader 证明"同 feature 只读一次"（不必造几十个文件）。
+ */
+export function createFeatureTitleReader(
+  read: (projectId: string, featureId: string) => Promise<string | undefined> = readFeatureTitle,
+): (projectId: string, featureId: string) => Promise<string | undefined> {
+  const cache = new Map<string, Promise<string | undefined>>();
+  return (projectId, featureId) => {
+    const key = `${projectId}\u0000${featureId}`;
+    const hit = cache.get(key);
+    if (hit !== undefined) return hit;
+    // 存 Promise：并发的两个消费者共享同一次读；失败一律按"读不到"处理（不编名字）。
+    const pending = read(projectId, featureId).catch(() => undefined);
+    cache.set(key, pending);
+    return pending;
+  };
+}

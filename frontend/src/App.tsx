@@ -13,6 +13,7 @@ import { commentsToText } from "./api/review-comment-copy";
 import { groupAnnotationsByReply } from "./api/anno-groups";
 import { chatSurfaceOf, columnCountOf, emptySessionCopyOf, listSurfaceOf, switchSurfaceOf } from "./api/boot-state";
 import { entryTargetOf } from "./api/entry-target";
+import { featureLabelOf } from "./api/feature-label";
 import { rebuildHighlightStyles } from "./api/annotations";
 import { useToast } from "./design/toast";
 import { AgentConfigModal } from "./views/AgentConfig";
@@ -288,13 +289,12 @@ type RowPatchPayload = {
   failure?: { kind: RowFailureKind; detail: string; at?: string } | null;
   lastActivityAt?: string;
   title?: { raw: string; display: string };
-  /*
-   * `featureId` 必填（Task 0005 · P1-1）：服务端 `RowPatch["task"]` 已带上它。
-   * 不跟上的后果不是类型错，是**运行时**——补丁会整块替换 `task`，
-   * 于是切 Task 之后行上的 feature 会消失到下一次刷新。
-   * （这份声明是服务端形状的手抄本；Task 0061 重写这一块时一并收口。）
+  /**
+   * `featureId` 与 `featureTitle` 一起带（Task 0009）：补丁里的 `task` 是整块替换，
+   * 漏一个字段 = 切 Task 后行上的 feature 名回退成裸 id，直到下一次刷新。
+   * （这份声明是服务端 `src/events.ts` 的 `RowPatch` 的手抄本；两边必须同时改。）
    */
-  task?: { id: string; title: string; status: string; type: string; featureId: string } | null;
+  task?: { id: string; title: string; status: string; type: string; featureId: string; featureTitle?: string } | null;
 };
 type TaskItem = { id: string; title: string; status: string; type: string; category: string; date?: string; isDefault?: boolean };
 /**
@@ -4643,18 +4643,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   /** 这一行是不是"没有名字、只能显示 id"（决定要不要加等宽/弱色）。 */
   const isIdFallback = (item?: SessionItem) => (item?.title.raw ?? "").trim() === "";
   /*
-   * 会话属于哪个 feature（Task 0006 · F6「行上要能看见 feature」）。
-   *
-   * **前向兼容读法**：`RowTask` 目前只有 `{id,title,status,type}`（`src/session-rows.ts:33`），
-   * `featureId` 由后端那条线（0005）补。在这里按可选字段读，合并前自动为 `undefined`
-   * （不显示任何东西），合并后**无需改前端**就出现 —— 且不编一个假字段、不写 `as any`。
-   * `f-default` 不显示：那是"没有需求归属"，显示反而是噪音（01-background D0-4）。
+   * 会话属于哪个 feature 的显示规则（Task 0009）：一处纯函数 `featureLabelOf()`——
+   * `f-default` 显示「默认」、有 `featureTitle` 显示名字、读不到名字回落 id、没有 task 不显示。
+   * 组件与测试都不再自己判这些分支。
    */
-  const featureIdOf = (item?: SessionItem): string | undefined => {
-    const task = item?.task as (SessionItem["task"] & { featureId?: string }) | null | undefined;
-    const featureId = task?.featureId;
-    return featureId === undefined || featureId === "" || featureId === "f-default" ? undefined : featureId;
-  };
   /*
    * 这一行的**所有者 Agent**（Task 0006 · reviewer P0）：跨 Agent 子行属于**别的 Agent**，
    * 拼读取与写回的 URL 必须用它；用当前 Agent 会打到当前 Agent 的目录，实测 26 条外来行里 22 条点不开。
@@ -5089,6 +5081,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                           const unread = item.activity.state === "unread" && own?.unread !== false;
                           const peer = peerOfSession(item.sessionId);
                           const failure = item.activity.failure;
+                          /* feature 标签的四个分支只在 `featureLabelOf()` 一处（Task 0009）。 */
+                          const feature = featureLabelOf(item.task);
                           // 运行耗时**本地现算**（任务 0005 · D4）：服务端只给 `since`，
                           // 秒数由 `elapsedTick` 每秒推动，零网络。`elapsedTick` 参与计算是为了
                           // 让它成为这个渲染的依赖 —— 没有它，React 不知道要重算。
@@ -5139,13 +5133,13 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                                       右栏里的会话全部属于当前 Agent，把它的名字每行写一遍没有信息增量；
                                       只有 Agent ↔ Agent 的会话，"对方是谁"才是新信息（T17）。 */}
                                   {item.peer !== null && <><span className="text-ink-700">{peer?.name ?? item.peer.id}</span><span> · </span></>}
-                                  {/* 所属 feature（Task 0006 · F6）：与 Task 并排，因为两者回答同一个问题
-                                      "这条会话在办哪件事"。`f-default` = 没有需求归属 → 不显示（D0-4）。
-                                      feature 还没有名字可取（`src/server.ts` 无 /api/features 端点），
-                                      所以显示短 id —— 宁可给 id，也不显示一个猜的名字。 */}
-                                  {featureIdOf(item) !== undefined && (
-                                    <><span className="shrink-0 rounded-control bg-wash-chip px-1 text-micro text-nav-muted"
-                                      title={`所属需求：${featureIdOf(item)}`} data-feature-id={featureIdOf(item)}>{featureIdOf(item)}</span><span> · </span></>
+                                  {/* 所属 feature（Task 0006 · F6，Task 0009 改成人读名）：与 Task 并排，因为两者回答同一个问题
+                                      "这条会话在办哪件事"。`f-default` 显式显示「默认」（弱化样式）——
+                                      用户实测把它当成 bug 问过一次；有 title 显示 title，读不到名字回落 id（不编名字）。
+                                      悬停 title 保留 id，data-feature-id 留给测试与排障。 */}
+                                  {feature !== undefined && (
+                                    <><span className={`shrink-0 rounded-control bg-wash-chip px-1 text-micro ${feature.isDefault ? "text-nav-muted" : "text-ink-700"}`}
+                                      title={feature.title} data-feature-id={feature.featureId}>{feature.text}</span><span> · </span></>
                                   )}
                                   {/* 任务 0005：Task 名现在直接来自行对象（一次请求即得），不再额外打 /tasks。
                                       编号 + 名字都给：编号用于对照 Task 文档，名字用于人读。 */}

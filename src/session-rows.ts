@@ -24,7 +24,7 @@ import { sessionViewsOf } from "./session-views.ts";
 import { findSessionFile, pendingSessions, projectIdOfSession } from "./agent-host.ts";
 import { PEER_ENTRY } from "./peer.ts";
 import { displayTitleOf, rowActivityOf, type RowActivity } from "./row-activity.ts";
-import { DEFAULT_FEATURE_ID } from "./feature.ts";
+import { DEFAULT_FEATURE_ID, createFeatureTitleReader } from "./feature.ts";
 import { ACTIVE_SCOPE_ENTRY } from "./session-scope.ts";
 import { TURN_ORIGIN_ENTRY, parseOrigin, type StoredOrigin, type TurnOrigin } from "./turn-origin.ts";
 import { childLinksOf, type ChildLink } from "./child-link.ts";
@@ -44,9 +44,16 @@ export type RowTask = {
    *
    * 来源：会话自己的 `lifeos_active_scope` 优先（那是"这条会话在做什么"的事实），
    * 没有就退回 Task 目录所属的 feature（`TaskSummary.featureId`），再没有就是 `f-default`。
-   * 前端用它显示 feature 名（Task 0061 · F6），不显示 `f-default`。
+   * 前端用它决定显示哪个人读名（`featureTitle`，读不到回落 id；`f-default` 显示「默认」）。
    */
   featureId: string;
+  /**
+   * feature 的**人读名称**（共享层 `feature.json` 的 `title`；Task 0009）。
+   *
+   * 读不到（manifest 缺失 / 标题为空）→ **缺席**（不是空串）：前端据此回落显示 `featureId`，
+   * **不编名字**。`f-default` 恒缺席 —— 它的显示名是前端的常量「默认」。
+   */
+  featureTitle?: string;
 };
 export type RowPeer = { kind: "agent"; id: string; name: string; avatar?: RowAvatar };
 export type RowCounts = { user: number; assistant: number; toolResult: number; system: number; total: number };
@@ -491,6 +498,8 @@ async function scanSessionsByIds(agentId: string, ids: readonly string[]): Promi
 type RowAssembly = {
   project: RowProject;
   tasks: Map<string, RowTask>;
+  /** (projectId, featureId) → 标题；**一次组装内每个 feature 只读一次**（Task 0009）。 */
+  readFeatureTitle: ReturnType<typeof createFeatureTitleReader>;
   running: Map<string, { startedAt: string }>;
   unread: Map<string, { completedAt?: string; state?: string; failureKind?: string; failureDetail?: string }>;
   now: number;
@@ -512,7 +521,7 @@ async function assemblyOf(agentId: string, projectId: string, now: number): Prom
     // 绝不能只用 `completedAt` —— 一个会话可能失败多次后成功，那样失败会被成功覆盖。
     sessionViewsOf().unread().map((item) => [`${item.agentId}\u0000${item.sessionId}`, item] as const),
   );
-  return { project, tasks, running, unread, now };
+  return { project, tasks, readFeatureTitle: createFeatureTitleReader(), running, unread, now };
 }
 
 /**
@@ -542,13 +551,25 @@ async function rowsOfScanned(
   scanned: readonly ScannedSession[],
   options: SessionRowsOptions,
 ): Promise<SessionRow[]> {
-  const { project, tasks, running, unread, now } = assembly;
+  const { project, tasks, readFeatureTitle, running, unread, now } = assembly;
   const peerCache = new Map<string, RowPeer>();
   const rows: SessionRow[] = [];
   for (const item of scanned) {
     const runningEntry = running.get(item.sessionId);
     const unreadItem = unread.get(`${agentId}\u0000${item.sessionId}`);
     const taskEntry = item.activeTaskId !== undefined ? tasks.get(item.activeTaskId) ?? null : null;
+    /*
+     * featureId 的来源优先级（协议 §7 读侧规则）：
+     *   1. 会话自己的 `lifeos_active_scope.featureId` —— "这条会话在做什么需求"的直接事实；
+     *   2. 退回 Task 目录所属的 feature（`TaskSummary.featureId`，目录即归属）；
+     *   3. `f-default` = 没有需求归属。
+     * 第 1 条与第 2 条在正常数据上相同；不同时以会话自己的指针为准（它才是"当前在做什么"）。
+     * 标题必须按**最终 featureId** 取：会话指针指向别的 feature 时，显示的是那个 feature 的名字。
+     */
+    const taskFeatureId = item.activeFeatureId ?? taskEntry?.featureId ?? DEFAULT_FEATURE_ID;
+    const featureTitle = taskEntry !== null
+      ? await readFeatureTitle(project.id, taskFeatureId)
+      : undefined;
     rows.push({
       sessionId: item.sessionId,
       /*
@@ -563,14 +584,11 @@ async function rowsOfScanned(
       title: { raw: item.rawTitle, display: displayTitleOf(item.rawTitle) },
       project,
       /*
-       * featureId 的来源优先级（协议 §7 读侧规则）：
-       *   1. 会话自己的 `lifeos_active_scope.featureId` —— "这条会话在做什么需求"的直接事实；
-       *   2. 退回 Task 目录所属的 feature（`TaskSummary.featureId`，目录即归属）；
-       *   3. `f-default` = 没有需求归属。
-       * 第 1 条与第 2 条在正常数据上相同；不同时以会话自己的指针为准（它才是"当前在做什么"）。
+       * featureId 与 featureTitle 一起给：标题按上面的**最终 featureId** 取（同 feature 多行共享一次读），
+       * 读不到就缺席（前端回落 id，不编名字）。
        */
       task: taskEntry !== null
-        ? { ...taskEntry, featureId: item.activeFeatureId ?? taskEntry.featureId ?? DEFAULT_FEATURE_ID }
+        ? { ...taskEntry, featureId: taskFeatureId, ...(featureTitle !== undefined ? { featureTitle } : {}) }
         : null,
       peer: item.peerAgentId !== undefined ? await peerOf(item.peerAgentId, peerCache) : null,
       ...(item.parentSessionId !== undefined ? { parentSessionId: item.parentSessionId } : {}),

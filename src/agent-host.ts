@@ -48,7 +48,7 @@ export type { AgentEvent } from "./events.ts";
 export type { RunSnapshot } from "./session-runtime.ts";
 
 import { activeScopeOf, setSessionScope, type SessionScope } from "./session-scope.ts";
-import { DEFAULT_FEATURE_ID } from "./feature.ts";
+import { DEFAULT_FEATURE_ID, readFeatureTitle } from "./feature.ts";
 
 /** 会话当前选中的 Task（自定义条目；不参与模型上下文）。存量兼容读，写侧用 session-scope。 */
 const ACTIVE_TASK_ENTRY = "lifeos_active_task";
@@ -1771,13 +1771,18 @@ export async function setSessionTask(agentId: string, sessionId: string, taskId:
     projectId, featureId: target.featureId, taskId,
   }, agentId);
   state.taskId = taskId;
-  // 切 Task → 推一行补丁（同理不 broadcast 让所有人重取整个列表）
-  const task = tasks.find((item) => item.id === taskId);
-  if (task !== undefined) {
-    rowPatches().pushNow(agentId, sessionId, projectId, {
-      task: { id: task.id, title: task.title, status: task.status, type: task.type, featureId: task.featureId },
-    });
-  }
+  /*
+   * 切 Task → 推一行补丁（同理不 broadcast 让所有人重取整个列表）。
+   * **必须带 `featureTitle`**（Task 0009）：补丁里的 `task` 是整块替换，漏一个字段 =
+   * 切完 Task 行上的 feature 名回退成裸 id，直到下一次刷新（0005 · P1-1 踩过同一个坑）。
+   */
+  const featureTitle = await readFeatureTitle(projectId, target.featureId);
+  rowPatches().pushNow(agentId, sessionId, projectId, {
+    task: {
+      id: target.id, title: target.title, status: target.status, type: target.type, featureId: target.featureId,
+      ...(featureTitle !== undefined ? { featureTitle } : {}),
+    },
+  });
   return { ok: true, taskId };
 }
 
