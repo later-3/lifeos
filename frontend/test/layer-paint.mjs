@@ -169,7 +169,38 @@ const openPage = async (mode = "light") => {
 /* ── 2 会话行（SessionRow：状态槽 + 绝对定位动作区 + 运行态光环） ── */
 {
   const page = await openPage();
-  // 造一条 running + 一条 unread，让 L3 标记（光环/绿点）真的出现
+  /*
+   * **夹具自造**（testing 2.24：固定夹具，不拿这台机器的数据当输入）。
+   *
+   * 2026-12-08 实测：这一块原来只把接口返回的前两条改成 running/unread，
+   * 于是"有没有会话行"取决于开发实例的家目录里恰好有什么——
+   * 空家目录 / 会话都落在已折叠的「更早」桶里时，探针取不到行（6/7，1 项失败）。
+   * 现在用接口返回的第一条当模板克隆两条（一条 running、一条 unread），换机器也能跑。
+   */
+  await page.route("**/groups", async (route) => {
+    const res = await route.fetch();
+    const body = await res.json();
+    const group = (body.items ?? [])[0];
+    const template = group?.sessions?.[0];
+    if (template !== undefined) {
+      const at = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
+      const clone = (index, activity) => ({
+        ...template,
+        sessionId: `row-fixture-0000-4000-8000-00000000000${index}`,
+        title: { raw: `行夹具 ${index}`, display: `行夹具 ${index}` },
+        task: null,
+        peer: null,
+        isDefault: false,
+        time: { ...template.time, lastActivityAt: at(30 - index * 10), createdAt: at(30 - index * 10) },
+        activity,
+      });
+      group.sessions = [
+        clone(0, { state: "running", running: { since: at(1.5), elapsedMs: 90_000 } }),
+        clone(1, { state: "unread", unread: { since: at(0) } }),
+      ];
+    }
+    await route.fulfill({ response: res, body: JSON.stringify(body) });
+  });
   await page.route("**/sessions", async (route) => {
     const res = await route.fetch();
     const body = await res.json();
@@ -181,12 +212,28 @@ const openPage = async (mode = "light") => {
   await page.goto(`${APP_URL}/`, { waitUntil: "networkidle" });
   await page.waitForTimeout(1500);
 
-  const ROW = '[data-shot-mask="session-rows"] [data-testid]:not([data-testid="group-header"])';
+  /*
+   * 选择器必须**只命中会话行**（Task 0006 实测的假绿，2026-12-08）：
+   *
+   * 旧写法 `[data-testid]:not([data-testid="group-header"])` 会先命中别的带 testid 的元素。
+   * 在隔离实例上实测：删 room 之前命中的是分组头里的 `new-room-button`（28×28 图标钮）——
+   * 它自己声明 hover 底 + 圆角，于是四条断言**全绿**，而它根本不是会话行；
+   * 删掉 room 后该按钮消失 → 探针落到 `date-bucket` 容器 → 两条立刻红。
+   * 结论：这条门禁"绿"的那些日子里一直没测会话行（testing 2.15「0 个命中 = 没测」的同族）。
+   *
+   * 现在用**结构判据**（与 `ui-contract` 的行探针同款）：行根 = 带 `data-testid` 且**直接子元素里有
+   * `role="button"`** 的元素，并排掉分组头/日期桶/桶头三个"也带 data-testid 的容器"。
+   * 再断言它确实是双行制会话行（高 ≥ 44），否则宁可红也不要在错元素上假绿。
+   */
+  const ROW = '[data-shot-mask="session-rows"] [data-testid]:has(> [role="button"])'
+    + ':not([data-testid="group-header"]):not([data-testid="date-bucket"]):not([data-testid="date-bucket-header"])';
   const row = await probeRow(page, ROW);
   if (row === null) {
-    check("会话行：取到行样本", false, "没找到会话行");
+    check("会话行：取到行样本", false, "没找到会话行（0 个命中 = 没测，不是通过）");
   } else {
     check("会话行：取到行样本", true, `行 ${row.rowBox.w}×${row.rowBox.h}`);
+    check("会话行：样本确实是会话行（双行，高 ≥ 44）", row.rowBox.h >= 44,
+      row.rowBox.h >= 44 ? `高 ${row.rowBox.h}px（双行制）` : `高 ${row.rowBox.h}px —— 疑似命中了桶头或图标钮，不是会话行`);
     const nonRoot = row.painters.filter((p) => !p.isRowRoot);
     check("会话行：行级填充只声明在行根（不留第二个绘制者）",
       row.painters.length >= 1 && nonRoot.length === 0,

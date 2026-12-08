@@ -35,7 +35,7 @@ export type ConfirmRequest = {
 };
 
 export type OverviewTarget = { agentId: string; projectId: string; name: string };
-export type HistoryTarget = { sessionId: string; title: string };
+export type HistoryTarget = { sessionId: string; title: string; /** 会话所有者（跨 Agent 子行不是当前 Agent） */ agentId?: string };
 export type RenameDraft = { sid: string; value: string };
 
 export function useOverlays() {

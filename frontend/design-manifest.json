@@ -1,6 +1,6 @@
 {
- "generated": "2026-11-23",
- "count": 131,
+ "generated": "2026-12-07",
+ "count": 133,
  "entries": [
   {
    "name": "alphaVar",
@@ -506,6 +506,16 @@
    "name": "Segmented",
    "kind": "function",
    "file": "src/design/ui.tsx"
+  },
+  {
+   "name": "SESSION",
+   "kind": "const",
+   "file": "src/design/layout.ts"
+  },
+  {
+   "name": "SESSION",
+   "kind": "const",
+   "file": "src/design/layout.ts"
   },
   {
    "name": "SessionRow",

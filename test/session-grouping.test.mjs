@@ -5,14 +5,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  bucketKeyOf, bucketLabelOf, groupedEntriesOf, sessionEntryOf, roomEntryOf,
+  bucketKeyOf, bucketLabelOf, groupedEntriesOf, sessionEntryOf,
 } from "../frontend/src/api/session-grouping.ts";
 
 /** 固定 now：2026-12-05 12:00 本地时间（测试不依赖真实时钟）。 */
 const NOW = new Date("2026-12-05T12:00:00");
 const at = (iso) => iso;
-const entry = (id, lastActivityAt, kind = "session", createdAt = "2026-01-01T00:00:00") =>
-  ({ kind, id, lastActivityAt: at(lastActivityAt), createdAt });
+const entry = (id, lastActivityAt, createdAt = "2026-01-01T00:00:00") =>
+  ({ kind: "session", id, lastActivityAt: at(lastActivityAt), createdAt });
 
 test("G-1 桶键判定：今天/昨天/近7天/近30天/更早按月 各一档", () => {
   assert.equal(bucketKeyOf("2026-12-05T08:00:00", NOW), "today");
@@ -43,17 +43,17 @@ test("G-3 非法/空时间 → undefined（不编时间，进兜底组）", () =
   assert.equal(bucketKeyOf("not-a-time", NOW), undefined);
 });
 
-test("G-4 混排：房间 + 会话同级，组内按最后活动倒序、等时保持输入序（ds-bot 同构）", () => {
+test("G-4 组内按最后活动倒序、等时保持输入序（ds-bot 同构；Task 0006：room 已删，只剩会话）", () => {
   const groups = groupedEntriesOf([
     entry("s-old", "2026-12-04T08:00:00"),
-    entry("r-new", "2026-12-05T10:00:00", "room"),
-    entry("s-new", "2026-12-05T10:00:00"),   // 与房间等时：输入里在房间后 → 排房间后
-    entry("r-mid", "2026-12-05T09:00:00", "room"),
+    entry("s-new", "2026-12-05T10:00:00"),
+    entry("s-mid", "2026-12-05T09:00:00"),
+    entry("s-tie", "2026-12-05T10:00:00"),   // 与 s-new 等时：输入在后 → 排在后
   ], NOW);
   assert.equal(groups.length, 2);
   assert.equal(groups[0].key, "today");
-  assert.deepEqual(groups[0].entries.map((item) => `${item.kind}:${item.id}`),
-    ["room:r-new", "session:s-new", "room:r-mid"], "等时保序：先到先排");
+  assert.deepEqual(groups[0].entries.map((item) => item.id),
+    ["s-new", "s-tie", "s-mid"], "等时保序：先到先排");
   assert.equal(groups[1].key, "yesterday");
   assert.deepEqual(groups[1].entries.map((item) => item.id), ["s-old"]);
 });
@@ -96,29 +96,27 @@ test("G-8 桶显示名", () => {
   assert.equal(bucketLabelOf("older-2026-11"), "更早：2026-11");
 });
 
-test("G-9 投影：会话行与房间行都归一到 ListEntry；房间无活动退回 createdAt", () => {
+test("G-9 投影：会话行归一到 ListEntry；`overrides.lastActivityAt` 改排序键但不改其它字段", () => {
   const fromSession = sessionEntryOf({ sessionId: "s-1", time: { lastActivityAt: "2026-12-05T08:00:00", createdAt: "2026-12-01T00:00:00" } });
   assert.deepEqual(fromSession, { kind: "session", id: "s-1", lastActivityAt: "2026-12-05T08:00:00", createdAt: "2026-12-01T00:00:00" });
-  const fromRoom = roomEntryOf({ id: "r-1", createdAt: "2026-12-02T00:00:00", lastActivityAt: null });
-  assert.equal(fromRoom.lastActivityAt, "2026-12-02T00:00:00", "null 活动时间退回创建时间（拍板 D2/D7 的降级语义）");
+
+  // Task 0006 · D1：子行用**所属根**的活动时间分桶（子树跟着根走），其余字段仍是自己的
+  const fromChild = sessionEntryOf(
+    { sessionId: "s-child", time: { lastActivityAt: "2026-12-01T08:00:00", createdAt: "2026-12-01T00:00:00" } },
+    { lastActivityAt: "2026-12-05T08:00:00" },
+  );
+  assert.deepEqual(fromChild, { kind: "session", id: "s-child", lastActivityAt: "2026-12-05T08:00:00", createdAt: "2026-12-01T00:00:00" },
+    "排序键变成根的；id / createdAt 不变");
 });
 
-/* ── Task 0002 · 双高亮互斥（2026-12-06 用户拍板：房间行持有高亮，会话行不进选中态）── */
-import { isRoomRootSession } from "../frontend/src/api/session-grouping.ts";
-
-test("RS-1 是房间 root + 当前打开 → 判定 true（会话行退出选中态，房间行亮）", () => {
-  const rooms = [{ id: "r-1", root: { sessionId: "s-root" } }];
-  assert.equal(isRoomRootSession(rooms, "s-root"), true, "root 会话的行不进选中态（高亮由房间行持有）");
-});
-
-test("RS-2 普通会话（非任何房间 root）+ 当前打开 → 判定 false（会话行正常高亮）", () => {
-  const rooms = [{ id: "r-1", root: { sessionId: "s-root" } }];
-  assert.equal(isRoomRootSession(rooms, "s-other"), false);
-});
-
-test("RS-3 非当前打开 → 恒 false（undefined 或别的会话都不亮）", () => {
-  const rooms = [{ id: "r-1", root: { sessionId: "s-root" } }, { id: "r-2", root: { sessionId: "s-root-2" } }];
-  assert.equal(isRoomRootSession(rooms, undefined), false);
-  assert.equal(isRoomRootSession(rooms, "s-root-2"), true, "第二个房间的 root 互不影响、各自判定");
-  assert.equal(isRoomRootSession(undefined, "s-root"), false, "无房间数据 → 恒 false");
+test("G-10 D1 端到端：根与子用同一个排序键 → 落进同一个桶（这正是拍板的理由）", () => {
+  const rootTime = "2026-12-05T08:00:00";
+  const groups = groupedEntriesOf([
+    sessionEntryOf({ sessionId: "root", time: { lastActivityAt: rootTime, createdAt: "2026-12-01T00:00:00" } }),
+    // 子自己更早（12-01）——不 override 的话它会掉进更早的桶，树就被拆散了
+    sessionEntryOf({ sessionId: "kid", time: { lastActivityAt: "2026-12-01T08:00:00", createdAt: "2026-12-01T00:00:00" } },
+      { lastActivityAt: rootTime }),
+  ], NOW);
+  assert.equal(groups.length, 1, "一棵树只能占一个桶");
+  assert.deepEqual(groups[0].entries.map((item) => item.id), ["root", "kid"]);
 });

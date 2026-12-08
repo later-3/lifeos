@@ -17,7 +17,7 @@
 <!-- design-manifest:auto BEGIN -->
 ## 组件清单（自动生成，pnpm design:list）
 
-共 131 项：
+共 133 项：
 
 - **alphaVar**（const）— `src/design/wash.ts`
 - **AppIcon**（function）— `src/design/icons.tsx`
@@ -120,6 +120,8 @@
 - **saveThemePacks**（function）— `src/design/theme-package.ts`
 - **SCRIM**（const）— `src/design/surface.ts`
 - **Segmented**（function）— `src/design/ui.tsx`
+- **SESSION**（const）— `src/design/layout.ts`
+- **SESSION**（const）— `src/design/layout.ts`
 - **SessionRow**（function）— `src/design/ui.tsx`
 - **Skeleton**（function）— `src/design/ui.tsx`
 - **Spinner**（function）— `src/design/ui.tsx`

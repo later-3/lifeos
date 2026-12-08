@@ -117,6 +117,30 @@ for (const preset of THEMES) {
     .map((el) => ({ id: el.getAttribute("data-shot-zone"), hover: el.querySelector("[data-shot-hover]") !== null })));
   const list = zones.length === 0 ? ZONES_FALLBACK.map((id) => ({ id, hover: false })) : zones;
 
+  /*
+   * 守卫：确认 `data-visual-still` **真的**停掉了动画（Task 0006 · reviewer P1）。
+   *
+   * 为什么需要这条：开关本身很安静——CSS 被删掉、选择器写错、或组件换上内联 `style.animation`，
+   * 截图仍然"看起来正常"，只是**偶发**差 0.07%。那种失效没有任何报错，
+   * 所以这里正面断言一次：挂上属性后，页面里不得有任何元素还带着 animation / transition。
+   * 这是门禁的活性，不是业务断言。
+   */
+  {
+    const stilling = await page.evaluate(() => {
+      document.documentElement.setAttribute("data-visual-still", "");
+      const alive = [...document.querySelectorAll("*")].filter((el) => {
+        const style = getComputedStyle(el);
+        return style.animationName !== "none" || parseFloat(style.transitionDuration) > 0;
+      });
+      document.documentElement.removeAttribute("data-visual-still");
+      return { alive: alive.length, sample: alive.slice(0, 3).map((el) => String(el.className).slice(0, 60)) };
+    });
+    if (stilling.alive > 0) {
+      console.error(`✖ data-visual-still 没停住动画：仍有 ${stilling.alive} 个元素在动 ${JSON.stringify(stilling.sample)}`);
+      process.exit(1);
+    }
+  }
+
   for (const zone of list) {
     /*
      * 先把取景框滚进视口，再取坐标（2026-12-07 · Task 0001）。
@@ -140,6 +164,20 @@ for (const preset of THEMES) {
       await page.mouse.move(0, 0);
       await page.waitForTimeout(120);
     }
+    /*
+     * 确定性开关（Task 0006 · reviewer P1）：`animations: "disabled"` 只保证"无限动画被取消到初始帧"，
+     * 不保证**取帧前的相位**与**字体是否就绪** —— 实测 `session-running/builtin-dark` 首跑差 0.07%
+     * （呼吸环），第二次跑 0，正是这两个不确定性叠加。
+     *
+     * 顺序不能反：先等字体（字体换行会改布局），再挂 `data-visual-still`（index.css 里停掉全部
+     * animation/transition），最后等**两帧**让新样式真正落到绘制上，然后才截图。
+     * 注意这是"让门禁确定"，**不是**放宽容差：差异判定逻辑一行没动。
+     */
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      document.documentElement.setAttribute("data-visual-still", "");
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(undefined))));
+    });
     const file = `${zone.id}-${preset.id}.png`;
     /*
      * 裁剪必须落在**整数像素**上（2026-12-07 · Task 0001 实测）。
