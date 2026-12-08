@@ -50,7 +50,7 @@ POST /api/agents/:id/projects { path }
 
 | 位置 | 显示什么 | 备注 |
 |---|---|---|
-| 头部状态条 task 段 | 有会话：该会话的 Task（`0002 标题`）；无会话：项目默认 Task（`0001 默认`） | 规则在 `frontend/src/header-strip.ts` `headerTaskOf`；有会话但会话没有 Task 时不显示，不拿默认顶替 |
+| 头部状态条 project / feature / task 段 | 有会话：会话自己的项目、feature、Task（`0002 标题`）；无会话：选中项目 + 它的默认 Task（`0001 默认`） | 三段都取 `SessionRow.project` / `SessionRow.task`（Task 0011）；规则在 `frontend/src/header-strip.ts`（`headerTaskOf` / `buildHeaderSegments`）；有会话但会话没有 Task 时不显示，不拿默认顶替 |
 | 添加项目成功后的提示 | `已添加项目 X · 默认 Task 0001 默认` | 绑定即创建的**唯一显式确认** |
 | 对话（唯一切换方式） | 用户说"继续 0002" / "接手那个 Task" → Agent 调 `lifeos_task_enter` 写会话指针，下一轮生效；建 Task（`lifeos_task_create`）本身就进入它 | 没有独立的 UI 切换命令 |
 | Agent 的工具 | `lifeos_task_create` / `lifeos_task_list` | 给 Agent 用，不是人的面板 |

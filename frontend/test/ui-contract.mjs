@@ -1782,10 +1782,18 @@ check("头部显示会话实际模型（与接口 meta 一致）",
   await displayPage.close();
 }
 
-// Task 0002：task 段 =「0001 标题」（无 Task 前缀、无清中标题时只 ID）；thinking 段 = 档位本身（无"思考"二字）。
-// 用 mock 响应证明显示规则，不依赖真实会话恰好有 activeTaskId。
+// Task 0002/0011：task 段 =「0001 标题」（无 Task 前缀），标题来自**会话行自己的 task**；
+// thinking 段 = 档位本身（无"思考"二字）。
+//
+// Task 0011 起不再走 `meta.activeTaskId` + `/tasks` 缓存：行对象（`/groups`）已经带标题。
+// 夹具因此要 mock `/groups`；`/tasks` 故意给一个**不同的诱饵标题**——谁把来源改回
+// meta/清单，断言立刻变红（测试活性）。
 {
   const displayPage = await pageFor({ width: 1600, height: 900 });
+  const displayParams = new URL(page.url()).searchParams;
+  const displaySid = displayParams.get("session") ?? "";
+  const displayPid = displayParams.get("project") ?? "workspace";
+  const displayAgent = displayParams.get("agent") ?? "lifeosagent";
   await displayPage.route(/\/api\/agents\/[^/]+\/config$/, (route) => route.fulfill({
     status: 200, contentType: "application/json",
     body: JSON.stringify({ config: null, effective: { defaultProvider: "test", defaultModel: "display-default" }, source: "catalog" }),
@@ -1804,18 +1812,34 @@ check("头部显示会话实际模型（与接口 meta 一致）",
       },
     }),
   }));
+  if (displaySid !== "") {
+    const now = "2026-10-18T04:00:00.000Z";   // 与 pageFor 冻结时钟同一天，「今天」桶默认展开
+    const row = {
+      sessionId: displaySid, agentId: displayAgent,
+      title: { raw: "任务段夹具会话", display: "任务段夹具会话" },
+      project: { id: displayPid, name: displayPid, isDefault: true },
+      task: { id: "0007", title: "输入框优化", status: "进行中", type: "development", featureId: "f-default" },
+      peer: null,
+      counts: { user: 1, assistant: 1, toolResult: 0, system: 0, total: 2 },
+      time: { createdAt: now, lastActivityAt: now, fileModifiedAt: now },
+      activity: { state: "idle" }, isDefault: false,
+    };
+    await displayPage.route(/\/api\/agents\/[^/]+\/groups$/, (route) => route.fulfill({
+      status: 200, contentType: "application/json",
+      body: JSON.stringify({ items: [{ project: row.project, sessions: [row] }] }),
+    }));
+  }
+  /* 诱饵：Task 0011 之后这个端点**只服务草稿态**；有会话时它不该被读。 */
   await displayPage.route(/\/api\/agents\/[^/]+\/projects\/[^/]+\/tasks$/, (route) => route.fulfill({
     status: 200, contentType: "application/json",
-    body: JSON.stringify({ items: [{ id: "0007", title: "输入框优化", status: "进行中", type: "development", category: "A" }] }),
+    body: JSON.stringify({ items: [{ id: "0007", title: "清单里的诱饵标题", status: "进行中", type: "development", category: "A" }] }),
   }));
   await displayPage.goto(page.url(), { waitUntil: "networkidle" });
   /*
    * **等标题真的解析出来**，不等"头部出现了"。
    *
-   * 2026-11-16（Task 0017 · P5）：头部先显示 `0007`（只有 id），Task 标题要等
-   * `/tasks` 回来才补上（`taskTitles` 缓存）。只等 header-meta 出现会读到那一帧 → 假红
-   * （实测：`... · high · 0007`，缺"输入框优化"）。
-   * 判据等的是断言要判的东西本身（`0007 输入框优化`）。
+   * 2026-11-16（Task 0017 · P5）：改前 Task 标题要等 `/tasks` 回来才补上（`taskTitles` 缓存）。
+   * Task 0011 起标题随行对象一起来，但仍可能在首帧之后；判据等的是断言要判的东西本身。
    */
   await displayPage.waitForFunction(
     () => (document.querySelector('[data-testid="header-meta"]')?.textContent ?? "").includes("0007 输入框优化"),
