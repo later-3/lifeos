@@ -155,6 +155,18 @@ page.on("request", (request) => {
  * 换台机器/换个状态就可能 0 条——那时红的原因会指向错误的地方。
  */
 async function assertCapturerWorks(label) {
+  /*
+   * ① 点击前**累计**已抓到至少一条（reviewer 第 7 轮指定的判据形式）：
+   * 它证明的是“页面加载阶段真的流过 sessions 请求、且我看见了”——最贴近“点击前”这个时间点。
+   * 放在清空之前，所以看的是**页面自己**产生的真实流量，不是我们造的。
+   */
+  check(`${label}：捕获器有效（点击前已抓到至少一条 sessions 请求；0 条 = 测量通道坏了）`,
+    sessionRequests.length >= 1, `captured=${sessionRequests.length}`);
+
+  /*
+   * ② 再主动发一条已知请求（更强的形式，不受“页面碰巧有流量”影响）。
+   * ①和②一起：①管“真的看见了页面的真实流量”，②管“filter 与注册时机确实在工作”。
+   */
   sessionRequests.length = 0;
   await page.evaluate(() => fetch("/api/agents/__capture-canary__/sessions/__capture-canary__").catch(() => undefined));
   await page.waitForTimeout(200);
@@ -297,7 +309,7 @@ if (degraded !== undefined) {
   await page.locator('[data-shot-mask="agent-rows"] [role="button"]').first().click();
   await page.waitForTimeout(1200);
 
-  const openedOwner = sessionRequests.find((u) => u.includes(`/api/agents/${OTHER_AGENT}/sessions/`));
+  const openedOwner = sessionRequests.find((u) => u.includes(`/api/agents/${OTHER_AGENT}/sessions/`) && u.includes(CHILD_ID));
   const openedSelf = sessionRequests.find((u) => u.includes("/api/agents/") && !u.includes(OTHER_AGENT) && u.includes(CHILD_ID));
   check("P1：点助手「接着聊」时，最新一条是跨 Agent 子行 → 请求打向它的属主",
     openedOwner !== undefined, `requests=${JSON.stringify(sessionRequests.slice(0, 4))}`);
