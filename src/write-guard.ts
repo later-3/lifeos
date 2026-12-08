@@ -23,7 +23,12 @@ import { resolveTaskDir } from "./tasks.ts";
 
 const run = promisify(execFile);
 
-export type GuardScope = { agentId: string; projectId: string };
+export type GuardScope = { agentId: string; projectId: string;
+  /**
+   * 当前会话的 feature（Task 0066）：**同号 Task 消歧**必须靠它。
+   * 缺失时 `resolveTaskDir` 遇到同号多条会返回 undefined（不猜）。
+   */
+  featureId?: string };
 
 /**
  * 程序专属目录：**只有程序写**，Agent 一律拒（判据 ③，在「git 看不见就放行」之前）。
@@ -315,10 +320,10 @@ const taskContextCache = new Map<string, { at: number; value: TaskDocContext | u
 
 /** 按 (agentId, projectId, taskId) 解析出 Task 目录与它的文档根；找不到返回 undefined（不猜）。 */
 export async function taskDocContextOf(home: string, scope: GuardScope, taskId: string): Promise<TaskDocContext | undefined> {
-  const key = `${home}\0${scope.agentId}\0${scope.projectId}\0${taskId}`;
+  const key = `${home}\0${scope.agentId}\0${scope.projectId}\0${scope.featureId ?? ""}\0${taskId}`;
   const cached = taskContextCache.get(key);
   if (cached !== undefined && Date.now() - cached.at < TRACKED_TTL_MS) return cached.value;
-  const taskDir = await resolveTaskDir({ agentId: scope.agentId, projectId: scope.projectId }, taskId);
+  const taskDir = await resolveTaskDir({ agentId: scope.agentId, projectId: scope.projectId }, taskId, scope.featureId);
   const value = taskDir === undefined
     ? undefined
     : { taskDir, docRoot: await taskDocRootOf(taskDir, scope, basename(taskDir)) };
@@ -672,12 +677,22 @@ async function getCurrentUserIdSafely(): Promise<string | undefined> {
 export function createLifeOsWriteGuardExtension(input: {
   agentId: string; projectId: string; getTaskId: () => string | undefined;
   /**
+   * 当前会话的 feature（Task 0066）：**同号 Task 消歧**用。
+   * 与 `getTaskId` 一样必须每次现读——会话可以中途切 Task/feature。
+   */
+  getFeatureId?: () => string | undefined;
+  /**
    * 取当前用户 uid（协议 §4.2.1）。由调用方注入，默认走 `profile.existingUserId`。
    * 注入点存在是为了测试能固定 uid，且**纯逻辑不读盘**这条纪律仍然成立。
    */
   getUserId?: () => Promise<string | undefined>;
 }): RawExtension {
-  const scope: GuardScope = { agentId: input.agentId, projectId: input.projectId };
+  const baseScope: GuardScope = { agentId: input.agentId, projectId: input.projectId };
+  /** 每次现读 scope：featureId 与会话指针一样会中途变，不能创建时取一次（Task 0066）。 */
+  const scopeOf = (): GuardScope => {
+    const featureId = input.getFeatureId?.();
+    return featureId === undefined || featureId === "" ? baseScope : { ...baseScope, featureId };
+  };
   return {
     name: "lifeos-write-guard",
     hidden: true,
@@ -693,7 +708,7 @@ export function createLifeOsWriteGuardExtension(input: {
           if (typeof raw !== "string" || raw.trim() === "") return;   // 参数不合法交给工具自己报
           const target = resolveTarget(raw, ctx.cwd, home);
           const userId = await (input.getUserId ?? getCurrentUserIdSafely)();
-          const verdict = await decideWrite({ home, scope, taskId, target, ...(userId !== undefined ? { userId } : {}) });
+          const verdict = await decideWrite({ home, scope: scopeOf(), taskId, target, ...(userId !== undefined ? { userId } : {}) });
           if (!verdict.allow) return { block: true, reason: verdict.reason };
           return;
         }
@@ -702,7 +717,7 @@ export function createLifeOsWriteGuardExtension(input: {
           const command = typed.input?.command;
           if (typeof command !== "string" || command.trim() === "") return;
           const userId = await (input.getUserId ?? getCurrentUserIdSafely)();
-          const verdict = await decideBash({ home, scope, taskId, command, cwd: ctx.cwd, ...(userId !== undefined ? { userId } : {}) });
+          const verdict = await decideBash({ home, scope: scopeOf(), taskId, command, cwd: ctx.cwd, ...(userId !== undefined ? { userId } : {}) });
           if (!verdict.allow) return { block: true, reason: verdict.reason };
         }
       });

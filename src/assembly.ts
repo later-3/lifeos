@@ -215,7 +215,7 @@ export async function buildPromptParts(agentId: string, projectId: string, taskI
   // 当前 Task（协议 §7）：只加载指针指向的这一个
   const ctx = { agentId, projectId };
   // 读侧穿透（协议 §3.7）：Task 文档在工作区里时读工作区那份。
-  const taskDir = taskId !== undefined && taskId !== "" ? await resolveTaskDocDir(ctx, taskId) : undefined;
+  const taskDir = taskId !== undefined && taskId !== "" ? await resolveTaskDocDir(ctx, taskId, featureId) : undefined;
   let typeRules: string | undefined;
   if (taskDir !== undefined) {
     const taskMd = await readText(join(taskDir, "task.md"));
