@@ -46,7 +46,9 @@ if (playwright === undefined) throw new Error("找不到 playwright-core：设�
 const layoutSrc = readFileSync(join(process.cwd(), "frontend/src/design/layout.ts"), "utf8");
 const INDENT = Number(/export const SESSION_TREE_INDENT = (\d+)/.exec(layoutSrc)?.[1]);
 const MAX_LEVELS = Number(/export const SESSION_TREE_MAX_INDENT_LEVELS = (\d+)/.exec(layoutSrc)?.[1]);
-if (!Number.isFinite(INDENT) || !Number.isFinite(MAX_LEVELS)) throw new Error("layout.ts 里读不到缩进常量");
+/** 行首槽宽度（Task 0008）：从实现读，不在测试里写第二份数。 */
+const LEADING = Number(/export const ROW_LEADING_WIDTH = (\d+)/.exec(layoutSrc)?.[1]);
+if (!Number.isFinite(INDENT) || !Number.isFinite(MAX_LEVELS) || !Number.isFinite(LEADING)) throw new Error("layout.ts 里读不到缩进/行首槽常量");
 
 const results = [];
 const check = (name, ok, detail = "") => results.push({ name, ok, detail });
@@ -57,6 +59,9 @@ const browser = await playwright.chromium.launch({
 });
 
 const page = await browser.newPage({ viewport: { width: 1600, height: 900 }, deviceScaleFactor: 1 });
+/** Task 0008：坏存储不应把页面炸掉 —— 收集未捕获异常，坏值用例断言它不增长。 */
+const pageErrors = [];
+page.on("pageerror", (error) => pageErrors.push(String(error)));
 
 /* ───────────────────────── 夹具（一次装齐，别分批注册 route） ─────────────────────────
  *
@@ -176,9 +181,93 @@ async function assertCapturerWorks(label) {
   sessionRequests.length = 0;   // 清掉 canary，不污染后面的断言
 }
 
-await page.goto(`${APP_URL}/`, { waitUntil: "networkidle" });
-await page.waitForSelector('[data-shot-mask="session-rows"] [data-tree-depth]', { timeout: 15000 });
+/*
+ * 默认折叠用例要求**没有展开记忆**。用 sessionStorage 的标记只清一次：
+ * `addInitScript` 每次导航都会跑；若无条件清 `lifeos.treeExpanded`，“刷新后仍展开”的用例会永远红——
+ * 那不是实现错，是夹具把记忆擦掉了（testing 2.26 同族：夹具要跟用例语义走）。
+ */
+await page.addInitScript(() => {
+  try {
+    if (sessionStorage.getItem("tree-test-cleared") === "1") return;
+    localStorage.removeItem("lifeos.treeExpanded");
+    sessionStorage.setItem("tree-test-cleared", "1");
+  } catch { /* 隐私模式 */ }
+});
+
+await page.goto(`${APP_URL}/?session=${ROOT_ID}`, { waitUntil: "networkidle" });
+await page.waitForSelector(`[data-shot-mask="session-rows"] [data-testid="${ROOT_ID}"]`, { timeout: 15000 });
 await page.waitForTimeout(300);
+
+/* ── Task 0008 · 默认折叠与展开（先交态，再量缩进） ── */
+const fixtureRowIds = () => page.evaluate((ids) => [...document.querySelectorAll('[data-shot-mask="session-rows"] [data-tree-depth]')]
+  .map((el) => el.querySelector("[data-testid]")?.getAttribute("data-testid"))
+  .filter((id) => id !== null && id !== undefined && ids.includes(id)),
+[ROOT_ID, CHILD_ID, GRAND_ID, DEGRADED_ID]);
+
+check("F1 默认折叠：首屏只渲染根行（子/孙/降级行都不在 DOM）",
+  JSON.stringify(await fixtureRowIds()) === JSON.stringify([ROOT_ID]),
+  `visible=${JSON.stringify(await fixtureRowIds())}`);
+
+const rootToggle = page.locator(`[data-testid="${ROOT_ID}"] [data-tree-toggle]`);
+check("F4 根行开关显示**整棵子树**条数（3 = 子 + 孙 + 降级，不是直接子 2）",
+  (await rootToggle.count()) === 1 && ((await rootToggle.textContent()) ?? "").trim() === "3",
+  `count=${await rootToggle.count()} text=${((await rootToggle.textContent()) ?? "").trim()}`);
+check("F5 默认折叠时 aria-expanded=false、可访问名带动作与数量",
+  (await rootToggle.getAttribute("aria-expanded")) === "false"
+    && (await rootToggle.getAttribute("aria-label")) === "展开 3 个子会话",
+  `expanded=${await rootToggle.getAttribute("aria-expanded")} label=${await rootToggle.getAttribute("aria-label")}`);
+
+await rootToggle.click();
+await page.waitForSelector(`[data-testid="${CHILD_ID}"]`, { timeout: 5000 });
+await page.waitForTimeout(200);
+check("F2 展开根：直接子与降级行出现；孙仍被自己的父折叠（不带出整棵子树）",
+  JSON.stringify(await fixtureRowIds()) === JSON.stringify([ROOT_ID, CHILD_ID, DEGRADED_ID]),
+  `visible=${JSON.stringify(await fixtureRowIds())}`);
+check("F5 展开后 aria-expanded=true、可访问名切成收起",
+  (await rootToggle.getAttribute("aria-expanded")) === "true"
+    && (await rootToggle.getAttribute("aria-label")) === "收起 3 个子会话",
+  `expanded=${await rootToggle.getAttribute("aria-expanded")} label=${await rootToggle.getAttribute("aria-label")}`);
+
+await page.locator(`[data-testid="${CHILD_ID}"] [data-tree-toggle]`).click();
+await page.waitForSelector(`[data-testid="${GRAND_ID}"]`, { timeout: 5000 });
+await page.waitForTimeout(200);
+check("F2 逐层展开后四行都在（后面的几何/feature/桶计数断言跑在完整树上）",
+  JSON.stringify(await fixtureRowIds()) === JSON.stringify([ROOT_ID, CHILD_ID, GRAND_ID, DEGRADED_ID]),
+  `visible=${JSON.stringify(await fixtureRowIds())}`);
+
+/*
+ * F7（用户 2026-12-08 拍板）：开关在**行首**且只对有子树的 row 渲染；无子树的行有等宽空占位 →
+ * 同 depth 的标题左缘必须相同。CHILD（有孙 = 有开关）与 DEGRADED（叶子）都是 depth 1，拿来对比。
+ * 活性：去掉占位 → 标题左缘不等 → 红。
+ */
+{
+  const geo = await page.evaluate(({ CHILD_ID, DEGRADED_ID }) => {
+    const rowOf = (id) => document.querySelector(`[data-shot-mask="session-rows"] [data-testid="${id}"]`);
+    /* 主区 = 行根 children[1]（children[0] 是行首槽）；两行制的标题 = 主区第一个 span 的第一个 span。
+       不用 [role=button]：降级行不挂 onClick，没有 role。 */
+    const titleOf = (id) => rowOf(id)?.children?.[1]?.firstElementChild?.firstElementChild;
+    const leadingOf = (id) => rowOf(id)?.firstElementChild;
+    const toggleOf = (id) => rowOf(id)?.querySelector("[data-tree-toggle]");
+    const left = (el) => el === null || el === undefined ? -1 : Math.round(el.getBoundingClientRect().left);
+    const width = (el) => el === null || el === undefined ? -1 : Math.round(el.getBoundingClientRect().width);
+    return {
+      childTitleLeft: left(titleOf(CHILD_ID)),
+      degradedTitleLeft: left(titleOf(DEGRADED_ID)),
+      childLeadingWidth: width(leadingOf(CHILD_ID)),
+      degradedLeadingWidth: width(leadingOf(DEGRADED_ID)),
+      degradedToggleCount: rowOf(DEGRADED_ID)?.querySelectorAll("[data-tree-toggle]").length ?? -1,
+      childToggleInsideRoleButton: toggleOf(CHILD_ID)?.closest('[role="button"]') !== null,
+    };
+  }, { CHILD_ID, DEGRADED_ID });
+  check("F7 无子树的行不渲染开关（只保留空占位）",
+    geo.degradedToggleCount === 0, `toggles=${geo.degradedToggleCount}`);
+  check(`F7 同 depth 的标题左缘对齐（有开关的 CHILD vs 叶子的 DEGRADED；行首槽 = ${LEADING}px）`,
+    geo.childTitleLeft > 0 && geo.childTitleLeft === geo.degradedTitleLeft
+      && geo.childLeadingWidth === LEADING && geo.degradedLeadingWidth === LEADING,
+    `titleLeft child=${geo.childTitleLeft} degraded=${geo.degradedTitleLeft}；slot child=${geo.childLeadingWidth} degraded=${geo.degradedLeadingWidth}`);
+  check("F7 开关不是 role=button 的后代（否则 axe nested-interactive）",
+    geo.childToggleInsideRoleButton === false, `inside=${geo.childToggleInsideRoleButton}`);
+}
 
 const measured = await page.evaluate(() => {
   const box = document.querySelector('[data-shot-mask="session-rows"]');
@@ -203,7 +292,7 @@ const measured = await page.evaluate(() => {
   return { rows: rows.length, list: rows };
 });
 
-check("夹具注入成功：列表里至少有 4 行（0 个命中 = 没测）", measured.rows >= 4, `rows=${measured.rows}`);
+check("夹具注入成功：展开后列表里至少有 4 行（0 个命中 = 没测）", measured.rows >= 4, `rows=${measured.rows}`);
 
 const list = measured.list ?? [];
 const byId = new Map(list.map((r) => [r.testid, r]));
@@ -322,6 +411,130 @@ if (degraded !== undefined) {
     openedOwner !== undefined, `requests=${JSON.stringify(sessionRequests.slice(0, 4))}`);
   check("P1（负断言）：不得出现「当前 Agent + 外来会话」的请求（那会 404）",
     openedSelf === undefined, openedSelf === undefined ? "ok" : `错误请求=${openedSelf}`);
+}
+
+/*
+ * ── Task 0008：折叠六族（整棵子树 / 记忆 / 坏值 / 不误触 / 键盘） ──
+ *
+ * 状态起点：P1 清除 localStorage 后 reload 时 URL 指着 CHILD → D7 已把 ROOT 自动展开并落盘。
+ * 所以这里先回到 **`?session=ROOT` + 空记忆**：选中根没有祖先可展开，才能测“默认折叠”。
+ */
+{
+  await page.evaluate(() => { try { localStorage.removeItem("lifeos.treeExpanded"); } catch { /* 隐私模式 */ } });
+  await page.goto(`${APP_URL}/?session=${ROOT_ID}`, { waitUntil: "networkidle" });
+  await page.waitForSelector(`[data-shot-mask="session-rows"] [data-testid="${ROOT_ID}"]`, { timeout: 15000 });
+  await page.waitForTimeout(300);
+
+  const visibleIds = () => page.evaluate(() => [...document.querySelectorAll('[data-shot-mask="session-rows"] [data-tree-depth]')]
+    .map((el) => el.querySelector("[data-testid]")?.getAttribute("data-testid"))
+    .filter((id) => id !== null && id !== undefined && (id.startsWith("tree-fixture") || id.startsWith("tree-degraded"))));
+
+  /* (a) 折叠父行 → 孙一起消失；叔父行不受影响 */
+  await page.locator(`[data-testid="${ROOT_ID}"] [data-tree-toggle]`).click();
+  await page.waitForSelector(`[data-testid="${CHILD_ID}"]`, { timeout: 5000 });
+  await page.locator(`[data-testid="${CHILD_ID}"] [data-tree-toggle]`).click();
+  await page.waitForSelector(`[data-testid="${GRAND_ID}"]`, { timeout: 5000 });
+  await page.locator(`[data-testid="${CHILD_ID}"] [data-tree-toggle]`).click();
+  await page.waitForTimeout(300);
+  const afterChildFold = await visibleIds();
+  check("F2 折叠中层：孙消失，叔父（降级行）仍在",
+    afterChildFold.includes(ROOT_ID) && afterChildFold.includes(CHILD_ID) && afterChildFold.includes(DEGRADED_ID) && !afterChildFold.includes(GRAND_ID),
+    `visible=${JSON.stringify(afterChildFold)}`);
+
+  await page.locator(`[data-testid="${ROOT_ID}"] [data-tree-toggle]`).click();
+  await page.waitForTimeout(300);
+  const afterRootFold = await visibleIds();
+  check("F2 折叠根：整棵子树（子/孙/降级）一并消失，只剩根",
+    JSON.stringify(afterRootFold) === JSON.stringify([ROOT_ID]),
+    `visible=${JSON.stringify(afterRootFold)}`);
+
+  /* (b) 记忆：展开 → 刷新仍展开（localStorage 按 sessionId） */
+  await page.locator(`[data-testid="${ROOT_ID}"] [data-tree-toggle]`).click();
+  await page.waitForSelector(`[data-testid="${CHILD_ID}"]`, { timeout: 5000 });
+  const storedAfterExpand = await page.evaluate(() => localStorage.getItem("lifeos.treeExpanded"));
+  check("F3 展开会按 sessionId 落 localStorage", storedAfterExpand !== null && storedAfterExpand.includes(ROOT_ID), `stored=${storedAfterExpand}`);
+  await page.reload({ waitUntil: "networkidle" });
+  await page.waitForSelector('[data-shot-mask="session-rows"] [data-tree-depth]', { timeout: 15000 });
+  await page.waitForTimeout(400);
+  const afterReload = await visibleIds();
+  check("F3 刷新后展开状态保持（根与子仍可见）",
+    afterReload.includes(ROOT_ID) && afterReload.includes(CHILD_ID), `visible=${JSON.stringify(afterReload)}`);
+  check("F3 刷新后开关的 aria-expanded 与记忆一致（true）",
+    (await page.locator(`[data-testid="${ROOT_ID}"] [data-tree-toggle]`).getAttribute("aria-expanded")) === "true", "");
+
+  /* (c) 坏值：默认折叠、不抛（pageerror 不增长） */
+  const errorsBeforeBad = pageErrors.length;
+  await page.evaluate(() => localStorage.setItem("lifeos.treeExpanded", "{bad json"));
+  await page.reload({ waitUntil: "networkidle" });
+  await page.waitForSelector(`[data-shot-mask="session-rows"] [data-testid="${ROOT_ID}"]`, { timeout: 15000 });
+  await page.waitForTimeout(400);
+  const afterBad = await visibleIds();
+  check("F3 坏 JSON → 回落默认折叠（只有根），页面不报错",
+    JSON.stringify(afterBad) === JSON.stringify([ROOT_ID]) && pageErrors.length === errorsBeforeBad,
+    `visible=${JSON.stringify(afterBad)} pageErrors=${JSON.stringify(pageErrors.slice(errorsBeforeBad))}`);
+
+  /* (d) 不误触：点箭头不打开会话（URL 不变 + 零会话读请求；捕获器先自证） */
+  const urlBefore = page.url();
+  await assertCapturerWorks("F5");
+  await page.locator(`[data-testid="${ROOT_ID}"] [data-tree-toggle]`).click();
+  await page.waitForTimeout(800);
+  check("F5 点箭头不打开会话：URL 不变、零会话读请求",
+    sessionRequests.length === 0 && page.url() === urlBefore,
+    `requests=${JSON.stringify(sessionRequests.slice(0, 3))} urlBefore=${urlBefore} urlAfter=${page.url()}`);
+  check("F5 点击确实切换了折叠（子行出现）",
+    (await visibleIds()).includes(CHILD_ID), `visible=${JSON.stringify(await visibleIds())}`);
+
+  /* (e) 键盘：Space / Enter 都能切换（原生 button 语义，不靠鼠标） */
+  const keyboardToggle = page.locator(`[data-testid="${ROOT_ID}"] [data-tree-toggle]`);
+  await keyboardToggle.focus();
+  await keyboardToggle.press("Space");
+  await page.waitForTimeout(300);
+  const expandedAfterSpace = await keyboardToggle.getAttribute("aria-expanded");
+  await keyboardToggle.press("Enter");
+  await page.waitForTimeout(300);
+  const expandedAfterEnter = await keyboardToggle.getAttribute("aria-expanded");
+  check("F5 键盘：Space 收起、Enter 展开",
+    expandedAfterSpace === "false" && expandedAfterEnter === "true",
+    `afterSpace=${expandedAfterSpace} afterEnter=${expandedAfterEnter}`);
+}
+
+/*
+ * ── Task 0008 · D7：选中会话的祖先自动展开（用户拍板“那就自动展开吧”） ──
+ *
+ * 用 **URL 直达** 造“选中”：这是四条真实入口（URL / 通知 / 接着聊 / 上次记忆）里最确定的一条。
+ * 每次选中前清 `lifeos.treeExpanded`，证明可见性来自自动展开而不是上一步残留。
+ * 活性：去掉自动展开 → F8 第一条红；无条件全展开 → F8 第二条（选中根）红。
+ */
+{
+  const gotoSession = async (id) => {
+    await page.evaluate(() => { try { localStorage.removeItem("lifeos.treeExpanded"); } catch { /* 隐私模式 */ } });
+    await page.goto(`${APP_URL}/?session=${id}`, { waitUntil: "networkidle" });
+    await page.waitForSelector(`[data-shot-mask="session-rows"] [data-testid="${ROOT_ID}"]`, { timeout: 15000 });
+    await page.waitForTimeout(500);
+  };
+  const fixtureVisible = () => page.evaluate(() => [...document.querySelectorAll('[data-shot-mask="session-rows"] [data-tree-depth]')]
+    .map((el) => el.querySelector("[data-testid]")?.getAttribute("data-testid"))
+    .filter((id) => id !== null && id !== undefined && (id.startsWith("tree-fixture") || id.startsWith("tree-degraded"))));
+
+  await gotoSession(CHILD_ID);
+  await page.waitForSelector(`[data-testid="${CHILD_ID}"]`, { timeout: 5000 }).catch(() => {});
+  const autoVisible = await fixtureVisible();
+  const autoExpanded = await page.locator(`[data-testid="${ROOT_ID}"] [data-tree-toggle]`).getAttribute("aria-expanded");
+  const autoStored = await page.evaluate(() => localStorage.getItem("lifeos.treeExpanded"));
+  check("F8 选中子会话（URL 直达）→ 祖先自动展开，该行可见",
+    autoVisible.includes(ROOT_ID) && autoVisible.includes(CHILD_ID),
+    `visible=${JSON.stringify(autoVisible)}`);
+  check("F8 只展开祖先链（孙仍折叠），且落进展开集合（localStorage）",
+    autoExpanded === "true" && !autoVisible.includes(GRAND_ID)
+      && autoStored !== null && autoStored.includes(ROOT_ID),
+    `rootExpanded=${autoExpanded} visible=${JSON.stringify(autoVisible)} stored=${autoStored}`);
+
+  await gotoSession(ROOT_ID);
+  const rootOnlyVisible = await fixtureVisible();
+  const rootOnlyExpanded = await page.locator(`[data-testid="${ROOT_ID}"] [data-tree-toggle]`).getAttribute("aria-expanded");
+  check("F8 选中根会话 → 不多展开任何别的分支（无条件全展开 → 红）",
+    JSON.stringify(rootOnlyVisible) === JSON.stringify([ROOT_ID]) && rootOnlyExpanded === "false",
+    `visible=${JSON.stringify(rootOnlyVisible)} expanded=${rootOnlyExpanded}`);
 }
 
 /*

@@ -68,7 +68,8 @@ import {
   DateBucketHeader,
 } from "./views/groups-panel";
 import { groupedEntriesOf, sessionEntryOf } from "./api/session-grouping";
-import { treeOf, blocksOf } from "./api/session-tree";
+import { treeOf, blocksOf, subtreeCountsOf, visibleRowsOf, ancestorsOf, withAncestorsExpanded } from "./api/session-tree";
+import { readExpandedIds, writeExpandedIds } from "./api/session-tree-fold";
 import { anomalyLogEntriesOf } from "./api/session-tree-log";
 import { rowMeParticipantOf } from "./api/session-row-participants";
 import { runningAgentsOf } from "./api/run-facts";
@@ -101,6 +102,7 @@ import { NavRail } from "./design/rail";
 import { DragHandle, ResizeColumn } from "./design/resize-column";
 import { ConfirmDialog } from "./design/overlay";
 import { ComposerButton, EmptyState, IconButton, Label, Row, SessionRow, Skeleton, ClickableRow } from "./design/ui";
+import { SessionTreeToggle } from "./views/session-tree-toggle";
 import { buildHeaderSegments, findSessionRow, headerTaskOf, headerTitleOf, joinHeaderSegments, taskTitleKey } from "./api/header-strip";
 import { mergeTaskTitles, shouldRequest } from "./api/task-title-cache";
 import { writeDraft } from "./api/composer-draft";
@@ -775,6 +777,35 @@ export default function App() {
    * 不持久化：桶键随日期迁移（今天建的明天变"昨天"），昨天的折叠状态对今天的桶无意义。
    */
   const [collapsedDateBuckets, setCollapsedDateBuckets] = useState<Record<string, boolean>>({});
+  /**
+   * 会话树的展开记忆（Task 0008 · D2）：默认全折叠，存的是「用户展开过哪些会话」。
+   * 状态是渲染的事实源；localStorage 只负责"下次打开还记得"（`api/session-tree-fold.ts`，
+   * 坏值 → 空集 = 全部折叠，不抛）。
+   */
+  const [expandedTrees, setExpandedTrees] = useState<ReadonlySet<string>>(() => readExpandedIds());
+  useEffect(() => { writeExpandedIds(expandedTrees); }, [expandedTrees]);
+  /**
+   * 选中会话的**祖先链**（Task 0008 · D7 自动展开的依赖键）。
+   *
+   * 为什么不把 `groups` 直接放进 effect deps：列表每次刷新/流式 `row` 补丁都会换数组，
+   * 那会把用户**手动折起来**的祖先在下一秒又弹开（用户拍板：手动折叠在重新选中前应保留）。
+   * 祖先链变化（会话加载后祖先才出现 / 选中了另一条分支）才需要重算。
+   */
+  const selectedAncestorKey = ancestorsOf(groups.flatMap((group) => group.sessions), sessionId).join(">");
+  useEffect(() => {
+    if (sessionId === undefined) return;
+    setExpandedTrees((previous) => withAncestorsExpanded(previous, groups.flatMap((group) => group.sessions), sessionId));
+    // 依赖刻意不含 groups（见上方注释）；sessionId 或祖先链变了才重算
+  }, [sessionId, selectedAncestorKey]);
+  /** 展开/收起一棵子树（Task 0008）：只改视图状态，不碰会话数据（tree/blocks/分桶都不变）。 */
+  const toggleTree = (treeSessionId: string) => {
+    setExpandedTrees((previous) => {
+      const next = new Set(previous);
+      if (next.has(treeSessionId)) next.delete(treeSessionId);
+      else next.add(treeSessionId);
+      return next;
+    });
+  };
   /** 新建房间模态（Task 0001 · D5）：锚定在当前选中的 agent × project。 */
   /** 服务端给的跨 Agent 聚合（P8-3）；未收到快照前为空，此时只靠当前 Agent 的行。 */
   /** 每会话"上次是否在跑"（只在翻转时改聚合数字，避免节流重复补丁导致重复加）。 */
@@ -4959,6 +4990,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 );
                 /** 根 id → 整块（分桶后按 entry.id 取回它的子树）。 */
                 const blockByRoot = new Map(blocks.map((block) => [block.root.row.sessionId, block] as const));
+                /*
+                 * 折叠（Task 0008 · D3/D4）：只影响**渲染**，tree / blocks / 分桶一律不变。
+                 * - 条数 = 整棵子树（不是直接子），与展开后真正出现的行数一致；
+                 * - `visibleTreeIds` = 折叠后应该画出来的行；块结构仍按全部行分桶
+                 *   （日期桶计数不随折叠变：它数的是“这个桶有多少会话”这份数据）。
+                 */
+                const subtreeCounts = subtreeCountsOf(tree.rows);
+                const visibleTreeIds = new Set(visibleRowsOf(tree.rows, (id) => expandedTrees.has(id)).map((item) => item.row.sessionId));
                 const dateKey = (bucket: string) => `${group.project.id}:${bucket}`;
                 // 拍板 D2：「今天」默认展开，其余默认折叠（不持久化：桶键随日期迁移，旧键无意义）
                 /* 折叠状态：存「是否展开」（true=展开）。默认（拍板 D2）：今天展开、其余折叠。
@@ -5010,6 +5049,17 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                               return [block.root, ...block.descendants].map((treeRow) => {
                               const item = sessionById.get(treeRow.row.sessionId);
                               if (item === undefined) return null;
+                              // 折叠掉的子树：不渲染（数据仍在 tree/blocks 里 —— 根永远在可见集合里）
+                              if (!visibleTreeIds.has(item.sessionId)) return null;
+                              const treeDescendantCount = subtreeCounts.get(item.sessionId) ?? 0;
+                              /*
+                               * 行首槽：有子树的通行开关，叶子行传**等宽空占位**（Task 0008 · 用户拍板）。
+                               * 占位不能省：否则叶子行标题会左移，一屏里标题忽左忽右。
+                               */
+                              const treeLeading = treeDescendantCount > 0
+                                ? <SessionTreeToggle expanded={expandedTrees.has(item.sessionId)} count={treeDescendantCount}
+                                    onToggle={() => toggleTree(item.sessionId)} />
+                                : <span aria-hidden="true" />;
                           /*
                            * 降级行（Task 0006 · reviewer P1）：边在、子会话取不到（文件被删 / Agent 已归档）。
                            *
@@ -5025,6 +5075,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                                 style={{ paddingLeft: Math.min(treeRow.depth, SESSION_TREE_MAX_INDENT_LEVELS) * SESSION_TREE_INDENT }}>
                                 <Row variant="two-line" testId={item.sessionId}
                                   title="取不到的子会话" titleFallback
+                                  leading={treeLeading}
                                   meta={<span className="text-danger" title={unreachable}>{unreachable}</span>} />
                               </div>
                             );
@@ -5057,6 +5108,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                               style={indent > 0 ? { paddingLeft: indent } : undefined}>
                             <SessionRow testId={item.sessionId}
                               selected={item.sessionId === sessionId}
+                              leading={treeLeading}
                               title={titleOf(item)} titleFallback={isIdFallback(item)}
                               onSelect={() => { const owner = agentFor(rowAgentIdOf(item)); if (owner !== undefined) void openSession(owner, item.sessionId); }}
                               onHistory={() => openHistory(item.sessionId, titleOf(item), rowAgentIdOf(item))}

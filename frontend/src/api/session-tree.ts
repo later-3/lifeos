@@ -68,7 +68,13 @@ export type TreeRow<T extends TreeInput = SessionRow> = {
   row: T;
   /** 0 = 顶层（根），每层 +1。 */
   depth: number;
-  /** 直接子节的 sessionId（按入参顺序）。本版默认全展开，字段留给"折叠"。 */
+  /**
+   * 直接子节的 sessionId（按入参顺序）。
+   *
+   * **只描述数据**：折叠不在这里做（`childIds` 不随折叠变），可见行由 `visibleRowsOf()` 从 DFS 序算出。
+   * 另：环被断开的边会让它指向一个不在本行子树里的节点（见 `treeOf` 的环处理），
+   * 所以**数条数不要沿它递归**（`subtreeCountsOf()` 按 depth 结构数）。
+   */
   childIds: string[];
   /** 所属根的 sessionId（顶层自己就是根）。环/孤儿兜底时指向自己。 */
   rootId: string;
@@ -223,6 +229,121 @@ export function blocksOf<T extends TreeInput>(rows: readonly TreeRow<T>[]): Arra
     current.descendants.push(item);
   }
   return blocks;
+}
+
+/**
+ * 每一行的**整棵子树条数**（不含自己）。折叠时父行显示的就是它（Task 0008 · D4）。
+ *
+ * 为什么按输出顺序 + `depth` 数，而不是沿 `childIds` 递归：
+ * `treeOf` 遇到环会**断开一条边**，被断开的节点仍可能出现在某个 `childIds` 里
+ * （A↔B 时 B 的子含 A，而 A 已作为根输出）。沿着 `childIds` 递归会把「已经不属于这棵子树的行」
+ * 算进来，数字与展开后**真正出现的行数**对不上。按 DFS 序数，数的就是渲染结构：
+ * 每一行被它当前所有在途祖先各数一次（在途祖先 = 栈里 depth 递减的那条链）。
+ *
+ * 复杂度 O(n × 深度)；真实数据最大深度 1（Task 0006 · 01-background §2.3），无需更复杂的离线算法。
+ * 叶子行也有条目（0），调用方不需要 `?? 0` 之外的分支。
+ */
+export function subtreeCountsOf<T extends TreeInput>(rows: readonly TreeRow<T>[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  /** 当前行的所有在途祖先（depth 严格递减）。 */
+  const stack: Array<{ sessionId: string; depth: number }> = [];
+  for (const item of rows) {
+    // 兄弟 / 回到上层：栈里 depth ≥ 当前行的都不再是它的祖先（那些祖先的子树已经结束）
+    for (;;) {
+      const top = stack[stack.length - 1];
+      if (top === undefined || top.depth < item.depth) break;
+      stack.pop();
+    }
+    for (const ancestor of stack) counts.set(ancestor.sessionId, (counts.get(ancestor.sessionId) ?? 0) + 1);
+    const id = item.row.sessionId;
+    if (!counts.has(id)) counts.set(id, 0);
+    stack.push({ sessionId: id, depth: item.depth });
+  }
+  return counts;
+}
+
+/**
+ * 折叠后的可见行（Task 0008 · D3：**只影响展示**）。
+ *
+ * 契约：
+ * - `isExpanded(id)` 为假、且该行有整棵子树（`subtreeCountsOf > 0`）→ 跳过它后面连续 `depth > 该行.depth` 的行
+ *   （折叠父行 → 孙一起隐藏，D4）；
+ * - 叶子行**永远可见**（没有可折叠的东西，`isExpanded` 对它无意义）；
+ * - 输出是输入的**子序列**：顺序不变、未隐藏的行是同一个对象引用（React key/缓存友好）；
+ * - 纯函数：不读时钟、不读存储、不改入参。
+ *
+ * 折叠范围用「depth 回到 ≤ 折叠行的层级」判定，而不是数「下一个同深度的行」——
+ * 后者在孤儿/不可达兜底（depth 0 重挂）之后就不再等价（`treeOf` 的输出允许这种形态）。
+ */
+export function visibleRowsOf<T extends TreeInput>(rows: readonly TreeRow<T>[], isExpanded: (sessionId: string) => boolean): TreeRow<T>[] {
+  const counts = subtreeCountsOf(rows);
+  const out: TreeRow<T>[] = [];
+  /** 正在隐藏的折叠行的 depth；`undefined` = 不隐藏。 */
+  let hiddenDepth: number | undefined;
+  for (const item of rows) {
+    if (hiddenDepth !== undefined) {
+      if (item.depth > hiddenDepth) continue;
+      hiddenDepth = undefined;
+    }
+    out.push(item);
+    const hasDescendants = (counts.get(item.row.sessionId) ?? 0) > 0;
+    if (hasDescendants && !isExpanded(item.row.sessionId)) hiddenDepth = item.depth;
+  }
+  return out;
+}
+
+/**
+ * 选中会话的**祖先链**（从近到远：父、祖父…；**不含自己**），Task 0008 · D7。
+ *
+ * 环/孤儿安全：父不在列表（孤儿）或成环时**停下**，不抛、不无限循环。
+ * 空 id / 不在列表 → 空数组（“没有可展开的祖先”，不是错误）。
+ */
+export function ancestorsOf<T extends TreeInput>(rows: readonly T[], sessionId: string | undefined): string[] {
+  if (sessionId === undefined || sessionId === "") return [];
+  const byId = new Map(rows.map((row) => [row.sessionId, row] as const));
+  const ancestors: string[] = [];
+  const seen = new Set<string>([sessionId]);
+  let current = byId.get(sessionId);
+  for (;;) {
+    const parent = current === undefined ? undefined : parentOf(current);
+    if (parent === undefined || seen.has(parent)) break;
+    const parentRow = byId.get(parent);
+    if (parentRow === undefined) break; // 孤儿：父不在当前列表，没有可展开的祖先
+    ancestors.push(parent);
+    seen.add(parent);
+    current = parentRow;
+  }
+  return ancestors;
+}
+
+/**
+ * 把**选中会话的祖先链**并入展开集合（Task 0008 · D7：用户拍板“选中是更强的意图”）。
+ *
+ * 契约：
+ * - 只加祖先，**不加选中会话自己**（它的子树该不该展开是它自己的开关管）；
+ * - 不修改入参；无新增时**返回同一引用**（React 的 effect 不会因此抖动/重复写存储）；
+ * - 选中会话不在列表（尚未加载/不属于当前 Agent）→ 原样返回；
+ * - 环/孤儿由 `ancestorsOf` 兜底，不抛。
+ *
+ * 为什么把它并进集合而不是每次渲染临时合并：临时合并会让“选中一行后手动折叠它的祖先”永远无效
+ * （祖先被选中永远展开，开关看起来坏了）；并进集合后，手动折叠仍然生效，
+ * 只有在**重新选中该分支下的会话**时才会再次展开（`App` 的 effect 依赖 sessionId 与祖先链键）。
+ */
+export function withAncestorsExpanded<T extends TreeInput>(
+  expanded: ReadonlySet<string>,
+  rows: readonly T[],
+  selectedId: string | undefined,
+): ReadonlySet<string> {
+  const ancestors = ancestorsOf(rows, selectedId);
+  if (ancestors.length === 0) return expanded;
+  const next = new Set(expanded);
+  let changed = false;
+  for (const id of ancestors) {
+    if (next.has(id)) continue;
+    next.add(id);
+    changed = true;
+  }
+  return changed ? next : expanded;
 }
 
 function parentOf(row: TreeInput): string | undefined {

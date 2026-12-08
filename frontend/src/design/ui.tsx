@@ -1,5 +1,6 @@
 import { useRef } from "react";
 import { AppIcon } from "./icons";
+import { ROW_LEADING_WIDTH } from "./layout";
 import type { ButtonHTMLAttributes, ReactNode } from "react";
 
 /**
@@ -104,13 +105,20 @@ export function ClickableRow({ className = "", children, shape = "control", ...r
  * 命中性上它与 Button 同级（都是真 <button> + disabled/focus 语义）。
  */
 export function MicroButton({ tone = "quiet", className = "", children, ...rest }: {
-  tone?: "quiet" | "accent" | "danger";
+  /**
+   * `nav`（Task 0008）：导航列里的密集控件（会话树的折叠开关）。
+   * 导航列底是 `nav-bg`，`text-ink-500` 在它上面只有 4.48:1（差 0.02 不达 AA），
+   * 所以这一档用 `nav-muted`（5.27:1）——与 `Label tone="nav"` / `Row` 的副行同一条依据。
+   */
+  tone?: "quiet" | "accent" | "danger" | "nav";
 } & ButtonHTMLAttributes<HTMLButtonElement>) {
   const look = tone === "accent"
     ? "bg-surface text-accent ring-1 ring-line hover:bg-hover"
     : tone === "danger"
       ? "text-ink-500 hover:bg-hover hover:text-danger"
-      : "text-ink-500 hover:bg-hover hover:text-ink-900";
+      : tone === "nav"
+        ? "text-nav-muted hover:bg-hover hover:text-ink-900"
+        : "text-ink-500 hover:bg-hover hover:text-ink-900";
   return (
     <button type="button" {...rest}
       className={`shrink-0 rounded-inner px-1.5 py-0.5 text-micro transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${look} ${className}`}>
@@ -204,7 +212,7 @@ export const controlClass =
  * 底色来自 `colorFillSecondary` / `colorFillTertiary`）。
  * 不用阴影（D18），也不加第二通道（左色条）—— 选中的底色差已经比旧实现强 2.9 倍。
  */
-export function Row({ selected = false, className = "", children, onClick, testId, actions, status, actionsAlwaysVisible = false, variant = "single", title, titleFallback = false, participants, meta, renaming = false, renameValue = "", onRenameChange, onRenameCommit, onRenameCancel }: {
+export function Row({ selected = false, className = "", children, onClick, testId, actions, status, leading, actionsAlwaysVisible = false, variant = "single", title, titleFallback = false, participants, meta, renaming = false, renameValue = "", onRenameChange, onRenameCommit, onRenameCancel }: {
   selected?: boolean; className?: string; children?: ReactNode; onClick?: () => void; testId?: string;
   /**
    * 行内动作（hover 出现的图标按钮）。
@@ -225,6 +233,20 @@ export function Row({ selected = false, className = "", children, onClick, testI
    * 与 actions 叠在同一格：hover 时淡出给动作区让位，不与动作争位。
    */
   status?: ReactNode;
+  /**
+   * 行首槽（Task 0008 · 用户拍板：折叠开关放在**行首**）。
+   *
+   * 与 `actions` / `status` 是同一层级的**槽**，不是行内容：
+   * - 它渲染在主点击区**之前**、与主点击区是**兄弟**（主区是 `role="button"`，
+   *   开关塞进 `children` 里就是 axe `nested-interactive`，2026-11-09 审计报过 34 处）；
+   * - 槽宽固定为 `ROW_LEADING_WIDTH`（`design/layout.ts`）：开关只对有子树的行渲染，
+   *   叶子行传一个空占位（`<span aria-hidden />`），**所有标题左缘才对得齐**；
+   * - 不用 `aside` / `status` / `actions` 兼职：`status` 在行 hover 时淡出（要点的东西会消失）、
+   *   `actions` 是 hover 才出现的覆盖层且已被图标钮占满。
+   *
+   * 不传时（助手行/手机抽屉/设置导航等既有调用点）DOM 与旧版完全一致。
+   */
+  leading?: ReactNode;
   /**
   /**
    * 动作区**常显**（不靠 hover / focus 触发）。
@@ -290,6 +312,10 @@ export function Row({ selected = false, className = "", children, onClick, testI
       } ${
         selected ? "bg-wash-selected font-medium text-ink-900" : "text-ink-700 hover:bg-wash-hover"
       } ${className}`}>
+      {/* 行首槽：固定宽度，开关与空占位共用（否则叶子行标题会左移） */}
+      {leading !== undefined && (
+        <span className="flex h-full shrink-0 items-center justify-center" style={{ width: ROW_LEADING_WIDTH }}>{leading}</span>
+      )}
       <div
         {...(interactive
           ? {
@@ -521,7 +547,7 @@ export function Segmented<T extends string>({ value, options, onChange }: {
  * 因为它属于元信息，且左边 Agent 列已经表达了"和谁"。
  * 第二行：`[参与者小头像] 对端 · Task · 状态`（"和谁、属于什么、现在怎样"）。
  */
-export function SessionRow({ selected, title, titleFallback, participants, meta, status, onSelect, onRename, onHistory, onDelete, renameValue, renaming, onRenameChange, onRenameCommit, onRenameCancel, testId }: {
+export function SessionRow({ selected, title, titleFallback, participants, meta, status, leading, onSelect, onRename, onHistory, onDelete, renameValue, renaming, onRenameChange, onRenameCommit, onRenameCancel, testId }: {
   selected: boolean;
   title: string;
   titleFallback: boolean;
@@ -529,6 +555,8 @@ export function SessionRow({ selected, title, titleFallback, participants, meta,
   participants: ReactNode;
   meta: ReactNode;
   status: ReactNode;
+  /** 行首槽（Task 0008：会话树折叠开关或等宽空占位）。见 `Row` 的 `leading`。 */
+  leading?: ReactNode;
   onSelect: () => void;
   onRename: () => void;
   onHistory: () => void;
@@ -560,6 +588,7 @@ export function SessionRow({ selected, title, titleFallback, participants, meta,
       participants={participants}
       meta={meta}
       status={status}
+      leading={leading}
       renaming={renaming}
       renameValue={renameValue}
       onRenameChange={onRenameChange}
