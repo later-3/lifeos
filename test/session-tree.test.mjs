@@ -10,7 +10,7 @@
 // 全部纯函数、不依赖时钟/网络/真实数据（testing 2.25 的精神）。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { treeOf, rootIdOf, blocksOf, subtreeCountsOf, visibleRowsOf } from "../frontend/src/api/session-tree.ts";
+import { treeOf, rootIdOf, blocksOf, subtreeCountsOf, visibleRowsOf, ancestorsOf, withAncestorsExpanded } from "../frontend/src/api/session-tree.ts";
 import { expandedIdsOf } from "../frontend/src/api/session-tree-fold.ts";
 
 /** 最小行：只给树要的两个字段（真实调用传的是完整 SessionRow，结构化子类型）。 */
@@ -376,4 +376,53 @@ test("F13 expandedIdsOf：只保留非空字符串项；重复去重；坏项不
   assert.deepEqual(expandedIdsOf('[\"a\",\"b\"]'), new Set(["a", "b"]));
   assert.deepEqual(expandedIdsOf('[1,\"a\",\"\",null,{\"x\":1}]'), new Set(["a"]));
   assert.deepEqual(expandedIdsOf('[\"a\",\"a\"]'), new Set(["a"]));
+});
+
+// ── 选中会话的祖先自动展开（Task 0008 · D7） ──
+//
+// 活性（实测见 `log.md`）：
+// - A-L1 `withAncestorsExpanded` 改成原样返回（去掉自动展开）→ A4 红；
+// - A-L2 `withAncestorsExpanded` 改成「展开全部行」（无条件全展开）→ A5 红。
+
+const chainInput = () => [row("A"), row("B", "A"), row("C", "B")];
+const siblingsInput = () => [row("A"), row("B", "A"), row("D", "B"), row("C", "A")];
+
+test("A1 ancestorsOf：3 层链 A→B→C，选中 C → [B, A]（由近到远，不含自己）", () => {
+  const rows = chainInput();
+  assert.deepEqual(ancestorsOf(rows, "C"), ["B", "A"]);
+  assert.deepEqual(ancestorsOf(rows, "B"), ["A"]);
+});
+
+test("A2 ancestorsOf：选中根 / 不在列表 / 空 id → 空数组（没有可展开的祖先，不是错误）", () => {
+  const rows = chainInput();
+  assert.deepEqual(ancestorsOf(rows, "A"), []);
+  assert.deepEqual(ancestorsOf(rows, "nope"), []);
+  assert.deepEqual(ancestorsOf(rows, ""), []);
+  assert.deepEqual(ancestorsOf(rows, undefined), []);
+});
+
+test("A3 ancestorsOf：环与孤儿都停下，不无限循环", () => {
+  const cyclic = [row("A", "B"), row("B", "A")];
+  assert.deepEqual(ancestorsOf(cyclic, "A"), ["B"], "环：到重复节点就停（A→B→A）");
+  const orphan = [row("C", "X")];
+  assert.deepEqual(ancestorsOf(orphan, "C"), [], "父不在列表 → 没有可展开的祖先");
+});
+
+test("A4 withAncestorsExpanded：并入祖先链（不含自己）、不改入参、无变化时返回同一引用", () => {
+  const rows = chainInput();
+  const empty = new Set();
+  const next = withAncestorsExpanded(empty, rows, "C");
+  assert.deepEqual(next, new Set(["B", "A"]));
+  assert.deepEqual(empty, new Set(), "不得修改入参");
+  assert.equal(withAncestorsExpanded(next, rows, "C"), next, "已经包含全部祖先 → 返回同一引用（effect 不抖动）");
+  assert.equal(next.has("C"), false, "选中会话自己不需要被标成展开");
+});
+
+test("A5 withAncestorsExpanded：选中根 / 未知会话 → 原样返回，不多展开任何分支；已展开的保留", () => {
+  const rows = siblingsInput();
+  const before = new Set(["B"]);
+  assert.equal(withAncestorsExpanded(before, rows, "A"), before, "选中根：没有祖先可加");
+  assert.equal(withAncestorsExpanded(before, rows, "nope"), before, "未知会话：不动集合");
+  const expanded = withAncestorsExpanded(before, rows, "D");
+  assert.deepEqual(expanded, new Set(["B", "A"]), "选中 D：加 B + A，原有 B 保留");
 });

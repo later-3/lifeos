@@ -68,7 +68,7 @@ import {
   DateBucketHeader,
 } from "./views/groups-panel";
 import { groupedEntriesOf, sessionEntryOf } from "./api/session-grouping";
-import { treeOf, blocksOf, subtreeCountsOf, visibleRowsOf } from "./api/session-tree";
+import { treeOf, blocksOf, subtreeCountsOf, visibleRowsOf, ancestorsOf, withAncestorsExpanded } from "./api/session-tree";
 import { readExpandedIds, writeExpandedIds } from "./api/session-tree-fold";
 import { anomalyLogEntriesOf } from "./api/session-tree-log";
 import { rowMeParticipantOf } from "./api/session-row-participants";
@@ -784,6 +784,19 @@ export default function App() {
    */
   const [expandedTrees, setExpandedTrees] = useState<ReadonlySet<string>>(() => readExpandedIds());
   useEffect(() => { writeExpandedIds(expandedTrees); }, [expandedTrees]);
+  /**
+   * 选中会话的**祖先链**（Task 0008 · D7 自动展开的依赖键）。
+   *
+   * 为什么不把 `groups` 直接放进 effect deps：列表每次刷新/流式 `row` 补丁都会换数组，
+   * 那会把用户**手动折起来**的祖先在下一秒又弹开（用户拍板：手动折叠在重新选中前应保留）。
+   * 祖先链变化（会话加载后祖先才出现 / 选中了另一条分支）才需要重算。
+   */
+  const selectedAncestorKey = ancestorsOf(groups.flatMap((group) => group.sessions), sessionId).join(">");
+  useEffect(() => {
+    if (sessionId === undefined) return;
+    setExpandedTrees((previous) => withAncestorsExpanded(previous, groups.flatMap((group) => group.sessions), sessionId));
+    // 依赖刻意不含 groups（见上方注释）；sessionId 或祖先链变了才重算
+  }, [sessionId, selectedAncestorKey]);
   /** 展开/收起一棵子树（Task 0008）：只改视图状态，不碰会话数据（tree/blocks/分桶都不变）。 */
   const toggleTree = (treeSessionId: string) => {
     setExpandedTrees((previous) => {
@@ -5039,10 +5052,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                               // 折叠掉的子树：不渲染（数据仍在 tree/blocks 里 —— 根永远在可见集合里）
                               if (!visibleTreeIds.has(item.sessionId)) return null;
                               const treeDescendantCount = subtreeCounts.get(item.sessionId) ?? 0;
-                              const treeToggle = treeDescendantCount > 0
+                              /*
+                               * 行首槽：有子树的通行开关，叶子行传**等宽空占位**（Task 0008 · 用户拍板）。
+                               * 占位不能省：否则叶子行标题会左移，一屏里标题忽左忽右。
+                               */
+                              const treeLeading = treeDescendantCount > 0
                                 ? <SessionTreeToggle expanded={expandedTrees.has(item.sessionId)} count={treeDescendantCount}
                                     onToggle={() => toggleTree(item.sessionId)} />
-                                : undefined;
+                                : <span aria-hidden="true" />;
                           /*
                            * 降级行（Task 0006 · reviewer P1）：边在、子会话取不到（文件被删 / Agent 已归档）。
                            *
@@ -5058,7 +5075,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                                 style={{ paddingLeft: Math.min(treeRow.depth, SESSION_TREE_MAX_INDENT_LEVELS) * SESSION_TREE_INDENT }}>
                                 <Row variant="two-line" testId={item.sessionId}
                                   title="取不到的子会话" titleFallback
-                                  aside={treeToggle}
+                                  leading={treeLeading}
                                   meta={<span className="text-danger" title={unreachable}>{unreachable}</span>} />
                               </div>
                             );
@@ -5091,7 +5108,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                               style={indent > 0 ? { paddingLeft: indent } : undefined}>
                             <SessionRow testId={item.sessionId}
                               selected={item.sessionId === sessionId}
-                              aside={treeToggle}
+                              leading={treeLeading}
                               title={titleOf(item)} titleFallback={isIdFallback(item)}
                               onSelect={() => { const owner = agentFor(rowAgentIdOf(item)); if (owner !== undefined) void openSession(owner, item.sessionId); }}
                               onHistory={() => openHistory(item.sessionId, titleOf(item), rowAgentIdOf(item))}

@@ -292,6 +292,60 @@ export function visibleRowsOf<T extends TreeInput>(rows: readonly TreeRow<T>[], 
   return out;
 }
 
+/**
+ * 选中会话的**祖先链**（从近到远：父、祖父…；**不含自己**），Task 0008 · D7。
+ *
+ * 环/孤儿安全：父不在列表（孤儿）或成环时**停下**，不抛、不无限循环。
+ * 空 id / 不在列表 → 空数组（“没有可展开的祖先”，不是错误）。
+ */
+export function ancestorsOf<T extends TreeInput>(rows: readonly T[], sessionId: string | undefined): string[] {
+  if (sessionId === undefined || sessionId === "") return [];
+  const byId = new Map(rows.map((row) => [row.sessionId, row] as const));
+  const ancestors: string[] = [];
+  const seen = new Set<string>([sessionId]);
+  let current = byId.get(sessionId);
+  for (;;) {
+    const parent = current === undefined ? undefined : parentOf(current);
+    if (parent === undefined || seen.has(parent)) break;
+    const parentRow = byId.get(parent);
+    if (parentRow === undefined) break; // 孤儿：父不在当前列表，没有可展开的祖先
+    ancestors.push(parent);
+    seen.add(parent);
+    current = parentRow;
+  }
+  return ancestors;
+}
+
+/**
+ * 把**选中会话的祖先链**并入展开集合（Task 0008 · D7：用户拍板“选中是更强的意图”）。
+ *
+ * 契约：
+ * - 只加祖先，**不加选中会话自己**（它的子树该不该展开是它自己的开关管）；
+ * - 不修改入参；无新增时**返回同一引用**（React 的 effect 不会因此抖动/重复写存储）；
+ * - 选中会话不在列表（尚未加载/不属于当前 Agent）→ 原样返回；
+ * - 环/孤儿由 `ancestorsOf` 兜底，不抛。
+ *
+ * 为什么把它并进集合而不是每次渲染临时合并：临时合并会让“选中一行后手动折叠它的祖先”永远无效
+ * （祖先被选中永远展开，开关看起来坏了）；并进集合后，手动折叠仍然生效，
+ * 只有在**重新选中该分支下的会话**时才会再次展开（`App` 的 effect 依赖 sessionId 与祖先链键）。
+ */
+export function withAncestorsExpanded<T extends TreeInput>(
+  expanded: ReadonlySet<string>,
+  rows: readonly T[],
+  selectedId: string | undefined,
+): ReadonlySet<string> {
+  const ancestors = ancestorsOf(rows, selectedId);
+  if (ancestors.length === 0) return expanded;
+  const next = new Set(expanded);
+  let changed = false;
+  for (const id of ancestors) {
+    if (next.has(id)) continue;
+    next.add(id);
+    changed = true;
+  }
+  return changed ? next : expanded;
+}
+
 function parentOf(row: TreeInput): string | undefined {
   const parent = row.parentSessionId;
   if (parent === undefined || parent === null || parent === "") return undefined;

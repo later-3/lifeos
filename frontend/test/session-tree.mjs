@@ -46,7 +46,9 @@ if (playwright === undefined) throw new Error("找不到 playwright-core：设�
 const layoutSrc = readFileSync(join(process.cwd(), "frontend/src/design/layout.ts"), "utf8");
 const INDENT = Number(/export const SESSION_TREE_INDENT = (\d+)/.exec(layoutSrc)?.[1]);
 const MAX_LEVELS = Number(/export const SESSION_TREE_MAX_INDENT_LEVELS = (\d+)/.exec(layoutSrc)?.[1]);
-if (!Number.isFinite(INDENT) || !Number.isFinite(MAX_LEVELS)) throw new Error("layout.ts 里读不到缩进常量");
+/** 行首槽宽度（Task 0008）：从实现读，不在测试里写第二份数。 */
+const LEADING = Number(/export const ROW_LEADING_WIDTH = (\d+)/.exec(layoutSrc)?.[1]);
+if (!Number.isFinite(INDENT) || !Number.isFinite(MAX_LEVELS) || !Number.isFinite(LEADING)) throw new Error("layout.ts 里读不到缩进/行首槽常量");
 
 const results = [];
 const check = (name, ok, detail = "") => results.push({ name, ok, detail });
@@ -192,7 +194,7 @@ await page.addInitScript(() => {
   } catch { /* 隐私模式 */ }
 });
 
-await page.goto(`${APP_URL}/`, { waitUntil: "networkidle" });
+await page.goto(`${APP_URL}/?session=${ROOT_ID}`, { waitUntil: "networkidle" });
 await page.waitForSelector(`[data-shot-mask="session-rows"] [data-testid="${ROOT_ID}"]`, { timeout: 15000 });
 await page.waitForTimeout(300);
 
@@ -232,6 +234,40 @@ await page.waitForTimeout(200);
 check("F2 逐层展开后四行都在（后面的几何/feature/桶计数断言跑在完整树上）",
   JSON.stringify(await fixtureRowIds()) === JSON.stringify([ROOT_ID, CHILD_ID, GRAND_ID, DEGRADED_ID]),
   `visible=${JSON.stringify(await fixtureRowIds())}`);
+
+/*
+ * F7（用户 2026-12-08 拍板）：开关在**行首**且只对有子树的 row 渲染；无子树的行有等宽空占位 →
+ * 同 depth 的标题左缘必须相同。CHILD（有孙 = 有开关）与 DEGRADED（叶子）都是 depth 1，拿来对比。
+ * 活性：去掉占位 → 标题左缘不等 → 红。
+ */
+{
+  const geo = await page.evaluate(({ CHILD_ID, DEGRADED_ID }) => {
+    const rowOf = (id) => document.querySelector(`[data-shot-mask="session-rows"] [data-testid="${id}"]`);
+    /* 主区 = 行根 children[1]（children[0] 是行首槽）；两行制的标题 = 主区第一个 span 的第一个 span。
+       不用 [role=button]：降级行不挂 onClick，没有 role。 */
+    const titleOf = (id) => rowOf(id)?.children?.[1]?.firstElementChild?.firstElementChild;
+    const leadingOf = (id) => rowOf(id)?.firstElementChild;
+    const toggleOf = (id) => rowOf(id)?.querySelector("[data-tree-toggle]");
+    const left = (el) => el === null || el === undefined ? -1 : Math.round(el.getBoundingClientRect().left);
+    const width = (el) => el === null || el === undefined ? -1 : Math.round(el.getBoundingClientRect().width);
+    return {
+      childTitleLeft: left(titleOf(CHILD_ID)),
+      degradedTitleLeft: left(titleOf(DEGRADED_ID)),
+      childLeadingWidth: width(leadingOf(CHILD_ID)),
+      degradedLeadingWidth: width(leadingOf(DEGRADED_ID)),
+      degradedToggleCount: rowOf(DEGRADED_ID)?.querySelectorAll("[data-tree-toggle]").length ?? -1,
+      childToggleInsideRoleButton: toggleOf(CHILD_ID)?.closest('[role="button"]') !== null,
+    };
+  }, { CHILD_ID, DEGRADED_ID });
+  check("F7 无子树的行不渲染开关（只保留空占位）",
+    geo.degradedToggleCount === 0, `toggles=${geo.degradedToggleCount}`);
+  check(`F7 同 depth 的标题左缘对齐（有开关的 CHILD vs 叶子的 DEGRADED；行首槽 = ${LEADING}px）`,
+    geo.childTitleLeft > 0 && geo.childTitleLeft === geo.degradedTitleLeft
+      && geo.childLeadingWidth === LEADING && geo.degradedLeadingWidth === LEADING,
+    `titleLeft child=${geo.childTitleLeft} degraded=${geo.degradedTitleLeft}；slot child=${geo.childLeadingWidth} degraded=${geo.degradedLeadingWidth}`);
+  check("F7 开关不是 role=button 的后代（否则 axe nested-interactive）",
+    geo.childToggleInsideRoleButton === false, `inside=${geo.childToggleInsideRoleButton}`);
+}
 
 const measured = await page.evaluate(() => {
   const box = document.querySelector('[data-shot-mask="session-rows"]');
@@ -380,10 +416,12 @@ if (degraded !== undefined) {
 /*
  * ── Task 0008：折叠六族（整棵子树 / 记忆 / 坏值 / 不误触 / 键盘） ──
  *
- * 状态起点：上一块（P1）已 `localStorage.clear()` 并 reload —— 展开记忆为空 = 全部折叠。
- * 本块从头把状态造出来，不依赖上一块残留什么（testing 2.26：先断言被测对象存在）。
+ * 状态起点：P1 清除 localStorage 后 reload 时 URL 指着 CHILD → D7 已把 ROOT 自动展开并落盘。
+ * 所以这里先回到 **`?session=ROOT` + 空记忆**：选中根没有祖先可展开，才能测“默认折叠”。
  */
 {
+  await page.evaluate(() => { try { localStorage.removeItem("lifeos.treeExpanded"); } catch { /* 隐私模式 */ } });
+  await page.goto(`${APP_URL}/?session=${ROOT_ID}`, { waitUntil: "networkidle" });
   await page.waitForSelector(`[data-shot-mask="session-rows"] [data-testid="${ROOT_ID}"]`, { timeout: 15000 });
   await page.waitForTimeout(300);
 
@@ -458,6 +496,45 @@ if (degraded !== undefined) {
   check("F5 键盘：Space 收起、Enter 展开",
     expandedAfterSpace === "false" && expandedAfterEnter === "true",
     `afterSpace=${expandedAfterSpace} afterEnter=${expandedAfterEnter}`);
+}
+
+/*
+ * ── Task 0008 · D7：选中会话的祖先自动展开（用户拍板“那就自动展开吧”） ──
+ *
+ * 用 **URL 直达** 造“选中”：这是四条真实入口（URL / 通知 / 接着聊 / 上次记忆）里最确定的一条。
+ * 每次选中前清 `lifeos.treeExpanded`，证明可见性来自自动展开而不是上一步残留。
+ * 活性：去掉自动展开 → F8 第一条红；无条件全展开 → F8 第二条（选中根）红。
+ */
+{
+  const gotoSession = async (id) => {
+    await page.evaluate(() => { try { localStorage.removeItem("lifeos.treeExpanded"); } catch { /* 隐私模式 */ } });
+    await page.goto(`${APP_URL}/?session=${id}`, { waitUntil: "networkidle" });
+    await page.waitForSelector(`[data-shot-mask="session-rows"] [data-testid="${ROOT_ID}"]`, { timeout: 15000 });
+    await page.waitForTimeout(500);
+  };
+  const fixtureVisible = () => page.evaluate(() => [...document.querySelectorAll('[data-shot-mask="session-rows"] [data-tree-depth]')]
+    .map((el) => el.querySelector("[data-testid]")?.getAttribute("data-testid"))
+    .filter((id) => id !== null && id !== undefined && (id.startsWith("tree-fixture") || id.startsWith("tree-degraded"))));
+
+  await gotoSession(CHILD_ID);
+  await page.waitForSelector(`[data-testid="${CHILD_ID}"]`, { timeout: 5000 }).catch(() => {});
+  const autoVisible = await fixtureVisible();
+  const autoExpanded = await page.locator(`[data-testid="${ROOT_ID}"] [data-tree-toggle]`).getAttribute("aria-expanded");
+  const autoStored = await page.evaluate(() => localStorage.getItem("lifeos.treeExpanded"));
+  check("F8 选中子会话（URL 直达）→ 祖先自动展开，该行可见",
+    autoVisible.includes(ROOT_ID) && autoVisible.includes(CHILD_ID),
+    `visible=${JSON.stringify(autoVisible)}`);
+  check("F8 只展开祖先链（孙仍折叠），且落进展开集合（localStorage）",
+    autoExpanded === "true" && !autoVisible.includes(GRAND_ID)
+      && autoStored !== null && autoStored.includes(ROOT_ID),
+    `rootExpanded=${autoExpanded} visible=${JSON.stringify(autoVisible)} stored=${autoStored}`);
+
+  await gotoSession(ROOT_ID);
+  const rootOnlyVisible = await fixtureVisible();
+  const rootOnlyExpanded = await page.locator(`[data-testid="${ROOT_ID}"] [data-tree-toggle]`).getAttribute("aria-expanded");
+  check("F8 选中根会话 → 不多展开任何别的分支（无条件全展开 → 红）",
+    JSON.stringify(rootOnlyVisible) === JSON.stringify([ROOT_ID]) && rootOnlyExpanded === "false",
+    `visible=${JSON.stringify(rootOnlyVisible)} expanded=${rootOnlyExpanded}`);
 }
 
 /*
