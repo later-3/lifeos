@@ -79,7 +79,8 @@
     "test:notices": "node frontend/test/notices-contract.mjs",
     "test:heads": "node frontend/test/turn-heads.mjs",
     "test:error": "node frontend/test/error-overflow.mjs",
-    "test:groups-failure": "node frontend/test/groups-failure.mjs"
+    "test:groups-failure": "node frontend/test/groups-failure.mjs",
+    "home:sync": "node --experimental-strip-types src/home-sync-cli.ts"
   },
   "type": "module",
   "devDependencies": {
