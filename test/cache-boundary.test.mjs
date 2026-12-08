@@ -25,7 +25,13 @@ test("groups 缓存键**必须**带 agentId（跨 Agent 串味是最严重的一
 test("API 返回后必须覆盖缓存（不能只读不写）", () => {
   const writes = (APP.match(/localStorage\.setItem\("lifeos\.agents"/g) ?? []).length;
   assert.ok(writes >= 1, "agents 缓存从不更新 → 会永久显示旧数据");
-  assert.ok(/setGroups\(next\)/.test(APP), "groups 的 API 结果没写回 state");
+  /*
+   * groups 的写入从 2026-12-08（T2 · 乐观插入）起收口到**一个**入口 `applyServerGroups()`：
+   * 服务端行先与"乐观插入的行"合并，再写回 state。直接 `setGroups(next)` 的写法已不存在，
+   * 但被保护的行为没变——**API 结果必须覆盖缓存**。断言改成"经由那个函数写回"（规范 2.5：不断言实现细节）。
+   */
+  assert.ok(/applyServerGroups\(/.test(APP), "groups 的 API 结果没写回 state");
+  assert.ok(/function applyServerGroups[\s\S]{0,600}setGroups\(/.test(APP), "applyServerGroups 没有写 state");
 });
 
 test("所有新增缓存读写在 try/catch 里（隐私模式不崩）", () => {

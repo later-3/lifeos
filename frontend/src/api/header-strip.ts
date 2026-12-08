@@ -53,7 +53,14 @@ export function headerTitleOf(input: { sessionId: string | undefined; displayTit
   if (input.resolving === true && input.sessionId === undefined) return "";
   if (input.sessionId === undefined) return "新会话";
   const display = input.displayTitle.trim();
-  return display !== "" ? display : `会话 ${input.sessionId.slice(0, 8)}`;
+  if (display !== "") return display;
+  /*
+   * 会话已定、但列表还没把这一行的标题带回来（冷启动并行恢复时常见：会话详情先发、`/groups` 后回）。
+   * 这一段先留空，**不**写 `会话 <id8>` 占位——占位是一个会被推翻的结论，
+   * 用户会看到"标题先说出一个 id，再改成真名字"（`frontend/code.md` 2.32）。
+   */
+  if (input.resolving === true) return "";
+  return `会话 ${input.sessionId.slice(0, 8)}`;
 }
 
 /** 任务标题缓存的键：**必须带 agent + project**，否则切 Agent 后同号 Task 会串标题（C120）。 */

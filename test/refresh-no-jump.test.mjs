@@ -31,8 +31,20 @@ test("② 内容：agents 与 groups 都缓存优先", () => {
    * 缓存不再冒充它）——字面量随之消失。**但被保护的行为没变**：缓存必须在 fetch 之前落到界面上。
    * 所以断言改成"顺序"，不再绑某个变量名（`specs/code/testing` 2.5：断言行为，不断言实现细节）。
    */
-  const cachedAt = APP.indexOf("if (cachedGroups !== undefined) setGroups(cachedGroups);");
-  const fetchAt = APP.indexOf("const fetched = await fetchGroups", cachedAt);
+  /*
+   * 搜索范围限定在**首屏 effect 内部**：`selectAgent` 里也有 `await fetchGroups`，
+   * 全局 search 会拿到前面那一处，把真实顺序掩盖掉（活性：删掉缓存渲染那一行必须红）。
+   */
+  const bootStart = APP.indexOf("// 首屏：URL 三键");
+  assert.ok(bootStart > 0, "找不到首屏 effect");
+  const boot = APP.slice(bootStart, APP.indexOf("}, []);", bootStart));
+  const cachedAt = boot.indexOf("if (cachedGroups !== undefined) setGroups(cachedGroups);");
+  /*
+   * 2026-12-08（T2 · 冷启动并行）之后，首屏的列表请求可能是**提前发出的 Promise**（groupsPromise），
+   * 也可能是候选 Agent 不一致时的补发（fetchGroups）。两者都在"画缓存"之后才 await，
+   * 所以这里断言两种形态的**第一个**出现位置晚于缓存渲染——被保护的行为不变。
+   */
+  const fetchAt = boot.search(/await (groupsPromise|fetchGroups\(found\.id\))/);
   assert.ok(cachedAt > 0, "缓存渲染那一步不见了");
   assert.ok(fetchAt > cachedAt, "缓存渲染不在 fetch 之前（会先白屏）");
 });
