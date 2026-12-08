@@ -370,13 +370,38 @@ async function scanSessionFile(path: string): Promise<ScannedSession | undefined
   return scanned;
 }
 
-/** 一次 `listTasks` 建 id → Task 摘要映射（不为每个会话各读一遍 `task.md`）。 */
-async function taskIndexOf(agentId: string, projectId: string): Promise<Map<string, RowTask>> {
+/**
+ * 一次 `listTasks` 建的 Task 索引（Task 0066）：
+ *
+ * - `byKey`：`featureId\0taskId` → 摘要（精确命中，优先用）；
+ * - `byId`：`taskId` → 名单（用于“没给 featureId 时是否唯一”的判断）。
+ *
+ * 为什么不能只按 id 索引：Task ID **只在 feature 内唯一**（协议 §3.7）。
+ * 实测 coder 有两条 `0034`、frontend-developer 有 `0001`–`0009` 两套；
+ * 只按 id 会让一行的 task 标题/feature 名取到**另一个 feature 的同号 task**。
+ */
+export type TaskIndex = { byKey: Map<string, RowTask>; byId: Map<string, RowTask[]> };
+
+async function taskIndexOf(agentId: string, projectId: string): Promise<TaskIndex> {
   const tasks = await listTasks({ agentId, projectId }).catch(() => []);
-  const map = new Map<string, RowTask>();
-  // `featureId` 从这里带上去（`TaskSummary` 早就有，只是行对象没暴露）—— Task 0061 · F6 要用。
-  for (const task of tasks) map.set(task.id, { id: task.id, title: task.title, status: task.status, type: task.type, featureId: task.featureId });
-  return map;
+  const byKey = new Map<string, RowTask>();
+  const byId = new Map<string, RowTask[]>();
+  for (const task of tasks) {
+    const row: RowTask = { id: task.id, title: task.title, status: task.status, type: task.type, featureId: task.featureId };
+    byKey.set(`${task.featureId}\u0000${task.id}`, row);
+    byId.set(task.id, [...(byId.get(task.id) ?? []), row]);
+  }
+  return { byKey, byId };
+}
+
+/** 按（会话自己的 featureId + taskId）取 Task；同号且无 featureId / 命中多条 → `null`（**不猜**）。 */
+export function taskEntryOf(index: TaskIndex, taskId: string, featureId: string | undefined): RowTask | null {
+  if (featureId !== undefined) {
+    const hit = index.byKey.get(`${featureId}\u0000${taskId}`);
+    if (hit !== undefined) return hit;
+  }
+  const candidates = index.byId.get(taskId) ?? [];
+  return candidates.length === 1 ? candidates[0] ?? null : null;
 }
 
 /** 项目身份：`project.json` 的 `name` 优先，`basename(path)` 兜底（pi-web `projectDisplayName()` 同逻辑）。 */
@@ -497,7 +522,7 @@ async function scanSessionsByIds(agentId: string, ids: readonly string[]): Promi
 
 type RowAssembly = {
   project: RowProject;
-  tasks: Map<string, RowTask>;
+  tasks: TaskIndex;
   /** (projectId, featureId) → 标题；**一次组装内每个 feature 只读一次**（Task 0009）。 */
   readFeatureTitle: ReturnType<typeof createFeatureTitleReader>;
   running: Map<string, { startedAt: string }>;
@@ -557,7 +582,7 @@ async function rowsOfScanned(
   for (const item of scanned) {
     const runningEntry = running.get(item.sessionId);
     const unreadItem = unread.get(`${agentId}\u0000${item.sessionId}`);
-    const taskEntry = item.activeTaskId !== undefined ? tasks.get(item.activeTaskId) ?? null : null;
+    const taskEntry = item.activeTaskId !== undefined ? taskEntryOf(tasks, item.activeTaskId, item.activeFeatureId) : null;
     /*
      * featureId 的来源优先级（协议 §7 读侧规则）：
      *   1. 会话自己的 `lifeos_active_scope.featureId` —— "这条会话在做什么需求"的直接事实；

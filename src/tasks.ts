@@ -288,19 +288,40 @@ async function allocateAndMaterialize<T>(
   });
 }
 
-/** 按 Task ID（NNNN，也接受完整目录名）找到目录；找不到 → undefined。 */
-export async function resolveTaskDir(ctx: TaskContext, idOrDirName: string): Promise<string | undefined> {
+/**
+ * 按编号找 Task 目录（Task 0066）：**同号必须消歧，不猜**。
+ *
+ * 背景（协议 §3.7）：Task ID **只在 feature 内唯一**。实测 coder 有两条 `0034`
+ * （`f-default` 与 `f-5x5c34tk4m3g`）、frontend-developer 有 `0001`–`0009` 两套。
+ * 改前用 `find()` 取第一条 —— 谁先谁输，静默拿错那条的文档与归属。
+ *
+ * 规则：
+ * - 给了 `featureId` → 只在该 feature 里找；
+ * - 没给 → 全 project 里找；**命中多条就返回 `undefined`**（宁可报“找不到”，不静默拿错）。
+ */
+function matchTaskDirs(entries: TaskDirEntry[], idOrDirName: string, featureId?: string): TaskDirEntry[] {
   const match = /^(\d{4})(?:-|$)/.exec(idOrDirName);
-  if (match === null) return undefined;
-  const entry = (await taskDirsOf(ctx)).find((candidate) => candidate.dirName === idOrDirName || candidate.dirName.startsWith(`${match[1]}-`));
-  return entry?.dir;
+  if (match === null) return [];
+  const scoped = featureId === undefined ? entries : entries.filter((entry) => entry.featureId === featureId);
+  return scoped.filter((candidate) => candidate.dirName === idOrDirName || candidate.dirName.startsWith(`${match[1]}-`));
+}
+
+/** 按 Task ID（NNNN，也接受完整目录名）找到目录；找不到或**同号不消歧** → undefined。 */
+export async function resolveTaskDir(ctx: TaskContext, idOrDirName: string, featureId?: string): Promise<string | undefined> {
+  const hits = matchTaskDirs(await taskDirsOf(ctx), idOrDirName, featureId);
+  return hits.length === 1 ? hits[0]?.dir : undefined;
+}
+
+/** 同号命中多条时的候选 feature（给报错文案用：告诉调用方该带哪个 featureId）。 */
+export async function resolveTaskCandidates(ctx: TaskContext, idOrDirName: string): Promise<string[]> {
+  return matchTaskDirs(await taskDirsOf(ctx), idOrDirName).map((entry) => entry.featureId);
 }
 
 /** `resolveTaskDir` 的读侧版本：返回该 Task 的**文档**目录（有工作区就是工作区里那份）。 */
-export async function resolveTaskDocDir(ctx: TaskContext, idOrDirName: string): Promise<string | undefined> {
-  const match = /^(\d{4})(?:-|$)/.exec(idOrDirName);
-  if (match === null) return undefined;
-  const entry = (await taskDirsOf(ctx)).find((candidate) => candidate.dirName === idOrDirName || candidate.dirName.startsWith(`${match[1]}-`));
+export async function resolveTaskDocDir(ctx: TaskContext, idOrDirName: string, featureId?: string): Promise<string | undefined> {
+  const hits = matchTaskDirs(await taskDirsOf(ctx), idOrDirName, featureId);
+  if (hits.length !== 1) return undefined;
+  const entry = hits[0];
   return entry === undefined ? undefined : await taskDocRootOf(entry.dir, ctx, entry.dirName);
 }
 

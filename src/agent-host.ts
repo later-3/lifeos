@@ -231,7 +231,7 @@ export async function createHostedResourceLoader(input: {
   /** 每次 run 重新装配（用于会话中途切换 Task）；不传则用固定 parts。 */
   getParts?: () => Promise<Awaited<ReturnType<typeof buildPromptParts>>>;
   /** 写入守卫的作用域与「当前 Task」来源（Task 0004 · P4）；不传则不挂守卫（离线测试用）。 */
-  writeGuard?: { agentId: string; projectId: string; getTaskId: () => string | undefined };
+  writeGuard?: { agentId: string; projectId: string; getTaskId: () => string | undefined; getFeatureId?: () => string | undefined };
 }): Promise<DefaultResourceLoader> {
   const loader = new DefaultResourceLoader({
     cwd: input.cwd,
@@ -294,6 +294,8 @@ async function createHostedSession(
       agentId, projectId,
       getTaskId: () => stateOf(agentId).sessions.get(sessionManager.getSessionId())?.taskId
         ?? activeTaskOf(sessionManager),
+      // 同号 Task 消歧（Task 0066）：守卫要按**会话自己的 feature** 解析“本 Task”，否则取错文档根。
+      getFeatureId: () => activeScopeOf(sessionManager, projectId).featureId,
     },
   });
 
@@ -1756,16 +1758,24 @@ export async function compactSession(agentId: string, sessionId: string): Promis
 
 export type SetTaskResult =
   | { ok: true; taskId: string }
-  | { ok: false; reason: "session_not_found" | "task_not_found" };
+  | { ok: false; reason: "session_not_found" | "task_not_found" | "task_ambiguous" };
 
 /** 切换会话当前 Task：只影响下一轮；当前正在跑的轮次已装配完，不会被中途改写。 */
-export async function setSessionTask(agentId: string, sessionId: string, taskId: string): Promise<SetTaskResult> {
+export async function setSessionTask(agentId: string, sessionId: string, taskId: string, featureId?: string): Promise<SetTaskResult> {
   const state = stateOf(agentId).sessions.get(sessionId);
   if (state === undefined) return { ok: false, reason: "session_not_found" };
   const projectId = projectOfSessionDir(state.session.sessionManager.getSessionDir());
   const tasks = await listTasks({ agentId, projectId });
-  const target = tasks.find((item) => item.id === taskId);
-  if (target === undefined) return { ok: false, reason: "task_not_found" };
+  /*
+   * 同号消歧（Task 0066）：Task ID 只在 feature 内唯一（协议 §3.7）。
+   * 改前用 `find()` 取第一条 —— coder 有两条 `0034`、frontend-developer 有 `0001`–`0009` 两套，
+   * 于是“切 Task”可能切到**另一个 feature 的同号 task**，并把错的 scope 写进会话（脏数据，不可逆）。
+   * 规则：给了 featureId 就只在该 feature 里找；没给且命中多条 → 报 `task_ambiguous`，**不猜**。
+   */
+  const candidates = tasks.filter((item) => item.id === taskId && (featureId === undefined || item.featureId === featureId));
+  if (candidates.length === 0) return { ok: false, reason: "task_not_found" };
+  if (candidates.length > 1) return { ok: false, reason: "task_ambiguous" };
+  const target = candidates[0]!;
   // 切 Task → 整条替换 scope（feature 跟着 task 走，不出现两个字段各写各的）。
   await setSessionScope(state.session.sessionManager, {
     projectId, featureId: target.featureId, taskId,
