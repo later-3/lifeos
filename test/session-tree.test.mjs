@@ -10,7 +10,8 @@
 // 全部纯函数、不依赖时钟/网络/真实数据（testing 2.25 的精神）。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { treeOf, rootIdOf, blocksOf } from "../frontend/src/api/session-tree.ts";
+import { treeOf, rootIdOf, blocksOf, subtreeCountsOf, visibleRowsOf } from "../frontend/src/api/session-tree.ts";
+import { expandedIdsOf } from "../frontend/src/api/session-tree-fold.ts";
 
 /** 最小行：只给树要的两个字段（真实调用传的是完整 SessionRow，结构化子类型）。 */
 const row = (sessionId, parentSessionId) => ({ sessionId, ...(parentSessionId !== undefined ? { parentSessionId } : {}) });
@@ -243,4 +244,136 @@ test("M4 rootIdOf / blocksOf 在混合集合上仍成立", () => {
   assert.deepEqual(blocks[1].descendants.map((d) => d.row.sessionId), ["foreign-kid"]);
   const flat = blocks.flatMap((b) => [b.root, ...b.descendants]);
   assert.equal(flat.length, input.length, "切块不丢行");
+});
+
+// ────────────────── 折叠（Task 0008）：整棵子树条数 + 可见行 ──────────────────
+//
+// 活性（testing 2.4：把实现改坏，这些断言必须红 —— 本文件末尾的注释列出实测结果）：
+//
+// - F-L1 `visibleRowsOf` 的 `isExpanded` 改成恒 true → 「默认折叠」红；
+// - F-L2 跳过条件改成 `item.depth > hiddenDepth + 1`（只藏直接子）→ 「折叠父 → 孙不出现」红；
+// - F-L3 `subtreeCountsOf` 改成沿 `childIds` 递归数（或不数环断边）→ 环夹具的条数断言红；
+// - F-L4 `expandedIdsOf` 去掉 try/catch → 坏 JSON 用例抛错（红）。
+
+/** 把 treeOf 的输出变成「id@depth」序列，读失败信息比对象 dump 快。 */
+const visibleShape = (rows) => rows.map((item) => `${item.row.sessionId}@${item.depth}`);
+
+const chain3 = () => treeOf([row("A"), row("B", "A"), row("C", "B")]).rows;
+const siblingsTree = () => treeOf([row("A"), row("B", "A"), row("D", "B"), row("C", "A")]).rows;
+
+// ── subtreeCountsOf ──
+
+test("F1 subtreeCountsOf：3 层链 A→B→C → A 有 2 个后代、B 1 个、C 0 个（整棵子树，不是直接子）", () => {
+  const rows = chain3();
+  assert.ok(rows.length === 3, `夹具非空（0 个命中的断言是恒绿的），rows=${rows.length}`);
+  const counts = subtreeCountsOf(rows);
+  assert.equal(counts.get("A"), 2);
+  assert.equal(counts.get("B"), 1);
+  assert.equal(counts.get("C"), 0);
+});
+
+test("F2 subtreeCountsOf：兄弟 + 孙（A→B/C，B→D）→ A=3、B=1、C=0", () => {
+  const counts = subtreeCountsOf(siblingsTree());
+  assert.equal(counts.get("A"), 3);
+  assert.equal(counts.get("B"), 1);
+  assert.equal(counts.get("C"), 0);
+  assert.equal(counts.get("D"), 0);
+});
+
+test("F3 subtreeCountsOf：森林（两棵独立树）互不影响；每行都有条目；空输入 → 空 Map", () => {
+  const rows = treeOf([row("A"), row("B", "A"), row("Z")]).rows;
+  const counts = subtreeCountsOf(rows);
+  assert.equal(counts.get("A"), 1);
+  assert.equal(counts.get("Z"), 0);
+  assert.deepEqual(subtreeCountsOf([]), new Map());
+});
+
+test("F4 subtreeCountsOf：环（A↔B + C→A）按渲染结构数，不把断开的边算进来", () => {
+  /*
+   * treeOf 对环的输出：A@0，B@1，C@1（B.childIds 里含 A，但 A 已经作为根输出）。
+   * 沿 childIds 递归数会把 A 算成 B 的后代（重复计数）；按 depth 结构数则 A=2、B=0、C=0。
+   * 活性 F-L3：改用递归 → 这里红。
+   */
+  const rows = treeOf([row("A", "B"), row("B", "A"), row("C", "A")]).rows;
+  assert.deepEqual(visibleShape(rows), ["A@0", "B@1", "C@1"], "先确认夹具形态（环的断边是 B→A）");
+  const counts = subtreeCountsOf(rows);
+  assert.equal(counts.get("A"), 2);
+  assert.equal(counts.get("B"), 0, "B 的子指针指向已作为根输出的 A —— 那条边被断开，不能算后代");
+  assert.equal(counts.get("C"), 0);
+});
+
+test("F5 subtreeCountsOf 恒等式：根条数+1 之和 = 总行数；全部条数之和 = 所有 depth 之和（每行被在途祖先各数一次）", () => {
+  const fixtures = [chain3(), siblingsTree(), treeOf([row("A", "B"), row("B", "A"), row("C", "A")]).rows];
+  for (const rows of fixtures) {
+    const counts = subtreeCountsOf(rows);
+    const roots = rows.filter((r) => r.depth === 0);
+    // 每棵树：根的整棵子树 + 根自己 = 这棵树的行数
+    const sized = roots.reduce((n, r) => n + 1 + (counts.get(r.row.sessionId) ?? 0), 0);
+    assert.equal(sized, rows.length, `树大小之和必须等于行数：rows=${rows.length} sized=${sized}`);
+    // 每行被它自己的每个祖先各数一次 → 总计数 = 总深度（不是 rows−roots：那只是星形的特例）
+    const sum = [...counts.values()].reduce((n, v) => n + v, 0);
+    const depthSum = rows.reduce((n, r) => n + r.depth, 0);
+    assert.equal(sum, depthSum, `总计数必须等于总深度：sum=${sum} depthSum=${depthSum}`);
+  }
+});
+
+// ── visibleRowsOf ──
+
+test("F6 visibleRowsOf：默认折叠（不展开任何行）→ 只看得见根；活性 F-L1（改成恒展开 → 红）", () => {
+  const rows = chain3();
+  assert.deepEqual(visibleShape(visibleRowsOf(rows, () => false)), ["A@0"]);
+});
+
+test("F7 visibleRowsOf：只展开根 → 只多出直接子（中层默认仍折叠，孙不出现）", () => {
+  const rows = chain3();
+  const expanded = new Set(["A"]);
+  assert.deepEqual(visibleShape(visibleRowsOf(rows, (id) => expanded.has(id))), ["A@0", "B@1"]);
+});
+
+test("F8 visibleRowsOf：逐层展开 → 整条链出现；折叠父 → 孙也不出现（活性 F-L2：只藏直接子 → 红）", () => {
+  const rows = chain3();
+  const all = new Set(["A", "B"]);
+  assert.deepEqual(visibleShape(visibleRowsOf(rows, (id) => all.has(id))), ["A@0", "B@1", "C@2"]);
+  // 折叠 B（只展开 A）→ C 一起消失
+  const onlyA = new Set(["A"]);
+  assert.deepEqual(visibleShape(visibleRowsOf(rows, (id) => onlyA.has(id))), ["A@0", "B@1"]);
+  // 折叠 A → B、C 全消失（father 的整棵子树）
+  assert.deepEqual(visibleShape(visibleRowsOf(rows, () => false)), ["A@0"]);
+});
+
+test("F9 visibleRowsOf：兄弟互不影响（A→B/C，B→D）——折叠 B 只藏 D，C 还在", () => {
+  const rows = siblingsTree();
+  assert.deepEqual(visibleShape(rows), ["A@0", "B@1", "D@2", "C@1"], "DFS 序：B 的子树在 C 之前");
+  const expanded = new Set(["A"]);
+  assert.deepEqual(visibleShape(visibleRowsOf(rows, (id) => expanded.has(id))), ["A@0", "B@1", "C@1"], "D 被 B 的默认折叠藏住，C 不受影响");
+});
+
+test("F10 visibleRowsOf：叶子行的展开状态无意义；输出是输入的子序列且保持对象引用", () => {
+  const rows = treeOf([row("A"), row("B"), row("C")]).rows;
+  const visible = visibleRowsOf(rows, (id) => id === "A" || id === "B");
+  assert.deepEqual(visibleShape(visible), ["A@0", "B@0", "C@0"], "没有后代的行走不隐藏任何东西");
+  assert.equal(visible[1], rows[1], "未隐藏的行必须是同一个对象（React key/缓存友好）");
+  assert.deepEqual(visibleRowsOf([], () => false), []);
+});
+
+test("F11 visibleRowsOf：环/兜底形态（同一份 DFS 序）也能正确折叠——不依赖 depth 连续", () => {
+  const rows = treeOf([row("A", "B"), row("B", "A"), row("C", "A")]).rows; // A@0, B@1, C@1
+  assert.deepEqual(visibleShape(visibleRowsOf(rows, () => false)), ["A@0"], "默认折叠：B、C 都在 A 的子树里");
+  assert.deepEqual(visibleShape(visibleRowsOf(rows, (id) => id === "A")), ["A@0", "B@1", "C@1"], "展开 A 后全部可见");
+});
+
+// ── 展开记忆的解析（坏值不抛） ──
+
+test("F12 expandedIdsOf：null / 非 JSON / 非数组 → 空集（默认折叠），不抛（活性 F-L4：去掉 try/catch → 红）", () => {
+  assert.deepEqual(expandedIdsOf(null), new Set());
+  assert.deepEqual(expandedIdsOf("not json {"), new Set());
+  assert.deepEqual(expandedIdsOf("\"a\""), new Set());
+  assert.deepEqual(expandedIdsOf("{}"), new Set());
+  assert.deepEqual(expandedIdsOf("[]"), new Set());
+});
+
+test("F13 expandedIdsOf：只保留非空字符串项；重复去重；坏项不让整份记忆失效", () => {
+  assert.deepEqual(expandedIdsOf('[\"a\",\"b\"]'), new Set(["a", "b"]));
+  assert.deepEqual(expandedIdsOf('[1,\"a\",\"\",null,{\"x\":1}]'), new Set(["a"]));
+  assert.deepEqual(expandedIdsOf('[\"a\",\"a\"]'), new Set(["a"]));
 });
