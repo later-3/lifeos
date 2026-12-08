@@ -352,6 +352,8 @@ useLayoutEffect(() => {
   且**不做焦点过滤** —— 列表里每个会话的运行态都要更新，不只当前打开那条。
 - **写操作也走它**：`renameSession`（标题）、`setSessionTask`（Task 名）、`markSessionViewed`（清未读）、
   `deleteSession`（`{removed: true}`）推精确补丁，不再 broadcast 让所有客户端重取整个列表。
+  `task` 补丁是**整块替换**：必须带齐行对象同义的全部字段（含 `featureTitle`，Task 0009）——
+  漏一个字段不会报错，只会让那一行在切 Task 后回退成旧的显示（`featureTitle` 漏了就是裸 id，0005 · P1-1 踩过）。
 - **删除必须通知**（2026-11-04 补）：`deleteSession` 清了 `session-views` 索引但**不通知其他客户端**，
   于是别的标签页里那一行不会消失、助手列数字也不会减，直到它自己刷新。
   现在删完立即 `pushNow({removed: true})`，前端收到就把这一行移出列表。实测 3.0s 收到（与删除动作同步）。

@@ -34,7 +34,7 @@ export type RowPatchState = {
   removed?: true;
   /** 删除时，这条会话**删除前**在聚合里占哪一格；客户端据此把对应数字减一（Task 0005）。 */
   was?: "running" | "unreadDone" | "unreadError";
-  task?: { id: string; title: string; status: string; type: string; featureId: string } | null;
+  task?: { id: string; title: string; status: string; type: string; featureId: string; featureTitle?: string } | null;
 };
 
 type Pending = {

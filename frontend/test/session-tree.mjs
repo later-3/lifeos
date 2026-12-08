@@ -86,10 +86,12 @@ const cloneSession = (template, index) => {
    */
   const minutesAgo = [30, 1, 20][index];
   const at = new Date(Date.now() - minutesAgo * 60_000).toISOString();
-  /* 三条各带一种 task 形态（F6 三分支一起测）：0 真实 feature、1 `f-default`、2 没有 task。 */
+  /* 三条各带一种 task 形态（F6 三分支一起测；Task 0009 起更细）：
+     0 真实 feature（有 title）、1 `f-default`（前端显示「默认」）、2 没有 task。 */
   const task = index === 2 ? null : {
     id: "0006", title: "树夹具任务", status: "进行中", type: "development",
     featureId: index === 0 ? "f-tree-fixture" : "f-default",
+    ...(index === 0 ? { featureTitle: "树夹具需求" } : {}),
   };
   return {
     ...template,
@@ -237,22 +239,32 @@ if (root !== undefined && child !== undefined && grand !== undefined) {
     `child=${child.borderLeft}px root=${root.borderLeft}px`);
 }
 
-/* ── F6：行上显示 feature（`f-default` 不显示、没有 task 不显示） ── */
+/* ── F6：行上显示 feature（Task 0009：f-default 显式「默认」、有名字不用裸 id、没 task 不显示） ── */
 const features = await page.evaluate(() => {
   const box = document.querySelector('[data-shot-mask="session-rows"]');
   if (box === null) return { list: [] };
   return {
     list: [...box.querySelectorAll("[data-tree-depth]")].map((el) => ({
       testid: el.querySelector("[data-testid]")?.getAttribute("data-testid") ?? null,
-      chips: [...el.querySelectorAll("[data-feature-id]")].map((chip) => chip.getAttribute("data-feature-id")),
+      chips: [...el.querySelectorAll("[data-feature-id]")].map((chip) => ({
+        featureId: chip.getAttribute("data-feature-id"),
+        text: (chip.textContent ?? "").trim(),
+        title: chip.getAttribute("title") ?? "",
+      })),
     })),
   };
 });
 const byRow = new Map((features.list ?? []).map((r) => [r.testid, r.chips]));
-check("F6：有 feature 的行显示它", (byRow.get(ROOT_ID) ?? []).includes("f-tree-fixture"),
-  `root chips=${JSON.stringify(byRow.get(ROOT_ID))}`);
-check("F6：`f-default` 不显示（没有需求归属，显示是噪音）", (byRow.get(CHILD_ID) ?? []).length === 0,
-  `child chips=${JSON.stringify(byRow.get(CHILD_ID))}`);
+const rootChip = (byRow.get(ROOT_ID) ?? [])[0];
+const childChip = (byRow.get(CHILD_ID) ?? [])[0];
+check("F6：有 featureTitle 的行显示**名字**（不是裸 id）",
+  rootChip !== undefined && rootChip.text === "树夹具需求" && rootChip.featureId === "f-tree-fixture",
+  `root chip=${JSON.stringify(byRow.get(ROOT_ID))}`);
+check("F6：悬停 title 保留完整信息（名字 + id）",
+  rootChip?.title === "所属需求：树夹具需求（f-tree-fixture）", `title=${rootChip?.title}`);
+check("F6：`f-default` 显式显示「默认」（不再隐藏）",
+  childChip !== undefined && childChip.text === "默认" && childChip.featureId === "f-default",
+  `child chip=${JSON.stringify(byRow.get(CHILD_ID))}`);
 check("F6：没有 task 的行不显示 feature", (byRow.get(GRAND_ID) ?? []).length === 0,
   `grand chips=${JSON.stringify(byRow.get(GRAND_ID))}`);
 
