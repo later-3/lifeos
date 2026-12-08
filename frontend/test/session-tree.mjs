@@ -309,7 +309,14 @@ if (degraded !== undefined) {
   await page.locator('[data-shot-mask="agent-rows"] [role="button"]').first().click();
   await page.waitForTimeout(1200);
 
-  const openedOwner = sessionRequests.find((u) => u.includes(`/api/agents/${OTHER_AGENT}/sessions/`) && u.includes(CHILD_ID));
+  /*
+   * 正断言同时锁三件：**路由 + 作用域 + 对象 id**（reviewer P2-3）。
+   * 写成单个 `includes(完整路径)` 而不是 `includes(/sessions/) && includes(CHILD_ID)`：
+   * 后者能匹配 `/sessions/别的 id?x=CHILD_ID` 这种拼凑；前者只认“该 Agent 目录下、就是这一条”。
+   * 为什么必须锁 id：不锁的话 `pickLatest` 挑到**另一条**外来会话也照样绿——
+   * 而那正是本轮在修的“挑错了哪一条”问题。
+   */
+  const openedOwner = sessionRequests.find((u) => u.includes(`/api/agents/${OTHER_AGENT}/sessions/${CHILD_ID}`));
   const openedSelf = sessionRequests.find((u) => u.includes("/api/agents/") && !u.includes(OTHER_AGENT) && u.includes(CHILD_ID));
   check("P1：点助手「接着聊」时，最新一条是跨 Agent 子行 → 请求打向它的属主",
     openedOwner !== undefined, `requests=${JSON.stringify(sessionRequests.slice(0, 4))}`);
