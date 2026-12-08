@@ -332,3 +332,73 @@ test("S-15 【方向】direction:\"back\" 的边即使目标不是父也不成�
     "回执是向上边 —— 结构过滤（父是谁）之外还要有方向判据，两者互为兜底");
   // 活性：去掉 childLinkFromEntry 里对 direction 的判断 → 这条红（s-target 会被拉进来）
 });
+
+test("S-16 【防环守卫】两条真边互指（A→B→A，同一个列表里）→ 不画出环，行也不消失", async () => {
+  /*
+   * 为什么两条会话必须在**同一个列表**里：`parentOf` 只从「本列表扫描到的会话」收边（护栏一）。
+   * 跨 Agent 的那一侧只有边、没有扫描 —— 它造不出真正的环（那正好说明为什么真实数据里
+   * 只有"父的父是我"这一种半环）。这里把两条放在同一项目，才真的走到环守卫。
+   */
+  await fixture([
+    {
+      agentId: "alpha", projectId: "workspace", id: "s-a", name: "A",
+      entries: [childLink({ sessionId: "s-b", agentId: "alpha", projectId: "workspace", origin: "tool", toolCallId: "tc-ab" }), userEntry()],
+    },
+    {
+      agentId: "alpha", projectId: "workspace", id: "s-b", name: "B",
+      entries: [childLink({ sessionId: "s-a", agentId: "alpha", projectId: "workspace", origin: "manual" }), userEntry()],
+    },
+  ]);
+
+  const rows = await sessionRowsWithChildren("alpha", "workspace");
+  const map = byId(rows);
+  assert.ok(map.get("s-a") !== undefined, "行不许因为造环被静默丢掉（用户会以为会话没了）");
+  assert.ok(map.get("s-b") !== undefined);
+  assert.equal(map.get("s-a")?.parentSessionId, undefined, "环里两条边都不许拿来校正父，否则前端画出 2 环");
+  assert.equal(map.get("s-b")?.parentSessionId, undefined);
+  // 活性：把 expandChildrenRows 的 `if (cyclic) continue;` 去掉 → 上面两条 parent 断言红（会互相当父）
+});
+
+test("S-17 【两方向】真实形状：P 派活给 A（向下边）仍在，A 的回执（向上边）不成边", async () => {
+  await fixture([
+    {
+      agentId: "alpha", projectId: "workspace", id: "s-child", name: "被派活的会话",
+      entries: [
+        agentOrigin("s-main"),
+        peerCall({ toolCallId: "tc-r1", sessionId: "s-main", peerAgentId: "beta" }),
+        userEntry(),
+      ],
+    },
+    {
+      agentId: "beta", projectId: "lifeos", id: "s-main", name: "派活方",
+      entries: [
+        childLink({ sessionId: "s-child", agentId: "alpha", projectId: "workspace", origin: "tool", toolCallId: "tc-dispatch" }),
+        userEntry(),
+      ],
+    },
+  ]);
+
+  // A 那一侧：P 不出现（回执边已被结构过滤）；A 自己的父仍是 P
+  const alphaRows = await sessionRowsWithChildren("alpha", "workspace");
+  assert.equal(alphaRows.some((row) => row.sessionId === "s-main"), false, "回执边不成边");
+  assert.equal(byId(alphaRows).get("s-child")?.parentSessionId, "s-main", "A 的父来自它自己的 origin，不受影响");
+
+  // P 那一侧：向下边照旧，A 是它列表里的子行（跨 Agent 子树功能本体）
+  clearSessionScanCache();
+  const betaRows = await sessionRowsWithChildren("beta", "lifeos");
+  const child = byId(betaRows).get("s-child");
+  assert.ok(child !== undefined, "P 派活出去的会话必须出现在 P 的列表里（否则跨 Agent 子树没了）");
+  assert.equal(child.parentSessionId, "s-main");
+  // 活性：把过滤写成"一律丢"（不看 ownParent）→ beta 侧这条红（跨 Agent 子树整块消失）
+});
+
+test("S-18 【正常父子】A.parent=P 但 P 没有任何指向 A 的边 → 父仍在（不靠边也能有父）", async () => {
+  await fixture([
+    { agentId: "alpha", projectId: "workspace", id: "s-pop", name: "父在同一个列表", entries: [userEntry()] },
+    { agentId: "alpha", projectId: "workspace", id: "s-kid", name: "子", entries: [agentOrigin("s-pop"), userEntry()] },
+  ]);
+  const rows = await sessionRowsWithChildren("alpha", "workspace");
+  assert.equal(byId(rows).get("s-kid")?.parentSessionId, "s-pop",
+    "同 Agent 的父子关系来自子会话自己的 origin，不依赖任何 lifeos_child_link");
+  // 活性：把校正逻辑改成"没有边就当没父" → 这条红
+});
