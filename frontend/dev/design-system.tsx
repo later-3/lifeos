@@ -299,6 +299,13 @@ function App() {
 
       <ListRowCompareSection />
 
+      <Section
+        title="行尾槽（Task 0010）"
+        note="槽宽 = 状态内容宽，不预留动作区的空间；hover 时状态淡出、动作覆盖上来并压住标题尾部 —— 这是用户 2026-12-08 拍板的形态（Slack/Discord/Linear 同款），不是缺陷。三种形态各一条夹具（时间 / 状态点 / 无状态）。"
+      >
+        <RowSlotFixtures />
+      </Section>
+
       <footer className="py-10 text-micro text-ink-500">
         改动这一页不需要后端：<code className="font-mono">cd frontend &amp;&amp; npx vite --port 5399</code> →
         <code className="font-mono"> /dev/design-system.html</code>
@@ -482,6 +489,52 @@ function MiniIcon({ label, name }: { label: string; name: IconName }) {
       className="flex h-7 w-7 items-center justify-center rounded-control text-ink-500 hover:bg-hover hover:text-ink-900">
       <AppIcon name={name} size={14} />
     </button>
+  );
+}
+
+/*
+ * ── 行尾槽取景（Task 0010）────────────────────────────────────────────
+ *
+ * 为什么放在这一页：它是行的一个**行为契约**（静止槽宽 = 状态宽；hover 时动作覆盖），
+ * 而不是某个页面的局部细节 —— 写进活文档，下一个人改行前能看见它。
+ *
+ * 三种形态各一条固定夹具（零用户数据）：
+ *   · `time`：长标题 + 时间 —— 旧实现预留 92px，标题被白裁一段；
+ *   · `dot`：运行/未读点（比时间窄）—— 槽宽跟着收窄；
+ *   · `bare`：没有状态（降级行就是这个形态）—— 槽宽必须为 0，标题延到右缘。
+ *
+ * `data-slot-fixture` 是 `frontend/test/ui-contract.mjs` 的量取锚点（与 `data-shot-zone`
+ * 同一个思路：夹具是页面的一部分，测试按语义属性取，不靠猜 DOM 层级）。
+ * **不带** `data-shot-zone`：它不需要新的截图基线（变化是几何，不是像素）。
+ */
+const SLOT_FIXTURE_TITLE = "这是一条足够长的会话标题：用来验证行尾槽不再预留 92px 之后，同一行同一文案能多显示好几个字（旧实现只给时间留了一小段，剩下全是空白）";
+
+function RowSlotFixtures() {
+  const participants = <span className="flex h-4 w-4 items-center justify-center rounded-full bg-ink-900 text-[9px] font-semibold text-surface">F</span>;
+  const sessionRow = (title: string, status: React.ReactNode) => (
+    <SessionRow
+      selected={false}
+      title={title}
+      titleFallback={false}
+      participants={participants}
+      meta="Frontend Developer · Task 0010 · 进行中"
+      status={status}
+      onSelect={() => {}} onRename={() => {}} onHistory={() => {}} onDelete={() => {}}
+      renaming={false} renameValue="" onRenameChange={() => {}} onRenameCommit={() => {}} onRenameCancel={() => {}} />
+  );
+  return (
+    <div className="flex flex-col gap-1 rounded-panel bg-nav-bg p-2">
+      <div data-slot-fixture="time">
+        {sessionRow(SLOT_FIXTURE_TITLE, <span className="text-micro text-nav-muted">16:04</span>)}
+      </div>
+      <div data-slot-fixture="dot">
+        {sessionRow("运行中的会话（状态点比时间窄）", <span className="h-1.5 w-1.5 rounded-full bg-running" data-state-dot="running" title="生成中" />)}
+      </div>
+      <div data-slot-fixture="bare">
+        {/* 降级行的真实形态（`App.tsx`：取不到的子会话）：没有状态、没有动作。 */}
+        <Row variant="two-line" title="没有状态的行：槽宽应为 0，标题一直延到右缘" participants={participants} meta="Frontend Developer · Task 0010" />
+      </div>
+    </div>
   );
 }
 

@@ -1103,10 +1103,39 @@ async function auditResizeColumns(page, sceneSetup) {
   await tablePage.close();
 }
 
-// 会话行的状态槽与动作区不重叠（2026-11-09 审核实测：84px 动作区塞在 64px 槽里，压住标题 12px）
+/*
+ * 会话行的行尾槽（Task 0010，2026-12-08）
+ *
+ * ## 为什么这条从「不重叠」改成了「静止不占位」
+ *
+ * 旧断言（2026-11-09）：「会话行的状态槽与动作区不重叠」—— 判的是动作覆盖层左缘
+ * ≥ 主点击区右缘（`gap >= 0`）。它当时抓的是真缺陷：84px 动作区塞在 64px 槽里、压住标题 12px。
+ *
+ * 但用户 2026-12-08 拍板了 **A「槽宽按内容、hover 时动作覆盖」**：槽宽跟着状态走，
+ * 动作区仍是 92px、绝对定位、hover 时左移压住标题尾部。这是**预期行为**（Slack / Discord /
+ * Linear 同款），所以「不重叠」不再是契约；继续留它等于把用户拍板的形态当缺陷。
+ *
+ * 现在的契约是两句更硬的话：
+ *   ① **静止时动作区不参与布局**（`position: absolute`）—— 否则标题又被白裁一段；
+ *   ② **槽宽 = 状态内容宽**（不是 92）—— 否则“按内容给宽度”根本没发生。
+ * 加上原有的「不超出右边界」与「hover 不改变几何（无抖动）」，四条一起锁住用户要的那件事。
+ * **不要**把「不重叠」加回来：那会把 A 方案直接推翻成 B（常驻占位）。
+ */
 {
   const rowPage = await pageFor({ width: 1600, height: 900 });
   await rowPage.goto(ENTRY_URL, { waitUntil: "networkidle" });
+  /*
+   * 日期桶默认只展开「今天」；夹具里最活跃的会话可能在更早的桶里（实测：27 条全部折叠）。
+   * `pageFor` 的 goto 包装已经点了一轮，但那发生在 React 挂完前的话会落空（探针实测过）——
+   * 这里**等到桶头真的出现**再展开一次，已展开的跳过（幂等）。
+   */
+  await rowPage.waitForSelector('[data-testid="date-bucket-header"]', { timeout: 15000 }).catch(() => {});
+  await rowPage.evaluate(() => {
+    for (const header of document.querySelectorAll('[data-testid="date-bucket-header"]')) {
+      if (header.getAttribute("aria-expanded") !== "true") header.click();
+    }
+  });
+  await rowPage.waitForTimeout(250);
   /*
    * 固定等待 500ms 不够了（Task 0017 · P5）：拆 hook 之后首屏多一轮初始化，
    * 实测 300ms 时 `rows=0`、500ms 才有行。改为**等行真的出现**再量（更稳，也更快）。
@@ -1114,34 +1143,211 @@ async function auditResizeColumns(page, sceneSetup) {
    */
   await rowPage.waitForSelector('[data-shot-mask="session-rows"] [data-testid]:has(> [role="button"]):not([data-testid="group-header"]):not([data-testid="date-bucket"])', { timeout: 15000 });
   await rowPage.waitForTimeout(200);
-  // 结构（2026-11-09）：行容器 > [主点击区(role=button), 状态槽]。动作区在槽内绝对定位。
-  // 所以"行"取容器（带 data-testid 的那个 div），主点击区是它的**第一个**子元素。
+  /*
+   * 结构（2026-11-09）：行容器 > [主点击区(role=button), 状态槽]。动作区在槽内绝对定位。
+   * 所以"行"取容器（带 data-testid 的那个 div）—— 但**逐条扫**，取第一条同时有状态与动作的：
+   * 树里的降级行（取不到的子会话）没有状态也没有动作，拿它量等于没测（0 个命中 ≠ 通过）。
+   */
   const probe = async () => await rowPage.evaluate(() => {
-    const row = document.querySelector('[data-shot-mask="session-rows"] [data-testid]:has(> [role="button"]):not([data-testid="group-header"]):not([data-testid="date-bucket"])');
-    if (row === null) return { debug: { url: location.href, rows: document.querySelectorAll('[data-shot-mask="session-rows"] [data-testid]').length, body: document.body.innerText.slice(0, 80) } };
-    const inner = row.querySelector(':scope > [role="button"]') ?? row.firstElementChild;
-    const slot = row.lastElementChild;
-    const actions = slot === null ? undefined : [...slot.children].find((child) => child.className.includes("absolute"));
-    if (inner === null || slot === null || actions === undefined) return null;
-    const innerBox = inner.getBoundingClientRect();
-    const actionBox = actions.getBoundingClientRect();
-    const rowBox = row.getBoundingClientRect();
-    return {
-      gap: Math.round(actionBox.left - innerBox.right),
-      actionsInsideRow: actionBox.right <= rowBox.right + 1,
-      innerW: Math.round(innerBox.width),
-    };
+    const rows = [...document.querySelectorAll('[data-shot-mask="session-rows"] [data-testid]:has(> [role="button"]):not([data-testid="group-header"]):not([data-testid="date-bucket"])')];
+    for (const row of rows) row.removeAttribute("data-slot-probe-row");
+    for (const row of rows) {
+      const inner = row.querySelector(':scope > [role="button"]');
+      const slot = row.lastElementChild;
+      if (inner === null || slot === null) continue;
+      const kids = [...slot.children];
+      const actions = kids.find((child) => child.className.includes("absolute"));
+      const status = kids.find((child) => !child.className.includes("absolute"));
+      if (actions === undefined || status === undefined) continue;
+      // 标出被测行：hover 必须落在**这一行**上（首行可能是树里的降级行，没有状态也没有动作）
+      row.setAttribute("data-slot-probe-row", "1");
+      const title = inner.querySelector("span.truncate");
+      const rowBox = row.getBoundingClientRect();
+      const innerBox = inner.getBoundingClientRect();
+      const slotBox = slot.getBoundingClientRect();
+      const statusBox = status.getBoundingClientRect();
+      const actionBox = actions.getBoundingClientRect();
+      const titleBox = title === null ? null : title.getBoundingClientRect();
+      return {
+        rowW: Math.round(rowBox.width),
+        innerW: Math.round(innerBox.width),
+        slotW: Math.round(slotBox.width),
+        statusW: Math.round(statusBox.width),
+        slotLeft: Math.round(slotBox.left),
+        titleX: titleBox === null ? null : Math.round(titleBox.x),
+        actionsPosition: getComputedStyle(actions).position,
+        actionsInsideRow: actionBox.right <= rowBox.right + 1,
+        // 覆盖层宽度：固定的 92（3×28 图标 + 2×2 gap + 4 pr），不随槽宽缩
+        actionsW: Math.round(actionBox.width),
+      };
+    }
+    return { debug: { rows: rows.length, body: document.body.innerText.slice(0, 80) } };
   });
   const rest = await probe();
-  await rowPage.locator('[data-shot-mask="session-rows"] [role=button]').first().hover();
-  await rowPage.waitForTimeout(260);
-  const hover = await probe();
-  check("会话行：动作区不压标题（静止时就有空位）", rest !== null && rest.gap >= 0, JSON.stringify(rest));
-  check("会话行：动作区不超出行的右边界", hover !== null && hover.actionsInsideRow === true, JSON.stringify(hover));
-  check("会话行：hover 不改变标题宽度（不抖动）", rest !== null && hover !== null && rest.innerW === hover.innerW,
-    `${rest?.innerW} → ${hover?.innerW}`);
+  const found = rest !== undefined && rest.actionsPosition !== undefined;
+  // 没取到样本就不 hover：否则 locator 等 30s 抛错，整个跑批崩（红看不到）
+  if (found) {
+    await rowPage.locator('[data-slot-probe-row="1"]').first().hover();
+    await rowPage.waitForTimeout(260);
+  }
+  const hover = found ? await probe() : undefined;
+  check("会话行：取到同时有状态与动作的行样本（0 个命中 = 没测）", found, JSON.stringify(rest));
+  check("会话行：静止时动作区不参与布局（position:absolute，不占常驻宽度）",
+    found && rest.actionsPosition === "absolute", JSON.stringify(rest));
+  check("会话行：静止槽宽 = 状态内容宽（不是 92）",
+    found && Math.abs(rest.slotW - rest.statusW) <= 1 && rest.slotW < 92,
+    found ? `槽 ${rest.slotW}px / 状态 ${rest.statusW}px（旧实现恒 92）` : JSON.stringify(rest));
+  check("会话行：动作区不超出行的右边界", hover !== undefined && hover.actionsInsideRow === true, JSON.stringify(hover));
+  check("会话行：hover 不改变几何（主点击区宽与标题左缘都不动）",
+    found && hover !== undefined && rest.innerW === hover.innerW && rest.titleX === hover.titleX,
+    found ? `inner ${rest.innerW}→${hover?.innerW} 标题x ${rest.titleX}→${hover?.titleX}` : JSON.stringify(hover));
   await rowPage.close();
 }
+
+/*
+ * 行尾槽的几何契约（Task 0010）—— 固定夹具，不拿真实会话数据当输入。
+ *
+ * 夹具在 `frontend/dev/design-system.html` 的「行尾槽」区（`[data-slot-fixture]`），
+ * 三条都是真实组件 `SessionRow` / `Row`：time（时间）/ dot（状态点）/ bare（无状态）。
+ *
+ * 为什么不在真实会话列表上量这些：你要测的是「**同一行、同一文案**下宽度怎么变」，
+ * 需要“标题一定被截断”与“状态一定很窄”两个条件同时成立 —— 用户数据恰好满足不了（testing 2.24）。
+ */
+{
+  const slotPage = await pageFor({ width: 1200, height: 1200 });
+  await slotPage.goto(`${APP_URL}/dev/design-system.html`, { waitUntil: "networkidle" });
+  await slotPage.waitForSelector('[data-slot-fixture="time"] [role="button"]', { timeout: 15000 });
+  await slotPage.waitForTimeout(200);
+
+  /*
+   * 量一件具体的事：标题盒子 `clientWidth` 能装下几个字。
+   * 用 Range 逐字量前缀宽 —— 它就是浏览器实际排版的结果，比“估算字宽”可靠。
+   * `visibleChars = 最大的 k，使前 k 个字不超出容器`；
+   * `withOldSlot` = 同一函数把可用宽度换成**旧实现的 92px 槽**（`clientWidth - (92 - 槽宽)`），
+   * 即“如果还是改前那份代码，能看见几个字”。两数同源、同一文案，差值就是这次改动的收益。
+   */
+  const probe = async (key) => await slotPage.evaluate((fixture) => {
+    const host = document.querySelector(`[data-slot-fixture="${fixture}"]`);
+    const row = host === null ? null : host.firstElementChild;
+    if (row === null) return { debug: { fixture, hosts: document.querySelectorAll("[data-slot-fixture]").length } };
+    /*
+     * 主点击区用「第一个子元素」取，不要求 `role=button`：
+     * `bare` 夹具（降级行）没有 `onClick`，`Row` 因此不渲染 role —— 这是真实形态，
+     * 测的是槽宽，与可点性无关（可点性由 time 夹具的三按钮覆盖）。
+     */
+    const inner = row.firstElementChild;
+    const slot = row.lastElementChild;
+    if (inner === null || slot === null) return { debug: { fixture, children: row.children.length } };
+    const kids = [...slot.children];
+    const status = kids.find((child) => !child.className.includes("absolute"));
+    const actions = kids.find((child) => child.className.includes("absolute"));
+    const title = inner.querySelector("span.truncate");
+    const rowBox = row.getBoundingClientRect();
+    const slotBox = slot.getBoundingClientRect();
+    const titleBox = title === null ? null : title.getBoundingClientRect();
+
+    // 逐字量：前 k 个字的排版宽度（Range 不需要真的把文字截断）
+    const prefixWidth = (k) => {
+      const textNode = [...title.childNodes].find((node) => node.nodeType === Node.TEXT_NODE);
+      if (textNode === undefined) return null;
+      const range = document.createRange();
+      range.setStart(textNode, 0);
+      range.setEnd(textNode, Math.min(k, textNode.length));
+      return range.getBoundingClientRect().width;
+    };
+    const textNode = title === null ? undefined : [...title.childNodes].find((node) => node.nodeType === Node.TEXT_NODE);
+    const fullLength = textNode === undefined ? 0 : textNode.length;
+    const countFitting = (available) => {
+      let fit = 0;
+      for (let k = 1; k <= fullLength; k += 1) {
+        const width = prefixWidth(k);
+        if (width === null || width > available) break;
+        fit = k;
+      }
+      return fit;
+    };
+    const slotW = Math.round(slotBox.width);
+    const visibleNow = title === null ? 0 : countFitting(title.clientWidth);
+    const visibleWithOldSlot = title === null ? 0 : countFitting(title.clientWidth - (92 - slotW));
+
+    return {
+      slotW,
+      statusW: status === undefined ? 0 : Math.round(status.getBoundingClientRect().width),
+      actionsW: actions === undefined ? 0 : Math.round(actions.getBoundingClientRect().width),
+      actionsPosition: actions === undefined ? null : getComputedStyle(actions).position,
+      rowW: Math.round(rowBox.width),
+      innerW: Math.round(inner.clientWidth),
+      titleX: titleBox === null ? null : Math.round(titleBox.x),
+      titleRight: titleBox === null ? null : Math.round(titleBox.right),
+      rowRight: Math.round(rowBox.right),
+      titleClientW: title === null ? 0 : Math.round(title.clientWidth),
+      truncated: title === null ? false : title.scrollWidth > title.clientWidth + 1,
+      fullLength,
+      visibleNow,
+      visibleWithOldSlot,
+    };
+  }, key);
+
+  const time = await probe("time");
+  const dot = await probe("dot");
+  const bare = await probe("bare");
+  check("行尾槽：取到三条夹具（时间 / 状态点 / 无状态）",
+    [time, dot, bare].every((item) => item.slotW !== undefined), JSON.stringify({ time, dot, bare }));
+
+  check("行尾槽：静止槽宽 = 状态宽（按内容，不是 92）",
+    time.slotW !== undefined && Math.abs(time.slotW - time.statusW) <= 1 && time.slotW < 92,
+    `槽 ${time.slotW}px / 状态 ${time.statusW}px`);
+  check("行尾槽：同一行同一文案，标题可见字符数增加（对比旧 92px 槽）",
+    time.truncated === true && time.visibleNow >= time.visibleWithOldSlot + 3,
+    `可见 ${time.visibleWithOldSlot} → ${time.visibleNow} 字（共 ${time.fullLength}；标题 ${time.titleClientW}px）`);
+  check("行尾槽：状态点行槽宽同步收窄（比时间更窄）",
+    dot.slotW !== undefined && dot.slotW < time.slotW && dot.slotW < 20, `点行槽 ${dot.slotW}px（时间行 ${time.slotW}px）`);
+  check("行尾槽：无状态的行槽宽 ≈ 0，标题延到右缘",
+    bare.slotW !== undefined && bare.slotW <= 1 && Math.abs(bare.titleRight - bare.rowRight) <= 1,
+    `槽 ${bare.slotW}px，标题右缘 ${bare.titleRight} / 行右缘 ${bare.rowRight}`);
+  check("行尾槽：静止时动作区是绝对定位（不参与布局）",
+    time.actionsPosition === "absolute" && time.actionsW === 92,
+    `position=${time.actionsPosition} 宽=${time.actionsW}px`);
+
+  // hover：几何不动（opacity 不释放布局），且覆盖层能真的点到（pointer-events 没丢）
+  const host = slotPage.locator('[data-slot-fixture="time"]');
+  const row = host.locator('[role="button"]').first();
+  const before = await probe("time");
+  await row.hover();
+  await slotPage.waitForTimeout(260);
+  const after = await probe("time");
+  check("行尾槽：hover 不改变几何（槽宽/标题可用宽/标题左缘都不动）",
+    before.titleX !== undefined
+      && before.titleX === after.titleX
+      && before.innerW === after.innerW
+      && before.slotW === after.slotW
+      && before.titleClientW === after.titleClientW,
+    `槽 ${before.slotW}→${after.slotW}，标题宽 ${before.titleClientW}→${after.titleClientW}，标题x ${before.titleX}→${after.titleX}，inner ${before.innerW}→${after.innerW}`);
+
+  /*
+   * 三个图标逐个点：证据不是“可见”，而是**真的触发回调**。
+   * 覆盖层若丢了 `pointer-events`（或 hover 时被别的元素掩住），点击会落到行上，
+   * `data-probe-click` 不会出现 —— 那是用户看到的“点了没反应”。
+   */
+  await slotPage.evaluate(() => {
+    for (const button of document.querySelectorAll('[data-slot-fixture="time"] [aria-label]')) {
+      button.addEventListener("click", () => { button.dataset.probeClick = "1"; });
+    }
+  });
+  const labels = ["会话历史", "重命名会话", "删除会话"];
+  for (const label of labels) {
+    await slotPage.locator(`[data-slot-fixture="time"] [aria-label="${label}"]`).click();
+    await row.hover();   // 每点一次都回到行上：hover 态不依赖上一个动作
+  }
+  const clicked = await slotPage.evaluate((names) => names.map((name) => {
+    const button = document.querySelector(`[data-slot-fixture="time"] [aria-label="${name}"]`);
+    return { name, clicked: button?.dataset.probeClick === "1" };
+  }), labels);
+  check("行尾槽：hover 时三个动作图标逐个可点（覆盖层 pointer-events 正常）",
+    clicked.every((item) => item.clicked === true), JSON.stringify(clicked));
+  await slotPage.close();
+}
+
 
 // 会话列（② 的列表）是否存在：分组头是它的标志（`data-testid="group-header"`）
 const listVisible = async () => await page.evaluate(() => document.querySelectorAll('[data-testid="group-header"]').length > 0);
