@@ -570,7 +570,9 @@ export function createAgentTools(ctx: ToolContext) {
     description:
       "Attach an existing session (possibly owned by another agent) under the current session, so it shows up in this "
       + "session's tree. Writes one `lifeos_child_link` entry (origin=manual) into the current session; the child session "
-      + "itself is not modified. Idempotent — attaching the same session twice is a no-op.",
+      + "itself is not modified. Idempotent — attaching the same session twice is a no-op. "
+      + "**This is a display-only mount: it does NOT grant read access.** Reading its content still needs "
+      + "`lifeos_session_read` (and that is what enforces the other agent's boundary).",
     promptSnippet: "Attach an existing session under this one (manual child link)",
     promptGuidelines: [
       "Use it when the user asks to bring an earlier session into the current one's tree.",
