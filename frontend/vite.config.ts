@@ -1,7 +1,7 @@
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { execSync } from "node:child_process";
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { defineConfig, type Plugin } from "vite";
 
 /*
@@ -37,13 +37,14 @@ function lifeosBuildVersion(): Plugin {
       if (!sw.includes("__LIFEOS_SW_BUILD__")) {
         throw new Error("sw.js 缺少 __LIFEOS_SW_BUILD__ 占位符——缓存 key 无法注入构建版本（Task 0013 契约）");
       }
-      // 预缓存清单（install 时 cache.addAll，首次访问即有完整断线兜底）：
-      // dist 根的固定壳文件 + 全部带 hash 的 assets。构建期扫产物，不与运行时相互猜。
-      const assets = readdirSync(`${outDir}/assets`, { withFileTypes: true })
-        .filter((e) => e.isFile())
-        .map((e) => `/assets/${e.name}`);
+      // 预缓存清单（Task 0003 · P3）：**只存壳 + 首屏必需文件**——
+      // ① 壳：`/`、manifest、图标；② `index.html` 引用的 entry 与其 modulepreload 依赖（含 CSS）。
+      // 不再扫 `assets/` 全目录：那里有 sourcemap（调试产物，浏览器正常不请求）与
+      // 懒加载面板 chunk（没打开过就不需要，断线打开时由运行时缓存/失败提示兜底）。
+      const html = readFileSync(`${outDir}/index.html`, "utf8");
+      const firstScreen = [...html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((m) => m[1]);
       const shell = ["/", "/manifest.webmanifest", "/icon.svg", "/apple-touch-icon.png"];
-      const precache = [...shell, ...assets];
+      const precache = [...new Set([...shell, ...firstScreen])].filter((url) => !url.endsWith(".map"));
       writeFileSync(
         swPath,
         sw
@@ -72,6 +73,27 @@ export default defineConfig({
      * **离线翻译**（脚本读文件），不需要浏览器自己去拉。文件照样生成。
      */
     sourcemap: "hidden",
+    /*
+     * vendor 分包（Task 0003 · P2）。
+     *
+     * 判据是**变更频率**，不是“拆得越碎越好”：
+     * - `react`：React/ReactDOM/scheduler 只在升级时变，和业务代码分属两种发布节奏；
+     * - `markdown`：marked + dompurify 由消息渲染（首屏）与文件面板（懒加载）共用，
+     *   单独成块后两边都不重复打包。
+     *
+     * 首屏**字节数不变**（这些块仍是同步依赖，浏览器照样要下）；收益在缓存键：
+     * 业务代码每次发布都变，而 react 块内容不变、文件名带内容 hash → 设备侧可复用。
+     */
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return undefined;
+          if (/(^|\/)node_modules\/(react|react-dom|scheduler)\//.test(id)) return "react";
+          if (/(^|\/)node_modules\/(marked|dompurify)\//.test(id)) return "markdown";
+          return undefined;
+        },
+      },
+    },
   },
   server: {
     // 后端地址：默认 43120；调试别的端口时用 VITE_DEV_API=http://127.0.0.1:43121 pnpm dev:web
