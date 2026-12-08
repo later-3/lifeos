@@ -8,9 +8,8 @@ import { createBoundedSink } from "./bounded-sink.ts";
 import { MAX_WATCHING, setFocusOf, subscribeBus } from "./events.ts";
 import { peerMarkerOf } from "./peer.ts";
 import { drainingForMs, expireDrainIfStale, isDraining, runningOf, setDraining } from "./session-runtime.ts";
-import { sessionRowsOf, sessionsByTask } from "./session-rows.ts";
-import { roomRowsOf } from "./room-rows.ts";
-import { roomsOfSession } from "./room.ts";
+import { sessionRowsWithChildren, sessionsByTask } from "./session-rows.ts";
+
 import { sessionViewsOf } from "./session-views.ts";
 import { basename, join } from "node:path";
 import { computeReviewDiff, locateSources, readReviewBlob, readReviewRaw, type ReviewError } from "./review.ts";
@@ -22,7 +21,7 @@ import { resolveTaskDir } from "./tasks.ts";
 import {
   abortRetryOf, abortSession, annotationsOf, appendAnnotation, consumeAnnotations, toStoredAnnotation,
   applyAgentDefaultModel, broadcast, compactSession, createSession, deleteSession, getSession, displayMessagesOf, sessionImageBytesOf, pendingSessions,
-  applyAgentDefaultThinking, cwdForSession, nameSessionFromFirstMessage, pruneSessionViewsOnce, reserveTurn, resumeQueue, sendQueuedItemNow, sessionExists, sessionIntegrity, turnLastOf, queueSessionInput, readSessionEntries, renameSession, runTurn, sessionCwd, sessionMeta, payloadMetaOf,
+  applyAgentDefaultThinking, cwdForSession, pruneSessionViewsOnce, resumeQueue, sendQueuedItemNow, sessionExists, sessionIntegrity, turnLastOf, queueSessionInput, readSessionEntries, renameSession, sessionCwd, sessionMeta, payloadMetaOf,
   setSessionModel, setSessionThinking, globalSnapshot, THINKING_LEVELS, markSessionViewed, projectIdOfSession,
 } from "./agent-host.ts";
 import { browse, listTree, readContent, readRoots, registerRoot } from "./fs.ts";
@@ -147,11 +146,12 @@ async function readModelsProviders(): Promise<Record<string, string[]>> {
 const agentConfigPath = (id: string) => join(agentsRoot(), id, "projects", "workspace", "config.json");
 
 import { problem } from "./problem.ts";
+import { dispatchToSession } from "./session-dispatch.ts";
 import { clearQueued, moveQueued, readQueue, removeQueued, updateQueued } from "./session-queue.ts";
 import { markNoticesRead, readNotices, unreadCountOf } from "./notices.ts";
 import { isSafeSegment } from "./safe-segment.ts";
 import { parseOriginInput } from "./turn-origin.ts";
-import { registerRoomRoutes } from "./room-routes.ts";
+
 
 /** 某 project 的会话目录：结构即事实（`agents/<id>/projects/<pid>/sessions/`，协议 §12.1）。 */
 function projectSessionsDir(agentId: string, projectId: string): string {
@@ -270,8 +270,13 @@ app.use(async (c, next) => {
 
   // 四个端点（/sessions ×2、/rows ×2）只差"哪个项目"，其余一律同一份组装：
   // SessionRow 是**一个形状一处实现**（Task 0005 的核心目标），HTTP 层不得各拼一次。
+  /*
+   * 列表行 = 本 Agent 的会话 + 它们**登记过的**子会话（Task 0005 · 跨 Agent 子树）。
+   * 内部就是 `sessionRowsOf`（先用它组本列表行），跨 Agent 那部分只对"不在本列表里的"多跑一次 ——
+   * 行组装仍然只有一处（护栏二）。`rowsOf` 仍是这四个端点唯一的入口。
+   */
   const rowsOf = (agent: { id: string; defaultSessionId?: string | undefined }, projectId: string) =>
-    sessionRowsOf(agent.id, projectId, {
+    sessionRowsWithChildren(agent.id, projectId, {
       ...(agent.defaultSessionId !== undefined ? { defaultSessionId: agent.defaultSessionId } : {}),
     });
 
@@ -321,9 +326,12 @@ app.use(async (c, next) => {
    * 这 3 次是**串行 RTT**，用户等的是 ≈0.9 s 而不是 0.31 s —— 字节不多，往返太多。
    *
    * 形状纪律（api 规范 2.7：一个对象一处实现）：项目用 `listAgentProjects`、
-   * 行用 `rowsOf → sessionRowsOf`、房间用 `roomRowsOf`（Task 0001 · 拍板 D1：房间
-   * 挂创建者 Agent × project 下与会话同级混排），**这里不拼任何字段**，只是把三次
-   * 调用合成一个响应。所以它们不会成为"第二份形状"，将来加字段也自动跟着。
+   * 行用 `rowsOf → sessionRowsWithChildren`（内部是 `sessionRowsOf`），**这里不拼任何字段**，
+   * 只是把两次调用合成一个响应。
+   * 所以它们不会成为"第二份形状"，将来加字段也自动跟着。
+   *
+   * 房间行字段已随 room 停用删除（Task 0005 · Part A）——房间里那套「上层管理概念」
+   * 不再存在，会话本身照旧在这里返回。
    */
   app.get("/api/agents/:id/groups", async (c) => {
     const agent = await readAgent(c.req.param("id"));
@@ -332,7 +340,6 @@ app.use(async (c, next) => {
     const items = await Promise.all(projects.map(async (project) => ({
       project,
       sessions: await rowsOf(agent, project.id),
-      rooms: await roomRowsOf(project.id, agent.id),
     })));
     return c.json({ items });
   });
@@ -640,20 +647,10 @@ app.use(async (c, next) => {
       hasOlder: slice.hasOlder,
       ...(slice.olderCursor !== undefined ? { olderCursor: slice.olderCursor } : {}),
       // payload 是观测（Task 0012 P1）：图片/文本字节 + 上限从哪来；limit=null 表示该 provider 未声明上限
-      // room 归属（Task 0002 返工验收补）：会话是不是某房间的 root，由服务端反查（roomsOfSession，带缓存）——
-      // 前端刷新/URL 直达恢复时拿它进房间视图，不依赖本地 groups 缓存（缓存过期的窗口里反查会 miss）
+      // `meta.room`（房间根归属反查）已随 room 停用删除（Task 0005 · Part A）。
       meta: {
         ...sessionMeta(agent.id, state),
         payload: await payloadMetaOf(state),
-        ...(await (async () => {
-          const rooms = await roomsOfSession(agent.id, c.req.param("sessionId"));
-          const hit = rooms[0];
-          // 带 title/members：前端刷新/直达恢复时成员条与标题直接用（不依赖本地 groups 缓存——
-          // 它过期/失败的窗口里反查会 miss，验收实测）
-          return hit !== undefined
-            ? { room: { id: hit.id, projectId: hit.projectId, rootSessionId: hit.root.sessionId, title: hit.title, members: hit.members } }
-            : {};
-        })()),
       },
       ...(integrity !== undefined ? { integrity } : {}),
     });
@@ -890,39 +887,37 @@ app.use(async (c, next) => {
       }
       return c.json({ queued: true }, 202);
     }
-    // 新回合：先**同步占位**拿到判决（202 / 409），再后台跑整轮。
-    // 只 `await runTurn()` 是不可行的（实测 300s 超时）：它是 async，会连带等整轮结束，
-    // 202 就一直不返回。所以占位与执行分开（02-design L1/L2）。
-    const slot = reserveTurn(agent.id, sessionId);
-    if (slot === undefined) {
-      /*
-       * 三种出口（api 2.11）：等它跑完 / 带 `behavior` 发（进队列，本轮结束后自动发）/ 打断后重发。
-       * **不再有"插话"**（用户 2026-11-30：动作只有"发消息"和"打断"两个）。
-       */
-      const error = problem("session_running",
-        "这一轮还没结束，新消息没有发出：等它跑完再发 / 带 behavior 发送（进队列，本轮结束后自动发）/ 打断后重发", 409);
+    /*
+     * 新回合：**投递链只有一处实现**（`dispatchToSession`，Task 0005 · A-1）。
+     *
+     * 这里原来自己写了一遍「reserveTurn → 409 → 命名 → runTurn → 失败分级日志」——
+     * 与 `session-dispatch.ts` 逐行同义，属于 api 2.7 的第二份实现（C201 同型）。
+     * 收口之后，本路由只负责 HTTP 特有的三件事：`behavior` 进队列、图片校验/能力门控、错误码映射。
+     *
+     * 409 的文案仍用 route 这一版：它比 dispatch 多一条出口（`behavior` 进队列是 HTTP 才有的能力），
+     * 直接搬 dispatch 的通用文案会把用户唯一能立刻用的那条路说没了。
+     */
+    const dispatched = await dispatchToSession({
+      agentId: agent.id,
+      sessionId,
+      text: body.text,
+      origin: turnOrigin,
+      images: images.images,
+      nameFromFirstMessage: true,
+      // 上面为了校验图片/取 cwd 已经装载过，直接交进去（reviewer 第 5 轮 P2-7：别再装载一次）
+      session: state,
+    });
+    if (!dispatched.ok) {
+      if (dispatched.code === "session_running") {
+        const error = problem("session_running",
+          "这一轮还没结束，新消息没有发出：等它跑完再发 / 带 behavior 发送（进队列，本轮结束后自动发）/ 打断后重发", 409);
+        return c.json(error.body, error.status);
+      }
+      const error = problem("session_not_found", "找不到这个会话", 404);
       return c.json(error.body, error.status);
     }
-    nameSessionFromFirstMessage(agent.id, sessionId, body.text);   // 同步命名：返回 202 时标题已生效（会话维护，提交 a08a21e）
-    const turn = runTurn(agent.id, sessionId, body.text, { images: images.images, reserved: slot, origin: turnOrigin });
-    void turn.then((result) => {
-      if (result.ok) return;
-      /*
-       * 占位成功但回合没起来。两种 reason 分开（reviewer 0005 · P7-c r3 的 P1-N2）：
-       * `busy` = 撞上"已受理未开跑"的窗口（warn，重发即可）；
-       * `not_found` = 会话没装载（**这里不可能**：上面 `getSession()` 刚装载过，
-       * 除非这期间被删 —— 那属于缺陷级，记 error）。
-       */
-      slot.release();
-      const level = result.reason === "not_found" ? "error" as const : "warn" as const;
-      void log[level]("http", "messages", `占位成功但 runTurn 回报 ${result.reason}`, { sessionId, agentId: agent.id });
-    }).catch((error: unknown) => {
-      void log.error("http", "messages", "runTurn 抛出未捕获错误", {
-        sessionId, agentId: agent.id, details: { message: error instanceof Error ? error.message : String(error) },
-      });
-    });
     // 202 立刻带回 turnId：调用方（前端/工具/排查工具）要用它认领这一轮（Task 0014 · L4）。
-    return c.json({ accepted: true, images: images.images.length, turnId: slot.turnId }, 202);
+    return c.json({ accepted: true, images: images.images.length, turnId: dispatched.turnId }, 202);
   });
 
   // ── 通知中心（E2）：通知要有历史（用户 2026-11-30：「现在是通知了一会儿就消失了，没法查看历史的」）──
@@ -2028,35 +2023,6 @@ app.use(async (c, next) => {
     },
   };
   app.use("/*", serveStatic(distOptions));
-  /*
-   * 房间消息（P7-c）：`/rooms/:roomId/messages` 的 GET / POST。
-   *
-   * 单独一个模块（`src/room-routes.ts`）而不是又往这个文件里堆 —— `server.ts` 已经 1700+ 行、
-   * 35+ 条路由（`specs/review/review.md` §7 的存量缺口），新功能不再加进来。
-   *
-   * ctx 只注入两件本文件已有的能力：开跑的闸（draining）与建会话的 cwd 推导 ——
-   * 房间模块不反向依赖 server 的状态。
-   */
-  registerRoomRoutes(app, {
-    guard: () => (isDraining()
-      ? { code: "backend_draining", message: "后端正在等待重启（开发热更新）：正在跑的回合结束后会自动重启，请稍后再发", status: 503 as const }
-      : undefined),
-    /*
-     * cwd 与普通建会话**同一处实现**（`cwdOfProject()`）。
-     *
-     * 上一版这里是本地闭包 + `return resolveHome()` 兜底，注释写"回落家目录是安全的"，
-     * 理由是"cwd 只决定工具在哪个目录跑"。**那一句恰好把最要紧的部分说轻了** ——
-     * cwd 就是 Agent 的 `read`/`bash`/`edit` 的根。
-     * 实测（reviewer 0005 · P7-c 的 P1-N1 / `evidence/p7c/complaint-p1n1.mjs`）：
-     * 共享层 `project.json` 丢 `path` 时，`ensurePeerProject` 说"已经绑了"、这里说"查不到"，
-     * 两条判据分叉 → 新会话落在**家目录**里跑，无 warn、无日志、接口照样 202。
-     */
-    sessionCwd: async (agentId, projectId) => {
-      const verdict = await cwdOfProject(agentId, projectId);
-      if (!verdict.ok) return { ok: false, code: verdict.code, message: verdict.message };
-      return { ok: true, cwd: verdict.cwd };
-    },
-  });
 
   // 页面回退只给**看起来不是文件**的路径（前端状态全在 query 里，没有路径路由）。
   app.get("/*", async (c, next) => {

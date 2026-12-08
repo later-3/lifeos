@@ -7,6 +7,7 @@ import { createApp } from "./server.ts";
 import { initLogs } from "./logging.ts";
 import { ensureMediaDir } from "./media.ts";
 import { backfillUserLayer } from "./user-layer-backfill.ts";
+import { backfillChildLinksOnce } from "./child-link-backfill.ts";
 import { syncCompactionSettings } from "./compaction-settings-file.ts";
 import { log } from "./logging.ts";
 
@@ -28,6 +29,24 @@ await ensureMediaDir(home);   // 媒体库目录与说明文件（协议 §5.2�
 // 用户层回填（协议 §4.2.1 · Task 0035）：存量全局项目不会重走注册，所以这里补一次。
 // create-only、幂等；失败只留一条 warn（不阻断启动，home:check 会把缺口报出来）。
 await backfillUserLayer(home);
+/*
+ * 子边回填（Task 0005 · 跨 Agent 子树）：把历史派活关系补成父会话里的 `lifeos_child_link`。
+ * 一次性（写标记，跑过就跳过）；幂等；失败只 warn —— 补边是**加速器**，不是启动前提：
+ * 就算它没跑成，新派活照旧写边，只是老数据在树里暂时看不见。
+ */
+/*
+ * **不 await**（reviewer 第 5 轮 P2-3）：实测 228 个会话全量扫描 ≈ +3.4s，而用户家目录只会更大。
+ * 补边是加速器、不是启动前提 —— 这一行只负责"排队去做"，失败只 warn。
+ * 耗时进日志：以后"启动是不是又慢了"有据可查（todo 登记了上千会话时的分批方案）。
+ */
+void backfillChildLinksOnce({ home }).then((result) => {
+  if (result.skipped) return;
+  console.log(`子边回填：扫描 ${result.scanned} 条会话，补 ${result.linked} 条边${result.failed > 0 ? `，${result.failed} 条失败` : ""}（${result.elapsedMs}ms）`);
+}).catch((error: unknown) => {
+  void log.warn("main", "startup", "子边回填失败（不影响启动）", {
+    details: { message: error instanceof Error ? error.message : String(error) },
+  });
+});
 /*
  * 压缩阈值同步（Task 0041 · S2 · D4）：把 `reserveTokens = max(窗口 × 0.15, 32000)` 按模型写进
  * `config/settings.json` 的 `compaction.modelOverrides`。

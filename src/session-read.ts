@@ -26,7 +26,7 @@
 // 不新写读盘逻辑 —— 一旦有两套读法，两边迟早给出不同结果（`api.md` 2.7）。
 import { findSessionFile, getSession, displayMessagesOf, sessionExists } from "./agent-host.ts";
 import { stat } from "node:fs/promises";
-import { isSafeSegment } from "./room.ts";
+import { isSafeSegment } from "./safe-segment.ts";
 import { log } from "./logging.ts";
 
 export type SessionReadMessage = { id: string; role: string; at?: string; text: string; chars: number };

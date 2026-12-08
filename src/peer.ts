@@ -440,7 +440,7 @@ function derivePhase(lastBlocks: ReadonlyArray<{ type: string; name?: string; re
  * 读代码的人会以为装载由那两段负责，于是将来在一条**不经过本函数**的路径上漏装载时，
  * 看到那段"已经装载了"的注释就不会去查。
  *
- * 所以：**"谁要拿内存里的会话，谁装载"** —— 现状是这一处 + `room-routes.ts` 的复用分支
+ * 所以：**"谁要拿内存里的会话，谁装载"** —— 现状是这一处 + `session-dispatch.ts` 的投递入口
  * + `server.ts` 的 HTTP 路径（各自在开跑前 `getSession()`）。
  *
  * 说"纯读"只对**内存与磁盘上的既有事实**成立：它不写会话、不改 cwd、不发事件。
@@ -567,9 +567,9 @@ export async function ensurePeerProject(
    * 实测：`{"id":"inner-only","path":"<home>/agents/arch/projects/inner-only"}`。
    *
    * 危害目前为 0（`home:check` 不查、显示正常），但会后患：以后若有"按 path 清理孤儿项目"的逻辑，
-   * 会把房间的内部绑定当成用户项目处理。
+   * 会把内部绑定当成用户项目处理。
    *
-   * 正确做法：内部项目在两边**本来就同名**（room 的权威是 `projectId`），目标 Agent 只需要一个
+   * 正确做法：内部项目在两边**本来就同名**（权威是 `projectId`），目标 Agent 只需要一个
    * 同名的 Agent×项目层目录 —— 用 `ensureAgentProjectLayer()`（create-only，不碰全局注册表）。
    */
   const globalIdentity = await readGlobalProject(projectId).catch(() => undefined);

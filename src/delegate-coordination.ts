@@ -61,8 +61,6 @@ export type DelegateChild = {
 /** 一条 delegate = 一个 call（含 N 个 children）。 */
 export type DelegateCall = {
   id: string;
-  /** 显式 roomIds 时记第一个（元数据；会话挂房间走 attachSession，不靠这里）。 */
-  roomId?: string;
   parentAgentId: string;
   /** 汇合通知的投递地址。 */
   parentSessionId: string;
@@ -219,11 +217,9 @@ function parseCall(raw: unknown): DelegateCall | undefined {
     if (child !== undefined) children.push(child);
   }
   const settledAt = typeof c.settledAt === "string" ? c.settledAt : undefined;
-  const roomId = typeof c.roomId === "string" ? c.roomId : undefined;
   return {
     id, parentAgentId, parentSessionId, projectId, children, createdAt,
     ...(settledAt !== undefined ? { settledAt } : {}),
-    ...(roomId !== undefined ? { roomId } : {}),
   };
 }
 

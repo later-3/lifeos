@@ -144,12 +144,6 @@ export type PromptParts = {
    * 经 `getParts()` 重新装配（与 Task 切换同一机制）。
    */
   speakerSection?: string;
-  /**
-   * 房间上下文段（Task 0052 · 方案三）：`<lifeos_rooms>` 的内体，
-   * 由 `agent-host` 的 `getParts()` 反查会话所在房间后拼出（`assembly-rooms.ts`）。
-   * 没绑房间的会话是 undefined——键缺席，装配字节零增加。
-   */
-  roomsSection?: string;
   sources: string[];
 };
 
@@ -285,10 +279,6 @@ export function createLifeOsPromptExtension(source: PromptPartsSource): InlineEx
           // 内容是 raw `<lifeos_current_speaker>` 串（与 customPrompt 的 `<lifeos_identity>` 同一写法）。
           ...(parts.speakerSection !== undefined && parts.speakerSection !== ""
             ? { lifeos_current_speaker: parts.speakerSection }
-            : {}),
-          // 房间上下文段（Task 0052）：同样任意 tag；未绑房间的会话不注入（键缺席，零增加）。
-          ...(parts.roomsSection !== undefined && parts.roomsSection !== ""
-            ? { lifeos_rooms: parts.roomsSection }
             : {}),
         };
       });

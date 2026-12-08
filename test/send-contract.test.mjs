@@ -184,8 +184,15 @@ test("B-2 back 全链路（排队路径）：路由到派活方会话、不新�
     await new Promise((resolve) => coderReleases.push(resolve));
   };
 
-  const archSend = createAgentTools({ agentId: "arch", projectId: "workspace", sessionId: archSid })
-    .find((t) => t.name === "lifeos_send");
+  /*
+   * `sessionEntries` 是生产里 `createHostedSession` 一定会传的那个 writer（`ctx.sessionEntries`）。
+   * 不传的话 `appendPeerCall` / `appendChildLink` 都会静默跳过（它们的契约是"没有 writer 就不写"）——
+   * 那么下面那条子边断言就变成在测"没写"，恒红且原因不明。
+   */
+  const archSend = createAgentTools({
+    agentId: "arch", projectId: "workspace", sessionId: archSid,
+    sessionEntries: archState.session.sessionManager,
+  }).find((t) => t.name === "lifeos_send");
   // 先给 arch 发起一轮并挂住 → 它真的在跑 → back 走排队路径
   {
     const { runTurn } = await import("../src/agent-host.ts");
@@ -199,6 +206,21 @@ test("B-2 back 全链路（排队路径）：路由到派活方会话、不新�
   });
   assert.equal(receipt.details.sessionId, coderSid);
   await waitForIt(async () => coderPrompts.length === 1, "coder 派活回合开跑");
+
+  /*
+   * 子边（Task 0005 · 跨 Agent 子树）：派活必须在**发起方**会话里留一条 `lifeos_child_link`，
+   * 否则那条会话在 arch 的树里根本不存在（真实数据 22/26 条父边跨 Agent）。
+   */
+  {
+    const { childLinksFromBranch } = await import("../src/child-link.ts");
+    const links = childLinksFromBranch(archState.session.sessionManager.getBranch());
+    const edge = links.find((link) => link.sessionId === coderSid);
+    assert.ok(edge !== undefined, "send 派活要往父会话写 lifeos_child_link");
+    assert.equal(edge.agentId, "coder", "边记的是**子会话所属** Agent（不是发起方）");
+    assert.equal(edge.projectId, "workspace");
+    assert.equal(edge.origin, "tool");
+    assert.equal(edge.toolCallId, "b2-dispatch", "toolCallId 与那次调用一致（配对判据靠它）");
+  }
 
   // 派活写进 coder 会话的 origin：agentId=arch（发起方）、name=arch 自己的名字（不是目标的名字）
   const coderOrigin = coderState.session.sessionManager.getBranch()

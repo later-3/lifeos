@@ -458,26 +458,44 @@ toast 是纯瞬时的（`design/toast.tsx` 2.6s / 8s 后从数组删），此前
 - 前端：头部铃铛 + 未读角标（14×14，有几何断言守着）+ 抽屉（相对时间 / 种类 / 正文 / 查看跳转）；
   toast 保留，两者并存：toast 说"刚刚发生了什么"，中心回答"之前发生过什么"。
 
-## 16b 房间时间线的回合终态行（2026-12-05 · Task 0056）
+## 16c 跨 Agent 子树：边在父会话，行在各自 Agent（2026-12-08 · Task 0005）
 
-房间关联的会话每轮终态（done/error）后，`src/room-timeline.ts` 往房间时间线追加一行**系统事实**
-（`[coder 完成了 task 0054：一句话摘要]` / `[coder 失败了：timeout]`）——房间时间线因此有
-"谁做了什么"的溯源（房间六维度的信息共享 + 溯源）；成员不被打扰（不发通知、不起回合），
-靠 0052 装配摘要行（`lifeos_rooms` 的"最近一条房间消息"）自然看到。
+派活给另一个 Agent 时，子会话建在**对方名下**（子会话文件落在那个 Agent 的 projects 目录里），
+A 的列表天然看不到它。前端的会话树只认 `SessionRow.parentSessionId`，所以子会话要在 A 那边
+有一行 —— 那需要一条**可被授权的边**。
 
-- **写入口仍是 `appendRoomMessage`**（room-messages 唯一写入口，api 2.7）；`authorKind` 增
-  `"system"`（authorId=agentId；读侧 parse 白名单同步——**写读两侧都要认新 kind**，实测教训：
-  只改写侧类型时行写进去了但读回被 parse 丢弃，呈现"写入成功、读为空"）。
-- **不是内容副本**：Agent 的回复正文仍在会话里（room-messages 头注边界）；系统行是
-  "发生过什么"的事实，对齐 ds-bot 时间线的 done/notice 行（`groups.js:117-133` 方括号契约）。
-- **摘要** = 本轮末条 assistant 文本压空白单行截 60 字（`summarizeRoomText`，从 0052 的
-  assembly-rooms summarize 抽公共——同一"摘要"只有一套宽度/压空白规则）。
-- **挂点**：`agent-host.ts` 两处终态（done 分支含 stopReason error 判定 / catch 异常分支），
-  `void` fire-and-forget；**aborted（打断）不写行**（与 recordCompletion"打断不算完成"同语义）。
-- **幂等**：进程内 Set 按 `agentId␀sessionId␀turnId` 去重（回合不跨重启恢复运行，跨进程不设防）。
-- **无房间零写**：`roomsOfSession` 反查空 → 直接返回；多房间逐房都写（溯源事实）。
-- **边界**：用户消息路由进房间（@ 路由）与前端时间线展示是 ⑤ 步；不做通知；无超时仲裁
-  （时间线只记已发生的终态）。
+- **边记在父会话里**：`lifeos_child_link {sessionId, agentId, projectId?, origin: tool|manual|backfill, toolCallId?, at?}`。
+  `origin=tool` 由 `lifeos_send` / `lifeos_delegate` 写；`manual` 由 `lifeos_session_attach` 写；
+  `backfill` 由启动迁移写。
+- **为什么不是“子会话声明父亲”**：子会话的第 1 轮 origin 只回答“它是怎么被开出来的”，
+  回答不了“父想看见哪些子”。放在父这一侧才是**授权**（否则任何会话都能把自己挂到别人的树上）。
+- **读侧两代都认**：旧的 `lifeos_peer_call`（`{toolCallId, sessionId, peerAgentId}`）已经有这条事实，
+  只读新条目会让存量边静默消失（真实数据 22/26 条跨 Agent 边靠它）。按 `(agentId, sessionId)` 去重、新代优先。
+- **启动迁移**（`src/child-link-backfill.ts`）：扫所有 Agent × project，按每个会话的
+  `parentSessionId`（= 第 1 轮 origin 判据）给父会话补 `origin:"backfill"` 的边；
+  写完成标记（`state/child-links-backfill.json`），幂等，失败不阻断启动。
+  **必须走 `appendCustomEntry`** —— 直接往运行中会话的 JSONL 追加会写断 parent 链（C117 同族）。
+- **组装**：`sessionRowsWithChildren()` 先组本列表行，再对“不在本列表里的”边按 Agent 分组
+  调 `sessionRowsOf(..., { ids })`。四条护栏（边=授权 / 行组装一处 / 对方数据只读 / 不可达是结局）
+  写在 `src/session-rows.ts` 的头注里，测试在 `test/session-rows-subtree.test.mjs`。
+
+## 16b 房间时间线的回合终态行 —— **已随 room 停用删除**（2026-12-07 · Task 0005）
+
+这一节原来描述「房间关联的会话每轮终态后往房间时间线追加一行系统事实」
+（`src/room-timeline.ts` + `appendRoomMessage` 的 `authorKind:"system"`）。
+
+**room 这一层已停用**：`src/room.ts` / `room-routes.ts` / `room-messages.ts` / `room-mention.ts` /
+`room-rows.ts` / `assembly-rooms.ts` 六个模块与八个 `lifeos_room_*` 工具全部删除。
+所以本节描述的写入方（`room-timeline.ts` 的挂点）与读取方（`lifeos_rooms` 装配摘要行）都不存在了。
+
+**保留下来的是识别这类需求的判据**（写给将来做「root session 子树」的人）：
+
+- 若再出现「一条会话的回合终态要变成可溯源事实」的需求，**写入口必须仍只有一处**（api 2.7）；
+- 落盘形状与读取形状的 kind 白名单**必须同时改**（只改写侧 → 行写进去了，读侧 parse 丢掉，
+  呈现为"写入成功、读为空"——Task 0056 实测踩过）；
+- 「摘要」的宽度/压空白规则只有一套（`summarizeRoomText` 当年就是从装配层抽公共的）。
+
+通用能力没有丢：投递链抽到了 `src/session-dispatch.ts`，`parseMention` 抽到了 `src/mention.ts`。
 
 ## 12 开放决策
 

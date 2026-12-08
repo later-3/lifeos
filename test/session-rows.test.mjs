@@ -187,6 +187,14 @@ test("T4b 空标题：raw 与 display 都是空串（后端不编名字）", asy
   assert.equal(rows[0].title.display, "");
 });
 
+test("T4c 每行带属主 agentId（reviewer 第 5 轮 P0：不带它，跨 Agent 行点不开）", async () => {
+  const { projectId } = await fixture([
+    { fileName: "2026-11-01T00-00-00-000Z_sess-owner.jsonl", content: sessionLines({ id: "sess-owner", entries: [userEntry("2026-11-01T00:01:00.000Z")] }) },
+  ]);
+  const rows = await sessionRowsOf("lifeosagent", projectId);
+  assert.equal(rows[0].agentId, "lifeosagent", "本列表行的属主就是当前 Agent（不留空让前端判）");
+});
+
 // —— T5 Task 名：来自 task.md，一次建映射，不读副本 ——
 test("T5 task：activeTaskId 指向的 Task 带出 title/status/type；改 task.md 标题，行跟着变", async () => {
   const { home, projectId } = await fixture([
@@ -209,7 +217,7 @@ test("T5 task：activeTaskId 指向的 Task 带出 title/status/type；改 task.
   ].join("\n"), "utf8");
 
   const first = await sessionRowsOf("lifeosagent", projectId);
-  assert.deepEqual(first[0].task, { id: "0007", title: "改造标题", status: "进行中", type: "development" });
+  assert.deepEqual(first[0].task, { id: "0007", title: "改造标题", status: "进行中", type: "development", featureId: "f-default" }, "旧 active_task（无 feature 信息）→ 落到 Task 目录自己的 feature");
 
   // 改源头（task.md 的标题行）→ 行对象跟着变，证明不读别处的副本
   await writeFile(join(taskDir, "task.md"), [
@@ -457,4 +465,213 @@ test("T23 文件被删除后不返回幽灵行（缓存条目不能顶替磁盘�
   await rm(join(dir, "2026-11-01T00-00-00-000Z_x.jsonl"));
   const after = await sessionRowsOf("lifeosagent", projectId);
   assert.equal(after.some((r) => r.sessionId === "s-x"), false, "文件没了，行也必须没了（不能拿缓存顶替）");
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// T24–T28 · 两个数据缺口（Task 0005 · P1-1 / P1-2）—— 前端 Task 0061 的硬依赖
+//
+// P1-1：行对象只读旧 `lifeos_active_task`，不读新 `lifeos_active_scope` → `task` 为 null
+//       （实测：fd 的 0004 会话文件里写着 f-5x5c34tk4m3g/0004，列表行 task 是 null）
+// P1-2：`SessionRow` 没暴露 `parentSessionId` → 前端的 `treeOf()` 只能全部平铺
+//
+// 活性（逐条改回必红，实测记录见 Task 0005 的 log）
+// ═══════════════════════════════════════════════════════════════════════════
+
+const scopeEntry = (taskId, featureId, at = "2026-11-01T00:00:30.000Z") => ({
+  type: "custom", timestamp: at, customType: "lifeos_active_scope",
+  data: { projectId: "workspace", featureId, taskId },
+});
+const legacyTaskEntry = (taskId, at = "2026-11-01T00:00:20.000Z") => ({
+  type: "custom", timestamp: at, customType: "lifeos_active_task", data: { taskId },
+});
+const agentOrigin = (initiatorSessionId, extra = {}) => ({
+  type: "custom", timestamp: "2026-11-01T00:00:40.000Z", customType: "lifeos_turn_origin",
+  data: { kind: "agent", agentId: "coder", via: "lifeos_send", initiatorSessionId, callId: "tc-1", ...extra },
+});
+const userOrigin = () => ({
+  type: "custom", timestamp: "2026-11-01T00:00:40.000Z", customType: "lifeos_turn_origin",
+  data: { kind: "user" },
+});
+
+/** 在某 feature 下建一个 Task 目录（`task.md` 足够让 listTasks 认出来）。 */
+async function makeTask(home, featureId, id, title) {
+  const dir = join(home, "agents", "lifeosagent", "projects", "workspace", "features", featureId, "tasks", `${id}-${title}`);
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "task.md"), [
+    `# ${title}`, "", `ID: ${id}`, "类型：development", "类别：A 改产品行为", "状态：进行中",
+    `归属：lifeosagent/workspace/${id}`, `Feature: ${featureId}`, "参与者：—", "目标：测试用",
+  ].join("\n"), "utf8");
+  return dir;
+}
+
+// —— P1-1：读新 lifeos_active_scope ——
+
+test("T24 【P1-1】新 lifeos_active_scope 是权威：taskId 与 featureId 都从它来", async () => {
+  const { home, projectId } = await fixture([
+    {
+      fileName: "2026-11-01T00-00-00-000Z_s-scope.jsonl",
+      content: sessionLines({
+        id: "s-scope",
+        entries: [
+          // 旧指针指向一条**不存在的** Task：如果读旧的，task 会是 null
+          legacyTaskEntry("9999"),
+          scopeEntry("0003", "f-scope0000000"),
+          userEntry("2026-11-01T00:01:00.000Z"),
+        ],
+      }),
+    },
+  ]);
+  await makeTask(home, "f-scope0000000", "0003", "带 feature 的活");
+
+  const rows = await sessionRowsOf("lifeosagent", projectId);
+  const row = rows.find((r) => r.sessionId === "s-scope");
+  assert.ok(row !== undefined, "夹具：会话必须出现");
+  assert.notEqual(row.task, null, "读了新 scope 才有 task（旧实现这里是 null）");
+  assert.equal(row.task.id, "0003", "taskId 从新 scope 来（旧指针指向 9999，是干扰项）");
+  assert.equal(row.task.featureId, "f-scope0000000", "featureId 从新 scope 来 —— 前端 F6 就是等这个字段");
+  assert.equal(row.task.title, "带 feature 的活", "Task 的其它字段仍来自 task.md（不因为多带了 feature 就少读）");
+
+  // 活性：把新分支删掉 → task 变 null（旧指针 → 9999 不存在），本条必红
+});
+
+test("T25 【P1-1】旧 lifeos_active_task 仍兼容：task 非 null，featureId = f-default", async () => {
+  const { home, projectId } = await fixture([
+    {
+      fileName: "2026-11-01T00-00-00-000Z_s-legacy.jsonl",
+      content: sessionLines({
+        id: "s-legacy",
+        entries: [legacyTaskEntry("0007"), userEntry("2026-11-01T00:01:00.000Z")],
+      }),
+    },
+  ]);
+  await makeTask(home, "f-default", "0007", "老会话的活");
+
+  const rows = await sessionRowsOf("lifeosagent", projectId);
+  const row = rows.find((r) => r.sessionId === "s-legacy");
+  assert.notEqual(row.task, null, "老会话（只有旧指针）必须仍能带出 task");
+  assert.equal(row.task.id, "0007");
+  assert.equal(row.task.featureId, "f-default", "旧指针没有 feature 信息 → 不猜，落 f-default");
+
+  // 活性：把旧分支删掉 → task 变 null，本条必红
+});
+
+test("T25b 【P1-1】scope 的 featureId 优先于 Task 目录所属的 feature（会话自己的指针才是\"在做什么\"）", async () => {
+  const { home, projectId } = await fixture([
+    {
+      fileName: "2026-11-01T00-00-00-000Z_s-mixed.jsonl",
+      content: sessionLines({
+        id: "s-mixed",
+        entries: [scopeEntry("0008", "f-scope0000000"), userEntry("2026-11-01T00:01:00.000Z")],
+      }),
+    },
+  ]);
+  // Task 目录在 f-default 里，而会话指针说它在 f-scope0000000 —— 造一个两者不一致的现场
+  await makeTask(home, "f-default", "0008", "目录归属与指针不一致");
+
+  const rows = await sessionRowsOf("lifeosagent", projectId);
+  const row = rows.find((r) => r.sessionId === "s-mixed");
+  assert.equal(row.task.featureId, "f-scope0000000",
+    "两个来源不一致时以会话指针为准（行要回答的是\"这条会话在做什么\"，不是\"目录在哪\"）");
+});
+
+test("T25c 【P1-1】scope 会话也进 /tasks 的分组（activeTaskId 换了来源，消费方要跟着对）", async () => {
+  const { projectId } = await fixture([
+    {
+      fileName: "2026-11-01T00-00-00-000Z_s-g.jsonl",
+      content: sessionLines({
+        id: "s-g",
+        entries: [scopeEntry("0009", "f-scope0000000"), userEntry("2026-11-01T00:01:00.000Z")],
+      }),
+    },
+  ]);
+  const grouped = await sessionsByTask("lifeosagent", projectId);
+  assert.equal(grouped.get("0009")?.some((x) => x.sessionId === "s-g"), true,
+    "按 Task 分组也必须认出新的 scope 指针，否则 /tasks 里这条会话会消失");
+});
+
+// —— P1-2：parentSessionId 取第 1 轮 origin ——
+
+test("T26 【P1-2】第 1 轮是 agent 派活（带 initiatorSessionId、非回执）→ parentSessionId = 派活方会话", async () => {
+  const { projectId } = await fixture([
+    {
+      fileName: "2026-11-01T00-00-00-000Z_s-child.jsonl",
+      content: sessionLines({
+        id: "s-child",
+        entries: [
+          agentOrigin("parent-session-1"),
+          userEntry("2026-11-01T00:01:00.000Z"),
+          assistantEntry("2026-11-01T00:01:10.000Z"),
+        ],
+      }),
+    },
+  ]);
+  const rows = await sessionRowsOf("lifeosagent", projectId);
+  const row = rows.find((r) => r.sessionId === "s-child");
+  assert.equal(row.parentSessionId, "parent-session-1", "被派活开出来的会话要指向派活方");
+});
+
+test("T27 【P1-2 活性·第 1 轮】第 1 轮是 user origin，后面 3 条 agent origin → 父为空", async () => {
+  const { projectId } = await fixture([
+    {
+      fileName: "2026-11-01T00-00-00-000Z_s-user-root.jsonl",
+      content: sessionLines({
+        id: "s-user-root",
+        entries: [
+          userOrigin(),                                   // ← 第 1 轮：用户自己开的
+          userEntry("2026-11-01T00:01:00.000Z"),
+          agentOrigin("some-parent-a"),                   // 之后被派过活 —— 但这不是"会话的来历"
+          userEntry("2026-11-01T00:02:00.000Z"),
+          agentOrigin("some-parent-b"),
+          userEntry("2026-11-01T00:03:00.000Z"),
+          agentOrigin("some-parent-c"),
+          userEntry("2026-11-01T00:04:00.000Z"),
+        ],
+      }),
+    },
+  ]);
+  const rows = await sessionRowsOf("lifeosagent", projectId);
+  const row = rows.find((r) => r.sessionId === "s-user-root");
+  assert.equal(row.parentSessionId, undefined,
+    "用户自己开的会话永远是树根 —— 挂到后来派活给它的人下面会造出环（309 个真实会话实测 2 个真环）");
+
+  // 活性：改成取\"最后一条非回执 origin\" → 这里会变成 some-parent-c，本条必红
+});
+
+test("T28 【P1-2】第 1 轮是回执（receipt:true）→ 不当父（回执是路过，不是来历）", async () => {
+  const { projectId } = await fixture([
+    {
+      fileName: "2026-11-01T00-00-00-000Z_s-receipt.jsonl",
+      content: sessionLines({
+        id: "s-receipt",
+        entries: [
+          agentOrigin("parent-session-2", { receipt: true }),
+          userEntry("2026-11-01T00:01:00.000Z"),
+        ],
+      }),
+    },
+  ]);
+  const rows = await sessionRowsOf("lifeosagent", projectId);
+  const row = rows.find((r) => r.sessionId === "s-receipt");
+  assert.equal(row.parentSessionId, undefined, "receipt 那一轮的发起方只是路过（Task 0057），不构成父子关系");
+});
+
+test("T28b 【P1-2】第 1 轮 agent origin 没有 initiatorSessionId → 父为空（不编地址）", async () => {
+  const { projectId } = await fixture([
+    {
+      fileName: "2026-11-01T00-00-00-000Z_s-noaddr.jsonl",
+      content: sessionLines({
+        id: "s-noaddr",
+        entries: [
+          {
+            type: "custom", timestamp: "2026-11-01T00:00:40.000Z", customType: "lifeos_turn_origin",
+            data: { kind: "agent", agentId: "coder", via: "lifeos_delegate" },   // 汇合通知这类：没有地址
+          },
+          userEntry("2026-11-01T00:01:00.000Z"),
+        ],
+      }),
+    },
+  ]);
+  const rows = await sessionRowsOf("lifeosagent", projectId);
+  const row = rows.find((r) => r.sessionId === "s-noaddr");
+  assert.equal(row.parentSessionId, undefined, "没有 initiatorSessionId 就没有父（不猜）");
 });

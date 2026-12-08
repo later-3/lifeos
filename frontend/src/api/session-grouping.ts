@@ -16,12 +16,12 @@
 // - 日期桶名：ChatGPT/Claude 的 Today/Yesterday/…（C 级观察）+ 本项目
 //   `workbench.ts:341 dayLabelOf` 的既有中文文案（今天/昨天）。
 
-/** 混排列表项：会话行与房间行的最小投影（分组只需要这四个字段）。 */
+/** 混排列表项：会话行的最小投影（分组只需要这四个字段）。 */
 export type ListEntry = {
-  kind: "session" | "room";
-  /** sessionId 或 roomId。 */
+  kind: "session";
+  /** sessionId。 */
   id: string;
-  /** ISO 时间；分组的唯一键（拍板 D2：最后活动时间）。 */
+  /** ISO 时间；分组的唯一键（拍板 D2：最后活动时间；Task 0006 · D1：子行用所属根的时间）。 */
   lastActivityAt: string;
   /** 「建于 X 日」meta 用（拍板 D7：创建日期不丢）。 */
   createdAt: string;
@@ -125,46 +125,23 @@ export function groupedEntriesOf(entries: readonly ListEntry[], now: Date): Entr
   return groups;
 }
 
-/** 会话行 → ListEntry 的投影（字段都来自 SessionRow 本身，不拼第二份事实）。 */
-export function sessionEntryOf(row: { sessionId: string; time: { lastActivityAt: string; createdAt: string } }): ListEntry {
-  return { kind: "session", id: row.sessionId, lastActivityAt: row.time.lastActivityAt, createdAt: row.time.createdAt };
-}
-
-/** 房间行 → ListEntry 的投影（lastActivityAt 可能是 null：退回 createdAt，正常分支不是编造）。 */
-export function roomEntryOf(row: { id: string; createdAt: string; lastActivityAt: string | null }): ListEntry {
-  return { kind: "room", id: row.id, lastActivityAt: row.lastActivityAt ?? row.createdAt, createdAt: row.createdAt };
-}
-
 /**
- * 当前打开的会话属于哪个房间（Task 0001 · D3/D4：点房间行与刷新恢复同路反查）。
+ * 会话行 → ListEntry 的投影（字段都来自 SessionRow 本身，不拼第二份事实）。
  *
- * 键 = `root.sessionId`（一个房间只有一条 root）；找不到 = undefined（普通会话视图）。
- * 纯函数：groups 是已加载的列表事实，不另发请求。
+ * `overrides.lastActivityAt`（Task 0006 · D1 拍板）：日期桶的排序键用**所属根会话**的活动时间，
+ * 子树跟着根走 —— 这样一棵协作树永远落在同一个桶里，不被拆散。
+ * 不传 = 用行自己的时间（顶层行就是根，行为与以前完全一致）。
  */
+export function sessionEntryOf(
+  row: { sessionId: string; time: { lastActivityAt: string; createdAt: string } },
+  overrides?: { lastActivityAt?: string },
+): ListEntry {
+  return {
+    kind: "session",
+    id: row.sessionId,
+    lastActivityAt: overrides?.lastActivityAt ?? row.time.lastActivityAt,
+    createdAt: row.time.createdAt,
+  };
+}
 
-/**
- * 该会话是否是某个房间的 root（2026-12-06 用户拍板：房间行与会话行并排渲染、selected 互斥）。
- *
- * 背景：存量房间的 root = 创建者的当前会话（root 恒新建之前的房间）——同一 session 同时
- * 生成房间行与会话行，点开时**两行同时命中 selected**（双高亮，用户实测）。
- * 用户拍板：不隐藏任何行（保留可观察性），只修互斥——**房间行优先持有高亮**，
- * 同 session 的普通会话行不进入选中态。判定纯函数 + 穷举（test/session-grouping.test.mjs 的 RS 族）。
- */
-export function isRoomRootSession(
-  rooms: ReadonlyArray<{ root: { sessionId: string } }> | undefined,
-  sessionId: string | undefined,
-): boolean {
-  if (rooms === undefined || sessionId === undefined) return false;
-  return rooms.some((room) => room.root.sessionId === sessionId);
-}
-export function roomOfRootSession(
-  groups: ReadonlyArray<{ rooms?: ReadonlyArray<{ id: string; projectId: string; root: { sessionId: string } }> }> | undefined,
-  sessionId: string | undefined,
-): { id: string; projectId: string; rootSessionId: string } | undefined {
-  if (groups === undefined || sessionId === undefined) return undefined;
-  for (const group of groups) {
-    const room = (group.rooms ?? []).find((room) => room.root.sessionId === sessionId);
-    if (room !== undefined) return { id: room.id, projectId: room.projectId, rootSessionId: sessionId };
-  }
-  return undefined;
-}
+
