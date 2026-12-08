@@ -13,6 +13,7 @@ import { commentsToText } from "./api/review-comment-copy";
 import { groupAnnotationsByReply } from "./api/anno-groups";
 import { chatSurfaceOf, columnCountOf, emptySessionCopyOf, listSurfaceOf, switchSurfaceOf } from "./api/boot-state";
 import { entryTargetOf } from "./api/entry-target";
+import { mobileChatBackTargetOf } from "./api/mobile-back";
 import { createTailStore, type TailStore } from "./api/idb-store";
 import { TAIL_SCHEMA_VERSION, tailRecordOf, worthPersisting, type PersistedTail } from "./api/session-store";
 import { OPTIMISTIC_TTL_MS, insertRow, mergeServerRows, optimisticRowOf, removeRow, type OptimisticEntry } from "./api/optimistic-row";
@@ -1026,6 +1027,15 @@ export default function App() {
   useEffect(() => { setMobileActionsOpen(false); }, [sessionId, agent?.id]);
   const mobileHistoryPushed = useRef(false);
   const ignoreMobilePop = useRef(false);
+  /**
+   * 当前会话是不是「从手机导航里选进来的」（Task 0002 · feature f-ak1atrehekpe）。
+   *
+   * 只回答一件事：聊天页的「返回」有没有站内历史可退。
+   * 不从路由读（没有 router），也不读 `history.length`（含进入应用之前的页面，分不清内外）——
+   * 在导航的叶子动作里置位，判定在 `api/mobile-back.ts` 的纯函数里。
+   * 深链 / 通知 / 冷启动恢复都不经过这里，所以保持 false = 回根。
+   */
+  const mobileChatFromNav = useRef(false);
   useAppHeight();
   const { panelOpen, setPanelOpen, fileTabs, activeFileTabId, setActiveFileTabId, openFile, closeFileTab, updateTabPrefs } = useFilePanel();
   /*
@@ -1566,7 +1576,15 @@ export default function App() {
     else if (panelOpen) closeFilePanel();
   });
 
-  /** 手机导航入口：有会话时是“返回项目”，无会话时是“打开导航”；都从语义父级开始。 */
+  /**
+   * 聊天页左上角的「返回」（Task 0002）：有站内来源就退一层，没有历史就回根。
+   * 落点判定在 `mobileChatBackTargetOf`（纯函数，`test/mobile-back.test.mjs` 穷举）。
+   */
+  function mobileChatBack() {
+    openMobileNav(mobileChatBackTargetOf({ fromNav: mobileChatFromNav.current, projectId: selectedProjectId }));
+  }
+
+  /** 手机导航入口：有会话时是“返回”，无会话时是“打开导航”；都从语义父级开始。 */
   function openMobileNav(level: Level = "agents") {
     if (!isMobile) return;
     setMobileNavLevel(level);
@@ -5813,7 +5831,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         */}
         <header className="relative flex h-11 shrink-0 items-center gap-2 px-4 max-sm:h-auto max-sm:min-h-11 max-sm:pt-safe">
           {isMobile && (sessionId !== undefined ? (
-            <IconButton label="返回项目" onClick={() => openMobileNav("projects")}><AppIcon name="arrow-left" size={18} /></IconButton>
+            <IconButton label="返回" data-testid="mobile-chat-back" onClick={mobileChatBack}><AppIcon name="arrow-left" size={18} /></IconButton>
           ) : (
             <IconButton label="打开导航" onClick={() => openMobileNav("agents")}><AppIcon name="menu" size={18} /></IconButton>
           ))}
@@ -6822,6 +6840,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         onSelectAgent={async (item) => { const full = agents.find((entry) => entry.id === item.id); if (full !== undefined) await selectAgent(full); }}
         onSelectProject={async (project) => { const full = groups.find((group) => group.project.id === project.id)?.project; if (full !== undefined) selectProject(full); }}
         onOpenSession={(sid) => {
+          /* 从导航的会话列表进来 = 有站内来源：返回退一层到 sessions（Task 0002）。 */
+          mobileChatFromNav.current = true;
           dismissMobile(() => setMobileNav(false));
           /* 跨 Agent 子行：点它要用**所有者**拼 URL（reviewer P0）；sessions 里查不到就回落当前 Agent。 */
           const row = groups.flatMap((group) => group.sessions).find((entry) => entry.sessionId === sid);
@@ -6835,7 +6855,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           if (group === undefined) return;
           setOverview({ agentId: agent.id, projectId: pid, name: group.project.name });
         }}
-        onNewSession={() => { dismissMobile(() => setMobileNav(false)); void newSession(); }}
+        /* 导航里的「新建会话」也是从会话列表进来的：草稿→首条消息建会话后，返回仍应回 sessions。 */
+        onNewSession={() => { mobileChatFromNav.current = true; dismissMobile(() => setMobileNav(false)); void newSession(); }}
         onAddProject={() => { dismissMobile(() => setMobileNav(false)); setAddingProject(true); }}
         onConfigAgent={() => { dismissMobile(() => setMobileNav(false)); if (agent !== undefined) setConfigAgent(agent); }}
         /* 我的工作台（Task 0023 · 底座 ④的入口行）：关抽屉再开全屏表面（同一层 sentinel，不叠栈） */

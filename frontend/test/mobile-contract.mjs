@@ -128,7 +128,7 @@ for (const width of widths) {
     client: document.documentElement.clientWidth,
     rail: document.querySelector('nav[aria-label="左侧图标轨"]') !== null,
     menu: document.querySelector('button[aria-label="打开导航"]') !== null,
-    back: document.querySelector('button[aria-label="返回项目"]') !== null,
+    back: document.querySelector('[data-testid="mobile-chat-back"]') !== null,
     small: [...document.querySelectorAll("button")].filter((button) => button.offsetParent !== null)
       /*
        * 已知例外（与 `ui-contract.mjs` 用**同一个标记**，不写第二份名单）：
@@ -178,11 +178,16 @@ for (const width of widths) {
   });
   await page.waitForTimeout(150);
 
-  const navEntry = page.getByRole("button", { name: "打开导航" }).or(page.getByRole("button", { name: "返回项目" }));
+  const navEntry = page.getByRole("button", { name: "打开导航" }).or(page.getByTestId("mobile-chat-back"));
 
   // 系统返回：一次退一层，根级再退才关闭；不能直接离开应用。
+  // 本块从深链进入（无站内来源）→ 返回落在 agents 根级；先下钻一级，才验证“退一层”。
   await navEntry.click();
   await page.waitForTimeout(300);
+  if ((await page.locator('[data-testid="mobile-nav"]').getAttribute("data-mobile-level")) === "agents") {
+    await clickRow(page, "agents");
+    await page.waitForTimeout(700);
+  }
   const startLevel = await page.locator('[data-testid="mobile-nav"]').getAttribute("data-mobile-level");
   if (startLevel !== "agents") {
     await page.goBack();
@@ -459,7 +464,7 @@ for (const width of widths) {
    * Esc 只关它自己；插在中间会让后续断言依赖"关完之后抽屉恢复到哪一级"这种脆弱状态。
    */
   {
-    const navTrigger = page.getByRole("button", { name: "打开导航" }).or(page.getByRole("button", { name: "返回项目" }));
+    const navTrigger = page.getByRole("button", { name: "打开导航" }).or(page.getByTestId("mobile-chat-back"));
     if ((await page.locator('[data-testid="mobile-nav"]').count()) === 0) {
       await navTrigger.first().click();
       await page.waitForTimeout(600);
@@ -505,7 +510,7 @@ for (const width of widths) {
 
 // ── 横屏档（Task 0016 · P6-S1）────────────────────────────────────────────────
 // 844×390：iPhone 横屏。宽度超 640，但**粗指针 + 矮视口** → 必须留在移动布局，
-// 且命中区仍要 44（实测改前 28–36px：`返回项目` 28 / `完整历史` 32 / `设置` 36）。
+// 且命中区仍要 44（实测改前 28–36px：`返回` 28 / `完整历史` 32 / `设置` 36）。
 {
   const context = await browser.newContext({ viewport: { width: 844, height: 390 }, hasTouch: true, isMobile: true });
   const page = await context.newPage();
@@ -523,7 +528,7 @@ for (const width of widths) {
       .filter((el) => el.w < 44 || el.h < 44);
     return {
       rail: document.querySelector('nav[aria-label="左侧图标轨"]') !== null,
-      mobileNav: document.querySelector('button[aria-label="打开导航"],button[aria-label="返回项目"]') !== null,
+      mobileNav: document.querySelector('button[aria-label="打开导航"],[data-testid="mobile-chat-back"]') !== null,
       small,
       scroll: document.documentElement.scrollWidth,
       client: document.documentElement.clientWidth,
@@ -575,15 +580,15 @@ for (const width of widths) {
    * 那个失败与缓存逻辑无关，是**测量通道**的问题。
    *
    * 换成“等首屏元素真的出现”（testing 2.17 第 3 条 / 2.15）：要量的是按钮与清单页，
-   * 它们到了就能量。首屏入口按“打开导航 / 返回项目”之二出现（与下一行同一判据）。
+   * 它们到了就能量。首屏入口按“打开导航 / 返回”之二出现（与下一行同一判据）。
    */
   await page.goto(APP_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
   await page.waitForFunction(
-    () => [...document.querySelectorAll("button")].some((b) => ["打开导航", "返回项目"].includes(b.getAttribute("aria-label") ?? "")),
+    () => document.querySelector('[data-testid="mobile-chat-back"],button[aria-label="打开导航"]') !== null,
     null, { timeout: 60_000 },
   ).catch(() => {});
   await page.waitForTimeout(1200);
-  const navTrigger = page.getByRole("button", { name: "打开导航" }).or(page.getByRole("button", { name: "返回项目" }));
+  const navTrigger = page.getByRole("button", { name: "打开导航" }).or(page.getByTestId("mobile-chat-back"));
   if (await navTrigger.count() > 0) {
     await navTrigger.first().click();
     await page.waitForTimeout(700);
@@ -607,7 +612,7 @@ for (const width of widths) {
       await page.waitForFunction(() => document.querySelectorAll('[data-testid="message"]').length > 0, { timeout: 30000 }).catch(() => {});
       const visibleMs = Date.now() - started;
       await page.waitForTimeout(2500);
-      await page.getByRole("button", { name: "返回项目" }).first().click();
+      await page.getByTestId("mobile-chat-back").first().click();
       await page.waitForTimeout(1200);
       for (let i = 0; i < 3; i += 1) {
         if ((await page.locator('[data-mobile-level="projects"]').count()) > 0) break;
@@ -661,7 +666,7 @@ for (const width of widths) {
 
   await page.goto(APP_URL, { waitUntil: "networkidle" });
   await page.waitForTimeout(1500);
-  const navTrigger = page.getByRole("button", { name: "打开导航" }).or(page.getByRole("button", { name: "返回项目" }));
+  const navTrigger = page.getByRole("button", { name: "打开导航" }).or(page.getByTestId("mobile-chat-back"));
   if (await navTrigger.count() > 0) {
     await navTrigger.first().click();
     await page.waitForTimeout(700);
@@ -976,7 +981,7 @@ for (const width of [360, 390]) {
   const page = await context.newPage();
   await page.goto(APP_URL, { waitUntil: "networkidle" });
   await page.waitForTimeout(700);
-  const navEntry3 = page.getByRole("button", { name: "打开导航" }).or(page.getByRole("button", { name: "返回项目" }));
+  const navEntry3 = page.getByRole("button", { name: "打开导航" }).or(page.getByTestId("mobile-chat-back"));
   if (await navEntry3.count() > 0) {
     await navEntry3.first().click();
     await page.waitForTimeout(700);
@@ -1046,7 +1051,7 @@ for (const width of [360, 390]) {
   }
 
   // 助手配置（从抽屉进）
-  const navEntry2 = page.getByRole("button", { name: "打开导航" }).or(page.getByRole("button", { name: "返回项目" }));
+  const navEntry2 = page.getByRole("button", { name: "打开导航" }).or(page.getByTestId("mobile-chat-back"));
   if (await navEntry2.count() > 0) {
     await navEntry2.first().click({ force: true });
     await page.waitForTimeout(700);

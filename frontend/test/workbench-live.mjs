@@ -384,13 +384,13 @@ for (const vp of [900, 760, 700]) {
   const mobile = await browser.newPage({ viewport: { width: 390, height: 844 } });
   await mobile.goto(APP_URL, { waitUntil: "networkidle" });
   await mobile.waitForTimeout(400);
-  // 默认可能已恢复上次会话（头部是「返回项目」而非「打开导航」）——两种入口都处理
+  // 默认可能已恢复上次会话（头部是「返回」而非「打开导航」）——两种入口都处理
   const openNav = mobile.getByRole("button", { name: "打开导航" });
-  const backBtn = mobile.getByRole("button", { name: "返回项目" });
+  const backBtn = mobile.getByTestId("mobile-chat-back");
   if (await backBtn.count() > 0) { await backBtn.click(); }
   else { await openNav.click(); }
   await mobile.locator('[data-testid="mobile-nav"]').waitFor();
-  // 「我的工作台」在抽屉第一级顶部；「返回项目」打开的是 projects 层，先回 agents 层
+  // 「我的工作台」在抽屉第一级顶部；「返回」的落点由来源决定（无站内历史时在 agents 层），先回 agents 层
   if ((await mobile.locator('[data-testid="mobile-nav"]').getAttribute("data-mobile-level")) !== "agents") {
     await mobile.getByRole("button", { name: "返回上一级" }).click();
     await mobile.waitForTimeout(200);

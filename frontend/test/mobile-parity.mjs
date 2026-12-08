@@ -220,7 +220,7 @@ async function ensureSurfaces() {
     return true;
   };
   await page.waitForTimeout(200);
-  const navEntry = page.getByRole("button", { name: "打开导航" }).or(page.getByRole("button", { name: "返回项目" }));
+  const navEntry = page.getByRole("button", { name: "打开导航" }).or(page.getByTestId("mobile-chat-back"));
   if (await navEntry.count() > 0) {
     await navEntry.first().click();
     await page.waitForTimeout(700);
