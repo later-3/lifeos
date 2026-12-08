@@ -4863,7 +4863,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    */
   const sessionRowCount = groups.reduce((sum, group) => sum + group.sessions.length, 0);
   const agentSurface = listSurfaceOf({ ready: agentsReady, count: agents.length, mode: surfaceMode });
-  const sessionSurface = listSurfaceOf({ ready: groupsReady, count: groups.length, mode: surfaceMode });
+  const sessionSurface = listSurfaceOf({ ready: groupsReady, count: groups.length, mode: surfaceMode, failed: groupsFailure !== undefined });
   /** 日期分桶的 now：每次渲染取一次（跨天后的首次重渲染自动迁移桶，拍板 D2）。 */
   const now = new Date();
   const leftColumns = (
@@ -4933,7 +4933,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         <>
           <ResizeColumn resizeKey="c2" width={box.c2} ariaLabel="会话列" onStart={(event) => beginDrag("c2", event)}
             testId="groups-panel" className="flex-col border-r border-nav-line bg-nav-bg">
-            <GroupsColumnHeader count={columnCountOf({ ready: groupsReady, count: sessionRowCount })} onHide={() => setShowGroups(false)} />
+            <GroupsColumnHeader count={columnCountOf({ ready: groupsReady, count: sessionRowCount, failed: groupsFailure !== undefined })} onHide={() => setShowGroups(false)} />
             {/* 行内容=用户数据（名称/计数会变）：截图基线只比骨架，不把数据纳入契约 */}
             <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2" data-shot-mask="session-rows">
               {/* 同助手列：骨架 / 真空态 / 内容三选一，互斥（Task 0019）。

@@ -70,14 +70,15 @@
     "test:feature": "node frontend/test/feature-label.mjs",
     "test:boot": "node frontend/test/boot-frames.mjs",
     "probe:frontend": "node scripts/frontend-probes.mjs",
-    "test:quick": "node frontend/test/new-session-draft.mjs && node frontend/test/jump-to-latest.mjs && node frontend/test/md-render-contract.mjs && node frontend/test/composer-scope.mjs && node frontend/test/layer-paint.mjs && node frontend/test/turn-conclusion.mjs && node frontend/test/window-expand.mjs && node frontend/test/composer-isolation.mjs && node frontend/test/tool-images.mjs && node frontend/test/error-overflow.mjs && node frontend/test/stop-settles.mjs && node frontend/test/turn-heads.mjs",
+    "test:quick": "node frontend/test/new-session-draft.mjs && node frontend/test/jump-to-latest.mjs && node frontend/test/md-render-contract.mjs && node frontend/test/composer-scope.mjs && node frontend/test/layer-paint.mjs && node frontend/test/turn-conclusion.mjs && node frontend/test/window-expand.mjs && node frontend/test/composer-isolation.mjs && node frontend/test/tool-images.mjs && node frontend/test/error-overflow.mjs && node frontend/test/stop-settles.mjs && node frontend/test/turn-heads.mjs && node frontend/test/groups-failure.mjs",
     "test:window": "node frontend/test/window-expand.mjs",
     "test:composer:isolation": "node frontend/test/composer-isolation.mjs",
     "test:tool-images": "node frontend/test/tool-images.mjs",
     "test:queue": "node frontend/test/queue-contract.mjs",
     "test:notices": "node frontend/test/notices-contract.mjs",
     "test:heads": "node frontend/test/turn-heads.mjs",
-    "test:error": "node frontend/test/error-overflow.mjs"
+    "test:error": "node frontend/test/error-overflow.mjs",
+    "test:groups-failure": "node frontend/test/groups-failure.mjs"
   },
   "type": "module",
   "devDependencies": {

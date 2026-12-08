@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mimeTypeOfImagePath, resolveServeTarget, withinRoots } from "../src/attachment-serve.ts";
+import { mimeTypeOfImagePath, needsReferencedSet, resolveServeTarget, withinRoots } from "../src/attachment-serve.ts";
 import { attachmentUrlOf, imageRefOfPath } from "../src/attachment-ref.ts";
 
 // ── 纯函数：扩展名 → MIME ────────────────────────────────────────────────────
@@ -150,4 +150,31 @@ test("resolveServeTarget：既不在根内又没被引用 → 仍然 403（不�
   const result = await resolveServeTarget("/etc/hosts.png", [root], new Set(["/tmp/other.png"]));
   assert.ok("code" in result);
   assert.equal(result.status, 403);
+});
+
+// ── 只读判定：这个请求需不需要「会话引用集合」（Task 0054） ──────────────────
+
+test("needsReferencedSet：根内的图**不需要**集合（这就是 6 并发不再扫全库的那一条）", () => {
+  const roots = ["/Users/me/.lifeos", "/Users/me/Code"];
+  assert.equal(needsReferencedSet("/Users/me/.lifeos/attachments/aa/x.png", roots), false);
+  assert.equal(needsReferencedSet("/Users/me/.lifeos/agents/a/projects/p/tasks/t/evidence/s.png", roots), false);
+  assert.equal(needsReferencedSet("/Users/me/Code/app/docs/x.png", roots), false);
+});
+
+test("needsReferencedSet：越界图片**需要**集合；非图片/空/非法字符**不需要**（它们先被别的闸拒掉）", () => {
+  const roots = ["/Users/me/.lifeos"];
+  assert.equal(needsReferencedSet("/tmp/shot.png", roots), true, "工具 read 读过的 /tmp 图：要靠引用行放行");
+  assert.equal(needsReferencedSet("/etc/passwd.png", roots), true, "越界图片：需要集合，再由引用判定");
+  // 下列都走不到越权判定（400 先拒），扫全库没有任何意义
+  assert.equal(needsReferencedSet("/tmp/note.txt", roots), false, "非图片扩展名");
+  assert.equal(needsReferencedSet("/tmp/noext", roots), false);
+  assert.equal(needsReferencedSet(undefined, roots), false);
+  assert.equal(needsReferencedSet("   ", roots), false);
+  assert.equal(needsReferencedSet("/tmp/a\nb.png", roots), false, "含换行：非法字符，先 400");
+  assert.equal(needsReferencedSet("/tmp/a\u0000b.png", roots), false);
+});
+
+test("needsReferencedSet：前缀相似但不相同的根不能让「根内」误判", () => {
+  // `/Users/me/.lifeos-dev` 不在 `/Users/me/.lifeos` 内 → 需要集合（与 withinRoots 同一条规则）
+  assert.equal(needsReferencedSet("/Users/me/.lifeos-dev/0002/evidence/x.png", ["/Users/me/.lifeos"]), true);
 });

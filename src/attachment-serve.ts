@@ -64,6 +64,24 @@ export function isReferenced(path: string, referenced: ReferencedPaths): boolean
   return referenced.has(resolve(path));
 }
 
+/**
+ * 这个请求**需不需要**「会话引用集合」才能判定（Task 0054）。
+ *
+ * 为什么必须有这一问：端点以前无条件 `await referencedImagePaths(home)`，而那个集合只用于
+ * **越界路径**的放行（`resolveServeTarget` 的 `!withinRoots(...) && !isReferenced(...)`）。
+ * 家目录是默认根（`fs.ts:21`），所以 `~/.lifeos/**` 下的图（用户附件、任务证据截图）**自足**，
+ * 那份集合一次也用不上 —— 旧实现却让每张图都付全库扫描（实测 2.98 s/次，6 并发 21 s）。
+ *
+ * 判据与 `resolveServeTarget` 的拒绝顺序一一对应：空/非法字符/非图片 → 根本走不到越权判定；
+ * 根内 → 自足；只剩「越界 + 图片」才需要集合。纯函数，可离线穷举。
+ */
+export function needsReferencedSet(rawPath: string | undefined, roots: readonly string[]): boolean {
+  if (rawPath === undefined || rawPath.trim() === "") return false;
+  if (/[\u0000\r\n]/.test(rawPath)) return false;
+  if (mimeTypeOfImagePath(rawPath) === undefined) return false;
+  return !withinRoots(rawPath, roots);
+}
+
 /** 越权检查：resolve 之后必须等于某个根或在其前缀内（与 `fs.ts` 的 `guardWithinRoots` 同一条规则）。 */
 export function withinRoots(target: string, roots: readonly string[]): boolean {
   const absolute = resolve(target);
@@ -119,8 +137,10 @@ export async function readServeBytes(path: string): Promise<Buffer | undefined> 
 export async function loadAttachmentForServe(
   rawPath: string | undefined,
   referenced?: ReferencedPaths,
+  /** 端点已经读过的根（Task 0054）：调用方要先用它判 `needsReferencedSet`，不必再读一次。 */
+  knownRoots?: readonly string[],
 ): Promise<{ bytes: Buffer; mimeType: string; path: string; mtimeMs: number } | ServeError> {
-  const roots = await readRoots();
+  const roots = knownRoots ?? await readRoots();
   const target = await resolveServeTarget(rawPath, roots, referenced);
   if ("code" in target) return target;
   const bytes = await readServeBytes(target.path);
