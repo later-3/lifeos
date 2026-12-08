@@ -6,7 +6,7 @@
 // 模型优先级 A（有效默认）：Agent 个人（workspace/config.json）→ 系统（config/settings.json）
 // → 模型清单第一项（Life OS 隐式默认，和 Agent 配置弹窗的 fallback 同源）→ 都没有才交给 Pi 回落。
 // “有效默认”必须同时给新会话和顶部显示用，否则界面显示的模型和真正会用的模型会分叉。
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import type { InlineExtension } from "@earendil-works/pi-coding-agent";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { applyImageBudget, imageBytesOf } from "./image-budget.ts";
@@ -33,6 +33,9 @@ const readJson = async (path: string): Promise<Record<string, unknown> | undefin
   readFile(path, "utf8").then((text) => JSON.parse(text) as Record<string, unknown>, () => undefined);
 const readText = async (path: string): Promise<string | undefined> =>
   readFile(path, "utf8").then((text) => text, () => undefined);
+/** 文件大小（字节）；读不到 → undefined（按需索引行写“大小未知”，不编数字）。 */
+const fileSizeOf = async (path: string): Promise<number | undefined> =>
+  stat(path).then((info) => info.size, () => undefined);
 
 function toChoice(data: Record<string, unknown> | undefined): ModelChoice | undefined {
   if (data === undefined) return undefined;
@@ -72,21 +75,37 @@ async function readCatalogModelChoice(): Promise<ModelChoice | undefined> {
   return undefined;
 }
 
-type SpecIndexEntry = { id?: unknown; path?: unknown };
+type SpecIndexEntry = { id?: unknown; path?: unknown; required?: unknown };
 
-/** 读一层的 specs/index.json，返回主题正文路径（只允许本层目录内，防止索引越界）。 */
-async function readSpecPaths(root: string): Promise<string[]> {
+/** 一条规范的加载方式（Task 0064）。 */
+export type SpecEntry = {
+  path: string;
+  /** 索引里的 id（按需索引行用它当标题；缺省用目录名）。 */
+  id: string;
+  /**
+   * 是否必读：**缺省 = 必读**（保守方向）。
+   *
+   * 为什么缺省必读（Task 0064 · 2026-12-08 用户拍板）：漏标的代价是「多注入几 KB」，
+   * 而「该必读的被漏标成按需」的代价是 **Agent 违反纪律且没人发现**。方向必须选安全的那边。
+   * 显式写 `"required": false` 才变成按需（只注入一行索引，正文由 Agent 自己 read）。
+   */
+  required: boolean;
+};
+
+/** 读一层的 specs/index.json，返回规范条目（只允许本层目录内，防止索引越界）。 */
+async function readSpecEntries(root: string): Promise<SpecEntry[]> {
   const data = await readJson(join(root, "index.json"));
   const entries = data?.specs;
   if (!Array.isArray(entries)) return [];
   const rootAbs = resolve(root);
-  const out: string[] = [];
+  const out: SpecEntry[] = [];
   for (const entry of entries as SpecIndexEntry[]) {
     if (typeof entry.path !== "string" || entry.path.trim() === "") continue;
     const path = resolve(rootAbs, entry.path);
     const rel = relative(rootAbs, path);
     if (rel.startsWith("..") || isAbsolute(rel) || rel === "") continue;
-    out.push(path);
+    const id = typeof entry.id === "string" && entry.id.trim() !== "" ? entry.id.trim() : basename(resolve(path, ".."));
+    out.push({ path, id, required: entry.required !== false });
   }
   return out;
 }
@@ -176,6 +195,14 @@ export async function buildPromptParts(agentId: string, projectId: string, taskI
     { label: "共享 workspace", root: join(sharedWorkspace, "specs") },
     ...(projectId !== "workspace" ? [{ label: `共享项目 ${projectId}`, root: join(sharedProject, "specs") }] : []),
     { label: `Agent × 项目 ${projectId}`, root: join(projectDir, "specs") },
+    /*
+     * feature 层（Task 0064 补）：协议 §5.1 说 feature 层有 `specs/`，实际目录也有，
+     * 但此前的 `specRoots` 只有四层（共享 workspace / 共享项目 / Agent×项目 / Task）——
+     * **写在 feature 里的规范没有任何 Agent 会看到**。位置按协议 §4.3 插在 Agent×项目之后、Task 之前。
+     */
+    ...(featureId !== undefined && featureId !== ""
+      ? [{ label: `feature ${featureId}`, root: join(sharedFeatureDirOf(projectId, featureId), "specs") }]
+      : []),
   ];
 
   // 当前 feature（协议 §9）：只给路径提示，不注入 feature.json 正文（文件就是接口，agent 自己看）。
@@ -203,14 +230,37 @@ export async function buildPromptParts(agentId: string, projectId: string, taskI
     specRoots.push({ label: `Task ${taskLabel}`, root: join(taskDir, "specs") });
   }
 
+  /*
+   * 规范分级加载（Task 0064 · 2026-12-08 用户拍板）：
+   * - `required !== false` → 注入**正文**（必读）；
+   * - `required === false` → 只注入一行**索引**（标题 + 路径 + 大小），正文由 Agent 自己 read。
+   *
+   * 为什么：实测每轮注入 ≈126.5K 字符，其中与当前任务无关的占大头（一个后端任务也注入了
+   * 24.1 KB 的前端规范）。必读控制在「协作纪律 + 当前 Task」这个量级上。
+   * 按需项靠两类东西驱动：①类型规则里的「开工先读」清单 ②Task 的《收尾》里写「读了哪几份规范」。
+   */
   const seenSpecs = new Set<string>();
+  const onDemand: string[] = [];
   for (const { label, root } of specRoots) {
-    for (const path of await readSpecPaths(root)) {
-      if (seenSpecs.has(path)) continue; // 同一份正文只加载一次
-      seenSpecs.add(path);
-      const topic = basename(resolve(path, ".."));
-      await pushFile(`规范 · ${label} · ${topic}`, path);
+    for (const entry of await readSpecEntries(root)) {
+      if (seenSpecs.has(entry.path)) continue; // 同一份只处理一次（正文或索引行都算）
+      seenSpecs.add(entry.path);
+      const topic = basename(resolve(entry.path, ".."));
+      if (entry.required) {
+        await pushFile(`规范 · ${label} · ${topic}`, entry.path);
+        continue;
+      }
+      const bytes = await fileSizeOf(entry.path);
+      const size = bytes === undefined ? "大小未知" : `${(bytes / 1024).toFixed(1)} KB`;
+      onDemand.push(`- ${entry.id}（${label}）：${entry.path}（${size}）`);
     }
+  }
+  if (onDemand.length > 0) {
+    /*
+     * 按需规范**只给索引**。跑完一节必须能让 Agent 自己判断「这次要不要读」——
+     * 所以带上路径与大小（大小是“值不值得读”的成本提示）。
+     */
+    sections.push(`## 按需规范索引（要用的自己 read）\n\n${onDemand.join("\n")}`);
   }
 
   // 项目仓库自己的规范：只读「项目目录本身」这一份（外部项目才有；不继承父目录）。
