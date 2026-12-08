@@ -105,7 +105,7 @@ import { ConfirmDialog } from "./design/overlay";
 import { ComposerButton, EmptyState, IconButton, Label, Row, SessionRow, Skeleton, ClickableRow } from "./design/ui";
 import { SessionTreeToggle } from "./views/session-tree-toggle";
 import { buildHeaderSegments, findSessionRow, headerTaskOf, headerTitleOf, joinHeaderSegments, taskTitleKey } from "./api/header-strip";
-import { mergeTaskTitles, shouldRequest } from "./api/task-title-cache";
+import { shouldRequest } from "./api/task-title-cache";
 import { writeDraft } from "./api/composer-draft";
 import { historyNavigate, inputHistoryOf, NO_HISTORY_CURSOR, type HistoryCursor } from "./api/input-history";
 import type { SessionRow as SessionRowData } from "../../src/session-rows.ts";
@@ -904,19 +904,18 @@ export default function App() {
   const [agentDefaultModel, setAgentDefaultModel] = useState<{ provider: string; id: string }>();
   /** 无会话时头部 thinking 段用：新会话将拿到的档位（Agent 配置 → settings → Pi 默认） */
   const [agentDefaultThinking, setAgentDefaultThinking] = useState<string>();
-  // 头部状态条 task 段：activeTaskId → 任务标题（Task 0002）；缺失时按需拉一次清单（缺段只显示 ID）。
-  const [taskTitles, setTaskTitles] = useState<Record<string, string>>({});
+  // 头部状态条 task 段：
+  // - **有会话**：直接取行对象的 `task`（`SessionRow.task` 带标题与 feature，Task 0011）——不查清单；
+  // - **无会话**（草稿）：显示项目默认 Task，需要查一次 `/tasks`（见下方 effect）。
   /** 项目默认 Task 缓存（key = taskTitleKey(agent, project, "default")）：无会话时头部显示它 */
   const [projectDefaultTasks, setProjectDefaultTasks] = useState<Record<string, { id: string; title: string }>>({});
   /**
-   * 已经**请求过**任务清单的 key（Task 0008 修复）。
+   * 已经**请求过**默认 Task 清单的 key（Task 0008 修复）。
    *
-   * 守卫不能用"缓存里有值"：清单里没有该 taskId（task.md 缺字段、项目搬过）或项目
-   * 连默认 Task 都没有时，缓存永远补不上 → effect 每次渲染都重发一次。
+   * 守卫不能用"缓存里有值"：项目连默认 Task 都没有时，缓存永远补不上 → effect 每次渲染都重发一次。
    * 实测：`{"items":[]}` 的应答让页面 **3 秒发了 2664 次** /tasks。
    * 规则与单测见 `frontend/src/task-title-cache.ts` / `test/task-title-cache.test.mjs`。
    */
-  const requestedTaskTitles = useRef<Set<string>>(new Set());
   const requestedDefaultTasks = useRef<Set<string>>(new Set());
   const [activeTool, setActiveTool] = useState<string>();
   const toast = useToast();
@@ -4561,42 +4560,33 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     projectSessionCount: groups.find((group) => group.project.id === selectedProjectId)?.sessions.length ?? 0,
   });
 
-  // 头部 task 段：有会话用会话的 Task，无会话用项目默认 Task（纯函数规则见 header-strip.ts 的 headerTaskOf）
+  /**
+   * 头部项目段：**会话自己的项目**优先（Task 0011）。
+   *
+   * `selectedProjectId` 与 `sessionId` 是两份独立状态：点另一个项目的会话行 / 分组头之后
+   * 两者就会不一致。旧写法用 `currentGroup`（选中项目）冒充会话的项目，于是 lifeos 的会话
+   * 在头部显示成 `workspace`。无会话（草稿）时才用选中项目 —— 那时它是唯一事实。
+   */
+  const headerProjectName = currentSessionItem?.project.name ?? currentGroup?.project.name ?? "";
+  /**
+   * 头部 feature 段：显示规则只在 `featureLabelOf()` 一处（`f-default` →「默认」、
+   * 有 title → title、有 id 无 title → id、无 task → undefined 即段缺席）。
+   */
+  const headerFeatureName = featureLabelOf(currentSessionItem?.task)?.text;
+
+  // 头部 task 段：有会话用**会话行自己的** Task（标题随行一起下发，不用再查），
+  // 无会话用项目默认 Task（纯函数规则见 header-strip.ts 的 headerTaskOf）。
   const headerTaskScope = { agentId: agent?.id ?? "", projectId: currentGroup?.project.id ?? selectedProjectId ?? "workspace" };
   const projectDefaultTask = projectDefaultTasks[taskTitleKey(headerTaskScope.agentId, headerTaskScope.projectId, "default")];
   const headerTask = headerTaskOf({
     hasSession: sessionId !== undefined,
-    sessionTaskId: meta?.activeTaskId,
-    ...(meta?.activeTaskId != null
-      ? { sessionTaskTitle: taskTitles[taskTitleKey(headerTaskScope.agentId, headerTaskScope.projectId, meta.activeTaskId)] }
-      : {}),
+    sessionTaskId: currentSessionItem?.task?.id,
+    ...(currentSessionItem?.task?.title !== undefined ? { sessionTaskTitle: currentSessionItem.task.title } : {}),
     ...(projectDefaultTask !== undefined ? { projectDefaultTask } : {}),
   });
 
-  // 头部状态条 task 段：activeTaskId 有值而标题缺失时，按需拉一次任务清单（Task 0002；头部 task 段与默认 Task 共用这个端点）。加载失败时该段回退为只显示 ID。
-  useEffect(() => {
-    const taskId = meta?.activeTaskId;
-    const aid = agent?.id;
-    if (aid === undefined || taskId == null) return;
-    const pid = currentGroup?.project.id ?? selectedProjectId ?? "workspace";
-    const key = taskTitleKey(aid, pid, taskId);
-    if (taskTitles[key] !== undefined) return;
-    if (!shouldRequest(requestedTaskTitles.current, key)) return;
-    let cancelled = false;
-    void fetch(`/api/agents/${aid}/projects/${pid}/tasks`)
-      .then((response) => response.ok ? response.json() as Promise<{ items?: TaskItem[] }> : undefined)
-      .then((data) => {
-        // 200 就算请求过（哪怕清单里没有这个 key）：这正是"永远补不上"的那个 key。
-        if (cancelled || data?.items === undefined) return;
-        requestedTaskTitles.current.add(key);
-        setTaskTitles((previous) => mergeTaskTitles(previous, (id) => taskTitleKey(aid, pid, id), data.items!));
-      })
-      .catch(() => { /* 失败可见性：task 段回退为只显示 ID；没记 attempted，依赖变化时会重试 */ });
-    return () => { cancelled = true; };
-  }, [agent?.id, meta?.activeTaskId, currentGroup?.project.id, selectedProjectId, taskTitles]);
-
   // 无会话时头部也要有 task 段：显示**项目默认 Task**（新建会话必然绑到它，见 headerTaskOf 的注释）。
-  // 有会话时不拉这个列表——会话的 Task 由 activeTaskId 决定，拿默认顶上会撒谎。
+  // 有会话时不拉这个列表——会话的 Task 由它自己的行对象决定，拿默认顶上会撒谎。
   useEffect(() => {
     const aid = agent?.id;
     const pid = currentGroup?.project.id ?? selectedProjectId;
@@ -5455,6 +5445,27 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     ? (meta?.model ?? agentDefaultModel)
     : agentDefaultModel;
 
+  /**
+   * 头部副标题的**唯一**组装点（Task 0011）：`title` 属性与可见文字共用同一份，不再各拼一次。
+   *
+   * 三段（项目 / feature / task）都来自**会话自己的行对象**；只有草稿态才用选中项目
+   * 与它的默认 Task。改前项目段用 `currentGroup`（选中项目）——两者不一致时
+   * 一条 lifeos 的会话会显示成 `workspace`，task 标题也拿 workspace 去查、于是只剩裸 id。
+   */
+  const headerSegments = buildHeaderSegments({
+    agentName: agent?.name ?? "",
+    // 只有 Agent↔Agent 的会话才有对端（用户↔Agent 的对端就是当前 Agent，写了是重复）
+    ...(currentSessionItem?.peer != null ? { peerName: currentSessionItem.peer.name } : {}),
+    projectName: headerProjectName,
+    ...(headerFeatureName !== undefined ? { featureName: headerFeatureName } : {}),
+    sessionTitle,
+    headerModel: headerModel ?? null,
+    thinkingLevel: sessionId !== undefined ? meta?.thinkingLevel : agentDefaultThinking,
+    activeTaskId: headerTask?.id,
+    taskTitle: headerTask?.title,
+  });
+  const headerMetaText = joinHeaderSegments(headerSegments);
+
   return (
     <div className="relative flex bg-surface text-ink-900" style={{ height: "var(--app-height, 100dvh)" }}>
       {!isMobile && <NavRail groups={railGroups} bottom={railBottom} />}
@@ -5535,28 +5546,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
             <h1 className="truncate text-body font-semibold text-ink-900">{headerTitle}</h1>
             {/* truncate 时必须带 title：手机上实测只剩 "Life Agent · workspace · …"，
                 后半段（模型 / 档位 / 任务）被截掉且没有悬停提示 = 信息不可达。 */}
-            <p className="truncate text-micro text-ink-500" data-testid="header-meta"
-              title={joinHeaderSegments(buildHeaderSegments({
-                agentName: agent?.name ?? "",
-                ...(currentSessionItem?.peer != null ? { peerName: currentSessionItem.peer.name } : {}),
-                projectName: currentGroup?.project.name ?? "",
-                sessionTitle,
-                headerModel: headerModel ?? null,
-                thinkingLevel: sessionId !== undefined ? meta?.thinkingLevel : agentDefaultThinking,
-                activeTaskId: headerTask?.id,
-                taskTitle: headerTask?.title,
-              }))}>
-              {joinHeaderSegments(buildHeaderSegments({
-                agentName: agent?.name ?? "",
-                // 只有 Agent↔Agent 的会话才有对端（用户↔Agent 的对端就是当前 Agent，写了是重复）
-                ...(currentSessionItem?.peer != null ? { peerName: currentSessionItem.peer.name } : {}),
-                projectName: currentGroup?.project.name ?? "",
-                sessionTitle,
-                headerModel: headerModel ?? null,
-                thinkingLevel: sessionId !== undefined ? meta?.thinkingLevel : agentDefaultThinking,
-                activeTaskId: headerTask?.id,
-                taskTitle: headerTask?.title,
-              }))}
+            <p className="truncate text-micro text-ink-500" data-testid="header-meta" title={headerMetaText}>
+              {headerMetaText}
             </p>
           </div>
           <span className="ml-auto" />

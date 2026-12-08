@@ -89,6 +89,28 @@ test("无会话 + 默认 Task：头部确实产出 task 段（端到端组合）
   assert.equal(joinHeaderSegments(segments), "Frontend Developer · lifeos · command/z-ai/glm-5.3-flash · 0001 默认");
 });
 
+test("feature 段（Task 0011）：位置在 project 之后、model 之前；无 feature 时整段缺席", () => {
+  const withFeature = buildHeaderSegments({ ...base, featureName: "多Agent群聊协作" });
+  assert.deepEqual(withFeature.map((s) => s.id), ["agent", "project", "feature", "model"]);
+  assert.equal(joinHeaderSegments(withFeature), "coder · lifeos · 多Agent群聊协作 · z-ai/glm-5.3-flash");
+
+  // 缺席不是空串：不产生 ` ·  · ` 这种悬空分隔符
+  for (const missing of [undefined, ""]) {
+    const segments = buildHeaderSegments({ ...base, ...(missing === undefined ? {} : { featureName: missing }) });
+    assert.equal(segments.some((s) => s.id === "feature"), false);
+    assert.equal(joinHeaderSegments(segments), "coder · lifeos · z-ai/glm-5.3-flash");
+  }
+});
+
+test("feature 段与 task 段共存：feature 在 model 前，task 留在末尾（五段顺序）", () => {
+  const segments = buildHeaderSegments({
+    ...base, featureName: "多Agent群聊协作", thinkingLevel: "max", activeTaskId: "0062", taskTitle: "工具权限统一管理",
+  });
+  assert.deepEqual(segments.map((s) => s.id), ["agent", "project", "feature", "model", "thinking", "task"]);
+  assert.equal(joinHeaderSegments(segments),
+    "coder · lifeos · 多Agent群聊协作 · z-ai/glm-5.3-flash · max · 0062 工具权限统一管理");
+});
+
 test("对端段（Agent↔Agent）：显示 `agent ↔ peer`，用户↔Agent 不显示", () => {
   const base = {
     agentName: "Life Agent", projectName: "lifeos", sessionTitle: "M1 设计评审",

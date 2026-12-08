@@ -1,5 +1,5 @@
 // 头部状态条（header strip）分段容器（Task 0002）：
-// header 副标题 = 若干分段（agent/project/model/thinking/task）按序 join(" · ")；
+// header 副标题 = 若干分段（agent/peer/project/feature/model/thinking/task）按序 join(" · ")；
 // 增删/调整 = 增删段；将来给某段挂 action（点击切换模型/思考等）不改容器。
 // 纯函数：frontend 2.7（可穷举测试）；测试 test/header-strip.test.mjs。
 export type HeaderSegment = { id: string; text: string };
@@ -98,7 +98,19 @@ export type HeaderStripInput = {
    * 用户 ↔ Agent 的会话不给（对端就是 agentName 本身，写了是重复）。
    */
   peerName?: string;
+  /**
+   * 项目段。**必须是会话自己的项目**（Task 0011）：会话属于某个项目，
+   * 而 `selectedProjectId` 是另一份状态；用选中项目冒充会话的项目，
+   * 就会让一条 lifeos 的会话显示成 workspace。草稿态（无会话）才用选中项目。
+   */
   projectName: string;
+  /**
+   * feature 段（Task 0011）：会话所属需求的**人读名**，取自 `featureLabelOf(task).text`。
+   *
+   * 显示规则不在本函数里重写：`f-default` → 「默认」、有 title → title、有 id 无 title → id、
+   * 没有 task → `undefined`（**段缺席**，不是空串）。位置固定在 project 之后、model 之前。
+   */
+  featureName?: string;
   sessionTitle: string;
   headerModel: { provider: string; id: string } | null;
   thinkingLevel: string | undefined;
@@ -120,6 +132,10 @@ export function buildHeaderSegments(input: HeaderStripInput): HeaderSegment[] {
       segments.push({ id: "peer", text: `↔ ${input.peerName}` });
     }
     if (project !== undefined) segments.push({ id: "project", text: project });
+    // feature 紧跟在 project 之后：两者都是「这条会话属于哪里」，任务段留在末尾。
+    if (input.featureName !== undefined && input.featureName !== "") {
+      segments.push({ id: "feature", text: input.featureName });
+    }
   }
   if (input.headerModel != null) segments.push({ id: "model", text: `${input.headerModel.provider}/${input.headerModel.id}` });
   if (input.thinkingLevel != null && input.thinkingLevel !== "") segments.push({ id: "thinking", text: input.thinkingLevel });
