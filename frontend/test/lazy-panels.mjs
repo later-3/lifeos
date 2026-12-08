@@ -16,6 +16,7 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const dist = join(root, "frontend/dist");
@@ -89,6 +90,52 @@ for (const panel of PANELS) {
   check(`${panel} 不在首屏`, !firstSources.has(file));
   check(`${panel} 在动态 chunk`, dynamicSources.has(file));
 }
+
+/*
+ * 结构断言（不靠浏览器）：每个 lazy 组件的**每一处 JSX 用法**都必须包在 `<LazyPanel>` 里。
+ * 漏包时 React 会在渲染时抛 "A component suspended while rendering, but no fallback UI was specified"
+ * —— 表现为点开面板白屏/崩页。这一条把该错误挡在提交前。
+ */
+const appPath = resolve(root, "frontend/src/App.tsx");
+const app = ts.createSourceFile(appPath, readFileSync(appPath, "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+
+const lazyNames = new Set();
+const visitTop = (node) => {
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined
+    && ts.isCallExpression(node.initializer) && node.initializer.expression.getText(app) === "lazy") {
+    lazyNames.add(node.name.text);
+  }
+  ts.forEachChild(node, visitTop);
+};
+visitTop(app);
+
+const usages = new Map([...lazyNames].map((name) => [name, 0]));
+const unwrapped = [];
+function walkJsx(node, stack) {
+  let next = stack;
+  if (ts.isJsxElement(node)) {
+    const tag = node.openingElement.tagName.getText(app);
+    if (lazyNames.has(tag)) {
+      usages.set(tag, (usages.get(tag) ?? 0) + 1);
+      if (!stack.includes("LazyPanel")) unwrapped.push(`${tag}（App.tsx:${app.getLineAndCharacterOfPosition(node.getStart(app)).line + 1}）`);
+    }
+    next = [...stack, tag];
+  } else if (ts.isJsxSelfClosingElement(node)) {
+    const tag = node.tagName.getText(app);
+    if (lazyNames.has(tag)) {
+      usages.set(tag, (usages.get(tag) ?? 0) + 1);
+      if (!stack.includes("LazyPanel")) unwrapped.push(`${tag}（App.tsx:${app.getLineAndCharacterOfPosition(node.getStart(app)).line + 1}）`);
+    }
+  }
+  ts.forEachChild(node, (child) => walkJsx(child, next));
+}
+walkJsx(app, []);
+
+check("App.tsx 声明了懒加载组件", lazyNames.size > 0, `${lazyNames.size} 个：${[...lazyNames].join(", ")}`);
+for (const name of lazyNames) {
+  check(`${name} 有 JSX 用法`, (usages.get(name) ?? 0) > 0);
+}
+check("所有懒加载用法都包在 LazyPanel 里", unwrapped.length === 0, unwrapped.join(", "));
 
 if (failures.length > 0) {
   console.error(`懒加载契约失败 ${failures.length} 项：重面板被并回首屏，或 lazy 声明被移除`);
