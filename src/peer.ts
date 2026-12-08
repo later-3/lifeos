@@ -597,21 +597,27 @@ export function peerMarkerOf(manager: { getBranch(): ReadonlyArray<{ type?: stri
 }
 
 /**
- * 给对话会话起标题（只设一次）：`与 <对端Agent> 的对话`，用户一眼能看出这是谁跟谁在说。
+ * 给对话会话起标题（只设一次）。
  *
- * 同一对端可以有多条会话（`newSession: true`，02-design T3）。第二条起加序号
- * ——否则列表里出现两条一模一样的标题，用户无法区分"哪条是哪件事"（07-id-normalization §5 的同一原则）。
+ * 优先用 **Task 名**（Task 0068 · 2026-12-08 用户："以任务名来命名，如果多个 session 对应一个任务，就有编号"）；
+ * 拿不到任务名时回落 `与 <对端Agent> 的对话`。
  *
- * @param ordinal 该 lane 里这条是第几条（1 = 不加序号）
+ * 序号：同一 lane（同 Agent × project × Task）里第几条 → 第二条起加 `#N`，
+ * 否则列表里出现两条一模一样的标题，用户无法区分"哪条是哪件事"。
+ *
+ * @param ordinal   该 lane 里这条是第几条（1 = 不加序号）
+ * @param taskTitle 任务名；空/缺省 → 回落对端名
  */
 export function namePeerSession(
   state: Awaited<ReturnType<typeof getSession>>,
   peerName: string,
   ordinal = 1,
+  taskTitle?: string,
 ): void {
   const manager = state?.session.sessionManager;
   if (manager === undefined || manager.getSessionName()) return;
-  manager.appendSessionInfo(ordinal > 1 ? `与 ${peerName} 的对话 #${ordinal}` : `与 ${peerName} 的对话`);
+  const base = taskTitle !== undefined && taskTitle.trim() !== "" ? taskTitle.trim() : `与 ${peerName} 的对话`;
+  manager.appendSessionInfo(ordinal > 1 ? `${base} #${ordinal}` : base);
 }
 
 /** `lifeos_agent_list` 的返回行（T5）：谁能聊、叫什么、是不是归档了。 */
