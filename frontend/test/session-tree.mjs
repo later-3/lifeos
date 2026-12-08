@@ -4,21 +4,22 @@
  *
  * ## 为什么必须在浏览器里测（而不是只测纯函数）
  *
- * `treeOf()` 的 18 条用例证明"树排对了"，但**排对了不等于画对了**：
- * 缩进是不是真的生效、子行是不是落在父行下面、`data-tree-depth` 与几何是否一致 ——
- * 这三件只有渲染层能回答。而"我看不到渲染效果"正是前端最该补的盲区。
+ * `treeOf()` 的用例证明"树排对了"，但**排对了不等于画对了**：
+ * 缩进是不是真的生效、子行是不是落在父行下面、`data-tree-depth` 与几何是否一致、
+ * 跨 Agent 行点开是不是打到**所有者**的端点 —— 这些只有渲染层能回答。
+ * 而"我看不到渲染效果"正是前端最该补的盲区。
  *
- * ## 为什么用 route mock 注入 `parentSessionId`
+ * ## 为什么用 route mock 注入字段
  *
- * 后端（Task 0005）还没把 `parentSessionId` 带到行上（`src/session-rows.ts` 目前没有该字段）。
- * 渲染逻辑仍可验证：把接口响应里注入父指针即可（testing 2.20 的注入手法）。
- * 0005 合并后这条用例**不用改** —— 它测的是"给了父指针就按树画"，不是"后端有没有给"。
+ * 后端（Task 0005）的跨 Agent 子树字段（`agentId` / `parentSessionId` / `unreachable` / `featureId`）
+ * 在合并前可能缺；渲染逻辑仍可验证：把接口响应里注入即可（testing 2.20 的注入手法）。
+ * 0005 合并后这些用例**不用改** —— 它们测的是"给了字段就按约定画"，不是"后端有没有给"。
  *
- * ## 断言到几何（testing 2.15）
+ * ## 断言到几何与真实请求（testing 2.15）
  *
- * 「缩进生效」= `child.left − parent.left === SESSION_TREE_INDENT`（16），
- * 且孙层再 +16。不断言 class、不断言颜色（那是视觉基线的事）。
- * 先断言"取到了 3 行"——0 个命中的断言是恒绿的假断言。
+ * 「缩进生效」= 子行根左缘 − 父行根左缘 === SESSION_TREE_INDENT + 竖线；
+ * 「点得开」= 真的发出了 `GET /api/agents/<所有者>/sessions/<子>`（reviewer 报的 P0 就是这条 404）。
+ * 先断言"取到了 N 行"——0 个命中的断言是恒绿的假断言。
  *
  * 用法：APP_URL=http://localhost:5177 node frontend/test/session-tree.mjs
  */
@@ -57,153 +58,197 @@ const browser = await playwright.chromium.launch({
 
 const page = await browser.newPage({ viewport: { width: 1600, height: 900 }, deviceScaleFactor: 1 });
 
-/*
- * 注入父指针：按**当前列表顺序**取前 3 条，造 root → child → grandchild。
- * 用真实 id（不编 id），这样行真的会被渲染出来。
+/* ───────────────────────── 夹具（一次装齐，别分批注册 route） ─────────────────────────
+ *
+ * Playwright 的 route 是 **LIFO**：后注册的先生效，且它会 `route.fetch()` 到**真实**响应，
+ * 于是"分批注册"等于把前一批夹具覆盖掉（本次实测踩过：第二次注册后子行直接消失，
+ * 用例卡在 waitForSelector 30 秒）。
+ *
+ * 所以：**一个** `/groups` 处理器装全部夹具。
+ * 夹具形状按 0005 的跨 Agent 子树契约：
+ * - `parentSessionId`（建树用）
+ * - `agentId`（所有者，点开时拼 URL；**不参与建树**）
+ * - `unreachable`（降级行的一句话原因）
+ * - `task.featureId`（F6）
  */
-let injected = { root: "", child: "", grand: "" };
+const ROOT_ID = "tree-fixture-0000-4000-8000-000000000000";
+const CHILD_ID = "tree-fixture-0000-4000-8000-000000000001";
+const GRAND_ID = "tree-fixture-0000-4000-8000-000000000002";
+const DEGRADED_ID = "tree-degraded-0000-4000-8000-000000000009";
+const OTHER_AGENT = "other-agent";
+const DEGRADED_REASON = `这条子会话（${OTHER_AGENT}）取不到：会话文件已被删除，或该 Agent 已归档`;
 
-/*
- * 夹具自造（testing 2.24「固定夹具」，不依赖这台机器的开发实例里恰好有几条会话）：
- * 用接口返回的第一条会话当**模板**，克隆出 3 条（换 id、换标题、时间用"现在 − N 分钟"），
- * 再给后两条注入父指针。这样换机器、换空家目录都能跑，且**不引入任何真实用户数据**。
- */
 const cloneSession = (template, index) => {
   const at = new Date(Date.now() - (30 - index * 10) * 60_000).toISOString();
-  /*
-   * 三条各带一种 task 形态（F6 的三种分支一起测）：
-   * 0 = 真实 feature（应显示）、1 = `f-default`（不显示）、2 = 没有 task（不显示）。
-   */
+  /* 三条各带一种 task 形态（F6 三分支一起测）：0 真实 feature、1 `f-default`、2 没有 task。 */
   const task = index === 2 ? null : {
     id: "0006", title: "树夹具任务", status: "进行中", type: "development",
     featureId: index === 0 ? "f-tree-fixture" : "f-default",
   };
   return {
     ...template,
-    sessionId: `tree-fixture-0000-4000-8000-00000000000${index}`,
+    sessionId: [ROOT_ID, CHILD_ID, GRAND_ID][index],
     title: { raw: `树夹具 ${index}`, display: `树夹具 ${index}` },
     time: { ...template.time, lastActivityAt: at, createdAt: at },
-    task,
-    peer: null,
-    activity: { state: "idle" },
-    isDefault: false,
+    task, peer: null, activity: { state: "idle" }, isDefault: false,
   };
 };
-const injectInto = (sessions) => {
-  const template = sessions[0];
-  if (template === undefined) return false;
-  const [root, child, grand] = [0, 1, 2].map((i) => cloneSession(template, i));
-  child.parentSessionId = root.sessionId;
-  grand.parentSessionId = child.sessionId;
-  sessions.length = 0;
-  sessions.push(root, child, grand);
-  injected = { root: root.sessionId, child: child.sessionId, grand: grand.sessionId };
-  return true;
+
+const isEmptyCounts = { user: 0, assistant: 0, toolResult: 0, system: 0, total: 0 };
+const degradedRowOf = (template) => {
+  const at = new Date(Date.now() - 5 * 60_000).toISOString();
+  return {
+    ...template,
+    sessionId: DEGRADED_ID,
+    title: { raw: "", display: "" },
+    /* 0005 的旧形状用空串冒充项目：前端**不得依赖**它（P2） */
+    project: { id: "", name: "" },
+    task: null, peer: null, counts: isEmptyCounts,
+    time: { createdAt: at, lastActivityAt: at, fileModifiedAt: at },
+    activity: { state: "idle" }, isDefault: false,
+    parentSessionId: ROOT_ID,
+    agentId: OTHER_AGENT,
+    unreachable: DEGRADED_REASON,
+  };
 };
-// 列表的真实来源是 groups（`{items:[{project, sessions}]}`），不是 sessions —— 注入必须先对准它，
-// 否则父指针永远注不进去，用例会在"0 个命中"上空转（testing 2.26 的教训）。
+
 await page.route("**/groups", async (route) => {
   const response = await route.fetch();
   const body = await response.json();
-  for (const group of body.items ?? []) {
-    if (injectInto(group.sessions ?? [])) break;
+  const group = (body.items ?? [])[0];
+  const template = group?.sessions?.[0];
+  if (group !== undefined && template !== undefined) {
+    const [root, child, grand] = [0, 1, 2].map((i) => cloneSession(template, i));
+    child.parentSessionId = root.sessionId;
+    child.agentId = OTHER_AGENT;          // ← P0：这一行属于别的 Agent
+    grand.parentSessionId = child.sessionId;
+    /* 输入顺序即渲染顺序（树的顶层序 = 入参序） */
+    group.sessions = [root, child, grand, degradedRowOf(template)];
   }
   await route.fulfill({ response, body: JSON.stringify(body) });
 });
+
+/* 记录所有"读某个会话"的请求 URL（P0 直接验这个，而不是验代码里换了变量） */
+const sessionRequests = [];
+page.on("request", (request) => {
+  const url = request.url();
+  if (url.includes("/api/agents/") && url.includes("/sessions/")) sessionRequests.push(url);
+});
+
 await page.goto(`${APP_URL}/`, { waitUntil: "networkidle" });
 await page.waitForSelector('[data-shot-mask="session-rows"] [data-tree-depth]', { timeout: 15000 });
 await page.waitForTimeout(300);
 
 const measured = await page.evaluate(() => {
   const box = document.querySelector('[data-shot-mask="session-rows"]');
-  if (box === null) return { rows: 0 };
+  if (box === null) return { rows: 0, list: [] };
   const rows = [...box.querySelectorAll("[data-tree-depth]")].map((el) => {
-    // 结构：wrapper[data-tree-depth] > 行根[data-testid] > [role=button, 状态/动作槽]
+    /* 结构：wrapper[data-tree-depth] > 行根[data-testid] > [role=button, 状态/动作槽] */
     const rowRoot = el.querySelector("[data-testid]");
     return {
       depth: Number(el.getAttribute("data-tree-depth")),
-      /*
-       * 量**行根**的左缘，不是 wrapper 的：缩进是 wrapper 的 `padding-left`，
-       * 它移动的是内容（行根与它的悬停底），wrapper 自己的盒子不动。
-       * 量错对象会得到 Δ=0 的假红（2026-12-08 实测过一次）。
-       */
       left: rowRoot === null
         ? Math.round(el.getBoundingClientRect().left)
         : Math.round(rowRoot.getBoundingClientRect().left),
       wrapperLeft: Math.round(el.getBoundingClientRect().left),
       testid: rowRoot === null ? null : rowRoot.getAttribute("data-testid"),
       borderLeft: parseFloat(getComputedStyle(el).borderLeftWidth) || 0,
+      unreachable: el.hasAttribute("data-unreachable"),
+      text: (el.textContent ?? "").trim(),
+      clickable: el.querySelector('[role="button"]') !== null,
+      height: Math.round(el.getBoundingClientRect().height),
     };
   });
   return { rows: rows.length, list: rows };
 });
 
-check("注入后列表里有行（0 个命中 = 没测）", measured.rows >= 3, `rows=${measured.rows}`);
+check("夹具注入成功：列表里至少有 4 行（0 个命中 = 没测）", measured.rows >= 4, `rows=${measured.rows}`);
 
 const list = measured.list ?? [];
 const byId = new Map(list.map((r) => [r.testid, r]));
-const root = byId.get(injected.root);
-const child = byId.get(injected.child);
-const grand = byId.get(injected.grand);
+const root = byId.get(ROOT_ID);
+const child = byId.get(CHILD_ID);
+const grand = byId.get(GRAND_ID);
+const degraded = byId.get(DEGRADED_ID);
 
-check("三行都在（root / child / grandchild 都渲染出来了）",
+check("三行树都渲染出来了（root / child / grandchild）",
   root !== undefined && child !== undefined && grand !== undefined,
-  `root=${root !== undefined} child=${child !== undefined} grand=${grand !== undefined} id=${JSON.stringify(injected)}`);
+  `root=${root !== undefined} child=${child !== undefined} grand=${grand !== undefined}`);
 
 if (root !== undefined && child !== undefined && grand !== undefined) {
   check("根行 depth=0", root.depth === 0, `depth=${root.depth}`);
   /*
-   * 几何关系（按**真实结构**写，不是按直觉写）：
-   * 所有行是**兄弟**（同一个桶里的兄弟 wrapper），层级只靠 `padding-left = depth × 步长` 表达，
-   * 而每条非根行各自有**一条 1px 竖线**（border 计入盒子内边距）。
-   * 所以：Δleft(depth) = depth × SESSION_TREE_INDENT + 1（竖线），**不是逐层累加**。
-   * 2026-12-08 实测过：按"逐层累加"写会得到 33 vs 34 的假红。
+   * 几何关系（按**真实结构**写）：所有行是**兄弟**，层级只靠 `padding-left = depth × 步长` 表达，
+   * 而每条非根行各自有**一条 1px 竖线**（border 计入内边距）。
+   * 所以 Δleft(depth) = depth × SESSION_TREE_INDENT + 1，**不是逐层累加**（实测过 33 vs 34 的假红）。
    */
   check(`子行 depth=1，内缩 ${INDENT + 1}px（${INDENT} 步长 + ${child.borderLeft}px 竖线）`,
     child.depth === 1 && child.left - root.left === INDENT + child.borderLeft,
-    `depth=${child.depth} Δleft=${child.left - root.left}px（期望 ${INDENT + child.borderLeft}）`);
+    `depth=${child.depth} Δleft=${child.left - root.left}px`);
   check(`孙行 depth=2，内缩 ${INDENT * 2 + 1}px（2×步长 + 竖线，兄弟结构不累加）`,
     grand.depth === 2 && grand.left - root.left === INDENT * 2 + grand.borderLeft,
-    `depth=${grand.depth} Δleft=${grand.left - root.left}px（期望 ${INDENT * 2 + grand.borderLeft}）`);
+    `depth=${grand.depth} Δleft=${grand.left - root.left}px`);
   check("缩进来自 wrapper 的 padding（内容左移、行宽变窄），不是 margin 撑破容器",
     child.wrapperLeft === root.wrapperLeft && child.left > child.wrapperLeft,
     `wrapperLeft=${child.wrapperLeft} rowLeft=${child.left}`);
   check("子行有层级竖线（border-left），根行没有",
     child.borderLeft > 0 && root.borderLeft === 0,
     `child=${child.borderLeft}px root=${root.borderLeft}px`);
-  check("子行仍在行的矩形内（没有横向溢出）",
-    child.left >= root.left && grand.left >= child.left,
-    `root=${root.left} child=${child.left} grand=${grand.left}`);
 }
 
 /* ── F6：行上显示 feature（`f-default` 不显示、没有 task 不显示） ── */
 const features = await page.evaluate(() => {
   const box = document.querySelector('[data-shot-mask="session-rows"]');
-  if (box === null) return { rows: 0 };
-  const rows = [...box.querySelectorAll("[data-tree-depth]")].map((el) => ({
-    testid: el.querySelector("[data-testid]")?.getAttribute("data-testid") ?? null,
-    chips: [...el.querySelectorAll("[data-feature-id]")].map((chip) => chip.getAttribute("data-feature-id")),
-  }));
-  return { rows: rows.length, list: rows };
+  if (box === null) return { list: [] };
+  return {
+    list: [...box.querySelectorAll("[data-tree-depth]")].map((el) => ({
+      testid: el.querySelector("[data-testid]")?.getAttribute("data-testid") ?? null,
+      chips: [...el.querySelectorAll("[data-feature-id]")].map((chip) => chip.getAttribute("data-feature-id")),
+    })),
+  };
 });
-check("F6 前置：有行可查（0 个命中 = 没测）", features.rows >= 3, `rows=${features.rows}`);
 const byRow = new Map((features.list ?? []).map((r) => [r.testid, r.chips]));
-check("F6：有 feature 的行显示它（注入 f-tree-fixture → 行上出现该 chip）",
-  (byRow.get(injected.root) ?? []).includes("f-tree-fixture"),
-  `root chips=${JSON.stringify(byRow.get(injected.root))}`);
-check("F6：`f-default` 不显示（没有需求归属，显示是噪音）",
-  (byRow.get(injected.child) ?? []).length === 0,
-  `child chips=${JSON.stringify(byRow.get(injected.child))}`);
-check("F6：没有 task 的行不显示 feature",
-  (byRow.get(injected.grand) ?? []).length === 0,
-  `grand chips=${JSON.stringify(byRow.get(injected.grand))}`);
+check("F6：有 feature 的行显示它", (byRow.get(ROOT_ID) ?? []).includes("f-tree-fixture"),
+  `root chips=${JSON.stringify(byRow.get(ROOT_ID))}`);
+check("F6：`f-default` 不显示（没有需求归属，显示是噪音）", (byRow.get(CHILD_ID) ?? []).length === 0,
+  `child chips=${JSON.stringify(byRow.get(CHILD_ID))}`);
+check("F6：没有 task 的行不显示 feature", (byRow.get(GRAND_ID) ?? []).length === 0,
+  `grand chips=${JSON.stringify(byRow.get(GRAND_ID))}`);
 
-/* 桶计数 = 会话行数（不是 entry 数）：一棵 3 行的树必须报 3，否则用户以为丢了两条 */
+/* 桶计数 = 会话行数（不是 entry 数）：4 行必须报 4，否则用户以为丢了行 */
 const bucketCount = await page.evaluate(() => {
   const counter = document.querySelector('[data-testid="date-bucket-count"]');
   return counter === null ? null : Number((counter.textContent ?? "").trim());
 });
-check("桶计数按会话行数算（3 行的树报 3，不是 1）", bucketCount === 3, `count=${bucketCount}`);
+check("桶计数按会话行数算（4 行报 4，不是 2 棵树）", bucketCount === 4, `count=${bucketCount}`);
+
+/* ── P0：跨 Agent 子行必须用**所有者**拼 URL ── */
+if (child !== undefined) {
+  sessionRequests.length = 0;
+  await page.click(`[data-testid="${CHILD_ID}"] [role="button"]`);
+  await page.waitForTimeout(900);
+  const ownerHit = sessionRequests.find((u) => u.includes(`/api/agents/${OTHER_AGENT}/sessions/${CHILD_ID}`));
+  const selfHit = sessionRequests.find((u) => !u.includes(OTHER_AGENT) && u.includes(CHILD_ID));
+  check("P0：点跨 Agent 子行，请求打到**所有者** Agent（不是当前 Agent）", ownerHit !== undefined,
+    `requests=${JSON.stringify(sessionRequests.slice(0, 4))}`);
+  check("P0：没有一条请求拿当前 Agent 去取外来会话（那会 404）", selfHit === undefined,
+    selfHit === undefined ? "ok" : `错误请求=${selfHit}`);
+} else {
+  check("P0：子行没渲染出来，无法验证点击（红）", false, "child row missing");
+}
+
+/* ── P1：降级行（row.unreachable）显示原因、不隐藏、不可点；P2：项目段不拿空串冒充 ── */
+check("P1：降级行确实渲染出来了（不隐藏）",
+  degraded !== undefined && degraded.height > 0, JSON.stringify(degraded));
+if (degraded !== undefined) {
+  check("P1：降级行显示后端给的原因（不是一行空白）", degraded.text.includes("取不到"),
+    `text=${degraded.text.slice(0, 80)}`);
+  check("P1：降级行不可点（点下去只会 404）", degraded.clickable === false, `clickable=${degraded.clickable}`);
+  check("P2：project 是空串时不显示项目段（不拿空名冒充）",
+    !degraded.text.includes("未命名") && !degraded.text.includes("·  "), `text=${degraded.text.slice(0, 80)}`);
+  check("降级行仍按树序缩进（它挂在根下面，不是飘到顶层）",
+    degraded.depth === 1, `depth=${degraded.depth}`);
+}
 
 /*
  * 截图（人眼确认用）：徽标的**形状**类问题断言不出来，但用户一眼能看出。

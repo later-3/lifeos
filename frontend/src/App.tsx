@@ -994,6 +994,12 @@ export default function App() {
   });
 
   const current = useRef<string | undefined>(undefined);
+  /**
+   * **当前打开的会话属于哪个 Agent**（Task 0006 · reviewer P0）。
+   * 跨 Agent 子行打开后，“重试 / 重新加载当前会话”这类动作必须回到它的所有者，
+   * 而 `agent`（当前侧栏选中的 Agent）可能不是它。
+   */
+  const sessionOwnerIdRef = useRef<string | undefined>(undefined);
   /** 当前 agent id 的即时值（P8 的思考按需取用；`loadThinkingOf` 是稳定回调，不能闭包旧 agent）。 */
   const agentIdRef = useRef<string | undefined>(undefined);
   const ctx = useRef<{ agentId?: string }>({});
@@ -1512,7 +1518,7 @@ export default function App() {
   }
 
   /** 打开完整历史：并排优先；若当前列宽下放不下（history=0），临时把左三列收进导航轨，关闭时恢复。 */
-  function openHistory(sid: string, name: string) {
+  function openHistory(sid: string, name: string, ownerAgentId?: string) {
     setPanelOpen(false);
     // Folded 语义：true = 收起。这里试算"三列全开"时的并排空间
     const trial = layout({ viewport, widths, requested: { nav: false, groups: false }, panelOpen: false, historyOpen: true });
@@ -1521,7 +1527,8 @@ export default function App() {
       restoreFolds.current = { nav: showNav, groups: showGroups };
       setShowNav(false); setShowGroups(false);
     }
-    setHistory({ sessionId: sid, title: name });
+    // 带上**所有者**（跨 Agent 子行的完整历史必须去它自己的 Agent 取，否则 404）
+    setHistory({ sessionId: sid, title: name, ...(ownerAgentId !== undefined ? { agentId: ownerAgentId } : {}) });
   }
   /**
    * 检视面板的宽度拖拽：比例制（D12）——拖动改 `reviewRatio`（不存 px）。
@@ -2698,6 +2705,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     const hasCache = messageCache.current.get(a.id, sid) !== undefined;
     setMessagesLoading(!hasCache);
     current.current = sid;                 // 同步生效：下面的异步结果据此判断"是否已切走"（C120）
+    sessionOwnerIdRef.current = a.id;      // 所有者（跨 Agent 子行不是当前 agent；重试/重载走它）
     let data: Awaited<ReturnType<typeof loadMessages>>;
     try {
       data = await loadMessages(a.id, sid);
@@ -3824,16 +3832,19 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   async function commitRename(session: SessionItem, value: string) {
     setRenaming(undefined);
     const trimmed = value.trim();
-    if (agent === undefined || trimmed === "" || trimmed === session.title.raw) return;
-    await fetch(`/api/agents/${agent.id}/sessions/${session.sessionId}`, {
+    const ownerId = rowAgentIdOf(session);
+    if (ownerId === undefined || trimmed === "" || trimmed === session.title.raw) return;
+    await fetch(`/api/agents/${ownerId}/sessions/${session.sessionId}`, {
       method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: trimmed }),
     });
     await reloadGroups();
   }
 
   async function removeSession(session: SessionItem) {
-    if (agent === undefined) return;
-    const response = await fetch(`/api/agents/${agent.id}/sessions/${session.sessionId}`, { method: "DELETE" });
+    /* 删除/重命名也走**所有者**（reviewer P0 同族）：跨 Agent 子行用当前 Agent 会 404，用户看到的是“删不掉但也不报错”。 */
+    const ownerId = rowAgentIdOf(session);
+    if (ownerId === undefined) return;
+    const response = await fetch(`/api/agents/${ownerId}/sessions/${session.sessionId}`, { method: "DELETE" });
     if (!response.ok) return;
     // 会话没了，它的排队区也不该留着（服务端已随删除清掉；这里清本地那份）
     setRunFacts((previous) => applyQueueSnapshot(previous, session.sessionId, []));
@@ -3847,14 +3858,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     if (session.sessionId === sessionId) {
       const currentGroup = (next ?? []).find((g) => g.project.id === selectedProjectId);
       const sibling = pickLatest((currentGroup?.sessions ?? []).filter((s) => s.sessionId !== session.sessionId));
-      if (sibling !== undefined) { await openSession(agent, sibling.sessionId); return; }
+      if (sibling !== undefined) { const owner = agentFor(rowAgentIdOf(sibling)); if (owner !== undefined) { await openSession(owner, sibling.sessionId); return; } }
       const fallbackGroup = (next ?? []).find((g) => g.project.isDefault) ?? (next ?? [])[0];
       if (fallbackGroup !== undefined) selectProject(fallbackGroup.project);
       else {
         setSessionId(undefined);
         setMessages([]);
         setMeta(undefined);
-        void refreshAgentDefaultModel(agent.id);
+        if (agent !== undefined) void refreshAgentDefaultModel(agent.id);
       }
     }
   }
@@ -4581,6 +4592,29 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     const featureId = task?.featureId;
     return featureId === undefined || featureId === "" || featureId === "f-default" ? undefined : featureId;
   };
+  /*
+   * 这一行的**所有者 Agent**（Task 0006 · reviewer P0）：跨 Agent 子行属于**别的 Agent**，
+   * 拼读取与写回的 URL 必须用它；用当前 Agent 会打到当前 Agent 的目录，实测 26 条外来行里 22 条点不开。
+   *
+   * 前向兼容：`agentId` 由后端（0005 跨 Agent 子树）补；合并前自动回落当前 Agent（行为与今天完全一致），
+   * 合并后**不改前端**就生效。判据里**不**拿它参与建树（树只认 `parentSessionId`，M3 已锁）。
+   */
+  const rowAgentIdOf = (item?: SessionItem): string | undefined =>
+    (item as (SessionItem & { agentId?: string }) | undefined)?.agentId ?? agent?.id;
+  /**
+   * 降级行的一句话原因（Task 0006 · reviewer P1：`row.unreachable` 后端给了、前端不消费）。
+   * 后端形状是 `unreachable?: string`，**已经是给人读的原因**，前端不再拼第二份文案。
+   * 为什么必须有：父会话里登记着一条边、界面上却是一行空白，用户只会以为功能坏了（护栏四）。
+   */
+  const rowUnreachableOf = (item?: SessionItem): string | undefined => {
+    const reason = (item as (SessionItem & { unreachable?: string }) | undefined)?.unreachable;
+    return reason === undefined || reason === "" ? undefined : reason;
+  };
+  /** 所有者 Agent 对象；列表里查不到就用最小形状（id 当名字），**不猜**别的 Agent 的显示名。 */
+  const agentFor = (agentId: string | undefined): Agent | undefined => {
+    if (agentId === undefined) return agent;
+    return agents.find((entry) => entry.id === agentId) ?? { id: agentId, name: agentId };
+  };
   /** 当前打开的会话：上面 `findSessionRow(groups, sessionId)` 已算好（跨项目查找，唯一一处）。 */
 
   /*
@@ -4944,6 +4978,25 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                               return [block.root, ...block.descendants].map((treeRow) => {
                               const item = sessionById.get(treeRow.row.sessionId);
                               if (item === undefined) return null;
+                          /*
+                           * 降级行（Task 0006 · reviewer P1）：边在、子会话取不到（文件被删 / Agent 已归档）。
+                           *
+                           * 护栏四：**不隐藏、不报错**，把后端给的原因原样显示出来。
+                           * 以前 `row.unreachable` 没人消费 → 这种行在界面上是**一行空白**，
+                           * 用户只会以为功能坏了。也不给它点击：点下去只会 404。
+                           */
+                          const unreachable = rowUnreachableOf(item);
+                          if (unreachable !== undefined) {
+                            return (
+                              <div key={item.sessionId} data-tree-depth={treeRow.depth} data-unreachable={item.sessionId}
+                                className={treeRow.depth > 0 ? "border-l border-line" : undefined}
+                                style={{ paddingLeft: Math.min(treeRow.depth, SESSION_TREE_MAX_INDENT_LEVELS) * SESSION_TREE_INDENT }}>
+                                <Row variant="two-line" testId={item.sessionId}
+                                  title="取不到的子会话" titleFallback
+                                  meta={<span className="text-danger" title={unreachable}>{unreachable}</span>} />
+                              </div>
+                            );
+                          }
                           // 会话行的三态**只认 `item.activity`**（Task 0005）。
                           // 它同时被两处维护：列表请求（服务端 rowActivityOf 四态）+ SSE `row` 补丁
                           // （applyRowPatch 只重建这一行）。此前这里还叠了 runFacts 一套，
@@ -4973,8 +5026,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                             <SessionRow testId={item.sessionId}
                               selected={item.sessionId === sessionId}
                               title={titleOf(item)} titleFallback={isIdFallback(item)}
-                              onSelect={() => agent !== undefined && void openSession(agent, item.sessionId)}
-                              onHistory={() => openHistory(item.sessionId, titleOf(item))}
+                              onSelect={() => { const owner = agentFor(rowAgentIdOf(item)); if (owner !== undefined) void openSession(owner, item.sessionId); }}
+                              onHistory={() => openHistory(item.sessionId, titleOf(item), rowAgentIdOf(item))}
                               onRename={() => setRenaming({ sid: item.sessionId, value: item.title.raw })}
                               onDelete={() => setConfirm({
                                 title: "删除会话",
@@ -5611,7 +5664,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                   hint="可以点下面的重试；如果一直失败，看一下后端是否在运行。"
                   action={
                     <button type="button" data-testid="chat-load-retry"
-                      onClick={() => { if (agent !== undefined && sessionId !== undefined) void openSession(agent, sessionId); }}
+                      onClick={() => { const owner = agentFor(sessionOwnerIdRef.current); if (owner !== undefined && sessionId !== undefined) void openSession(owner, sessionId); }}
                       className="rounded-control bg-accent-solid px-3 py-1.5 text-meta font-medium text-white">
                       重试
                     </button>
@@ -6211,7 +6264,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
             onStart={(event) => beginDrag("c5", event)}
             className={`border-l border-nav-line ${isMobile ? `fixed inset-0 ${LAYER_CLASS.drawer} bg-surface` : ""}`}>
             <div className="flex min-w-0 flex-1 overflow-hidden">
-              <TurnInspector agentId={agent?.id ?? ""} sessionId={history.sessionId} title={history.title}
+              <TurnInspector agentId={history.agentId ?? agent?.id ?? ""} sessionId={history.sessionId} title={history.title}
                 agentName={agent?.name ?? "助手"} avatar={agent?.avatar} onClose={closeHistory} />
             </div>
           </ResizeColumn>
@@ -6423,7 +6476,13 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         canNewSession={sessionId !== undefined}
         onSelectAgent={async (item) => { const full = agents.find((entry) => entry.id === item.id); if (full !== undefined) await selectAgent(full); }}
         onSelectProject={async (project) => { const full = groups.find((group) => group.project.id === project.id)?.project; if (full !== undefined) selectProject(full); }}
-        onOpenSession={(sid) => { dismissMobile(() => setMobileNav(false)); if (agent !== undefined) void openSession(agent, sid); }}
+        onOpenSession={(sid) => {
+          dismissMobile(() => setMobileNav(false));
+          /* 跨 Agent 子行：点它要用**所有者**拼 URL（reviewer P0）；sessions 里查不到就回落当前 Agent。 */
+          const row = groups.flatMap((group) => group.sessions).find((entry) => entry.sessionId === sid);
+          const owner = agentFor(rowAgentIdOf(row));
+          if (owner !== undefined) void openSession(owner, sid);
+        }}
         /* 项目概览（P7-S2）：抽屉里项目行 → 全屏卡片。桌面入口不变（分组头计数药丸）。 */
         onOpenProjectInfo={(pid) => {
           if (agent === undefined) return;
