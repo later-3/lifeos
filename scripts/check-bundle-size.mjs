@@ -30,7 +30,7 @@
  *   属于产品/架构决策（C 类），见 Task 0003 的 todo 与收尾文档；本门禁先锁住第一步，
  *   等决策落地后再把这里收紧到 200KB 对应的本地值。
  *
- * **SW 预缓存 ≤ 1 MiB（1048576 B），不得含 `.map`，且必须覆盖首屏 JS**：
+ * **SW 预缓存 ≤ 1 MiB（1048576 B），不得含 `.map`，且必须覆盖 index.html 引用的全部资源**：
  * - 1 MiB 是 feature 验收给定的上限；`.map` 是调试产物，浏览器正常不请求
  *   （Task 0003 P1 实测：收窄前 39 个文件 / 5.86 MiB，其中 17 个 `.map` / 4.70 MiB）。
  * - 第三项保证"断网能开壳"：首屏要下的 JS 不在预缓存里，离线时就只能白屏。
@@ -57,6 +57,14 @@ const MAX_PRECACHE_BYTES = 1 * 1024 * 1024;
 
 const argv = process.argv.slice(2);
 const flag = (name) => { const i = argv.indexOf(`--${name}`); return i === -1 ? undefined : argv[i + 1]; };
+
+/** `index.html` 引用的全部 `/assets/` 文件（首屏 JS + CSS）。 */
+function htmlAssetRefs(distDir) {
+  const htmlPath = join(distDir, "index.html");
+  if (!existsSync(htmlPath)) return [];
+  const html = readFileSync(htmlPath, "utf8");
+  return [...new Set([...html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((match) => match[1]))];
+}
 
 /** `index.html` 里浏览器首屏会下载的 JS：module script + 全部 modulepreload。 */
 function firstScreenOf(distDir) {
@@ -118,10 +126,10 @@ function violationsOf({ firstScreenGzip, precacheTotal, precacheUrls, firstScree
   if (maps.length > 0) {
     bad.push(`SW 预缓存包含 ${maps.length} 个 sourcemap（调试产物不得预缓存）`);
   }
-  /* 离线壳：首屏要下载的 JS 必须全在预缓存里，否则断网时壳起不来（白屏）。 */
+  /* 离线壳：index.html 引用的全部 /assets/（首屏 JS + CSS）必须在预缓存里，否则断网时壳起不来/无样式。 */
   const missing = firstScreenUrls.filter((url) => !precacheUrls.includes(url));
   if (missing.length > 0) {
-    bad.push(`首屏 JS 不在 SW 预缓存：${missing.join(", ")}（断网时壳起不来）`);
+    bad.push(`index.html 引用的资源不在 SW 预缓存：${missing.join(", ")}（断网时壳起不来）`);
   }
   return bad;
 }
@@ -132,7 +140,7 @@ if (argv.includes("--self-test")) {
     ["首屏 gzip 超限", { firstScreenGzip: 260000, precacheTotal: 800 * 1024, precacheUrls: ["/", "/assets/a.js"] }, true],
     ["预缓存超限", { firstScreenGzip: 240000, precacheTotal: 1.2 * 1024 * 1024, precacheUrls: ["/", "/assets/a.js"] }, true],
     ["预缓存含 .map", { firstScreenGzip: 240000, precacheTotal: 800 * 1024, precacheUrls: ["/", "/assets/a.js", "/assets/a.js.map"] }, true],
-    ["首屏 JS 不在预缓存", { firstScreenGzip: 240000, precacheTotal: 800 * 1024, precacheUrls: ["/"], firstScreenUrls: ["/assets/a.js"] }, true],
+    ["首屏资源不在预缓存", { firstScreenGzip: 240000, precacheTotal: 800 * 1024, precacheUrls: ["/"], firstScreenUrls: ["/assets/a.js"] }, true],
     ["全部在预算内（P4 实测量级）", { firstScreenGzip: 243610, precacheTotal: 800 * 1024, precacheUrls: ["/", "/assets/a.js", "/assets/index.css"], firstScreenUrls: ["/assets/a.js"] }, false],
   ];
   for (const [label, input, shouldFail] of cases) {
@@ -142,7 +150,7 @@ if (argv.includes("--self-test")) {
       process.exit(1);
     }
   }
-  console.log(`✓ 活性验证通过（${cases.length} 个用例：首屏超限 / 预缓存超限 / 预缓存含 map / 首屏不在预缓存各自能红，实测量级不误红）`);
+  console.log(`✓ 活性验证通过（${cases.length} 个用例：首屏超限 / 预缓存超限 / 预缓存含 map / 引用资源不在预缓存各自能红，实测量级不误红）`);
   process.exit(0);
 }
 
@@ -169,7 +177,7 @@ const bad = violationsOf({
   firstScreenGzip,
   precacheTotal: precache.total,
   precacheUrls: precache.urls,
-  firstScreenUrls: first.map((file) => file.url),
+  firstScreenUrls: htmlAssetRefs(distDir),
 });
 
 console.log("首屏 JS（index.html 的 script + modulepreload）：");
