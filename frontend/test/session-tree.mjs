@@ -79,7 +79,13 @@ const OTHER_AGENT = "other-agent";
 const DEGRADED_REASON = `这条子会话（${OTHER_AGENT}）取不到：会话文件已被删除，或该 Agent 已归档`;
 
 const cloneSession = (template, index) => {
-  const at = new Date(Date.now() - (30 - index * 10) * 60_000).toISOString();
+  /*
+   * 时间安排是**用例语义的一部分**：child 必须是最新一条（-1 分钟），
+   * 因为 reviewer 报的场景正是"刚派活的子会话恰恰是最新一条" → 点助手「接着聊」会直接撞上它。
+   * 若 child 不是最新，这条用例会去开别的行，看起来仍是绿的（假绿）。
+   */
+  const minutesAgo = [30, 1, 20][index];
+  const at = new Date(Date.now() - minutesAgo * 60_000).toISOString();
   /* 三条各带一种 task 形态（F6 三分支一起测）：0 真实 feature、1 `f-default`、2 没有 task。 */
   const task = index === 2 ? null : {
     id: "0006", title: "树夹具任务", status: "进行中", type: "development",
@@ -96,7 +102,8 @@ const cloneSession = (template, index) => {
 
 const isEmptyCounts = { user: 0, assistant: 0, toolResult: 0, system: 0, total: 0 };
 const degradedRowOf = (template) => {
-  const at = new Date(Date.now() - 5 * 60_000).toISOString();
+  /* 降级行放到最旧：它不能被"接着聊"选中，否则那条用例测不到「跨 Agent 子行是最新一条」这个场景。 */
+  const at = new Date(Date.now() - 40 * 60_000).toISOString();
   return {
     ...template,
     sessionId: DEGRADED_ID,
@@ -248,6 +255,32 @@ if (degraded !== undefined) {
     !degraded.text.includes("未命名") && !degraded.text.includes("·  "), `text=${degraded.text.slice(0, 80)}`);
   check("降级行仍按树序缩进（它挂在根下面，不是飘到顶层）",
     degraded.depth === 1, `depth=${degraded.depth}`);
+}
+
+/* ── P1（reviewer 新开）：点助手「接着聊」也必须打向**行属主** ── */
+{
+  /*
+   * 场景：列表里**最新一条**是跨 Agent 子行（夹具里 child 的 lastActivityAt 最近），
+   * 用户点助手行 = “切到这个 Agent + 打开上次会话”。
+   * 旧实现 `pickLatest(...)?.sessionId` 只看 id、不看属主 → 打向当前 Agent → 404。
+   *
+   * 负断言（与 P0 的正断言配对）：**不得**出现「当前 Agent + 外来会话」的读请求。
+   * 先把 localStorage 清掉：否则上一次跑留下的 remembered 会让路径变得不确定。
+   */
+  await page.evaluate(() => { try { localStorage.clear(); } catch { /* 隐私模式 */ } });
+  await page.reload({ waitUntil: "networkidle" });
+  await page.waitForSelector('[data-shot-mask="agent-rows"] [role="button"]', { timeout: 15000 });
+  await page.waitForTimeout(300);
+  sessionRequests.length = 0;
+  await page.locator('[data-shot-mask="agent-rows"] [role="button"]').first().click();
+  await page.waitForTimeout(1200);
+
+  const openedOwner = sessionRequests.find((u) => u.includes(`/api/agents/${OTHER_AGENT}/sessions/`));
+  const openedSelf = sessionRequests.find((u) => u.includes("/api/agents/") && !u.includes(OTHER_AGENT) && u.includes(CHILD_ID));
+  check("P1：点助手「接着聊」时，最新一条是跨 Agent 子行 → 请求打向它的属主",
+    openedOwner !== undefined, `requests=${JSON.stringify(sessionRequests.slice(0, 4))}`);
+  check("P1（负断言）：不得出现「当前 Agent + 外来会话」的请求（那会 404）",
+    openedSelf === undefined, openedSelf === undefined ? "ok" : `错误请求=${openedSelf}`);
 }
 
 /*

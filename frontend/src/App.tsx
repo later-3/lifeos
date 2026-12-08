@@ -1311,7 +1311,13 @@ export default function App() {
   useEffect(() => {
     current.current = sessionId;
     agentIdRef.current = agent?.id;
-    if (sessionId !== undefined && agent !== undefined) writeLast(lastSessionKey(agent.id), sessionId);
+    /*
+     * remembered 的键必须是**会话的属主**（Task 0006 · reviewer P1）：
+     * 开了跨 Agent 子行却按当前 Agent 写，下次进那个 Agent 会去开一条不属于它的会话（必然 404）。
+     * `sessionOwnerIdRef` 在 `openSession` 里写入，服务端刚返回的那一轮已经能读到。
+     */
+    const ownerId = sessionOwnerIdRef.current ?? agent?.id;
+    if (sessionId !== undefined && ownerId !== undefined) writeLast(lastSessionKey(ownerId), sessionId);
   }, [sessionId, agent?.id]);
   // —— 用户档案（你本人）：取一次；失败不阻断界面（只是没头像/用默认名） ——
   useEffect(() => {
@@ -2849,7 +2855,19 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
      * 现在两个动作同时发：抽屉**下一帧**就切到项目级；这里在后台继续加载。
      * 加载期间聊天区由 `sessionLoading` 顶骨架（P1-S1），不会显示"对话是空的"。
      */
-    const target = (remembered !== undefined && owner !== undefined ? remembered : undefined) ?? pickLatest(home?.sessions ?? [])?.sessionId;
+    /*
+     * “点助手 = 接着聊” 必须用**行属主**打开（Task 0006 · reviewer P1，第 1 处）：
+     * `pickLatest` 按 lastActivityAt 取最新，而列表现在含跨 Agent 子行 ——
+     * **刚派活的子会话恰恰是最新一条**，用当前 Agent 打开直接 404。
+     *
+     * `remembered` 也要先验归：旧版本可能把外来会话记在当前 Agent 的键下（修复前的写入就是错的），
+     * 那种值要么在列表里找不到行、要么行属主不是本 Agent → 当成没有，回落最新一条。
+     */
+    const homeRows = home?.sessions ?? [];
+    const rememberedRow = remembered !== undefined ? homeRows.find((row) => row.sessionId === remembered) : undefined;
+    const rememberedOwned = rememberedRow !== undefined && (rowAgentIdOf(rememberedRow) ?? a.id) === a.id ? rememberedRow : undefined;
+    const targetRow = rememberedOwned ?? pickLatest(homeRows);
+    const target = targetRow?.sessionId;
     /*
      * 收尾要分两步：`openSession` 返回时消息已经到手，但 `setMessages` 是本轮末尾才生效 ——
      * 若在 `openSession` 之后才清 `resolving`，渲染顺序保证内容先落地、结论不空转；
@@ -2859,7 +2877,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
      * 否则聊天区会永久停在骨架。
      */
     try {
-      if (target !== undefined) await openSession(a, target);
+      if (target !== undefined) await openSession(agentFor(rowAgentIdOf(targetRow)) ?? a, target);
       else setMessagesLoading(false);
     } finally {
       setResolving(false);
@@ -3549,7 +3567,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     if (fetched.failure !== undefined) setGroupsFailure(fetched.failure);
     const owner = next.find((group) => group.sessions.some((item) => item.sessionId === sessionId));
     if (owner !== undefined) setSelectedProjectId(owner.project.id);
-    await openSession(target, sessionId);
+    /*
+     * 打开用**行属主**兜一层（Task 0006 · reviewer P1 同族）：通知里的 agentId 是“这条未读属于哪个 Agent”，
+     * 正常就是属主，但列表重建后以**行的 agentId** 为准更保险（两者不一致时以行属主为准）。
+     */
+    const row = owner?.sessions.find((item) => item.sessionId === sessionId);
+    await openSession(agentFor(rowAgentIdOf(row)) ?? target, sessionId);
   }
 
   /** 助手列表变化（新建/归档，工具与 HTTP 都会广播）→ 自动重取，无需手动刷新。 */
@@ -3569,7 +3592,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         if (fallback !== undefined && agent !== undefined) {
           setSelectedProjectId(fallback.project.id);
           const latest = pickLatest(fallback.sessions);
-          if (latest !== undefined) await openSession(agent, latest.sessionId);
+          /* 回退也要用行属主（reviewer P1 第 2 处）：回退目标可能是跨 Agent 子行（最新一条）。 */
+          if (latest !== undefined) await openSession(agentFor(rowAgentIdOf(latest)) ?? agent, latest.sessionId);
           else { setSessionId(undefined); setMessages([]); setMeta(undefined); }
         } else {
           setSelectedProjectId(undefined);
@@ -3581,7 +3605,9 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         // 当前会话被工具/别处删除：回退到该项目最新会话，没有就清空
         const group = next.find((g) => g.project.id === pid);
         const latest = pickLatest(group?.sessions ?? []);
-        if (latest !== undefined && agent !== undefined) await openSession(agent, latest.sessionId);
+        /* 同上（reviewer P1 第 3 处）：回退目标用**行属主**，不再默认当前 Agent。 */
+        const latestOwner = agentFor(rowAgentIdOf(latest));
+        if (latest !== undefined && latestOwner !== undefined) await openSession(latestOwner, latest.sessionId);
         else { setSessionId(undefined); setMessages([]); setMeta(undefined); }
       }
       // 默认模型可能变了（配置保存）→ 无会话时刷新默认模型；有会话时刷新 meta

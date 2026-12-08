@@ -321,5 +321,27 @@ a[href] {
 }
 
 /* ══════════════════════════════════════════════════════════════
+ * 视觉矩阵的确定性开关（Task 0006 · reviewer P1）
+ * ══════════════════════════════════════════════════════════════ */
+
+/*
+ * `pnpm test:visual` 在截图前给 <html> 加上 `data-visual-still`，然后等 `document.fonts.ready`。
+ *
+ * 为什么需要：Playwright 的 `animations: "disabled"` 只保证**无限动画被取消到初始帧**，
+ * 它不保证"取消之前的相位"与"字体是否已就绪"。实测 `session-running/builtin-dark` 那张
+ * 首跑差异 **0.07%**（最大通道差 15），第二次跑 0 —— 差异来自 `animate-dot-breathe` 的取帧相位。
+ * **偶发红与一直红同样是失效**：门禁要么每次都给同一个答案，要么它没在守东西。
+ *
+ * 只停"动"（animation / transition），**不改任何颜色与形状** —— 语义仍由组件自己表达
+ * （例如运行态与未读态的区分仍然存在，不依赖这里的开关）。
+ */
+html[data-visual-still] *,
+html[data-visual-still] *::before,
+html[data-visual-still] *::after {
+  animation: none !important;
+  transition: none !important;
+}
+
+/* ══════════════════════════════════════════════════════════════
  * 结束：手机平台层
  * ══════════════════════════════════════════════════════════════ */
