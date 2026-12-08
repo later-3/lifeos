@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  CHILD_LINK_ENTRY, appendChildLink, childLinkMatchesToolCall, childLinkOf,
+  CHILD_LINK_ENTRY, appendChildLink, childLinkFromEntry, childLinkMatchesToolCall, childLinkOf,
   childLinksFromBranch, childLinksOf,
 } from "../src/child-link.ts";
 import { PEER_CALL_ENTRY } from "../src/peer-call.ts";
@@ -102,4 +102,54 @@ test("C-7 childLinksFromBranch：非 custom / 其它 customType 一律忽略", (
     { type: "custom", customType: CHILD_LINK_ENTRY, data: { sessionId: "s-3", agentId: "coder" } },
   ]);
   assert.deepEqual(links.map((link) => link.sessionId), ["s-3"]);
+});
+
+/*
+ * ## C-8 / C-9 / C-10：回执不是子边（Task 0007）
+ *
+ * 现场（2026-12-08 真实数据）：architect 的 `01a252b8` 是 coder 派活开出来的会话，
+ * 它 back 了 3 次回执 → 会话里 3 条 `lifeos_peer_call` 全指向**自己的父** `01a21597`。
+ * 读侧把它们当子边 → coder 的主会话被拉进 architect 的列表，且因环保护化为顶层行。
+ *
+ * 两条判据分工：
+ * - **结构（C-8）**：一个会话的父不可能是它的子 —— 能消掉**存量**（历史条目改不了）；
+ * - **方向（C-9）**：新数据自带 `direction:"back"`，不依赖"父是谁"。
+ * - **C-10** 是正向对照：两条判据都不许写成"一律丢"。
+ */
+test("C-8 【结构·活性】父不可能是子：指向自己 parentSessionId 的边一律丢弃（存量靠它）", () => {
+  const receipt = [entry(PEER_CALL_ENTRY, { toolCallId: "tc-back", sessionId: "s-parent", peerAgentId: "coder" })];
+  assert.deepEqual(childLinksOf(receipt, { ownParentSessionId: "s-parent" }), [],
+    "回执指向派活方（自己的父）——它不能变成「我的子会话」（真实数据：architect 01a252b8 的 3 条）");
+  // 活性：把 ownParentSessionId 判据删掉 → 上面这条红（会得到 1 条边）
+
+  // 同一条边指向别人时照旧成边（不然 C-10 的正向对照就假了）
+  assert.equal(childLinksOf(receipt, { ownParentSessionId: "s-other" }).length, 1);
+  // 不知道自己的父（用户自己开的会话）→ 不过滤任何东西
+  assert.equal(childLinksOf(receipt).length, 1);
+
+  // 新代条目同样适用：手工把父挂到自己下面也是反方向
+  assert.deepEqual(
+    childLinksOf([entry(CHILD_LINK_ENTRY, { sessionId: "s-parent", agentId: "coder", origin: "manual" })], { ownParentSessionId: "s-parent" }),
+    [],
+    "结构约束对两代条目都成立（它们是同一个事实）",
+  );
+});
+
+test("C-9 【方向·活性】direction:\"back\" 的 peer_call 不是子边（不依赖知道父是谁）", () => {
+  const back = { toolCallId: "tc-back", sessionId: "s-x", peerAgentId: "coder", direction: "back" };
+  assert.equal(childLinkFromEntry(entry(PEER_CALL_ENTRY, back)), undefined);
+  assert.deepEqual(childLinksOf([entry(PEER_CALL_ENTRY, back)]), [],
+    "回执是向上边：即使目标不是自己的父（父还没读出来/跨项目），也不能当子边");
+  // 活性：去掉 direction 判断 → 这两条红
+
+  // 反向对照：同形状但不带 direction 的存量条目仍然成边（由 C-8 负责消）
+  assert.equal(childLinksOf([entry(PEER_CALL_ENTRY, { toolCallId: "tc-1", sessionId: "s-x", peerAgentId: "coder" })]).length, 1);
+});
+
+test("C-10 【正向对照·活性】正常派活仍成边：过滤不能写成「一律丢」", () => {
+  const dispatch = [entry(PEER_CALL_ENTRY, { toolCallId: "tc-1", sessionId: "s-child", peerAgentId: "coder" })];
+  const links = childLinksOf(dispatch, { ownParentSessionId: "s-my-parent" });
+  assert.equal(links.length, 1, "指向非父会话的边是真正的派活 —— 必须保留");
+  assert.equal(links[0].sessionId, "s-child");
+  // 活性：把判据改成"ownParentSessionId 存在就 return []" → 这条红
 });

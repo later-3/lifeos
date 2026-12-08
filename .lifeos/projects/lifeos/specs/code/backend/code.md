@@ -185,3 +185,23 @@
   而漏报不会有人发现**。结构事实反过来：检出就是检出，叫什么名字都是检出。
 - 机器检查：`test/home-check-worktree.test.mjs`（T-B 名字任意但带 `.git` → 不报；T-C `evidence/` 缺说明 → 报、内部不递归；
   T-E 协议层深子目录缺说明 → 仍报）。
+
+### 2.22 同一落盘形状承载两种相反语义时，写侧必须显式标注方向，读侧必须有能医存量的结构判据（必须）
+
+- 场景：同一个 custom entry 类型被多个调用点共用，而各调用点的**语义方向相反**
+  （本项目：`lifeos_peer_call` —— `lifeos_send` 派活写"目标是我的子会话"，`deliverBackReceipt` 回执写"目标是派活给我的人"）。
+- 规则：
+  - **必须** 让写侧带上方向的结构化字段（本项目 `direction:"back"`），**必须不** 让读侧去"从上下文推方向"——
+    上下文推不出来的地方（父已删除、跨项目、父还没被扫描到时）就是错的。
+  - **必须** 同时在读侧给一条**能医存量**的结构判据（本项目：一个会话的父不可能是它的子 →
+    `childLinksOf(entries, { ownParentSessionId })` 丢弃指向自己父的边）。历史条目 append-only 改不掉，
+    只有读侧能消掉它们。
+  - **必须** 为"过滤"配一条正向对照断言（指向非父的边仍在），防止判据写成"一律丢"。
+- 为什么：2026-12-08 实测（Task 0007）——coder 的主会话 `01a21597` 出现在 **architect / frontend-developer /
+  reviewer 三个**列表里，且因为"父的父是我"触发环保护、没被挂父，呈现为**顶层行**（看起来像幽灵会话）。
+  三个列表各自都是同一条错边（回执被当子边）。修前/修后按真实数据逐条核对：
+  `architect 24→23 行`、`frontend-developer 38→37`、`reviewer 14→13`，而 coder 自己 `76 行 / 22 条跨 Agent 子行`不变
+  （合法的向下边一条没少）。
+- 机器检查：`test/child-link.test.mjs`（C-8 结构 / C-9 方向 / C-10 正向对照）、
+  `test/session-rows-subtree.test.mjs`（S-13 存量 / S-14 正向对照 / S-15 方向）、
+  `test/send-contract.test.mjs`（B-2：真实回执链落盘带 `direction:"back"`，且读侧不产生子边）。

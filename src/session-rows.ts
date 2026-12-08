@@ -347,7 +347,14 @@ async function scanSessionFile(path: string): Promise<ScannedSession | undefined
     ...(activeTaskId !== undefined ? { activeTaskId } : {}),
     ...(activeFeatureId !== undefined ? { activeFeatureId } : {}),
     ...(parentSessionId !== undefined ? { parentSessionId } : {}),
-    ...(childLinkEntries.length > 0 ? { childLinks: childLinksOf(childLinkEntries) } : {}),
+    /*
+     * 子边（Task 0007）：收边时把**自己的父**一并传进去 —— "父不可能是子"
+     * （回执写的 `lifeos_peer_call` 指向派活方，方向反了）。存量条目没有 `direction`，
+     * 只靠这一条能消除它们；`parentSessionId` 在 `:333` 已算出，同一函数内顺序天然满足。
+     */
+    ...(childLinkEntries.length > 0
+      ? { childLinks: childLinksOf(childLinkEntries, { ...(parentSessionId !== undefined ? { ownParentSessionId: parentSessionId } : {}) }) }
+      : {}),
     ...(peerAgentId !== undefined ? { peerAgentId } : {}),
     ...(failing !== undefined ? { failure: failing } : {}),
   };

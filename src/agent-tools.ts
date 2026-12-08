@@ -373,7 +373,13 @@ async function deliverBackReceipt(
   }
   const queuedNow = dispatched.queued;
   // 记进本会话的 peer 调用链（前端工具块「查看对话过程」的句柄，与 send/ask 同一落点）
-  appendPeerCall(ctx.sessionEntries, { toolCallId, peerSessionId: route.sessionId, peerAgentId: route.agentId });
+  //
+  // `direction:"back"`（Task 0007）：回执的对端是**派活方（父）**，与派活同形状但方向相反。
+  // 读侧的子边收集（`child-link.ts`）见到这个字段就不把它当子边 —— 否则派活方会出现在执行者的列表里
+  // （真实数据：coder 的主会话 `01a21597` 出现在 architect 的列表里）。
+  appendPeerCall(ctx.sessionEntries, {
+    toolCallId, peerSessionId: route.sessionId, peerAgentId: route.agentId, direction: "back",
+  });
   onUpdate?.({
     content: [{ type: "text", text: `回执投递给 ${route.agentId}（会话 ${route.sessionId}）${queuedNow ? "——它在跑，已排队" : ""}` }],
     details: peerProgressDetails(route.agentId, route.sessionId),

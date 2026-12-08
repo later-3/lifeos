@@ -196,6 +196,25 @@ test("T-A18 纯函数：peerCallOf 的口径（空串/缺字段/坏行一律当�
   assert.equal(peerCallOf({ toolCallId: "c1", sessionId: 12345 }), undefined, "类型不对不认");
 });
 
+/*
+ * 方向（Task 0007）：回执是**向上**边（执行者 → 派活方），派活是向下边。
+ *
+ * 为什么必须成为一个**结构化字段**而不是靠"父是谁"反推：同形状的两条条目
+ * 在写侧就长得一样，读侧没有别的事实可分（真实数据：architect 01a252b8 里 3 条回执
+ * 都被当成子会话边，导致 coder 的主会话 01a21597 出现在 architect 的列表里）。
+ */
+test("T-A18c 纯函数：direction 只认字面量 \"back\"（其它值与缺失一律当作没有方向）", () => {
+  assert.deepEqual(
+    peerCallOf({ toolCallId: "c1", sessionId: SESSION_ID, direction: "back" }),
+    { toolCallId: "c1", sessionId: SESSION_ID, direction: "back" },
+    "回执要能读出方向（读侧凭它拒绝成边）",
+  );
+  assert.deepEqual(peerCallOf({ toolCallId: "c1", sessionId: SESSION_ID, direction: "down" }),
+    { toolCallId: "c1", sessionId: SESSION_ID }, "没定义过的方向不猜");
+  assert.deepEqual(peerCallOf({ toolCallId: "c1", sessionId: SESSION_ID, direction: 1 }),
+    { toolCallId: "c1", sessionId: SESSION_ID }, "类型不对不认");
+});
+
 test("T-A18b 纯函数：peerCallsOf 只收 custom 条目，忽略别的条目类型", () => {
   const entries = [
     { sourceEntry: { type: "message", message: { role: "assistant" } } },
@@ -218,10 +237,15 @@ test("T-A19 appendPeerCall：只写能配对的条目，写失败不抛", () => 
   assert.equal(written[0].data.toolCallId, "c1");
   assert.equal(written[0].data.sessionId, SESSION_ID);
   assert.equal(written[0].data.peerAgentId, "coder");
+  assert.equal("direction" in written[0].data, false, "派活（无方向）不写这个字段");
+
+  appendPeerCall(writer, { toolCallId: "c-back", peerSessionId: SESSION_ID, peerAgentId: "coder", direction: "back" });
+  assert.equal(written.length, 2);
+  assert.equal(written[1].data.direction, "back", "回执必须落盘方向（否则读侧与派活同形状，只能靠父反推）");
 
   appendPeerCall(writer, { toolCallId: "  ", peerSessionId: SESSION_ID });
   appendPeerCall(writer, { toolCallId: "c2", peerSessionId: "" });
-  assert.equal(written.length, 1, "空 toolCallId / 空会话不写垃圾数据");
+  assert.equal(written.length, 2, "空 toolCallId / 空会话不写垃圾数据");
 
   const thrower = { appendCustomEntry: () => { throw new Error("disk full"); } };
   assert.doesNotThrow(() => appendPeerCall(thrower, { toolCallId: "c3", peerSessionId: SESSION_ID }),
