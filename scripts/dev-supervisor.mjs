@@ -86,7 +86,7 @@ const ownerOf = (port) => {
   } catch { return "占用者未知"; }
 };
 // 端口必须有来源：从登记表里找这个号属于哪个 Task（Task 0016）。
-// 登记键自 Task 0032 起是 `<agent>/<project>/<NNNN>`（协议 §3.7：Task ID 只在 Agent×Project 内唯一），
+// 登记键自 Task 0055 起是 `<agent>/<project>/<feature>/<NNNN>`（协议 §3.7：Task ID 只在 Agent×Project×feature 内唯一），
 // 所以这里拿到的 key 本身就带归属；`taskId` 只是它的最后一段（供守卫与日志用）。
 const registry = await readRegistry(homedir() + "/.lifeos");
 const registrationKey = Object.entries(registry.instances).find(([, entry]) => entry.backend === backendPort)?.[0];

@@ -21,9 +21,10 @@
 ```bash
 # 0) 变量：本 Task 的编号与目录（下文用 $T / $W 代表）
 T=0016
-W="$HOME/.lifeos/agents/<agentId>/projects/<projectId>/tasks/<NNNN-标题>/evidence/worktree"
+W="$HOME/.lifeos/agents/<agentId>/projects/<projectId>/features/<featureId>/tasks/<NNNN-标题>/repo"
 
-# 1) worktree 建在该 Task 的 evidence/ 下（协议 §3.7/§12）
+# 1) 新 Task 的 worktree 由建 Task 自动建在 repo/（协议 §3.7），不用手动 add；
+#    只有手工起的临时实例才需要先建：
 git -C /Users/xulater/Code/lifeos worktree add "$W" -b dev/$T-<短名>
 
 # 2) 新 worktree 里没有依赖：先补齐，否则后端起不来
@@ -37,8 +38,8 @@ pnpm install --prefer-offline          # 装依赖（含 @earendil-works/pi-*，
 LIFEOS_HOME="$HOME/.lifeos-dev/$T" node --experimental-strip-types src/install.ts
 
 # 4) claim 端口，按输出起两个进程
-#    登记键 = <agent>/<project>/<NNNN>（协议 §3.7：Task ID 只在 Agent×Project 内唯一，
-#    两个 Agent 的同号 Task 必须是两组不同的端口）。最省事的说法是只给 worktree：
+#    登记键 = <agent>/<project>/<feature>/<NNNN>（协议 §3.7：Task ID 只在 Agent×Project×feature 内唯一，
+#    两个 Agent、或同一 Agent 两个 feature 下的同号 Task 必须是两组不同的端口）。最省事的说法是只给 worktree：
 node scripts/dev-port.mjs claim --worktree "$W"
 LIFEOS_HOME="$HOME/.lifeos-dev/$T" LIFEOS_SUPERVISOR_LOG="/tmp/lifeos-$T.log" \
   node scripts/dev-supervisor.mjs --port=<backend>
@@ -56,8 +57,8 @@ VITE_DEV_API=http://127.0.0.1:<backend> pnpm --dir frontend exec vite --port <we
 ```bash
 # 1) 分配（输出 key / backend / web，并写进登记表）。三种说法等价，选一种：
 node scripts/dev-port.mjs claim --worktree "<Task 工作区绝对路径>"          # 自动反推归属（推荐）
-node scripts/dev-port.mjs claim --agent coder --project lifeos --task 0032
-node scripts/dev-port.mjs claim --key coder/lifeos/0032
+node scripts/dev-port.mjs claim --agent coder --project lifeos --feature f-default --task 0032
+node scripts/dev-port.mjs claim --key coder/lifeos/f-default/0032
 
 # 2) 按输出启动（示例里的号是占位，实际用 claim 给你的）
 LIFEOS_HOME=~/.lifeos-dev/0032 \
@@ -68,22 +69,23 @@ VITE_DEV_API=http://127.0.0.1:<backend> pnpm --dir frontend exec vite --port <we
 
 # 3) 看现状 / 收工
 node scripts/dev-port.mjs list [--prune]
-node scripts/dev-port.mjs release --key coder/lifeos/0032
-node scripts/dev-port.mjs release --task 0032      # 登记表里唯一匹配时才释放；多条匹配会报错列候选
+node scripts/dev-port.mjs release --key coder/lifeos/f-default/0032
+node scripts/dev-port.mjs release --task 0032      # 登记表里唯一匹配时才释放；多条匹配会报错并列候选（带 feature）
 ```
 
-**只给 `--task` 会被拒绝**（分配时）：Task ID 只在 Agent × Project 内唯一，两个 Agent 的 `0003` 是两件事。
-要释放时只给 `--task` 可以，但要求登记表里恰好一条匹配 —— 两个同号 Task 同时存在时报错并列出候选，不替你挑。
+**只给 `--task` 会被拒绝**（分配时）：Task ID 只在 Agent × Project × feature 内唯一，两个 Agent 的 `0003`、
+同一 Agent 两个 feature 下的 `0003` 都是两件事。要释放时只给 `--task` 可以，但要求登记表里恰好一条匹配 ——
+同号 Task 同时存在时报错并列出候选（候选键里带 feature），不替你挑。
 
 ## 输入输出与副作用
 
 | 项 | 内容 |
 |---|---|
-| 输入 | `claim`：`--worktree <path>` 或 `--agent`+`--project`+`--task`，或 `--key <agent>/<project>/<NNNN>`（三者选一，缺项报错不猜） |
-| 登记键 | `<agent>/<project>/<NNNN>`（与协议 §3.7 的分支名同构）；存量裸编号键在读取时按 `worktree` 反推迁移，推不出的丢弃 |
-| 输出 | `claim`：`{key, agentId, projectId, taskId, backend, web, worktree}`；`list`：Task / Agent / 项目 / 后端 / 前端 / 活动 / worktree 表格 |
+| 输入 | `claim`：`--worktree <path>` 或 `--agent`+`--project`+`--feature`+`--task`，或 `--key <agent>/<project>/<feature>/<NNNN>`（三者选一，缺项报错不猜） |
+| 登记键 | `<agent>/<project>/<feature>/<NNNN>`（与协议 §3.7 的分支名同构）；三段旧键在读取时按 `worktree` 反推迁移（**端口不变**），推不出的保留旧键、仍可 release |
+| 输出 | `claim`：`{key, agentId, projectId, featureId, taskId, backend, web, worktree}`；`list`：Task / Agent / 项目 / Feature / 后端 / 前端 / 活动 / worktree 表格 |
 | 号段 | 后端 `43130–43199`、前端 `5174–5199`；保留号 `43120` / `5173` **永不分配** |
-| 写 | `~/.lifeos/state/dev-ports.json`（原子写：临时文件 + rename；`schemaVersion: 2`） |
+| 写 | `~/.lifeos/state/dev-ports.json`（原子写：临时文件 + rename；`schemaVersion: 3`） |
 | 不写 | 不杀进程、不改代码、不碰主实例数据 |
 
 ## 规则要点（与规范一致）
@@ -144,4 +146,4 @@ ln -sfn /Users/xulater/Code/lifeos/node_modules "$W/node_modules"
 - `scripts/dev-ports-core.mjs`：分配逻辑（纯函数 + 可注入探测）；
 - `scripts/dev-port.mjs`：命令行；
 - `scripts/dev-supervisor-guard.mjs`：启动自检；
-- `test/dev-port.test.mjs`（10 条）、`test/dev-supervisor-guard.test.mjs`（8 条）。
+- `test/dev-port.test.mjs`（26 条）、`test/dev-supervisor-guard.test.mjs`（8 条）。
