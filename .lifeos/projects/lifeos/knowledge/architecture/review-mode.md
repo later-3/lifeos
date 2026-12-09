@@ -208,14 +208,16 @@ ReviewComment {            // 线程（= 一条根意见 + 若干回复）
 
 | 工具 | 用途 |
 |---|---|
-| `lifeos_review_state(taskId, featureId?)` | **入口**：检视对象在哪、有多少改动、几条等我、下一步用哪个工具 |
-| `lifeos_review_open(taskId, featureId?)` | **Agent 主动打开面板**（D32）：广播 `review_open`，前端在当前 agent×project 上自动打开。三家参考都没有这能力，是我们新增的 |
-| `lifeos_review_comments(taskId, featureId?, pendingForMe?, state?)` | 读线程全文（含回复）；`pendingForMe` = 我的检视 TODO |
-| `lifeos_review_comment_add(taskId, featureId?, source, path, side, start, end, body, marks?)` | 在 diff 上开一条新线程 |
-| `lifeos_review_comment_reply(taskId, featureId?, id, body)` | 在线程里回复（闭环说明写这里）→ 自动交棒给用户 |
-| `lifeos_review_comment_resolve(taskId, featureId?, id, resolved?)` | 关闭/重开（只能动自己提的；用户提的会 403） |
+| `lifeos_review_state(taskId, featureId?, agentId?)` | **入口**：检视对象在哪、有多少改动、几条等我、下一步用哪个工具 |
+| `lifeos_review_open(taskId, featureId?, agentId?)` | **Agent 主动打开面板**（D32）：广播 `review_open`，前端在当前 agent×project 上自动打开。三家参考都没有这能力，是我们新增的 |
+| `lifeos_review_comments(taskId, featureId?, agentId?, pendingForMe?, state?)` | 读线程全文（含回复）；`pendingForMe` = 我的检视 TODO |
+| `lifeos_review_comment_add(taskId, featureId?, agentId?, source, path, side, start, end, body, marks?)` | 在 diff 上开一条新线程 |
+| `lifeos_review_comment_reply(taskId, featureId?, agentId?, id, body)` | 在线程里回复（闭环说明写这里）→ 自动交棒给用户 |
+| `lifeos_review_comment_resolve(taskId, featureId?, agentId?, id, resolved?)` | 关闭/重开（只能动自己提的；用户提的会 403） |
 
 **`featureId?`（Task 0059）**：Task ID 只在 feature 内唯一（协议 §3.7），`f-default/0057` 与 `f-5x5c34tk4m3g/0057` 合法并存。定位规则：给了 `featureId` 只在该 feature 里找；只给编号且唯一匹配 → 旧行为；同号多条 → **不猜**，报候选（agent/project/feature/taskId/title）；`taskId` 传完整目录名时按同名精确匹配（不按编号回落到别的标题）。HTTP 面板侧 `GET …/tasks/:taskId/review-sources` 仍只接 taskId（面板可改用候选已返回的 `dirName`）。
+
+**`agentId?`（Task 0060 · 缺陷 H2）**：六个工具共用 `resolveReviewTask`（`src/agent-tools.ts`）一处定位；`agentId` 缺省 = 调用者自己，传了就是**被检视 Task 的作者**（与 `lifeos_merge` 的 `agentId` 同形同语义）。跨 Agent 检视是协作常态，**不加权限判据**（工具可用性就是唯一的闸，Task 0072）。口径：报错与 `details.task` 回显的是**目标** `{agentId, projectId, featureId, taskId}`（说调用者会让排查方向反掉）；评论仍按 taskId 落被检视那条 Task 的目录，与谁调用无关，所以 reviewer 给 coder 留的评论 coder 在自己的会话里读得到；`review_open` 广播里的 `agentId/projectId` 仍是**调用者**——前端那道闸判的是"用户此刻是不是待在这个 agent×project"，面板本身只认 `taskDir`（`/api/review/diff`）。
 
 **为什么 Agent 侧要"总览"而不是只给"读评论"**：Agent 得先知道"检视对象是什么、改了多少、欠谁几条"，才知道要不要读、读哪条。总览的输出里点名了后续工具与参数形状，Agent 不需要猜。
 

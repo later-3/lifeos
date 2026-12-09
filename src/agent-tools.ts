@@ -1676,39 +1676,58 @@ export function createAgentTools(ctx: ToolContext) {
    * 同号 → `resolveTaskDir` 返回 undefined（报 "No task"）；传完整目录名又因编号前缀命中两条。
    * **不猜**：唯一匹配保持旧行为，多条就把候选（agent/project/feature/taskId/title）报出来，
    * 调用方带上 featureId 再来。
+   *
+   * 为什么加 agentId（Task 0060 · 缺陷 H2）：改前定位恒用 `ctx.agentId`，于是 reviewer 看不到 coder 的 Task、
+   * 评论也留不到作者的 Task 上（调度方核对检视状态同样被挡）。`agentId` 缺省 = 调用者自己，
+   * 与 `lifeos_merge` 的 `agentId` 同形同语义；跨 Agent 检视是协作常态，不另加权限判据
+   *（工具可用性就是唯一的闸，Task 0072）。
    */
-  const resolveReviewTask = async (taskIdInput: string, featureIdInput?: string) => {
+  const resolveReviewTask = async (taskIdInput: string, featureIdInput?: string, agentIdInput?: string) => {
     const taskId = taskIdInput.trim();
     const featureId = featureIdInput?.trim();
-    const located = await locateTaskDir(ctx, taskId, featureId === "" ? undefined : featureId);
+    // 检视对象是谁的 Task：默认自己；看别人的 Task 时传作者的 id（与 lifeos_merge 同一写法）。
+    const wantedOwner = (agentIdInput ?? "").trim();
+    const ownerAgentId = wantedOwner === "" ? ctx.agentId : wantedOwner;
+    const ownerCtx = { agentId: ownerAgentId, projectId: ctx.projectId };
+    const located = await locateTaskDir(ownerCtx, taskId, featureId === "" ? undefined : featureId);
     const inFeature = featureId === undefined || featureId === "" ? "" : ` in feature ${featureId}`;
     if (located.kind === "found") {
       return {
         taskDir: located.entry.dir,
+        agentId: ownerAgentId,
+        projectId: ctx.projectId,
         taskId: /^(\d{4})/.exec(located.entry.dirName)?.[0] ?? taskId,
         featureId: located.entry.featureId,
       };
     }
+    // 报错说**目标** Agent：说调用者会让排查方向反掉（"我这明明没有 0057"其实是别人名下有）。
     if (located.kind === "none") {
-      throw new Error(`No task ${taskId}${inFeature} in ${ctx.agentId}/${ctx.projectId}. Use lifeos_task_list to see the available tasks.`);
+      throw new Error(`No task ${taskId}${inFeature} in ${ownerAgentId}/${ctx.projectId}. Use lifeos_task_list to see the available tasks.`);
     }
     const candidates = located.candidates.map((entry) => {
       const id = /^(\d{4})/.exec(entry.dirName)?.[0] ?? entry.dirName;
       const title = entry.dirName.replace(/^\d{4}-/, "");
-      return `- agent ${ctx.agentId} · project ${ctx.projectId} · feature ${entry.featureId} · task ${id} · title ${title}`;
+      return `- agent ${ownerAgentId} · project ${ctx.projectId} · feature ${entry.featureId} · task ${id} · title ${title}`;
     });
     throw new Error(
-      `Task ${taskId}${inFeature} matches ${located.candidates.length} tasks in ${ctx.agentId}/${ctx.projectId} — not guessing:\n`
+      `Task ${taskId}${inFeature} matches ${located.candidates.length} tasks in ${ownerAgentId}/${ctx.projectId} — not guessing:\n`
       + `${candidates.join("\n")}\n`
       + `Pass featureId to pick one (${located.candidates.map((entry) => `"${entry.featureId}"`).join(" / ")}).`,
     );
   };
 
-  /** review 工具共用的两个定位参数（同一个参数形状只写一次，api 2.7）。 */
+  /** 定位结果回显给调用方的四元组（谁 / 哪个 project / 哪个 feature / 哪条）——一件事一处形状（api 2.7）。 */
+  const reviewTaskRef = (task: { agentId: string; projectId: string; featureId: string; taskId: string }) =>
+    ({ agentId: task.agentId, projectId: task.projectId, featureId: task.featureId, taskId: task.taskId });
+
+  /** review 工具共用的三个定位参数（同一个参数形状只写一次，api 2.7）。 */
   const reviewTaskLocator = () => ({
     taskId: Type.String({ description: "Task number (e.g. '0057'); the full directory name is also accepted." }),
     featureId: Type.Optional(Type.String({
       description: "Feature (需求) id (e.g. 'f-default'). Needed when the same task number exists in several features; a unique match works without it.",
+    })),
+    agentId: Type.Optional(Type.String({
+      description: "Owner agent of the task (default: yourself). Pass the author's id to review **another agent's** task — e.g. a reviewer inspecting coder's task. Same shape and meaning as lifeos_merge's agentId.",
     })),
   });
 
@@ -1731,6 +1750,7 @@ export function createAgentTools(ctx: ToolContext) {
     promptGuidelines: [
       "Call lifeos_review_state first when review mode comes up; it tells you where the diff is and what is waiting for you.",
       "If the same task number exists in several features, pass featureId (an ambiguous number returns the candidate list instead of guessing).",
+      "To review another agent's task (e.g. reviewer inspecting coder's), pass agentId with the author's id; omit it for your own tasks.",
       "It only summarises: use lifeos_review_comments for the full comment text and replies.",
       "Threads the user raised can only be closed by the user: reply in them instead of resolving.",
     ],
@@ -1738,11 +1758,11 @@ export function createAgentTools(ctx: ToolContext) {
       ...reviewTaskLocator(),
     }),
     async execute(_toolCallId, params) {
-      const task = await resolveReviewTask(params.taskId, params.featureId);
+      const task = await resolveReviewTask(params.taskId, params.featureId, params.agentId);
       const overview = await reviewOverviewOf(task.taskDir, task.taskId);
       return {
         content: [{ type: "text" as const, text: formatReviewOverview(overview) }],
-        details: { overview },
+        details: { overview, task: reviewTaskRef(task) },
       };
     },
   });
@@ -1771,11 +1791,17 @@ export function createAgentTools(ctx: ToolContext) {
       ...reviewTaskLocator(),
     }),
     async execute(_toolCallId, params) {
-      const task = await resolveReviewTask(params.taskId, params.featureId);
+      const task = await resolveReviewTask(params.taskId, params.featureId, params.agentId);
+      /*
+       * 事件里的 agentId/projectId 是**调用者**（Task 0060 的取舍，写进 log）：前端的闸是
+       * "用户此刻是不是就待在这个 agent×project 里"——请求来自调用者的会话，用户就在那儿看。
+       * 改成目标 Agent 会让用户在被 reviewer 请求时收到"在另一个项目里"的提示而不开面板。
+       * 面板本身只认 taskDir（`/api/review/diff`），跨 Agent 一样能打开被检视那条 Task。
+       */
       broadcast({ type: "review_open", taskId: task.taskId, taskDir: task.taskDir, agentId: ctx.agentId, projectId: ctx.projectId });
       return {
         content: [{ type: "text" as const, text: `Asked the UI to open the review panel for task ${task.taskId} (${task.taskDir}).` }],
-        details: { taskId: task.taskId, taskDir: task.taskDir },
+        details: { taskId: task.taskId, taskDir: task.taskDir, task: reviewTaskRef(task) },
       };
     },
   });
@@ -1807,7 +1833,7 @@ export function createAgentTools(ctx: ToolContext) {
       state: Type.Optional(Type.String({ description: "Filter by state: draft / open / resolved." })),
     }),
     async execute(_toolCallId, params) {
-      const task = await resolveReviewTask(params.taskId, params.featureId);
+      const task = await resolveReviewTask(params.taskId, params.featureId, params.agentId);
       const all = await readComments(task.taskDir);
       let comments = all;
       if (params.state === "draft" || params.state === "open" || params.state === "resolved") {
@@ -1818,7 +1844,10 @@ export function createAgentTools(ctx: ToolContext) {
         comments = pendingFor(comments, "agent");
       }
       if (comments.length === 0) {
-        return { content: [{ type: "text" as const, text: `No review comments on task ${task.taskId} match.` }], details: { comments: [] } };
+        return {
+          content: [{ type: "text" as const, text: `No review comments on task ${task.taskId} match.` }],
+          details: { comments: [], task: reviewTaskRef(task) },
+        };
       }
       const lines = comments.map((c) => {
         const where = c.anchor.start === c.anchor.end ? `L${c.anchor.start}` : `L${c.anchor.start}-L${c.anchor.end}`;
@@ -1832,7 +1861,7 @@ export function createAgentTools(ctx: ToolContext) {
       });
       return {
         content: [{ type: "text" as const, text: `${comments.length} review thread(s) on task ${task.taskId}:\n${lines.join("\n")}` }],
-        details: { comments },
+        details: { comments, task: reviewTaskRef(task) },
       };
     },
   });
@@ -1863,7 +1892,7 @@ export function createAgentTools(ctx: ToolContext) {
       marks: Type.Optional(Type.Array(Type.String(), { description: "Optional tone marks." })),
     }),
     async execute(_toolCallId, params) {
-      const task = await resolveReviewTask(params.taskId, params.featureId);
+      const task = await resolveReviewTask(params.taskId, params.featureId, params.agentId);
       if (params.source !== "worktree" && params.source !== "lifeos") throw new Error("source must be 'worktree' or 'lifeos'");
       if (params.side !== "old" && params.side !== "new") throw new Error("side must be 'old' or 'new'");
       if (!Number.isFinite(params.start) || !Number.isFinite(params.end) || params.start < 1 || params.end < 1) {
@@ -1886,7 +1915,7 @@ export function createAgentTools(ctx: ToolContext) {
       });
       return {
         content: [{ type: "text" as const, text: `Added review comment ${saved.id} on ${saved.anchor.path}:L${saved.anchor.start}${saved.anchor.end === saved.anchor.start ? "" : `-L${saved.anchor.end}`}.` }],
-        details: { comment: saved },
+        details: { comment: saved, task: reviewTaskRef(task) },
       };
     },
   });
@@ -1916,11 +1945,11 @@ export function createAgentTools(ctx: ToolContext) {
       body: Type.String({ description: "The reply text: what you did, and where." }),
     }),
     async execute(_toolCallId, params) {
-      const task = await resolveReviewTask(params.taskId, params.featureId);
+      const task = await resolveReviewTask(params.taskId, params.featureId, params.agentId);
       const updated = await addReply(task.taskDir, params.id.trim(), { author: { kind: "agent", id: ctx.agentId }, body: params.body });
       return {
         content: [{ type: "text" as const, text: `Replied in thread ${updated.id} (${updated.replies.length} repl${updated.replies.length === 1 ? "y" : "ies"}). Waiting for: ${updated.awaiting ?? "nobody"}.` }],
-        details: { comment: updated },
+        details: { comment: updated, task: reviewTaskRef(task) },
       };
     },
   });
@@ -1946,13 +1975,13 @@ export function createAgentTools(ctx: ToolContext) {
       resolved: Type.Optional(Type.Boolean({ description: "true = close (default), false = reopen." })),
     }),
     async execute(_toolCallId, params) {
-      const task = await resolveReviewTask(params.taskId, params.featureId);
+      const task = await resolveReviewTask(params.taskId, params.featureId, params.agentId);
       const target = params.resolved === false ? "open" : "resolved";
       const updated = await setCommentState(task.taskDir, params.id.trim(), target, { kind: "agent", id: ctx.agentId });
       if (updated === undefined) throw new Error(`No review comment ${params.id} on task ${task.taskId}.`);
       return {
         content: [{ type: "text" as const, text: `Thread ${updated.id} is now ${updated.state}.` }],
-        details: { comment: updated },
+        details: { comment: updated, task: reviewTaskRef(task) },
       };
     },
   });
