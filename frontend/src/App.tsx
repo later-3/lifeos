@@ -2023,12 +2023,27 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   }, []);
 
   /**
+   * 会话所属项目的**已知程度**（Task 0006 · agent 切换不等 /groups）：
+   *
+   * - `undefined`：按现有线索推断（列表里找，找不到用选中项目兜底）——所有既有的打开路径；
+   * - `null`：**明确还不知道**（切换助手时 `/groups` 还没回来就早开上次会话）。此时**不用**推断：
+   *   那个兜底（`selectedProjectRef`）还是**上一个助手/上一个项目**的值，拿它当"已知项目"
+   *   会让 `isTailUsable()` 把真正属于新会话的尾窗判成"另一个项目"而拒绝 —— 早开就白开了；
+   *   写缓存时也会把会话记到错误的项目下（下次读又被拒）。键里不写项目即可（两边都知道才比较）；
+   * - 字符串：已知，直接用它。
+   */
+  type ProjectScope = string | null | undefined;
+
+  /**
    * 会话所属项目：列表里有就用列表的（唯一事实源），没有就用当前选中的项目。
    *
    * 缓存键带 project（`api/session-store.ts`）；打开时（从通知/URL 直达）列表可能还没到，
    * 用选中项目是当时唯一可用的信息，写下去后下次就有准确归属了。
+   *
+   * `scope` 由调用方显式给出"已知程度"（见 `ProjectScope`）：传了就不再推断。
    */
-  function projectIdOfSession(sid: string): string | undefined {
+  function projectIdOfSession(sid: string, scope?: ProjectScope): string | undefined {
+    if (scope !== undefined) return scope ?? undefined;
     for (const group of groups) {
       if (group.sessions.some((item) => item.sessionId === sid)) return group.project.id;
     }
@@ -2036,8 +2051,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   }
 
   /** 读持久化尾窗（失败自动降级为 undefined，见 `api/idb-store.ts`）。 */
-  async function readPersistedTail(id: string, sid: string): Promise<PersistedTail | undefined> {
-    const projectId = projectIdOfSession(sid);
+  async function readPersistedTail(id: string, sid: string, scope?: ProjectScope): Promise<PersistedTail | undefined> {
+    const projectId = projectIdOfSession(sid, scope);
     return await tailStore.readTail({
       agentId: id,
       sessionId: sid,
@@ -2051,9 +2066,9 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 只写**服务端真相**（取回成功之后），不写乐观插入的内容、不写空数组；
    * 写失败/清理失败都是静默的（缓存是增强，不是主路径），但适配器会留一条 warn。
    */
-  function persistTail(id: string, sid: string, data: SessionPayload): void {
+  function persistTail(id: string, sid: string, data: SessionPayload, scope?: ProjectScope): void {
     if (!worthPersisting(data.messages)) return;
-    const projectId = projectIdOfSession(sid);
+    const projectId = projectIdOfSession(sid, scope);
     void tailStore.writeTail(tailRecordOf({
       agentId: id,
       sessionId: sid,
@@ -2083,7 +2098,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     return merged.groups;
   }
 
-  async function loadMessages(id: string, sid: string): Promise<SessionPayload | undefined> {
+  async function loadMessages(id: string, sid: string, scope?: ProjectScope): Promise<SessionPayload | undefined> {
     /*
      * 缓存优先（Task 0016 · B1）：命中就**先用**，再后台刷新。
      *
@@ -2134,7 +2149,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     /** 这一帧的内容来自上次缓存而不是服务端真相：失败时要告诉用户（见下面失败分支）。 */
     let paintedFromDisk = false;
     if (cached === undefined) {
-      const persisted = await readPersistedTail(id, sid);
+      const persisted = await readPersistedTail(id, sid, scope);
       if (persisted !== undefined && persisted.messages.length > 0 && current.current === sid) {
         paintedFromDisk = true;
         setMessages(persisted.messages);
@@ -2271,7 +2286,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         ...(data.tailStart !== undefined ? { tailStart: data.tailStart } : {}),
       });
       // 持久化一份（T2）：下次冷启动/刷新先画它，再对账。
-      persistTail(id, sid, data);
+      persistTail(id, sid, data, scope);
     }
     return data;
   }
@@ -2901,7 +2916,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     loadingOlderRef.current = false;     // 在飞的翻页请求已与新会话无关（它的结果会被 `current.current` 守卫挡掉）
   }
 
-  async function openSession(a: Agent, sid: string) {
+  async function openSession(a: Agent, sid: string, scope?: ProjectScope) {
     trail("open-session");
     resetChatState();
     setTailError(undefined);              // 切会话：旧会话的失败残留不带到新会话
@@ -2921,7 +2936,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     sessionOwnerIdRef.current = a.id;      // 所有者（跨 Agent 子行不是当前 agent；重试/重载走它）
     let data: Awaited<ReturnType<typeof loadMessages>>;
     try {
-      data = await loadMessages(a.id, sid);
+      data = await loadMessages(a.id, sid, scope);
     } finally {
       // 只在仍然停在这个会话时才关：切走后新会话自己有它的加载周期（C120 同款守卫）
       if (current.current === sid) setMessagesLoading(false);
@@ -2973,6 +2988,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     }
     // 打开会话也要保证“有效默认”已加载：顶部在非覆盖分支显示它。
     void refreshAgentDefaultModel(a.id);
+    /*
+     * 返回取到的数据（`undefined` = 失败）：切助手时据此判断"早开的这条是不是真的拿到了"，
+     * 决定要不要回落到列表里的最新会话（Task 0006）。既有调用方忽略返回值，行为不变。
+     */
+    return data;
   }
 
   async function selectAgent(a: Agent) {
@@ -2985,6 +3005,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     setResolving(true);
     setAgent(a);
     ctx.current = { agentId: a.id };
+    /*
+     * P1（Task 0006）：列表请求**一开始就发**，后面不再拿它当"能否打开上次会话"的前置。
+     *
+     * 实测（2026-12-09）：公网 `/groups` TTFB 0.77–2.44 s（49,845B）。改之前它 `await` 在
+     * `openSession` 之前 —— 缓存里的上次会话明明可以立刻画，却要等整份列表。
+     * 与 T1 首屏（三个请求并行）同一模式，只是没应用到"切助手"这条最常用的路径。
+     */
+    const groupsPromise = fetchGroups(a.id);
     // 通知中心（E2）：切助手就取一次（落盘的，不能只靠事件）
     void loadNotices(a.id);
     current.current = undefined;
@@ -3029,12 +3057,40 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     if (cached !== undefined) setGroups(cached);
     else void tailStore.readGroups(a.id).then((snapshot) => {
       // IndexedDB 兜底（T2）：只在列表还空的时候补一帧，绝不盖住已有的缓存/服务端结果
+      // 过期结果丢弃（Task 0006）：读 IDB 的这段时间用户可能已切走
+      if (ctx.current.agentId !== a.id) return;
       if (snapshot !== undefined) setGroups((previous) => (previous.length > 0 ? previous : (snapshot as Group[])));
     });
     // 切 Agent = 会话列的"已确认"作废：新 Agent 的列表还没回来（Task 0019）。
     // 缓存有内容就先画缓存（listSurfaceOf 内容优先），没有就画骨架——两种都不会撒谎。
     setGroupsReady(false);
-    const fetched = await fetchGroups(a.id);
+    /*
+     * P1（Task 0006）：**有"上次会话"就现在开，不等 `/groups`**。
+     *
+     * `openSession` 自己就是缓存优先的（内存 → IndexedDB → 网络后台刷新），所以这里发出后：
+     * - 内存缓存命中：同一 tick 就把消息填回（上面的 `cachedEarly` 已经画过一次，`openSession`
+     *   的 `resetChatState` 后 `loadMessages` 会从同一份缓存再填回，不会闪空）；
+     * - 只有 IndexedDB 尾窗（刷新后的常见情形）：1–5 ms 内画出上次内容，网络照常后台对账。
+     * 两种情况都不再有"等整份 `/groups`（TTFB 0.77–2.44 s）"这道门。
+     *
+     * `projectId` 传三态里的 `null`（明确不知道）或从缓存列表里查到的项目：
+     * 不能用 `selectedProjectRef`（这还是上一个助手的项目），见 `ProjectScope` 的注释。
+     */
+    const cachedProjectId = rememberedEarly === undefined
+      ? undefined
+      : cached?.find((group) => group.sessions.some((item) => item.sessionId === rememberedEarly))?.project.id;
+    if (cachedProjectId !== undefined) setSelectedProjectId(cachedProjectId);
+    const earlyOpen = rememberedEarly === undefined
+      ? undefined
+      : openSession(a, rememberedEarly, cachedProjectId ?? null).catch((error) => {
+          logger.warn("load", "切换助手：上次会话早开失败", { detail: String(error) });
+        });
+    const fetched = await groupsPromise;
+    /*
+     * 过期结果守卫（Task 0006）：等列表的这段时间（公网可能 2 s）用户可能又切了助手。
+     * 不守卫就会把旧 Agent 的列表 / 项目 / 打开结论写到新 Agent 的界面上。
+     */
+    if (ctx.current.agentId !== a.id) return;
     // 空结果 + 有缓存 = 接口失败（或真没项目，但那时缓存也该是空）：保留缓存不覆盖
     const next = fetched.groups.length === 0 && cached !== undefined ? cached : fetched.groups;
     if (fetched.groups.length > 0) rememberGroups(a.id, next);
@@ -3056,7 +3112,22 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       ?? applied.find((group) => group.sessions.length > 0)
       ?? applied.find((group) => group.project.isDefault)
       ?? applied[0];
-    setSelectedProjectId(home?.project.id);
+    /*
+     * 早开是否“站得住”：列表里有这一行，且属主是本 Agent（跨 Agent 子行不算）。
+     * 只有列表**权威地**说它不存在/不属本 Agent、**且**早开真的失败了（`undefined`）时，
+     * 才回落到最新一条（保持旧行为：旧版本把外来会话记在当前 Agent 键下时也能自愈）。
+     * 早开成功但列表缺行（服务端还没索引）→ 保留已画内容（01-background：不要拿列表推翻事实）。
+     */
+    const earlyRememberedValid = remembered !== undefined
+      && applied.some((group) => group.sessions.some((row) => row.sessionId === remembered && (rowAgentIdOf(row) ?? a.id) === a.id));
+    const earlyData = earlyOpen !== undefined ? await earlyOpen : undefined;
+    const earlyInvalid = earlyOpen !== undefined && earlyData === undefined && fetched.failure === undefined && !earlyRememberedValid;
+    /*
+     * 早开时**不要**因为"列表里找不到它"就把项目改到别处（Task 0006）：会话已经开着，
+     * 列表缺行可能是服务端还没索引（乐观插入/刚建的新会话）——把项目切到另一个会让人以为走错了地方。
+     * 列表里能找到行（owner）时，按服务端事实校正项目归属。
+     */
+    if (earlyOpen === undefined || owner !== undefined || earlyInvalid) setSelectedProjectId(home?.project.id);
     /*
      * 点助手 = **切助手 + 打开上次的会话**（`mobile.md` §2 的 IM 模型："聊天（默认上次会话）"）。
      *
@@ -3089,10 +3160,26 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
      * 否则聊天区会永久停在骨架。
      */
     try {
-      if (target !== undefined) await openSession(agentFor(rowAgentIdOf(targetRow)) ?? a, target);
-      else setMessagesLoading(false);
+      if (earlyOpen === undefined) {
+        if (target !== undefined) await openSession(agentFor(rowAgentIdOf(targetRow)) ?? a, target);
+        else setMessagesLoading(false);
+      } else if (earlyInvalid && target !== undefined && target !== remembered) {
+        /*
+         * 列表权威地说"这条不在了 / 不属本 Agent"（旧版本把外来会话记错键就是这一类），
+         * 而早开也确实失败了：回落到列表里的最新一条 —— 不能让用户停在一个打不开的错误页上。
+         */
+        await openSession(agentFor(rowAgentIdOf(targetRow)) ?? a, target);
+      } else {
+        /*
+         * P1 已经开着这条会话（内容可能早已画出来）：只等它收尾，**不再 openSession**。
+         * 再开一次就是重复网络请求 + `resetChatState` 把已画内容清掉重填（验收句：不重复打开）。
+         * 早开成功但列表缺行时也走这里：保留已画内容直到用户离开（01-background 不变）。
+         */
+        await earlyOpen;
+      }
     } finally {
-      setResolving(false);
+      // 过期调用不得收掉新助手的加载态（Task 0006：等列表期间用户可能已切走）
+      if (ctx.current.agentId === a.id) setResolving(false);
     }
   }
 

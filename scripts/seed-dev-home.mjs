@@ -208,7 +208,12 @@ function seedSession({ target, agent, project, messageCount, at, sessions = 1 })
     };
     while (writtenCount < count) {
       const text = texts[turn % texts.length];
-      message("user", [{ type: "text", text: `种子消息 ${writtenCount + 1}：${text}段用于撑起会话列表与消息区` }], {}, writtenCount);
+      /*
+       * 文案里带 `agent`（Task 0006）：同一实例里可能有**多个** Agent 的种子会话，
+       * 文案完全相同会让"打开 A 时看不到 B 的正文"这类跨 Agent 断言无法判（针两头都出现）。
+       * 这是夹具层面的区分，不改变消息结构。
+       */
+      message("user", [{ type: "text", text: `种子消息 ${writtenCount + 1}（${agent}）：${text}段用于撑起会话列表与消息区` }], {}, writtenCount);
       if (writtenCount >= count) break;
       const callId = `seed-call-${turn}`;
       message("assistant", [{ type: "toolCall", id: callId, name: "bash", arguments: { command: "echo seed" } }],
