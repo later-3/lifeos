@@ -485,13 +485,13 @@ export function createAgentTools(ctx: ToolContext) {
       + "The type is open-ended: it names a folder under task-types/ that holds the type's template and rules (e.g. development, general). "
       + "If no existing type fits, discuss it with the user and add a new type template instead of forcing one. daily is reserved for the system's default task. "
       + "By default the task is created **in your own space** and becomes the current task of this conversation (applied from the next turn). "
-      + "Pass `agent` to create it under another agent instead — that requires the feature-admin capability and does **not** switch your own pointer.",
+      + "This tool only creates tasks in **your own space**. To create one under another agent, use lifeos_task_create_other (admin only).",
     promptSnippet: "Create a numbered task of a declared type (task-types/<type>) with task.md and its documents",
     promptGuidelines: [
       "Use lifeos_task_create when the user asks for real work — then fill the background first, with facts, before planning.",
       "Pick the type whose template fits the work; if none fits, discuss a new type with the user first.",
       "Keep task.md as the single place for status; update 当前指针 as you go. Status is a record, not a lock: the user may reopen a finished task at any time.",
-      "Pass `agent` when you are dispatching to another agent and it has no task yet — otherwise ask that agent to create its own with lifeos_task_create.",
+      "To create a task under another agent, use lifeos_task_create_other (only the Life Agent has it by default).",
     ],
     parameters: Type.Object({
       title: Type.String({ description: "Task title, e.g. '文件面板：删除已注册根'. Chinese is fine; it becomes the directory name." }),
@@ -504,9 +504,6 @@ export function createAgentTools(ctx: ToolContext) {
       goal: Type.Optional(Type.String({ description: "One-line verifiable goal. Defaults to the title; editable later." })),
       featureId: Type.Optional(Type.String({
         description: "Feature (需求) this task belongs to. Omit = f-default (no requirement). A real feature must already exist — the task is registered in its feature.json.tasks[] so lifeos_send can dispatch to it.",
-      })),
-      agent: Type.Optional(Type.String({
-        description: "Target agent id. Omit = create in your own space. Creating in another agent's space requires feature-admin.",
       })),
     }),
     async execute(_toolCallId, params) {
@@ -522,7 +519,7 @@ export function createAgentTools(ctx: ToolContext) {
        * `readProjectManifest(ctx.agentId)`、feature 登记 `appendFeatureTaskEntry({agentId})`）。
        * 换 ctx 就是换落点，一行都不用改；新写一份会立刻分叉出四处第二实现。
        */
-      const wanted = (params.agent ?? "").trim();
+      const wanted = ((params as { agent?: string }).agent ?? "").trim();
       const targetAgent = wanted === "" ? ctx.agentId : wanted;
       const isForeign = targetAgent !== ctx.agentId;
       if (isForeign && !allowsCrossAgentCollab()) {
@@ -659,6 +656,33 @@ export function createAgentTools(ctx: ToolContext) {
           + `The child session itself was not modified — the link is one entry in this session's own file.` }],
         details: { sessionId: childSessionId, agentId: childAgent, ...(projectId !== undefined && projectId !== "" ? { projectId } : {}), attached: true },
       };
+    },
+  });
+
+  /*
+   * 跨 Agent 建 task（Task 0072）：**独立工具**而不是 lifeos_task_create 的一个参数。
+   * 权限由策略表决定（access: "admin"）——普通 Agent 的 active set 里没有它，
+   * 所以工具内部**不需要**再判能力位（"权限 = 有没有这个工具"）。
+   */
+  const taskCreateOther = defineTool({
+    name: "lifeos_task_create_other",
+    label: "Create a Life OS task under another agent",
+    description:
+      "Create a numbered task under **another agent** (not yourself). Only the Life Agent has this tool by default; "
+      + "grant it to others with lifeos_agent_grant if they need to dispatch work that way. It does **not** switch your own pointer.",
+    promptSnippet: "Create a task under another agent (admin only)",
+    promptGuidelines: ["Prefer dispatching with lifeos_send when the other agent can create its own task."],
+    parameters: Type.Object({
+      agent: Type.String({ description: "Target agent id (must not be yourself)." }),
+      title: Type.String({ description: "Task title; it becomes the directory name." }),
+      category: Type.String({ description: "Category declared by the type template (e.g. A / B / C for development)." }),
+      type: Type.Optional(Type.String({ description: "Task type folder name under task-types/ (default development)." })),
+      featureId: Type.Optional(Type.String({ description: "Feature the task belongs to (omit = f-default)." })),
+      goal: Type.Optional(Type.String({ description: "One-line verifiable goal." })),
+    }),
+    // 复用同一个实现：execute 读 params.agent，而本工具的 schema 允许传
+    async execute(toolCallId, params, signal, onUpdate, execCtx) {
+      return await taskCreate.execute(toolCallId, params, signal, onUpdate, execCtx);
     },
   });
 
@@ -1930,7 +1954,7 @@ export function createAgentTools(ctx: ToolContext) {
   //
   // Task 0063（临时）：跨 Agent 协作工具**一律注册**——`allowsCrossAgentCollab()` 现在是恒真的，
   // 但不删判据，交给工具内部的同一条判据把守；F2 收紧时这里和判据一起改回。
-  const all = [create, remove, taskCreate, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionAttach, mediaCatalog, mediaAvatarSet, featureCreate];
+  const all = [create, remove, taskCreate, taskCreateOther, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionAttach, mediaCatalog, mediaAvatarSet, featureCreate];
   all.push(featureAddMember, featureAddTask, agentGrant);
   return all;
 }

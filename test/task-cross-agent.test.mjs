@@ -84,6 +84,15 @@ async function taskCreateTool(agentId, projectId = "lifeos", projectIdForCtx = u
   return tool;
 }
 
+/** 取 `lifeos_task_create_other`（跨 Agent 建 task 的独立工具，Task 0072）。 */
+async function taskOtherTool(agentId, projectId = "lifeos") {
+  const { createAgentTools } = await import("../src/agent-tools.ts");
+  const tools = createAgentTools({ agentId, projectId });
+  const tool = tools.find((candidate) => candidate.name === "lifeos_task_create_other");
+  assert.ok(tool !== undefined, "lifeos_task_create_other 必须注册（能不能用由 active set 决定）");
+  return tool;
+}
+
 const run = async (tool, params) => await tool.execute("test-call", params);
 
 /** task 目录是否在某个 Agent × project × feature 下（结构即事实）。 */
@@ -98,7 +107,7 @@ test("X-1 【活性·落点】跨 Agent 建的 task 目录在 agents/<target>/ �
   const home = await freshHome();
   try {
     const featureId = await makeFeature();
-    const tool = await taskCreateTool("lifeosagent");
+    const tool = await taskOtherTool("lifeosagent");
 
     const result = await run(tool, { title: "给 target 的活", category: "A", featureId, agent: "target" });
     const taskId = result.details.id;
@@ -119,16 +128,17 @@ test("X-1 【活性·落点】跨 Agent 建的 task 目录在 agents/<target>/ �
 
 /* ══════════════════════ X-2 授权 ══════════════════════ */
 
-test("X-2 【Task 0072】非管理员跳 Agent 建 task → feature_forbidden（收紧后）", async () => {
-  await freshHome();
-  try {
-    const featureId = await makeFeature();
-    const tool = await taskCreateTool("plain");   // plain 不是 lifeosagent → 不是管理员
-    await rejects(run(tool, { title: "越权", category: "A", featureId, agent: "target" }), /feature_forbidden/);
-    // 拒绝时不许留下任何 task 目录（错要错在写入前）
-    assert.deepEqual(await taskDirsOf("target", "lifeos", featureId), []);
-  } finally { await rm(process.env.LIFEOS_HOME, { recursive: true, force: true }); }
+test("X-2 【Task 0072】跨 Agent 建 task 的权限在策略表：普通 Agent 没有这个工具，管理员有", async () => {
+  const { effectiveToolsOf } = await import("../src/tool-policy.ts");
+  assert.ok(!effectiveToolsOf({ id: "plain" }).includes("lifeos_task_create_other"),
+    "普通 Agent 的 active set 里不该有 lifeos_task_create_other（权限 = 有没有这个工具）");
+  assert.ok(effectiveToolsOf({ id: "lifeosagent" }).includes("lifeos_task_create_other"),
+    "管理员（Life Agent）必须有");
+  // 授予之后普通 Agent 也能有
+  assert.ok(effectiveToolsOf({ id: "plain", tools: { granted: ["lifeos_task_create_other"] } }).includes("lifeos_task_create_other"),
+    "被授予之后应当有");
 });
+
 
 test("X-2c 【Task 0063 · 临时放开】feature 写工具在**无** feature-admin 时也注册", async () => {
   await freshHome();
@@ -145,7 +155,7 @@ test("X-2b 同一条路径在**有** feature-admin 时通过（证明拒绝的�
   await freshHome();
   try {
     const featureId = await makeFeature();
-    const tool = await taskCreateTool("lifeosagent");
+    const tool = await taskOtherTool("lifeosagent");
     const result = await run(tool, { title: "合法跨建", category: "A", featureId, agent: "target" });
     assert.match(String(result.details.id), /^\d{4}$/);
   } finally { await rm(process.env.LIFEOS_HOME, { recursive: true, force: true }); }
@@ -177,7 +187,7 @@ test("X-4 省略 agent 与显式写自己的 id 走同一条路径（都切指�
   await freshHome();
   try {
     const featureId = await makeFeature();
-    const tool = await taskCreateTool("lifeosagent");
+    const tool = await taskOtherTool("lifeosagent");
 
     // 省略
     const omitted = await run(tool, { title: "省略", category: "A", featureId });
@@ -200,7 +210,7 @@ test("X-5 【活性】目标 Agent 不存在 → unknown_agent（不是建出一
   await freshHome();
   try {
     const featureId = await makeFeature();
-    const tool = await taskCreateTool("lifeosagent");
+    const tool = await taskOtherTool("lifeosagent");
     await rejects(run(tool, { title: "孤儿", category: "A", featureId, agent: "nobody" }), /unknown_agent/);
     assert.deepEqual(await readdir(join(process.env.LIFEOS_HOME, "agents")).then((names) => names.filter((n) => n === "nobody")), [],
       "不存在的 Agent 名下不得被建出目录");
@@ -215,7 +225,7 @@ test("X-5b 目标 Agent 已归档 → unknown_agent，文案说清是归档而�
     await writeFile(file, JSON.stringify({ ...data, archivedAt: "2026-12-01T00:00:00.000Z" }), "utf8");
 
     const featureId = await makeFeature();
-    const tool = await taskCreateTool("lifeosagent");
+    const tool = await taskOtherTool("lifeosagent");
     await run(tool, { title: "归档的", category: "A", featureId, agent: "target" }).catch((error) => {
       assert.match(String(error?.message), /unknown_agent/);
       assert.match(String(error?.message), /归档/, "归档 ≠ 不存在：文案要能区分（两个的下一步不同）");
@@ -229,7 +239,7 @@ test("X-6 【活性·登记】feature.json.tasks[] 记的是**目标** Agent 的
   await freshHome();
   try {
     const featureId = await makeFeature();
-    const tool = await taskCreateTool("lifeosagent");
+    const tool = await taskOtherTool("lifeosagent");
     const result = await run(tool, { title: "登记检查", category: "A", featureId, agent: "target" });
     const taskId = result.details.id;
 
@@ -259,12 +269,12 @@ test("X-6 【活性·登记】feature.json.tasks[] 记的是**目标** Agent 的
 test("X-7 工具描述写清了 agent 参数的语义与代价（模型只看描述，不看源码）", async () => {
   await freshHome();
   try {
-    const tool = await taskCreateTool("lifeosagent");
+    const tool = await taskOtherTool("lifeosagent");
     assert.match(tool.description, /another agent/i, "description 要提到跨 Agent 建");
-    assert.match(tool.description, /feature-admin/, "description 要说明需要什么能力");
+    assert.match(tool.description, /Only the Life Agent|admin only/i, "description 要说清谁能用（Task 0072：不再有能力位）");
     assert.match(tool.description, /not\*\* switch|does not switch/i, "description 要说明不切自己的指针");
     const agentParam = tool.parameters.properties.agent;
     assert.ok(agentParam !== undefined, "参数 schema 里要有 agent");
-    assert.match(String(agentParam.description), /feature-admin/);
+    assert.match(String(agentParam.description), /must not be yourself/i);
   } finally { await rm(process.env.LIFEOS_HOME, { recursive: true, force: true }); }
 });

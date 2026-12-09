@@ -1,6 +1,13 @@
 // Life OS 自有工具的离线测试（不经过模型）：直接调 execute，看它把 ~/.lifeos 建成什么样。
 // 依据：pi/packages/coding-agent/docs/extensions.md §Tools（throw = 失败结果；content + details 必填）。
 import { test } from "node:test";
+
+/** 按名字取工具：工具集合会变，位置不稳（Task 0072）。 */
+function byName(name) {
+  const tool = createAgentTools({ agentId: "lifeosagent", projectId: "workspace" }).find((candidate) => candidate.name === name);
+  if (tool === undefined) throw new Error(`工具不存在：${name}`);
+  return tool;
+}
 import { subscribeBus } from "../src/events.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, access, stat, readdir } from "node:fs/promises";
@@ -59,7 +66,7 @@ test("工具定义：名字钉死、英文描述、参数 schema 齐全；删除
 
 test("lifeos_agent_create：id 由 name 生成（中文名要求英文名）、骨架齐、同名幂等", async () => {
   const home = await freshHome();
-  const [create] = createAgentTools({ agentId: "lifeosagent", projectId: "workspace" });
+  const create = byName("lifeos_agent_create");
 
   const result = await run(create, { name: "Code Reviewer", description: "评审助手" });
   const id = result.details.id;
@@ -134,7 +141,8 @@ test("lifeos_agent_create：id 由 name 生成（中文名要求英文名）、�
 
 test("lifeos_agent_delete：归档可恢复、数据全留；最后一个与不存在的都拒绝", async () => {
   await freshHome();
-  const [create, remove] = createAgentTools({ agentId: "lifeosagent", projectId: "workspace" });
+  const create = byName("lifeos_agent_create");
+  const remove = byName("lifeos_agent_delete");
 
   const a = await run(create, { name: "A" });
   const b = await run(create, { name: "B" });
@@ -167,7 +175,7 @@ test("lifeos_agent_delete：归档可恢复、数据全留；最后一个与不�
 
 test("lifeos_task_create：编号连续、中文标题、按类别生成文档、task.md 是唯一状态源", async () => {
   const home = await freshHome();
-  const [, , taskCreate] = createAgentTools({ agentId: "lifeosagent", projectId: "workspace" });
+  const taskCreate = byName("lifeos_task_create");
 
   const first = await taskCreate.execute("t1", { title: "删除已注册根", category: "A" });
   // 0001 是出厂默认 Task（协议 §6.1），用户下达的 Task 从 0002 起
@@ -213,7 +221,8 @@ test("lifeos_task_create：编号连续、中文标题、按类别生成文档�
 
 test("lifeos_task_list：按编号列出任务的状态/类别/目标", async () => {
   await freshHome();
-  const [, , taskCreate, taskList] = createAgentTools({ agentId: "lifeosagent", projectId: "workspace" });
+  const taskCreate = byName("lifeos_task_create");
+  const taskList = byName("lifeos_task_list");
   // 出厂默认 Task（0001-default）已经在列表里（协议 §6.1）
   const empty = await taskList.execute("l0", {});
   assert.match(empty.content[0].text, /^0001 · daily\/D 日常/m);
@@ -279,7 +288,8 @@ test("lifeos_project_add / list / remove：绑定、幂等、移除后不再列�
 
 test("lifeos_task_create：普通任务（general/G）只生成背景+步骤，不建 phases/；类型与类别必须匹配", async () => {
   await freshHome();
-  const [, , taskCreate, taskList] = createAgentTools({ agentId: "lifeosagent", projectId: "workspace" });
+  const taskCreate = byName("lifeos_task_create");
+  const taskList = byName("lifeos_task_list");
 
   const created = await taskCreate.execute("g1", { title: "整理资料", type: "general", category: "G" });
   assert.equal(created.details.number, 2, "0001 是默认 Task");
@@ -309,7 +319,8 @@ test("lifeos_task_create：普通任务（general/G）只生成背景+步骤，�
 
 test("lifeos_task_create：general 任务重新读取后 type 字段保留（listTasks 解析 task.md）", async () => {
   await freshHome();
-  const [, , taskCreate, taskList] = createAgentTools({ agentId: "lifeosagent", projectId: "workspace" });
+  const taskCreate = byName("lifeos_task_create");
+  const taskList = byName("lifeos_task_list");
   await taskCreate.execute("h1", { title: "环境维护", type: "general", category: "G" });
   const listed = await taskList.execute("h2", {});
   assert.match(listed.content[0].text, /^0002 · general\/G 普通任务 · 进行中 · 环境维护/m);
