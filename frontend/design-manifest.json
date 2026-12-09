@@ -1,6 +1,6 @@
 {
- "generated": "2026-12-08",
- "count": 137,
+ "generated": "2026-12-09",
+ "count": 138,
  "entries": [
   {
    "name": "alphaVar",
@@ -561,6 +561,11 @@
    "name": "surfaceStyle",
    "kind": "function",
    "file": "src/design/surface.ts"
+  },
+  {
+   "name": "Switch",
+   "kind": "function",
+   "file": "src/design/ui.tsx"
   },
   {
    "name": "Tabs",

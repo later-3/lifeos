@@ -17,7 +17,7 @@
 <!-- design-manifest:auto BEGIN -->
 ## 组件清单（自动生成，pnpm design:list）
 
-共 137 项：
+共 138 项：
 
 - **alphaVar**（const）— `src/design/wash.ts`
 - **AppIcon**（function）— `src/design/icons.tsx`
@@ -131,6 +131,7 @@
 - **SURFACE**（const）— `src/design/surface.ts`
 - **surfaceClass**（function）— `src/design/surface.ts`
 - **surfaceStyle**（function）— `src/design/surface.ts`
+- **Switch**（function）— `src/design/ui.tsx`
 - **Tabs**（function）— `src/design/ui.tsx`
 - **THEME**（const）— `src/design/theme.ts`
 - **THEME**（const）— `src/design/theme.ts`
