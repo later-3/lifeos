@@ -1156,10 +1156,16 @@ export function createAgentTools(ctx: ToolContext) {
        * 标题（Task 0068）：以 **Task 名** 命名（用户 2026-12-08：「以任务名来命名，如果多个 session
        * 对应一个任务，就有编号」）。同号 Task 靠 featureId 消歧（Task 0066）；
        * 拿不到任务名 → `namePeerSession` 自己回落「与 X 的对话」，**不编名字**。
+       *
+       * 查**目标 Agent** 的列表（Task 0058）：这条 Task 属于目标 Agent——上面 `validateScope` /
+       * `setSessionScope` 用的都是 `targetAgent`。查发起方会拿不到（回落「与 X 的对话」），
+       * 而发起方在同一 feature 下有同号 Task 时更糟：取到的是**发起方那条**的题目。
+       * project 用本轮的 `projectIdParam`（Task 的落点），不是 `ctx.projectId`——
+       * 跨项目派活时两者不同，查发起方的当前项目同样会静默取空。
        */
       const taskTitle = taskId === ""
         ? undefined
-        : (await listTasks({ agentId: ctx.agentId, projectId: ctx.projectId })
+        : (await listTasks({ agentId: targetAgent, projectId: projectIdParam })
             .then((tasks) => tasks.find((item) => item.id === taskId && item.featureId === featureIdParam)?.title)
             .catch(() => undefined));
       const initiatorName = ((await readAgent(ctx.agentId))?.name ?? "").trim();
