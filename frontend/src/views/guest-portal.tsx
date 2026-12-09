@@ -45,11 +45,11 @@ type Tab = "register" | "login";
 /** 一屏的居中容器（登录/说明卡）；`max-w-bubble` = min(90%, 56ch)。 */
 function Centered({ children }: { children: React.ReactNode }) {
   return (
-    <div className="flex min-h-dvh w-full items-center justify-center bg-sunken px-4 py-10">
+    <main className="flex min-h-dvh w-full items-center justify-center bg-sunken px-4 py-10">
       <div className="w-full max-w-bubble rounded-panel bg-surface p-5 ring-1 ring-line" style={{ boxShadow: "var(--surface-card)" }}>
         {children}
       </div>
-    </div>
+    </main>
   );
 }
 
@@ -271,7 +271,7 @@ export default function GuestPortal({ code }: { code: string }) {
   if (phase === "form") {
     const loginTab = tab === "login";
     return (
-      <div className="flex min-h-dvh w-full flex-col items-center justify-center bg-sunken px-4 py-10">
+      <main className="flex min-h-dvh w-full flex-col items-center justify-center bg-sunken px-4 py-10">
         <div className="w-full max-w-bubble rounded-panel bg-surface p-5 ring-1 ring-line" style={{ boxShadow: "var(--surface-card)" }}>
           <header className="mb-4">
             <p className="text-micro text-ink-500">Life OS · 访客</p>
@@ -289,56 +289,59 @@ export default function GuestPortal({ code }: { code: string }) {
             onChange={(next) => { setTab(next); setError(undefined); setErrorCode(undefined); }}
             label="注册或登录" idPrefix="guest-auth" block />
 
-          <form className="mt-4 flex flex-col gap-3" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
-            <Field label="用户名">
-              <input className={`${controlClass} h-11 sm:h-9`} name="username" autoComplete="username" maxLength={32}
-                data-testid="guest-username" value={username}
-                onChange={(event) => setUsername(event.currentTarget.value)} />
-            </Field>
-            <Field label="邮箱" hint="只有邀请你的人能看到。">
-              <input className={`${controlClass} h-11 sm:h-9`} name="email" type="email" inputMode="email"
-                autoComplete="email" data-testid="guest-email" value={email}
-                onChange={(event) => setEmail(event.currentTarget.value)} />
-            </Field>
-            {loginTab && (
-              <Field label="一次性登录码" hint="主人给你的 6 位数字；10 分钟内有效，且只能用一次。">
-                <input className={`${controlClass} h-11 font-mono tracking-widest sm:h-9`} name="one-time-code"
-                  inputMode="numeric" autoComplete="one-time-code" maxLength={6} placeholder="000000"
-                  data-testid="guest-login-code" value={loginCode}
-                  onChange={(event) => setLoginCode(event.currentTarget.value.replace(/[^\d]/g, ""))} />
+          {/* `Tabs` 会写 `aria-controls=<idPrefix>-panel-<value>`：面板必须真的存在（APG 的 tab/tabpanel 成对）。 */}
+          <div role="tabpanel" id={`guest-auth-panel-${tab}`} aria-labelledby={`guest-auth-tab-${tab}`}>
+            <form className="mt-4 flex flex-col gap-3" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
+              <Field label="用户名">
+                <input className={`${controlClass} h-11 sm:h-9`} name="username" autoComplete="username" maxLength={32}
+                  data-testid="guest-username" value={username}
+                  onChange={(event) => setUsername(event.currentTarget.value)} />
               </Field>
-            )}
+              <Field label="邮箱" hint="只有邀请你的人能看到。">
+                <input className={`${controlClass} h-11 sm:h-9`} name="email" type="email" inputMode="email"
+                  autoComplete="email" data-testid="guest-email" value={email}
+                  onChange={(event) => setEmail(event.currentTarget.value)} />
+              </Field>
+              {loginTab && (
+                <Field label="一次性登录码" hint="主人给你的 6 位数字；10 分钟内有效，且只能用一次。">
+                  <input className={`${controlClass} h-11 font-mono tracking-widest sm:h-9`} name="one-time-code"
+                    inputMode="numeric" autoComplete="one-time-code" maxLength={6} placeholder="000000"
+                    data-testid="guest-login-code" value={loginCode}
+                    onChange={(event) => setLoginCode(event.currentTarget.value.replace(/[^\d]/g, ""))} />
+                </Field>
+              )}
 
-            {error !== undefined && (
-              <div role="alert" data-testid="guest-error"
-                className="flex items-start gap-2 rounded-control bg-danger-soft p-2.5 text-meta text-danger ring-1 ring-danger/20">
-                <AppIcon name="alert" size={16} className="mt-0.5 shrink-0" />
-                <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{error}</span>
-                {errorCode === "user_exists" && tab === "register" && (
-                  <Button size="sm" onClick={() => { setTab("login"); setError(undefined); }}>去登录</Button>
-                )}
-                {errorCode === "rate_limited" && (
-                  <Button size="sm" onClick={() => { void submit(); }} disabled={busy}>重试</Button>
-                )}
-              </div>
-            )}
+              {error !== undefined && (
+                <div role="alert" data-testid="guest-error"
+                  className="flex items-start gap-2 rounded-control bg-danger-soft p-2.5 text-meta text-danger ring-1 ring-danger/20">
+                  <AppIcon name="alert" size={16} className="mt-0.5 shrink-0" />
+                  <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{error}</span>
+                  {errorCode === "user_exists" && tab === "register" && (
+                    <Button size="sm" onClick={() => { setTab("login"); setError(undefined); }}>去登录</Button>
+                  )}
+                  {errorCode === "rate_limited" && (
+                    <Button size="sm" onClick={() => { void submit(); }} disabled={busy}>重试</Button>
+                  )}
+                </div>
+              )}
 
-            <Button variant="primary" type="submit" className="w-full" disabled={busy} data-testid="guest-submit">
-              {busy ? (loginTab ? "登录中…" : "进入中…") : (loginTab ? "登录" : "进入")}
-            </Button>
-            {!loginTab && (
-              <p className="text-micro text-ink-500">
-                已经注册过？切到「登录」——主人可以给你一个一次性登录码（换设备时用）。
-              </p>
-            )}
-          </form>
+              <Button variant="primary" type="submit" className="w-full" disabled={busy} data-testid="guest-submit">
+                {busy ? (loginTab ? "登录中…" : "进入中…") : (loginTab ? "登录" : "进入")}
+              </Button>
+              {!loginTab && (
+                <p className="text-micro text-ink-500">
+                  已经注册过？切到「登录」——主人可以给你一个一次性登录码（换设备时用）。
+                </p>
+              )}
+            </form>
+          </div>
         </div>
         <p className="mt-3 flex items-center gap-2 text-micro text-ink-500">
           <AppIcon name="info" size={12} />
           只读访问 · 由 Life OS 提供
           {mock && <span className="rounded-control bg-hover px-1.5 py-0.5 text-micro text-ink-700 ring-1 ring-line">演示数据</span>}
         </p>
-      </div>
+      </main>
     );
   }
 
