@@ -13,6 +13,8 @@ state/
 config/
 tmp/
 attachments/
+# 缩略图等派生文件的磁盘缓存（Task 0001）：可整目录删除并按需重建
+cache/
 *.log
 venv-mlx/
 

@@ -178,3 +178,61 @@ test("needsReferencedSet：前缀相似但不相同的根不能让「根内」�
   // `/Users/me/.lifeos-dev` 不在 `/Users/me/.lifeos` 内 → 需要集合（与 withinRoots 同一条规则）
   assert.equal(needsReferencedSet("/Users/me/.lifeos-dev/0002/evidence/x.png", ["/Users/me/.lifeos"]), true);
 });
+
+// ── 缓存分级 / 条件请求 / 缩略图（Task 0001）────────────────────────────────
+
+import {
+  ATTACHMENT_IMMUTABLE_CACHE, ATTACHMENT_REVALIDATE_CACHE, cacheControlForAttachmentPath,
+  canThumbnail, ifNoneMatchMatches, isContentAddressedAttachmentPath, thumbnailWidthOf,
+} from "../src/attachment-serve.ts";
+
+const HASH32 = "0123456789abcdef0123456789abcdef";
+
+test("内容寻址附件：只认 <home>/attachments/<2hex>/<32hex>.<图片扩展名>", () => {
+  const home = "/Users/me/.lifeos";
+  assert.equal(isContentAddressedAttachmentPath(`${home}/attachments/ab/${HASH32}.png`, home), true);
+  assert.equal(isContentAddressedAttachmentPath(`${home}/attachments/01/${HASH32}.jpeg`, home), true);
+  // 不是我们写出来的形状 → 不当内容寻址（宁可回源校验，也不给可变内容贴 immutable）
+  assert.equal(isContentAddressedAttachmentPath(`${home}/attachments/ab/${HASH32}.txt`, home), false, "非图片扩展名");
+  assert.equal(isContentAddressedAttachmentPath(`${home}/attachments/a/${HASH32}.png`, home), false, "分片只有 1 位");
+  assert.equal(isContentAddressedAttachmentPath(`${home}/attachments/ab/${HASH32.slice(1)}.png`, home), false, "hash 少一位");
+  assert.equal(isContentAddressedAttachmentPath(`${home}/attachments/ab/${HASH32.toUpperCase()}.png`, home), false, "大写不是我们的命名");
+  assert.equal(isContentAddressedAttachmentPath(`${home}/docs/ab/${HASH32}.png`, home), false, "不在 attachments/ 下");
+  // 前缀相似但不是同一目录（最难写对的一条）
+  assert.equal(isContentAddressedAttachmentPath(`${home}/attachmentsX/ab/${HASH32}.png`, home), false);
+  assert.equal(isContentAddressedAttachmentPath(`/Users/me/elsewhere/attachments/ab/${HASH32}.png`, home), false);
+});
+
+test("缓存分级：内容寻址 → immutable；其余 → must-revalidate（可变内容不能贴长缓存）", () => {
+  const home = "/Users/me/.lifeos";
+  assert.equal(cacheControlForAttachmentPath(`${home}/attachments/ab/${HASH32}.png`, home), ATTACHMENT_IMMUTABLE_CACHE);
+  assert.equal(cacheControlForAttachmentPath(`${home}/docs/photo.png`, home), ATTACHMENT_REVALIDATE_CACHE);
+  assert.match(ATTACHMENT_IMMUTABLE_CACHE, /immutable/);
+  assert.match(ATTACHMENT_REVALIDATE_CACHE, /must-revalidate/);
+  assert.match(ATTACHMENT_IMMUTABLE_CACHE, /^private/, "附件是用户数据，不能 public");
+});
+
+test("If-None-Match：强/弱/列表/通配都命中；不匹配与缺省不命中", () => {
+  const etag = '"9474-1700000000000"';
+  assert.equal(ifNoneMatchMatches(etag, etag), true);
+  assert.equal(ifNoneMatchMatches(`W/${etag}`, etag), true, "弱比较：W/ 前缀不影响匹配（RFC 9110 §13.1.2）");
+  assert.equal(ifNoneMatchMatches(`"other",  ${etag} `, etag), true, "列表里任意一个命中");
+  assert.equal(ifNoneMatchMatches("*", etag), true);
+  assert.equal(ifNoneMatchMatches('"other"', etag), false);
+  assert.equal(ifNoneMatchMatches(undefined, etag), false);
+  assert.equal(ifNoneMatchMatches("", etag), false);
+});
+
+test("缩略图宽度白名单与源格式：只接受 160/320/640；sips 只读 png/jpg/jpeg", () => {
+  assert.equal(thumbnailWidthOf("320"), 320);
+  assert.equal(thumbnailWidthOf("160"), 160);
+  assert.equal(thumbnailWidthOf("640"), 640);
+  assert.equal(thumbnailWidthOf("999"), undefined, "白名单外的数字不生成（否则一个端点能生成无数份缓存）");
+  assert.equal(thumbnailWidthOf("abc"), undefined);
+  assert.equal(thumbnailWidthOf(undefined), undefined);
+  assert.equal(canThumbnail("/x/a.png"), true);
+  assert.equal(canThumbnail("/x/a.JPG"), true);
+  assert.equal(canThumbnail("/x/a.jpeg"), true);
+  assert.equal(canThumbnail("/x/a.webp"), false, "不做格式转码：sips 写不回同格式就不生成");
+  assert.equal(canThumbnail("/x/a.gif"), false);
+});

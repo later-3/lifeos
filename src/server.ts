@@ -25,7 +25,7 @@ import {
   setSessionModel, setSessionThinking, globalSnapshot, THINKING_LEVELS, markSessionViewed, projectIdOfSession,
 } from "./agent-host.ts";
 import { browse, listTree, readContent, readRoots, registerRoot } from "./fs.ts";
-import { loadAttachmentForServe, needsReferencedSet } from "./attachment-serve.ts";
+import { cacheControlForAttachmentPath, ifNoneMatchMatches, loadAttachmentForServe, needsReferencedSet, thumbnailForRequest } from "./attachment-serve.ts";
 import { referencedImagePaths } from "./attachment-references.ts";
 import { railTicksOf } from "./rail-ticks.ts";
 import { pageSlice } from "./session-page.ts";
@@ -1948,8 +1948,11 @@ app.use(async (c, next) => {
    *
    * 边界：只读；只允许图片扩展名；路径必须落在已注册的根内（与文件浏览器同一套 `readRoots`）；
    * 大小上限与工具图一致。四条失败路径都有断言（`test/attachment-serve.test.mjs`）。
-   * 缓存：路径由内容决定（附件按 hash 命名）→ 但引用行也可能是任意路径，
-   * 所以用 ETag（size+mtime）而不是 `immutable`，允许 HTTP 重新校验。
+   *
+   * 缓存（Task 0001）：
+   *   · 条件 GET：`If-None-Match` 命中 → **304 无 body**（实测以前重复看一张 986,396B 的图 = 重复下载）；
+   *   · 两级 Cache-Control：内容寻址附件 `immutable`，其余 `must-revalidate`（可 304）；
+   *   · `?w=160|320|640`：内容寻址的 png/jpg 返回 sips 缩略图（磁盘缓存 + 单飞），其余回原图并带 `X-Thumb`。
    */
   app.get("/api/attachment", async (c) => {
     const raw = c.req.query("path");
@@ -1972,11 +1975,33 @@ app.use(async (c, next) => {
       const error = problem(result.code, result.message, result.status);
       return c.json(error.body, error.status);
     }
-    return c.body(new Uint8Array(result.bytes), 200, {
-      "Content-Type": result.mimeType,
-      "Cache-Control": "private, max-age=0, must-revalidate",
-      "ETag": `"${result.bytes.length}-${Math.round(result.mtimeMs)}"`,
-    });
+
+    const home = resolveHome();
+    const rawWidth = c.req.query("w");
+    const thumb = rawWidth === undefined
+      ? undefined
+      : await thumbnailForRequest({
+        home, path: result.path, mimeType: result.mimeType,
+        size: result.bytes.length, mtimeMs: result.mtimeMs, rawWidth,
+      });
+    if (thumb?.kind === "failed") {
+      log.warn("http", "attachment", "缩略图生成失败，回原图", { details: { width: rawWidth } });
+    }
+
+    const bytes = thumb?.kind === "served" ? thumb.bytes : result.bytes;
+    const mimeType = thumb?.kind === "served" ? thumb.mimeType : result.mimeType;
+    const mtimeMs = thumb?.kind === "served" ? thumb.mtimeMs : result.mtimeMs;
+    const etag = `"${bytes.length}-${Math.round(mtimeMs)}"`;
+    const headers: Record<string, string> = {
+      "Cache-Control": cacheControlForAttachmentPath(result.path, home),
+      "ETag": etag,
+    };
+    // 回原图的三种原因要可见（前端与真机排查都靠它），不回原图时不出这个头
+    if (thumb !== undefined && thumb.kind !== "served") headers["X-Thumb"] = thumb.kind;
+
+    // 304 必须带同一 ETag 与 Cache-Control（RFC 9111），且无 body
+    if (ifNoneMatchMatches(c.req.header("if-none-match"), etag)) return c.body(null, 304, headers);
+    return c.body(new Uint8Array(bytes), 200, { ...headers, "Content-Type": mimeType });
   });
 
   app.get("/api/fs/roots", async (c) => c.json({ roots: await readRoots() }));
