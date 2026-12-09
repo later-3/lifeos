@@ -263,6 +263,7 @@ async function createHostedSession(
   sessionManager: ReturnType<typeof SessionManager.create>,
   mode: "new" | "restored",
   taskId?: string,
+  toolNames?: readonly string[],
 ): Promise<{ session: SessionState["session"]; modelRuntime: ModelRuntimeInstance; modelLabel: string | undefined }> {
   const cwd = sessionManager.getCwd();
   const configDir = join(resolveHome(), "config");
@@ -323,7 +324,8 @@ async function createHostedSession(
     modelRuntime,
     settingsManager,
     resourceLoader,
-    tools: [...ALL_TOOL_NAMES],
+    // 会话级白名单（缺省 = 全部）：访客会话由 `createSession(…, toolNames)` 收窄到只读四件。
+    tools: [...(toolNames ?? ALL_TOOL_NAMES)],
     // 工具绑定会话上下文（谁 / 哪个项目），模型不用传：agentId + projectId 都从会话自身推导
     customTools: createAgentTools({
       agentId,
@@ -429,8 +431,18 @@ async function canonicalProjectId(agentId: string, projectId: string): Promise<s
   return projectId;
 }
 
-/** 新建会话到指定 project（cwd 由调用方按项目定：workspace=~/.lifeos，外部=项目 path）。 */
-export async function createSession(agentId: string, cwd: string, projectIdInput = "workspace"): Promise<string> {
+/**
+ * 新建会话到指定 project（cwd 由调用方按项目定：workspace=~/.lifeos，外部=项目 path）。
+ *
+ * `toolNames` 是**会话级**工具白名单（场景一 M2a：访客会话只给 `read/grep/find/ls`）。
+ * 缺省 = `ALL_TOOL_NAMES`（普通会话行为不变）；它只影响这一条会话，不动全局工具集。
+ */
+export async function createSession(
+  agentId: string,
+  cwd: string,
+  projectIdInput = "workspace",
+  toolNames?: readonly string[],
+): Promise<string> {
   const projectId = await canonicalProjectId(agentId, projectIdInput);
   if (projectId === "workspace") {
     // 内置 workspace 兜底注册（每个 Agent 天然有默认 project，agent.md §5.6）；外部项目 manifest 在共用层，不在此处理。
@@ -439,7 +451,7 @@ export async function createSession(agentId: string, cwd: string, projectIdInput
   // 默认 Task（协议 §6.1）：每个 Agent × 项目一个。分片不在这里建：只有真正发起对话（每轮）才按当天日期建。
   const task = await ensureDefaultTask({ agentId, projectId });
   const manager = SessionManager.create(cwd, sessionDir(agentId, projectId));
-  const { session, modelRuntime, modelLabel } = await createHostedSession(agentId, manager, "new", task.id);
+  const { session, modelRuntime, modelLabel } = await createHostedSession(agentId, manager, "new", task.id, toolNames);
   const sessionId = manager.getSessionId();
   // 持久化 scope（协议 §3.7）：默认落到 f-default + 默认 task；一条原子写。
   // 校验：默认 task 豁免 tasks[] 登记，validateScope 对 f-default 直接放行。
