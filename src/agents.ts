@@ -7,7 +7,8 @@
 // - 创建 = 建目录 + agent.json + identity.md 骨架 + workspace 骨架（project.json / AGENTS.md / daily / cases / todo）；
 //   **不写 defaultSessionId**（出厂预置会话只随 lifeosagent 模板，协议 §12.2）；不建 avatar/（自动头像按 id 推导）。
 // - 归档 = agent.json 写 `archivedAt`：列表与详情都不再返回它，目录与会话/记录**全部保留**（可恢复：删掉该字段）。
-// - 护栏：有会话正在跑 → 拒绝（同删除会话的 409）；非归档 Agent 只剩 1 个 → 拒绝（保留最后一个）。
+// - 护栏：出厂 Agent（超级管理员，唯一能分配工具权限）不可归档（admin_agent，先于其它检查）；
+//   有会话正在跑 → 拒绝（同删除会话的 409）；非归档 Agent 只剩 1 个 → 拒绝（保留最后一个）。
 import { randomBytes } from "node:crypto";
 import { mkdir, readFile, readdir, rm, stat, writeFile, rename } from "node:fs/promises";
 import { join } from "node:path";
@@ -15,10 +16,11 @@ import { resolveHome } from "./home.ts";
 import { entityId, uniqueId } from "./segments.ts";
 import { broadcast } from "./events.ts";
 import { runningOf } from "./session-runtime.ts";
+import { LIFE_AGENT_ID } from "./tool-policy.ts";
 import { ensureAgentLayer, ensureAgentProjectLayer } from "./project-skeleton.ts";
 import { ensureDefaultTask } from "./tasks.ts";
 
-/** agent.json 的唯一形状（读/写共用；旧的 boundProjectIds 读到就清掉，不再写回）。 */
+/** agent.json 的唯一形状（读/写共用；已删设计的遗留字段读到就剥、不再写回，清单见 `LEGACY_AGENT_FIELDS`）。 */
 export type AgentDefinition = {
   schemaVersion?: 1;
   id: string;
@@ -30,7 +32,6 @@ export type AgentDefinition = {
   archivedAt?: string;
   /** 图片头像（缺省 = 首字母色块）。写入唯一实现见 `src/avatar.ts`。 */
   avatar?: { kind: "image"; file: string; revision: number };
-  /** 能力位（协议 §8）：feature-admin / super-admin；缺省 = 普通 Agent。 */
   /**
    * 工具权限设置（Task 0072）： 额外开 admin 档工具， 关掉已有工具。
    * 缺省 = 按策略表（all 全有、admin 只有超级管理员）。
@@ -174,22 +175,33 @@ export async function createAgent(input: CreateAgentInput): Promise<
   }
 }
 
+/**
+ * 已删设计的遗留字段（Task 0002）：读到就剥、写回不带。
+ * 清单只在这里出现一次，`readAgent` / `writeAgent` 两处共用（后端规范 2.7）。
+ * - `boundProjectIds`：旧的项目绑定清单（已被 project 注册表取代）；
+ * - `capabilities`：旧的能力位（Task 0072 整个删掉，工具权限是唯一闸）。
+ */
+const LEGACY_AGENT_FIELDS = ["boundProjectIds", "capabilities"] as const;
+
+function withoutLegacy(record: Record<string, unknown>): Record<string, unknown> {
+  const clean = { ...record };
+  for (const key of LEGACY_AGENT_FIELDS) delete clean[key];
+  return clean;
+}
+
 /** 读 agent.json（不存在/损坏 → undefined）；旧设计遗留字段顺手清掉（一次性、幂等）。 */
 export async function readAgent(id: string): Promise<AgentDefinition | undefined> {
   const raw = await readJson(join(agentDir(id), "agent.json"));
   if (raw === undefined || typeof raw.id !== "string") return undefined;
-  const { boundProjectIds: legacy, ...clean } = raw as Record<string, unknown> & { boundProjectIds?: unknown };
-  if (legacy !== undefined) await writeAgent(clean as AgentDefinition);
+  const clean = withoutLegacy(raw);
+  if (Object.keys(clean).length !== Object.keys(raw).length) await writeAgent(clean as AgentDefinition);
   return clean as AgentDefinition;
 }
 
 /** 写回 agent.json（改名/项目列表变更等）：原子替换、0600；顺手剥掉旧设计残留字段。 */
 export async function writeAgent(agent: AgentDefinition): Promise<void> {
-  const { boundProjectIds: _legacy, ...clean } = agent as AgentDefinition & { boundProjectIds?: unknown };
-  const path = join(agentDir(agent.id), "agent.json");
-  const tmp = `${path}.tmp`;
-  await writeFile(tmp, JSON.stringify(clean, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-  await rename(tmp, path);
+  const clean = withoutLegacy(agent as unknown as Record<string, unknown>);
+  await writeJson(join(agentDir(agent.id), "agent.json"), clean);
 }
 
 /** 归档一个 Agent（= "删除"，可恢复）：写 archivedAt，目录与数据全部保留。 */
@@ -198,6 +210,11 @@ export async function archiveAgent(id: string): Promise<{ archived: string } | A
   const path = join(agentDir(id), "agent.json");
   const raw = await readJson(path);
   if (raw === undefined || typeof raw.id !== "string") return { code: "not_found", message: "找不到这个 Agent", status: 404 };
+  // 出厂 Agent 是不可归档的管理员唯一性所系：先于「已归档 / 运行中 / 最后一个」拒绝，
+  // 否则随便哪个 Agent 都能在它空闲时把它归档，之后没人能再分配工具权限。
+  if (id === LIFE_AGENT_ID) {
+    return { code: "admin_agent", message: `${id} 是超级管理员（唯一能分配工具权限的 Agent），不能归档`, status: 400 };
+  }
   if (raw.archivedAt !== undefined) return { code: "not_found", message: "该 Agent 已归档", status: 404 };
   if (runningOf(id).length > 0) return { code: "agent_running", message: "该 Agent 有会话正在运行，先等它结束", status: 409 };
   const alive = (await allAgents()).filter((entry) => entry.record.archivedAt === undefined);

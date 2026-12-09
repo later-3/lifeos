@@ -139,7 +139,7 @@ test("lifeos_agent_create：id 由 name 生成（中文名要求英文名）、�
   await assert.rejects(() => run(create, { name: "   " }), /name 不能为空/);
 });
 
-test("lifeos_agent_delete：归档可恢复、数据全留；最后一个与不存在的都拒绝", async () => {
+test("lifeos_agent_delete：归档可恢复、数据全留；出厂 Agent / 已归档 / 不存在的都拒绝", async () => {
   await freshHome();
   const create = byName("lifeos_agent_create");
   const remove = byName("lifeos_agent_delete");
@@ -147,6 +147,9 @@ test("lifeos_agent_delete：归档可恢复、数据全留；最后一个与不�
   const a = await run(create, { name: "A" });
   const b = await run(create, { name: "B" });
   const home = process.env.LIFEOS_HOME;
+
+  // 出厂的 Life Agent（超级管理员）不可归档：工具入口与 HTTP 走同一份实现（Task 0002）
+  await assert.rejects(() => run(remove, { id: "lifeosagent" }), /超级管理员/);
 
   const result = await run(remove, { id: a.details.id });
   assert.ok(result.content[0].text.includes(a.details.id));
@@ -163,8 +166,8 @@ test("lifeos_agent_delete：归档可恢复、数据全留；最后一个与不�
 
   // 归档 B：还剩 lifeosagent 1 个 → 允许（把最后一个也归档才拦）
   await run(remove, { id: b.details.id });
-  // 最后一个（出厂 lifeosagent）→ 拒绝
-  await assert.rejects(() => run(remove, { id: "lifeosagent" }), /至少保留一个/);
+  // 只剩出厂 Agent：仍是 admin_agent（检查先于 last_agent；兜底语义见 test/agent-archive-guard.test.mjs T1b）
+  await assert.rejects(() => run(remove, { id: "lifeosagent" }), /超级管理员/);
   const last = JSON.parse(await readFile(join(home, "agents", "lifeosagent", "agent.json"), "utf8"));
   assert.equal("archivedAt" in last, false, "拒绝时不留半写状态");
   // 其余全是归档状态（isAlive 口径：只有 lifeosagent 一个）

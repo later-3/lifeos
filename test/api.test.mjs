@@ -662,6 +662,11 @@ test("Agent 生命周期：创建（slug id/骨架/无预置会话）与归档�
     const ids = (await (await fetch(`${base}/api/agents`)).json()).items.map((item) => item.id);
     assert.deepEqual([...ids].sort(), ["lifeosagent", "code-reviewer", second.id].sort());
 
+    // 出厂 Agent（超级管理员）不可归档：其他 Agent 还活着也拒绝——不是靠 last_agent 凑巧拦住（Task 0002）
+    const guarded = await fetch(`${base}/api/agents/lifeosagent`, { method: "DELETE" });
+    assert.equal(guarded.status, 400);
+    assert.equal((await guarded.json()).error.code, "admin_agent", "唯一能分配工具权限的 Agent 不能归档");
+
     // 归档：列表消失、详情 404、数据全留
     const del = await fetch(`${base}/api/agents/code-reviewer`, { method: "DELETE" });
     assert.equal(del.status, 200);
@@ -676,11 +681,12 @@ test("Agent 生命周期：创建（slug id/骨架/无预置会话）与归档�
     assert.equal((await fetch(`${base}/api/agents/code-reviewer`, { method: "DELETE" })).status, 404);
     assert.equal((await fetch(`${base}/api/agents/no-such-agent`, { method: "DELETE" })).status, 404);
 
-    // 归档到只剩 1 个 → 400 last_agent
+    // 归档到只剩 1 个：出厂 Agent 恒在 → 这里仍走 admin_agent（检查先于 last_agent；
+    // last_agent 的兜底语义见 test/agent-archive-guard.test.mjs T1b——健康安装里不可达）
     assert.equal((await fetch(`${base}/api/agents/${second.id}`, { method: "DELETE" })).status, 200);
     const last = await fetch(`${base}/api/agents/lifeosagent`, { method: "DELETE" });
     assert.equal(last.status, 400);
-    assert.equal((await last.json()).error.code, "last_agent");
+    assert.equal((await last.json()).error.code, "admin_agent");
     const still = JSON.parse(await readFile(join(home, "agents", "lifeosagent", "agent.json"), "utf8"));
     assert.equal("archivedAt" in still, false, "拒绝时出厂 Agent 不受影响");
   } finally { server.close(); }
