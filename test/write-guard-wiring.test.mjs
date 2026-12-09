@@ -165,7 +165,7 @@ test("W4 写语义工具名单 == 守卫覆盖的名单（新增写工具必须�
   }
   // 断言 ③：Life OS 自有工具里没有写文件语义的（有的话必须显式判定并加进上面那张表）
   const LIFEOS_WRITE_CAPABLE = ["lifeos_media_avatar_set"];   // 只写自己的 avatar/，不碰 Task 文档
-  const { LIFEOS_TOOL_NAMES } = await import("../src/tool-names.ts");
+  const { LIFEOS_TOOL_NAMES } = await import("../src/tool-policy.ts");
   for (const name of LIFEOS_TOOL_NAMES) {
     if (LIFEOS_WRITE_CAPABLE.includes(name)) continue;
     assert.ok(!/write|edit|save|create_file/i.test(name), `Life OS 工具 ${name} 名字像写工具：请判定它是否需要进守卫`);
