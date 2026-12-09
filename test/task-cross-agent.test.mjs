@@ -1,15 +1,18 @@
-// 跨 Agent 建 Task（Task 0005 · Part B）：`lifeos_task_create` 的可选 `agent` 参数。
+// 跨 Agent 建 Task（Task 0005 · Part B；Task 0001 收紧成**一个入口**）：只有 `lifeos_task_create_other`
+// 能建到别人名下；`lifeos_task_create` 永远只建自己的，参数里没有隐藏开关。
 //
 // ## 每条断言的活性
 //
 // | 用例 | 活性（改回去必红） |
 // |---|---|
 // | X-1 目录落在 agents/<target>/ | 用 `ctx.agentId` 代替目标 Agent → 红 |
-// | X-2 无 feature-admin → feature_forbidden | 去掉 `has()` 检查 → 红 |
+// | X-2 权限只在策略表（admin 档 + 授予） | 把 access 改成 all，或 effectiveToolsOf 忽略 granted → 红 |
 // | X-3 不切创建者指针 | 顺手 `onEnterTask` → 红 |
-// | X-4 自己的 Agent（省略 / 显式同名）→ 照旧切指针 | 把 `isForeign` 判成恒真 → 红 |
+// | X-4′ agent 必填、不得是自己 | 去掉自指检查 → 红（消息里不再指路 lifeos_task_create） |
 // | X-5 目标 Agent 不存在 / 已归档 | 去掉 `readAgent` 检查 → 红 |
 // | X-6 工作区与分支跟目标 Agent 走 | 用 ctx.agentId 建工作区 → 红 |
+// | X-8 被授予的非管理员调得通 | 在「建 Task 路径」上恢复判管理员（旧 `:526`）→ 红 |
+// | X-9 自建工具带未声明的 `agent` 也只建自己的 | 内部实现恢复读 `params.agent` → 红 |
 //
 // 为什么每条都要：这是**权限边界 + 落点**两件事，错了不会报错，只会把 task 建在错的人名下
 // （然后 lifeos_send 报 task_not_in_feature，而排查方向完全相反）。
@@ -29,11 +32,14 @@ const rejects = async (promise, pattern) => {
 };
 
 /**
- * 全新家目录 + 三个 Agent（dispatcher 带 feature-admin / plain 不带 / target）。
+ * 全新家目录 + 三个 Agent（lifeosagent = 管理员 / plain = 普通 Agent / target = 目标）。
  *
  * 不装全套 `installHome`：这里只需要"能建 task"的最小骨架 ——
  * 协议 skeleton 的 `task-types/development/template.json` 是建 task 的必需输入，
  * 所以它要从仓库模板里抄一份（与 feature-tools.test.mjs 同一手法）。
+ *
+ * 三个 Agent 都给自己带 `agents/<id>/projects/lifeos/`：`createTask` 在 manifest 缺失时按这个目录
+ * 是否存在判定 `project_not_found`（`src/tasks.ts:75`），真实 Agent 建 Task 前必然有它。
  */
 async function freshHome() {
   const home = await mkdtemp(join(tmpdir(), "lifeos-xagent-"));
@@ -41,7 +47,7 @@ async function freshHome() {
   for (const dir of [
     "interaction-harness/skeleton", "interaction-harness/task-types/development",
     "agents/lifeosagent", "agents/plain", "agents/target",
-    "projects/lifeos", "agents/lifeosagent/projects/lifeos", "agents/target/projects/lifeos",
+    "projects/lifeos", "agents/lifeosagent/projects/lifeos", "agents/plain/projects/lifeos", "agents/target/projects/lifeos",
   ]) await mkdir(join(home, dir), { recursive: true });
 
   await writeFile(join(home, "agents/lifeosagent/agent.json"),
@@ -151,7 +157,7 @@ test("X-2c 【Task 0063 · 临时放开】feature 写工具在**无** feature-ad
   } finally { await rm(process.env.LIFEOS_HOME, { recursive: true, force: true }); }
 });
 
-test("X-2b 同一条路径在**有** feature-admin 时通过（证明拒绝的是能力位，不是别的东西）", async () => {
+test("X-2b 管理员走 lifeos_task_create_other 直接通过（权限只由策略表决定，建 Task 路径不判能力位）", async () => {
   await freshHome();
   try {
     const featureId = await makeFeature();
@@ -170,37 +176,36 @@ test("X-3 【活性·指针】跨 Agent 建 task **不**切换创建者自己的
     const { createAgentTools } = await import("../src/agent-tools.ts");
     const entered = [];
     const tools = createAgentTools({ agentId: "lifeosagent", projectId: "lifeos", onEnterTask: (id) => { entered.push(id); } });
-    const tool = tools.find((candidate) => candidate.name === "lifeos_task_create");
+    const other = tools.find((candidate) => candidate.name === "lifeos_task_create_other");
 
-    await run(tool, { title: "别人的活", category: "A", featureId, agent: "target" });
+    await run(other, { title: "别人的活", category: "A", featureId, agent: "target" });
     assert.deepEqual(entered, [], "给别的 Agent 建 task 不得写我自己的 active_scope（下一轮会拿别人的 task.md 干活）");
 
-    // 对照：建自己的 → 必须切（既行为不变）
-    await run(tool, { title: "我的活", category: "A", featureId });
+    // 对照：建自己的 → 必须切（既有行为不变）
+    const own = tools.find((candidate) => candidate.name === "lifeos_task_create");
+    await run(own, { title: "我的活", category: "A", featureId });
     assert.equal(entered.length, 1, "建自己的 task 仍然要进入它");
   } finally { await rm(process.env.LIFEOS_HOME, { recursive: true, force: true }); }
 });
 
-/* ══════════════════════ X-4 自己的 Agent：行为逐字不变 ══════════════════════ */
+/* ══════════════════════ X-4′ create_other 的 agent 参数：必填、不得是自己 ══════════════════════ */
 
-test("X-4 省略 agent 与显式写自己的 id 走同一条路径（都切指针、都建在自己名下）", async () => {
+test("X-4′ 【活性·自指】agent 必填；显式写自己 → 报错并指路 lifeos_task_create", async () => {
   await freshHome();
   try {
     const featureId = await makeFeature();
     const tool = await taskOtherTool("lifeosagent");
 
-    // 省略
-    const omitted = await run(tool, { title: "省略", category: "A", featureId });
-    assert.equal(omitted.details.ownerAgentId, "lifeosagent");
-    assert.equal(omitted.details.entered, true, "省略 = 自己的空间 = 进入");
-
-    // 显式同 id
-    const explicit = await run(tool, { title: "显式同名", category: "A", featureId, agent: "lifeosagent" });
-    assert.equal(explicit.details.ownerAgentId, "lifeosagent");
-    assert.equal(explicit.details.entered, true, "显式写自己 = 与省略完全一样");
-
-    const mine = await taskDirsOf("lifeosagent", "lifeos", featureId);
-    assert.equal(mine.length, 2, `两条都该在 dispatcher 名下（实测 ${JSON.stringify(mine)}）`);
+    /*
+     * 真链路的第一道闸是 Pi 的参数校验（`pi-ai/utils/validation.js` 用 schema 的 `required` 拦，
+     * `agent-host.ts:369` 之后由 `validateToolArguments` 执行）。而这里直接调 `tool.execute`，
+     * 绕过了那道闸——所以两件事都要断言：schema 声明必填，且执行路径自己也不放过。
+     */
+    assert.ok(Array.isArray(tool.parameters.required) && tool.parameters.required.includes("agent"),
+      "agent 必须是必填参数（否则模型省略时真链路不拦，执行路径也拿不到目标）");
+    await rejects(run(tool, { title: "省略", category: "A", featureId }), /invalid_request/);
+    await rejects(run(tool, { title: "自指", category: "A", featureId, agent: "lifeosagent" }), /用 lifeos_task_create/);
+    assert.deepEqual(await taskDirsOf("lifeosagent", "lifeos", featureId), [], "被拒的调用不得留下目录");
   } finally { await rm(process.env.LIFEOS_HOME, { recursive: true, force: true }); }
 });
 
@@ -262,6 +267,84 @@ test("X-6 【活性·登记】feature.json.tasks[] 记的是**目标** Agent 的
       assert.match(md, /^归属：target\/lifeos\/\d{4}$/m, "归属行写的是目标 Agent");
     }
   } finally { await rm(process.env.LIFEOS_HOME, { recursive: true, force: true }); }
+});
+
+/* ══════════════════════ X-8 被授予的非管理员：调得通 ══════════════════════ */
+
+test("X-8 【活性·授权后可用】被授予 lifeos_task_create_other 的非管理员调得通，task 建在目标名下并登记进 feature", async () => {
+  await freshHome();
+  try {
+    // 真实授权落点：agent.json 的 tools.granted（`lifeos_agent_grant` 写的就是这里）
+    const file = join(process.env.LIFEOS_HOME, "agents/plain/agent.json");
+    const record = { ...JSON.parse(await readFile(file, "utf8")), tools: { granted: ["lifeos_task_create_other"] } };
+    await writeFile(file, JSON.stringify(record), "utf8");
+
+    // 与 agent-host.ts:369 同一条装配：有效集 ∩ 已注册 = 模型真正拿到的那把工具
+    const { ALL_TOOL_NAMES, effectiveToolsOf } = await import("../src/tool-policy.ts");
+    const registered = new Set(ALL_TOOL_NAMES);
+    assert.ok(effectiveToolsOf(record).filter((name) => registered.has(name)).includes("lifeos_task_create_other"),
+      "夹具：授予之后它必须在有效集里（这一半由 X-2 守）");
+
+    const featureId = await makeFeature();
+    const tool = await taskOtherTool("plain");
+    const result = await run(tool, { title: "plain 派给 target 的活", category: "A", featureId, agent: "target" });
+
+    assert.equal(result.details.ownerAgentId, "target", "有权限就该能建：建在目标名下（被内层判据拒 = 缺陷 A1）");
+    assert.equal(result.details.entered, false, "跨 Agent 建 ≠ 进入");
+    const underTarget = await taskDirsOf("target", "lifeos", featureId);
+    assert.ok(underTarget.some((name) => name.startsWith(`${result.details.id}-`)),
+      `落点必须在目标 Agent 名下（实测 target=${JSON.stringify(underTarget)}）`);
+    assert.deepEqual(await taskDirsOf("plain", "lifeos", featureId), [], "不许在调用者自己名下也建一份");
+
+    const shared = JSON.parse(await readFile(
+      join(process.env.LIFEOS_HOME, "projects", "lifeos", "features", featureId, "feature.json"), "utf8"));
+    const entry = (shared.tasks ?? []).find((t) => t.taskId === result.details.id);
+    assert.equal(entry?.agentId, "target", "登记进 feature.json.tasks[]，且记的是目标 Agent（否则 lifeos_send 报 task_not_in_feature）");
+  } finally { await rm(process.env.LIFEOS_HOME, { recursive: true, force: true }); }
+});
+
+/* ══════════════════════ X-9 自建工具没有隐藏入口 ══════════════════════ */
+
+/**
+ * X-9 的共同断言：`lifeos_task_create` 带上**未声明**的 `agent`，也只建调用者自己的。
+ *
+ * 为什么这条必须存在：Pi 的参数校验只按 schema 校验/coerce，**不剥掉多余属性**
+ * （`pi-ai/utils/validation.js` 的 `validateToolArguments`）；所以「不读 `params.agent`」
+ * 必须是代码事实，不能指望校验拦（Task 0001 · 缺陷 A2）。
+ */
+async function assertOwnSpaceOnly(caller) {
+  await freshHome();
+  try {
+    const featureId = await makeFeature();
+    const { createAgentTools } = await import("../src/agent-tools.ts");
+    const entered = [];
+    const tools = createAgentTools({ agentId: caller, projectId: "lifeos", onEnterTask: (id) => { entered.push(id); } });
+    const tool = tools.find((candidate) => candidate.name === "lifeos_task_create");
+    assert.ok(tool !== undefined, "lifeos_task_create 必须注册");
+    assert.equal(tool.parameters.properties.agent, undefined, "agent 不在 schema 里——这正是「隐藏入口」的形态");
+
+    const result = await run(tool, { title: `${caller} 自建`, category: "A", featureId, agent: "target" });
+
+    assert.equal(result.details.ownerAgentId, caller, "只建自己的：ownerAgentId 必须是调用者");
+    assert.equal(result.details.entered, true, "自己建的 task 必须进入");
+    assert.deepEqual(entered, [result.details.id], "指针切到刚建的那条");
+    assert.deepEqual(await taskDirsOf("target", "lifeos", featureId), [], "目标 Agent 名下不得被建出目录");
+    const mine = await taskDirsOf(caller, "lifeos", featureId);
+    assert.ok(mine.some((name) => name.startsWith(`${result.details.id}-`)),
+      `落点在调用者名下（实测 ${caller}=${JSON.stringify(mine)}）`);
+    const shared = JSON.parse(await readFile(
+      join(process.env.LIFEOS_HOME, "projects", "lifeos", "features", featureId, "feature.json"), "utf8"));
+    assert.equal((shared.tasks ?? []).find((t) => t.taskId === result.details.id)?.agentId, caller,
+      "feature 登记也记调用者，不是那个被塞进来的 agent");
+  } finally { await rm(process.env.LIFEOS_HOME, { recursive: true, force: true }); }
+}
+
+test("X-9a 【活性·隐藏入口】管理员用 lifeos_task_create 塞 agent=target，也只建自己的", async () => {
+  await assertOwnSpaceOnly("lifeosagent");
+});
+
+test("X-9b 【活性·隐藏入口】非管理员用 lifeos_task_create 塞 agent=target，也只建自己的", async () => {
+  await assertOwnSpaceOnly("plain");
 });
 
 /* ══════════════════════ X-7 工具描述要与行为一致 ══════════════════════ */
