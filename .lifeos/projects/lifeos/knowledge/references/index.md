@@ -57,7 +57,7 @@
 | **Astryx** | 前端 | — | — | — | **无本地源码** | — | 按 npx @astryxdesign/cli 读包内文档（v0.7.15，2026-11-13）；引用时注明"包内文档，非源码" |
 | **ZCode** | 前端 | — | — | — | **闭源观察** | https://github.com/zai-org/ZCode | 从 app.asar 读出的投影函数，不是源码；引用必须标「闭源观察」 |
 | **deepseek-harness-chat** | 后端架构 | `codex/chat-trajectory-location-rc6` | `ac6806c` | 2026-08-25 | 工作仓（非只读） | https://github.com/later-3/deepseek-harness-chat | EXTERNAL:~/Code/deepseek-harness-chat 我们自己的 fork——引用必须标「我们自己的定制」，不得作上游依据；基线引的 worktree 在 `~/Code/deepseek-harness-chat-trajectory` |
-| **dify** | 访客访问·后端架构·前端 | `main` | `2ab88fd` | 2026-12-08 | 只读资料（无 git） | https://github.com/langgenius/dify | 克隆失败（代理/网络）；GitHub API 按 commit 读 tree 19,217 files；引用 `dify @ 2ab88fd` + 仓内路径，行号未逐条核。 |
+| **dify** | 访客访问·后端架构·前端 | `main` | `9949cc6c` | 2026-12-09 | 只读源码（浅克隆） | https://github.com/langgenius/dify | 浅克隆 19,217 files；场景一参考。 |
 | **lobehub** | 前端·测试 | `canary` | `39c1814` | 2026-11-07 | 只读源码（浅克隆） | https://github.com/lobehub/lobehub | 浅克隆。`@lobehub/ui` 的源码不在仓内（是 npm 依赖），要读它的 Markdown 样式需另拉包。 |
 | **logo-design-skill** | 文档素材 | `main` | `e9eaddc` | 2026-11-13 | 只读源码（浅克隆） | https://github.com/kaankiziltug/logo-design-skill | — |
 | **LynkCo-DiPlay** | （未归类） | `main` | `07075fd` | 2026-10-09 | 只读源码（浅克隆） | https://github.com/soBigRice/LynkCo-DiPlay | — |
