@@ -181,6 +181,35 @@ test("autoReply=false：202 pending；访客只看到自己的那条；pending �
   assert.ok(master.body.messages.some((m) => m.role === "assistant" && m.text === "还没被批准的回答"), "主人侧照旧看得到原文");
 });
 
+// —— (a) 失败也要可见：访客不能一直停在"等待" ——
+
+test("回合失败 → 读侧出现通用失败提示（state=failed），且不带原始错误", async () => {
+  const { a, sessionId, state } = await setup(true);
+  state.session.prompt = async (text) => {
+    state.session.sessionManager.appendMessage({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+    throw new Error("provider exploded: secret-token-xyz");
+  };
+  Object.defineProperty(state.session, "model", { value: undefined, configurable: true });
+
+  const sent = await api(`/api/guest/sessions/${sessionId}/messages`, {
+    method: "POST", body: JSON.stringify({ text: "这一轮会失败" }), headers: { cookie: a.cookie },
+  });
+  assert.equal(sent.status, 202);
+
+  await waitFor(async () => {
+    const row = openGuestDb().prepare("SELECT * FROM guest_replies WHERE session_id = ?").get(sessionId);
+    return row !== undefined && row.state === "failed";
+  }, "失败投影落盘");
+
+  const list = await api(`/api/guest/sessions/${sessionId}/messages`, { headers: { cookie: a.cookie } });
+  assert.deepEqual(list.body.items.map((item) => item.role), ["user", "assistant"], "user + 失败提示");
+  const failedItem = list.body.items[1];
+  assert.equal(failedItem.text, "处理失败，请稍后再试", "通用文案，不透出原始错误");
+  assert.equal(failedItem.state, "failed", "带 state=failed（前端据此渲染失败态）");
+  assert.equal(JSON.stringify(list.body).includes("secret-token-xyz"), false, "原始错误不外泄");
+  assert.equal("state" in list.body.items[0], false, "user 行不带 state");
+});
+
 // —— 验收 3：归属与 scope ——
 
 test("访客 B 对 A 的会话发/读 → 404 session_not_found（不泄露存在性）", async () => {

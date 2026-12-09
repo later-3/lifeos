@@ -33,6 +33,8 @@ export type GuestMessage = {
   role: "user" | "assistant";
   text: string;
   at: string;
+  /** 只在"这一轮处理失败"的助手段上出现：访客不能一直停在"等待"，要看到通用失败文案。 */
+  state?: "failed";
 };
 
 const stateOf = (value: string | undefined): GuestReplyState =>
@@ -96,9 +98,15 @@ export function recordReply(input: {
   return reply;
 }
 
+/** 处理失败时给访客看的通用文案（**不**透出模型/工具的原始错误）。 */
+export const GUEST_FAILURE_TEXT = "处理失败，请稍后再试";
+
 /**
- * 读侧投影（**唯一一处**）：访客自己的 user 消息 + 已批准的回复。
- * pending / rejected / failed 一律不出现在这里（契约 §4：pending 不返回）。
+ * 读侧投影（**唯一一处**）：访客自己的 user 消息 + 已批准的回复 + **失败的通用提示**。
+ *
+ * pending / rejected 不出现（契约 §4：未审批的内容对访客不存在）。
+ * `failed` **要出现**：它是"消息可见性"而不是"审批态"——否则访客会一直停在"等待主人处理"，
+ * 而主人根本没收到可批准的东西。
  */
 export function visibleMessagesOf(state: Awaited<ReturnType<typeof getSession>>, userId: string): GuestMessage[] {
   if (state === undefined) return [];
@@ -129,6 +137,16 @@ export function visibleMessagesOf(state: Awaited<ReturnType<typeof getSession>>,
       // 文本取投影（M3 改稿后以投影为准），不是原 assistant 文本 —— 一份事实源，两个视图。
       text: reply.text,
       at: reply.approvedAt ?? reply.createdAt,
+    });
+  }
+  // 失败的那几轮没有 assistant 条目可配对（entry_id 为空），按投影自己的时间插进去。
+  for (const reply of listReplies(sessionId, ["failed"])) {
+    out.push({
+      id: reply.id,
+      role: "assistant",
+      text: GUEST_FAILURE_TEXT,
+      at: reply.createdAt,
+      state: "failed",
     });
   }
   return out.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
