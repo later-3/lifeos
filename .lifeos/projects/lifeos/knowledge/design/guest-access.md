@@ -87,9 +87,43 @@
 - 单列、表单卡居中；可点元素 ≥44（390/360 实测无横向溢出）。
 - 设置区手机上导航变横向条，内容列全宽（既有实现，本页只加一张卡片）。
 
+## M2c：会话列表与聊天（2026-12-09，mock 驱动）
+
+访客登录后有两条路：**在"对话"卡里看自己的会话**，或**新建一个**进聊天页。
+
+### 数据与调用面（`frontend/src/api/guest.ts` 的 `guestAuth`）
+
+| 方法 | 端点 | 形状 |
+|---|---|---|
+| `sessions()` | `GET /api/guest/sessions` | `{items:[{sessionId, title?, agentId?, projectId?, updatedAt?}]}` |
+| `createSession(scope)` | `POST /api/guest/sessions` | 会话行；scope 越界 → 403 `scope_forbidden` |
+| `messages(id)` | `GET /api/guest/sessions/:id/messages` | `{items:[{id, role:"user"\|"assistant", text, at}]}`（**只含自己的 user + 已批准的回复**） |
+| `sendMessage(id,text)` | `POST /api/guest/sessions/:id/messages` | `202 {messageId, state:"pending"\|"approved"\|"failed"}` |
+
+- **label**：`scopeLabelOf()` 优先用后端 `label`，否则 `agentName · projectName`（有任务再加 ` · 任务`），缺名字才回退 id。
+- **消息渲染**复用 `views/Message.tsx` 的 `MessageView`（markdown/复制/主题与主人侧同一套），不写第二套气泡。
+
+### pending 的可见性
+
+契约 §4：pending 回复**不下发**。所以界面只在"刚发出的那条"上显示「等待主人处理」（本地状态），
+pending 期间每 3 秒静默拉一次 `messages`；出现 approved 的 assistant 后提示撤掉。
+刷新或切会话后提示消失——服务端事实就是"还没有已批准的回复"（不伪造）。
+
+### mock 的演示语义（`api/guest-mock.ts`）
+
+- 会话与消息落在 localStorage；`GET messages` 只下发 user + `state:"approved"` 的回复；
+- `POST` 后 assistant 回复是 `pending`，`approveAt = +6s`，下一次 `GET` 时到点翻成 approved
+  （**演示用自动批准**；真实实现是主人在 M3 的审批界面点批准）；
+- 邀请码 `autoReply=true` → 直接 approved；种子含 1 条已批准会话（小明）。
+
+### 明确不做
+
+主人侧访客组/审批 UI、审批/改稿/拒绝（M3）、真 API 联调（M2e/M2d）、e2e；
+M1 的注册/登录/设置不动。
+
 ## 验收
 
-- 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）。
+- 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（12 条，T1–T12：label/空态/新建/发送/pending/approved/继续）。
 - 证据：Task `0002` 的 `evidence/shots/`（注册、登录、首页、无效码、设置·邀请码、设置·用户、手机）。
 
 ## 明确不做（v1）
