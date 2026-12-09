@@ -110,4 +110,6 @@
   报告落 `tmp/e2e-guest-m2-<时间戳>/report.md`（`evidence/requests.jsonl`）。
 - UI 未覆盖：本仓无 Playwright/浏览器依赖；UI 行为由 M2c 的 mock 测试（`frontend/test/guest-m2.mjs`）覆盖，真 UI 未跑。
 - M1（邀请码/身份）的入口是同目录 `guest-m1.mjs`（mock + `--real`）。
+- 浏览器 UI flow（P1–P3）：`scripts/e2e/guest-ui.mjs`（Playwright + 同进程 stub；截图落 `evidence/p1/evidence/`）。
+  已知缺陷：刷新 `/g/:code` 后访客首页渲染 `SessionRow.title` 的 `{raw,display}` 对象会崩（React #31，待修）。
 
