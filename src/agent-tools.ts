@@ -403,13 +403,7 @@ export function createAgentTools(ctx: ToolContext) {
   //
   // Task 0072：`capabilities` 已删除——工具可用性是唯一闸。
   // 管理员判据 = 持有 `lifeos_agent_grant`（见 tool-policy.ts 的 isToolAdmin）。
-
-  /**
-   * 跨 Agent 的协作类操作是否放行（Task 0072 收紧）：
-   * **只有超级管理员**（持有 `lifeos_agent_grant` 的 Agent）可以；其余 Agent 需要被授予对应工具。
-   * 这条取代了 Task 0063 的临时开关（当时为了让 architect 能用而全量放开）。
-   */
-  const allowsCrossAgentCollab = () => isToolAdmin({ id: ctx.agentId });
+  // 建 Task 路径不判管理员（Task 0001）：跨 Agent 建 task 的权限 = 有没有 `lifeos_task_create_other`。
 
   const create = defineTool({
     name: "lifeos_agent_create",
@@ -478,6 +472,77 @@ export function createAgentTools(ctx: ToolContext) {
     },
   });
 
+  /**
+   * 建 Task 的**唯一实现**（后端规范 2.6 / 2.7）：建在谁名下只由 `targetAgent` 这个入参决定，
+   * **不读 `params.agent`**（Task 0001 已拍板）。
+   *
+   * 为什么保留一条实现、只换 ctx：`createTask(ctx, …)` 的 ctx 决定了全部落点
+   * （目录 `tasksRootOfFeature`、工作区分支 `createTaskWorktrees({agentId})`、项目 path
+   * `readProjectManifest(ctx.agentId)`、feature 登记 `appendFeatureTaskEntry({agentId})`）。
+   * 换 ctx 就是换落点，一行都不用改；新写一份会立刻分叉出四处第二实现。
+   *
+   * 为什么目标是**入参**而不是从 `params` 里挑：Pi 的参数校验只按 schema 校验/coerce，
+   * **不剥掉未声明的属性**（`pi-ai/utils/validation.js` 的 `validateToolArguments`）。只要这里读
+   * `params.agent`，全员档的 `lifeos_task_create` 就多出一条隐藏的跨 Agent 入口（缺陷 A2）。
+   */
+  const createTaskAs = async (targetAgent: string, input: {
+    title: string;
+    category: string;
+    type?: string | undefined;
+    goal?: string | undefined;
+    featureId?: string | undefined;
+  }) => {
+    const isForeign = targetAgent !== ctx.agentId;
+    if (isForeign) {
+      // 目标必须真实存在、且未归档 —— 否则会建出一个谁都打不开的目录。
+      const target = await readAgent(targetAgent);
+      if (target === undefined) throw new Error(`unknown_agent: 找不到 Agent "${targetAgent}"（用 lifeos_agent_list 看可用的 id）`);
+      if (target.archivedAt !== undefined) throw new Error(`unknown_agent: Agent "${targetAgent}" 已归档：先恢复它，或换一个目标`);
+    }
+    // 目标 ctx：projectId 不变（feature 决定 project，调用方传的 featureId 必须在这个 project 里）。
+    const targetCtx = isForeign ? { agentId: targetAgent, projectId: ctx.projectId } : ctx;
+    const result = await createTask(targetCtx, {
+      title: input.title,
+      ...(input.type !== undefined ? { type: input.type } : {}),
+      category: input.category,
+      ...(input.goal !== undefined ? { goal: input.goal } : {}),
+      ...(input.featureId !== undefined ? { featureId: input.featureId } : {}),
+    });
+    if ("code" in result) throw new Error(result.message);
+    const task = result.task;
+    /*
+     * 指针：**只有用自己的空间时才切**。
+     *
+     * 理由（协议 §7）：active_scope 回答「**这条会话**下一轮按哪个 Task 装配」。
+     * 给别的 Agent 建 task 时，那条 task 不是"我在做的工作"，把它写进我的指针会让我
+     * 下一轮拿着别人的 task.md 干活。
+     */
+    if (!isForeign) await ctx.onEnterTask?.(task.id, task.featureId);
+    const files = task.docs ?? [];
+    // 工作区 / 提交身份没建起来必须让人看见（协议 §3.7 «提交与署名»）：
+    // 静默的话 Agent 会以为自己在工作区里提交，实际落成用户的全局身份。
+    const skipped = result.skipped ?? [];
+    const where = isForeign ? ` under agent ${targetAgent}` : "";
+    return {
+      content: [{
+        type: "text" as const,
+        // **给的必须是文档路径**（协议 §3.7「给模型的 Task 路径」）：`task.path` 是两个工作区的
+        // 挂载点，主区那份没有文档（新建的 Task 更是连目录都没有），照着写就是凭空造文件或绕过检视。
+        text: `Created task ${task.id} (${task.type} · ${task.category})${where} at ${task.docPath}\n`
+          + `(write documents here; ${task.path} is the mount point in the main area — do not write there)\n`
+          + `Files: task.md${files.length > 0 ? ` · ${files.join(" · ")}` : ""}\n`
+          + (skipped.length > 0 ? `⚠ ${skipped.join("\n⚠ ")}\n` : "")
+          + (isForeign
+            ? `This task belongs to ${targetAgent}; **your own conversation pointer is unchanged** (you are still working in your previous task). `
+              + `Hand it over with lifeos_send (feature ${task.featureId}, task ${task.id}).`
+            : `This conversation now works in task ${task.id} (takes effect from the next turn). Next: fill the background with current facts, then the plan.`),
+      }],
+      // 字段名自解释：`mountPath` 一眼看得出是挂载点（不要往这写），`docPath` 才是写的地方。
+      // 不给裸 `path`——名字中立，模型与人都容易拿错（reviewer 建议，Task 0004 · P2.5）。
+      details: { id: task.id, number: task.number, docPath: task.docPath, mountPath: task.path, type: task.type, skipped, ownerAgentId: targetAgent, entered: !isForeign },
+    };
+  };
+
   const taskCreate = defineTool({
     name: "lifeos_task_create",
     label: "Create Life OS task",
@@ -508,82 +573,8 @@ export function createAgentTools(ctx: ToolContext) {
       })),
     }),
     async execute(_toolCallId, params) {
-      /*
-       * 跨 Agent 建 Task（Task 0005 · Part B）。
-       *
-       * 判据只有一条：**目标 Agent 是谁**（`targetAgent`）。其余行为全部是它的函数：
-       * - 是自己的话 → 既有行为逐字不变（建完切指针）；
-       * - 是别人的话 → 用目标 Agent 的 ctx 调同一个 `createTask`，且**不切自己的指针**。
-       *
-       * 为什么不新写一条 `createTaskFor()`：`createTask(ctx, …)` 的 ctx 决定了全部落点
-       * （目录 `tasksRootOfFeature`、工作区分支 `createTaskWorktrees({agentId})`、项目 path
-       * `readProjectManifest(ctx.agentId)`、feature 登记 `appendFeatureTaskEntry({agentId})`）。
-       * 换 ctx 就是换落点，一行都不用改；新写一份会立刻分叉出四处第二实现。
-       */
-      const wanted = ((params as { agent?: string }).agent ?? "").trim();
-      const targetAgent = wanted === "" ? ctx.agentId : wanted;
-      const isForeign = targetAgent !== ctx.agentId;
-      if (isForeign && !allowsCrossAgentCollab()) {
-        /*
-         * 与 `lifeos_feature_create` 跨 project、`lifeos_feature_add_task` 跨 Agent **同一个能力位**
-         * （协议 §8：同一个 capability 管同一类越权）。不引入第二套。
-         *
-         * 文案要可行动（review 规范 §4）：说清需要什么、现在是什么、下一步能做什么。
-         */
-        throw new Error(
-          `feature_forbidden: 在别的 Agent（${targetAgent}）名下建 task 需要 feature-admin（当前 Agent ${ctx.agentId} 没有这个能力位）。`
-          + `两种做法：① 让用户在 agents/${ctx.agentId}/agent.json 的 capabilities 里加 "feature-admin"；`
-          + `② 改成派活给 ${targetAgent}，让它自己用 lifeos_task_create 建（然后你再 lifeos_feature_add_task 登记）。`,
-        );
-      }
-      if (isForeign) {
-        // 目标必须真实存在、且未归档 —— 否则会建出一个谁都打不开的目录。
-        const target = await readAgent(targetAgent);
-        if (target === undefined) throw new Error(`unknown_agent: 找不到 Agent "${targetAgent}"（用 lifeos_agent_list 看可用的 id）`);
-        if (target.archivedAt !== undefined) throw new Error(`unknown_agent: Agent "${targetAgent}" 已归档：先恢复它，或换一个目标`);
-      }
-      // 目标 ctx：projectId 不变（feature 决定 project，调用方传的 featureId 必须在这个 project 里）。
-      const targetCtx = isForeign ? { agentId: targetAgent, projectId: ctx.projectId } : ctx;
-      const result = await createTask(targetCtx, {
-        title: params.title,
-        ...(params.type !== undefined ? { type: params.type } : {}),
-        category: params.category,
-        ...(params.goal !== undefined ? { goal: params.goal } : {}),
-        ...(params.featureId !== undefined ? { featureId: params.featureId } : {}),
-      });
-      if ("code" in result) throw new Error(result.message);
-      const task = result.task;
-      /*
-       * 指针：**只有用自己的空间时才切**。
-       *
-       * 理由（协议 §7）：active_scope 回答「**这条会话**下一轮按哪个 Task 装配」。
-       * 给别的 Agent 建 task 时，那条 task 不是"我在做的工作"，把它写进我的指针会让我
-       * 下一轮拿着别人的 task.md 干活。
-       */
-      if (!isForeign) await ctx.onEnterTask?.(task.id, task.featureId);
-      const files = task.docs ?? [];
-      // 工作区 / 提交身份没建起来必须让人看见（协议 §3.7 «提交与署名»）：
-      // 静默的话 Agent 会以为自己在工作区里提交，实际落成用户的全局身份。
-      const skipped = result.skipped ?? [];
-      const where = isForeign ? ` under agent ${targetAgent}` : "";
-      return {
-        content: [{
-          type: "text" as const,
-          // **给的必须是文档路径**（协议 §3.7「给模型的 Task 路径」）：`task.path` 是两个工作区的
-          // 挂载点，主区那份没有文档（新建的 Task 更是连目录都没有），照着写就是凭空造文件或绕过检视。
-          text: `Created task ${task.id} (${task.type} · ${task.category})${where} at ${task.docPath}\n`
-            + `(write documents here; ${task.path} is the mount point in the main area — do not write there)\n`
-            + `Files: task.md${files.length > 0 ? ` · ${files.join(" · ")}` : ""}\n`
-            + (skipped.length > 0 ? `⚠ ${skipped.join("\n⚠ ")}\n` : "")
-            + (isForeign
-              ? `This task belongs to ${targetAgent}; **your own conversation pointer is unchanged** (you are still working in your previous task). `
-                + `Hand it over with lifeos_send (feature ${task.featureId}, task ${task.id}).`
-              : `This conversation now works in task ${task.id} (takes effect from the next turn). Next: fill the background with current facts, then the plan.`),
-        }],
-        // 字段名自解释：`mountPath` 一眼看得出是挂载点（不要往这写），`docPath` 才是写的地方。
-        // 不给裸 `path`——名字中立，模型与人都容易拿错（reviewer 建议，Task 0004 · P2.5）。
-        details: { id: task.id, number: task.number, docPath: task.docPath, mountPath: task.path, type: task.type, skipped, ownerAgentId: targetAgent, entered: !isForeign },
-      };
+      // **只建自己的**：传的永远是 `ctx.agentId`。`params` 里没有 `agent`，这里也不从它读（Task 0001）。
+      return await createTaskAs(ctx.agentId, params);
     },
   });
 
@@ -661,8 +652,9 @@ export function createAgentTools(ctx: ToolContext) {
   });
 
   /*
-   * 跨 Agent 建 task（Task 0072）：**独立工具**而不是 lifeos_task_create 的一个参数。
-   * 权限由策略表决定（access: "admin"）——普通 Agent 的 active set 里没有它，
+   * 跨 Agent 建 task（Task 0072）：**独立工具**而不是 lifeos_task_create 的一个参数——
+   * 「建在谁的空间」由**工具**决定，参数里没有隐藏开关（Task 0001 拍板）。
+   * 权限由策略表决定（access: "admin"）：普通 Agent 的 active set 里没有它，授给谁谁就能用；
    * 所以工具内部**不需要**再判能力位（"权限 = 有没有这个工具"）。
    */
   const taskCreateOther = defineTool({
@@ -681,9 +673,22 @@ export function createAgentTools(ctx: ToolContext) {
       featureId: Type.Optional(Type.String({ description: "Feature the task belongs to (omit = f-default)." })),
       goal: Type.Optional(Type.String({ description: "One-line verifiable goal." })),
     }),
-    // 复用同一个实现：execute 读 params.agent，而本工具的 schema 允许传
-    async execute(toolCallId, params, signal, onUpdate, execCtx) {
-      return await taskCreate.execute(toolCallId, params, signal, onUpdate, execCtx);
+    async execute(_toolCallId, params) {
+      /*
+       * `agent` 必填，且不得是自己。
+       *
+       * schema 已声明 `required: ["agent"]`，真链路由 Pi 的参数校验先拦（`validateToolArguments`）；
+       * 这里再判一次：`tool.execute` 也会被直接调用（测试、内部转发都会绕过那道闸），而且
+       * 「省了 agent」与「写了自己」的下一步完全不同，必须各自可行动地报错，不能静默回落成建自己的。
+       */
+      const targetAgent = typeof params.agent === "string" ? params.agent.trim() : "";
+      if (targetAgent === "") {
+        throw new Error("invalid_request: agent 必填——要建在谁名下就写谁的 id（用 lifeos_agent_list 看可用的 id）");
+      }
+      if (targetAgent === ctx.agentId) {
+        throw new Error(`invalid_request: 这条工具只建在**别人**名下；给自己建请用 lifeos_task_create（agent=${ctx.agentId} 就是你自己）`);
+      }
+      return await createTaskAs(targetAgent, params);
     },
   });
 
@@ -2085,11 +2090,9 @@ export function createAgentTools(ctx: ToolContext) {
     },
   });
 
-  // 能力过滤：feature 写工具只在有能力时注册（不存在，而非调了被拒）。
-  // 建自己的 feature 是默认能力 → featureCreate 恒在；跨 agent 的两个工具需 feature-admin。
-  //
-  // Task 0063（临时）：跨 Agent 协作工具**一律注册**——`allowsCrossAgentCollab()` 现在是恒真的，
-  // 但不删判据，交给工具内部的同一条判据把守；F2 收紧时这里和判据一起改回。
+  // 注册与权限是两件事（Task 0072）：工具**一律注册**；「这个 Agent 能不能用」由策略表算出的
+  // active set 决定（`access` + `tools.granted/denied`，见 agent-host.ts:369）。
+  // 建 Task 路径同理（Task 0001）：跨 Agent 建 task = 有没有 `lifeos_task_create_other` 这把工具。
   const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionAttach, mediaCatalog, mediaAvatarSet, featureCreate];
   all.push(featureAddMember, featureAddTask, agentGrant);
   return all;

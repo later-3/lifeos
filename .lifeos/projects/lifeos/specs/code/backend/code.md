@@ -47,7 +47,9 @@
   同号多条时返回 `undefined` 或取第一条，会让每个调用方只能把它报成“找不到”或静默拿错；
   候选里必须带足以消歧的字段（本项目 Task：agent/project/feature/taskId/title）。
   当输入本身是精确身份（如完整目录名）时按精确匹配，不得回落到更宽的模糊匹配。
-- 依据（本条）：案例 C412（`src/tasks.ts` 已按 featureId 消歧，但 review 工具六个入口仍只传 taskId → 报 “No task” 或命中另一条）。
+- 规则（2026-12-09 · Task 0001）：**同一个权限只能有一处判据**。工具在策略表声明了 `access`（或已拆成独立工具），执行路径就**不得**再判一次同一个权限；两份判据并存 = 授权了也调不通，而且删掉任何一份都不算修好（另一份还在）。删一个权限判据之前，先确认它挡住的入口已经关闭——Pi 的参数校验只校验/coerce，**不剥掉未声明属性**，“隐藏参数”能一路送到工具内部。
+- 依据（本条）：Task 0001 的缺陷 A1/A2（`lifeos_task_create_other` 转调 `taskCreate.execute`，内层还留着 `allowsCrossAgentCollab` ⇒ 被授予者一调即 `feature_forbidden`；而全员档工具一直在读未声明的 `params.agent`）。案例在该 Task 的 `cases/2026-12-09.md` C001/C002；机器检查：`test/task-cross-agent.test.mjs` 的 X-8/X-9。
+- 依据（三态）：案例 C412（`src/tasks.ts` 已按 featureId 消歧，但 review 工具六个入口仍只传 taskId → 报 “No task” 或命中另一条）。
 - 依据：案例 C080（记忆 resolve.ts 穷举）。机器检查：`test/memory-resolve.test.mjs`。
 
 ### 2.8 会话/轮次状态按"这一轮是否还在跑"推断，live 优先于结果有无
