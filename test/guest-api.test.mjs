@@ -1,0 +1,503 @@
+// 访客域 HTTP 集成测试（M1 验收 1–8 + 对外开关）：临时家目录起真实服务（testing 2.1）。
+//
+// 每条失败路径都断言到 `error.code`（testing 2.2），不只看状态码。
+import { test, beforeEach, afterEach, after } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { installHome } from "../src/home.ts";
+import { startOn } from "./server-harness.mjs";
+import { resetRateLimits } from "../src/guest/rate-limit.ts";
+import { closeGuestDb } from "../src/guest/db.ts";
+
+const AGENT = "lifeosagent";
+const SCOPE = { agentId: AGENT, projectId: "workspace" };
+
+let home;
+let server;
+let base;
+
+/** 每次起一个全新家目录（出厂安装），互不串库。 */
+async function boot() {
+  home = await mkdtemp(join(tmpdir(), "lifeos-guest-api-"));
+  await installHome(process.cwd(), home);
+  ({ server, base } = await startOn(home));
+}
+
+const close = async () => {
+  if (server === undefined) return;
+  const current = server;
+  server = undefined;
+  await new Promise((resolve) => current.close(resolve));
+};
+
+beforeEach(async () => {
+  resetRateLimits();
+  await boot();
+});
+afterEach(close);
+after(() => { closeGuestDb(); });
+
+const api = async (path, init = {}) => {
+  const response = await fetch(`${base}${path}`, {
+    ...init,
+    headers: { "content-type": "application/json", ...(init.headers ?? {}) },
+  });
+  const text = await response.text();
+  let body;
+  try { body = text === "" ? undefined : JSON.parse(text); } catch { body = text; }
+  return { status: response.status, body, headers: response.headers };
+};
+
+const cookieOf = (response) => {
+  const raw = response.headers.get("set-cookie");
+  if (raw === undefined) return undefined;
+  const value = raw.split(";")[0];
+  return value === undefined ? undefined : value;
+};
+const withCookie = (cookie) => ({ headers: { cookie } });
+
+async function enableExternal(enabled = true) {
+  return await api(`/api/agents/${AGENT}/external`, { method: "PUT", body: JSON.stringify({ enabled }) });
+}
+
+async function createInvite(body = {}) {
+  const response = await api("/api/guest/invites", {
+    method: "POST",
+    body: JSON.stringify({ allowed: [SCOPE], note: "给张三", autoReply: false, requireApproval: false, ...body }),
+  });
+  assert.equal(response.status, 201, `建码失败：${JSON.stringify(response.body)}`);
+  return response.body;
+}
+
+async function register(invite, over = {}) {
+  return await api("/api/guest/register", {
+    method: "POST",
+    body: JSON.stringify({ code: invite.code, username: "张三", email: "zs@example.com", ...over }),
+  });
+}
+
+// —— 验收 1：建码 / 列表 / 轮换 / 撤销 ——
+
+test("建邀请码：未开放外部的 Agent 被拒；开放后 12 位码 + 元数据", async () => {
+  const refused = await api("/api/guest/invites", { method: "POST", body: JSON.stringify({ allowed: [SCOPE] }) });
+  assert.equal(refused.status, 400);
+  assert.equal(refused.body.error.code, "agent_not_external", "先要求打开对外开关，而不是含糊的 invalid_request");
+
+  const opened = await enableExternal(true);
+  assert.equal(opened.status, 200);
+  assert.equal(opened.body.external.enabled, true);
+  const onDisk = JSON.parse(await readFile(join(home, "agents", AGENT, "agent.json"), "utf8"));
+  assert.equal(onDisk.external.enabled, true, "开关落在 agent.json 里");
+
+  const invite = await createInvite({ maxUses: 2, expiresAt: "2027-01-01T00:00:00.000Z" });
+  assert.match(invite.code, /^[A-Z2-9]{12}$/);
+  assert.equal(invite.note, "给张三");
+  assert.equal(invite.maxUses, 2);
+  assert.equal(invite.uses, 0);
+  assert.equal(invite.readOnly, true);
+  assert.equal(invite.autoReply, false);
+  assert.equal(invite.userCount, 0);
+  assert.equal(invite.sessionCount, 0);
+  assert.deepEqual(invite.allowed, [SCOPE]);
+
+  const list = await api("/api/guest/invites");
+  assert.equal(list.status, 200);
+  assert.equal(list.body.items.length, 1);
+  assert.equal(list.body.items[0].code, invite.code, "主人要能复制明文码");
+});
+
+test("公开探测 /invite/:code：可用 → 轮换后旧码失效 → 撤销后给出原因", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const probe = await api(`/api/guest/invite/${invite.code}`);
+  assert.equal(probe.status, 200);
+  assert.equal(probe.body.valid, true);
+  assert.equal(probe.body.note, "给张三");
+  assert.equal("id" in probe.body, false, "访客探测不返回邀请码 id（它通向无鉴权的主人段）");
+
+  const rotated = await api(`/api/guest/invites/${invite.id}/rotate`, { method: "POST" });
+  assert.equal(rotated.status, 200);
+  assert.notEqual(rotated.body.code, invite.code);
+  const oldProbe = await api(`/api/guest/invite/${invite.code}`);
+  assert.equal(oldProbe.body.valid, false);
+  assert.equal(oldProbe.body.reason, "invalid", "轮换后旧码彻底查不到");
+
+  const revoked = await api(`/api/guest/invites/${invite.id}/revoke`, { method: "POST" });
+  assert.equal(revoked.status, 200);
+  assert.equal(typeof revoked.body.revokedAt, "string");
+  const revokedProbe = await api(`/api/guest/invite/${rotated.body.code}`);
+  assert.equal(revokedProbe.body.reason, "revoked");
+
+  const registerRevoked = await register({ code: rotated.body.code });
+  assert.equal(registerRevoked.status, 401);
+  assert.equal(registerRevoked.body.error.code, "invite_invalid");
+
+  // 恢复（PATCH 的开关位）
+  const restored = await api(`/api/guest/invites/${invite.id}`, { method: "PATCH", body: JSON.stringify({ revoked: false }) });
+  assert.equal(restored.status, 200);
+  assert.equal(restored.body.revokedAt, undefined);
+});
+
+test("DELETE = 撤销（不删行，用户仍可反查）", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  await register(invite);
+  const deleted = await api(`/api/guest/invites/${invite.id}`, { method: "DELETE" });
+  assert.equal(deleted.status, 200);
+  assert.equal(typeof deleted.body.revokedAt, "string");
+  const users = await api(`/api/guest/invites/${invite.id}/users`);
+  assert.equal(users.body.items.length, 1, "撤销不清用户");
+});
+
+// —— 验收 2：注册 → active/pending → token cookie → /me ——
+
+test("注册：200 + httpOnly cookie，/me 可读，响应里没有 token 明文", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const response = await api("/api/guest/register", {
+    method: "POST", body: JSON.stringify({ code: invite.code, username: "张三", email: "zs@example.com" }),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.body.user.status, "active");
+  assert.equal(response.body.user.username, "张三");
+  assert.equal(response.body.invite.code, undefined, "邀请码不回显给访客");
+  assert.equal(response.body.token, undefined, "token 只走 cookie，不进响应体");
+  assert.deepEqual(response.body.scopes.map((item) => [item.agentId, item.projectId]), [[AGENT, "workspace"]]);
+  assert.equal(response.body.scopes[0].agentName, "Life Agent", "标签取现有实现的名称");
+
+  const raw = response.headers.get("set-cookie");
+  assert.match(raw, /lifeos_guest=/);
+  assert.match(raw, /HttpOnly/i);
+  assert.match(raw, /SameSite=Lax/i);
+  assert.match(raw, /Path=\//);
+  assert.equal(/Secure/i.test(raw), false, "http 下不加 Secure（本地要能用）");
+
+  const cookie = cookieOf(response);
+  const me = await api("/api/guest/me", withCookie(cookie));
+  assert.equal(me.status, 200);
+  assert.equal(me.body.user.email, "zs@example.com");
+  assert.equal(me.body.invite.note, "给张三");
+  assert.equal(typeof me.body.expiresAt, "string");
+});
+
+test("注册失败路径：重复用户名/邮箱 409、邮箱格式 400、无 cookie 的 /me 401", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  assert.equal((await register(invite)).status, 200);
+
+  const dupName = await register(invite, { username: " 张三 ", email: "other@example.com" });
+  assert.equal(dupName.status, 409);
+  assert.equal(dupName.body.error.code, "user_exists");
+  const dupEmail = await register(invite, { username: "李四", email: "ZS@example.com" });
+  assert.equal(dupEmail.body.error.code, "user_exists");
+
+  const badEmail = await register(invite, { username: "李四", email: "not-an-email" });
+  assert.equal(badEmail.status, 400);
+  assert.equal(badEmail.body.error.code, "invalid_request");
+
+  const anonymous = await api("/api/guest/me");
+  assert.equal(anonymous.status, 401);
+  assert.equal(anonymous.body.error.code, "invalid_credentials");
+});
+
+test("requireApproval：注册后 pending，/me 与 /scopes 都被 403 user_pending 挡住；主人 approve 后可用", async () => {
+  await enableExternal();
+  const invite = await createInvite({ requireApproval: true });
+  const response = await register(invite);
+  assert.equal(response.status, 200);
+  assert.equal(response.body.user.status, "pending");
+  const cookie = cookieOf(response);
+
+  const me = await api("/api/guest/me", withCookie(cookie));
+  assert.equal(me.status, 403, "契约 §8：pending → 403 user_pending（界面据此显示等待态）");
+  assert.equal(me.body.error.code, "user_pending");
+  assert.match(me.body.error.message, /批准/);
+
+  const scopes = await api("/api/guest/scopes", withCookie(cookie));
+  assert.equal(scopes.status, 403);
+  assert.equal(scopes.body.error.code, "user_pending");
+
+  const approved = await api(`/api/guest/users/${response.body.user.id}/approve`, { method: "POST" });
+  assert.equal(approved.status, 200);
+  assert.equal(approved.body.status, "active");
+  assert.equal((await api("/api/guest/scopes", withCookie(cookie))).status, 200, "批准即时生效（同一个 token）");
+});
+
+// —— 验收 3：换设备用一次性登录码 ——
+
+test("登录码：错码 401；正确码换到新 token；复用失败；用户名/邮箱必须与记录一致", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const first = await register(invite);
+  const userId = first.body.user.id;
+
+  const issued = await api(`/api/guest/users/${userId}/login-code`, { method: "POST" });
+  assert.equal(issued.status, 200);
+  assert.match(issued.body.code, /^\d{6}$/);
+
+  const wrongCode = issued.body.code === "000000" ? "000001" : "000000";
+  const bad = await api("/api/guest/login", {
+    method: "POST", body: JSON.stringify({ code: invite.code, username: "张三", email: "zs@example.com", oneTimeCode: wrongCode }),
+  });
+  assert.equal(bad.status, 401);
+  assert.equal(bad.body.error.code, "invalid_credentials");
+
+  const badIdentity = await api("/api/guest/login", {
+    method: "POST", body: JSON.stringify({ code: invite.code, username: "张三", email: "wrong@example.com", oneTimeCode: issued.body.code }),
+  });
+  assert.equal(badIdentity.status, 401, "邮箱不一致不放行");
+
+  const ok = await api("/api/guest/login", {
+    method: "POST", body: JSON.stringify({ code: invite.code, username: "张三", email: "zs@example.com", oneTimeCode: issued.body.code }),
+  });
+  assert.equal(ok.status, 200);
+  const freshCookie = cookieOf(ok);
+  assert.ok(freshCookie !== undefined, "换设备拿到新 token cookie");
+  assert.equal((await api("/api/guest/me", withCookie(freshCookie))).status, 200);
+
+  const reused = await api("/api/guest/login", {
+    method: "POST", body: JSON.stringify({ code: invite.code, username: "张三", email: "zs@example.com", oneTimeCode: issued.body.code }),
+  });
+  assert.equal(reused.status, 401, "一次性：用过即废");
+});
+
+test("登出撤销当前 token：旧 cookie 之后 401", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const registered = await register(invite);
+  const cookie = cookieOf(registered);
+  assert.equal((await api("/api/guest/logout", { method: "POST", ...withCookie(cookie) })).status, 200);
+  const me = await api("/api/guest/me", withCookie(cookie));
+  assert.equal(me.status, 401);
+  assert.equal(me.body.error.code, "invalid_credentials");
+});
+
+// —— 验收 4：禁用 / 恢复 / 改邮箱 ——
+
+test("禁用用户 → 旧 token 立即 403；恢复后同一个 token 可用；改邮箱后登录用新邮箱", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const registered = await register(invite);
+  const cookie = cookieOf(registered);
+  const userId = registered.body.user.id;
+
+  const disabled = await api(`/api/guest/users/${userId}/disable`, { method: "POST" });
+  assert.equal(disabled.status, 200);
+  assert.equal(disabled.body.status, "disabled");
+  const blocked = await api("/api/guest/me", withCookie(cookie));
+  assert.equal(blocked.status, 403);
+  assert.equal(blocked.body.error.code, "user_disabled");
+
+  const enabled = await api(`/api/guest/users/${userId}/enable`, { method: "POST" });
+  assert.equal(enabled.status, 200);
+  assert.equal((await api("/api/guest/me", withCookie(cookie))).status, 200, "恢复后不要求重新登录");
+
+  const email = await api("/api/guest/me", { method: "PATCH", body: JSON.stringify({ email: "new@example.com" }), ...withCookie(cookie) });
+  assert.equal(email.status, 200);
+  assert.equal(email.body.user.email, "new@example.com");
+
+  const issued = await api(`/api/guest/users/${userId}/login-code`, { method: "POST" });
+  const oldEmail = await api("/api/guest/login", {
+    method: "POST", body: JSON.stringify({ code: invite.code, username: "张三", email: "zs@example.com", oneTimeCode: issued.body.code }),
+  });
+  assert.equal(oldEmail.status, 401, "旧邮箱不再匹配");
+  const newEmail = await api("/api/guest/login", {
+    method: "POST", body: JSON.stringify({ code: invite.code, username: "张三", email: "new@example.com", oneTimeCode: issued.body.code }),
+  });
+  assert.equal(newEmail.status, 200);
+});
+
+test("改邮箱的失败路径：格式 400 / 与同码其他人重复 409", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const first = await register(invite);
+  await register(invite, { username: "李四", email: "ls@example.com" });
+  const cookie = cookieOf(first);
+
+  const bad = await api("/api/guest/me", { method: "PATCH", body: JSON.stringify({ email: "nope" }), ...withCookie(cookie) });
+  assert.equal(bad.status, 400);
+  assert.equal(bad.body.error.code, "invalid_request");
+
+  const clash = await api("/api/guest/me", { method: "PATCH", body: JSON.stringify({ email: "ls@example.com" }), ...withCookie(cookie) });
+  assert.equal(clash.status, 409);
+  assert.equal(clash.body.error.code, "user_exists");
+});
+
+// —— 验收 5：maxUses 用尽 ——
+
+test("maxUses=1：第二次注册被拒（invite_invalid）", async () => {
+  await enableExternal();
+  const invite = await createInvite({ maxUses: 1 });
+  assert.equal((await register(invite)).status, 200);
+  const second = await register(invite, { username: "李四", email: "ls@example.com" });
+  assert.equal(second.status, 401);
+  assert.equal(second.body.error.code, "invite_invalid");
+  const probe = await api(`/api/guest/invite/${invite.code}`);
+  assert.equal(probe.body.reason, "exhausted");
+
+  const list = await api("/api/guest/invites");
+  assert.equal(list.body.items[0].uses, 1, "uses 只记成功注册");
+});
+
+// —— 验收 6：/scopes 只返回 allowed；越界校验 ——
+
+test("scope 校验：feature 缺 taskId 400；越界 agent/project 400；/scopes 只含 allowed", async () => {
+  await enableExternal();
+  const missingTask = await api("/api/guest/invites", {
+    method: "POST", body: JSON.stringify({ allowed: [{ ...SCOPE, featureId: "f-default" }] }),
+  });
+  assert.equal(missingTask.status, 400);
+  assert.equal(missingTask.body.error.code, "invalid_request");
+
+  const unknownAgent = await api("/api/guest/invites", {
+    method: "POST", body: JSON.stringify({ allowed: [{ agentId: "nobody", projectId: "workspace" }] }),
+  });
+  assert.equal(unknownAgent.status, 400);
+
+  const unknownProject = await api("/api/guest/invites", {
+    method: "POST", body: JSON.stringify({ allowed: [{ agentId: AGENT, projectId: "not-a-project" }] }),
+  });
+  assert.equal(unknownProject.status, 400);
+  assert.equal(unknownProject.body.error.code, "invalid_request");
+
+  const broken = await api("/api/guest/invites", {
+    method: "POST", body: JSON.stringify({ allowed: [{ agentId: "../outside", projectId: "workspace" }] }),
+  });
+  assert.equal(broken.status, 400, "路径穿越被拒");
+
+  const invite = await createInvite();
+  const registered = await register(invite);
+  const scopes = await api("/api/guest/scopes", withCookie(cookieOf(registered)));
+  assert.equal(scopes.status, 200);
+  assert.equal(scopes.body.items.length, 1);
+  assert.deepEqual(scopes.body.items[0], {
+    agentId: AGENT, agentName: "Life Agent", projectId: "workspace", projectName: "workspace",
+  });
+});
+
+// —— 验收 7：限流 ——
+
+test("登录限流：同一用户错码 5 次后第 6 次 → 429 rate_limited（带 Retry-After）", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const user = (await register(invite)).body.user;
+  await api(`/api/guest/users/${user.id}/login-code`, { method: "POST" });
+
+  for (let i = 0; i < 5; i += 1) {
+    const attempt = await api("/api/guest/login", {
+      method: "POST", body: JSON.stringify({ code: invite.code, username: "张三", email: "zs@example.com", oneTimeCode: "999999" }),
+    });
+    assert.equal(attempt.status, 401, `第 ${i + 1} 次错码应是 401，实际 ${attempt.status}：${JSON.stringify(attempt.body)}`);
+  }
+  const blocked = await api("/api/guest/login", {
+    method: "POST", body: JSON.stringify({ code: invite.code, username: "张三", email: "zs@example.com", oneTimeCode: "999999" }),
+  });
+  assert.equal(blocked.status, 429);
+  assert.equal(blocked.body.error.code, "rate_limited");
+  assert.ok(Number(blocked.headers.get("retry-after")) > 0, "要告诉访客还要等多久");
+});
+
+test("注册限流：同一邀请码 + IP 第 11 次 → 429", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  for (let i = 0; i < 10; i += 1) {
+    const response = await register(invite, { username: `访客${i}`, email: `v${i}@example.com` });
+    assert.equal(response.status, 200, `第 ${i + 1} 次注册：${JSON.stringify(response.body)}`);
+  }
+  const blocked = await register(invite, { username: "访客X", email: "vx@example.com" });
+  assert.equal(blocked.status, 429);
+  assert.equal(blocked.body.error.code, "rate_limited");
+});
+
+test("登录码被打爆后：正确码也进不来（429）；主人发新码 → 立刻可用", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const user = (await register(invite)).body.user;
+  const issued = await api(`/api/guest/users/${user.id}/login-code`, { method: "POST" });
+  const wrong = issued.body.code === "000000" ? "000001" : "000000";
+  for (let i = 0; i < 5; i += 1) {
+    await api("/api/guest/login", {
+      method: "POST", body: JSON.stringify({ code: invite.code, username: "张三", email: "zs@example.com", oneTimeCode: wrong }),
+    });
+  }
+  const withRight = await api("/api/guest/login", {
+    method: "POST", body: JSON.stringify({ code: invite.code, username: "张三", email: "zs@example.com", oneTimeCode: issued.body.code }),
+  });
+  assert.equal(withRight.status, 429, "同一张码被打爆后，正确码也被限流挡住（库里的 attempts 是同一道闸）");
+
+  // 主人重新发一个码 → 立刻可用（新码 = 新密钥，旧的失败计数不连坐）
+  const fresh = await api(`/api/guest/users/${user.id}/login-code`, { method: "POST" });
+  const retry = await api("/api/guest/login", {
+    method: "POST", body: JSON.stringify({ code: invite.code, username: "张三", email: "zs@example.com", oneTimeCode: fresh.body.code }),
+  });
+  assert.equal(retry.status, 200, `新码应立刻可用：${JSON.stringify(retry.body)}`);
+});
+
+// —— 验收 8：审计 ——
+
+test("审计：有 user/invite/action，且不含邮箱、用户名、token、正文", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const registered = await register(invite);
+  const userId = registered.body.user.id;
+  await api(`/api/guest/users/${userId}/login-code`, { method: "POST" });
+  await api(`/api/guest/users/${userId}/disable`, { method: "POST" });
+
+  const audit = await api("/api/guest/audit");
+  assert.equal(audit.status, 200);
+  const actions = audit.body.items.map((item) => item.action);
+  for (const expected of ["invite_created", "user_register", "login_code_issued", "user_disabled"]) {
+    assert.ok(actions.includes(expected), `审计缺 ${expected}（有：${actions.join(",")}）`);
+  }
+  const registerRow = audit.body.items.find((item) => item.action === "user_register");
+  assert.equal(registerRow.userId, userId);
+  assert.equal(registerRow.inviteId, invite.id);
+
+  const raw = JSON.stringify(audit.body.items);
+  assert.equal(raw.includes("zs@example.com"), false, "审计不写邮箱");
+  assert.equal(raw.includes("张三"), false, "审计不写用户名");
+  assert.equal(raw.includes(invite.code), false, "审计不写邀请码明文");
+
+  const filtered = await api(`/api/guest/audit?inviteId=${invite.id}&limit=2`);
+  assert.equal(filtered.body.items.length, 2);
+});
+
+// —— 对外开关 ——
+
+test("对外开关：非 boolean 400、未知 Agent 404、关闭后不能再建含它的邀请码", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+
+  const bad = await api(`/api/agents/${AGENT}/external`, { method: "PUT", body: JSON.stringify({ enabled: "yes" }) });
+  assert.equal(bad.status, 400);
+  assert.equal(bad.body.error.code, "invalid_request");
+
+  const missing = await api("/api/agents/nobody/external", { method: "PUT", body: JSON.stringify({ enabled: true }) });
+  assert.equal(missing.status, 404);
+  assert.equal(missing.body.error.code, "agent_not_found");
+
+  assert.equal((await enableExternal(false)).status, 200);
+  const refused = await api("/api/guest/invites", { method: "POST", body: JSON.stringify({ allowed: [SCOPE] }) });
+  assert.equal(refused.status, 400);
+  assert.equal(refused.body.error.code, "agent_not_external");
+  const patch = await api(`/api/guest/invites/${invite.id}`, { method: "PATCH", body: JSON.stringify({ allowed: [SCOPE] }) });
+  assert.equal(patch.status, 400, "改范围同样要求 Agent 已开放");
+});
+
+// —— 隔离：两个临时家庭目录互不串库 ——
+
+test("换一个家目录 = 另一套库（邀请码不串）", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  await close();
+
+  home = await mkdtemp(join(tmpdir(), "lifeos-guest-api-b-"));
+  await installHome(process.cwd(), home);
+  ({ server, base } = await startOn(home));
+  const other = await api("/api/guest/invites");
+  assert.equal(other.body.items.length, 0, "另一个家目录看不到刚才那个码");
+  const probe = await api(`/api/guest/invite/${invite.code}`);
+  assert.equal(probe.body.valid, false);
+});

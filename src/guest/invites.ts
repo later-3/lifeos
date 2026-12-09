@@ -1,0 +1,283 @@
+// 邀请码（契约 §1）：生成、列表、改、轮换、撤销、有效性判定。
+//
+// 事实：
+// - `code` 12 位，字符表去掉易混字符（`I L O U 0 1`）；库里存**明文**（主人要复制给访客）；
+// - 有效性判定是**纯函数** `inviteProblem()`（backend 2.7）：HTTP 层只把它翻成 401 `invite_invalid`；
+// - `rotate` = 换 code（旧 code 立刻查不到）；`revoke` = 写 `revokedAt`（旧 token 保留，契约 §1）；
+// - `uses` 只在注册成功时 +1，且与建用户同一个事务（见 `users.ts` 的 `registerGuestUser`）。
+import { randomInt, randomUUID } from "node:crypto";
+import { guestError, type GuestError } from "./errors.ts";
+import { nowIso, num, openGuestDb, text } from "./db.ts";
+import { parseScopes, type InviteScope } from "./scope.ts";
+
+/** 字符表：26 个大写字母去掉 `I L O U`（22）+ 数字 `2..9`（8）= 30 个。 */
+export const INVITE_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTVWXYZ23456789";
+export const INVITE_CODE_LENGTH = 12;
+export const INVITE_TTL_DAYS = 30;
+
+/** 生成一个邀请码（`randomInt` 带拒绝采样，不引入模偏差）。 */
+export function newInviteCode(): string {
+  let out = "";
+  for (let i = 0; i < INVITE_CODE_LENGTH; i += 1) {
+    // `noUncheckedIndexedAccess` 下下标是 `string | undefined`；字符表非空，`?? ""` 只是类型收窄。
+    out += INVITE_CODE_ALPHABET[randomInt(INVITE_CODE_ALPHABET.length)] ?? "";
+  }
+  return out;
+}
+
+export type Invite = {
+  id: string;
+  code: string;
+  note?: string;
+  allowed: InviteScope[];
+  /** 契约 §1：v1 写操作全关，固定 true。 */
+  readOnly: true;
+  autoReply: boolean;
+  requireApproval: boolean;
+  expiresAt: string;
+  maxUses?: number;
+  uses: number;
+  rotatedAt?: string;
+  revokedAt?: string;
+  createdAt: string;
+};
+
+export type InviteProblem = "revoked" | "expired" | "exhausted";
+
+const boolOf = (value: number | undefined): boolean => value === 1;
+
+/** SQLite 行 → Invite（**唯一映射**：事务内复查也用它，不另写一份）。 */
+export function inviteFromRow(row: Record<string, unknown>): Invite | undefined {
+  const id = text(row, "id");
+  const code = text(row, "code");
+  const expiresAt = text(row, "expires_at");
+  const createdAt = text(row, "created_at");
+  if (id === undefined || code === undefined || expiresAt === undefined || createdAt === undefined) return undefined;
+  const allowedRaw = text(row, "allowed_json");
+  let allowed: InviteScope[] = [];
+  if (allowedRaw !== undefined) {
+    try {
+      allowed = parseScopes(JSON.parse(allowedRaw)) ?? [];
+    } catch {
+      allowed = [];
+    }
+  }
+  const note = text(row, "note");
+  const maxUses = num(row, "max_uses");
+  const rotatedAt = text(row, "rotated_at");
+  const revokedAt = text(row, "revoked_at");
+  return {
+    id,
+    code,
+    ...(note !== undefined && note !== "" ? { note } : {}),
+    allowed,
+    readOnly: true,
+    autoReply: boolOf(num(row, "auto_reply")),
+    requireApproval: boolOf(num(row, "require_approval")),
+    expiresAt,
+    ...(maxUses !== undefined ? { maxUses } : {}),
+    uses: num(row, "uses") ?? 0,
+    ...(rotatedAt !== undefined ? { rotatedAt } : {}),
+    ...(revokedAt !== undefined ? { revokedAt } : {}),
+    createdAt,
+  };
+}
+
+/** 邀请码还能不能用（纯函数；`now` 可注入，测试不依赖墙上时间）。 */
+export function inviteProblem(invite: Invite, now: Date = new Date()): InviteProblem | undefined {
+  if (invite.revokedAt !== undefined) return "revoked";
+  if (Date.parse(invite.expiresAt) <= now.getTime()) return "expired";
+  if (invite.maxUses !== undefined && invite.uses >= invite.maxUses) return "exhausted";
+  return undefined;
+}
+
+export type CreateInviteInput = {
+  note?: string;
+  expiresAt?: string;
+  maxUses?: number;
+  allowed: InviteScope[];
+  autoReply?: boolean;
+  requireApproval?: boolean;
+};
+
+const MAX_NOTE = 200;
+
+/** 创建邀请码。`allowed` 的存在性校验在 `scope.validateScopes()`（调用方先跑它）。 */
+export function createInvite(input: CreateInviteInput): Invite | GuestError {
+  const note = input.note?.trim() ?? "";
+  if (note.length > MAX_NOTE) return guestError("invalid_request", `note 最多 ${MAX_NOTE} 字`, 400);
+  const expiresAt = input.expiresAt ?? new Date(Date.now() + INVITE_TTL_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  if (Number.isNaN(Date.parse(expiresAt))) return guestError("invalid_request", "expiresAt 需要 ISO 时间（如 2026-01-31T00:00:00.000Z）", 400);
+  if (input.maxUses !== undefined && (!Number.isInteger(input.maxUses) || input.maxUses < 1)) {
+    return guestError("invalid_request", "maxUses 需为 >=1 的整数（不给 = 不限）", 400);
+  }
+  if (input.allowed.length === 0) return guestError("invalid_request", "allowed 至少要有一条", 400);
+
+  const db = openGuestDb();
+  // code 唯一：碰撞概率极低，但撞上时不能把 500 抛给用户 —— 重试几次再报错。
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const invite: Invite = {
+      id: `gi-${randomUUID()}`,
+      code: newInviteCode(),
+      ...(note !== "" ? { note } : {}),
+      allowed: input.allowed,
+      readOnly: true,
+      autoReply: input.autoReply === true,
+      requireApproval: input.requireApproval === true,
+      expiresAt,
+      ...(input.maxUses !== undefined ? { maxUses: input.maxUses } : {}),
+      uses: 0,
+      createdAt: nowIso(),
+    };
+    try {
+      db.prepare(
+        `INSERT INTO guest_invites(id, code, note, allowed_json, read_only, auto_reply, require_approval,
+           expires_at, max_uses, uses, rotated_at, revoked_at, created_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`,
+      ).run(
+        invite.id, invite.code, invite.note ?? null, JSON.stringify(invite.allowed), 1,
+        invite.autoReply ? 1 : 0, invite.requireApproval ? 1 : 0, invite.expiresAt,
+        invite.maxUses ?? null, invite.uses, invite.createdAt,
+      );
+      return invite;
+    } catch (error) {
+      if (!isUniqueViolation(error)) throw error;
+    }
+  }
+  return guestError("invite_code_conflict", "邀请码生成冲突，请重试", 409);
+}
+
+/** 全部邀请码（新建在前）。 */
+export function listInvites(): Invite[] {
+  const rows = openGuestDb().prepare("SELECT * FROM guest_invites ORDER BY created_at DESC").all();
+  return rows.flatMap((row) => {
+    const invite = inviteFromRow(row);
+    return invite === undefined ? [] : [invite];
+  });
+}
+
+export function readInvite(id: string): Invite | undefined {
+  const row = openGuestDb().prepare("SELECT * FROM guest_invites WHERE id = ?").get(id);
+  return row === undefined ? undefined : inviteFromRow(row);
+}
+
+/** 按 code 查（注册/登录/公开探测都走它；轮换后旧 code 自然查不到）。 */
+export function readInviteByCode(code: string): Invite | undefined {
+  const row = openGuestDb().prepare("SELECT * FROM guest_invites WHERE code = ?").get(code.trim().toUpperCase());
+  return row === undefined ? undefined : inviteFromRow(row);
+}
+
+export type UpdateInviteInput = {
+  note?: string | null;
+  expiresAt?: string;
+  maxUses?: number | null;
+  allowed?: InviteScope[];
+  autoReply?: boolean;
+  requireApproval?: boolean;
+};
+
+/** 改邀请码（只动给了的字段）。撤销/轮换有专用入口，不在这里。 */
+export function updateInvite(id: string, patch: UpdateInviteInput): Invite | GuestError {
+  const current = readInvite(id);
+  if (current === undefined) return guestError("invite_not_found", "找不到这个邀请码", 404);
+  const next: Invite = { ...current };
+  if (patch.note !== undefined) {
+    const note = patch.note === null ? "" : patch.note.trim();
+    if (note.length > MAX_NOTE) return guestError("invalid_request", `note 最多 ${MAX_NOTE} 字`, 400);
+    if (note === "") delete next.note; else next.note = note;
+  }
+  if (patch.expiresAt !== undefined) {
+    if (Number.isNaN(Date.parse(patch.expiresAt))) return guestError("invalid_request", "expiresAt 需要 ISO 时间", 400);
+    next.expiresAt = patch.expiresAt;
+  }
+  if (patch.maxUses !== undefined) {
+    if (patch.maxUses === null) delete next.maxUses;
+    else if (!Number.isInteger(patch.maxUses) || patch.maxUses < 1) return guestError("invalid_request", "maxUses 需为 >=1 的整数", 400);
+    else next.maxUses = patch.maxUses;
+  }
+  if (patch.allowed !== undefined) {
+    if (patch.allowed.length === 0) return guestError("invalid_request", "allowed 至少要有一条", 400);
+    next.allowed = patch.allowed;
+  }
+  if (patch.autoReply !== undefined) next.autoReply = patch.autoReply;
+  if (patch.requireApproval !== undefined) next.requireApproval = patch.requireApproval;
+  openGuestDb().prepare(
+    `UPDATE guest_invites SET note = ?, allowed_json = ?, auto_reply = ?, require_approval = ?,
+       expires_at = ?, max_uses = ? WHERE id = ?`,
+  ).run(
+    next.note ?? null, JSON.stringify(next.allowed), next.autoReply ? 1 : 0, next.requireApproval ? 1 : 0,
+    next.expiresAt, next.maxUses ?? null, next.id,
+  );
+  return next;
+}
+
+/** 轮换：换新 code + 写 `rotatedAt`。旧 code 立刻失效（按 code 查不到）。 */
+export function rotateInvite(id: string): Invite | GuestError {
+  const current = readInvite(id);
+  if (current === undefined) return guestError("invite_not_found", "找不到这个邀请码", 404);
+  const db = openGuestDb();
+  const rotatedAt = nowIso();
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const code = newInviteCode();
+    try {
+      db.prepare("UPDATE guest_invites SET code = ?, rotated_at = ? WHERE id = ?").run(code, rotatedAt, id);
+      return { ...current, code, rotatedAt };
+    } catch (error) {
+      if (!isUniqueViolation(error)) throw error;
+    }
+  }
+  return guestError("invite_code_conflict", "邀请码生成冲突，请重试", 409);
+}
+
+/** 撤销：停止新注册；已有 token 保留（契约 §1）。重复撤销是幂等空操作。 */
+export function revokeInvite(id: string): Invite | GuestError {
+  const current = readInvite(id);
+  if (current === undefined) return guestError("invite_not_found", "找不到这个邀请码", 404);
+  if (current.revokedAt !== undefined) return current;
+  const revokedAt = nowIso();
+  openGuestDb().prepare("UPDATE guest_invites SET revoked_at = ? WHERE id = ?").run(revokedAt, id);
+  return { ...current, revokedAt };
+}
+
+/** 撤销后恢复（契约 §7 的 PATCH 允许改开关；撤销是可逆的状态位，不是删除）。 */
+export function unrevokeInvite(id: string): Invite | GuestError {
+  const current = readInvite(id);
+  if (current === undefined) return guestError("invite_not_found", "找不到这个邀请码", 404);
+  if (current.revokedAt === undefined) return current;
+  openGuestDb().prepare("UPDATE guest_invites SET revoked_at = NULL WHERE id = ?").run(id);
+  return {
+    id: current.id,
+    code: current.code,
+    ...(current.note !== undefined ? { note: current.note } : {}),
+    allowed: current.allowed,
+    readOnly: true,
+    autoReply: current.autoReply,
+    requireApproval: current.requireApproval,
+    expiresAt: current.expiresAt,
+    ...(current.maxUses !== undefined ? { maxUses: current.maxUses } : {}),
+    uses: current.uses,
+    ...(current.rotatedAt !== undefined ? { rotatedAt: current.rotatedAt } : {}),
+    createdAt: current.createdAt,
+  };
+}
+
+/** 注册时在**同一事务**里占一个名额（名额用尽要当场拒绝，见 `users.registerGuestUser`）。 */
+export function consumeInviteUse(inviteId: string): void {
+  openGuestDb().prepare("UPDATE guest_invites SET uses = uses + 1 WHERE id = ?").run(inviteId);
+}
+
+/** 某邀请码下的访客会话数（M2 才写 `guest_sessions`；M1 恒为 0，主人列表要能显示这个单位）。 */
+export function countSessionsOfInvite(inviteId: string): number {
+  const row = openGuestDb().prepare("SELECT COUNT(*) AS n FROM guest_sessions WHERE invite_id = ?").get(inviteId);
+  return num(row ?? {}, "n") ?? 0;
+}
+
+/** 某邀请码下的用户数（列表页的 `users` 列；同一事务外只读）。 */
+export function countUsersOfInvite(inviteId: string): number {
+  const row = openGuestDb().prepare("SELECT COUNT(*) AS n FROM guest_users WHERE invite_id = ?").get(inviteId);
+  return num(row ?? {}, "n") ?? 0;
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  return error instanceof Error && /UNIQUE constraint failed/i.test(error.message);
+}
