@@ -376,6 +376,48 @@ export const guestApi = {
     }),
 };
 
+/* ── 主人段（本地主人视角：没有 guest cookie，也不做 mock 探测）──────────── */
+
+/**
+ * 主人侧的一行访客会话（M2a 的 owner API）：会话行 + 它的访客归属。
+ *
+ * `GET /api/guest/sessions`（本地主人，支持 `?user/?invite/?agent`）——
+ * 这是**主人视角**，与访客的 `guestAuth.sessions()` 是两个调用面：
+ * 后者按 cookie 过滤到"我自己"，前者回答"所有人"。
+ */
+export type GuestOwnerSessionRow = {
+  sessionId: string;
+  title?: string;
+  agentId: string;
+  projectId: string;
+  createdAt?: string;
+  updatedAt?: string;
+  lastActiveAt?: string;
+  guest: { userId: string; username: string; inviteId: string };
+};
+
+async function ownerRequest<T>(path: string): Promise<T> {
+  const response = await fetch(path, { credentials: "same-origin" });
+  const body = (await response.json().catch(() => undefined)) as unknown;
+  if (response.ok) return body as T;
+  const envelope = body as { error?: { code?: unknown; message?: unknown } } | undefined;
+  const code = typeof envelope?.error?.code === "string" ? envelope.error.code : "request_failed";
+  throw new GuestFailure(code, GUEST_ERROR_COPY[code] ?? code, response.status);
+}
+
+export const guestOwner = {
+  /** 全部访客会话（不传 filter = 全部）；按 `updatedAt/lastActiveAt` 倒序由调用方决定。 */
+  sessions: async (filter?: { userId?: string; inviteId?: string; agentId?: string }): Promise<GuestOwnerSessionRow[]> => {
+    const query = new URLSearchParams();
+    if (filter?.userId !== undefined) query.set("user", filter.userId);
+    if (filter?.inviteId !== undefined) query.set("invite", filter.inviteId);
+    if (filter?.agentId !== undefined) query.set("agent", filter.agentId);
+    const search = query.toString() === "" ? "" : `?${query.toString()}`;
+    const body = await ownerRequest<{ items?: GuestOwnerSessionRow[] }>(`/api/guest/sessions${search}`);
+    return body.items ?? [];
+  },
+};
+
 /* ── 访客段（契约 §7 访客表）────────────────────────────────────────── */
 
 /**

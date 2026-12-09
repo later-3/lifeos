@@ -21,6 +21,7 @@ import { featureLabelOf } from "./api/feature-label";
 import { rebuildHighlightStyles } from "./api/annotations";
 import { useToast } from "./design/toast";
 import { LazyPanel, PanelLoadingOverlay } from "./views/lazy-panel";
+import { GuestOwnerGroup } from "./views/guest-owner-group";
 import { AgentAvatar, type AgentAvatarSpec } from "./views/agent-avatar";
 import { UserAvatar, type UserProfile } from "./views/user-avatar";
 import { DisplayPrefsPanel } from "./views/display-prefs-panel";
@@ -5482,6 +5483,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                   </div>
                 );
               })}
+              {/* 访客组（场景一 M2d）：项目列表之后，按"访客用户 → 会话"看外面的人聊了什么。
+                  数据是 owner API（本地主人），与访客页的 cookie 路径无关；点一条走现有 session 视图。 */}
+              {sessionSurface !== "loading" && (
+                <GuestOwnerGroup onOpen={(openAgentId, openSessionId) => {
+                  const owner = agentFor(openAgentId);
+                  if (owner !== undefined) void openSession(owner, openSessionId);
+                }} />
+              )}
             </div>
             <PanelFooter>
               <AddProjectButton onClick={() => setAddingProject(true)} />
