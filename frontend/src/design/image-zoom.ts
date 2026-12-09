@@ -52,3 +52,47 @@ export function clampPan(offset: number, displayPx: number, boxPx: number): numb
   return Math.min(max, Math.max(-max, offset));
 }
 
+/*
+ * ── 双指缩放（Task 0007 · P2）────────────────────────────────────────────
+ *
+ * 为什么单独一档上下限（1–4），与按钮档（0.25–8）不同：
+ * - **下界 1**：双指往里捏到 1 以下没有信息量 —— 图已经"适应窗口"了，再小只是留白；
+ *   而且用户捏合时会顺手带动画，落到 0.6 就得再捏回来一次才能看清。
+ * - **上界 4**：手机上（390 CSS px）4 倍意味着近 1600px 的图上取 390px 视野，
+ *   截图里的正文正好可读；再往上（按钮可以到 8）在指纹/触屏上抖得难以对准，
+ *   且已是像素插值放大的糊。上界的依据是任务书 `02-design.md` §2。
+ */
+export const PINCH_MIN = 1;
+export const PINCH_MAX = 4;
+
+export type Point = { x: number; y: number };
+
+/** 两指之间的距离（px）。两指重合时为 0。 */
+export function pinchDistance(a: Point, b: Point): number {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+/** 两指的中点（双指缩放时用它同时带动平移）。 */
+export function pinchMidpoint(a: Point, b: Point): Point {
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+}
+
+/**
+ * 双指缩放比例：**以按下时为基准的累计比例**，不是逐帧增量。
+ *
+ * `zoom = 按下时的 zoom × (当前两指距离 / 按下时的距离)`，再钳到 1–4。
+ * 为什么用"按下时的基准 × 比例"而不是"每帧在上一次结果上叠加"（frontend 2.37）：
+ * 增量法每一帧都要拿上一帧的结果做起点，钳制一旦生效（捏到 4 倍夹住）就会丢掉
+ * "原来捏了多远" —— 松开一点仍然停在 4 倍，手感粘住。累计比例是幂等的：
+ * 同一个两指距离永远得到同一个缩放，前后可逆。
+ *
+ * 非法输入（距离为 0 / NaN）回到按下时的缩放（不炸、不跳）。
+ */
+export function pinchZoomOf(initialZoom: number, initialDistance: number, distance: number): number {
+  if (!(initialDistance > 0) || !Number.isFinite(initialDistance)) return clampZoom(initialZoom);
+  if (!Number.isFinite(distance) || distance <= 0) return clampZoom(initialZoom);
+  const raw = initialZoom * (distance / initialDistance);
+  // 与 `nextZoom` 同一精度：两位小数，百分比显示不会出现 149.9999%
+  return Math.round(Math.min(PINCH_MAX, Math.max(PINCH_MIN, raw)) * 100) / 100;
+}
+

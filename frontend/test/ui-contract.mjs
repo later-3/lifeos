@@ -2876,6 +2876,42 @@ const SHOTS = [
       document.querySelector('nav[aria-label="左侧图标轨"] button[aria-label="收起对话"]')?.click();
     });
     await shotPage.waitForTimeout(400);
+  }, undefined, async (shotPage) => {
+    /*
+     * 通知铃的未读角标是**动态数据**：通知来一条/读一条它就变（要么出现，要么数字变），
+     * 而截图基线只比骨架（testing 2.9：用户正常使用就会漂的东西不进基线）。
+     * 现状：`baselines/empty.png` 里锁进了一枚“1”角标（右上角铃铛）——
+     * 它是旧夹具恰好碰上“当时有一条未读”的结果，不是设计上要固定的东西。
+     *
+     * Task 0005：empty 截图把 notices 固定成“无未读”，横幅不渲染角标 → 截图不含动态数据，
+     * 且**不更新基线**（只读夹具，不动 dev home 的真实通知；testing 2.1 门禁不写状态）。
+     * 活性：删掉这条 mock，在“有未读”的 dev home 上跑 → 角标重新出现，基线差异超阈。
+     */
+    await shotPage.route(/\/api\/agents\/[^/]+\/notices$/, async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [], unread: 0 }) });
+    });
+    /*
+     * rail 里的助手头像同样是**用户数据**：`agents/<id>/avatar/` 有没有文件、是不是图片由用户决定。
+     * 同一份夹具在不同家目录装出来的形态不同：全新 install → 字母头像（`L`），
+     * 而基线锁的是“有 image 引用、文件缺失”的破图（2026-12-06 捕获时的家目录形态）。
+     * Task 0005：把助手列表固定成与基线**一致的那一态**（image 引用 → 图片请求 404 → 破图），
+     * 让截图与家目录无关。
+     *
+     * 注意：破图是基线里的既有形态，不是这次要修的设计。要换成字母/真实头像
+     * 需要一次 `pnpm test:ui:update`（人眼确认）——不在本 Task 自行改（任务 01 完成标准 4）。
+     */
+    await shotPage.route(/\/api\/agents$/, async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
+        items: [{
+          schemaVersion: 1, id: "lifeosagent", name: "Life Agent",
+          description: "Life OS 的默认 Agent",
+          defaultProjectId: "workspace",
+          avatar: { kind: "image", file: "avatar.webp", revision: 0 },
+        }],
+      }) });
+    });
   }],
   ["picker.png", 1600, async (shotPage) => {
     // 选择器的目录列表是用户的文件系统（新增 state/、logs/ 等就会变高）：基线用固定的目录列表，只比对话框骨架。

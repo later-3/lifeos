@@ -492,7 +492,8 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer({
         <div data-testid="composer-attachments" className="flex flex-wrap items-end gap-2 border-b border-line px-3 py-2">
           {attachments.map((image) => (
             <div key={image.id} className="relative">
-              <ImageTrigger src={`data:${image.mimeType};base64,${image.data}`} alt="待发送的图片" testId="attachment-thumb-trigger">
+              <ImageTrigger src={`data:${image.mimeType};base64,${image.data}`} alt="待发送的图片" testId="attachment-thumb-trigger"
+                placeholder="h-14 w-14">
                 <img src={`data:${image.mimeType};base64,${image.data}`} alt="" data-shot-mask="attachment-thumb"
                   className="h-14 w-14 rounded object-cover ring-1 ring-line" />
               </ImageTrigger>
