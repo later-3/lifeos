@@ -3,7 +3,7 @@
 // 为什么单独成文件：invites / users / tokens / login-codes / scope 六个模块都要返回同一形状，
 // 各写一份类型就会漂（api 2.7 的同一个坑）。信封本体仍是 `src/problem.ts` 的 `problem()`，
 // 这里只定义"业务错误长什么样"。
-export type GuestStatus = 400 | 401 | 403 | 404 | 409 | 429;
+export type GuestStatus = 400 | 401 | 403 | 404 | 409 | 429 | 500;
 
 export type GuestError = {
   code: string;

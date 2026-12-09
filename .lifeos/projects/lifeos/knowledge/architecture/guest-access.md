@@ -62,3 +62,26 @@
 - 限流重启清零；跨重启的持久部分只有登录码的 `attempts`。
 - `guest_sessions` / `guest_replies` 两张表已建但 M1 不写（M2/M3 才有数据）。
 - 邀请码 `allowed` 里的 Agent 若后来关掉 `external`：已有邀请码不被清理，但新建/改范围会被拒（`agent_not_external`）。
+
+## 8 访客会话（M2a）
+
+- **就是普通 Life OS 会话**：没有第二套消息模型；`guest_sessions` 只是索引（`session_id / user_id / invite_id /
+  agent_id / project_id / feature_id / task_id / created_at / last_active_at`），会话文件里另有一条
+  custom entry `lifeos_guest = {inviteId, userId}`。
+- 建会话五步（契约 §3）：`isScopeAllowed` → `createSession(agentId, cwd, projectId, GUEST_TOOL_NAMES)` →
+  （allowed 带 feature/task 时才）`setSessionScope` → `appendCustomEntry("lifeos_guest")` → 写 `guest_sessions`。
+  `cwd` 走 `cwdOfProject()`（唯一实现），不自己拼 workspace/外部项目的路径。
+- **只读工具是会话级**：`GUEST_TOOL_NAMES = read/grep/find/ls`，经 `createSession` 的第 4 个参数传进
+  `createAgentSession({tools})`（Pi 的白名单）；普通会话仍是 `ALL_TOOL_NAMES`（不外溢）。测试用
+  `session.getActiveToolNames()` 断言真实清单。
+- **归属只有一处**：`assertGuestCanAccess(tokenSession, sessionId)`；行不存在 / 不是他的 / scope 已不在 allowed
+  → 一律 **404 `session_not_found`**。
+- **待落盘会话**：Pi 延迟到第一条用户消息才写会话文件，所以 M2a 建出来的会话只在内存里。
+  `session-rows.ts` 的 `pendingScanOf()` 被两条装载路径共用：全项目扫描跳过无标题草稿，
+  **按 id 精确取放行草稿**（否则访客建完看不到、打不开）。
+- **`GET /api/guest/sessions` 按凭据分受众**：有 guest cookie → 自己的（无 `guest` 关联）；
+  完全无 cookie → 主人视角（全部 + `?user/?invite/?agent`，每行带 `guest:{userId,inviteId,…}`）；
+  **cookie 存在但无效 → 401**（不能落到主人分支 —— 那是提权）。
+- `POST /api/guest/sessions` 返回 `{sessionId, session}`；`session` 可能是 `null`（草稿未落盘）——
+  调用方用 `sessionId` 进入，不要等列表。
+

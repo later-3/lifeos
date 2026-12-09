@@ -10,6 +10,7 @@ import type { Context, Hono } from "hono";
 import { broadcast } from "../events.ts";
 import { readAgent, writeAgent } from "../agents.ts";
 import { problem } from "../problem.ts";
+import { getCookie } from "hono/cookie";
 import { clientIp, authenticate, clearGuestCookie, resolveSession, setGuestCookie } from "./auth.ts";
 import { recordAudit, listAudit } from "./audit.ts";
 import { isGuestError, guestError, type GuestError } from "./errors.ts";
@@ -19,8 +20,11 @@ import {
 } from "./invites.ts";
 import { hasOpenLoginCode, issueLoginCode, verifyLoginCode } from "./login-codes.ts";
 import { AUTH_RATE_LIMIT, LOGIN_CODE_RATE_LIMIT, consumeRateLimit } from "./rate-limit.ts";
-import { describeScopes, parseScopes, validateScopes, type InviteScope } from "./scope.ts";
-import { issueToken, revokeToken } from "./tokens.ts";
+import { describeScopes, parseScope, parseScopes, validateScopes, type InviteScope } from "./scope.ts";
+import { TOKEN_COOKIE, issueToken, revokeToken } from "./tokens.ts";
+import {
+  assertGuestCanAccess, createGuestSession, listGuestSessionLinks, rowsOfLinks, type GuestSessionLink,
+} from "./sessions.ts";
 import {
   approveUser, findUserByLogin, listUsersOfInvite, readUser, registerGuestUser,
   setUserStatus, updateUserEmail, type GuestUser,
@@ -239,6 +243,82 @@ export function registerGuestRoutes(app: Hono): void {
     return c.json({ items: await describeScopes(session.invite.allowed) });
   });
 
+  // —— 访客会话（M2a，契约 §3/§7）——
+  //
+  // 三个端点都在这里：
+  // · `POST /sessions`：按 allowed scope 建**普通** Life OS 会话，工具只读四件；
+  // · `GET  /sessions`：带 guest cookie → 自己的；**没有** cookie → 主人看全部（可过滤）；
+  // · `GET  /sessions/:id`：自己的；越权一律 404（不泄露存在性）。
+
+  app.post("/api/guest/sessions", async (c) => {
+    const session = authenticate(c);
+    if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
+    const body = await readJsonBody(c);
+    if (body === undefined) { const error = json(guestError("invalid_request", "请求体无效", 400)); return c.json(error.body, error.status); }
+    const scope = parseScope(body);
+    if (scope === undefined) {
+      const error = json(guestError("invalid_request", "需要 {agentId, projectId, featureId?, taskId?}", 400));
+      return c.json(error.body, error.status);
+    }
+    if (scope.featureId !== undefined && scope.taskId === undefined) {
+      const error = json(guestError("invalid_request", "给了 feature 就必须给 taskId（契约 §1）", 400));
+      return c.json(error.body, error.status);
+    }
+    const created = await createGuestSession(session, scope);
+    if (isGuestError(created)) { const error = json(created); return c.json(error.body, error.status); }
+    recordAudit({
+      action: "session_created", userId: session.user.id, inviteId: session.invite.id,
+      agentId: created.link.agentId, projectId: created.link.projectId, sessionId: created.link.sessionId,
+    });
+    return c.json({ sessionId: created.link.sessionId, session: created.row ?? null }, 201);
+  });
+
+  app.get("/api/guest/sessions", async (c) => {
+    /*
+     * 同一个路径两种受众（契约 §7 的两张表都写了它）：
+     * **有 guest cookie → 访客视角（只自己的）**；**完全没有 cookie → 主人视角（全部，可过滤）**。
+     *
+     * 为什么"cookie 存在但无效"必须报 401 而不能落到主人分支：否则访客 token 一过期，
+     * 他的下一次请求就变成"主人视角"，直接看到所有访客的会话 —— 这是提权，不是降级。
+     */
+    const raw = getCookie(c, TOKEN_COOKIE);
+    if (raw !== undefined && raw !== "") {
+      const session = authenticate(c);
+      if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
+      const links = listGuestSessionLinks({ userId: session.user.id });
+      const rows = await rowsOfLinks(links);
+      return c.json({ items: rowsInOrder(links, rows) });
+    }
+    const links = listGuestSessionLinks({
+      ...(c.req.query("user") !== undefined ? { userId: String(c.req.query("user")) } : {}),
+      ...(c.req.query("invite") !== undefined ? { inviteId: String(c.req.query("invite")) } : {}),
+      ...(c.req.query("agent") !== undefined ? { agentId: String(c.req.query("agent")) } : {}),
+    });
+    const rows = await rowsOfLinks(links);
+    // 主人视角多一个 `guest` 关联（谁/哪个码带来的），行对象本身不变（api 2.7）。
+    return c.json({
+      items: links.flatMap((link) => {
+        const row = rows.get(link.sessionId);
+        return row === undefined ? [] : [{ ...row, guest: guestOf(link) }];
+      }),
+    });
+  });
+
+  app.get("/api/guest/sessions/:id", async (c) => {
+    const session = authenticate(c);
+    if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
+    const link = assertGuestCanAccess(session, c.req.param("id"));
+    if (isGuestError(link)) { const error = json(link); return c.json(error.body, error.status); }
+    const rows = await rowsOfLinks([link]);
+    const row = rows.get(link.sessionId);
+    if (row === undefined) {
+      // 索引在、会话文件不在 = 会话被主人删了；对访客仍是"找不到"（不泄露删除动作）。
+      const error = json(guestError("session_not_found", "找不到这个会话", 404));
+      return c.json(error.body, error.status);
+    }
+    return c.json(row);
+  });
+
   // —— 主人段（本地；无鉴权，见文件头）——
 
   app.get("/api/guest/invites", (c) => c.json({ items: listInvites().map(adminInvite) }));
@@ -404,6 +484,26 @@ export function registerGuestRoutes(app: Hono): void {
     broadcast({ type: "agents_changed" });
     return c.json(updated);
   });
+}
+
+/** 访客自己的列表：按索引顺序（最后活跃倒序）出行；还没落盘的会话跳过（不造空行）。 */
+function rowsInOrder(links: readonly GuestSessionLink[], rows: Awaited<ReturnType<typeof rowsOfLinks>>) {
+  return links.flatMap((link) => {
+    const row = rows.get(link.sessionId);
+    return row === undefined ? [] : [row];
+  });
+}
+
+/** 主人视角的关联信息（谁、哪个邀请码带来的）。 */
+function guestOf(link: GuestSessionLink) {
+  return {
+    userId: link.userId,
+    inviteId: link.inviteId,
+    ...(link.featureId !== undefined ? { featureId: link.featureId } : {}),
+    ...(link.taskId !== undefined ? { taskId: link.taskId } : {}),
+    createdAt: link.createdAt,
+    lastActiveAt: link.lastActiveAt,
+  };
 }
 
 /** disable/enable 共用的外壳（两条路由只差一个状态值）。 */
