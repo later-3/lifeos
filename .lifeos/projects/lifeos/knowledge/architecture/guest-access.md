@@ -1,0 +1,64 @@
+# 访客访问（场景一）：邀请码 / 访客身份（M1）
+
+> 场景一的第一片（M1：身份与邀请码）。会话/消息/审批（M2/M3）与可见性/共享仍是后置项。
+> 契约与任务书在 architect 侧（`f-bhbk56tf7gmx` 的 0003），本文件只记**实现事实**。
+> 实现：`src/guest/`（`db / invites / users / tokens / login-codes / auth / rate-limit / audit / scope / routes`）。
+
+## 1 存储
+
+- 库：`$LIFEOS_HOME/state/guest.db`，SQLite，文件 **0600**；首次打开建表并补 `state/AGENTS.md`（backend 2.13）。
+- 引擎：**Node 内置 `node:sqlite`**（v24 可用），不引入 better-sqlite3 —— 代价是启动一条
+  `ExperimentalWarning`（stderr，不影响行为）。
+- 表：`guest_invites` / `guest_users` / `guest_tokens` / `guest_login_codes` /
+  `guest_sessions`（M2 起写）/ `guest_replies`（M3 起写）/ `guest_audit`。
+- **只存 hash 的两样**：token（sha256）、一次性登录码（sha256）。邀请码明文存库（主人要复制给访客）。
+- 连接按路径缓存：换 `LIFEOS_HOME`（测试）时关旧连接开新库，互不串库。
+
+## 2 邀请码（`invites.ts`）
+
+- `code`：12 位，字符表 30 个（26 大写字母去掉 `I L O U` + 数字 `2..9`）；`rotate` 换码即旧码查不到。
+- `expiresAt` 默认 30 天；`maxUses` 空 = 不限；`uses` 只在**注册成功**时 +1（与建用户同一事务）。
+- 有效性判定是**纯函数** `inviteProblem(invite, now)` → `revoked | expired | exhausted | undefined`；
+  HTTP 层只把它翻成 401 `invite_invalid`。
+- 撤销只写 `revokedAt`（**不物理删**：用户与审计还要能反查），可 `unrevoke`（PATCH `{revoked:false}`）。
+
+## 3 访客用户（`users.ts`）
+
+- 唯一性是**码内**的：`(invite_id, username_norm)`、`(invite_id, email_norm)`；归一化 = trim → NFC → 小写。
+  不同邀请码下可以有同名同邮箱（两个主人各自开户）。
+- 状态 `active | pending | disabled`：`requireApproval=true` 时注册即 `pending`；主人 `approve` 转 active。
+- **禁用即时生效**不靠删 token，靠每次鉴权重读用户状态 → 禁用/恢复都可逆、都立刻生效。
+- 邮箱只做格式校验（无邮件服务）；改完登录用新邮箱匹配。
+
+## 4 token 与登录码（`tokens.ts` / `login-codes.ts`）
+
+- token：32 字节 base64url；cookie `lifeos_guest`（httpOnly / SameSite=Lax / path=/，**HTTPS 时才加 Secure**）；
+  到期 = `min(30 天, 邀请码到期)`，签发时就写死（不随邀请码后续改期漂移）。
+- 一次性登录码：6 位 / 10 分钟 / 一次性；主人生成（明文只返回一次）；库里只存 hash + `attempts`。
+  `attempts >= 5` 即视为锁定（不再比对，正确码也不放行）；主人重发新码时清掉该用户的限流计数。
+
+## 5 限流与审计
+
+- 限流在**进程内**（`Map` 滑动窗口，重启清零）：注册/登录 10 次/10 分钟/**邀请码+IP**；
+  登录码 5 次/10 分钟/用户。成功**不清零**（它是请求速率，不是失败计数）。
+- 审计 `guest_audit`：只记 `user / invite / action / agent / project / session`，**不写正文、邮箱、码、token**。
+  动作名是闭集（16 个）。
+
+## 6 HTTP 面（`routes.ts`，无鉴权的本地段）
+
+| 段 | 端点 |
+|---|---|
+| 访客 | `GET /api/guest/invite/:code` · `POST /register` · `POST /login` · `POST /logout` · `GET|PATCH /me` · `GET /scopes` |
+| 主人 | `GET|POST /api/guest/invites` · `PATCH|DELETE /invites/:id` · `POST /invites/:id/rotate|revoke` · `GET /invites/:id/users` · `POST /users/:id/disable|enable|approve|login-code` · `GET /audit` |
+| Agent 开关 | `PUT /api/agents/:id/external {enabled}` → 写 `agent.json.external` + 广播 `agents_changed` |
+
+- 响应：列表 `{items}`、错误 `{error:{code,message}}`（api 2.1）；注册/登录 200，建邀请码 201。
+- 访客侧响应**不含**邀请码 id 与明文（id 会通向无鉴权的主人段）。
+- `/me` **也过状态闸门**：`disabled` → 403 `user_disabled`、`pending` → 403 `user_pending`（契约 §8）。
+
+## 7 已知边界（不要误解为已实现）
+
+- 主人段**没有鉴权**（与全仓现有 `/api/*` 一致）；公网/TLS/鉴权是后置项。
+- 限流重启清零；跨重启的持久部分只有登录码的 `attempts`。
+- `guest_sessions` / `guest_replies` 两张表已建但 M1 不写（M2/M3 才有数据）。
+- 邀请码 `allowed` 里的 Agent 若后来关掉 `external`：已有邀请码不被清理，但新建/改范围会被拒（`agent_not_external`）。
