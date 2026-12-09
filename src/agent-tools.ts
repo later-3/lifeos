@@ -452,7 +452,7 @@ export function createAgentTools(ctx: ToolContext) {
     label: "Archive Life OS agent",
     description:
       "Archive a Life OS agent: hidden from all lists, while its sessions, records and files stay on disk (recoverable by removing archivedAt from its agent.json). "
-      + "Fails when the agent has a running session or is the last non-archived agent. "
+      + "Fails when the agent is the factory Life Agent (lifeosagent, the only one that can grant tool permissions), has a running session, or is the last non-archived agent. "
       + "To discover ids, list ~/.lifeos/agents/ or ask the user.",
     promptSnippet: "Archive a Life OS agent (keeps all data)",
     promptGuidelines: [
