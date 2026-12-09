@@ -224,8 +224,10 @@ test("lifeos_task_list：按编号列出任务的状态/类别/目标", async ()
   const taskCreate = byName("lifeos_task_create");
   const taskList = byName("lifeos_task_list");
   // 出厂默认 Task（0001-default）已经在列表里（协议 §6.1）
+  // 每行都带 featureId（Task 0001 · 2026-12-09）：Task 编号只在 feature 内唯一，
+  // 而这个工具是 task_enter 指引里“不确定编号先看这里”的那一步 —— 不带 featureId 就无法消歧。
   const empty = await taskList.execute("l0", {});
-  assert.match(empty.content[0].text, /^0001 · daily\/D 日常/m);
+  assert.match(empty.content[0].text, /^0001 · f-default · daily\/D 日常/m);
 
   await taskCreate.execute("t1", { title: "第二个", category: "B" });
   await taskCreate.execute("t2", { title: "第一个", category: "A", goal: "可验收的目标" });
@@ -233,7 +235,7 @@ test("lifeos_task_list：按编号列出任务的状态/类别/目标", async ()
   assert.equal(listed.details.tasks.length, 3);
   assert.deepEqual(listed.details.tasks.map((task) => task.number), [1, 2, 3], "按编号排序");
   assert.equal(listed.details.tasks[2].goal, "可验收的目标");
-  assert.match(listed.content[0].text, /^0003 · development\/A 改产品行为 · 进行中 · 可验收的目标/m);
+  assert.match(listed.content[0].text, /^0003 · f-default · development\/A 改产品行为 · 进行中 · 可验收的目标/m);
 });
 
 test("lifeos_project_add / list / remove：绑定、幂等、移除后不再列出、数据保留、默认项目不可移除", async () => {
@@ -323,7 +325,7 @@ test("lifeos_task_create：general 任务重新读取后 type 字段保留（lis
   const taskList = byName("lifeos_task_list");
   await taskCreate.execute("h1", { title: "环境维护", type: "general", category: "G" });
   const listed = await taskList.execute("h2", {});
-  assert.match(listed.content[0].text, /^0002 · general\/G 普通任务 · 进行中 · 环境维护/m);
+  assert.match(listed.content[0].text, /^0002 · f-default · general\/G 普通任务 · 进行中 · 环境维护/m);
 });
 test("troubleshooting 类型：A/B/C 三类别合法；daily 在手动 createTask 被拒绝", async () => {
   const home = await freshHome();

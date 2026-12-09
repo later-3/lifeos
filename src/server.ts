@@ -17,7 +17,7 @@ import { clearComments, readComments, removeComment, removeReply, addReply, upse
 import { clearViewed, readViewed, setFileViewed, setFilesViewed } from "./review-viewed.ts";
 import { listCandidates } from "./review-candidates.ts";
 import { mergeTask } from "./task-merge.ts";
-import { resolveTaskDir } from "./tasks.ts";
+import { locateTaskDir } from "./tasks.ts";
 import {
   abortRetryOf, abortSession, annotationsOf, appendAnnotation, consumeAnnotations, toStoredAnnotation,
   applyAgentDefaultModel, broadcast, compactSession, createSession, deleteSession, getSession, displayMessagesOf, sessionImageBytesOf, pendingSessions,
@@ -1528,7 +1528,21 @@ app.use(async (c, next) => {
 
   // ── 检视模式（Task 0010 · P1）：只读，零 git 写操作（D6）─────────────────
 
-  /** resolveTaskDir 复用（tasks.ts），失败形状与 /tasks 端点一致。 */
+  /**
+   * 检视的两个源。失败形状与 `/tasks` 端点一致。
+   *
+   * ## 为什么收 `?featureId=`（Task 0001 · 定时任务，2026-12-09 实测）
+   *
+   * Task 编号**只在 feature 内唯一**（协议 §3.7），而前端手点「检视当前 Task 的改动」发的是
+   * `meta.activeTaskId`——一个四位编号。改前这里只调 `resolveTaskDir`（同号 → undefined），
+   * 于是 **architect 的 5 个 `0001`、coder 的 14 组同号全部 404**：
+   * `curl …/tasks/0001/review-sources → task_not_found`，而同一个 Task 用完整目录名是 200。
+   *
+   * 三条规则与工具侧（`lifeos_task_enter` / `lifeos_review_state`）逐字同源：
+   * - 给了 featureId 就只在该 feature 里找；
+   * - 没给且命中多条 → **409 `task_ambiguous` + 候选列表**，不猜（猜中 "另一条 0001" 比报错更糟）；
+   * - 唯一命中照旧 200（老调用不带 featureId 不许改变行为）。
+   */
   app.get("/api/agents/:id/projects/:pid/tasks/:taskId/review-sources", async (c) => {
     const agent = await readAgent(c.req.param("id"));
     if (agent === undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
@@ -1539,8 +1553,28 @@ app.use(async (c, next) => {
     }
     const project = await resolveProject(agent, pid);
     if (project === undefined) { const error = problem("project_not_found", "找不到这个 project", 404); return c.json(error.body, error.status); }
-    const taskDir = await resolveTaskDir({ agentId: agent.id, projectId: project.id }, taskId);
-    if (taskDir === undefined) { const error = problem("task_not_found", "找不到这个 task", 404); return c.json(error.body, error.status); }
+    const wantedFeature = c.req.query("featureId")?.trim();
+    const located = await locateTaskDir(
+      { agentId: agent.id, projectId: project.id },
+      taskId,
+      wantedFeature === undefined || wantedFeature === "" ? undefined : wantedFeature,
+    );
+    if (located.kind === "none") { const error = problem("task_not_found", "找不到这个 task", 404); return c.json(error.body, error.status); }
+    if (located.kind === "ambiguous") {
+      /* 先说清
+       * "有几个"、"分别是哪几个"、"下一步怎么做"——`review.md` §4 交互交付四问（失败要可行动）。 */
+      const candidates = located.candidates.map((entry) => ({ featureId: entry.featureId, dirName: entry.dirName }));
+      return c.json({
+        error: {
+          code: "task_ambiguous",
+          message: `Task ${taskId} 在 ${candidates.length} 个 feature 下都存在：`
+            + `${candidates.map((entry) => `${entry.featureId} · ${entry.dirName}`).join(" / ")}。`
+            + `带 featureId 再请求（?featureId=…）。`,
+        },
+        candidates,
+      }, 409);
+    }
+    const taskDir = located.entry.dir;
     const items = await locateSources(taskDir);
     // taskDir 显式回给前端：手点"检视当前 Task 的改动"要用它开面板。items[].path 是**源目录**
     // （lifeos 源 = <taskDir>/home），拿它当 taskDir 会让面板对着 worktree 根算 diff

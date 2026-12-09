@@ -752,7 +752,7 @@ export function createAgentTools(ctx: ToolContext) {
   const taskList = defineTool({
     name: "lifeos_task_list",
     label: "List Life OS tasks",
-    description: "List this project's tasks (number, title, category, status, goal) by reading task.md in each task directory. Newest numbers last.",
+    description: "List this project's tasks (number, feature, title, category, status, goal) by reading task.md in each task directory. Newest numbers last.",
     promptSnippet: "List this project's tasks and their status",
     parameters: Type.Object({}),
     async execute() {
@@ -760,7 +760,17 @@ export function createAgentTools(ctx: ToolContext) {
       if (tasks.length === 0) {
         return { content: [{ type: "text" as const, text: "No tasks in this project yet." }], details: { tasks: [] } };
       }
-      const text = tasks.map((task) => `${task.id} · ${task.type}/${task.category} · ${task.status} · ${task.goal}`).join("\n");
+      /*
+       * 为什么每行都带 featureId（Task 0001 · 2026-12-09 实测）：
+       * 这个工具是 `lifeos_task_enter` 指引里「不确定编号就先看这里」的那一步。
+       * 而 Task 编号**只在 feature 内唯一**（协议 §3.7）——architect 有 5 个 `0001`、coder 有 14 组同号。
+       * 不带 featureId 时，五行输出只差 goal，调用方无从知道该给 enter 传哪个 featureId，
+       * 只能靠 narration 猜或先撞一次 `task_ambiguous` 换候选（多一轮，且猜错会进错 Task）。
+       * 所以：消歧需要的那个字段，必须出现在“用来消歧的那个工具”的输出里。
+       */
+      const text = tasks
+        .map((task) => `${task.id} · ${task.featureId} · ${task.type}/${task.category} · ${task.status} · ${task.goal}`)
+        .join("\n");
       return { content: [{ type: "text" as const, text }], details: { tasks } };
     },
   });
