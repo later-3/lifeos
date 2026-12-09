@@ -184,7 +184,8 @@
 | Field / Label | 表单字段容器 | 纯展示文本（Text 语义类） |
 | EmptyState | 空数据 + 下一步动作 | 错误详情（失败要给原因） |
 | Row | 助手行等**单行**行容器（状态↔动作同格互换） | 双行会话行（SessionRow）；表格行 |
-| SessionRow | 会话行（双行 56：标题 / 参与者·任务·状态；内联重命名） | 非会话列表行 |
+| ClickableRow | 「一行 = 一个动作」的可点行：列表项、折叠头、目录选择、会话行（`shape="row"` 用于导航列，`control` 用于控件级小行）。DOM 是真 `<button>`，键盘可达 | 行内有多个独立动作（用 `Row` + 各自按钮）；有文字的主/次操作（Button）；双行会话行（SessionRow） |
+| SessionRow | 会话行（双行 56：标题 / 参与者·任务·状态；内联重命名） | 非会话列表行；访客侧的只读会话行（用 ClickableRow） |
 | NavRail | 全局图标轨 | 页内分区导航（Tabs） |
 | AppIcon | 一切图标（语义名类型约束） | 直接 import 图标库（禁） |
 
