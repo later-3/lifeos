@@ -20,7 +20,7 @@ import { createFeature, addFeatureMember, addFeatureTask } from "./features.ts";
 import { readSharedFeature } from "./feature.ts";
 import { setSessionScope, validateScope } from "./session-scope.ts";
 import { readPeerSession } from "./session-read.ts";
-import { createTask, listTasks, resolveTaskDir } from "./tasks.ts";
+import { createTask, listTasks, locateTaskDir } from "./tasks.ts";
 import { addReply, pendingFor, readComments, setCommentState, upsertComment } from "./review-comments.ts";
 import { broadcast } from "./events.ts";
 import { formatReviewOverview, reviewOverviewOf } from "./review-overview.ts";
@@ -1573,6 +1573,50 @@ export function createAgentTools(ctx: ToolContext) {
   });
 
   /**
+   * review 工具的 Task 定位（Task 0059）：`taskId`（编号或完整目录名）+ 可选 `featureId`。
+   *
+   * 为什么加 featureId：协议 §3.7 里 Task ID **只在 feature 内唯一**
+   *（`f-default/0057` 与 `f-5x5c34tk4m3g/0057` 合法并存）。改前只接 taskId：
+   * 同号 → `resolveTaskDir` 返回 undefined（报 "No task"）；传完整目录名又因编号前缀命中两条。
+   * **不猜**：唯一匹配保持旧行为，多条就把候选（agent/project/feature/taskId/title）报出来，
+   * 调用方带上 featureId 再来。
+   */
+  const resolveReviewTask = async (taskIdInput: string, featureIdInput?: string) => {
+    const taskId = taskIdInput.trim();
+    const featureId = featureIdInput?.trim();
+    const located = await locateTaskDir(ctx, taskId, featureId === "" ? undefined : featureId);
+    const inFeature = featureId === undefined || featureId === "" ? "" : ` in feature ${featureId}`;
+    if (located.kind === "found") {
+      return {
+        taskDir: located.entry.dir,
+        taskId: /^(\d{4})/.exec(located.entry.dirName)?.[0] ?? taskId,
+        featureId: located.entry.featureId,
+      };
+    }
+    if (located.kind === "none") {
+      throw new Error(`No task ${taskId}${inFeature} in ${ctx.agentId}/${ctx.projectId}. Use lifeos_task_list to see the available tasks.`);
+    }
+    const candidates = located.candidates.map((entry) => {
+      const id = /^(\d{4})/.exec(entry.dirName)?.[0] ?? entry.dirName;
+      const title = entry.dirName.replace(/^\d{4}-/, "");
+      return `- agent ${ctx.agentId} · project ${ctx.projectId} · feature ${entry.featureId} · task ${id} · title ${title}`;
+    });
+    throw new Error(
+      `Task ${taskId}${inFeature} matches ${located.candidates.length} tasks in ${ctx.agentId}/${ctx.projectId} — not guessing:\n`
+      + `${candidates.join("\n")}\n`
+      + `Pass featureId to pick one (${located.candidates.map((entry) => `"${entry.featureId}"`).join(" / ")}).`,
+    );
+  };
+
+  /** review 工具共用的两个定位参数（同一个参数形状只写一次，api 2.7）。 */
+  const reviewTaskLocator = () => ({
+    taskId: Type.String({ description: "Task number (e.g. '0057'); the full directory name is also accepted." }),
+    featureId: Type.Optional(Type.String({
+      description: "Feature (需求) id (e.g. 'f-default'). Needed when the same task number exists in several features; a unique match works without it.",
+    })),
+  });
+
+  /**
    * 检视状态总览（P4）——**Agent 的入口**：检视对象在哪、有多少改动、几条等我。
    *
    * 用户 2026-11-07："我们做检视模式的工具，把工具给到 agent，然后 agent 能知道怎么查询有哪些检视意见，怎么回复。"
@@ -1590,16 +1634,16 @@ export function createAgentTools(ctx: ToolContext) {
     promptSnippet: "Read the review state of a task (sources, changes, comment counts)",
     promptGuidelines: [
       "Call lifeos_review_state first when review mode comes up; it tells you where the diff is and what is waiting for you.",
+      "If the same task number exists in several features, pass featureId (an ambiguous number returns the candidate list instead of guessing).",
       "It only summarises: use lifeos_review_comments for the full comment text and replies.",
       "Threads the user raised can only be closed by the user: reply in them instead of resolving.",
     ],
     parameters: Type.Object({
-      taskId: Type.String({ description: "Task number (e.g. '0010'); the full directory name is also accepted." }),
+      ...reviewTaskLocator(),
     }),
     async execute(_toolCallId, params) {
-      const taskDir = await resolveTaskDir(ctx, params.taskId.trim());
-      if (taskDir === undefined) throw new Error(`No task ${params.taskId} in this project. Use lifeos_task_list to see the available tasks.`);
-      const overview = await reviewOverviewOf(taskDir, params.taskId.trim());
+      const task = await resolveReviewTask(params.taskId, params.featureId);
+      const overview = await reviewOverviewOf(task.taskDir, task.taskId);
       return {
         content: [{ type: "text" as const, text: formatReviewOverview(overview) }],
         details: { overview },
@@ -1628,16 +1672,14 @@ export function createAgentTools(ctx: ToolContext) {
       "Do not also paste the diff into the chat: the panel is the place to read it.",
     ],
     parameters: Type.Object({
-      taskId: Type.String({ description: "Task number (e.g. '0010'); the full directory name is also accepted." }),
+      ...reviewTaskLocator(),
     }),
     async execute(_toolCallId, params) {
-      const taskDir = await resolveTaskDir(ctx, params.taskId.trim());
-      if (taskDir === undefined) throw new Error(`No task ${params.taskId} in this project. Use lifeos_task_list to see the available tasks.`);
-      const taskId = /^(\d{4})/.exec(taskDir.split("/").pop() ?? "")?.[1] ?? params.taskId.trim();
-      broadcast({ type: "review_open", taskId, taskDir, agentId: ctx.agentId, projectId: ctx.projectId });
+      const task = await resolveReviewTask(params.taskId, params.featureId);
+      broadcast({ type: "review_open", taskId: task.taskId, taskDir: task.taskDir, agentId: ctx.agentId, projectId: ctx.projectId });
       return {
-        content: [{ type: "text" as const, text: `Asked the UI to open the review panel for task ${taskId} (${taskDir}).` }],
-        details: { taskId, taskDir },
+        content: [{ type: "text" as const, text: `Asked the UI to open the review panel for task ${task.taskId} (${task.taskDir}).` }],
+        details: { taskId: task.taskId, taskDir: task.taskDir },
       };
     },
   });
@@ -1660,17 +1702,17 @@ export function createAgentTools(ctx: ToolContext) {
     promptGuidelines: [
       "Use lifeos_review_comments when the user refers to review comments/annotations they or another agent left.",
       "Pass taskId (e.g. 0010). The current task's id is usually what they mean; if unsure, ask or call lifeos_task_list.",
+      "If the same task number exists in several features, pass its featureId — the error lists the candidates when you omit it.",
       "Pass pendingForMe:true to get only the unresolved threads that wait for you (or for nobody yet) — that is your review TODO list.",
     ],
     parameters: Type.Object({
-      taskId: Type.String({ description: "Task number (e.g. '0010'); the full directory name is also accepted." }),
+      ...reviewTaskLocator(),
       pendingForMe: Type.Optional(Type.Boolean({ description: "Only unresolved threads that wait for this agent (or nobody yet). This is the review TODO list." })),
       state: Type.Optional(Type.String({ description: "Filter by state: draft / open / resolved." })),
     }),
     async execute(_toolCallId, params) {
-      const taskDir = await resolveTaskDir(ctx, params.taskId.trim());
-      if (taskDir === undefined) throw new Error(`No task ${params.taskId} in this project. Use lifeos_task_list to see the available tasks.`);
-      const all = await readComments(taskDir);
+      const task = await resolveReviewTask(params.taskId, params.featureId);
+      const all = await readComments(task.taskDir);
       let comments = all;
       if (params.state === "draft" || params.state === "open" || params.state === "resolved") {
         comments = comments.filter((c) => c.state === params.state);
@@ -1680,7 +1722,7 @@ export function createAgentTools(ctx: ToolContext) {
         comments = pendingFor(comments, "agent");
       }
       if (comments.length === 0) {
-        return { content: [{ type: "text" as const, text: `No review comments on task ${params.taskId} match.` }], details: { comments: [] } };
+        return { content: [{ type: "text" as const, text: `No review comments on task ${task.taskId} match.` }], details: { comments: [] } };
       }
       const lines = comments.map((c) => {
         const where = c.anchor.start === c.anchor.end ? `L${c.anchor.start}` : `L${c.anchor.start}-L${c.anchor.end}`;
@@ -1693,7 +1735,7 @@ export function createAgentTools(ctx: ToolContext) {
         return [head, `  ${body}`, ...replies].join("\n");
       });
       return {
-        content: [{ type: "text" as const, text: `${comments.length} review thread(s) on task ${params.taskId}:\n${lines.join("\n")}` }],
+        content: [{ type: "text" as const, text: `${comments.length} review thread(s) on task ${task.taskId}:\n${lines.join("\n")}` }],
         details: { comments },
       };
     },
@@ -1715,7 +1757,7 @@ export function createAgentTools(ctx: ToolContext) {
       "Do not paraphrase the user; write what YOU think about that code, and pick a tone mark.",
     ],
     parameters: Type.Object({
-      taskId: Type.String({ description: "Task number (e.g. '0010'); the full directory name is also accepted." }),
+      ...reviewTaskLocator(),
       source: Type.String({ description: "'worktree' (project code) or 'lifeos' (the task's own documents)." }),
       path: Type.String({ description: "File path relative to the source root, e.g. 'README.md'." }),
       side: Type.String({ description: "Which side of the diff: 'old' (removed) or 'new' (added/context)." }),
@@ -1725,15 +1767,14 @@ export function createAgentTools(ctx: ToolContext) {
       marks: Type.Optional(Type.Array(Type.String(), { description: "Optional tone marks." })),
     }),
     async execute(_toolCallId, params) {
-      const taskDir = await resolveTaskDir(ctx, params.taskId.trim());
-      if (taskDir === undefined) throw new Error(`No task ${params.taskId} in this project. Use lifeos_task_list to see the available tasks.`);
+      const task = await resolveReviewTask(params.taskId, params.featureId);
       if (params.source !== "worktree" && params.source !== "lifeos") throw new Error("source must be 'worktree' or 'lifeos'");
       if (params.side !== "old" && params.side !== "new") throw new Error("side must be 'old' or 'new'");
       if (!Number.isFinite(params.start) || !Number.isFinite(params.end) || params.start < 1 || params.end < 1) {
         throw new Error("start/end must be 1-based line numbers (>= 1)");
       }
-      const saved = await upsertComment(taskDir, {
-        taskId: params.taskId.trim(),
+      const saved = await upsertComment(task.taskDir, {
+        taskId: task.taskId,
         author: { kind: "agent", id: ctx.agentId },
         anchor: {
           source: params.source,
@@ -1774,14 +1815,13 @@ export function createAgentTools(ctx: ToolContext) {
       "You cannot close a comment the user opened (only its author or the user can); leave it for the user.",
     ],
     parameters: Type.Object({
-      taskId: Type.String({ description: "Task number (e.g. '0010'); the full directory name is also accepted." }),
+      ...reviewTaskLocator(),
       id: Type.String({ description: "Thread (comment) id, from lifeos_review_comments." }),
       body: Type.String({ description: "The reply text: what you did, and where." }),
     }),
     async execute(_toolCallId, params) {
-      const taskDir = await resolveTaskDir(ctx, params.taskId.trim());
-      if (taskDir === undefined) throw new Error(`No task ${params.taskId} in this project. Use lifeos_task_list to see the available tasks.`);
-      const updated = await addReply(taskDir, params.id.trim(), { author: { kind: "agent", id: ctx.agentId }, body: params.body });
+      const task = await resolveReviewTask(params.taskId, params.featureId);
+      const updated = await addReply(task.taskDir, params.id.trim(), { author: { kind: "agent", id: ctx.agentId }, body: params.body });
       return {
         content: [{ type: "text" as const, text: `Replied in thread ${updated.id} (${updated.replies.length} repl${updated.replies.length === 1 ? "y" : "ies"}). Waiting for: ${updated.awaiting ?? "nobody"}.` }],
         details: { comment: updated },
@@ -1805,16 +1845,15 @@ export function createAgentTools(ctx: ToolContext) {
       "If the server answers 403, tell the user plainly that only they can close it.",
     ],
     parameters: Type.Object({
-      taskId: Type.String({ description: "Task number (e.g. '0010'); the full directory name is also accepted." }),
+      ...reviewTaskLocator(),
       id: Type.String({ description: "Thread (comment) id, from lifeos_review_comments." }),
       resolved: Type.Optional(Type.Boolean({ description: "true = close (default), false = reopen." })),
     }),
     async execute(_toolCallId, params) {
-      const taskDir = await resolveTaskDir(ctx, params.taskId.trim());
-      if (taskDir === undefined) throw new Error(`No task ${params.taskId} in this project. Use lifeos_task_list to see the available tasks.`);
+      const task = await resolveReviewTask(params.taskId, params.featureId);
       const target = params.resolved === false ? "open" : "resolved";
-      const updated = await setCommentState(taskDir, params.id.trim(), target, { kind: "agent", id: ctx.agentId });
-      if (updated === undefined) throw new Error(`No review comment ${params.id} on task ${params.taskId}.`);
+      const updated = await setCommentState(task.taskDir, params.id.trim(), target, { kind: "agent", id: ctx.agentId });
+      if (updated === undefined) throw new Error(`No review comment ${params.id} on task ${task.taskId}.`);
       return {
         content: [{ type: "text" as const, text: `Thread ${updated.id} is now ${updated.state}.` }],
         details: { comment: updated },

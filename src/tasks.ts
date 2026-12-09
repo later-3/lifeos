@@ -289,7 +289,7 @@ async function allocateAndMaterialize<T>(
 }
 
 /**
- * 按编号找 Task 目录（Task 0066）：**同号必须消歧，不猜**。
+ * 按编号找 Task 目录（Task 0066 / 0059）：**同号必须消歧，不猜**。
  *
  * 背景（协议 §3.7）：Task ID **只在 feature 内唯一**。实测 coder 有两条 `0034`
  * （`f-default` 与 `f-5x5c34tk4m3g`）、frontend-developer 有 `0001`–`0009` 两套。
@@ -297,19 +297,42 @@ async function allocateAndMaterialize<T>(
  *
  * 规则：
  * - 给了 `featureId` → 只在该 feature 里找；
- * - 没给 → 全 project 里找；**命中多条就返回 `undefined`**（宁可报“找不到”，不静默拿错）。
+ * - 只给编号（`0057`）→ 全 project 里找同号的，命中多条交给 `locateTaskDir` 报候选；
+ * - 给了**完整目录名**（`0057-标题`）→ 目录名是精确身份，只认同名目录，**不按编号回落**。
+ *   任务 0059 的实测缺陷正是这条缺失：传完整目录名时 `startsWith("0057-")` 把同号的另一条也算命中。
  */
 function matchTaskDirs(entries: TaskDirEntry[], idOrDirName: string, featureId?: string): TaskDirEntry[] {
-  const match = /^(\d{4})(?:-|$)/.exec(idOrDirName);
-  if (match === null) return [];
+  const parsed = /^(\d{4})(?:-(.+))?$/.exec(idOrDirName);
+  if (parsed === null) return [];
+  const number = parsed[1] ?? "";
   const scoped = featureId === undefined ? entries : entries.filter((entry) => entry.featureId === featureId);
-  return scoped.filter((candidate) => candidate.dirName === idOrDirName || candidate.dirName.startsWith(`${match[1]}-`));
+  if (parsed[2] !== undefined) return scoped.filter((candidate) => candidate.dirName === idOrDirName);
+  return scoped.filter((candidate) => candidate.dirName.startsWith(`${number}-`));
+}
+
+/**
+ * Task 定位结果（Task 0059）：调用方要能区分「没有」与「同号多条」。
+ * 只有 `found` 才带目录；`ambiguous` 带候选 —— review 工具据此报可行动的候选列表，而不是一句 No task。
+ */
+export type TaskLocation =
+  | { kind: "found"; entry: TaskDirEntry }
+  | { kind: "none" }
+  | { kind: "ambiguous"; candidates: TaskDirEntry[] };
+
+/** 按 Task ID（NNNN，也接受完整目录名）定位；同号多条返回候选，不静默取第一条。 */
+export async function locateTaskDir(ctx: TaskContext, idOrDirName: string, featureId?: string): Promise<TaskLocation> {
+  const hits = matchTaskDirs(await taskDirsOf(ctx), idOrDirName, featureId);
+  if (hits.length === 1) {
+    const entry = hits[0];
+    if (entry !== undefined) return { kind: "found", entry };
+  }
+  return hits.length === 0 ? { kind: "none" } : { kind: "ambiguous", candidates: hits };
 }
 
 /** 按 Task ID（NNNN，也接受完整目录名）找到目录；找不到或**同号不消歧** → undefined。 */
 export async function resolveTaskDir(ctx: TaskContext, idOrDirName: string, featureId?: string): Promise<string | undefined> {
-  const hits = matchTaskDirs(await taskDirsOf(ctx), idOrDirName, featureId);
-  return hits.length === 1 ? hits[0]?.dir : undefined;
+  const located = await locateTaskDir(ctx, idOrDirName, featureId);
+  return located.kind === "found" ? located.entry.dir : undefined;
 }
 
 /** 同号命中多条时的候选 feature（给报错文案用：告诉调用方该带哪个 featureId）。 */
@@ -319,10 +342,9 @@ export async function resolveTaskCandidates(ctx: TaskContext, idOrDirName: strin
 
 /** `resolveTaskDir` 的读侧版本：返回该 Task 的**文档**目录（有工作区就是工作区里那份）。 */
 export async function resolveTaskDocDir(ctx: TaskContext, idOrDirName: string, featureId?: string): Promise<string | undefined> {
-  const hits = matchTaskDirs(await taskDirsOf(ctx), idOrDirName, featureId);
-  if (hits.length !== 1) return undefined;
-  const entry = hits[0];
-  return entry === undefined ? undefined : await taskDocRootOf(entry.dir, ctx, entry.dirName);
+  const located = await locateTaskDir(ctx, idOrDirName, featureId);
+  if (located.kind !== "found") return undefined;
+  return await taskDocRootOf(located.entry.dir, ctx, located.entry.dirName);
 }
 
 /** 本 Task 遵守的规范与类型规则路径（只写真实存在的路径；不写死不存在的东西）。 */
