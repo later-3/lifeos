@@ -1,6 +1,7 @@
 // 运行态登记（哪些会话正在跑）：独立成模块，避免 agents.ts 为了查"是否在跑"反向 import agent-host（循环）。
 // 只放进程内的运行态；会话数据与 Pi 会话本身仍归 agent-host。
 // 运行态是服务端事实：runTurn 的 try/finally 是唯一写入方，前端只读（快照与事件）。
+import { randomUUID } from "node:crypto";
 import { resolveHome } from "./home.ts";
 
 export type RunSnapshot = { sessionId: string; startedAt: string; projectId?: string | undefined };
@@ -83,4 +84,61 @@ export function expireDrainIfStale(now = Date.now()): number | undefined {
 /** 排空的诊断信息（`/api/runtime` 用它说明"为什么在排空"）。 */
 export function drainingForMs(): number | undefined {
   return draining && drainingSince !== undefined ? Date.now() - drainingSince : undefined;
+}
+
+// —— 冻结（freeze）：发布窗口里的瞬时闸门（f-f3audtcicjkp/0001 · P0）——
+//
+// 与排空**并列、互不影响**：排空是 HTTP 入口的长闸（等 supervisor 重启那几秒），
+// 冻结装在唯一的准入点 `reserveTurn` 上，把三条起回合的路径（HTTP 发送 / Agent 间投递 /
+// 队列下发）一起盖住，且只存在毫秒到一两秒（宿主停进程前的一瞬）。
+// 语义只一句话：**置位后不再有新回合被受理，在跑的照常跑完；解冻或自失效后恢复。**
+let frozen = false;
+/** 冻结开始的时刻：用于诊断与超时兜底。 */
+let frozenSince: number | undefined;
+
+/**
+ * 冻结多久之后自动失效。**借用排空的值，不另造一个数**（协议 §3.13）：
+ * 理由与 `DRAIN_TTL_MS` 完全相同——闸没解除会把人卡在 503（2026-10-26 排空那次事故），
+ * 宿主若在冻结之后、停进程之前死掉，服务端最多这么久就自己恢复受理。
+ */
+export const FREEZE_TTL_MS = DRAIN_TTL_MS;
+
+export function setFrozen(value: boolean): void {
+  frozen = value;
+  frozenSince = value ? Date.now() : undefined;
+}
+
+/** 纯查询：是否冻结（不做过期处理，过期由 expireFreezeIfStale 统一处理，便于记录日志）。 */
+export function isFrozen(): boolean { return frozen; }
+
+/**
+ * 冻结超时兜底：超过 FREEZE_TTL_MS 仍在冻结 → 清除并返回已冻结时长（毫秒）。
+ * 由 HTTP 中间件每请求调用一次（与排空同一处），返回非 undefined 时调用方记 error 日志
+ * （"说了冻结却没人来重启"是必须能被看见的事故）。
+ */
+export function expireFreezeIfStale(now = Date.now()): number | undefined {
+  if (!frozen || frozenSince === undefined) return undefined;
+  const forMs = now - frozenSince;
+  if (forMs <= FREEZE_TTL_MS) return undefined;
+  frozen = false;
+  frozenSince = undefined;
+  return forMs;
+}
+
+/** 冻结的诊断时长（解冻日志与 `/api/runtime` 用）。 */
+export function frozenForMs(): number | undefined {
+  return frozen && frozenSince !== undefined ? Date.now() - frozenSince : undefined;
+}
+
+/** 本进程的启动标识：`/api/runtime` 自报，宿主用它区分重启前后（P2 的复验读它）。 */
+export const bootId = randomUUID();
+
+/**
+ * 发布标识：**只回显，不参与任何判断**（由宿主在 P2 通过环境变量传入）。
+ *
+ * 每次调用读 env，而不是存成模块常量：同一进程里环境不变，两者真值相同；
+ * 用时读取让"设了 LIFEOS_RELEASE_ID=x 就回显 x"能在同进程里被验证（P0 §3.1 只要求回显）。
+ */
+export function releaseId(): string | null {
+  return process.env.LIFEOS_RELEASE_ID ?? null;
 }

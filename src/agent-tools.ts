@@ -147,8 +147,15 @@ async function dispatchPeerTurn(
   }
   const slot = reserveTurn(agentId, sessionId);
   if (slot === undefined) {
-    // 撞上"已受理未开跑"的窗口 → 补偿进队，绝不谎报已投递（与原 send/back 同一条纪律）
-    const verdict = await queueSessionInput(agentId, sessionId, text, origin);
+    /*
+     * 占位失败 → 补偿进队，绝不谎报已投递。
+     *
+     * 这里**必须** `whenIdle: "enqueue"`：能走到这一行说明这一轮起不来（会话在跑 /
+     * 已受理未开跑 / 服务已冻结），而空闲时 `queueSessionInput` 缺省会回 `session_idle`——
+     * 那会让本分支"报 queued:true、消息却没落盘"。冻结路径是它最常被走到的时候：
+     * 新会话空闲，`reserveTurn` 因冻结拒绝，消息只能进队列等解冻（f-f3audtcicjkp/0001 · T0-6）。
+     */
+    const verdict = await queueSessionInput(agentId, sessionId, text, origin, undefined, { whenIdle: "enqueue" });
     if ("code" in verdict && verdict.code !== "session_idle") {
       return { failed: verdict.code === "error" ? verdict.message : verdict.code };
     }
