@@ -274,8 +274,9 @@ async function main() {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     const page = await context.newPage();
     const pageLogs = [];
+    const pageErrors = [];
     page.on("console", (message) => { if (message.type() === "error" || message.type() === "warning") pageLogs.push(`${message.type()}: ${message.text()}`); });
-    page.on("pageerror", (error) => pageLogs.push(`pageerror: ${error?.message ?? error}`));
+    page.on("pageerror", (error) => { pageErrors.push(`pageerror: ${error?.message ?? error}`); pageLogs.push(`pageerror: ${error?.message ?? error}`); });
     page.on("requestfailed", (request) => pageLogs.push(`requestfailed: ${request.url()} ${request.failure()?.errorText ?? ""}`));
     page.setDefaultTimeout(BREAK === undefined ? 20_000 : 4_000);
     page.setDefaultNavigationTimeout(20_000);
@@ -344,44 +345,61 @@ async function main() {
       return "批准后轮询到回复、pending 提示消失；截图 evidence/p1-guest.png";
     });
 
-    await runStep("P1-3b 刷新访客页（已知缺陷）", async () => {
+    await runStep("P1-3b 刷新访客首页（不得有 pageerror）", async () => {
+      pageErrors.length = 0;
       await page.goto(`${base}/g/${invite.code}`);
-      await page.waitForFunction(
-        () => document.querySelector('[data-testid="guest-home"]') !== null || document.body.innerText.includes("面板加载失败"),
-        undefined,
-        { timeout: 8_000 },
-      );
-      if (await page.locator(sel("home")).count() === 0) {
-        const bodyText = await page.locator("body").innerText().catch(() => "");
-        const err = new Error(`刷新 /g/:code 后没有回到访客首页：body=${short(bodyText)}；控制台=${short(pageLogs.slice(-4))}`);
-        err.knownIssue = true;
-        err.selector = sel("home");
-        throw err;
-      }
-      return "刷新后回到 guest-home";
-    }, true);
+      await page.locator(sel("home")).waitFor({ state: "visible" });
+      await page.waitForFunction(() => document.body.innerText.includes("还没有对话") === false && document.querySelector('[data-testid="guest-sessions"]') !== null, undefined, { timeout: 8_000 }).catch(() => {});
+      const bodyText = await page.locator("body").innerText();
+      if (bodyText.includes("面板加载失败")) throw new Error(`刷新后显示「面板加载失败」：${short(bodyText)}`);
+      if (pageErrors.length > 0) throw new Error(`刷新后出现 pageerror：${short(pageErrors)}`);
+      await page.screenshot({ path: shot("p1-refresh.png"), fullPage: true });
+      return "会话已存在时刷新 /g/:code → guest-home 正常、无 pageerror；截图 evidence/p1-refresh.png";
+    });
 
-    await runStep("P1-4 owner opens the conversation", async () => {
-      await page.goto(`${base}/`);
-      const row = page.locator(`[data-testid="${sessionId}"]`);
-      await row.waitFor({ state: "visible" });
-      await row.locator('[role="button"]').first().click();
-      const messageTexts = page.locator('[data-testid="message-text"]');
+    await runStep("P1-4 主人访客组 → 用户 → 会话 → 打开", async () => {
+      // 主人与访客是两台“设备”：用独立 context（不带 guest cookie），否则 /api/guest/sessions
+      // 会落到访客视角（有 cookie 就是“只看自己”），主人组字段（row.guest）不存在。
+      const ownerContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const ownerPage = await ownerContext.newPage();
+      ownerPage.setDefaultTimeout(20_000);
+      await ownerPage.goto(`${base}/`);
+      await ownerPage.locator('[data-testid="guest-owner-group"]').waitFor({ state: "visible" });
+      const header = ownerPage.locator('[data-testid="guest-owner-header"]');
+      try {
+        await header.waitFor({ state: "visible", timeout: 10_000 });
+      } catch (error) {
+        const groupText = await ownerPage.locator('[data-testid="guest-owner-group"]').innerText().catch(() => "（读不到）");
+        await ownerPage.screenshot({ path: shot("p1-owner-debug.png"), fullPage: true }).catch(() => {});
+        throw new Error(`访客组 header 不可见：groupText=${short(groupText)}`);
+      }
+      const headerText = await header.innerText();
+      const count = Number((headerText.match(/\d+/) ?? ["0"])[0]);
+      if (!headerText.includes("访客")) throw new Error(`左栏没有「访客」组：${short(headerText)}`);
+      if (count < 1) throw new Error(`「访客」组计数为 0：${short(headerText)}`);
+      const user = ownerPage.locator('[data-testid="guest-owner-user"]').first();
+      await user.waitFor({ state: "visible" });
+      await user.click();
+      const session = ownerPage.locator('[data-testid="guest-owner-session"]').first();
+      await session.waitFor({ state: "visible" });
+      await ownerPage.screenshot({ path: shot("p1-owner-group.png"), fullPage: true });
+      await session.click();
+      const messageTexts = ownerPage.locator('[data-testid="message-text"]');
       await messageTexts.first().waitFor({ state: "visible" });
       await waitFor("主人侧看到两条消息", async () => (await messageTexts.count()) >= 2, 10_000);
       const texts = await messageTexts.allInnerTexts();
       if (!texts.some((text) => text.includes(GUEST_TEXT))) throw new Error(`主人侧看不到访客消息：${short(texts)}`);
       if (!texts.some((text) => text.includes(REPLY_TEXT))) throw new Error(`主人侧看不到完整回复：${short(texts)}`);
-      await page.screenshot({ path: shot("p1-owner.png"), fullPage: true });
-      return "主人侧打开访客会话，看到完整对话；截图 evidence/p1-owner.png";
+      await ownerPage.screenshot({ path: shot("p1-owner.png"), fullPage: true });
+      return `访客(${count}) → 用户 → 会话 → 打开，看到完整对话；截图 evidence/p1-owner-group.png + p1-owner.png`;
     });
 
     await runStep("P1-5 screenshots", async () => {
-      for (const name of ["p1-guest.png", "p1-owner.png"]) {
+      for (const name of ["p1-guest.png", "p1-refresh.png", "p1-owner-group.png", "p1-owner.png"]) {
         const file = shot(name);
         if (!existsSync(file) || statSync(file).size < 10_000) throw new Error(`截图缺失或过小：${file}`);
       }
-      return "evidence/p1-guest.png + evidence/p1-owner.png";
+      return "evidence/p1-guest.png + p1-refresh.png + p1-owner-group.png + p1-owner.png";
     });
   } catch (error) {
     exitCode = error instanceof StepFailure ? 1 : 2;
@@ -412,10 +430,10 @@ async function main() {
       finishedAt: new Date().toISOString(),
       durationMs: Math.round(performance.now() - startedMs),
       break: BREAK === undefined ? undefined : { key: BREAK, broke: true },
-      assumption: "主人侧专用「访客组」UI（M2d）未实现；P1-4 按契约 §3 用普通会话列表打开访客会话（访客会话是普通 session）。",
+      assumption: "主人侧「访客组」UI 由 M2d 提供；P1-4 走左栏「访客 (n)」→ 用户 → 会话 → 打开（不再用普通会话列表代替）。",
       knownIssues: steps.filter((step) => step.status === "known-issue").map((step) => ({ step: step.name, failure: step.failure })),
       screenshots: steps.some((step) => step.name === "P1-5 screenshots" && step.status === "pass")
-        ? [join("evidence", "p1-guest.png"), join("evidence", "p1-owner.png")]
+        ? [join("evidence", "p1-guest.png"), join("evidence", "p1-refresh.png"), join("evidence", "p1-owner-group.png"), join("evidence", "p1-owner.png")]
         : [],
       summary,
       steps,
