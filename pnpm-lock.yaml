@@ -10,13 +10,13 @@ importers:
     dependencies:
       '@earendil-works/pi-agent-core':
         specifier: 1.6.0
-        version: 1.6.0(@smithy/signature-v4@5.7.5)(undici@8.12.3)(ws@8.21.0)
+        version: 1.6.0(@aws-sdk/credential-provider-node@3.972.98)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.3)(ws@8.21.0)
       '@earendil-works/pi-ai':
         specifier: 1.6.0
-        version: 1.6.0(@smithy/signature-v4@5.7.5)(undici@8.12.3)(ws@8.21.0)
+        version: 1.6.0(@aws-sdk/credential-provider-node@3.972.98)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.3)(ws@8.21.0)
       '@earendil-works/pi-coding-agent':
         specifier: 1.6.0
-        version: 1.6.0(@smithy/signature-v4@5.7.5)(ws@8.21.0)
+        version: 1.6.0(@aws-sdk/credential-provider-node@3.972.98)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.21.0)
       '@hono/node-server':
         specifier: ^1.19.1
         version: 1.19.17(hono@4.13.13)
@@ -42,6 +42,9 @@ importers:
       '@types/ws':
         specifier: 8.18.1
         version: 8.18.1
+      agent-browser:
+        specifier: 0.45.0
+        version: 0.45.0
       axe-core:
         specifier: ^4.14.0
         version: 4.14.0
@@ -114,6 +117,45 @@ importers:
         version: 7.3.7(@types/node@24.19.2)(jiti@2.7.0)(lightningcss@1.32.0)(tsx@4.23.15)(yaml@2.9.1)
 
 packages:
+
+  '@agent-browser/cli-darwin-arm64@0.45.0':
+    resolution: {integrity: sha512-5oXJso0waXDJ4JhRlf0HMFWPfzCVGCDsAmQKrN05cDluqCCUj55ImWK0XEtiFkjwdJDpHJIJV3f6OOJD+K85Bg==}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@agent-browser/cli-darwin-x64@0.45.0':
+    resolution: {integrity: sha512-ILY9co+hxsupMFvKsh+qi3+5I2QiDM44eEgf/3S8scKpP4rVX/vXEk6gScJQ9fw4qQyg37A58JLqbVSZbKUsbw==}
+    cpu: [x64]
+    os: [darwin]
+
+  '@agent-browser/cli-linux-arm64-gnu@0.45.0':
+    resolution: {integrity: sha512-CpYFt3QaKtnKoytgXHt/pdQjN5ZSC179YrXXhLATEGxNhyJgfuSyHGPrAtfSJ1EKDEWwhcf7Lm1yn7UKBiT8XQ==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+
+  '@agent-browser/cli-linux-arm64-musl@0.45.0':
+    resolution: {integrity: sha512-LN9wXyxic18Lotfdm0K3KN/Q5dHkYJgXL+ppx4PyGMe2p0mGdOmvQsrNLF+e2iyk9+KLWWN8Y7DnJ9kejrGs3w==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [musl]
+
+  '@agent-browser/cli-linux-x64-gnu@0.45.0':
+    resolution: {integrity: sha512-3Ep+BDxFHLEqPElw/68w1OWJNs+/ucQ9RvJ47O2weqsXCLvjiDF2pmVhteXcMgbH0hUI3QK6+LG3/2ZIuC2jBQ==}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+
+  '@agent-browser/cli-linux-x64-musl@0.45.0':
+    resolution: {integrity: sha512-Tv3kZpTPFUZ7HFJj4yv5RX7ZkYaopnV9ARanKqpNI2H+hyHpV1Nb9icVLyshZdUCMRyU5rem6+YD5ZIXjv2HOg==}
+    cpu: [x64]
+    os: [linux]
+    libc: [musl]
+
+  '@agent-browser/cli-win32-x64-msvc@0.45.0':
+    resolution: {integrity: sha512-rxOyErhSwNpEh9o+fJke8NCGrVRJ0j3BtdsX7HV5qpHq2OE0UDPgkIZFPaz+bzjRLCmqTNXLh20NAFqWDYXoRQ==}
+    cpu: [x64, arm64]
+    os: [win32]
 
   '@anthropic-ai/sdk@0.129.0':
     resolution: {integrity: sha512-MH7LB20kNpGLUpPTe2OG5XvL/KhX8HUO9XyBaFjgFk6TLS4Xjt0VPIuMKywe7POKKPslX+QxSlVok9e+8kG5Nw==}
@@ -1252,6 +1294,11 @@ packages:
     resolution: {integrity: sha512-TQf59BsZnytt8GdJKLPfUZ54g/iaUL2OWDSFCCvMOhsHduDQxO8xC4PNeyIkVcA5KwL2phPSv0douC0fgWzmnA==}
     engines: {node: '>= 20'}
 
+  agent-browser@0.45.0:
+    resolution: {integrity: sha512-lzdtbRwTthLy/2FyxYBWpiI7rg6CGojoVjym1UP59hWwdTYDGSO13XwzQiEvYaInvDstHmNC5UBW7rXp6vMXMA==}
+    engines: {node: '>=22.0.0'}
+    hasBin: true
+
   ansi-regex@5.0.1:
     resolution: {integrity: sha512-quJQXlTSUGL2LH9SUXo8VwsY4soanhgo6LNSm84E1LBcE8s3O0wpdiRzyR9z/ZZJMlMWv37qOOb9pdJlMUEKFQ==}
     engines: {node: '>=8'}
@@ -2192,6 +2239,27 @@ packages:
 
 snapshots:
 
+  '@agent-browser/cli-darwin-arm64@0.45.0':
+    optional: true
+
+  '@agent-browser/cli-darwin-x64@0.45.0':
+    optional: true
+
+  '@agent-browser/cli-linux-arm64-gnu@0.45.0':
+    optional: true
+
+  '@agent-browser/cli-linux-arm64-musl@0.45.0':
+    optional: true
+
+  '@agent-browser/cli-linux-x64-gnu@0.45.0':
+    optional: true
+
+  '@agent-browser/cli-linux-x64-musl@0.45.0':
+    optional: true
+
+  '@agent-browser/cli-win32-x64-msvc@0.45.0':
+    optional: true
+
   '@anthropic-ai/sdk@0.129.0':
     dependencies:
       json-schema-to-ts: 3.1.1
@@ -2493,9 +2561,9 @@ snapshots:
       '@babel/helper-string-parser': 7.29.7
       '@babel/helper-validator-identifier': 7.29.7
 
-  '@earendil-works/pi-agent-core@1.6.0(@smithy/signature-v4@5.7.5)(undici@8.12.3)(ws@8.21.0)':
+  '@earendil-works/pi-agent-core@1.6.0(@aws-sdk/credential-provider-node@3.972.98)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.3)(ws@8.21.0)':
     dependencies:
-      '@earendil-works/pi-ai': 1.6.0(@smithy/signature-v4@5.7.5)(undici@8.12.3)(ws@8.21.0)
+      '@earendil-works/pi-ai': 1.6.0(@aws-sdk/credential-provider-node@3.972.98)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.3)(ws@8.21.0)
       '@earendil-works/pi-schema': 1.6.0
     transitivePeerDependencies:
       - '@aws-sdk/credential-provider-node'
@@ -2511,9 +2579,9 @@ snapshots:
       - ws
       - zod
 
-  '@earendil-works/pi-agent-core@1.6.0(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.21.0)':
+  '@earendil-works/pi-agent-core@1.6.0(@aws-sdk/credential-provider-node@3.972.98)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.0)':
     dependencies:
-      '@earendil-works/pi-ai': 1.6.0(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.21.0)
+      '@earendil-works/pi-ai': 1.6.0(@aws-sdk/credential-provider-node@3.972.98)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.0)
       '@earendil-works/pi-schema': 1.6.0
     transitivePeerDependencies:
       - '@aws-sdk/credential-provider-node'
@@ -2529,7 +2597,7 @@ snapshots:
       - ws
       - zod
 
-  '@earendil-works/pi-ai@1.6.0(@smithy/signature-v4@5.7.5)(undici@8.12.3)(ws@8.21.0)':
+  '@earendil-works/pi-ai@1.6.0(@aws-sdk/credential-provider-node@3.972.98)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.3)(ws@8.21.0)':
     dependencies:
       '@anthropic-ai/sdk': 0.129.0
       '@aws-sdk/client-bedrock-runtime': 3.1127.0
@@ -2539,7 +2607,7 @@ snapshots:
       '@smithy/node-http-handler': 4.12.1
       http-proxy-agent: 9.1.0
       https-proxy-agent: 9.1.0
-      openai: 7.59.0(@smithy/signature-v4@5.7.5)(undici@8.12.3)(ws@8.21.0)
+      openai: 7.59.0(@aws-sdk/credential-provider-node@3.972.98)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.3)(ws@8.21.0)
       partial-json: 0.1.7
     transitivePeerDependencies:
       - '@aws-sdk/credential-provider-node'
@@ -2555,7 +2623,7 @@ snapshots:
       - ws
       - zod
 
-  '@earendil-works/pi-ai@1.6.0(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.21.0)':
+  '@earendil-works/pi-ai@1.6.0(@aws-sdk/credential-provider-node@3.972.98)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.0)':
     dependencies:
       '@anthropic-ai/sdk': 0.129.0
       '@aws-sdk/client-bedrock-runtime': 3.1127.0
@@ -2565,7 +2633,7 @@ snapshots:
       '@smithy/node-http-handler': 4.12.1
       http-proxy-agent: 9.1.0
       https-proxy-agent: 9.1.0
-      openai: 7.59.0(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.21.0)
+      openai: 7.59.0(@aws-sdk/credential-provider-node@3.972.98)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.0)
       partial-json: 0.1.7
     transitivePeerDependencies:
       - '@aws-sdk/credential-provider-node'
@@ -2585,10 +2653,10 @@ snapshots:
     dependencies:
       quickjs-wasi: 3.6.2
 
-  '@earendil-works/pi-coding-agent@1.6.0(@smithy/signature-v4@5.7.5)(ws@8.21.0)':
+  '@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.98)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.21.0)':
     dependencies:
-      '@earendil-works/pi-agent-core': 1.6.0(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.21.0)
-      '@earendil-works/pi-ai': 1.6.0(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.21.0)
+      '@earendil-works/pi-agent-core': 1.6.0(@aws-sdk/credential-provider-node@3.972.98)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.0)
+      '@earendil-works/pi-ai': 1.6.0(@aws-sdk/credential-provider-node@3.972.98)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.0)
       '@earendil-works/pi-codemode': 1.6.0
       '@earendil-works/pi-mcp': 1.6.0
       '@earendil-works/pi-tui': 1.6.0
@@ -3250,6 +3318,16 @@ snapshots:
 
   agent-base@9.0.0: {}
 
+  agent-browser@0.45.0:
+    optionalDependencies:
+      '@agent-browser/cli-darwin-arm64': 0.45.0
+      '@agent-browser/cli-darwin-x64': 0.45.0
+      '@agent-browser/cli-linux-arm64-gnu': 0.45.0
+      '@agent-browser/cli-linux-arm64-musl': 0.45.0
+      '@agent-browser/cli-linux-x64-gnu': 0.45.0
+      '@agent-browser/cli-linux-x64-musl': 0.45.0
+      '@agent-browser/cli-win32-x64-msvc': 0.45.0
+
   ansi-regex@5.0.1: {}
 
   ansi-styles@4.3.0:
@@ -3772,15 +3850,19 @@ snapshots:
       platform: 1.3.6
       protobufjs: 7.6.6
 
-  openai@7.59.0(@smithy/signature-v4@5.7.5)(undici@8.12.3)(ws@8.21.0):
+  openai@7.59.0(@aws-sdk/credential-provider-node@3.972.98)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.3)(ws@8.21.0):
     optionalDependencies:
+      '@aws-sdk/credential-provider-node': 3.972.98
       '@smithy/signature-v4': 5.7.5
+      google-auth-library: 10.9.1
       undici: 8.12.3
       ws: 8.21.0
 
-  openai@7.59.0(@smithy/signature-v4@5.7.5)(undici@8.12.4)(ws@8.21.0):
+  openai@7.59.0(@aws-sdk/credential-provider-node@3.972.98)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.21.0):
     optionalDependencies:
+      '@aws-sdk/credential-provider-node': 3.972.98
       '@smithy/signature-v4': 5.7.5
+      google-auth-library: 10.9.1
       undici: 8.12.4
       ws: 8.21.0
 

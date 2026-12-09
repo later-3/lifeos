@@ -1,0 +1,221 @@
+// 访客用户（契约 §2）：注册（与邀请码名额同一事务）、登录匹配、状态、邮箱。
+//
+// 事实：
+// - 唯一性是**码内**的：`(invite_id, username_norm)` 与 `(invite_id, email_norm)`（契约 §6 的 UNIQUE）；
+//   不同邀请码下可以有同名用户 —— 它们是两个主人各自的开户，不互相影响；
+// - 归一化 = `trim()` → NFC → 小写；显示用原值（用户输入的写法），匹配用归一化值；
+// - `status`：`active | pending | disabled`。**禁用即时生效**不靠删 token，而靠每次鉴权都重读用户状态
+//   （`tokens.verifyToken`）——所以禁用与恢复都立刻生效，且可逆；
+// - 注册必须在**同一事务**里做三件事：复查邀请码可用 → 查重 → 建用户 + `uses++`。
+//   分开做就会出现"两个注册同时通过复查、把只允许 1 人的码用成 2 人"。
+import { randomUUID } from "node:crypto";
+import { guestError, type GuestError } from "./errors.ts";
+import { nowIso, openGuestDb, text, tx } from "./db.ts";
+import { consumeInviteUse, inviteFromRow, inviteProblem, type Invite } from "./invites.ts";
+
+export type GuestUserStatus = "active" | "pending" | "disabled";
+
+export type GuestUser = {
+  id: string;
+  inviteId: string;
+  username: string;
+  email: string;
+  status: GuestUserStatus;
+  createdAt: string;
+  lastSeenAt?: string;
+  disabledAt?: string;
+};
+
+const MAX_USERNAME = 32;
+const MAX_EMAIL = 254;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const CONTROL_RE = /[\u0000-\u001f\u007f]/;
+
+/** 匹配用的用户名（唯一索引建在这一列上）。 */
+export const normalizeUsername = (value: string): string => value.trim().normalize("NFC").toLowerCase();
+/** 匹配用的邮箱（唯一索引建在这一列上）。 */
+export const normalizeEmail = (value: string): string => value.trim().normalize("NFC").toLowerCase();
+
+/** 用户名规则：1..32、无控制字符。允许中文（不做 ASCII 限制——产品面向中文用户）。 */
+export function usernameProblem(value: string): string | undefined {
+  const name = value.trim();
+  if (name === "") return "用户名不能为空";
+  if (name.length > MAX_USERNAME) return `用户名最多 ${MAX_USERNAME} 个字符`;
+  if (CONTROL_RE.test(name)) return "用户名不能包含控制字符";
+  return undefined;
+}
+
+/** 邮箱规则（契约 §2：**只做格式校验**，不发验证邮件）。 */
+export function emailProblem(value: string): string | undefined {
+  const email = value.trim();
+  if (email === "") return "邮箱不能为空";
+  if (email.length > MAX_EMAIL) return `邮箱最多 ${MAX_EMAIL} 个字符`;
+  if (!EMAIL_RE.test(email)) return "邮箱格式不正确";
+  return undefined;
+}
+
+function statusOf(value: string | undefined): GuestUserStatus {
+  return value === "pending" || value === "disabled" ? value : "active";
+}
+
+function toUser(row: Record<string, unknown>): GuestUser | undefined {
+  const id = text(row, "id");
+  const inviteId = text(row, "invite_id");
+  const username = text(row, "username");
+  const email = text(row, "email");
+  const createdAt = text(row, "created_at");
+  if (id === undefined || inviteId === undefined || username === undefined || email === undefined || createdAt === undefined) return undefined;
+  const lastSeenAt = text(row, "last_seen_at");
+  const disabledAt = text(row, "disabled_at");
+  return {
+    id,
+    inviteId,
+    username,
+    email,
+    status: statusOf(text(row, "status")),
+    createdAt,
+    ...(lastSeenAt !== undefined ? { lastSeenAt } : {}),
+    ...(disabledAt !== undefined ? { disabledAt } : {}),
+  };
+}
+
+export function readUser(id: string): GuestUser | undefined {
+  const row = openGuestDb().prepare("SELECT * FROM guest_users WHERE id = ?").get(id);
+  return row === undefined ? undefined : toUser(row);
+}
+
+export function findUserByUsername(inviteId: string, username: string): GuestUser | undefined {
+  const row = openGuestDb()
+    .prepare("SELECT * FROM guest_users WHERE invite_id = ? AND username_norm = ?")
+    .get(inviteId, normalizeUsername(username));
+  return row === undefined ? undefined : toUser(row);
+}
+
+export function findUserByEmail(inviteId: string, email: string): GuestUser | undefined {
+  const row = openGuestDb()
+    .prepare("SELECT * FROM guest_users WHERE invite_id = ? AND email_norm = ?")
+    .get(inviteId, normalizeEmail(email));
+  return row === undefined ? undefined : toUser(row);
+}
+
+/** 换设备登录：用户名与邮箱**都必须**与系统当前记录一致（契约 §2）。 */
+export function findUserByLogin(inviteId: string, username: string, email: string): GuestUser | undefined {
+  const row = openGuestDb()
+    .prepare("SELECT * FROM guest_users WHERE invite_id = ? AND username_norm = ? AND email_norm = ?")
+    .get(inviteId, normalizeUsername(username), normalizeEmail(email));
+  return row === undefined ? undefined : toUser(row);
+}
+
+export function listUsersOfInvite(inviteId: string): GuestUser[] {
+  const rows = openGuestDb()
+    .prepare("SELECT * FROM guest_users WHERE invite_id = ? ORDER BY created_at")
+    .all(inviteId);
+  return rows.flatMap((row) => {
+    const user = toUser(row);
+    return user === undefined ? [] : [user];
+  });
+}
+
+export type RegisterInput = { username: string; email: string };
+
+/**
+ * 注册。调用方传入**已按 code 查到**的邀请码；本函数在事务里复查它的可用性
+ * （名额可能刚好被别人用掉、码可能刚被撤销/过期），因此调用点不必自己再判一次。
+ */
+export function registerGuestUser(invite: Invite, input: RegisterInput): { user: GuestUser; invite: Invite } | GuestError {
+  const usernameIssue = usernameProblem(input.username);
+  if (usernameIssue !== undefined) return guestError("invalid_request", usernameIssue, 400);
+  const emailIssue = emailProblem(input.email);
+  if (emailIssue !== undefined) return guestError("invalid_request", emailIssue, 400);
+
+  const db = openGuestDb();
+  try {
+    return tx(db, () => {
+      // 事务内重读邀请码：外界可能在"查码"与"建用户"之间撤销/轮换/用掉最后一个名额。
+      const row = db.prepare("SELECT * FROM guest_invites WHERE id = ?").get(invite.id);
+      const fresh = row === undefined ? undefined : inviteFromRow(row);
+      if (fresh === undefined) return guestError("invite_invalid", "邀请码已失效", 401);
+      const problem = inviteProblem(fresh);
+      if (problem !== undefined) return inviteInvalid(problem);
+
+      const taken = db.prepare("SELECT username_norm, email_norm FROM guest_users WHERE invite_id = ? AND (username_norm = ? OR email_norm = ?)")
+        .get(fresh.id, normalizeUsername(input.username), normalizeEmail(input.email));
+      if (taken !== undefined) {
+        const sameName = text(taken, "username_norm") === normalizeUsername(input.username);
+        return guestError("user_exists", sameName ? "用户名已被使用" : "邮箱已被使用", 409);
+      }
+
+      const user: GuestUser = {
+        id: `gu-${randomUUID()}`,
+        inviteId: fresh.id,
+        username: input.username.trim(),
+        email: input.email.trim(),
+        status: fresh.requireApproval ? "pending" : "active",
+        createdAt: nowIso(),
+        lastSeenAt: nowIso(),
+      };
+      try {
+        db.prepare(
+          `INSERT INTO guest_users(id, invite_id, username, username_norm, email, email_norm, status, created_at, last_seen_at, disabled_at)
+           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        ).run(
+          user.id, user.inviteId, user.username, normalizeUsername(user.username), user.email,
+          normalizeEmail(user.email), user.status, user.createdAt, user.lastSeenAt ?? null,
+        );
+      } catch (error) {
+        // 并发兜底：两个请求同时过了上面的查重，库上的 UNIQUE 会挡住第二个（backend 2.3 的"稳定键唯一"）。
+        if (error instanceof Error && /UNIQUE constraint failed/i.test(error.message)) {
+          return guestError("user_exists", "用户名或邮箱已被使用", 409);
+        }
+        throw error;
+      }
+      consumeInviteUse(fresh.id);
+      return { user, invite: { ...fresh, uses: fresh.uses + 1 } };
+    });
+  } catch (error) {
+    // 事务失败必须可见（backend 2.9）：不吞，交给路由层记日志并回 500。
+    throw error;
+  }
+}
+
+/** 改邮箱（契约 §2：格式校验 + 码内唯一；改完登录用新邮箱匹配）。 */
+export function updateUserEmail(userId: string, email: string): GuestUser | GuestError {
+  const issue = emailProblem(email);
+  if (issue !== undefined) return guestError("invalid_request", issue, 400);
+  const user = readUser(userId);
+  if (user === undefined) return guestError("user_not_found", "找不到这个访客用户", 404);
+  const clash = findUserByEmail(user.inviteId, email);
+  if (clash !== undefined && clash.id !== user.id) return guestError("user_exists", "邮箱已被使用", 409);
+  const next: GuestUser = { ...user, email: email.trim() };
+  openGuestDb().prepare("UPDATE guest_users SET email = ?, email_norm = ? WHERE id = ?")
+    .run(next.email, normalizeEmail(next.email), userId);
+  return next;
+}
+
+/** 禁用 / 恢复（`disabled` 立即让 token 失效：鉴权每次重读状态）。 */
+export function setUserStatus(userId: string, status: "active" | "disabled"): GuestUser | GuestError {
+  const user = readUser(userId);
+  if (user === undefined) return guestError("user_not_found", "找不到这个访客用户", 404);
+  const disabledAt = status === "disabled" ? (user.disabledAt ?? nowIso()) : null;
+  openGuestDb().prepare("UPDATE guest_users SET status = ?, disabled_at = ? WHERE id = ?").run(status, disabledAt, userId);
+  return { ...user, status, ...(disabledAt !== null ? { disabledAt } : {}) };
+}
+
+/** 主人批准 pending 用户（契约 §1 requireApproval 的出口）。 */
+export function approveUser(userId: string): GuestUser | GuestError {
+  const user = readUser(userId);
+  if (user === undefined) return guestError("user_not_found", "找不到这个访客用户", 404);
+  if (user.status === "pending") openGuestDb().prepare("UPDATE guest_users SET status = 'active' WHERE id = ?").run(userId);
+  return { ...user, status: user.status === "pending" ? "active" : user.status };
+}
+
+/** 最后活跃（主人列表显示；失败不改事实，所以吞掉异常并记日志由调用方负责——这里只做更新）。 */
+export function touchUser(userId: string, at: string = nowIso()): void {
+  openGuestDb().prepare("UPDATE guest_users SET last_seen_at = ? WHERE id = ?").run(at, userId);
+}
+
+/** 邀请码不可用的统一响应（三种原因给同一个 code：不让探测者区分"撤销"还是"过期"之外的信息）。 */
+export function inviteInvalid(problem: "revoked" | "expired" | "exhausted"): GuestError {
+  const message = problem === "revoked" ? "邀请码已撤销" : problem === "expired" ? "邀请码已过期" : "邀请码可用次数已用完";
+  return guestError("invite_invalid", message, 401);
+}

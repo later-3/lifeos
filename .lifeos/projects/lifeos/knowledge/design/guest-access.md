@@ -1,0 +1,156 @@
+# 访客入口（`/g/<code>`）与设置 · 对外/访客
+
+> 角色：页面文档　状态：现行（2026-12-09 · 场景一 M1）
+> 上游：`15-scenario1-contract.md`（契约，冻结）· `17-frontend-M1-taskbook.md`（本次范围）
+> 代码：`frontend/src/views/guest-portal.tsx`（访客页）、`views/guest-admin.tsx`（设置分区）、
+> `api/guest.ts`（唯一调用面）、`api/guest-mock.ts`（后端未就绪时的本地实现）
+
+## 背景与意图
+
+主人想把某个 Agent 开放给**一个人**（不是公开互联网）：给他一个链接，他注册后能只读对话。
+这里有两张脸：
+
+- **主人的脸**（设置 → 对外/访客）：管"谁能进来"（邀请码）与"谁已经进来了"（用户）；
+- **访客的脸**（`/g/<code>`）：只有注册/登录、可访问范围、自己的对话、自己的资料。
+
+**M1 只做身份与入口**；会话与聊天是 M2、审批是 M3（契约 §10）。
+
+## 用户任务与主操作
+
+| 角色 | 第一件事 | 主操作（每屏最多一个） |
+|---|---|---|
+| 主人 | 知道哪些 Agent 已开放，建一个邀请码 | 创建邀请码（卡片头） |
+| 主人 | 把链接发给对方 | 复制链接（行内） |
+| 主人 | 换设备时让对方进来 | 生成登录码（用户行） |
+| 主人 | 有人不该再进来 | 停用用户（行内，二次确认在撤销上） |
+| 访客 | 第一次进来 | 注册（表单提交） |
+| 访客 | 换设备 | 登录（用户名 + 邮箱 + 一次性登录码） |
+| 访客 | 看自己能干什么 | 可访问范围（只读显示） |
+
+**立即生效 vs 保存**：主人的每个动作都立即生效（开关/轮换/撤销/停用/生成码），没有"保存"按钮；
+访客只有一个保存点（资料里的邮箱）。
+
+## 数据与关系
+
+```
+邀请码 1:N 访客用户        （契约 §1/§6：guest_users.invite_id）
+邀请码 1:N 范围 allowed    （{agentId, projectId, featureId?, taskId?}）
+访客用户 1:N 会话          （M2；guest_sessions）
+```
+
+- **1:N 的表达**：邀请码卡片里直接列它的用户数；用户行显示来自哪个码（备注优先，其次码）。
+- **范围**是"访客能看到的 Agent × 项目 × 任务"的白名单；无 task = 该 Agent 在该项目的默认任务。
+- 前端**不复制**后端的事实：用户数与会话数来自列表接口的聚合字段；没有就显示 `0`/`—`，不猜。
+
+## 交互与状态
+
+### 设置 → 对外/访客
+
+| 区域 | 空态 | 加载 | 错误 | 保存中 |
+|---|---|---|---|---|
+| Agent 对外开关 | 「还没有 Agent」 | 骨架（整卡） | 顶部错误条 + 重试；开关回滚 | 开关禁用 |
+| 邀请码 | 「还没有邀请码」+ 创建入口 | 同上 | 同上 | 按钮「保存中…」+ 禁用 |
+| 访客用户 | 「还没有访客注册」 | 同上 | 同上 | 行按钮禁用 |
+
+- **撤销**是行内二次确认（按钮变「确认撤销 / 取消」），不用 `window.confirm`（规范 §5）。
+- **轮换**立即生效，toast 说明"旧链接立即失效"。
+- **登录码**只显示一次：面板写"只显示这一次 · 10 分钟后过期"，并给出对方要打开的链接。
+- **范围编辑**：每行 `Agent → 项目 → 任务`；只有一个已开放 Agent 时自动选上（其余情况不替用户选）。
+
+### `/g/<code>`
+
+| 状态 | 界面 | 出口 |
+|---|---|---|
+| 加载 | 「正在确认邀请码…」 | — |
+| 无效/过期/撤销 | 「这个链接不可用」 | 重新检查 |
+| 未注册 | 注册 tab：用户名 + 邮箱 | 提交 |
+| 已注册 | 登录 tab：用户名 + 邮箱 + 6 位登录码 | 提交 / 回注册 |
+| 等批准（pending） | 「等待主人批准」 | 重新检查 / 换个账号 |
+| 已停用 | 「账号已停用」 | 联系邀请人 |
+| 首页 | 可访问范围 + 对话空态 + 资料 + 登出 | 资料 / 登出 |
+
+- **错误文案**（契约 §8 → 中文）：每条都说"发生了什么 + 怎么恢复"；
+  `user_exists` 带「去登录」，`rate_limited` 带「重试」。
+- **访客看不到**：主人侧栏、设置、其他项目、其他用户、邀请码明文列表。
+- **M1 没有输入框**：空态写清"下一阶段开放"，不放点了没反应的发送钮。
+
+## 布局与参考
+
+- 设置区沿用既有 `settings` 模式（左导航 + 单列卡片，`--container-settings` 760）。
+  访客是"多实体管理"（码与用户），所以按卡片分组、不用弹模态。
+- 访客页是**独立单列**（`max-w-bubble` 表单 / `max-w-settings` 首页），刻意不套主人应用骨架——
+  参考 LobeChat `spa-share`：访问者与主人不该共享布局。
+- 参考与取舍见 `knowledge/references/baseline.md`「邀请码与访客入口」一节（五问在任务 `02-design.md`）。
+
+## 移动端差异
+
+- 单列、表单卡居中；可点元素 ≥44（390/360 实测无横向溢出）。
+- 设置区手机上导航变横向条，内容列全宽（既有实现，本页只加一张卡片）。
+
+## M2c：会话列表与聊天（2026-12-09，mock 驱动）
+
+访客登录后有两条路：**在"对话"卡里看自己的会话**，或**新建一个**进聊天页。
+
+### 数据与调用面（`frontend/src/api/guest.ts` 的 `guestAuth`）
+
+| 方法 | 端点 | 形状 |
+|---|---|---|
+| `sessions()` | `GET /api/guest/sessions` | `{items:[{sessionId, title?, agentId?, projectId?, updatedAt?}]}` |
+| `createSession(scope)` | `POST /api/guest/sessions` | 会话行；scope 越界 → 403 `scope_forbidden` |
+| `messages(id)` | `GET /api/guest/sessions/:id/messages` | `{items:[{id, role:"user"\|"assistant", text, at, state?: "failed"}]}`（**只含自己的 user + 已批准的回复 + 失败行**） |
+| `sendMessage(id,text)` | `POST /api/guest/sessions/:id/messages` | `202 {messageId, state:"pending"\|"approved"\|"failed"}` |
+
+- **label**：`scopeLabelOf()` 优先用后端 `label`，否则 `agentName · projectName`（有任务再加 ` · 任务`），缺名字才回退 id。
+- **会话标题是对象**：`title` 与普通 session row 同形（`{raw, display}`，`src/session-rows.ts:35` 的 `RowTitle`）；
+  渲染统一走 `sessionTitleText()`（`display → raw → 兜底`）。把它当字符串会 React #31——刷新已有会话时整页崩（2026-12-09 P1 抓到，M2c 的 mock 当初给的是字符串）。
+- **消息渲染**复用 `views/Message.tsx` 的 `MessageView`（markdown/复制/主题与主人侧同一套），不写第二套气泡。
+
+### pending 的可见性
+
+契约 §4：pending 回复**不下发**。所以界面只在"刚发出的那条"上显示「等待主人处理」（本地状态），
+pending 期间每 3 秒静默拉一次 `messages`；出现 approved 的 assistant 后提示撤掉。
+刷新或切会话后提示消失——服务端事实就是"还没有已批准的回复"（不伪造）。
+
+### mock 的演示语义（`api/guest-mock.ts`）
+
+- 会话与消息落在 localStorage；`GET messages` 只下发 user + `state:"approved"` 的回复；
+- `POST` 后 assistant 回复是 `pending`，`approveAt = +6s`，下一次 `GET` 时到点翻成 approved
+  （**演示用自动批准**；真实实现是主人在 M3 的审批界面点批准）；
+- 邀请码 `autoReply=true` → 直接 approved；种子含 1 条已批准会话（小明）。
+- **失败行**：assistant 行带 `state:"failed"`、`text:"处理失败，请稍后再试"`；界面显示失败提示（danger 语义色），
+  并**撤掉「等待主人处理」、停止轮询**（失败不是"还在等"）。mock 的演示触发：发送文本里带「失败」二字。
+
+### 明确不做
+
+主人侧访客组/审批 UI、审批/改稿/拒绝（M3）、真 API 联调（M2e/M2d）、e2e；
+M1 的注册/登录/设置不动。
+
+## M2d：主人侧的「访客」组（2026-12-09）
+
+主人打开自己的主界面时，左栏项目列表之后多一个 **访客** 组（`views/guest-owner-group.tsx`）：
+
+```
+访客 (3)            ← 组头：会话总数，可折叠
+  小明  2 条 · 最近 10 分钟前     ← 用户行（可折叠）
+    今天
+      怎么开始看这个项目 · Life OS Agent · workspace · 10 分钟前   ← 会话行，点开 = 普通 session
+    昨天
+      …
+  老张  1 条 · 最近 5 小时前
+```
+
+- **数据**：`guestOwner.sessions()` → `GET /api/guest/sessions`（**owner API**，本地主人、无 guest cookie，可选 `?user/?invite/?agent`）。
+  它与访客侧的 `guestAuth` 是两个调用面：前者回答"所有人"，后者按 cookie 过滤到"我自己"并会触发 mock 探测。
+- **排序**：用户按最近活跃倒序；用户内会话按时间倒序，按天分桶（今天 / 昨天 / 日期）。
+- **点开**：走 App 的 `openSession`（现有普通 session 视图，含工具），不新造消息渲染。
+- **不显示邀请码明文**：行里只有 `username` 与会话信息；码的管理在设置·访客（M1）。
+- **不做**（M3/M4）：回复框、审批、改稿/拒绝、未读/read。
+
+## 验收
+
+- 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）。
+- 证据：Task `0002` 的 `evidence/shots/`（注册、登录、首页、无效码、设置·邀请码、设置·用户、手机）。
+
+## 明确不做（v1）
+
+可见性/共享、写权限、审批界面（M3）、会话与聊天（M2）、guest home、公网/TLS、匿名访客、密码/邮件验证。

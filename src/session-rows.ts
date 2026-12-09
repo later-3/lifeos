@@ -480,26 +480,41 @@ export async function scanProject(agentId: string, projectId: string): Promise<S
   for (const pending of pendingSessions(agentId)) {
     if (pending.projectId !== projectId || fileIds.has(pending.sessionId)) continue;
     if (pending.name === undefined || pending.name === "") continue;   // 草稿不进列表
-    // 计数取内存会话的真实角色分布（与落盘后同一口径）。
-    // 注意一个**真实但正确**的情形：模型不可用时，`prompt` 立刻失败，内存会话里没有消息条目，
-    // 而标题已经写进 sessionManager 的名字 —— 于是出现"有标题、counts 全 0"。
-    // 这不是缺失语义错误：当时的真实事实就是"还没有成功发出任何消息条目"。
-    // （2026-11-03 在开发实例实测到；落盘后 counts 会由文件扫描给出真实值。）
-    const pendingCounts = pending.counts;
-    scanned.push({
-      sessionId: pending.sessionId,
-      rawTitle: pending.name,
-      counts: pendingCounts !== undefined
-        ? { ...pendingCounts, total: pendingCounts.user + pendingCounts.assistant + pendingCounts.toolResult + pendingCounts.system }
-        : emptyCounts(),
-      createdAt: pending.at,
-      fileModifiedAt: pending.at,
-      // 未落盘会话没有可读的 entry（也不在磁盘上）：`userDays` 恒空 —— 不编它的日期。
-      userDays: [],
-      ...(pending.taskId !== undefined ? { activeTaskId: pending.taskId } : {}),
-    });
+    scanned.push(pendingScanOf(pending));
   }
   return scanned;
+}
+
+/**
+ * 未落盘会话 → 扫描结果（**唯一实现**：全项目扫描与"按 id 精确取"共用）。
+ *
+ * 为什么必须共用：Pi 延迟写文件直到**第一条用户消息**（`session-manager.d.ts:257-260`：
+ * setup entries 只留在内存）。于是"刚建、还没发消息"的会话只存在于内存里。
+ * 两条装载路径各写一份，就会出现"全项目列表里有它、按 id 取却没有"——
+ * 场景一 M2a 实测：访客建完会话，`GET /guest/sessions` 空、`GET /guest/sessions/:id` 404。
+ *
+ * `allowDraft`：全项目扫描时草稿不进列表（既有产品规则）；按 id 精确取时**放行**，
+ * 因为调用方已经点名要这一条（访客刚点"新建"就该能打开它）。
+ */
+function pendingScanOf(pending: ReturnType<typeof pendingSessions>[number]): ScannedSession {
+  // 计数取内存会话的真实角色分布（与落盘后同一口径）。
+  // 注意一个**真实但正确**的情形：模型不可用时，`prompt` 立刻失败，内存会话里没有消息条目，
+  // 而标题已经写进 sessionManager 的名字 —— 于是出现"有标题、counts 全 0"。
+  // 这不是缺失语义错误：当时的真实事实就是"还没有成功发出任何消息条目"。
+  // （2026-11-03 在开发实例实测到；落盘后 counts 会由文件扫描给出真实值。）
+  const counts = pending.counts;
+  return {
+    sessionId: pending.sessionId,
+    rawTitle: pending.name ?? "",
+    counts: counts !== undefined
+      ? { ...counts, total: counts.user + counts.assistant + counts.toolResult + counts.system }
+      : emptyCounts(),
+    createdAt: pending.at,
+    fileModifiedAt: pending.at,
+    // 未落盘会话没有可读的 entry（也不在磁盘上）：`userDays` 恒空 —— 不编它的日期。
+    userDays: [],
+    ...(pending.taskId !== undefined ? { activeTaskId: pending.taskId } : {}),
+  };
 }
 
 /**
@@ -516,6 +531,14 @@ async function scanSessionsByIds(agentId: string, ids: readonly string[]): Promi
     if (found === undefined) continue;
     const scanned = await scanSessionFile(found.path);
     if (scanned !== undefined) out.push(scanned);
+  }
+  // 还没落盘的会话（Pi 延迟到第一条用户消息才写文件）：点名要的那条**放行草稿**，
+  // 与全项目扫描共用 `pendingScanOf()`（同一份字段口径）。
+  const wanted = new Set(ids);
+  const found = new Set(out.map((item) => item.sessionId));
+  for (const pending of pendingSessions(agentId)) {
+    if (!wanted.has(pending.sessionId) || found.has(pending.sessionId)) continue;
+    out.push(pendingScanOf(pending));
   }
   return out;
 }

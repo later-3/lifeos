@@ -1,0 +1,161 @@
+// 访客域的 SQLite 存储（契约 §6）：`$LIFEOS_HOME/state/guest.db`，0600。
+//
+// 事实（本文件是唯一打开点）：
+// - 引擎是 **Node 内置 `node:sqlite`**（v24 可用），不是 better-sqlite3 —— 任务约束"不引入新依赖"。
+//   代价是启动时一条 `ExperimentalWarning`（stderr，不影响行为，已在 02-design §取舍 1 写明）。
+// - 库文件 0600、`state/` 0700，并按 backend 2.13 以 `wx` 补 `state/AGENTS.md`（运行目录要有说明文件）。
+// - 连接按**路径**缓存：测试每个用例换临时 `LIFEOS_HOME`，换路径时关旧连接再开新库，
+//   否则第二个用例会读到第一个用例的库（隔离失效，testing 2.1）。
+// - 事务：`node:sqlite` 没有 better-sqlite3 的 `.transaction()`，用 `BEGIN IMMEDIATE / COMMIT / ROLLBACK` 包一层。
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { resolveHome } from "../home.ts";
+import { log } from "../logging.ts";
+
+/** `state/` 的说明文件内容（已有则不覆盖：`wx`）。 */
+const STATE_NOTE = `# state/（运行数据）
+
+本目录存放程序写入的运行数据，**不进版本控制**、不是协作层。
+
+- \`guest.db\`：访客域（邀请码 / 访客用户 / token / 一次性登录码 / 审计），SQLite，0600。
+  由 \`src/guest/db.ts\` 创建与维护；token 与登录码只存 sha256。
+- 其他文件（如 \`session-views.json\`）各自在模块头注写明用途。
+
+什么时候读：排查访客登录/邀请码问题时，用 \`sqlite3 state/guest.db\` 只读取证。
+怎么用：**不要手工改**——写入方向不明的修改会让哈希对不上（token/登录码都只存 hash）。
+`;
+
+/** 契约 §6 的 DDL（原样保留字段名；只加 `IF NOT EXISTS`，保证重复打开幂等）。 */
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS guest_invites(
+  id TEXT PRIMARY KEY, code TEXT UNIQUE, note TEXT, allowed_json TEXT,
+  read_only INTEGER, auto_reply INTEGER, require_approval INTEGER,
+  expires_at TEXT, max_uses INTEGER, uses INTEGER DEFAULT 0,
+  rotated_at TEXT, revoked_at TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS guest_users(
+  id TEXT PRIMARY KEY, invite_id TEXT, username TEXT, username_norm TEXT,
+  email TEXT, email_norm TEXT, status TEXT, created_at TEXT,
+  last_seen_at TEXT, disabled_at TEXT,
+  UNIQUE(invite_id, username_norm), UNIQUE(invite_id, email_norm));
+CREATE TABLE IF NOT EXISTS guest_tokens(
+  id TEXT PRIMARY KEY, user_id TEXT, token_hash TEXT,
+  created_at TEXT, expires_at TEXT, revoked_at TEXT, last_seen_at TEXT);
+CREATE TABLE IF NOT EXISTS guest_login_codes(
+  id TEXT PRIMARY KEY, user_id TEXT, code_hash TEXT,
+  created_at TEXT, expires_at TEXT, used_at TEXT, attempts INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS guest_sessions(
+  session_id TEXT PRIMARY KEY, user_id TEXT, invite_id TEXT,
+  agent_id TEXT, project_id TEXT, feature_id TEXT, task_id TEXT,
+  created_at TEXT, last_active_at TEXT);
+CREATE TABLE IF NOT EXISTS guest_replies(
+  id TEXT PRIMARY KEY, session_id TEXT, entry_id TEXT, text TEXT,
+  state TEXT, created_at TEXT, approved_at TEXT, approved_by TEXT);
+CREATE TABLE IF NOT EXISTS guest_audit(
+  id TEXT PRIMARY KEY, user_id TEXT, invite_id TEXT, action TEXT,
+  agent_id TEXT, project_id TEXT, session_id TEXT, created_at TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS guest_tokens_hash ON guest_tokens(token_hash);
+CREATE INDEX IF NOT EXISTS guest_users_invite ON guest_users(invite_id);
+CREATE INDEX IF NOT EXISTS guest_login_codes_user ON guest_login_codes(user_id, created_at);
+CREATE INDEX IF NOT EXISTS guest_audit_created ON guest_audit(created_at);
+CREATE INDEX IF NOT EXISTS guest_sessions_user ON guest_sessions(user_id);
+`;
+
+let opened: { path: string; db: DatabaseSync } | undefined;
+
+/** `$LIFEOS_HOME/state/guest.db`（唯一一处拼这个路径）。 */
+export function guestDbPath(home: string = resolveHome()): string {
+  return join(home, "state", "guest.db");
+}
+
+/**
+ * 打开（必要时创建）访客库。同一路径只开一次；换路径（测试换家目录）时先关旧的。
+ *
+ * 失败**不吞**（backend 2.9）：目录建不了、库打不开、chmod 失败都抛给调用方，
+ * 由路由层转成 500 并记日志 —— 静默返回一个空库会让"邀请码突然全没了"变成不可解释的事故。
+ */
+export function openGuestDb(home: string = resolveHome()): DatabaseSync {
+  const path = guestDbPath(home);
+  if (opened !== undefined && opened.path === path) return opened.db;
+  closeGuestDb();
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  // 说明文件（backend 2.13）：已存在不覆盖，所以用 wx 并把 EEXIST 当正常分支。
+  try {
+    writeFileSync(join(dirname(path), "AGENTS.md"), STATE_NOTE, { encoding: "utf8", mode: 0o600, flag: "wx" });
+  } catch (error) {
+    const code = (error as { code?: unknown }).code;
+    if (code !== "EEXIST") throw error;
+  }
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("PRAGMA foreign_keys = ON;");
+    db.exec(SCHEMA);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  // sqlite 按 umask 建文件（通常 0644）——必须显式收敛到 0600。
+  chmodSync(path, 0o600);
+  opened = { path, db };
+  // 刻意**不在这里写日志**：日志层的 `ensureLogsDir()` 只在 `initLogs()` 或首次写入时补
+  // `logs/AGENTS.md`，而存储层在启动早期就可能被打开 —— 先写日志会留下一个没有说明文件的
+  // `logs/`（home:check 会报错）。打开库不是值得记的事实，值得记的是业务动作（审计表）。
+  return db;
+}
+
+/** 关闭当前连接（测试与进程退出用；重复调用是空操作）。 */
+export function closeGuestDb(): void {
+  if (opened === undefined) return;
+  try {
+    opened.db.close();
+  } catch (error) {
+    // 关闭失败只可能是已经关了；记一笔但不抛出（退出路径不应该再抛）。
+    void log.warn("guest", "closeGuestDb", "关闭访客库失败", {
+      details: { message: error instanceof Error ? error.message : String(error) },
+    });
+  }
+  opened = undefined;
+}
+
+/**
+ * 事务包装：`BEGIN IMMEDIATE` 先拿写锁，避免"两个注册同时读到 uses 再用掉同一个名额"。
+ * 回调抛错 → `ROLLBACK` 并把原错误抛出去（backend 2.9）。
+ */
+export function tx<T>(db: DatabaseSync, run: () => T): T {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const value = run();
+    db.exec("COMMIT");
+    return value;
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK");
+    } catch (rollbackError) {
+      void log.error("guest", "tx", "回滚失败", {
+        details: { message: rollbackError instanceof Error ? rollbackError.message : String(rollbackError) },
+      });
+    }
+    throw error;
+  }
+}
+
+/** 统一时间格式：ISO 8601 带毫秒（与全仓 `new Date().toISOString()` 一致，字符串比较即时间序）。 */
+export const nowIso = (): string => new Date().toISOString();
+
+/** SQLite 行 → 字符串（NULL 给 undefined，不用空串冒充缺失）。 */
+export function text(row: Record<string, unknown>, key: string): string | undefined {
+  const value = row[key];
+  if (typeof value === "string") return value;
+  if (value === null || value === undefined) return undefined;
+  return String(value);
+}
+
+/** SQLite 行 → 数字（NULL 给 undefined）。 */
+export function num(row: Record<string, unknown>, key: string): number | undefined {
+  const value = row[key];
+  if (typeof value === "number") return value;
+  if (typeof value === "bigint") return Number(value);
+  if (value === null || value === undefined) return undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
