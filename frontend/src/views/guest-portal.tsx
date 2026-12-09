@@ -38,7 +38,7 @@ import {
 import { relativeTime } from "../api/relative-time";
 import { MessageView } from "./Message";
 import { AppIcon } from "../design/icons";
-import { Button, EmptyState, Field, IconButton, Skeleton, Spinner, Tabs, controlClass } from "../design/ui";
+import { Button, ClickableRow, EmptyState, Field, IconButton, Skeleton, Spinner, Tabs, controlClass } from "../design/ui";
 import { useToast } from "../design/toast";
 
 type Phase = "loading" | "invalid" | "form" | "pending" | "disabled" | "home";
@@ -636,9 +636,9 @@ export default function GuestPortal({ code }: { code: string }) {
                       const scope = (scopes ?? []).find((entry) => entry.agentId === session.agentId && entry.projectId === session.projectId);
                       const label = scope === undefined ? undefined : scopeLabelOf(scope);
                       return (
-                        <button key={session.sessionId} type="button" data-testid="guest-session-row"
+                        <ClickableRow key={session.sessionId} data-testid="guest-session-row"
                           onClick={() => { void openSession(session); }}
-                          className="flex min-h-11 w-full items-center gap-2 rounded-control px-1 text-left transition-colors hover:bg-wash-hover sm:min-h-9">
+                          className="min-h-11 px-1 sm:min-h-9">
                           <AppIcon name="message-circle" size={16} className="shrink-0 text-ink-500" />
                           <span className="min-w-0 flex-1">
                             <span className="block truncate text-body text-ink-900">{sessionTitleText(session.title)}</span>
@@ -647,7 +647,7 @@ export default function GuestPortal({ code }: { code: string }) {
                             </span>
                           </span>
                           <AppIcon name="chevron-right" size={14} className="shrink-0 text-ink-300" />
-                        </button>
+                        </ClickableRow>
                       );
                     })}
                   </div>
