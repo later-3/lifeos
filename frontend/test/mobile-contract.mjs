@@ -67,7 +67,15 @@ const mockEntry = async (page, { agent = "lifeosagent", project = "workspace", s
   };
   const AGENT = { schemaVersion: 1, id: agent, name: agent, description: "", defaultProjectId: project, defaultSessionId: sessionId };
   const json = (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
-  await page.route(/\/api\/.*/, async (route) => {
+  /*
+   * 用**谓词**而不是"匹配任意 api 路径"的正则（Task 0004 实测踩到）：
+   * 开发服务器下模块路径里也有 `/api/` 段 —— `frontend/src/api/vitals.ts` 会被那个正则吞成 JSON，
+   * 而它是 main.tsx 的**静态 import**，于是整页加载失败、后续断言全 0：
+   * 引用图 0 张、压缩卡不存在，最后以 TimeoutError 崩掉整个跑批。
+   * 同一个坑 `composer-isolation.mjs:107-112` 已经写过一次；这里改成只看 pathname 前缀。
+   * 活性：换回那个正则 → 「引用图」「压缩卡」两段必红（页面 boot 失败）。
+   */
+  await page.route((url) => url.pathname.startsWith("/api/"), async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === "/api/agents") return json(route, { items: [AGENT] });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [PROJECT] });
@@ -664,7 +672,17 @@ for (const width of widths) {
   });
   await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
 
-  await page.goto(APP_URL, { waitUntil: "networkidle" });
+  /*
+   * 这里**同样不能用 `networkidle`**（Task 0004 实测：本段在 300ms 延迟 + 1.6Mbps + 4x CPU 下
+   * 15s 也到不了 idle，整个跑批在这里以 TimeoutError 崩掉，后面 6 段一次都没跑）。
+   * 同一份理由在下面「会话消息缓存」段已经写过；这里补上，判据换成"首屏入口真的出现"。
+   * 活性：把下面两行换回 `networkidle` → 本段在限速下必崩（不是变红，是抛异常终止跑批）。
+   */
+  await page.goto(APP_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="mobile-chat-back"],button[aria-label="打开导航"]') !== null,
+    null, { timeout: 60_000 },
+  ).catch(() => {});
   await page.waitForTimeout(1500);
   const navTrigger = page.getByRole("button", { name: "打开导航" }).or(page.getByTestId("mobile-chat-back"));
   if (await navTrigger.count() > 0) {
@@ -709,7 +727,11 @@ for (const width of widths) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
   const page = await context.newPage();
   await mockEntry(page, { sessionId: "fx-img", total: 1 });
-  await page.route("**/api/attachment**", async (route) => {
+  /*
+   * 同样用谓词：通配串也匹配 dev 下的模块路径 `/src/api/attachments.ts`（`api/attachment` + `s.ts`），
+   * 截住它就会把 TS 模块当成 PNG 返回 → 整页 boot 失败（与上面 `mockEntry` 同一个坑）。
+   */
+  await page.route((url) => url.pathname === "/api/attachment", async (route) => {
     const url = new URL(route.request().url());
     const target = url.searchParams.get("path") ?? "";
     if (target.includes("gone")) {
