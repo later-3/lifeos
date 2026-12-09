@@ -1,0 +1,174 @@
+/**
+ * 工具策略表（Task 0072 · 权限模型重做）——**唯一事实源**。
+ *
+ * 用户 2026-12-08/09 拍板：
+ * - **只有一套机制 = 工具权限**；`capabilities`（`feature-admin` / `tool-admin`）**整个删掉**；
+ * - 每个工具声明 `access: "all" | "admin"`：`all` 默认全员可用，`admin` 默认只有超级管理员；
+ * - **超级管理员不是能力位，就是"持有 `lifeos_agent_grant` 这个工具"**（模板里只有 Life Agent 有）；
+ * - 三个场景：①开发时标 admin-only ②授予 ③收回（含默认 all 的工具）；
+ * - `lifeos_agent_grant` **不可授出**（管理员唯一），不能改自己。
+ *
+ * ## 为什么是「策略表 + 有效集」而不是注册期删工具
+ *
+ * Pi 的 `deferred` / `codemode` 暴露级**无视 active set**（`agent-session.js:1228-1232`：注册即可调），
+ * 用它表达「移除权限」是错的。正确路径：所有工具保持 `direct`，被移除 = **不在 active set**
+ * （不进系统提示，`ctx.executeTool` 也调不了）。
+ *
+ * ## 缺省语义（老数据零影响）
+ *
+ * `agent.json` 没有 `tools` 字段 = 按策略表生效（`all` 全有、`admin` 只有管理员）。
+ * `tools.granted` 给某个 Agent 额外开 `admin` 工具；`tools.denied` 关掉已有工具。
+ */
+
+export type ToolAccess = "all" | "admin";
+
+export type ToolPolicy = {
+  name: string;
+  /** 来源：Pi 内置 / Life OS 自有。 */
+  source: "pi" | "lifeos";
+  access: ToolAccess;
+  /** 一句话：为什么是这个档位（给人看，也防以后随手升/降）。 */
+  why: string;
+};
+
+/** 出厂默认 Agent（Life Agent）的 id：**它就是超级管理员**（持有分配工具）。 */
+export const LIFE_AGENT_ID = "lifeosagent";
+/** 分配工具权限的工具名。它本身是 `admin`，且**不可授出**——管理员唯一是结构决定的。 */
+export const GRANT_TOOL_NAME = "lifeos_agent_grant";
+
+/** Pi 内置工具（8 个）。 */
+export const PI_BUILTIN_TOOL_NAMES = ["read", "bash", "edit", "write", "grep", "find", "ls", "powershell"] as const;
+
+const all = (name: string, why = "默认全员可用（用户 2026-12-08：只有少数越权工具是 admin）"): ToolPolicy =>
+  ({ name, source: "lifeos", access: "all", why });
+const admin = (name: string, why: string): ToolPolicy =>
+  ({ name, source: "lifeos", access: "admin", why });
+
+export const TOOL_POLICY: readonly ToolPolicy[] = [
+  // ── Pi 内置 8 个 ────────────────────────────────────────────────────────
+  ...PI_BUILTIN_TOOL_NAMES.map((name): ToolPolicy => ({ name, source: "pi", access: "all", why: "Pi 内置工具；默认全员可用" })),
+  // ── Agent 管理 ──────────────────────────────────────────────────────────
+  all("lifeos_agent_create"),
+  all("lifeos_agent_delete"),
+  // ── 任务 ────────────────────────────────────────────────────────────────
+  all("lifeos_task_create", "建自己的 task 是默认能力；跨 Agent 分支在工具内部校验管理员"),
+  admin("lifeos_task_create_other", "跨 Agent 建 task 是越权动作 → 独立工具，默认只有管理员能用"),
+  admin("lifeos_merge", "把工作区合回 main 并删工作区——对「合并只由用户触发」的受控例外"),
+  all("lifeos_task_list"),
+  all("lifeos_task_enter"),
+  // ── 项目：改共享注册表（所有 Agent 可见）→ admin ─────────────────────────
+  admin("lifeos_project_add", "改共享项目注册表（所有 Agent 可见）"),
+  admin("lifeos_project_remove", "改共享项目注册表（所有 Agent 可见）"),
+  all("lifeos_project_list"),
+  // ── 记忆 ────────────────────────────────────────────────────────────────
+  all("lifeos_memory_search"),
+  all("lifeos_memory_record"),
+  all("lifeos_memory_delete"),
+  // ── 多 Agent 协作 ───────────────────────────────────────────────────────
+  all("lifeos_send"),
+  all("lifeos_delegate"),
+  all("lifeos_agent_list"),
+  all("lifeos_ask_list"),
+  // ── 检视 ────────────────────────────────────────────────────────────────
+  all("lifeos_review_state"),
+  all("lifeos_review_open"),
+  all("lifeos_review_comments"),
+  all("lifeos_review_comment_add"),
+  all("lifeos_review_comment_reply"),
+  all("lifeos_review_comment_resolve"),
+  // ── 会话 / 媒体 ─────────────────────────────────────────────────────────
+  all("lifeos_session_read"),
+  all("lifeos_session_attach"),
+  all("lifeos_media_catalog"),
+  all("lifeos_media_avatar_set"),
+  // ── feature（需求）：跨 Agent → admin ────────────────────────────────────
+  admin("lifeos_feature_create", "feature 跨 Agent（建一个跨 Agent 的需求）"),
+  admin("lifeos_feature_add_member", "往需求里拉别的 Agent"),
+  admin("lifeos_feature_add_task", "把别人的 task 登记进需求"),
+  // ── 分配工具本身（放最后：既有工具的位置索引不变）─────────────────────
+  admin(GRANT_TOOL_NAME, "分配工具权限：分配权只属超级管理员，且不可授出"),
+];
+
+const POLICY_BY_NAME: ReadonlyMap<string, ToolPolicy> = new Map(TOOL_POLICY.map((entry) => [entry.name, entry]));
+
+/** 全部工具名（allowlist）。从策略表派生——不存在第二份清单（api 2.7）。 */
+export const ALL_TOOL_NAMES: readonly string[] = TOOL_POLICY.map((entry) => entry.name);
+/** Life OS 自有工具名（从策略表派生）。 */
+export const LIFEOS_TOOL_NAMES: readonly string[] = TOOL_POLICY
+  .filter((entry) => entry.source === "lifeos")
+  .map((entry) => entry.name);
+
+export function policyOf(name: string): ToolPolicy | undefined {
+  return POLICY_BY_NAME.get(name);
+}
+
+/**
+ * 谁可以分配工具权限：**只有持有 `lifeos_agent_grant` 的那个 Agent**（= Life Agent）。
+ * 不再是能力位——没有 `capabilities` 这个概念了。
+ */
+export function isToolAdmin(agent: { id: string }): boolean {
+  return agent.id === LIFE_AGENT_ID;
+}
+
+/** `agent.json.tools` 的存储形状。 */
+export type AgentToolSettings = { granted?: string[]; denied?: string[] };
+
+export type NormalizedToolSettings = {
+  granted: string[];
+  denied: string[];
+  unknownDenied: string[];
+  unknownGranted: string[];
+  meaninglessGranted: string[];
+};
+
+const stringArrayOf = (value: unknown): string[] =>
+  Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string").map((item) => item.trim()).filter((item) => item !== "")
+    : [];
+
+/** 归一化 `agent.json` 的 `tools` 字段；不抛错（配置是数据，坏了按缺省处理）。 */
+export function normalizeToolSettings(raw: unknown): NormalizedToolSettings {
+  const source = raw !== null && typeof raw === "object" ? raw as Record<string, unknown> : {};
+  const out: NormalizedToolSettings = { granted: [], denied: [], unknownDenied: [], unknownGranted: [], meaninglessGranted: [] };
+  const seen = { granted: new Set<string>(), denied: new Set<string>() };
+  for (const name of stringArrayOf(source.granted)) {
+    if (seen.granted.has(name)) continue;
+    seen.granted.add(name);
+    const policy = policyOf(name);
+    if (policy === undefined) out.unknownGranted.push(name);
+    else if (policy.access === "all") out.meaninglessGranted.push(name);
+    else out.granted.push(name);
+  }
+  for (const name of stringArrayOf(source.denied)) {
+    if (seen.denied.has(name)) continue;
+    seen.denied.add(name);
+    if (policyOf(name) === undefined) out.unknownDenied.push(name);
+    else out.denied.push(name);
+  }
+  return out;
+}
+
+/**
+ * 一个 Agent 的有效工具集（按策略表顺序）。
+ *
+ * `(all 档 − denied) ∪ (admin 档里 granted 或 管理员) − denied`
+ * —— `denied` 优先于 `granted`。
+ */
+export function effectiveToolsOf(agent: { id: string; tools?: unknown }): string[] {
+  const settings = normalizeToolSettings(agent.tools);
+  const denied = new Set(settings.denied);
+  const granted = new Set(settings.granted);
+  const adminAllowed = isToolAdmin(agent);
+  return TOOL_POLICY
+    .filter((entry) => !denied.has(entry.name) && (entry.access === "all" || adminAllowed || granted.has(entry.name)))
+    .map((entry) => entry.name);
+}
+
+/** 两组工具名是否相同（与顺序无关）。 */
+export function sameToolSet(a: readonly string[], b: readonly string[]): boolean {
+  const left = new Set(a);
+  const right = new Set(b);
+  if (left.size !== right.size) return false;
+  for (const name of left) if (!right.has(name)) return false;
+  return true;
+}

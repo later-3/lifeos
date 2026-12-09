@@ -6,6 +6,7 @@ import { mkdtemp, readFile, readdir, mkdir, writeFile, rm } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installHome } from "../src/home.ts";
+import { effectiveToolsOf } from "../src/tool-policy.ts";
 import { createAgent } from "../src/agents.ts";
 import { LIFEOS_TOOL_NAMES } from "../src/agent-tools.ts";
 import { PEER_ENTRY, peerConversation, resolvePeer } from "../src/peer.ts";
@@ -79,9 +80,9 @@ test("目标会话是完整 Life OS 会话：出现在它自己的项目里、�
      * Task 0063（2026-12-08 用户拍板）临时放开：跳 Agent 的两个 feature 写工具**对所有 Agent 注册**，
      * 所以这里不再从全集里减掉它们。收紧时机：F2 落定后改回 filter。
      */
-    const expected = [...LIFEOS_TOOL_NAMES,
-      "bash", "edit", "find", "grep", "ls", "powershell", "read", "write"].sort();
-    assert.deepEqual(tools, expected, "目标会话拥有完整工具集（Task 0063 临时放开了 feature 写工具）");
+    // Task 0072：期望从策略表派生（目标 Agent 不是管理员 → admin 档工具不在 active set 里）
+    const expected = effectiveToolsOf({ id: target }).sort();
+    assert.deepEqual(tools, expected, "目标会话的工具集 = 策略表给它的有效集");
     assert.ok(state.taskId !== undefined, "应当带当前 Task（与普通会话一致）");
   } finally { await rm(home, { recursive: true, force: true }); }
 });
