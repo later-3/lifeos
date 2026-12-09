@@ -93,6 +93,38 @@ async function git(cwd: string, args: string[]): Promise<string> {
   return stdout;
 }
 
+/** 失败原因的上限：保留换行，够看见 git 的原话，又不至于把整段 stderr 塞进回执。 */
+const MAX_REASON = 300;
+
+/**
+ * 从 execFile 的报错里取**真正的原因**（任务书 P3 §2「失败原因」）。
+ *
+ * 为什么不能像原来那样取 `error.message.split("\n")[0]`：那是 `Command failed: git -C …` 这一行，
+ * git 把原因写在 stderr（第二行起），截掉之后回执与日志都只剩「命令失败了」——
+ * 2026-12-09 的 G1 就是这么漏掉的：现场只看到 `Command failed: … config extensions.worktreeConfig true`，
+ * 真正的一句 `error: could not lock config file .git/config: File exists` 没有被任何人看到。
+ */
+function failureDetailOf(error: unknown): string {
+  const stderr = (error as { stderr?: unknown }).stderr;
+  if (typeof stderr === "string" && stderr.trim() !== "") return stderr.trim().slice(0, MAX_REASON);
+  const message = error instanceof Error ? error.message : String(error);
+  return message.slice(0, MAX_REASON);
+}
+
+/**
+ * 仓公共配置里 `extensions.worktreeConfig` 是否已经是 true。
+ *
+ * 读失败（未设置时 git 以 1 退出 / 仓不可读）一律按“未开”处理：随后照旧写一次，
+ * 真的写不进去会带着 git 的原因返回，不在这里吞掉。
+ */
+async function worktreeConfigEnabled(cwd: string): Promise<boolean> {
+  try {
+    return (await git(cwd, ["config", "--get", "extensions.worktreeConfig"])).trim() === "true";
+  } catch {
+    return false;
+  }
+}
+
 /** 建工作区之后调用：把身份写进这个工作区（幂等）。`repo` 是仓的任一路径（工作区自身也行）。 */
 export async function applyWorktreeIdentity(input: {
   worktree: string;
@@ -100,15 +132,24 @@ export async function applyWorktreeIdentity(input: {
 }): Promise<ApplyResult> {
   const expected = identityOf(input.agentId);
   try {
-    // ① 仓公共配置：per-worktree 开关。已开时 set 同值是幂等操作，不报错。
-    await git(input.worktree, ["config", "extensions.worktreeConfig", "true"]);
-    // ② 这个工作区独占的配置：只写它自己的 identity。
+    /*
+     * ① 仓公共配置：per-worktree 开关。**先读后写**——已经开着就不写。
+     *
+     * 为什么不是“幂等写”：`git config` 的幂等是**结果**幂等，过程仍要拿 `.git/config.lock`。
+     * 两条建 Task 并发时（同一个仓），两路都去写这一行就会撞锁，其中一路得到
+     * `error: could not lock config file .git/config: File exists`（2026-12-09 复现，见本 Task 的 log.md）。
+     * 读不需要锁；扩展开过一次之后**永远不用再写**，所以“已开就不写”把这条路径上的竞争窗口去掉了。
+     */
+    if (!await worktreeConfigEnabled(input.worktree)) {
+      await git(input.worktree, ["config", "extensions.worktreeConfig", "true"]);
+    }
+    // ② 这个工作区独占的配置：只写它自己的 identity（不同工作区不同文件，互不争锁）。
     await git(input.worktree, ["config", "--worktree", "user.name", expected.name]);
     await git(input.worktree, ["config", "--worktree", "user.email", expected.email]);
     return { ok: true };
   } catch (error) {
-    // 失败不静默（后端规范 2.9）：交给调用方写进建 Task 的回执，Agent 看到后按协议显式传 `-c`。
-    const detail = error instanceof Error ? error.message.split("\n")[0] ?? "" : String(error);
+    // 失败不静默（后端规范 2.9）：交给调用方写进建 Task 的回执与运行日志，Agent 看到后按协议显式传 `-c`。
+    const detail = failureDetailOf(error);
     return { ok: false, reason: `工作区身份写入失败（${detail || "未知错误"}）：提交前显式传 -c user.name=${expected.name} -c user.email=${expected.email}` };
   }
 }

@@ -9,20 +9,25 @@
 // 两个 feature 下各有一条 0001 是合法形态 —— 不带 feature 就撞分支。旧位置（`tasks/<NNNN>/`）
 // 反推不到 feature，那一段就不出现（与存量分支名一致）。
 //
-// 三条硬约束（都在实测里踩过或验过）：
+// 四条硬约束（都在实测里踩过或验过）：
 // 1. `git worktree add` 只从 **commit** 检出——基线脏不影响，但未提交的东西进不去。
 // 2. 家目录 worktree 必须建在**被 .gitignore 忽略的目录**里（`home/`、`repo/` 都在 `.gitignore` 里），
 //    否则主区的 `git status` 会被这份检出刷满；同时 `home/` 的检出里不会出现 `home/` 自己（没有递归）。
 // 3. 裁剪是 **per-worktree** 的（`.git/worktrees/<name>/info/sparse-checkout`），两个 Task 各自一份，
 //    互不影响（实测）。
+// 4. 同一个仓的建工作区动作**进程内串行**（`withRepoLock`，键 = 仓路径）：两条建 Task 并发时，
+//    `git add`/`commit` 争 `.git/index.lock`、`git config` 争 `.git/config.lock`，撞上就失败，
+//    而回执只留一行 `Command failed: …`（2026-12-09 G1）。只保证同一进程内——Life OS 只有一个后端进程，
+//    跨进程锁不在本任务范围（任务书 P3 §1 末）。
 //
 // 失败必须可回滚：先建 home 再建 repo，任何一步失败就把已建的摘掉，不留半个 Task。
 import { execFile } from "node:child_process";
-import { mkdir, readdir, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readdir, realpath, stat, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { resolveHome } from "./home.ts";
 import { featureDirNameOf } from "./feature.ts";
+import { log } from "./logging.ts";
 import { applyWorktreeIdentity } from "./worktree-identity.ts";
 import { worktreeProfileOf } from "./worktree-profile.ts";
 import { existingUserId } from "./profile.ts";
@@ -259,7 +264,58 @@ async function writeMarker(worktreePath: string, marker: WorktreeMarker): Promis
  */
 async function identitySkipOf(worktree: string, agentId: string): Promise<{ identitySkipped?: string }> {
   const applied = await applyWorktreeIdentity({ worktree, agentId });
-  return applied.ok ? {} : { identitySkipped: applied.reason };
+  if (applied.ok) return {};
+  /*
+   * 失败必须可观察（后端规范 2.9）：回执那一行是给**当时的 Agent** 看的，日志这一行是给**事后排障**看的。
+   * 原因带 git 的 stderr（`applyWorktreeIdentity` 保证）——只有「Command failed: …」等于没记：
+   * 2026-12-09 的 G1 现场，日志里没有这一条，回执里的原因又被截成一行，所以没人知道是撞了 `.git/config.lock`。
+   *
+   * `reason` 显式截到 200 字符：`logging.ts` 的 `sanitize` 会**整条丢弃**超过 200 字符的 string 字段
+   * （后端规范 2.10：不把大段文本写进日志）。不截就会“带了原因但被日志吃掉”——
+   * 而原因开头就是 git 的原话，截掉尾巴不影响排障；完整原因仍在回执的 `skipped` 行里。
+   */
+  const loggedReason = applied.reason.length > 200 ? `${applied.reason.slice(0, 199)}…` : applied.reason;
+  void log.warn("task-worktree", "identity", "工作区身份写入失败", {
+    agentId,
+    details: { worktree, reason: loggedReason },
+  });
+  return { identitySkipped: applied.reason };
+}
+
+/**
+ * 同一个仓的建工作区动作串行（进程内 promise-chain；与 `tasks.ts` 的 `withNumberLock`、
+ * `features.ts` 的 `serializeFeature` 同一手法）。
+ *
+ * 为什么必须有：两条建 Task 并发时，它们各自要在这个仓上写互相排斥的东西——
+ * 存档时 `git add` / `commit` 抢 `.git/index.lock`，身份写入时 `git config` 抢 `.git/config.lock`。
+ * 撞上时 git 直接失败（实测：`error: could not lock config file .git/config: File exists`），
+ * 而回执只带一行 `Command failed: …`，真实原因被截掉（2026-12-09 缺陷 G1）。
+ * 根因是**推断**（并发撞锁），证据：本 Task `log.md` 的三种复现 + `test/worktree-create-serial.test.mjs`。
+ *
+ * 键 = 仓路径（`realpath`，取不到用 `resolve`）：同一个仓排队，不同仓互不相干。
+ * 只保证**同一进程内**串行——Life OS 只有一个后端进程；跨进程锁不在本任务范围（任务书 P3 §1 末）。
+ */
+const repoChains = new Map<string, Promise<void>>();
+
+async function repoLockKey(repo: string): Promise<string> {
+  try {
+    return await realpath(repo);
+  } catch {
+    return resolve(repo);
+  }
+}
+
+/** 在某个仓的锁里跑一段建工作区的工作（同仓串行、异仓并发）。导出给测试直接用。 */
+export function withRepoLock<T>(key: string, work: () => Promise<T>): Promise<T> {
+  const prev = repoChains.get(key) ?? Promise.resolve();
+  const next = prev.then(work, work);
+  /*
+   * 链上只留「已处理」的 promise：失败也要放行，否则同一个仓的下一次建工作区永久卡住。
+   * `delete` 不做（与 `serializeFeature` 一致）：键是仓路径，一个进程里仓的数量有限，
+   * 常驻几项不会长成泄漏；比“尾节点比较”这种容易写错的清理更稳。
+   */
+  repoChains.set(key, next.then(() => undefined, () => undefined));
+  return next;
 }
 
 /** 家目录工作区：建在家目录仓上，按 Agent 可见范围裁剪。 */
@@ -284,42 +340,45 @@ export async function createHomeWorktree(input: {
    */
   const featureId = featureDirNameOf(input.taskDir);
   const branch = `task/${input.agentId}/${input.projectId}${featureId !== undefined ? `/${featureId}` : ""}/${input.taskId}`;
-  const base = await baseRefOf(home);
-  const archiving = await archiveIfDirty(home);
-  await git(home, ["worktree", "add", "--no-checkout", path, "-b", branch, base]);
-  try {
-    // 收窄：只检出本 Task（Task 0004 · P2）。不传 taskDirName 时保持旧形态（存量工作区）。
-    // `userId` 从 `profile.ts` 的 `existingUserId(home)` 取（**唯一来源**，Task 0035）；
-    // 取不到（用户实体还没建）就不传 —— 那是“用户层还不存在”的正常情形，不是错误。
-    const userId = await safeCurrentUserId(home);
-    const profile = worktreeProfileOf({
-      agentId: input.agentId,
-      boundProjects: input.boundProjects,
-      ...(userId !== undefined ? { userId } : {}),
-      ...(input.taskDirName !== undefined
-        ? {
-          taskDirName: input.taskDirName,
-          projectId: input.projectId,
-          ...(featureDirNameOf(input.taskDir) !== undefined ? { featureId: featureDirNameOf(input.taskDir) as string } : {}),
-        }
-        : {}),
-    });
-    await git(path, ["sparse-checkout", "set", "--no-cone", ...profile]);
-    await git(path, ["read-tree", "-mu", "HEAD"]);
-    await writeMarker(path, {
-      kind: "home", taskId: input.taskId, agentId: input.agentId,
-      baseBranch: base, branch, createdAt: new Date().toISOString(),
-    });
-    return {
-      path,
-      archived: archiving.archived,
-      ...(archiving.archiveSkipped !== undefined ? { archiveSkipped: archiving.archiveSkipped } : {}),
-      ...await identitySkipOf(path, input.agentId),
-    };
-  } catch (error) {
-    await removeWorktree(home, path).catch(() => undefined);
-    throw error;
-  }
+  // 整个仓上的一段（存档 → worktree add → 裁剪 → 身份）都在锁里：任何两步交错都可能争同一个 git 锁文件。
+  return await withRepoLock(await repoLockKey(home), async () => {
+    const base = await baseRefOf(home);
+    const archiving = await archiveIfDirty(home);
+    await git(home, ["worktree", "add", "--no-checkout", path, "-b", branch, base]);
+    try {
+      // 收窄：只检出本 Task（Task 0004 · P2）。不传 taskDirName 时保持旧形态（存量工作区）。
+      // `userId` 从 `profile.ts` 的 `existingUserId(home)` 取（**唯一来源**，Task 0035）；
+      // 取不到（用户实体还没建）就不传 —— 那是“用户层还不存在”的正常情形，不是错误。
+      const userId = await safeCurrentUserId(home);
+      const profile = worktreeProfileOf({
+        agentId: input.agentId,
+        boundProjects: input.boundProjects,
+        ...(userId !== undefined ? { userId } : {}),
+        ...(input.taskDirName !== undefined
+          ? {
+            taskDirName: input.taskDirName,
+            projectId: input.projectId,
+            ...(featureDirNameOf(input.taskDir) !== undefined ? { featureId: featureDirNameOf(input.taskDir) as string } : {}),
+          }
+          : {}),
+      });
+      await git(path, ["sparse-checkout", "set", "--no-cone", ...profile]);
+      await git(path, ["read-tree", "-mu", "HEAD"]);
+      await writeMarker(path, {
+        kind: "home", taskId: input.taskId, agentId: input.agentId,
+        baseBranch: base, branch, createdAt: new Date().toISOString(),
+      });
+      return {
+        path,
+        archived: archiving.archived,
+        ...(archiving.archiveSkipped !== undefined ? { archiveSkipped: archiving.archiveSkipped } : {}),
+        ...await identitySkipOf(path, input.agentId),
+      };
+    } catch (error) {
+      await removeWorktree(home, path).catch(() => undefined);
+      throw error;
+    }
+  });
 }
 
 /** 项目仓工作区：建在被开发项目仓上，不裁剪。 */
@@ -331,18 +390,21 @@ export async function createProjectWorktree(input: {
   // 分支名带 feature（同 home 那条同一个理由与同一个反推来源）。
   const featureId = featureDirNameOf(input.taskDir);
   const branch = `dev/${input.agentId}/${input.projectId}${featureId !== undefined ? `/${featureId}` : ""}/${input.taskId}`;
-  const base = await baseRefOf(input.projectPath);
-  await git(input.projectPath, ["worktree", "add", path, "-b", branch, base]);
-  try {
-    await writeMarker(path, {
-      kind: "project", taskId: input.taskId, projectId: input.projectId, agentId: input.agentId,
-      baseBranch: base, branch, createdAt: new Date().toISOString(),
-    });
-    return { path, ...await identitySkipOf(path, input.agentId) };
-  } catch (error) {
-    await removeWorktree(input.projectPath, path).catch(() => undefined);
-    throw error;
-  }
+  // 整段在锁里（同 home）：两条建 Task 并发时它们共用这个项目仓。
+  return await withRepoLock(await repoLockKey(input.projectPath), async () => {
+    const base = await baseRefOf(input.projectPath);
+    await git(input.projectPath, ["worktree", "add", path, "-b", branch, base]);
+    try {
+      await writeMarker(path, {
+        kind: "project", taskId: input.taskId, projectId: input.projectId, agentId: input.agentId,
+        baseBranch: base, branch, createdAt: new Date().toISOString(),
+      });
+      return { path, ...await identitySkipOf(path, input.agentId) };
+    } catch (error) {
+      await removeWorktree(input.projectPath, path).catch(() => undefined);
+      throw error;
+    }
+  });
 }
 
 /**
