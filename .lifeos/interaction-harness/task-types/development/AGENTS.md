@@ -20,7 +20,9 @@
 1. **场景入口地图**：仓库根 `AGENTS.md`（开发 Life OS 时是本仓的项目指引）按场景列出前端/后端/接口/测试/检视的阅读顺序；
 2. **代码规范正文**：`projects/lifeos/specs/code/<环节>/code.md`（或本 Task 遵守区块点名的路径）——写档前逐条浏览，写完按其条文自检；
 3. **参考基线**：`projects/lifeos/knowledge/reference-baseline.md`——如果要参考一个项目，先看该场景一行是否存在；
-4. **测试**：本 Task 范围里已把"测试怎么写"规范独立（`specs/code/testing/testing.md`），写测试先读它，并给自己的每一步先红后绿。
+4. **测试**：本 Task 范围里已把"测试怎么写"规范独立（`specs/code/testing/testing.md`），写测试先读它，并给自己的每一步先红后绿；
+5. **质量自检（按角色）**：`projects/lifeos/specs/quality/quality-norms.md`——写实现看 §1、写测试看 §2、检视看 §3、定方案看 §4；
+   **交付时在《收尾》里写一行**：按哪几节自检过、结论是什么。
 （正文编号与路径以 Task 的 `task.md` "本任务遵守"区块为准，本节只写"该怎么开始"。）
 
 ## 收尾清单（每件开发任务的固定落盘动作）
