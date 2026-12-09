@@ -238,6 +238,8 @@ export default function GuestPortal({ code }: { code: string }) {
       // 已经出现 approved 的 assistant 了 → pending 提示可以撤掉（它已经兑现）。
       setPending((current) => {
         if (current === undefined || current.sessionId !== sessionId) return current;
+        // 出现任何 assistant 行（approved 回复或 failed）都说明这一轮有结果了：
+        // 撤掉「等待主人处理」并停止轮询。failed 不是"还在等"。
         return items.some((message) => message.role === "assistant") ? undefined : current;
       });
     } catch (cause) {
@@ -478,10 +480,19 @@ export default function GuestPortal({ code }: { code: string }) {
                 hint="在下面输入你的问题；回复会先经过主人，他批准后出现在这里。" />
             )}
             {(messages ?? []).map((message) => (
-              <div key={message.id} data-testid="guest-message" data-role={message.role}>
-                <MessageView role={message.role} blocks={[{ type: "text" as const, text: message.text }]}
-                  busy={false} align="end" at={Date.parse(message.at)} />
-              </div>
+              message.role === "assistant" && message.state === "failed" ? (
+                /* 失败行：不是回复，是"这次没成"。用与错误条同一套语义色，并停止等待。 */
+                <div key={message.id} data-testid="guest-message" data-role="assistant" data-state="failed"
+                  className="flex items-start gap-2 self-start rounded-control bg-danger-soft px-3 py-2 text-meta text-danger ring-1 ring-danger/20">
+                  <AppIcon name="alert" size={16} className="mt-0.5 shrink-0" />
+                  <span className="min-w-0 flex-1">{message.text === "" ? "处理失败，请稍后再试" : message.text}</span>
+                </div>
+              ) : (
+                <div key={message.id} data-testid="guest-message" data-role={message.role}>
+                  <MessageView role={message.role} blocks={[{ type: "text" as const, text: message.text }]}
+                    busy={false} align="end" at={Date.parse(message.at)} />
+                </div>
+              )
             ))}
             {waiting && (
               <div data-testid="guest-pending" className="flex items-center gap-2 self-end rounded-control bg-hover px-2.5 py-1.5 text-micro text-ink-700 ring-1 ring-line">

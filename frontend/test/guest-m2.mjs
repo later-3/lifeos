@@ -74,6 +74,27 @@ const approved = await page.evaluate(() => ({
 }));
 check("T9 批准后回复可见、pending 提示消失", approved.assistant === 1 && approved.pending === false, JSON.stringify(approved).slice(0, 160));
 
+/* 失败：文本带「失败」→ mock 产生 failed 行；要显示失败提示且不再挂 pending */
+await page.locator('[data-testid="guest-composer"]').fill("这次请失败一下");
+await page.locator('[data-testid="guest-send"]').click();
+await page.waitForSelector('[data-testid="guest-message"][data-state="failed"]', { timeout: 8000 }).catch(() => {});
+const failedRow = await page.evaluate(() => ({
+  rows: document.querySelectorAll('[data-testid="guest-message"][data-state="failed"]').length,
+  text: [...document.querySelectorAll('[data-testid="guest-message"][data-state="failed"]')].map((el) => el.innerText).join(" "),
+  pending: document.querySelector('[data-testid="guest-pending"]') !== null,
+}));
+check("T13 failed 行显示为失败提示（不是正常回复）", failedRow.rows === 1 && /处理失败/.test(failedRow.text), JSON.stringify(failedRow).slice(0, 140));
+check("T14 failed 之后不再显示「等待主人处理」", failedRow.pending === false);
+
+/* 轮询必须停：再等 7 秒（超过 mock 的 6 秒自动批准窗口），不应冒出新消息 */
+await page.waitForTimeout(7000);
+const afterWait = await page.evaluate(() => ({
+  total: document.querySelectorAll('[data-testid="guest-message"]').length,
+  pending: document.querySelector('[data-testid="guest-pending"]') !== null,
+}));
+// 2 条 user + 1 条 approved + 1 条 failed = 4；7 秒（> mock 的 6 秒窗口）后**不再增长**。
+check("T15 failed 之后轮询已停（7 秒内不新增消息、无 pending）", afterWait.total === 4 && afterWait.pending === false, JSON.stringify(afterWait));
+
 /* 返回列表：行在、label 对 */
 await page.getByRole("button", { name: "返回对话列表" }).click();
 await page.waitForSelector('[data-testid="guest-session-row"]', { timeout: 8000 }).catch(() => {});

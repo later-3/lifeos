@@ -97,7 +97,7 @@
 |---|---|---|
 | `sessions()` | `GET /api/guest/sessions` | `{items:[{sessionId, title?, agentId?, projectId?, updatedAt?}]}` |
 | `createSession(scope)` | `POST /api/guest/sessions` | 会话行；scope 越界 → 403 `scope_forbidden` |
-| `messages(id)` | `GET /api/guest/sessions/:id/messages` | `{items:[{id, role:"user"\|"assistant", text, at}]}`（**只含自己的 user + 已批准的回复**） |
+| `messages(id)` | `GET /api/guest/sessions/:id/messages` | `{items:[{id, role:"user"\|"assistant", text, at, state?: "failed"}]}`（**只含自己的 user + 已批准的回复 + 失败行**） |
 | `sendMessage(id,text)` | `POST /api/guest/sessions/:id/messages` | `202 {messageId, state:"pending"\|"approved"\|"failed"}` |
 
 - **label**：`scopeLabelOf()` 优先用后端 `label`，否则 `agentName · projectName`（有任务再加 ` · 任务`），缺名字才回退 id。
@@ -115,6 +115,8 @@ pending 期间每 3 秒静默拉一次 `messages`；出现 approved 的 assistan
 - `POST` 后 assistant 回复是 `pending`，`approveAt = +6s`，下一次 `GET` 时到点翻成 approved
   （**演示用自动批准**；真实实现是主人在 M3 的审批界面点批准）；
 - 邀请码 `autoReply=true` → 直接 approved；种子含 1 条已批准会话（小明）。
+- **失败行**：assistant 行带 `state:"failed"`、`text:"处理失败，请稍后再试"`；界面显示失败提示（danger 语义色），
+  并**撤掉「等待主人处理」、停止轮询**（失败不是"还在等"）。mock 的演示触发：发送文本里带「失败」二字。
 
 ### 明确不做
 

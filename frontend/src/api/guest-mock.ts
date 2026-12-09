@@ -51,7 +51,7 @@ type MockMessage = {
   role: "user" | "assistant";
   text: string;
   at: string;
-  state?: "pending" | "approved";
+  state?: "pending" | "approved" | "failed";
   /** 演示用：到这个时刻自动变 approved（真实实现是主人点批准，M2c 没有审批 UI）。 */
   approveAt?: number;
 };
@@ -477,8 +477,13 @@ function route(state: MockState, path: string, method: string, body?: unknown): 
         if (method === "GET") {
           // 契约 §4：只下发自己的 user 消息 + **已批准**的回复（pending 不可见）。
           const items = session.messages
-            .filter((message) => message.role === "user" || message.state === "approved")
-            .map((message) => ({ id: message.id, role: message.role, text: message.text, at: message.at }));
+            // failed 行要下发（契约 §4：访客看得到"处理失败"），pending 仍不下发。
+            .filter((message) => message.role === "user" || message.state === "approved" || message.state === "failed")
+            .map((message) => ({
+              id: message.id, role: message.role, text: message.text, at: message.at,
+              // 失败标记必须随行下发（M2c）：界面据此显示失败提示并停掉 pending 轮询。
+              ...(message.state === "failed" ? { state: "failed" as const } : {}),
+            }));
           return ok({ items });
         }
         if (method === "POST") {
@@ -488,6 +493,19 @@ function route(state: MockState, path: string, method: string, body?: unknown): 
           const invite = state.invites.find((entry) => entry.id === user.inviteId);
           const autoReply = invite?.autoReply === true;
           const userMessage: MockMessage = { id: `gm_${state.seq++}`, role: "user", text, at: iso(now()) };
+          /*
+           * 演示用失败用例（M2c 的 failed 覆盖）：文本里带「失败」→ Agent 处理失败。
+           * 真实实现里 failed 由 Agent 运行失败产生（契约 §4），跟文本无关。
+           */
+          if (text.includes("失败")) {
+            const failed: MockMessage = {
+              id: `gm_${state.seq++}`, role: "assistant", state: "failed",
+              text: "处理失败，请稍后再试", at: iso(now()),
+            };
+            session.messages.push(userMessage, failed);
+            session.updatedAt = iso(now());
+            return { status: 202, body: { messageId: userMessage.id, state: "failed" } };
+          }
           const reply: MockMessage = {
             id: `gm_${state.seq++}`, role: "assistant", at: iso(now()),
             text: `（演示回复）收到「${text.slice(0, 40)}」。${autoReply ? "" : "主人批准后你才会看到这句。"}`,

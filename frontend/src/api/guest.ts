@@ -133,6 +133,11 @@ export type GuestMessage = {
   role: "user" | "assistant";
   text: string;
   at: string;
+  /**
+   * 只出现在 assistant 行上：`failed` = Agent 处理失败（契约 §4）。
+   * 它不是"等待主人处理"——界面要显示失败提示，并**停止 pending 轮询**。
+   */
+  state?: "failed";
 };
 
 /** `POST /messages` 的 202：消息已受理，回复进审批闸门（pending / autoReply 直接 approved）。 */
