@@ -101,6 +101,8 @@
 | `sendMessage(id,text)` | `POST /api/guest/sessions/:id/messages` | `202 {messageId, state:"pending"\|"approved"\|"failed"}` |
 
 - **label**：`scopeLabelOf()` 优先用后端 `label`，否则 `agentName · projectName`（有任务再加 ` · 任务`），缺名字才回退 id。
+- **会话标题是对象**：`title` 与普通 session row 同形（`{raw, display}`，`src/session-rows.ts:35` 的 `RowTitle`）；
+  渲染统一走 `sessionTitleText()`（`display → raw → 兜底`）。把它当字符串会 React #31——刷新已有会话时整页崩（2026-12-09 P1 抓到，M2c 的 mock 当初给的是字符串）。
 - **消息渲染**复用 `views/Message.tsx` 的 `MessageView`（markdown/复制/主题与主人侧同一套），不写第二套气泡。
 
 ### pending 的可见性
@@ -123,9 +125,30 @@ pending 期间每 3 秒静默拉一次 `messages`；出现 approved 的 assistan
 主人侧访客组/审批 UI、审批/改稿/拒绝（M3）、真 API 联调（M2e/M2d）、e2e；
 M1 的注册/登录/设置不动。
 
+## M2d：主人侧的「访客」组（2026-12-09）
+
+主人打开自己的主界面时，左栏项目列表之后多一个 **访客** 组（`views/guest-owner-group.tsx`）：
+
+```
+访客 (3)            ← 组头：会话总数，可折叠
+  小明  2 条 · 最近 10 分钟前     ← 用户行（可折叠）
+    今天
+      怎么开始看这个项目 · Life OS Agent · workspace · 10 分钟前   ← 会话行，点开 = 普通 session
+    昨天
+      …
+  老张  1 条 · 最近 5 小时前
+```
+
+- **数据**：`guestOwner.sessions()` → `GET /api/guest/sessions`（**owner API**，本地主人、无 guest cookie，可选 `?user/?invite/?agent`）。
+  它与访客侧的 `guestAuth` 是两个调用面：前者回答"所有人"，后者按 cookie 过滤到"我自己"并会触发 mock 探测。
+- **排序**：用户按最近活跃倒序；用户内会话按时间倒序，按天分桶（今天 / 昨天 / 日期）。
+- **点开**：走 App 的 `openSession`（现有普通 session 视图，含工具），不新造消息渲染。
+- **不显示邀请码明文**：行里只有 `username` 与会话信息；码的管理在设置·访客（M1）。
+- **不做**（M3/M4）：回复框、审批、改稿/拒绝、未读/read。
+
 ## 验收
 
-- 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（12 条，T1–T12：label/空态/新建/发送/pending/approved/继续）。
+- 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）。
 - 证据：Task `0002` 的 `evidence/shots/`（注册、登录、首页、无效码、设置·邀请码、设置·用户、手机）。
 
 ## 明确不做（v1）

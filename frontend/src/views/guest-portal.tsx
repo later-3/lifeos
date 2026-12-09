@@ -32,7 +32,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   emailProblem, guestAuth, guestErrorCode, guestErrorText, guestModeNow, isEmail,
-  oneTimeCodeProblem, scopeLabelOf, usernameProblem,
+  oneTimeCodeProblem, scopeLabelOf, sessionTitleText, usernameProblem,
   type GuestMe, type GuestMessage, type GuestScopeView, type GuestSessionRow,
 } from "../api/guest";
 import { relativeTime } from "../api/relative-time";
@@ -457,7 +457,7 @@ export default function GuestPortal({ code }: { code: string }) {
               <AppIcon name="arrow-left" size={18} />
             </IconButton>
             <div className="min-w-0 flex-1">
-              <p className="truncate text-meta font-medium text-ink-900">{activeSession.title ?? "对话"}</p>
+              <p className="truncate text-meta font-medium text-ink-900">{sessionTitleText(activeSession.title)}</p>
               <p className="truncate text-micro text-ink-500">{label ?? "—"} · 只读访问</p>
             </div>
           </div>
@@ -641,7 +641,7 @@ export default function GuestPortal({ code }: { code: string }) {
                           className="flex min-h-11 w-full items-center gap-2 rounded-control px-1 text-left transition-colors hover:bg-wash-hover sm:min-h-9">
                           <AppIcon name="message-circle" size={16} className="shrink-0 text-ink-500" />
                           <span className="min-w-0 flex-1">
-                            <span className="block truncate text-body text-ink-900">{session.title ?? "对话"}</span>
+                            <span className="block truncate text-body text-ink-900">{sessionTitleText(session.title)}</span>
                             <span className="block truncate text-micro text-ink-500">
                               {label ?? "—"} · 最近 {relativeTime(session.updatedAt)}
                             </span>

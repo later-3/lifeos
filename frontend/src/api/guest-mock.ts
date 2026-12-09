@@ -28,7 +28,7 @@
  * 它们只是**演示数据**，界面必须显示「演示数据」标记。
  */
 
-import type { GuestInvite, GuestScope, GuestUser } from "./guest";
+import type { GuestInvite, GuestScope, GuestSessionTitle, GuestUser } from "./guest";
 import { readGuestNames } from "./guest-names";
 
 /** 契约 §1：12 位、去掉易混字符（I/L/O/U/0/1）。 */
@@ -63,7 +63,7 @@ type MockSession = {
   projectId: string;
   featureId?: string;
   taskId?: string;
-  title: string;
+  title: GuestSessionTitle;
   createdAt: string;
   updatedAt: string;
   messages: MockMessage[];
@@ -181,7 +181,7 @@ function seed(): MockState {
     sessions: [
       {
         sessionId: "gs_demo1", userId: "usr_demo1", agentId: "lifeosagent", projectId: "workspace",
-        title: "帮我看看这个项目怎么开始",
+        title: { raw: "帮我看看这个项目怎么开始", display: "帮我看看这个项目怎么开始" },
         createdAt: iso(now() - 26 * 60 * 60 * 1000), updatedAt: iso(now() - 2 * 60 * 60 * 1000),
         messages: [
           { id: "gm_1", role: "user", text: "这个项目从哪开始看？", at: iso(now() - 26 * 60 * 60 * 1000) },
@@ -464,7 +464,7 @@ function route(state: MockState, path: string, method: string, body?: unknown): 
           agentId: String(input.agentId), projectId: String(input.projectId),
           ...(typeof input.featureId === "string" ? { featureId: input.featureId } : {}),
           ...(typeof input.taskId === "string" ? { taskId: input.taskId } : {}),
-          title: "新对话", createdAt: iso(now()), updatedAt: iso(now()), messages: [],
+          title: { raw: "新对话", display: "新对话" }, createdAt: iso(now()), updatedAt: iso(now()), messages: [],
         };
         state.sessions.push(session);
         return ok(rowOf(session));
