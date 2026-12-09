@@ -347,9 +347,12 @@ async function createHostedSession(
       sessionEntries: sessionManager,
       // 建 Task 即进入它：会话指针指向新 Task（下一轮装配读取），与用户在界面里 /task 切换是同一件事
       // 进入即切换（协议 §7）：写会话指针，下一轮装配生效；校验与写指针共用 setSessionTask
-      onEnterTask: async (taskId) => {
-        const result = await setSessionTask(agentId, sessionManager.getSessionId(), taskId);
-        if (!result.ok) throw new Error(`无法进入 Task ${taskId}：${result.reason}`);
+      onEnterTask: async (taskId, featureId) => {
+        // featureId 必须穿下来：同号 Task 只靠 id 会 task_ambiguous（Task 0074）
+        const result = await setSessionTask(agentId, sessionManager.getSessionId(), taskId, featureId);
+        if (!result.ok) {
+          throw new Error(`无法进入 Task ${taskId}${featureId === undefined ? "" : `（feature ${featureId}）`}：${result.reason}`);
+        }
       },
     }),
     ...(model !== undefined ? { model } : {}),

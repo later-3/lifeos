@@ -13,6 +13,13 @@ import { createSession, getSession, setSessionTask, deleteSession, ensureTurnSha
 import { createTask, ensureDefaultTask, listTasks } from "../src/tasks.ts";
 import { createAgent } from "../src/agents.ts";
 import { createAgentTools } from "../src/agent-tools.ts";
+
+/** 按名字取工具：工具集合会增长，位置不稳；位置解构会静默拿错工具（Task 0074）。 */
+const byName = (tools, name) => {
+  const tool = tools.find((candidate) => candidate.name === name);
+  if (tool === undefined) throw new Error(`工具不存在：${name}`);
+  return tool;
+};
 import { registerProject } from "../src/projects.ts";
 
 async function freshHome() {

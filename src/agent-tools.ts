@@ -73,7 +73,7 @@ export type ToolContext = {
   /**
    * 进入一个 Task：由宿主把会话指针指向它，下一轮装配生效（建 Task 即进入、接已有 Task 也走这里）。
    */
-  onEnterTask?: (taskId: string) => void | Promise<void>;
+  onEnterTask?: (taskId: string, featureId?: string) => void | Promise<void>;
   /**
    * 本会话的条目写入器（Task 0034 · P1 · P0-1）。
    *
@@ -560,7 +560,7 @@ export function createAgentTools(ctx: ToolContext) {
        * 给别的 Agent 建 task 时，那条 task 不是"我在做的工作"，把它写进我的指针会让我
        * 下一轮拿着别人的 task.md 干活。
        */
-      if (!isForeign) await ctx.onEnterTask?.(task.id);
+      if (!isForeign) await ctx.onEnterTask?.(task.id, task.featureId);
       const files = task.docs ?? [];
       // 工作区 / 提交身份没建起来必须让人看见（协议 §3.7 «提交与署名»）：
       // 静默的话 Agent 会以为自己在工作区里提交，实际落成用户的全局身份。
@@ -779,15 +779,43 @@ export function createAgentTools(ctx: ToolContext) {
     ],
     parameters: Type.Object({
       taskId: Type.String({ description: "Task number (e.g. 0002); the full directory name (0002-some-title) is also accepted" }),
+      featureId: Type.Optional(Type.String({ description: "Feature id — required when the same task number exists in several features (the error lists the candidates)." })),
     }),
     async execute(_toolCallId, params) {
-      const tasks = await listTasks(ctx);
       const wanted = params.taskId.trim();
-      const found = tasks.find((task) => task.id === wanted || task.dirName === wanted);
-      if (found === undefined) {
-        throw new Error(`No task ${wanted} in this project. Use lifeos_task_list to see the available tasks.`);
+      const wantedFeature = params.featureId?.trim();
+      /*
+       * 同号消歧（Task 0074）：复用 `locateTaskDir`（Task 0059 已实现的唯一一份）——
+       * 裸编号命中多条 → 报候选；完整目录名是**精确身份**（不按编号回落）。
+       * 改前这里自己写了一份 `tasks.find(...)`：取第一条（静默进错）+ 只传 found.id
+       * （宿主再按 id 找 → task_ambiguous，连完整目录名都进不去）。
+       */
+      const located = await locateTaskDir(ctx, wanted, wantedFeature === "" ? undefined : wantedFeature);
+      if (located.kind === "none") {
+        const candidates = await resolveTaskCandidates(ctx, wanted);
+        throw new Error(
+          `No task ${wanted} in this project`
+          + (candidates.length > 1 ? `（同号在多个 feature：${[...new Set(candidates)].join(" / ")}，请带 featureId）` : "")
+          + ". Use lifeos_task_list to see the available tasks.",
+        );
       }
-      await ctx.onEnterTask?.(found.id);
+      if (located.kind === "ambiguous") {
+        const list = located.candidates.map((entry) => `- feature ${entry.featureId} · ${entry.dirName}`).join("\n");
+        throw new Error(
+          `task_ambiguous: ${wanted} 命中 ${located.candidates.length} 条，不猜：\n${list}\n`
+          + `请带 featureId（${located.candidates.map((entry) => `"${entry.featureId}"`).join(" / ")}）。`,
+        );
+      }
+      const summary = (await listTasks(ctx)).find((task) => task.dirName === located.entry.dirName);
+      const found = {
+        id: summary?.id ?? /^(\d{4})/.exec(located.entry.dirName)?.[0] ?? wanted,
+        featureId: located.entry.featureId,
+        title: summary?.title ?? located.entry.dirName.replace(/^\d{4}-/, ""),
+        dirName: summary?.dirName ?? located.entry.dirName,
+        docPath: summary?.docPath ?? located.entry.dir,
+        path: summary?.path ?? located.entry.dir,
+      };
+      await ctx.onEnterTask?.(found.id, found.featureId);
       return {
         content: [{
           type: "text" as const,

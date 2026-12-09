@@ -99,7 +99,7 @@ test("S4c·7 读：task 不存在 → 抛可行动的错误（提示用 lifeos_t
 });
 
 test("S4c·8 两个工具名都在 LIFEOS_TOOL_NAMES 白名单里（否则注册了也调不到）", async () => {
-  const { LIFEOS_TOOL_NAMES } = await import("../src/tool-names.ts");
+  const { LIFEOS_TOOL_NAMES } = await import("../src/tool-policy.ts");
   assert.ok(LIFEOS_TOOL_NAMES.includes("lifeos_review_comments"), "白名单缺 lifeos_review_comments");
   assert.ok(LIFEOS_TOOL_NAMES.includes("lifeos_review_comment_add"), "白名单缺 lifeos_review_comment_add");
 });
@@ -190,7 +190,7 @@ test("S4h·T7 读工具的输出里带回复正文（Agent 要看到前一个人
 });
 
 test("S4h·T8 四个工具名都在白名单里", async () => {
-  const { LIFEOS_TOOL_NAMES } = await import("../src/tool-names.ts");
+  const { LIFEOS_TOOL_NAMES } = await import("../src/tool-policy.ts");
   for (const name of ["lifeos_review_comments", "lifeos_review_comment_add", "lifeos_review_comment_reply", "lifeos_review_comment_resolve"]) {
     assert.ok(LIFEOS_TOOL_NAMES.includes(name), `白名单缺 ${name}`);
   }
@@ -200,7 +200,7 @@ test("S4h·T8 四个工具名都在白名单里", async () => {
 
 test("P4·T1 lifeos_review_state 已注册且在白名单里", async () => {
   assert.ok(byName("lifeos_review_state"), "缺 lifeos_review_state");
-  const { LIFEOS_TOOL_NAMES } = await import("../src/tool-names.ts");
+  const { LIFEOS_TOOL_NAMES } = await import("../src/tool-policy.ts");
   assert.ok(LIFEOS_TOOL_NAMES.includes("lifeos_review_state"), "白名单缺 lifeos_review_state");
 });
 
@@ -241,7 +241,7 @@ test.after(() => { rmSync(HOME, { recursive: true, force: true }); });
 
 test("D32·T1 lifeos_review_open 已注册且在白名单里", async () => {
   assert.ok(byName("lifeos_review_open"), "缺 lifeos_review_open");
-  const { LIFEOS_TOOL_NAMES } = await import("../src/tool-names.ts");
+  const { LIFEOS_TOOL_NAMES } = await import("../src/tool-policy.ts");
   assert.ok(LIFEOS_TOOL_NAMES.includes("lifeos_review_open"), "白名单缺 lifeos_review_open");
 });
 

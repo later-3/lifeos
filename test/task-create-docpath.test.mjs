@@ -16,6 +16,13 @@ import { promisify } from "node:util";
 import { installHome } from "../src/home.ts";
 import { createAgentTools } from "../src/agent-tools.ts";
 
+/** 按名字取工具：工具集合会增长，位置不稳；位置解构会静默拿错工具（Task 0074）。 */
+const byName = (tools, name) => {
+  const tool = tools.find((candidate) => candidate.name === name);
+  if (tool === undefined) throw new Error(`工具不存在：${name}`);
+  return tool;
+};
+
 const run = promisify(execFile);
 const git = async (cwd, args) =>
   (await run("git", ["-C", cwd, "-c", "core.quotePath=false", "-c", "user.email=t@t", "-c", "user.name=t", ...args], { timeout: 60_000 })).stdout;
@@ -38,7 +45,7 @@ const exists = async (path) => access(path).then(() => true, () => false);
 
 test("L1-1 回执正文里的路径就是工作区文档路径：用它 ls 得到 task.md（主区那份不存在）", async () => {
   await gitHome();
-  const [, , taskCreate] = createAgentTools(ctx);
+  const taskCreate = byName(createAgentTools(ctx), "lifeos_task_create");
   const created = await taskCreate.execute("c1", { title: "回执路径", type: "general", category: "G" });
 
   const text = created.content[0].text;
@@ -59,7 +66,7 @@ test("L1-1 回执正文里的路径就是工作区文档路径：用它 ls 得�
 
 test("L1-2 用回执路径写文件 → 落在工作区（git status 能看到），主区干净", async () => {
   const home = await gitHome();
-  const [, , taskCreate] = createAgentTools(ctx);
+  const taskCreate = byName(createAgentTools(ctx), "lifeos_task_create");
   const created = await taskCreate.execute("c2", { title: "写入落点", type: "general", category: "G" });
   const docPath = created.details.docPath;
   const mountPath = created.details.mountPath;
@@ -80,7 +87,7 @@ test("L1-2 用回执路径写文件 → 落在工作区（git status 能看到�
 
 test("L1-3 details 同时给两个路径，且名字能看出哪个是挂载点", async () => {
   await gitHome();
-  const [, , taskCreate] = createAgentTools(ctx);
+  const taskCreate = byName(createAgentTools(ctx), "lifeos_task_create");
   const created = await taskCreate.execute("c3", { title: "两个路径", type: "general", category: "G" });
   const details = created.details;
 
@@ -104,7 +111,9 @@ test("L1-4 活性：把回执改回 task.path，L1-1 与 L1-2 必须红", async 
 
 test("L1-5 lifeos_task_enter 的返回同样给文档路径", async () => {
   await gitHome();
-  const [, , taskCreate, , taskEnter] = createAgentTools(ctx);
+  const tools = createAgentTools(ctx);
+  const taskCreate = byName(tools, "lifeos_task_create");
+  const taskEnter = byName(tools, "lifeos_task_enter");
   await taskCreate.execute("e1", { title: "进入用的任务", type: "general", category: "G" });
   const entered = await taskEnter.execute("e2", { taskId: "0002" });
 
