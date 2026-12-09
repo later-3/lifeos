@@ -7,12 +7,12 @@
 // - 模板选择（协议 §3.7）：Agent × 项目 → 共享项目 → 协议默认；找到第一份就用，不合并。
 // - 业务动作只在这里；Pi 工具（src/agent-tools.ts）与 HTTP 都调它。
 import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { resolveHome } from "./home.ts";
 import { readProjectManifest, sanitizeSegment } from "./projects.ts";
 import { ensureTaskSkeleton, skeletonText, ensureFeatureLayer, ensureFeatureRoot, ensureDefaultFeature } from "./project-skeleton.ts";
 import { appendFeatureTaskEntry } from "./features.ts";
-import { createTaskWorktrees } from "./task-worktree.ts";
+import { commitMainPaths, createTaskWorktrees } from "./task-worktree.ts";
 import { taskDocRootOf } from "./task-doc-path.ts";
 import {
   DEFAULT_FEATURE_ID,
@@ -606,6 +606,22 @@ export async function createTask(ctx: TaskContext, input: {
       });
       if ("code" in registered) {
         skipped.push(`feature.json.tasks[] 没登记上（${registered.code}: ${registered.message}）—— Task 已建好，但派发会报 task_not_in_feature；用 lifeos_feature_add_task 补登记`);
+      } else if (worktrees.created.home !== undefined) {
+        /*
+         * 登记写的是**主区**的共享 `feature.json`，而「建工作区前存档」已经在它之前跑完
+         * ⇒ 这一笔写入没人收，主区就脏着；紧接着的 `lifeos_merge` 家目录源必报 dirty
+         *（2026-12-09 · 01-background 三次实测；本 Task 修的就是它）。
+         * 所以当场以系统身份提交**这一条路径**（不是 `-A`：主区的其它改动不归建 Task 管）。
+         *
+         * 只在真建了家目录工作区时做：没有 git 主区就没有「主区干净」这回事（兼容路径）。
+         * 失败不阻断建 Task（文档已建好），原因进 skipped 通道（backend 2.9：不静默）。
+         */
+        const home = resolveHome();
+        const featureFile = relative(home, join(sharedFeatureDirOf(ctx.projectId, featureId), "feature.json"));
+        const committed = await commitMainPaths(home, [featureFile], "chore: 建 Task 后登记（自动）");
+        if (committed.skipped !== undefined) {
+          skipped.push(`feature.json 已登记，但自动提交没完成（${committed.skipped}）—— 主区会留一条未提交改动，合并前手动提交一次`);
+        }
       }
     }
     // 工作区没建出来 / 提交身份没写进去的原因一并交上去：都是**不报错但会默默变坏**的情况，
