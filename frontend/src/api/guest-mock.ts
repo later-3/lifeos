@@ -189,7 +189,11 @@ export function resetGuestMock(): void {
 
 type Reply = { status: number; body: unknown };
 const ok = (body: unknown = {}): Reply => ({ status: 200, body });
-const fail = (status: number, code: string): Reply => ({ status, body: { code } });
+/**
+ * 错误信封必须与真实后端同一形状（契约 v1.3）：`{error:{code,message}}`。
+ * 一份形状两种实现——前端 `request()` 只解析这一种。
+ */
+const fail = (status: number, code: string): Reply => ({ status, body: { error: { code } } });
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const norm = (value: string) => value.trim().toLowerCase();
 

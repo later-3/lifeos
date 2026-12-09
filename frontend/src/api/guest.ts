@@ -220,9 +220,13 @@ async function resolveMode(): Promise<GuestMode> {
   probing = (async () => {
     try {
       const response = await fetch(`/api/guest/invite/${PROBE_CODE}`, { credentials: "same-origin" });
-      const body = (await response.json().catch(() => undefined)) as { code?: unknown } | undefined;
-      // 契约 §8：无效码 = 401 + invite_invalid。拿到它说明后端在。
-      mode = response.status === 401 && body?.code === "invite_invalid" ? "real" : "mock";
+      const body = (await response.json().catch(() => undefined)) as { valid?: unknown } | undefined;
+      /*
+       * 契约 v1.3 §7/§8：公开端点 `GET /api/guest/invite/:code` **恒 200**，用 `{valid, reason}`
+       * 表达有效/无效（无效码不再回 401 —— 401 `invite_invalid` 只留给注册/登录）。
+       * 判据因此是"200 且 `valid` 是布尔"；拿到 HTML/404/网络错误 = 后端没起。
+       */
+      mode = response.status === 200 && typeof body?.valid === "boolean" ? "real" : "mock";
     } catch {
       mode = "mock";
     }
@@ -260,9 +264,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     raw = { status: response.status, body: parsed };
   }
   if (raw.status >= 200 && raw.status < 300) return raw.body as T;
-  const envelope = raw.body as { code?: unknown; message?: unknown } | undefined;
-  const code = typeof envelope?.code === "string" ? envelope.code : "request_failed";
-  const message = typeof envelope?.message === "string" ? envelope.message : GUEST_ERROR_COPY[code] ?? code;
+  /*
+   * 错误信封（契约 v1.3 §8 / `specs/code/api/api.md` 2.1）：`{error:{code,message}}`。
+   * mock 也发这个形状（`guest-mock.ts` 的 `fail()`）——**一份形状**，两种实现。
+   */
+  const envelope = raw.body as { error?: { code?: unknown; message?: unknown } } | undefined;
+  const code = typeof envelope?.error?.code === "string" ? envelope.error.code : "request_failed";
+  const message = typeof envelope?.error?.message === "string" ? envelope.error.message : GUEST_ERROR_COPY[code] ?? code;
   throw new GuestFailure(code, message, raw.status);
 }
 
@@ -320,12 +328,32 @@ export const guestApi = {
 
 /* ── 访客段（契约 §7 访客表）────────────────────────────────────────── */
 
-export type GuestInvitePublic = { note?: string; expiresAt?: string; requireApproval?: boolean };
+/**
+ * `GET /api/guest/invite/:code` 的公开返回（契约 v1.3）：**恒 200**，
+ * 用 `valid` 表达可用性；`note` 只给注册/登录后的 `/me`（公开端点不泄露主人备注的语义另说）。
+ */
+export type GuestInvitePublic = {
+  valid?: boolean;
+  reason?: string | null;
+  note?: string;
+  expiresAt?: string;
+  requireApproval?: boolean;
+};
 
 export const guestAuth = {
-  /** 公开：码是否可用。**不返回任何用户信息**（契约 §7）。 */
-  invite: async (code: string): Promise<GuestInvitePublic> =>
-    request<GuestInvitePublic>(`/api/guest/invite/${encodeURIComponent(code)}`),
+  /**
+   * 公开：码是否可用。**不返回任何用户信息**（契约 §7）。
+   *
+   * v1.3 起无效码是 `200 {valid:false,reason}` 而不是 401 —— 所以"不可用"要在这里判，
+   * 转成与注册/登录一致的 `invite_invalid`（同一个错误码，界面只有一套文案与分支）。
+   */
+  invite: async (code: string): Promise<GuestInvitePublic> => {
+    const body = await request<GuestInvitePublic>(`/api/guest/invite/${encodeURIComponent(code)}`);
+    if (body.valid === false) {
+      throw new GuestFailure("invite_invalid", GUEST_ERROR_COPY.invite_invalid ?? "invite_invalid", 200);
+    }
+    return body;
+  },
 
   register: async (code: string, username: string, email: string): Promise<GuestMe> =>
     request<GuestMe>("/api/guest/register", json({ code, username: username.trim(), email: email.trim() })),
