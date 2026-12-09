@@ -2876,6 +2876,21 @@ const SHOTS = [
       document.querySelector('nav[aria-label="左侧图标轨"] button[aria-label="收起对话"]')?.click();
     });
     await shotPage.waitForTimeout(400);
+  }, undefined, async (shotPage) => {
+    /*
+     * 通知铃的未读角标是**动态数据**：通知来一条/读一条它就变（要么出现，要么数字变），
+     * 而截图基线只比骨架（testing 2.9：用户正常使用就会漂的东西不进基线）。
+     * 现状：`baselines/empty.png` 里锁进了一枚“1”角标（右上角铃铛）——
+     * 它是旧夹具恰好碰上“当时有一条未读”的结果，不是设计上要固定的东西。
+     *
+     * Task 0005：empty 截图把 notices 固定成“无未读”，横幅不渲染角标 → 截图不含动态数据，
+     * 且**不更新基线**（只读夹具，不动 dev home 的真实通知；testing 2.1 门禁不写状态）。
+     * 活性：删掉这条 mock，在“有未读”的 dev home 上跑 → 角标重新出现，基线差异超阈。
+     */
+    await shotPage.route(/\/api\/agents\/[^/]+\/notices$/, async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [], unread: 0 }) });
+    });
   }],
   ["picker.png", 1600, async (shotPage) => {
     // 选择器的目录列表是用户的文件系统（新增 state/、logs/ 等就会变高）：基线用固定的目录列表，只比对话框骨架。

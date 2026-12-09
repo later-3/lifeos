@@ -5861,7 +5861,37 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           </div>
           <span className="ml-auto" />
           {/*
-            手机头部（P7-S5）：标题之后**只留一个 ⋯**，其余 4 个动作进动作层。
+            通知中心（E2）：铃铛 + 未读角标。**桌面与手机都放**——
+            手机上它比"完整历史"更常被需要（后台会话的结果只能从这里回查）。
+
+            位置（Task 0005）：必须在 `MobileHeaderActions`（⋯）**之前**。
+            动作层用 `left-11 right-11` 定位，右侧那 44px 留的是 ⋯ 本身（它是"收起"的唯一入口，
+            被动作层盖住就关不掉）；铃若排在 ⋯ 右边，那 44px 就留给铃、动作层正好压住 ⋯——
+            实测 320/360/390 三档"再点 ⋯ 可关"全红，就是这个顺序造成的。
+          */}
+          <span className="relative shrink-0">
+            <IconButton label={unreadOf(notices, agent?.id) > 0 ? `通知（${unreadOf(notices, agent?.id)} 条未读）` : "通知"}
+              size="lg" active={noticesOpen}
+              onClick={() => { setNoticesOpen((open) => !open); if (!noticesOpen && agent !== undefined) void loadNotices(agent.id); }}>
+              <AppIcon name="bell" size={16} />
+            </IconButton>
+            {unreadOf(notices, agent?.id) > 0 && (
+              /*
+               * 角标：与列表行同一套语义色（`success-soft`/`success`，frontend 2.14）。
+               * 数字上限显示 9+：角标是"有没有"的信号，精确数字在抽屉里。
+               */
+              // 尺寸走内联 style：角标是"有没有新通知"的信号，14px 是它的可读下限
+              // （tokens 里没有这么小的档，硬套一个更大的 token 会让角标盖住铃铛）。
+              <span data-testid="notices-badge" aria-hidden="true"
+                className="pointer-events-none absolute -right-0.5 -top-0.5 rounded-full bg-success px-1 text-center text-white"
+                style={{ minWidth: 14, height: 14, fontSize: 10, lineHeight: "14px" }}>
+                {unreadOf(notices, agent?.id) > 9 ? "9+" : unreadOf(notices, agent?.id)}
+              </span>
+            )}
+          </span>
+          {/*
+            手机头部（P7-S5）：标题之后**只有一个 ⋯**（外加刻意保留的铃，排在它左边），
+            其余 4 个动作进动作层。⋯ 必须是这一行**最右**的控件——动作层的 `right-11` 靠它定界。
             改之前平铺 6 个图标，标题可用宽度实测 430→78px / 390→38px / 360→**8px** / ≤336→**0px**。
             动作是声明式注册（规范 2.3），加动作只改这个数组，不改布局。
           */}
@@ -5891,30 +5921,6 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           {/* 快捷显示设置（老位置）：桌面显示、手机隐藏（手机去设置页）。
               className 里用 `hidden sm:inline-flex` 会让 IconButton 自带的 inline-flex 失效，
               所以外面套一层条件渲染的容器 —— 与页面里其它"手机不渲染"的写法一致。 */}
-          {/*
-            通知中心（E2）：铃铛 + 未读角标。**桌面与手机都放**——
-            手机上它比"完整历史"更常被需要（后台会话的结果只能从这里回查）。
-          */}
-          <span className="relative shrink-0">
-            <IconButton label={unreadOf(notices, agent?.id) > 0 ? `通知（${unreadOf(notices, agent?.id)} 条未读）` : "通知"}
-              size="lg" active={noticesOpen}
-              onClick={() => { setNoticesOpen((open) => !open); if (!noticesOpen && agent !== undefined) void loadNotices(agent.id); }}>
-              <AppIcon name="bell" size={16} />
-            </IconButton>
-            {unreadOf(notices, agent?.id) > 0 && (
-              /*
-               * 角标：与列表行同一套语义色（`success-soft`/`success`，frontend 2.14）。
-               * 数字上限显示 9+：角标是"有没有"的信号，精确数字在抽屉里。
-               */
-              // 尺寸走内联 style：角标是"有没有新通知"的信号，14px 是它的可读下限
-              // （tokens 里没有这么小的档，硬套一个更大的 token 会让角标盖住铃铛）。
-              <span data-testid="notices-badge" aria-hidden="true"
-                className="pointer-events-none absolute -right-0.5 -top-0.5 rounded-full bg-success px-1 text-center text-white"
-                style={{ minWidth: 14, height: 14, fontSize: 10, lineHeight: "14px" }}>
-                {unreadOf(notices, agent?.id) > 9 ? "9+" : unreadOf(notices, agent?.id)}
-              </span>
-            )}
-          </span>
           {!isMobile && (
             <DisplayPrefsPanel prefs={prefs} viewport={viewportWidth} onChange={setPrefs}
               open={displayPrefsOpen} onOpenChange={setDisplayPrefsOpen} />
