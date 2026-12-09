@@ -1,0 +1,146 @@
+#!/usr/bin/env node
+/**
+ * 主人侧「访客」组（场景一 M2d）的界面契约。
+ *
+ * 锁什么：
+ * 1. 左栏有「访客」组，计数 = owner API 的会话数；展开是**用户**，再展开是**会话**（按日期分桶）；
+ * 2. 行里只有用户名/会话信息，**不出现邀请码明文**；
+ * 3. 点一条会话 → 走现有普通 session 视图（能读到那条会话的消息）；
+ * 4. 空态、错态（带重试）。
+ *
+ * 运行：`APP_URL=http://localhost:5176 node frontend/test/guest-owner.mjs`
+ * 数据全部 route-mock（owner API 在 M2a 后端里，M2d 只做前端）。
+ */
+import pw from "/Users/xulater/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright-core/index.js";
+
+const { chromium } = pw;
+const APP_URL = process.env.APP_URL ?? "http://localhost:5173";
+const results = [];
+const check = (name, ok, detail = "") => {
+  results.push({ name, ok });
+  console.log(`${ok ? "✔" : "✖"} ${name}${detail === "" ? "" : `  → ${detail}`}`);
+};
+
+const NOW = Date.now();
+const iso = (ms) => new Date(NOW - ms).toISOString();
+const ROWS = [
+  // 小明：今天 + 昨天各一条
+  {
+    sessionId: "gs_a1", title: "怎么开始看这个项目", agentId: "lifeosagent", projectId: "workspace",
+    lastActiveAt: iso(10 * 60 * 1000), updatedAt: iso(10 * 60 * 1000), createdAt: iso(3 * 60 * 60 * 1000),
+    guest: { userId: "gu1", username: "小明", inviteId: "inv_x" },
+  },
+  {
+    sessionId: "gs_a2", title: "昨天的那个问题", agentId: "lifeosagent", projectId: "workspace",
+    lastActiveAt: iso(26 * 60 * 60 * 1000), updatedAt: iso(26 * 60 * 60 * 1000), createdAt: iso(30 * 60 * 60 * 1000),
+    guest: { userId: "gu1", username: "小明", inviteId: "inv_x" },
+  },
+  {
+    sessionId: "gs_b1", title: "老张的提问", agentId: "lifeosagent", projectId: "workspace",
+    lastActiveAt: iso(5 * 60 * 60 * 1000), updatedAt: iso(5 * 60 * 60 * 1000), createdAt: iso(6 * 60 * 60 * 1000),
+    guest: { userId: "gu2", username: "老张", inviteId: "inv_y" },
+  },
+];
+
+const browser = await chromium.launch({ headless: true });
+
+async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
+  const json = (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  let failedOnce = false;
+  const AGENT = { schemaVersion: 1, id: "lifeosagent", name: "Life OS Agent", defaultProjectId: "workspace" };
+  const PROJECT = { id: "workspace", name: "workspace", isDefault: true };
+  const row = {
+    sessionId: "gs_a1", title: { raw: "怎么开始看这个项目", display: "怎么开始看这个项目" }, project: PROJECT,
+    task: null, peer: null, counts: { user: 1, assistant: 1, toolResult: 0, system: 0, total: 2 },
+    time: { createdAt: iso(3 * 60 * 60 * 1000), lastActivityAt: iso(10 * 60 * 1000), fileModifiedAt: iso(10 * 60 * 1000) },
+    activity: { state: "idle" }, isDefault: false,
+  };
+  await page.route((url) => {
+    const path = new URL(url).pathname;
+    return path.startsWith("/api/") && !path.startsWith("/api/guest/invite/");
+  }, async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/agents") return json(route, { items: [AGENT] });
+    if (path === "/api/profile") return json(route, { id: "xu", name: "xu" });
+    if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [PROJECT] });
+    if (/\/groups$/.test(path)) return json(route, { items: [{ project: PROJECT, sessions: [row] }] });
+    if (/\/sessions\/[^/]+$/.test(path) && path.startsWith("/api/agents/")) {
+      return json(route, {
+        messages: [{ id: "m1", role: "user", text: "访客的问题请回答", blocks: [{ type: "text", text: "访客的问题请回答" }] }],
+        meta: { running: false },
+      });
+    }
+    if (path === "/api/guest/sessions") {
+      if (ownerFail && !failedOnce) { failedOnce = true; return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: { code: "internal", message: "读不到访客会话" } }) }); }
+      return json(route, { items: empty ? [] : ROWS });
+    }
+    return json(route, { items: [] });
+  });
+}
+
+{
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+  const page = await context.newPage();
+  await bootstrap(page);
+  await page.goto(APP_URL, { waitUntil: "networkidle" });
+  await page.waitForSelector('[data-testid="guest-owner-group"]', { timeout: 8000 }).catch(() => {});
+  check("T1 左栏出现「访客」组", (await page.locator('[data-testid="guest-owner-group"]').count()) === 1);
+
+  const headerText = await page.locator('[data-testid="guest-owner-header"]').innerText().catch(() => "");
+  check("T2 组头显示计数（3）", /访客/.test(headerText) && /3/.test(headerText), headerText.replace(/\n/g, " | "));
+
+  await page.waitForSelector('[data-testid="guest-owner-user"]', { timeout: 8000 }).catch(() => {});
+  const userCount = await page.locator('[data-testid="guest-owner-user"]').count();
+  check("T3 展开组 → 用户列表（2 人）", userCount === 2, `${userCount} 人`);
+
+  const bodyText = await page.locator('[data-testid="guest-owner-group"]').innerText();
+  check("T4 不显示邀请码明文（只有用户名）", /小明/.test(bodyText) && !/inv_x|inv_y/.test(bodyText), bodyText.replace(/\n/g, " | ").slice(0, 120));
+
+  // 展开小明 → 会话（今天/昨天）
+  await page.locator('[data-testid="guest-owner-user"]').filter({ hasText: "小明" }).first().getByRole("button").first().click();
+  await page.waitForSelector('[data-testid="guest-owner-session"]', { timeout: 8000 }).catch(() => {});
+  const sessionCount = await page.locator('[data-testid="guest-owner-session"]').count();
+  const sessionsText = await page.locator('[data-testid="guest-owner-group"]').innerText();
+  check("T5 展开用户 → 会话列表（2 条）", sessionCount === 2, `${sessionCount} 条`);
+  check("T6 按日期分桶（今天/昨天）", /今天/.test(sessionsText) && /昨天/.test(sessionsText), sessionsText.replace(/\n/g, " | ").slice(0, 160));
+
+  // 点会话 → 现有普通 session 视图
+  await page.locator('[data-testid="guest-owner-session"]').first().click();
+  await page.waitForTimeout(1200);
+  const openedText = await page.locator("body").innerText();
+  check("T7 点会话打开现有 session 视图（读到消息）", /访客的问题请回答/.test(openedText), openedText.replace(/\n/g, " | ").slice(0, 120));
+  await context.close();
+}
+
+{
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+  const page = await context.newPage();
+  await bootstrap(page, { empty: true });
+  await page.goto(APP_URL, { waitUntil: "networkidle" });
+  await page.waitForSelector('[data-testid="guest-owner-group"]', { timeout: 8000 }).catch(() => {});
+  await page.waitForTimeout(600);
+  const text = await page.locator('[data-testid="guest-owner-group"]').innerText();
+  check("T8 空态可用（还没有访客会话）", /还没有访客会话/.test(text), text.replace(/\n/g, " | ").slice(0, 80));
+  await context.close();
+}
+
+{
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+  const page = await context.newPage();
+  await bootstrap(page, { ownerFail: true });
+  await page.goto(APP_URL, { waitUntil: "networkidle" });
+  await page.waitForSelector('[data-testid="guest-owner-error"]', { timeout: 8000 }).catch(() => {});
+  check("T9 错态可见并带重试", (await page.locator('[data-testid="guest-owner-error"]').count()) === 1);
+  await page.getByRole("button", { name: "重试" }).first().click();
+  await page.waitForSelector('[data-testid="guest-owner-user"]', { timeout: 8000 }).catch(() => {});
+  check("T10 重试后恢复出用户", (await page.locator('[data-testid="guest-owner-user"]').count()) === 2);
+  await context.close();
+}
+
+await browser.close();
+const failed = results.filter((entry) => !entry.ok);
+console.log(`\n${results.length - failed.length}/${results.length} 通过`);
+if (failed.length > 0) {
+  console.log(`失败：${failed.map((entry) => entry.name).join("、")}`);
+  process.exitCode = 1;
+}

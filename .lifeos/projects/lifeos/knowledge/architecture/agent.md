@@ -59,7 +59,11 @@
 
 **项目目录命名（2026-10-19 用户定）**：目录名 = 项目名（用户会直接翻文件系统，不能是 UUID）；`manifest.id` 与目录名一致；旧 uuid 目录在读取时**懒迁移**成可读名（`legacyId` 记住旧 pid，旧 `?project=<uuid>` URL 仍可反查）。
 
-`agent.json` 字段（`src/server.ts`）：`schemaVersion` · `id` · `name` · `description` · `defaultProjectId` · `defaultSessionId` · `hiddenProjectIds` · `avatar?{kind,file,revision}` · `archivedAt?`（归档标记）。
+`agent.json` 字段（`src/server.ts`）：`schemaVersion` · `id` · `name` · `description` · `defaultProjectId` · `defaultSessionId` · `hiddenProjectIds` · `avatar?{kind,file,revision}` · `archivedAt?`（归档标记） · `external?{enabled}`（对外访问开关，见下）。
+
+**`external`（场景一 M1）**：`enabled: true` 才允许这个 Agent 出现在邀请码的 `allowed` 里（`validateScopes`），
+写入唯一实现是 `PUT /api/agents/:id/external`（`src/guest/routes.ts` → `writeAgent`），写成功广播 `agents_changed`。
+缺省 = 没开。事实与 API 面见 `guest-access.md`。
 
 - 头像：上传存 `avatar/avatar.<ext>`（dir 0700 / 文件 0600），`agent.json.avatar` 只存引用；reset 删目录与字段 → 回到按 id 推导的自动头像。
 - 没有头像字段时，前端用 id 推导颜色 + 首字母（`frontend/src/agent-avatar.tsx`）。

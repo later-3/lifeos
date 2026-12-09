@@ -77,6 +77,15 @@
 | 安装记录（install receipt）的**文件名** | Homebrew `INSTALL_RECEIPT.json` | **只借用词** `install-receipt.json` | 不借它的机制（Cellar 布局、formula 概念） |
 | 依赖/内容锁定概念 | npm `package-lock.json`（Pi 自己也在用：`~/.pi/agent/npm/`） | "锁定 + 漂移检测"的想法（我们记录 sha256 判断用户是否改过） | 不引入 npm 依赖树语义 |
 
+### 邀请码与访客入口（2026-12-09 补，场景一 M1 · 五问见 Task 0002 `02-design.md`）
+
+| 场景 | 参照点 | 借什么 | 不借什么 |
+|---|---|---|---|
+| 邀请码的**生命周期**（建/轮换/撤销/额度） | **Dify** site access code（`dify @ 2ab88fd` `openspec/specs/webapp-auth-and-passport/spec.md`：可轮换、站点可停用）；**Rocket.Chat** invite（`034260e` `packages/core-typings/src/IInvite.ts:3-12`：days/maxUses/expires/uses） | 码可**轮换**（旧链接立即失效）与**撤销**（停新注册）分开；行内直接显示 到期 / 已用 N/M / 用户数 | 不借 Dify 的四档 access mode 与 Passport/PKCE（企业级，v1 不做可见性）；不借 Rocket.Chat 的频道/联邦 |
+| 访客**身份与状态** | **Open WebUI** user.role 默认 `pending`（`c38885a` `backend/open_webui/models/users.py:140-147`）；**Chatwoot** contact（`2a1dd48` `app/models/contact.rb:13-20`：identifier/email 唯一、格式校验） | 三态 `active/pending/disabled` 原样；用户名+邮箱在码内唯一、大小写归一；邮箱是换设备认回身份的锚 | 不借 Chatwoot 的 contact merge 与多渠道；不借 Open WebUI 的 group permissions（可见性阶段再说） |
+| 访客页**独立渲染** | **LobeChat** share 路由（`867a15a` `src/app/spa-share/[locale]/[[...path]]/route.ts`：分享页单独渲染，不混进主应用） | 一条独立路径 + 独立骨架：访客 DOM 里没有主人侧栏/设置（不是"藏起来"） | 不借它的分享统计/图片分享 |
+| 设置里的**多实体管理**（码 × 用户） | 既有 `settings` 模式（`frontend-spec.md` §8）+ Chatwoot 的"按 contact 看会话"心智 | 码 → 用户数 → 用户列表三层；同一屏完成"建码 → 发链接 → 管人" | 不为 2 个实体造弹窗层级；不把用户列表拆到另一个页面 |
+
 ### 前端页面布局（2026-10-21 补）
 
 | 场景 | 参照点 | 借什么 | 不借什么 |
