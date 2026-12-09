@@ -911,6 +911,8 @@ function TurnToolImages({ plan }: { plan: ReturnType<typeof planToolImages> }) {
           return (
             <ImageTrigger key={`${src}-${index}`} src={src}
               alt={`这一轮读到的图片 ${index + 1}`} testId="tool-image-trigger"
+              // 占位与格子同尺寸（160×192）：加载完成时格子不变，网格不会顶一下
+              placeholder="h-48 w-40"
               failureText="这张图已经不在了（原始文件被清理或移动）">
               {/* loading="lazy"：引用化之后图片是独立请求，进视口才拉 */}
               {/*

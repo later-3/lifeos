@@ -17,7 +17,7 @@
 <!-- design-manifest:auto BEGIN -->
 ## 组件清单（自动生成，pnpm design:list）
 
-共 137 项：
+共 145 项：
 
 - **alphaVar**（const）— `src/design/wash.ts`
 - **AppIcon**（function）— `src/design/icons.tsx`
@@ -55,6 +55,7 @@
 - **ensureIconSet**（function）— `src/design/icon-sets.tsx`
 - **extractVscodeSeed**（function）— `src/design/theme-translators.ts`
 - **Field**（function）— `src/design/ui.tsx`
+- **fileNameOf**（function）— `src/design/image-url.ts`
 - **fitSize**（function）— `src/design/image-zoom.ts`
 - **HANDLE**（const）— `src/design/layout.ts`
 - **HANDLE**（const）— `src/design/layout.ts`
@@ -97,6 +98,11 @@
 - **oklchOf**（function）— `src/design/wash.ts`
 - **parseColor**（function）— `src/design/wash.ts`
 - **pickFrom**（function）— `src/design/icon-sets-resolve.ts`
+- **PINCH**（const）— `src/design/image-zoom.ts`
+- **PINCH**（const）— `src/design/image-zoom.ts`
+- **pinchDistance**（function）— `src/design/image-zoom.ts`
+- **pinchMidpoint**（function）— `src/design/image-zoom.ts`
+- **pinchZoomOf**（function）— `src/design/image-zoom.ts`
 - **placePopover**（function）— `src/design/popover.ts`
 - **Popover**（function）— `src/design/popover-view.tsx`
 - **POPOVER**（const）— `src/design/popover-view.tsx`
@@ -108,6 +114,8 @@
 - **relLuminance**（function）— `src/design/theme-package.ts`
 - **RESIZE**（const）— `src/design/layout.ts`
 - **ResizeColumn**（function）— `src/design/resize-column.tsx`
+- **RETRY**（const）— `src/design/image-url.ts`
+- **retrySrcOf**（function）— `src/design/image-url.ts`
 - **reviewPxOfRatio**（function）— `src/design/layout.ts`
 - **reviewRatioOfPx**（function）— `src/design/layout.ts`
 - **RIGHT**（const）— `src/design/layout.ts`

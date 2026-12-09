@@ -1,6 +1,6 @@
 {
- "generated": "2026-12-08",
- "count": 137,
+ "generated": "2026-12-09",
+ "count": 145,
  "entries": [
   {
    "name": "alphaVar",
@@ -181,6 +181,11 @@
    "name": "Field",
    "kind": "function",
    "file": "src/design/ui.tsx"
+  },
+  {
+   "name": "fileNameOf",
+   "kind": "function",
+   "file": "src/design/image-url.ts"
   },
   {
    "name": "fitSize",
@@ -393,6 +398,31 @@
    "file": "src/design/icon-sets-resolve.ts"
   },
   {
+   "name": "PINCH",
+   "kind": "const",
+   "file": "src/design/image-zoom.ts"
+  },
+  {
+   "name": "PINCH",
+   "kind": "const",
+   "file": "src/design/image-zoom.ts"
+  },
+  {
+   "name": "pinchDistance",
+   "kind": "function",
+   "file": "src/design/image-zoom.ts"
+  },
+  {
+   "name": "pinchMidpoint",
+   "kind": "function",
+   "file": "src/design/image-zoom.ts"
+  },
+  {
+   "name": "pinchZoomOf",
+   "kind": "function",
+   "file": "src/design/image-zoom.ts"
+  },
+  {
    "name": "placePopover",
    "kind": "function",
    "file": "src/design/popover.ts"
@@ -446,6 +476,16 @@
    "name": "ResizeColumn",
    "kind": "function",
    "file": "src/design/resize-column.tsx"
+  },
+  {
+   "name": "RETRY",
+   "kind": "const",
+   "file": "src/design/image-url.ts"
+  },
+  {
+   "name": "retrySrcOf",
+   "kind": "function",
+   "file": "src/design/image-url.ts"
   },
   {
    "name": "reviewPxOfRatio",

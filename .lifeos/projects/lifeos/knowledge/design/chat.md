@@ -221,4 +221,7 @@
 - **缩放**：滚轮 / `+` `−` `0` 键 / 底部 `− 100% +` 按钮 / 双击切换（适应↔200%）；范围 0.25×–8×，步长 ×1.5；放大后可拖动平移（钳制规则见 `image-zoom.ts` 的 `clampPan`：没放大不许拖、放大后至少还看得见一半）。
 - **关闭**：Esc / 点背景 / 关闭按钮；焦点陷阱、背景滚动锁、关闭还焦点复用 `useDialogFocus`（模态契约，闸 3）。
 - **参考**：pi-web 上游 `components/ImagePreview.tsx`（e533d9b）的开合契约（原生 dialog、Esc、点背景、触发器是 button + `cursor: zoom-in`）；**缩放是新增**——上游没有。
-- **代码**：`frontend/src/design/image-viewer.tsx`（组件）+ `frontend/src/design/image-zoom.ts`（纯函数，`test/image-viewer.test.mjs` 6 个用例）；控件命中区 44px（手机）/36px（桌面），底座带实底药丸，压在浅色图片上也看得见。
+- **双指缩放**（Task 0007 · P2）：两指距离的相对变化 → `zoom = 按下时的 zoom × 当前距离 / 按下时的距离`，范围 **1–4×**（与按钮档 0.25–8 分开：捏合没有"比适应窗口更小"的需求，4 倍在手机上刚好读到截图正文）。手势期间不写 React 状态（frontend 2.19），松手提交一次；两指中点位移同时带动平移。没放大时 `touch-action: pan-y`（不抢页面滚动），放大后 `none`。
+- **加载态与重试**（Task 0007 · P1）：`ImageTrigger` 维护 `loading/ready/failed` 三态。加载中有骨架（尺寸由调用点的 `placeholder` 给：工具图 `h-48 w-40`、消息图 `h-40 w-64`、工作台方格 `false`），与真实图片**结构互斥**；失败给一行文案 + 「重新加载」，重试只在**这一次**请求上加 `retry=N`（正常 URL 不动，304 与 T8 的缩略图缓存不受影响）。
+- **保存**（Task 0007 · P3）：工具条「保存」用 `<a download>` 存原图；文件名取自附件 URL 的 `path` 参数（`shot-3.png`），没有路径时用 `alt` + MIME 补扩展名。PWA standalone 没有浏览器的图片长按菜单，这个按钮是手机上唯一的出口。
+- **代码**：`frontend/src/design/image-viewer.tsx`（组件）+ `frontend/src/design/image-zoom.ts`（缩放/平移/双指数学）+ `frontend/src/design/image-url.ts`（重试 URL 与保存文件名）；纯函数用例 `test/image-viewer.test.mjs`、`test/image-url.test.mjs`，界面契约 `frontend/test/image-interaction.mjs`。控件命中区 44px（手机）/36px（桌面），底座带实底药丸，压在浅色图片上也看得见。
