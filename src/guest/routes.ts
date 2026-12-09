@@ -25,6 +25,8 @@ import { TOKEN_COOKIE, issueToken, revokeToken } from "./tokens.ts";
 import {
   assertGuestCanAccess, createGuestSession, listGuestSessionLinks, rowsOfLinks, type GuestSessionLink,
 } from "./sessions.ts";
+import { sendGuestMessage, visibleMessagesOf } from "./messages.ts";
+import { getSession } from "../agent-host.ts";
 import {
   approveUser, findUserByLogin, listUsersOfInvite, readUser, registerGuestUser,
   setUserStatus, updateUserEmail, type GuestUser,
@@ -317,6 +319,40 @@ export function registerGuestRoutes(app: Hono): void {
       return c.json(error.body, error.status);
     }
     return c.json(row);
+  });
+
+  // —— 访客消息（M2b，契约 §4）——
+  //
+  // 只有两条：发（202 立刻回，后台跑一轮）与读（自己的 user + 已批准回复；pending 不出现）。
+  // 审批/改稿/拒绝、未读、主人 UI 属于 M3/M4，不在这里。
+
+  app.post("/api/guest/sessions/:id/messages", async (c) => {
+    const session = authenticate(c);
+    if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
+    const link = assertGuestCanAccess(session, c.req.param("id"));
+    if (isGuestError(link)) { const error = json(link); return c.json(error.body, error.status); }
+    const body = await readJsonBody(c);
+    const text = body === undefined ? undefined : str(body.text);
+    if (text === undefined || text.trim() === "") {
+      const error = json(guestError("invalid_request", "需要非空的 text", 400));
+      return c.json(error.body, error.status);
+    }
+    const sent = await sendGuestMessage(session, link, text.trim());
+    if (isGuestError(sent)) { const error = json(sent); return c.json(error.body, error.status); }
+    return c.json({ messageId: sent.messageId, state: sent.state }, 202);
+  });
+
+  app.get("/api/guest/sessions/:id/messages", async (c) => {
+    const session = authenticate(c);
+    if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
+    const link = assertGuestCanAccess(session, c.req.param("id"));
+    if (isGuestError(link)) { const error = json(link); return c.json(error.body, error.status); }
+    const state = await getSession(link.agentId, link.sessionId);
+    if (state === undefined) {
+      const error = json(guestError("session_not_found", "找不到这个会话", 404));
+      return c.json(error.body, error.status);
+    }
+    return c.json({ items: visibleMessagesOf(state, session.user.id) });
   });
 
   // —— 主人段（本地；无鉴权，见文件头）——
