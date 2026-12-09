@@ -12,7 +12,7 @@ export const FAILURE_KINDS = [
 ] as const;
 export type FailureKind = (typeof FAILURE_KINDS)[number];
 
-const AUTH = /(401|403|unauthorized|forbidden|invalid api key|no api key|authentication|permission denied)/i;
+const AUTH = /(\b401\b|\b403\b|unauthorized|forbidden|invalid api key|no api key|authentication|permission denied)/i;
 // 凭据根本没配（Task 0017）：Pi 在 models.json 用 `${VAR}` 引用环境变量，变量缺失/为空时
 // 抛的不是 HTTP 401，而是本地解析失败。必须与 AUTH 分开：AUTH 是"key 错了"，
 // 这个是"key 压根没给"，两组文案与下一步动作不同。
@@ -28,7 +28,7 @@ const ENV_VAR_IN_MESSAGE = /(?:from )?environment variable[^A-Za-z0-9_]*(?:named
 // billing / GoUsageLimitError / FreeUsageLimitError / Monthly usage limit reached …）。
 // 必须与"限流"分开：限流等一会儿就好（可重发），额度耗尽要充值或换模型（重发无用）。
 const QUOTA = /(insufficient_quota|quota.?exceed|out of budget|billing|GoUsageLimitError|FreeUsageLimitError|Monthly usage limit reached|available balance|subscription_sharing_usage_limit_exceeded)/i;
-const RATE_LIMIT = /(429|rate.?limit|too many requests)/i;
+const RATE_LIMIT = /(\b429\b|rate.?limit|too many requests)/i;
 // 请求体过大（Task 0012）：**确定性失败**，重试无意义。必须在 SERVER 之前判——
 // 网关的 413 报文里带 `"type":"server_error"`，否则会被归成"服务端错误"并触发 Pi 的自动重试。
 /** 供 agent-host（记账）与 assembly（回合内自救）共用；单一事实源，避免两处漂移。 */
