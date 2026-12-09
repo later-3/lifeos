@@ -9,10 +9,11 @@
 import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { resolveHome } from "./home.ts";
+import { log } from "./logging.ts";
 import { readProjectManifest, sanitizeSegment } from "./projects.ts";
 import { ensureTaskSkeleton, skeletonText, ensureFeatureLayer, ensureFeatureRoot, ensureDefaultFeature } from "./project-skeleton.ts";
 import { appendFeatureTaskEntry } from "./features.ts";
-import { commitMainPaths, createTaskWorktrees } from "./task-worktree.ts";
+import { commitMainPaths, createTaskWorktrees, isGitRepo } from "./task-worktree.ts";
 import { taskDocRootOf } from "./task-doc-path.ts";
 import {
   DEFAULT_FEATURE_ID,
@@ -689,18 +690,58 @@ export async function ensureDefaultTask(ctx: TaskContext): Promise<TaskSummary> 
 }
 
 /**
+ * 分片落在主区时，以系统身份只提交这一条路径（架构规范 2.8：程序写进主区的数据当场收干净）。
+ *
+ * 只处理「文档读根就是主区」这一档：
+ * - 有家目录工作区的默认 Task，分片写在工作区（`docPath !== path`），由合并时的「合入前存档」收尾，
+ *   不在主区留痕；这里**不碰**（否则会拿主区里不存在的路径去 add，白报一次失败）。
+ * - 家目录不是 git 仓时没有合并可谈（`mergeWorktree` 也无从进行），不产生提交。
+ *
+ * 每次都调，而不是只在「本次新建了文件」时调：`commitMainPaths` 无改动时是 no-op，
+ * 而调用一次能顺手收掉存量 `??` 分片（缺陷发生前已经躺在主区里的那些）。
+ */
+async function commitShardInMain(
+  ctx: TaskContext,
+  task: TaskSummary,
+  file: string,
+  date: string,
+): Promise<string | undefined> {
+  if (task.docPath !== task.path) return undefined;
+  const home = resolveHome();
+  if (!await isGitRepo(home)) return undefined;
+  const path = relative(home, file);
+  if (path === "" || path === ".." || path.startsWith("../")) return undefined;
+  const outcome = await commitMainPaths(home, [path], `chore: 当日分片（自动）\n\ndaily: ${ctx.agentId} ${date}`);
+  if (outcome.skipped === undefined) return undefined;
+  // 失败不抛：分片已经写下（内容优先），但原因必须可观察——日志 + 返回值两层。
+  void log.warn("tasks", "ensureDailyShard", "当日分片已写入，但主区提交未完成（下一次建 Task 的自动存档会带走）", {
+    agentId: ctx.agentId, projectId: ctx.projectId, details: { path, reason: outcome.skipped },
+  });
+  return outcome.skipped;
+}
+
+/**
  * 日期分片（协议 §6.1）：取/建默认 Task，并确保 `daily/<日期>.md` 存在（只放标题，create-only）。
  * 只在发起对话（每轮交互）时调用；没有交互的日子不建分片；跨天时会话仍指向默认 Task。
+ *
+ * **程序写主区 → 当场收干净**（架构规范 2.8）：默认 Task 没有家目录工作区时（存量形态，
+ * 也是合并后工作区被删的稳态），`docPath` 就是主区；分片写完必须立刻以系统身份提交这一条路径，
+ * 否则 `mergeWorktree` 的 `git status --porcelain` 会把它算脏，下一次合并直接报 `dirty`（缺陷 H6）。
+ * 有工作区时写工作区、不在主区留痕，不归本函数提交（工作区那条由「合入前存档」收尾）。
+ * 失败不阻断：内容已经写下，原因走 `commitSkipped` + 日志（backend 2.9）。
  */
-export async function ensureDailyShard(ctx: TaskContext, date = localDate()): Promise<{ task: TaskSummary; file: string }> {
+export async function ensureDailyShard(
+  ctx: TaskContext,
+  date = localDate(),
+): Promise<{ task: TaskSummary; file: string; commitSkipped?: string }> {
   const task = await ensureDefaultTask(ctx);
   // 文档落点（协议 §3.7）：有工作区就写工作区，不写主区。
   const file = join(task.docPath, "daily", `${date}.md`);
   await mkdir(join(task.docPath, "daily"), { recursive: true, mode: 0o700 });
   await writeFile(file, `# ${date}\n\n`, { encoding: "utf8", mode: 0o600, flag: "wx" }).catch(() => { /* 已存在：不覆盖 */ });
-  return { task, file };
+  const commitSkipped = await commitShardInMain(ctx, task, file, date);
+  return { task, file, ...(commitSkipped !== undefined ? { commitSkipped } : {}) };
 }
-
 
 /**
  * 解析 Task 的参与者（T12）。
