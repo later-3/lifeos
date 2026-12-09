@@ -6,3 +6,4 @@
 - 说明书写清：做什么、什么时候用、输入输出、有什么副作用；
 - 放在它的归属层：只跟某个 Agent 相关的，放在该 Agent 的层里；
 - 注册给运行时（如 Pi）是可选的，天生需要的才注册。
+| [vpn-run/](vpn-run/AGENTS.md) | 2026-12-09 新建（architect） | **按需 VPN**：启动 Clash Verge 跑一条命令（git clone/curl），只给子进程设代理；不退出用户已在用的 Clash、不改系统代理 |
