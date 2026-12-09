@@ -617,3 +617,48 @@ export function SessionRow({ selected, title, titleFallback, participants, meta,
   );
 }
 
+/**
+ * 开关（Switch，Task 0002 · 场景一 M1）。
+ *
+ * ## 为什么现在才加
+ *
+ * 之前"是/否"只有两种写法：设置页的 `<input type=checkbox>`（外观/交互分区）与
+ * 自绘 `aria-pressed` 按钮。访客这一批一次出现 **三处同形开关**（Agent 对外、自动回复、
+ * 注册需批准），再各写一遍就是规范 2.3 说的"第二次出现立容器"。
+ *
+ * ## 语义与几何
+ *
+ * - 语义：`role="switch"` + `aria-checked`（不是 `aria-pressed`——那是"按下的按钮"，
+ *   开关是"有状态的设置项"，APG Switch 明确用 switch）；
+ * - 命中区：桌面 28 高 / 手机 44 高（`h-11 sm:h-7`），轨道视觉 36×20（不承担命中）；
+ * - 键盘：原生 `<button>`，Space/Enter 都触发；可访问名由调用方给（`label` 或外部 `<label>` 关联）。
+ * - 颜色：开 = `accent-solid`（主操作语义），关 = `hover`（表面差）+ `ink-500` 圆钮。
+ *   不用 success 绿：它在本系统里是"完成"的语义（状态徽标），不是"开启"。
+ */
+export function Switch({ checked, onCheckedChange, label, disabled = false, id, testId }: {
+  checked: boolean;
+  onCheckedChange: (next: boolean) => void;
+  /** 可访问名（视觉上已有文字时由调用方用 `<label htmlFor>` 关联 `id`）。 */
+  label: string;
+  disabled?: boolean;
+  id?: string;
+  testId?: string;
+}) {
+  return (
+    <button type="button" role="switch" aria-checked={checked} aria-label={label}
+      {...(id !== undefined ? { id } : {})}
+      {...(testId !== undefined ? { "data-testid": testId } : {})}
+      disabled={disabled}
+      onClick={() => onCheckedChange(!checked)}
+      className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-control transition-colors disabled:cursor-not-allowed sm:h-7 sm:w-auto sm:justify-start sm:px-0">
+      <span aria-hidden
+        className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+          disabled ? "bg-hover" : checked ? "bg-accent-solid" : "bg-hover ring-1 ring-line"
+        }`}>
+        <span className={`absolute h-4 w-4 rounded-full transition-transform ${
+          checked ? "translate-x-4 bg-white" : "translate-x-0.5 bg-ink-500"
+        } ${disabled ? "opacity-50" : ""}`} />
+      </span>
+    </button>
+  );
+}

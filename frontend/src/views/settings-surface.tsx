@@ -10,7 +10,7 @@
  * 入口：头部"显示设置"按钮（保留 aria-label，ui-contract 契约依赖）→ 打开本表面并落在"显示"分区。
  * 打开时是全页表面（覆盖 main 区），关闭回到原位；手机上同样全页。
  */
-import { useEffect, useMemo, useState } from "react";
+import { lazy, useEffect, useMemo, useState } from "react";
 import {
   PRESET_LABELS, THEME_DEFAULTS, THEME_PRESETS, calculatePalette, contrastOf,
   type ThemePreset, type ThemeState,
@@ -25,6 +25,7 @@ import {
 import { Button, IconButton, Segmented, ClickableRow, ToggleChip } from "../design/ui";
 import { LAYER_CLASS } from "../design/surface";
 import { ThemePreview } from "../design/theme-preview";
+import { LazyPanel } from "./lazy-panel";
 import { ICON_SET_LABELS, ensureIconSet, iconSetCoverage, type IconSetId } from "../design/icon-sets";
 import type { IconName } from "../design/icons";
 import type { SelectionPrefs } from "../api/selection-prefs";
@@ -36,7 +37,7 @@ import { translateVscodeTheme, translateObsidianTheme, extractVscodeSeed } from 
 import { useState as useSt } from "react";
 
 /* ── 分区注册表（数据驱动；新板块加一条即可）── */
-type SectionKey = "appearance" | "display" | "interaction" | "motion" | "language" | "models" | "notify" | "about";
+type SectionKey = "appearance" | "display" | "interaction" | "guest" | "motion" | "language" | "models" | "notify" | "about";
 
 /**
  * **只登记已有真实控件的分区**（2026-11-09 审核修正）。
@@ -49,7 +50,15 @@ type SectionKey = "appearance" | "display" | "interaction" | "motion" | "languag
  */
 const SECTIONS: Array<{ g: string; items: Array<{ k: SectionKey; label: string }> }> = [
   { g: "外观", items: [{ k: "appearance", label: "主题" }, { k: "display", label: "显示" }, { k: "interaction", label: "交互" }] },
+  // 场景一 M1（2026-12-09）：访客的邀请码/用户/一次性登录码，与"外观"是两类事，单独成组。
+  { g: "对外", items: [{ k: "guest", label: "访客" }] },
 ];
+
+/**
+ * 访客分区**懒加载**（首屏预算只剩 ≈14 KB，见 `scripts/check-bundle-size.mjs`）。
+ * 它是 `GuestSection` 的命名导出 → 这里把默认导出接上，`LazyPanel` 负责加载态与失败重试。
+ */
+const GuestSection = lazy(() => import("./guest-admin").then((module) => ({ default: module.GuestSection })));
 /** 规划中的分区：只作为一行说明，不进导航（避免 5 个空点击）。 */
 const PLANNED_SECTIONS = "模型 · 通知 · 语言 · 动效 · 关于";
 
@@ -386,8 +395,10 @@ function InteractionSection({ selection, onChange }: { selection: SelectionPrefs
   );
 }
 
-export function SettingsSurface({ section, onSection, theme, onTheme, prefs, badges, viewport, onPrefs, onPrefsReset, onBadges, onBadgesReset, selection, onSelection, onClose }: {
+export function SettingsSurface({ section, onSection, theme, onTheme, prefs, badges, viewport, onPrefs, onPrefsReset, onBadges, onBadgesReset, selection, onSelection, agents, onClose }: {
   section: SectionKey; onSection: (k: SectionKey) => void;
+  /** 助手列表（访客分区的"对外开关"要逐个 Agent 给一个开关；只用到 id/name）。 */
+  agents?: Array<{ id: string; name: string }>;
   theme: ThemeState; onTheme: (next: ThemeState) => void;
   prefs: DisplayPrefs; viewport: number; onPrefs: (next: DisplayPrefs) => void; onPrefsReset: () => void;
   badges?: BadgePrefs; onBadges?: (next: BadgePrefs) => void; onBadgesReset?: () => void;
@@ -403,7 +414,7 @@ export function SettingsSurface({ section, onSection, theme, onTheme, prefs, bad
   }, [onClose]);
   // 每个分区一个不同图标（旧版"显示"与"动效"共用 IconWand，实测是视觉噪音）
   const icons: Record<SectionKey, React.ReactNode> = {
-    appearance: <AppIcon name="palette" size={16} />, display: <AppIcon name="adjustments-horizontal" size={16} />, interaction: <AppIcon name="wand" size={16} />, motion: <AppIcon name="wand" size={16} />,
+    appearance: <AppIcon name="palette" size={16} />, display: <AppIcon name="adjustments-horizontal" size={16} />, interaction: <AppIcon name="wand" size={16} />, guest: <AppIcon name="message-circle" size={16} />, motion: <AppIcon name="wand" size={16} />,
     language: <AppIcon name="language" size={16} />, models: <AppIcon name="plug" size={16} />, notify: <AppIcon name="bell" size={16} />, about: <AppIcon name="info" size={16} />,
   };
   return (
@@ -468,6 +479,11 @@ export function SettingsSurface({ section, onSection, theme, onTheme, prefs, bad
           {section === "interaction" && <InteractionSection selection={selection} onChange={onSelection} />}
           {section === "display" && <DisplaySection prefs={prefs} badges={badges} viewport={viewport}
             onChange={onPrefs} onReset={onPrefsReset} onBadges={onBadges} onBadgesReset={onBadgesReset} />}
+          {section === "guest" && (
+            <LazyPanel>
+              <GuestSection agents={agents ?? []} />
+            </LazyPanel>
+          )}
         </div>
       </div>
     </div>
