@@ -47,7 +47,8 @@ import { readQueue } from "./session-queue.ts";
 import { dispatchGateOf } from "./dispatch-gate.ts";
 import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
-import { LIFEOS_TOOL_NAMES } from "./tool-names.ts";
+import { GRANT_TOOL_NAME, isToolAdmin, LIFEOS_TOOL_NAMES } from "./tool-policy.ts";
+import { setAgentToolGrants } from "./tool-grants.ts";
 import { findEntry, isMediaId, readCatalog, readMediaBytes, searchEntries, type MediaEntry } from "./media.ts";
 import { setAgentAvatar } from "./avatar.ts";
 
@@ -399,41 +400,15 @@ async function deliverBackReceipt(
 
 export function createAgentTools(ctx: ToolContext) {
   //
-  // 能力位（协议 §8）：同步读本 Agent 的 agent.json（注册期一次性、文件很小）。
-  // 没能力位 = 工具**不存在**，不是"调了被拒"——工具描述会进模型上下文，
-  // 不存在就不占上下文，也不会让模型试了再被拒浪费一轮。
-  const caps = (() => {
-    try {
-      const file = join(resolveHome(), "agents", ctx.agentId, "agent.json");
-      const data = JSON.parse(readFileSync(file, "utf8")) as { capabilities?: unknown };
-      return Array.isArray(data.capabilities) ? data.capabilities.filter((c): c is string => typeof c === "string") : [];
-    } catch { return [] as string[]; }
-  })();
-  const has = (cap: string) => caps.includes(cap);
+  // Task 0072：`capabilities` 已删除——工具可用性是唯一闸。
+  // 管理员判据 = 持有 `lifeos_agent_grant`（见 tool-policy.ts 的 isToolAdmin）。
 
-  /*
-   * ── 临时开关：跨 Agent 的**协作类**操作先对所有人放开（Task 0063，2026-12-08 用户拍板）──
-   *
-   * 用户原话：「如果现在你没有创建跨 task 的能力的话，我们就先给它放开，然后我来合并，
-   * 然后我们再继续往下走，因为 architect 需要这些功能啊，等这个功能完全做好了之后，再给它收紧。」
-   *
-   * 为什么需要：`architect` 的 `agent.json` 没有 `capabilities`，于是
-   * ① `lifeos_task_create(agent=别人)` 抛 `feature_forbidden`；
-   * ② `lifeos_feature_add_member` / `lifeos_feature_add_task` **根本不注册**（`has()` 为假）。
-   * 而架构师牵头需求、必须能给别的 Agent 建 task 并登记进 feature —— 现在等于残废。
-   *
-   * 为什么用常量而不是直接删判据：权限模型马上要重做（F2：删掉 `capabilities`，
-   * 改成「工具权限是唯一闸」，跨 Agent 建 task 拆成独立工具 `lifeos_task_create_other`）。
-   * 这里留一个**具名开关**，收紧时改一处、`grep CROSS_AGENT_COLLAB_OPEN` 就能全找到；
-   * 直接删判据会散成四段无处可寻的空白。
-   *
-   * **不放开**的两处（刻意）：
-   * - `lifeos_project_add` 跨 project（`:1811`）—— 那是「把项目绑进某个 Agent」，不是协作；
-   * - 任何删除类操作。
+  /**
+   * 跨 Agent 的协作类操作是否放行（Task 0072 收紧）：
+   * **只有超级管理员**（持有 `lifeos_agent_grant` 的 Agent）可以；其余 Agent 需要被授予对应工具。
+   * 这条取代了 Task 0063 的临时开关（当时为了让 architect 能用而全量放开）。
    */
-  const CROSS_AGENT_COLLAB_OPEN = true;
-  /** 跨 Agent 的协作操作是否放行：临时全开，或真的持有 `feature-admin`。 */
-  const allowsCrossAgentCollab = () => CROSS_AGENT_COLLAB_OPEN || has("feature-admin");
+  const allowsCrossAgentCollab = () => isToolAdmin({ id: ctx.agentId });
 
   const create = defineTool({
     name: "lifeos_agent_create",
@@ -1843,7 +1818,7 @@ export function createAgentTools(ctx: ToolContext) {
       docs: Type.Optional(Type.Array(Type.String(), { description: "Relative doc paths to register, e.g. ['docs/需求.md']." })),
     }),
     async execute(_toolCallId, params) {
-      if (params.projectId.trim() !== ctx.projectId && !has("feature-admin")) {
+      if (params.projectId.trim() !== ctx.projectId && !isToolAdmin({ id: ctx.agentId })) {
         throw new Error(`feature_forbidden: 跨 project 建 feature 需要 feature-admin（当前 project ${ctx.projectId}，目标 ${params.projectId}）`);
       }
       const result = await createFeature({
@@ -1873,7 +1848,7 @@ export function createAgentTools(ctx: ToolContext) {
     async execute(_toolCallId, params) {
       const projectId = (params.projectId ?? ctx.projectId).trim();
       const manifest = await readSharedFeature(projectId, params.featureId.trim());
-      const allowed = allowsCrossAgentCollab() || manifest?.createdBy === ctx.agentId;
+      const allowed = isToolAdmin({ id: ctx.agentId }) || manifest?.createdBy === ctx.agentId;
       if (!allowed) throw new Error(`feature_forbidden: 加成员需要 feature-admin 或是该 feature 的创建者`);
       const result = await addFeatureMember({ projectId, featureId: params.featureId, agentId: params.agentId });
       if ("code" in result) throw new Error(`${result.code}: ${result.message}`);
@@ -1901,7 +1876,7 @@ export function createAgentTools(ctx: ToolContext) {
     }),
     async execute(_toolCallId, params) {
       const projectId = (params.projectId ?? ctx.projectId).trim();
-      if (params.agentId.trim() !== ctx.agentId && !allowsCrossAgentCollab()) {
+      if (params.agentId.trim() !== ctx.agentId && !isToolAdmin({ id: ctx.agentId })) {
         throw new Error(`feature_forbidden: 登记别的 Agent 的 task 需要 feature-admin`);
       }
       const result = await addFeatureTask({
@@ -1916,12 +1891,46 @@ export function createAgentTools(ctx: ToolContext) {
     },
   });
 
+
+  /*
+   * 工具权限分配（Task 0072）：唯一写入口。
+   * 三条硬约束（代码里，不靠文档）：①不能改自己 ②不能授出 lifeos_agent_grant（管理员唯一）
+   * ③只有超级管理员能调（isToolAdmin）。
+   */
+  const agentGrant = defineTool({
+    name: GRANT_TOOL_NAME,
+    label: "Grant or revoke tool permissions",
+    description:
+      "Grant or revoke Life OS tools for another agent. Only the Life Agent (super admin) can call this. "
+      + "This tool cannot change your own tools, and cannot grant itself to anyone (administration stays single).",
+    promptSnippet: "Grant or revoke another agent's tools",
+    promptGuidelines: ["Only the Life Agent can use this; self-escalation and re-granting this tool are forbidden."],
+    parameters: Type.Object({
+      agentId: Type.String({ description: "Target agent id (must not be yourself)." }),
+      grants: Type.Optional(Type.Array(Type.String(), { description: "Tool names to grant (or re-enable if denied)." })),
+      revokes: Type.Optional(Type.Array(Type.String(), { description: "Tool names to revoke (or deny)." })),
+    }),
+    async execute(_toolCallId, params) {
+      const result = await setAgentToolGrants({
+        actorId: ctx.agentId,
+        targetId: params.agentId.trim(),
+        ...(params.grants !== undefined ? { grants: params.grants } : {}),
+        ...(params.revokes !== undefined ? { revokes: params.revokes } : {}),
+      });
+      if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
+      return {
+        content: [{ type: "text" as const, text: `Updated ${params.agentId}: ${result.after.length} tools available.` }],
+        details: result,
+      };
+    },
+  });
+
   // 能力过滤：feature 写工具只在有能力时注册（不存在，而非调了被拒）。
   // 建自己的 feature 是默认能力 → featureCreate 恒在；跨 agent 的两个工具需 feature-admin。
   //
   // Task 0063（临时）：跨 Agent 协作工具**一律注册**——`allowsCrossAgentCollab()` 现在是恒真的，
   // 但不删判据，交给工具内部的同一条判据把守；F2 收紧时这里和判据一起改回。
   const all = [create, remove, taskCreate, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionAttach, mediaCatalog, mediaAvatarSet, featureCreate];
-  if (allowsCrossAgentCollab()) all.push(featureAddMember, featureAddTask);
+  all.push(featureAddMember, featureAddTask, agentGrant);
   return all;
 }

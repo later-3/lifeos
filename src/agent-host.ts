@@ -19,7 +19,9 @@ import { join, sep } from "node:path";
 import { resolveHome } from "./home.ts";
 import { createAgentTools } from "./agent-tools.ts";
 import { createLifeOsWriteGuardExtension } from "./write-guard.ts";
-import { LIFEOS_TOOL_NAMES } from "./tool-names.ts";
+import { ALL_TOOL_NAMES, effectiveToolsOf, LIFEOS_TOOL_NAMES } from "./tool-policy.ts";
+import { readAgent } from "./agents.ts";
+import { createLifeOsToolLoadoutExtension } from "./tool-loadout.ts";
 import { peerSessionIdOf, toolResultImages, toStreamEvent, type StreamEvent } from "./stream-events.ts";
 import { peerCallsOf } from "./peer-call.ts";
 import { phaseOfStreamEvent, rowPatches } from "./row-patch.ts";
@@ -213,7 +215,7 @@ export function globalSnapshot(): {
 // 8 个内置 + 10 个 Life OS 自有工具（agent、task、project、memory；见 src/agent-tools.ts）。
 // 注意：createAgentSession 的 tools 是**白名单**（只允许列出的工具启用），新工具必须写进来。
 /** 全部工具名（allowlist）。**导出**：写入守卫的 wiring 测试要盯住它（`test/write-guard-wiring.test.mjs` W4）。 */
-export const ALL_TOOL_NAMES = [...["read", "bash", "edit", "write", "grep", "find", "ls", "powershell"] as const, ...LIFEOS_TOOL_NAMES];
+export { ALL_TOOL_NAMES, LIFEOS_TOOL_NAMES } from "./tool-policy.ts";
 
 type CreateOptions = NonNullable<Parameters<typeof createAgentSession>[0]>;
 type ThinkingOption = NonNullable<CreateOptions["thinkingLevel"]>;
@@ -232,6 +234,8 @@ export async function createHostedResourceLoader(input: {
   getParts?: () => Promise<Awaited<ReturnType<typeof buildPromptParts>>>;
   /** 写入守卫的作用域与「当前 Task」来源（Task 0004 · P4）；不传则不挂守卫（离线测试用）。 */
   writeGuard?: { agentId: string; projectId: string; getTaskId: () => string | undefined; getFeatureId?: () => string | undefined };
+  /** 本会话的 Agent id（工具权限兜底要用，Task 0072）。 */
+  agentId?: string;
 }): Promise<DefaultResourceLoader> {
   const loader = new DefaultResourceLoader({
     cwd: input.cwd,
@@ -242,6 +246,8 @@ export async function createHostedResourceLoader(input: {
       createLifeOsPromptExtension(input.getParts ?? input.parts),
       createLifeOsImageBudgetExtension(),
       createLifeOsReadPathExtension(),
+      // 工具权限兜底（Task 0072）：每轮对齐 active set，兜住重启恢复/手工改配置/写侧漏推送
+      ...(input.agentId !== undefined ? [createLifeOsToolLoadoutExtension(input.agentId)] : []),
       // 写入守卫（Task 0004 · P4 · L2）：Agent 的 write/edit/bash 只能落在**当前 Task 的工作区**里。
       // 挂在这里而不是文件系统层：`git merge` 不经过工具层 → "合并写入主区"自动合法，条文才落得下去。
       ...(input.writeGuard !== undefined ? [createLifeOsWriteGuardExtension(input.writeGuard)] : []),
@@ -288,7 +294,7 @@ async function createHostedSession(
     };
   };
   const resourceLoader = await createHostedResourceLoader({
-    cwd, configDir, settingsManager, parts, getParts,
+    cwd, configDir, settingsManager, parts, getParts, agentId,
     // 当前 Task 必须**实时读**：会话可以中途切 Task；创建时取一次会永久滞后（与 customTools 同一口径）。
     writeGuard: {
       agentId, projectId,
@@ -349,6 +355,17 @@ async function createHostedSession(
     ...(model !== undefined ? { model } : {}),
     ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
   });
+  /*
+   * 工具权限（Task 0072）： 是 Pi 的 **allowlist**（只注册列出的工具），
+   * 而「这个 Agent 能不能用」由策略表 + tools.granted/denied 决定 → 用 active set 表达。
+   * 注册全部、只激活有效集：这样授予/收回只是 active set 变化，不重建会话。
+   */
+  {
+    const record = await readAgent(agentId).catch(() => undefined);
+    const registered = new Set(ALL_TOOL_NAMES);
+    const wanted = effectiveToolsOf(record ?? { id: agentId }).filter((name) => registered.has(name));
+    session.setActiveToolsByName(wanted);
+  }
   if (mode !== "new") {
     await adoptAgentDefault(session, sessionManager, modelRuntime, agentId);
   } else {

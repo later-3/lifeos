@@ -6,6 +6,7 @@ import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installHome } from "../src/home.ts";
+import { LIFEOS_TOOL_NAMES } from "../src/tool-policy.ts";
 import { buildPromptParts, createLifeOsPromptExtension, resolveModelChoice } from "../src/assembly.ts";
 import { createHostedResourceLoader, createSession, deleteSession, getSession } from "../src/agent-host.ts";
 import { SettingsManager, loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
@@ -67,19 +68,9 @@ test("会话装配：8 内置 + 全部默认可用的 Life OS 自有工具启用
   const state = await getSession("lifeosagent", sessionId, home);
   assert.ok(state !== undefined);
   const active = [...state.session.getActiveToolNames()].sort();
-  assert.deepEqual(active, ["bash", "edit", "find", "grep", "ls", "powershell", "read", "write",
-    "lifeos_agent_create", "lifeos_agent_delete", "lifeos_task_create", "lifeos_task_list", "lifeos_task_enter",
-    "lifeos_project_add", "lifeos_project_remove", "lifeos_project_list",
-    "lifeos_memory_search", "lifeos_memory_record", "lifeos_memory_delete",
-    "lifeos_send", "lifeos_delegate", "lifeos_agent_list", "lifeos_ask_list",
-    "lifeos_review_state", "lifeos_review_open", "lifeos_review_comments", "lifeos_review_comment_add", "lifeos_review_comment_reply", "lifeos_review_comment_resolve",
-    "lifeos_session_read", "lifeos_session_attach", "lifeos_media_catalog", "lifeos_media_avatar_set",
-    // 普通 Agent（无 feature-admin）默认只有 feature_create；add_member/add_task 需能力位。
-    // **Task 0063（2026-12-08 用户拍板）临时放开**：两个工具对所有 Agent 注册，
-    // 因为 `architect` 没有 capabilities 而必须能给别的 Agent 建 task 并登记进 feature。
-    // 收紧时机：F2（删 capabilities、跳 Agent 建 task 拆成独立 admin-only 工具）落定后改回。
-    "lifeos_feature_create", "lifeos_feature_add_member", "lifeos_feature_add_task"].sort(),
-    "8 个内置 + 默认可用的 Life OS 工具全部启用（白名单内才生效；Task 0063 临时放开了 feature 写工具）");
+  // Task 0072：期望从策略表派生——lifeosagent 是管理员（持有 grant），admin 档工具它全有。
+  assert.deepEqual(active, ["bash", "edit", "find", "grep", "ls", "powershell", "read", "write", ...LIFEOS_TOOL_NAMES].sort(),
+    "8 个内置 + Life OS 自有工具（管理员：admin 档全开）");
   // 事实：system prompt 的分区在 _prepareRun（run 开始时）才应用 extension 变更；
   // 无模型环境下 prompt 在鉴权即失败、到不了注入点 → 这里只断言"未 run 时=Pi 默认"，注入逻辑由下一条离线测试覆盖。
   //
