@@ -152,6 +152,66 @@ async function subCheckoutsOf(repo: string): Promise<string[]> {
 }
 
 /**
+ * 主区自动提交的身份：**系统存档**（协议 §3.7「提交与署名」：系统自动存档署名 `Life OS <lifeos@localhost>`）。
+ * 建 Task 后的登记提交与「建工作区前存档」是同一种东西——程序自己写的数据，身份与口径必须一致
+ * （2026-12-09 用户拍板）。
+ */
+const SYSTEM_COMMIT = ["-c", "user.name=Life OS", "-c", "user.email=lifeos@localhost"] as const;
+
+type CommitOutcome = {
+  /** 真的产生了一条提交。 */
+  committed: boolean;
+  /** 提交没完成的原因（不抛：调用方按「降级继续」处理）。 */
+  skipped?: string;
+};
+
+/**
+ * 主区提交的**唯一实现**：暂存区有东西 → 以系统身份提交；没有就什么都不做（不造空提交）。
+ *
+ * `paths` 决定提交范围（git pathspec）：
+ * - 不传 = 提交**当前暂存区的全部内容**。`archiveIfDirty` 用这一档：它自己做了 `add -A` 与
+ *   畸形条目撤出，这里**不能再 add**——否则刚被撤出的 gitlink/软链会被重新暂存，守卫白做。
+ * - 传了 = 只提交这些路径。`commitMainPaths` 用这一档：建 Task 只该收自己写的那一条 `feature.json`。
+ *
+ * **不抛**：失败返回 `skipped`，由调用方决定是降级继续还是报出来。
+ */
+async function commitStaged(repo: string, message: string, paths?: string[]): Promise<CommitOutcome> {
+  const scope = paths === undefined ? [] : ["--", ...paths];
+  const staged = (await git(repo, ["diff", "--cached", "--name-only", ...scope]).catch(() => "")).trim();
+  if (staged === "") return { committed: false };
+  try {
+    await git(repo, [...SYSTEM_COMMIT, "commit", "-q", "-m", message, ...scope]);
+    return { committed: true };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message.split("\n")[0] ?? "" : String(error);
+    // 并发路径可能刚把同一件事提交掉了：主区已无改动就不是失败，不报噪音。
+    const dirty = (await git(repo, ["status", "--porcelain", ...scope]).catch(() => "?")).trim();
+    if (dirty === "") return { committed: false };
+    return { committed: false, skipped: detail.slice(0, 200) };
+  }
+}
+
+/**
+ * 以系统身份提交主区的**指定路径**（`git add -- <paths>` → 提交）；无改动不提交、**不抛**。
+ *
+ * 用途：程序自己写进主区的数据要**当场**收干净，而不是留给下一次动作去收拾上一次的尾巴。
+ * 依据（2026-12-09 · Task 0005 · `01-background.md` 三次实测）：建 Task 的登记
+ *（`feature.json.tasks[]`）发生在「建工作区前存档」之后，于是每建一条 Task，主区就多一条未提交改动，
+ * 紧接着的 `lifeos_merge` 家目录源必报 `dirty`。
+ */
+export async function commitMainPaths(repo: string, paths: string[], message: string): Promise<CommitOutcome> {
+  const wanted = paths.filter((path) => path !== "");
+  if (wanted.length === 0) return { committed: false };
+  try {
+    await git(repo, ["add", "--", ...wanted]);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message.split("\n")[0] ?? "" : String(error);
+    return { committed: false, skipped: `git add 失败：${detail.slice(0, 200)}` };
+  }
+  return await commitStaged(repo, message, wanted);
+}
+
+/**
  * 建工作区前把主区存档（脏就本地提交一次）。
  *
  * 为什么必须：`git worktree add` **只从 commit 检出**——主区里还没提交的文档，
@@ -207,19 +267,13 @@ async function archiveIfDirty(repo: string): Promise<{ archived: boolean; archiv
     };
   }
 
-  try {
-    await git(repo, [
-      "-c", "user.name=Life OS", "-c", "user.email=lifeos@localhost",
-      "commit", "-q", "-m", "chore: 建 Task 工作区前存档（自动）",
-    ]);
-    return { archived: true };
-  } catch (error) {
-    const detail = error instanceof Error ? error.message.split("\n")[0] ?? "" : String(error);
-    return {
-      archived: false,
-      archiveSkipped: `主区存档未完成（工作区照建，基线可能旧）：${detail.slice(0, 200)}`,
-    };
-  }
+  const committed = await commitStaged(repo, "chore: 建 Task 工作区前存档（自动）");
+  if (committed.committed) return { archived: true };
+  if (committed.skipped === undefined) return { archived: false };
+  return {
+    archived: false,
+    archiveSkipped: `主区存档未完成（工作区照建，基线可能旧）：${committed.skipped}`,
+  };
 }
 
 /**
