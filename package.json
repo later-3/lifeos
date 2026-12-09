@@ -87,7 +87,8 @@
     "test:heads": "node frontend/test/turn-heads.mjs",
     "test:error": "node frontend/test/error-overflow.mjs",
     "test:groups-failure": "node frontend/test/groups-failure.mjs",
-    "home:sync": "node --experimental-strip-types src/home-sync-cli.ts"
+    "home:sync": "node --experimental-strip-types src/home-sync-cli.ts",
+    "browser": "node scripts/browser/guard.mjs"
   },
   "type": "module",
   "devDependencies": {
@@ -97,6 +98,7 @@
     "axe-core": "^4.14.0",
     "concurrently": "^9.2.0",
     "esbuild": "^0.25.0",
+    "playwright-core": "1.62.1",
     "typescript": "^5.9.3"
   },
   "pnpm": {

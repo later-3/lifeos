@@ -13,7 +13,6 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { pixelDiff } from "./png.mjs";
@@ -38,10 +37,12 @@ const SHOT_DIR = join(HERE, "../../.ui-shots");
 const APP_URL = process.env.APP_URL ?? "http://localhost:5173";
 const UPDATE_BASELINE = process.argv.includes("--update-baseline");
 
+// playwright-core 是**仓库依赖**（2026-12-09 定，见 knowledge/architecture/browser-capability.md）：
+// 不再回退到 Codex 的缓存副本 —— 那种回退在别人机器上必然失效，而且版本不由我们决定。
 const PLAYWRIGHT_CANDIDATES = [
   process.env.PLAYWRIGHT_CORE,
   join(HERE, "../../frontend/node_modules/playwright-core/index.js"),
-  join(homedir(), ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright-core/index.js"),
+  join(HERE, "../../node_modules/playwright-core/index.js"),
 ].filter(Boolean);
 
 const MIN_CHAT = 420;
