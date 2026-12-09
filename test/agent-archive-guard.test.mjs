@@ -93,3 +93,12 @@ test("T4 旧字段 capabilities / boundProjectIds 读到即剥、写回不带", 
   assert.equal("capabilities" in afterWrite, false, "writeAgent 写出的 JSON 不含 capabilities");
   assert.equal("boundProjectIds" in afterWrite, false, "writeAgent 写出的 JSON 不含 boundProjectIds");
 });
+
+// 完成标准 8（2026-12-09 补充）：main 的另一次合并把已删的 capabilities 类型声明又带回了
+// `AgentDefinition`（全仓无读取方）。行为层的剥离在 T4；这条守类型层，防止下一次合并再带回来。
+test("T5 AgentDefinition 不再声明已删的 capabilities 字段", async () => {
+  const source = await readFile(new URL("../src/agents.ts", import.meta.url), "utf8");
+  const block = source.match(/export type AgentDefinition = \{[\s\S]*?\n\};/);
+  assert.ok(block !== null, "夹具：必须能定位 AgentDefinition 类型块");
+  assert.doesNotMatch(block[0], /capabilities\s*\??:/, "能力位已删（Task 0072）：类型声明不得再出现");
+});
