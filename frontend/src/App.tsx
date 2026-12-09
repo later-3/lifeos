@@ -41,6 +41,7 @@ import {
 import { BADGE_DEFAULTS, badgeSoft, badgeVarsOf, type BadgePrefs } from "./api/badge-prefs";
 import { cachedBadgePrefs } from "./api/ui-prefs-client";
 import { hasProcess, statsOf, type ProcessStats } from "./api/process-stats";
+import { guestCodeFromPath } from "./api/guest-path";
 import { processOpenOf } from "./api/response-fold";
 import { SessionBar, type SessionBarTurn } from "./views/session-bar";
 import { MessageRail, type RailTickView } from "./views/message-rail";
@@ -99,7 +100,7 @@ import type { PeerTarget } from "./views/PeerPanel";
 import { NavRail } from "./design/rail";
 import { DragHandle, ResizeColumn } from "./design/resize-column";
 import { ConfirmDialog } from "./design/overlay";
-import { ComposerButton, EmptyState, IconButton, Label, Row, SessionRow, Skeleton, ClickableRow } from "./design/ui";
+import { ComposerButton, EmptyState, IconButton, Label, Row, SessionRow, Skeleton, ClickableRow, Spinner } from "./design/ui";
 import { SessionTreeToggle } from "./views/session-tree-toggle";
 import { buildHeaderSegments, findSessionRow, headerTaskOf, headerTitleOf, joinHeaderSegments, taskTitleKey } from "./api/header-strip";
 import { shouldRequest } from "./api/task-title-cache";
@@ -477,7 +478,11 @@ function userBlocks(text: string, images: readonly PendingImage[]): Block[] {
   return blocks;
 }
 
-export default function App() {
+/**
+ * 主人应用（原 `App`）。改名只为让入口分流有一个明确的另一端：
+ * `App` → `/g/<code>` 走访客页，否则走这里（场景一 M1）。
+ */
+function OwnerApp() {
   /*
    * 工作区（Task 0017 · P5）：agents / agent / profile / groups / selectedProjectId /
    * collapsedGroups / loaded 整块搬进 `hooks/useWorkspace.ts`；折叠持久化抽到
@@ -6723,7 +6728,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         <div className={`absolute inset-y-0 right-0 left-11 ${LAYER_CLASS.drawer}`}>
           <LazyPanel>
             <SettingsSurface section={settingsSection} onSection={setSettingsSection} selection={selectionPrefs} onSelection={setSelectionPrefsAndPersist}
-              theme={theme} onTheme={setTheme}
+              agents={agents} theme={theme} onTheme={setTheme}
               prefs={prefs} badges={badges} viewport={viewportWidth} onPrefs={setPrefs}
               onPrefsReset={() => setPrefs(parsePrefs({}))}
               onBadges={setBadges} onBadgesReset={() => setBadges(BADGE_DEFAULTS)}
@@ -6735,7 +6740,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         <div className={`fixed inset-0 ${LAYER_CLASS.drawer} bg-surface`}>
           <LazyPanel>
             <SettingsSurface section={settingsSection} onSection={setSettingsSection} selection={selectionPrefs} onSelection={setSelectionPrefsAndPersist}
-              theme={theme} onTheme={setTheme}
+              agents={agents} theme={theme} onTheme={setTheme}
               prefs={prefs} badges={badges} viewport={viewportWidth} onPrefs={setPrefs}
               onPrefsReset={() => setPrefs(parsePrefs({}))}
               onBadges={setBadges} onBadgesReset={() => setBadges(BADGE_DEFAULTS)}
@@ -6961,3 +6966,25 @@ import { ListSkeleton, MessageSkeleton } from "./design/skeleton";
 import { cacheableOf, cachedRunningOf, createMessageCache } from "./message-cache";
 import { installFreezeWatch, refreshSnapshot, trail } from "./api/freeze-watch";
 import { updateSnapshot } from "./api/freeze-snapshot";
+
+/**
+ * 访客入口（场景一 M1）：`/g/<code>` 是本应用的**第二条渲染路径**。
+ *
+ * 为什么在这里分流而不是装一个路由库：全站只有这一条独立入口，
+ * 而且访客页**必须不启动主人应用**（不连事件通道、不拉 agents/会话、DOM 里没有侧栏与设置）。
+ * 一条 `pathname` 判定 + 一个 `React.lazy` 就够了；将来若出现第二、第三条独立入口，
+ * 再统一抽路由（登记在 `.lifeos/projects/lifeos/todo/todo.md`）。
+ */
+const GuestPortal = lazy(() => import("./views/guest-portal"));
+
+export default function App() {
+  const guestCode = guestCodeFromPath(window.location.pathname);
+  if (guestCode !== undefined) {
+    return (
+      <LazyPanel loading={<div className="flex min-h-dvh items-center justify-center bg-sunken"><Spinner size={16} /></div>}>
+        <GuestPortal code={guestCode} />
+      </LazyPanel>
+    );
+  }
+  return <OwnerApp />;
+}

@@ -68,4 +68,9 @@
 | 58 | ~~`src/session-dispatch.ts` 没有生产调用方~~ **已接线**（2026-12-08 · Task 0005：messages 路由改调它，第二份实现删掉）。`src/mention.ts` 也已删除（@ 暂缓，见 #67） | ~~投递模块的接线~~ → 剩一件事：@ 功能本身仍暂缓 | 等用户重新提出 @ 需求时，在 `dispatchToSession` 之上接入解析与入口；能力已在，不需要重建 |
 | 59 | 子边回填是一次性全量扫（所有 Agent × 所有 project 的会话）。实测 **228 个会话 ≈ +3.4s**；已改成**后台跑不阻塞启动**并打耗时日志（2026-12-08 · Task 0005），但扫描本身仍是全量 | **回填在会话数上千时的启动成本** | 需要时改分批/增量：按 agent×project 分片、每片之间让出事件循环；或只扫「可能产生边」的时间窗（按文件 mtime 过滤）。**先看日志里的 elapsedMs 到多少再定阈值**（§3.13：不拍数字） |
 
+| 60 | 场景一 M1 前端靠 `/api/agents` 的 `external.enabled` 显示"Agent 对外开关"，但 2026-12-09 实测该接口还不返回这个字段（`src/server.ts:230`）。没有它时开关默认显示"未开放"，刷新后已开的开关会显示成关（**写成功、读不回来**） | **`/api/agents` 暴露 external.enabled** | 后端在 agents 列表里带上 `external`（形状同 `agent.json`）——在 `readAgent` → 列表映射一处加；前端已按 `agent.external?.enabled` 读取，落地后零改动。若决定不暴露，则前端改为启动时逐 agent 读 `GET /api/agents/:id`（多 N 次请求，代价明确） |
+| 61 | 访客列表行的 `userCount` / `sessionCount` 是前端与后端的**口径约定**（契约 §7 没写字段名），M1 只有前端 mock 实现 | **`/api/guest/invites` 带上 userCount/sessionCount** | 后端按契约 §6 的 `guest_users` / `guest_sessions` 聚合（一个 SQL 或两次 count）；字段名若变，前端只改 `api/guest.ts` 的 `GuestInvite` 与 mock |
+| 62 | 契约 §7 只有 `disable/enable`，`pending` 用户没有"批准"动作，前端只能显示「待批准」——开 `requireApproval` 的邀请码会把人卡住（M4 才做批准） | **访客用户的批准动作** | M4 落地时加 `POST /api/guest/users/:id/approve`；前端在用户行加「批准」按钮（与禁用同一动作组），并把 `/g` 的 pending 屏的"重新检查"接到新状态 |
+| 63 | 访客页与设置·访客没有进 `scripts/visual-matrix.mjs` 的取景框（新取景框 = 4 主题 × 新基线，需人眼确认） | **访客/设置在视觉矩阵里的取景框** | 在 `frontend/dev/design-system.html` 加 `data-shot-zone`（静态壳、零用户数据），跑 `--update` 后逐张人眼确认；在此之前这三屏只有任务证据里的整页截图 |
+
 - [ ] 可选：用 Tauri/Electron 薄壳包住 Life OS 现有 Web 地址做桌面应用（零架构改动，用户想要桌面图标时再做）
