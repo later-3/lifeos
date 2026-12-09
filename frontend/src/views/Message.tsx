@@ -18,6 +18,7 @@ import { toolBlockLive, toolState } from "../api/tool-state";
 import { toolEntryIdOf } from "../api/tool-entry";
 import { thinkingRequestOf, type ThinkingOrigin } from "../api/thinking-origin";
 import { ImageTrigger } from "../design/image-viewer";
+import { thumbUrlOf } from "../design/image-url";
 import { AppIcon } from "../design/icons";
 import { groupActivity, groupLabel, groupStartsOpen, type ActivityBlock, type ActivityGroup } from "../api/activity-group";
 import { planToolImages, type ToolImage } from "../api/tool-images";
@@ -846,7 +847,8 @@ function ToolCallBlock({ block, live, onOpenPeer, imagesInTurn = false, loadTool
                 alt={`工具读到的图片 ${index + 1}`} testId="tool-image-trigger"
                 failureText="这张图已经不在了（原始文件被清理或移动）">
                 {/* loading="lazy"：引用化之后图片是独立请求，进视口才拉——这正是 P3 的收益来源之一 */}
-                <img src={src} alt={`工具读到的图片 ${index + 1}`} loading="lazy" decoding="async"
+                {/* 显示的是一张缩略（`w=160`，见 thumbUrlOf）；触发器的 src 仍是原图，放大看细节不缩 */}
+                <img src={thumbUrlOf(src, 160)} alt={`工具读到的图片 ${index + 1}`} loading="lazy" decoding="async"
                   data-shot-mask="tool-image"
                   className="max-h-48 max-w-full rounded border border-line object-contain" />
               </ImageTrigger>
@@ -923,7 +925,8 @@ function TurnToolImages({ plan }: { plan: ReturnType<typeof planToolImages> }) {
                 的 `MIN_IMAGE_PLACEHOLDER_PX` 就是同一思路：先保证占位，再谈内容）。
                 `object-contain` 而不是 `cover`：截图被裁掉一块就失去意义，宁可留白。
               */}
-              <img src={src} alt={`这一轮读到的图片 ${index + 1}`} loading="lazy" decoding="async"
+              {/* 格子里放缩略（`w=160` ≥ 格子宽 160，等比不糊）；点开放大时用原图 */}
+              <img src={thumbUrlOf(src, 160)} alt={`这一轮读到的图片 ${index + 1}`} loading="lazy" decoding="async"
                 data-shot-mask="tool-image"
                 className="h-48 w-40 rounded border border-line object-contain" />
             </ImageTrigger>
@@ -950,7 +953,12 @@ function ImageBlockView({ block }: { block: Extract<Block, { type: "image" }> })
     <ImageTrigger src={src} alt="用户发送的图片"
       testId="message-image" className="mt-1 inline-block"
       failureText="这张图已经不在了（原始文件被清理或移动）">
-      <img src={src} alt="用户发送的图片" loading="lazy" decoding="async"
+      {/*
+        消息里显示 `w=320` 的缩略图（手机上隧道带宽是瓶颈，实测原图 963KB → 320 宽 43,830B）；
+        查看器的 `src` 仍是**原图**（触发器拿的是上面那行 `src`）——放大看细节不能被缩略图限制。
+        不支持的图（非内容寻址 / 非 png·jpg）后端回原图，`thumbUrlOf` 不另做判断。
+      */}
+      <img src={thumbUrlOf(src, 320)} alt="用户发送的图片" loading="lazy" decoding="async"
         data-shot-mask="message-image"
         className="max-h-64 max-w-full rounded border border-line object-contain" />
     </ImageTrigger>

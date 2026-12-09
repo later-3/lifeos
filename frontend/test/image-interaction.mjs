@@ -178,7 +178,7 @@ const imageState = (page, testId) => page.evaluate((id) => {
 
 /* ══ ① 加载骨架 + ③ 双指缩放 + ④ 保存（慢网一页跑完） ═══════════════════ */
 {
-  const { browser, context, page, errors } = await fixture({ attachment: { kind: "ok", delay: 1500 } });
+  const { browser, context, page, errors, seen } = await fixture({ attachment: { kind: "ok", delay: 1500 } });
   try {
     await page.waitForSelector('[data-testid="message-image"]', { timeout: 20_000 });
     await page.waitForTimeout(200);
@@ -204,6 +204,19 @@ const imageState = (page, testId) => page.evaluate((id) => {
       `loaded=${ready.loaded} opacity=${ready.imgOpacity}`);
     check("加载完成：撤销 aria-busy", ready.busy === null, String(ready.busy));
 
+    /* ── ⑤ 缩略图（P4）：列表用缩略、查看器用原图 ── */
+    const srcs = await page.evaluate(() => ({
+      message: document.querySelector('[data-testid="message-image"] img')?.getAttribute("src") ?? null,
+      tools: [...document.querySelectorAll('[data-testid="turn-tool-images"] img')].map((img) => img.getAttribute("src") ?? ""),
+    }));
+    check("缩略图：消息图的 src 带 w=320", (srcs.message ?? "").includes("w=320"), String(srcs.message).slice(0, 90));
+    check("缩略图：工具图的 src 带 w=160（4 张都带）",
+      srcs.tools.length === 4 && srcs.tools.every((src) => src.includes("w=160")),
+      JSON.stringify(srcs.tools.map((src) => src.slice(-24))));
+    const sawMessageThumb = seen.some((search) => search.includes("w=320"));
+    const sawToolThumb = seen.some((search) => search.includes("w=160"));
+    check("缩略图：请求确实带 w 发出去了", sawMessageThumb && sawToolThumb, seen.join(" | "));
+
     /* ── ③ 双指缩放（真触摸） ── */
     await page.locator('[data-testid="message-image"]').click();
     await page.waitForSelector('[data-testid="image-viewer"]', { timeout: 8_000 });
@@ -214,6 +227,12 @@ const imageState = (page, testId) => page.evaluate((id) => {
       },
       undefined, { timeout: 15_000 },
     );
+
+    /* 查看器拿的是原图：放大看细节不能被缩略图限制 */
+    const viewerSrc = await page.locator('[data-testid="image-viewer-img"]').getAttribute("src");
+    check("缩略图：查看器用原图（src 不带 w）",
+      (viewerSrc ?? "").includes("/api/attachment") && !(viewerSrc ?? "").includes("w="),
+      String(viewerSrc).slice(0, 90));
 
     const stage = await page.locator('[data-testid="image-viewer-stage"]').boundingBox();
     const cx = Math.round(stage.x + stage.width / 2);

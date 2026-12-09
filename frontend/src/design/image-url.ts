@@ -9,6 +9,42 @@
 /** 重试时追加的查询参数名。`retry=1,2,3…`：每次重试都是一个新 URL，绕开失败响应的缓存。 */
 export const RETRY_PARAM = "retry";
 
+/** 附件接口的路径（缩略图只能加在它上面）。 */
+const ATTACHMENT_PATH = "/api/attachment";
+
+/**
+ * 缩略图宽度的白名单——与后端 `src/attachment-serve.ts` 的 `THUMBNAIL_WIDTHS` **同值**。
+ *
+ * 为什么要对齐：后端只认 160/320/640，别的值回**原图**并带 `X-Thumb: invalid`。
+ * 前端如果发一个不在表里的数，“缩略图”会静默变成全量下载 —— 花了改造的钱、没拿到收益，
+ * 而且界面上看不出来（图照样显示）。所以这里用字面量联合类型把它变成编译期错误。
+ */
+export const THUMB_WIDTHS = [160, 320, 640] as const;
+export type ThumbWidth = (typeof THUMB_WIDTHS)[number];
+
+/**
+ * 缩略图 URL（Task 0007 · P4）：只给 `/api/attachment?path=` **追加 `w`**，其余 URL 原样。
+ *
+ * 只改这一种 URL 的理由：`?w=` 是附件接口的参数，`data:`（老会话的内联图）、`blob:`、
+ * 外部 `https://` 图片都不经过我们的后端，加参数只会弄坏它们。
+ *
+ * 后端对“不支持的图”（非内容寻址附件 / 非 png·jpg）会**回原图**并带 `X-Thumb`——
+ * 所以这里不需要另做兼容判断：拿不到缩略图就自动回退原图（任务书 §4「自动回退」）。
+ */
+export function thumbUrlOf(src: string, width: ThumbWidth): string {
+  if (!(THUMB_WIDTHS as readonly number[]).includes(width)) return src;
+  let url: URL;
+  try {
+    url = new URL(src, "http://local.invalid");
+  } catch {
+    return src;
+  }
+  if (url.pathname !== ATTACHMENT_PATH || url.searchParams.get("path") === null) return src;
+  url.searchParams.set("w", String(width));
+  // 以相对形式返回（保留原 URL 的形状，不把 base 带出去）
+  return `${url.pathname}?${url.searchParams.toString()}`;
+}
+
 /**
  * 重试用的 URL：**只给这一次请求**换一个地址，正常 URL 一个字节都不动。
  *

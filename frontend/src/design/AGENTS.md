@@ -17,7 +17,7 @@
 <!-- design-manifest:auto BEGIN -->
 ## 组件清单（自动生成，pnpm design:list）
 
-共 145 项：
+共 147 项：
 
 - **alphaVar**（const）— `src/design/wash.ts`
 - **AppIcon**（function）— `src/design/icons.tsx`
@@ -145,6 +145,8 @@
 - **ThemePreview**（function）— `src/design/theme-preview.tsx`
 - **themeToCss**（function）— `src/design/theme.ts`
 - **themeWashEnvelope**（function）— `src/design/theme.ts`
+- **THUMB**（const）— `src/design/image-url.ts`
+- **thumbUrlOf**（function）— `src/design/image-url.ts`
 - **ToastProvider**（function）— `src/design/toast.tsx`
 - **ToggleChip**（function）— `src/design/ui.tsx`
 - **TRACKING**（const）— `src/design/theme.ts`
