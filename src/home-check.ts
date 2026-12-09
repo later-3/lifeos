@@ -12,6 +12,7 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { MARKER_FILE } from "./task-worktree.ts";
+import { scanConflictMarkers } from "./conflict-markers.ts";
 import { isWorktreeMount } from "./worktree-mount.ts";
 import { taskDocRootOf, type TaskScope } from "./task-doc-path.ts";
 
@@ -365,5 +366,14 @@ export async function checkHome(home: string): Promise<HomeCheckReport> {
     }
   }
   await requireNotes(home, harness, errors, counter);
+
+  // 已提交内容里不得残留未解决的合并标记（案例 C168，判据在 `conflict-markers.ts`，与
+  // `test/doc-markers.test.mjs` 同一份实现）。这里接的是**家目录仓**：那次事故的标记就是被
+  // `git add -A` 提交进家目录 main 的，而结构校验是改家目录后一定会跑的那道闸。
+  const markers = await scanConflictMarkers(home);
+  for (const hit of markers.hits) errors.push(`冲突标记：${hit.path}:${hit.line}（${hit.text.trim().slice(0, 60)}）`);
+  // 活性下限：一个文件都没读到，说明清单/遍历坏了——那时报「绿」等于没查。
+  if (markers.scanned === 0) warnings.push(`冲突标记扫描没有读到任何文件（${markers.source}），门禁可能已失效`);
+
   return { errors, warnings, checked: counter.n };
 }
