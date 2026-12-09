@@ -7,7 +7,7 @@ import { writeTextAtomic } from "./atomic-file.ts";
 import { createBoundedSink } from "./bounded-sink.ts";
 import { MAX_WATCHING, setFocusOf, subscribeBus } from "./events.ts";
 import { peerMarkerOf } from "./peer.ts";
-import { drainingForMs, expireDrainIfStale, isDraining, runningOf, setDraining } from "./session-runtime.ts";
+import { bootId, drainingForMs, expireDrainIfStale, expireFreezeIfStale, FREEZE_TTL_MS, frozenForMs, isDraining, isFrozen, releaseId, runningOf, setDraining, setFrozen } from "./session-runtime.ts";
 import { sessionRowsWithChildren, sessionsByTask } from "./session-rows.ts";
 
 import { sessionViewsOf } from "./session-views.ts";
@@ -22,7 +22,7 @@ import {
   abortRetryOf, abortSession, annotationsOf, appendAnnotation, consumeAnnotations, toStoredAnnotation,
   applyAgentDefaultModel, broadcast, compactSession, createSession, deleteSession, getSession, displayMessagesOf, sessionImageBytesOf, pendingSessions,
   applyAgentDefaultThinking, cwdForSession, pruneSessionViewsOnce, resumeQueue, sendQueuedItemNow, sessionExists, sessionIntegrity, turnLastOf, queueSessionInput, readSessionEntries, renameSession, sessionCwd, sessionMeta, payloadMetaOf,
-  setSessionModel, setSessionThinking, globalSnapshot, THINKING_LEVELS, markSessionViewed, projectIdOfSession,
+  setSessionModel, setSessionThinking, globalSnapshot, startingAll, THINKING_LEVELS, markSessionViewed, projectIdOfSession,
 } from "./agent-host.ts";
 import { browse, listTree, readContent, readRoots, registerRoot } from "./fs.ts";
 import { cacheControlForAttachmentPath, ifNoneMatchMatches, loadAttachmentForServe, needsReferencedSet, thumbnailForRequest } from "./attachment-serve.ts";
@@ -186,6 +186,17 @@ app.use(async (c, next) => {
   if (expiredFor !== undefined) {
     void log.error("session-runtime", "expireDrainIfStale", "排空超时：重启没有发生，已恢复受理", {
       details: { expectedBy: "dev-supervisor", drainedForMs: expiredFor, ttlMs: 60_000 },
+    });
+  }
+  /*
+   * 冻结的自失效与排空同一处（P0 §3.1）：宿主若在冻结之后、停进程之前死掉，
+   * 服务端最多 FREEZE_TTL_MS 后自己恢复受理。这是 error 级——"说了冻结却没人来重启"
+   * 是必须能被看见的事故（backend 2.9：错误不得静默）。
+   */
+  const expiredFreezeFor = expireFreezeIfStale();
+  if (expiredFreezeFor !== undefined) {
+    void log.error("session-runtime", "expireFreezeIfStale", "冻结超时：没有进程来重启，已恢复受理", {
+      details: { frozenForMs: expiredFreezeFor, ttlMs: FREEZE_TTL_MS },
     });
   }
   const requestId = randomUUID().slice(0, 8);
@@ -804,8 +815,14 @@ app.use(async (c, next) => {
     },
   });
   app.post("/api/agents/:id/sessions/:sessionId/messages", messagesBodyLimit, async (c) => {
+    /*
+     * 排空（dev supervisor）在入口拒；**冻结不在入口拦**——它装在唯一的准入点 `reserveTurn` 上，
+     * 由 `dispatchToSession` 返回 `backend_draining`，下面映射成同一个 503。
+     * 这样"冻结"只有一条判定（准入点），入口不另列一份（api 2.7）。
+     * 文案不分场景：排空也是重启，用户只需要知道"稍后再发，在跑的不受影响"。
+     */
     if (isDraining()) {
-      const error = problem("backend_draining", "后端正在等待重启（开发热更新）：正在跑的回合结束后会自动重启，请稍后再发", 503); return c.json(error.body, error.status);
+      const error = problem("backend_draining", "后端正在重启，正在跑的回合不受影响，请稍后再发", 503); return c.json(error.body, error.status);
     }
     const agent = await readAgent(c.req.param("id"));
     if (agent === undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
@@ -912,6 +929,11 @@ app.use(async (c, next) => {
       if (dispatched.code === "session_running") {
         const error = problem("session_running",
           "这一轮还没结束，新消息没有发出：等它跑完再发 / 带 behavior 发送（进队列，本轮结束后自动发）/ 打断后重发", 409);
+        return c.json(error.body, error.status);
+      }
+      /* 冻结不是“打架”（P0 §3.4 / api 2.3）：同一个码 backend_draining，前端不用改 */
+      if (dispatched.code === "backend_draining") {
+        const error = problem("backend_draining", dispatched.message, 503);
         return c.json(error.body, error.status);
       }
       const error = problem("session_not_found", "找不到这个会话", 404);
@@ -1233,10 +1255,17 @@ app.use(async (c, next) => {
   });
 
   // 运行态（诊断与开发 supervisor 用）：跨 Agent 正在跑的回合。
+  //
+  // `starting` 是「已受理未开跑」（与 `running` 同形的数组，不另给裸数字——api 2.10 要求说明数的是什么）；
+  // `bootId` / `releaseId` 给发布复验用（releaseId 只回显，不参与任何判断）。
   app.get("/api/runtime", (c) => c.json({
     running: globalSnapshot().running,
+    starting: startingAll(),
     draining: isDraining(),
     ...(drainingForMs() !== undefined ? { drainingForMs: drainingForMs() } : {}),
+    frozen: isFrozen(),
+    bootId,
+    releaseId: releaseId(),
   }));
   /*
    * 用户界面偏好（主题 / 显示）—— **跨设备、跨入口的事实源**。
@@ -1276,6 +1305,28 @@ app.use(async (c, next) => {
   app.post("/api/runtime/drain", (c) => {
     setDraining(true);
     return c.json({ draining: true, running: globalSnapshot().running.length });
+  });
+
+  /*
+   * 冻结（f-f3audtcicjkp/0001 · P0 §3.3）：发布窗口里的瞬时闸。
+   *
+   * 顺序硬：**先同步置位，再读两个数**——响应里的数就是冻结生效之后的数。
+   * `starting` 必须算进去（已受理未开跑）：只等在跑数归零会杀掉界面显示「已受理」的那一轮。
+   */
+  app.post("/api/runtime/freeze", (c) => {
+    setFrozen(true);
+    const running = globalSnapshot().running.length;
+    const starting = startingAll().length;
+    void log.info("session-runtime", "freeze", "已冻结", { details: { running, starting } });
+    return c.json({ frozen: true, running, starting });
+  });
+
+  /* 解冻：幂等；日志里带已冻结时长（宿主死在冻结之后时，这是唯一线索）。 */
+  app.post("/api/runtime/unfreeze", (c) => {
+    const forMs = frozenForMs();
+    setFrozen(false);
+    void log.info("session-runtime", "unfreeze", "已解冻", { details: { frozenForMs: forMs } });
+    return c.json({ frozen: false });
   });
 
   // —— Agent 配置（2026-10-18 用户需求：基础信息 / 身份 / 头像 / 模型解析 / 个人模型默认落 workspace）——

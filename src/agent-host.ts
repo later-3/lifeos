@@ -42,7 +42,7 @@ import { titleFromFirstMessage } from "./session-title.ts";
 import {
   lastOriginOf, parseOrigin, speakerSection, TURN_ORIGIN_ENTRY, USER_ORIGIN, type TurnOrigin,
 } from "./turn-origin.ts";
-import { clearRunning, isRunning, markRunning, runningAll, runningOf, type RunSnapshot } from "./session-runtime.ts";
+import { clearRunning, isFrozen, isRunning, markRunning, runningAll, runningOf, type RunSnapshot } from "./session-runtime.ts";
 import { randomBytes } from "node:crypto";
 import { readTurnVerdict, type TurnVerdict } from "./turn-verdict.ts";
 export { broadcast } from "./events.ts";
@@ -1026,9 +1026,35 @@ const busyKey = (agentId: string, sessionId: string): string => `${resolveHome()
  * 不各自再判一套（`specs/code/backend/code.md` 2.6）。
  *
  * 注意它**不看会话来源**：普通会话与 Agent↔Agent 会话同一条规则（Task 0014 · D4/D6）。
+ * 它也**不看冻结**：冻结是"此刻谁都不行"（全局事实），忙是"这条会话不行"（会话事实），
+ * 两者对调用方的意思不同，所以冻结判断只在准入点 `reserveTurn()` 第一行，不污染这里的语义。
  */
 export function sessionBusyOf(agentId: string, sessionId: string): boolean {
   return startingTurns.has(busyKey(agentId, sessionId)) || isRunning(agentId, sessionId);
+}
+
+/** 「已受理、还没开跑」的回合（冻结接口与 `/api/runtime` 用）。 */
+export type StartingEntry = { agentId: string; sessionId: string };
+
+/**
+ * 跨 Agent：当前家目录下所有「已受理未开跑」的回合。
+ *
+ * 数据源就是 `startingTurns` 本身（**不新增第二份计数**）；键的拆法与 `runningAll()` 同口径
+ *（带家目录前缀，别的家不算）。为什么必须把它算进去：`runningAll()` 只统计已经 `markRunning`
+ * 的回合，而界面在"已受理未开跑"时已经显示「已受理」——宿主若只等在跑数归零，就会杀掉这一轮，
+ * 用户看到「已受理」却永远没有结果（P0 §3.2、F8）。
+ */
+export function startingAll(): StartingEntry[] {
+  const prefix = `${resolveHome()}\u0000`;
+  const out: StartingEntry[] = [];
+  for (const key of startingTurns) {
+    if (!key.startsWith(prefix)) continue;
+    const rest = key.slice(prefix.length);
+    const separator = rest.indexOf("\u0000");
+    if (separator <= 0) continue;
+    out.push({ agentId: rest.slice(0, separator), sessionId: rest.slice(separator + 1) });
+  }
+  return out;
 }
 
 /** `runTurn` 的受理结果：`busy` 表示这一轮**没有**开始（调用方负责给出可行动的拒绝）。 */
@@ -1064,8 +1090,16 @@ export type TurnReservation = {
   release: () => void;
 };
 
-/** 同步占位：成功返回释放器与 turnId，失败返回 undefined（**已被占 / 正在跑**）。 */
+/** 同步占位：成功返回释放器与 turnId，失败返回 undefined（**已被占 / 正在跑 / 已冻结**）。 */
 export function reserveTurn(agentId: string, sessionId: string): TurnReservation | undefined {
+  /*
+   * 冻结闸（f-f3audtcicjkp/0001 · P0 §3.2）：它是**全部回合的唯一准入点**——
+   * 三个入口（HTTP 发送 / Agent 间投递 / 队列下发）都经过这里，所以闸只装这一行。
+   *
+   * 同步判断（本函数本来就是同步的，且在任何 await 之前）：冻结生效之后不再受理任何新回合；
+   * 在跑的回合不受影响——它们已经过了这道门，`runTurn` 的收尾也不会回头问准入。
+   */
+  if (isFrozen()) return undefined;
   const key = busyKey(agentId, sessionId);
   if (sessionBusyOf(agentId, sessionId)) return undefined;
   startingTurns.add(key);
@@ -1719,16 +1753,33 @@ export function abortRetryOf(agentId: string, sessionId: string): boolean {
  */
 export type QueueVerdict = { queued: true } | { code: "session_idle" | "session_not_found" } | { code: "error"; message: string };
 
+/** `queueSessionInput` 的空闲出口（缺省：`session_idle`）。 */
+export type QueueSessionOptions = {
+  /**
+   * 空闲时也入队（`dispatchPeerTurn` 的占位失败补偿分支用）。
+   * 那里已经确定这一轮起不来（在跑 / 已受理未开跑 / 冻结），消息只能落盘进队列；
+   * 若仍回 `session_idle`，调用方会以为消息已送达，而它其实什么都没做。
+   */
+  whenIdle?: "enqueue";
+};
+
 export async function queueSessionInput(
   agentId: string,
   sessionId: string,
   text: string,
   origin: TurnOrigin = USER_ORIGIN,
   images: ImageAttachment[] = [],
+  options: QueueSessionOptions = {},
 ): Promise<QueueVerdict> {
   const state = stateOf(agentId).sessions.get(sessionId);
   if (state === undefined) return { code: "session_not_found" };
-  if (!sessionBusyOf(agentId, sessionId)) return { code: "session_idle" };
+  /*
+   * 空闲 → 缺省当"新回合"处理（调用方回 session_idle）。
+   * `whenIdle: "enqueue"` = 即使空闲也入队：`dispatchPeerTurn` 的**占位失败补偿分支**用它——
+   * 那里已经确定这一轮起不来（在跑 / 已受理 / 冻结），消息只能落盘进队列；
+   * 回 session_idle 会让调用方以为"改走新回合"，而它其实什么也没发（谎报已投递）。
+   */
+  if (!sessionBusyOf(agentId, sessionId) && options.whenIdle !== "enqueue") return { code: "session_idle" };
   try {
     /*
      * 来源记**完整 origin**（含 `initiatorSessionId` / `callId`）：`lifeos_send` 撞上目标在跑时，

@@ -41,6 +41,7 @@
 // 与 `specs/review/review.md` §4 交互交付四问一致 —— 用户看到"被拒了"之后要能立刻行动。
 // HTTP 版还有第三条"带 behavior 进队列"，本模块没有队列，所以只给两条。
 import { getSession, nameSessionFromFirstMessage, reserveTurn, runTurn } from "./agent-host.ts";
+import { isFrozen } from "./session-runtime.ts";
 import type { ImageAttachment } from "./image-input.ts";
 import { log } from "./logging.ts";
 import type { TurnOrigin } from "./turn-origin.ts";
@@ -78,6 +79,7 @@ export type DispatchInput = {
 export type DispatchResult =
   | { ok: true; turnId: string }
   | { ok: false; code: "session_running"; message: string }
+  | { ok: false; code: "backend_draining"; message: string }
   | { ok: false; code: "session_not_found"; message: string };
 
 /**
@@ -101,6 +103,19 @@ export async function dispatchToSession(input: DispatchInput): Promise<DispatchR
   // ② 同步占位（backend 2.18：发言权只有一处判定）
   const slot = reserveTurn(agentId, sessionId);
   if (slot === undefined) {
+    /*
+     * 占位失败有两种原因，对调用方的下一步完全不同（P0 §3.4）：
+     * - 冻结（服务正在重启）→ `backend_draining`（503）：等重启完重发；
+     * - 这一轮还没结束 → `session_running`（409 的"打架"）：等它跑完 / 打断。
+     * 所以这里只分类、不再判一次忙（判定仍是 `reserveTurn` 那一处）。
+     */
+    if (isFrozen()) {
+      return {
+        ok: false,
+        code: "backend_draining",
+        message: "后端正在重启，正在跑的回合不受影响，请稍后再发",
+      };
+    }
     return {
       ok: false,
       code: "session_running",
