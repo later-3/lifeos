@@ -7,7 +7,15 @@ import { ensureIconSet, iconSetLoaded } from "./design/icon-sets";
 import preloadedThemes from "./design/preloaded-themes.json";
 import type { IconSetId } from "./design/icon-sets";
 import { primeEmojiShortcodes } from "./api/emoji-catalog";
+import { installVitals } from "./api/vitals";
 import "./index.css";
+
+/*
+ * 真机 Web Vitals（Task 0004 · P1）：在 React 之前装，越早越好。
+ * LCP/CLS 靠 `buffered: true` 补回顾历史条目，但 `event` 与 `first-input` 的缓冲窗口有限，
+ * 晚装会漏掉首屏交互。`installVitals` 幂等且不抛（观测失败不影响应用）。
+ */
+installVitals();
 
 /*
  * 主题包缓存（S5）：boot 脚本（index.html，React 之前）只能读 localStorage。

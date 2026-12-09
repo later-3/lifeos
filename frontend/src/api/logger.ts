@@ -17,7 +17,7 @@ function consoleOut(level: LogLevel, row: QueueRow): void {
   else console.info(...args);
 }
 
-function enqueue(level: LogLevel, module: string, msg: string, details?: Record<string, unknown>): void {
+function enqueue(level: LogLevel, module: string, msg: string, details?: Record<string, unknown>, sampling = true): void {
   const row: QueueRow = {
     ts: new Date().toISOString(), level, module,
     msg: msg.length > MAX_ROW_LEN ? msg.slice(0, MAX_ROW_LEN) : msg,
@@ -25,7 +25,7 @@ function enqueue(level: LogLevel, module: string, msg: string, details?: Record<
   };
   consoleOut(level, row);
   if (level === "debug") return;                    // debug 只本地，上报不收
-  if (level === "info" && Math.random() > INFO_SAMPLE) return;   // info 采样（specs 2.11）
+  if (sampling && level === "info" && Math.random() > INFO_SAMPLE) return;   // info 采样（specs 2.11）
   queue.push(row);
   if (level === "error" || level === "warn" || queue.length >= UPLOAD_BATCH_MAX) void flush();
 }
@@ -48,6 +48,18 @@ export const logger = {
   error: (module: string, msg: string, details?: Record<string, unknown>) => enqueue("error", module, msg, details),
   warn:  (module: string, msg: string, details?: Record<string, unknown>) => enqueue("warn", module, msg, details),
   info:  (module: string, msg: string, details?: Record<string, unknown>) => enqueue("info", module, msg, details),
+  /*
+   * `vital`：与 info 同形状，但**跳过 info 的 10% 采样**（Task 0004 · P1）。
+   *
+   * 为什么不能直接用 info：vitals 是"每次页面访问一条"的统计样本，采样会把"访问最多的人"
+   * 随机丢掉一部分——p50/p95 从被抽样过的样本里算，分布是错的，且没有任何提示。
+   * 为什么仍是 info 级：它是事实记录，不是错误；用 error 会污染"error 必报"的语义与告警。
+   * 立即 flush：这条只在页面隐藏/卸载前才产生，等下一批就没有下一次机会了（队列会随进程消失）。
+   */
+  vital: (module: string, msg: string, details?: Record<string, unknown>) => {
+    enqueue("info", module, msg, details, false);
+    void flush();
+  },
   debug: (module: string, msg: string, details?: Record<string, unknown>) => enqueue("debug", module, msg, details),
   fnFetchedFlush: flush,
 };

@@ -3304,13 +3304,20 @@ try {
     await page2.evaluate(() => {
       document.querySelector('nav[aria-label="左侧图标轨"] button[aria-label="设置"]')?.click();
     });
-    await page2.waitForTimeout(250);
+    /*
+     * 等**元素出现**，不等固定毫秒（Task 0004 实测）：
+     * 原来这里 `waitForTimeout(250)`，在 dev server（未打包、首屏要编译模块）下，
+     * 设置表面已经挂上 DOM、分区导航却还没渲染 → 下面 `nav[aria-label="设置分区"]` 找不到、
+     * 点击落空，两条「显示设置」断言红成"产品没有滑块"（打包产物 + 用户实例上都是有的）。
+     * 判据换成"要点的那个按钮存在"，与 testing 2.17 同一条纪律（等首屏元素真的出现）。
+     */
+    await page2.waitForSelector('nav[aria-label="设置分区"] button', { timeout: 10_000 }).catch(() => {});
     // 设置默认落在"主题"；这段测的是"显示"分区，先切过去（2026-11-09 起默认分区改为导航第一项）
     await page2.evaluate(() => {
       const btn = [...document.querySelectorAll('nav[aria-label="设置分区"] button')].find((b) => (b.innerText ?? "").includes("显示"));
       btn?.click();
     });
-    await page2.waitForTimeout(250);
+    await page2.waitForSelector('[data-testid="display-prefs"] input[type=range]', { timeout: 10_000 }).catch(() => {});
     const sliders = await page2.evaluate(() => {
       const panel = document.querySelector('[data-testid="display-prefs"]');
       if (panel === null) return null;
