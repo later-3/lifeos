@@ -118,8 +118,10 @@ function MediaGrid({ items }: { items: NonNullable<FeedItem["media"]> }) {
             className={`relative overflow-hidden bg-hover ${mediaCellClassOf(tier, index)} ${
               tier === "nmany" ? "aspect-square" : ""
             }`}>
+            {/* 方格由工作台网格定尺寸、底已经是 bg-hover：再画骨架会顶破格子 → placeholder={false} */}
             <ImageTrigger src={media.url} alt={media.caption ?? "示例图"} className="block h-full w-full"
-              testId="workbench-feed-image" failureText="这张示例图没加载出来">
+              testId="workbench-feed-image" failureText="这张示例图没加载出来"
+              placeholder={false}>
               <img src={media.url} alt={media.caption ?? "示例图"} loading="lazy" decoding="async"
                 className="h-full w-full object-cover" />
             </ImageTrigger>
