@@ -83,14 +83,17 @@ export default function GuestPortal({ code }: { code: string }) {
   }, []);
 
   const loadScopes = useCallback(async () => {
-    try {
-      const [scopeList, sessionList] = await Promise.all([guestAuth.scopes(), guestAuth.sessions()]);
-      if (!alive.current) return;
-      setScopes(scopeList);
-      setSessions(sessionList);
-    } catch (cause) {
-      if (alive.current) setError(guestErrorText(cause));
-    }
+    /*
+     * 两个请求各自结算（`allSettled`）：
+     * - `scopes` 失败 = 访客真的看不到自己能去哪 → 报错（这是身份/授权问题）；
+     * - `sessions` 失败 = **M2a 的预期缺口**（2026-12-09 实测真后端还没有这个端点，404 纯文本），
+     *   只把「对话」卡显示成空态，不能拖垮范围显示、也不能给访客弹一个他看不懂的错误。
+     */
+    const [scopeResult, sessionResult] = await Promise.allSettled([guestAuth.scopes(), guestAuth.sessions()]);
+    if (!alive.current) return;
+    if (scopeResult.status === "fulfilled") setScopes(scopeResult.value);
+    else setError(guestErrorText(scopeResult.reason));
+    setSessions(sessionResult.status === "fulfilled" ? sessionResult.value : []);
   }, []);
 
   /** 决定落在哪一屏：已登录 → 首页/等待/停用；未登录 → 表单；码不可用 → 说明。 */
