@@ -22,7 +22,7 @@
  * 行里只有访客用户名与"哪条会话"；邀请码是主人的管理数据，归设置·访客（M1）。
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { guestErrorText, guestOwner, type GuestOwnerSessionRow } from "../api/guest";
+import { guestErrorText, guestOwner, sessionTitleText, type GuestOwnerSessionRow } from "../api/guest";
 import { guestNameOf } from "../api/guest-names";
 import { relativeTime } from "../api/relative-time";
 import { AppIcon } from "../design/icons";
@@ -157,7 +157,7 @@ export function GuestOwnerGroup({ onOpen }: {
                           <ClickableRow shape="row" data-testid="guest-owner-session" onClick={() => onOpen(row.agentId, row.sessionId)}
                             className="min-h-11 px-1 py-1 sm:min-h-8">
                             <span className="min-w-0 flex-1">
-                              <span className="block truncate text-body text-ink-900">{row.title ?? row.sessionId}</span>
+                              <span className="block truncate text-body text-ink-900">{sessionTitleText(row.title, row.sessionId)}</span>
                               <span className="block truncate text-micro text-nav-muted">
                                 {guestNameOf(row.agentId)} · {guestNameOf(row.projectId)} · {relativeTime(sessionTimeOf(row))}
                               </span>

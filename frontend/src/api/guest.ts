@@ -113,9 +113,23 @@ export function scopeLabelOf(scope: Pick<GuestScopeView, "agentId" | "projectId"
  * shape 与主界面的会话行同源（`sessionId` + `title`），另带它的范围坐标：
  * 列表要显示"这条对话在哪个 Agent/项目里"，而访客只能看自己的。
  */
+/**
+ * 会话标题：与普通 session row 同一个形状（`src/session-rows.ts:35` 的 `RowTitle`）。
+ * 主人 UI 一直用 `display`，访客侧曾把它当字符串渲染 → 刷新页面时 React #31（2026-12-09 P1 抓到）。
+ */
+export type GuestSessionTitle = { raw: string; display: string };
+
+/** 标题的文字形态：`display` → `raw` → 兜底（三处渲染共用，不再各自 ?? "对话"）。 */
+export function sessionTitleText(title: GuestSessionTitle | undefined, fallback = "对话"): string {
+  const display = title?.display?.trim() ?? "";
+  if (display !== "") return display;
+  const raw = title?.raw?.trim() ?? "";
+  return raw !== "" ? raw : fallback;
+}
+
 export type GuestSessionRow = {
   sessionId: string;
-  title?: string;
+  title?: GuestSessionTitle;
   agentId?: string;
   projectId?: string;
   featureId?: string;
@@ -387,7 +401,7 @@ export const guestApi = {
  */
 export type GuestOwnerSessionRow = {
   sessionId: string;
-  title?: string;
+  title?: GuestSessionTitle;
   agentId: string;
   projectId: string;
   createdAt?: string;

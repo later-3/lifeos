@@ -101,6 +101,8 @@
 | `sendMessage(id,text)` | `POST /api/guest/sessions/:id/messages` | `202 {messageId, state:"pending"\|"approved"\|"failed"}` |
 
 - **label**：`scopeLabelOf()` 优先用后端 `label`，否则 `agentName · projectName`（有任务再加 ` · 任务`），缺名字才回退 id。
+- **会话标题是对象**：`title` 与普通 session row 同形（`{raw, display}`，`src/session-rows.ts:35` 的 `RowTitle`）；
+  渲染统一走 `sessionTitleText()`（`display → raw → 兜底`）。把它当字符串会 React #31——刷新已有会话时整页崩（2026-12-09 P1 抓到，M2c 的 mock 当初给的是字符串）。
 - **消息渲染**复用 `views/Message.tsx` 的 `MessageView`（markdown/复制/主题与主人侧同一套），不写第二套气泡。
 
 ### pending 的可见性

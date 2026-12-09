@@ -27,6 +27,9 @@ await context.addInitScript(() => {
   try { localStorage.setItem("lifeos.guest.api", "mock"); } catch { /* 隐私模式 */ }
 });
 const page = await context.newPage();
+/** React 渲染期崩溃（#31）不会让页面变成 500，只会白屏 + console 报错：这里收一份作为断言依据。 */
+const pageErrors = [];
+page.on("pageerror", (error) => pageErrors.push(String(error)));
 const exists = async (selector) => (await page.locator(selector).count()) > 0;
 
 /* 注册 → 首页（空列表） */
@@ -49,6 +52,8 @@ check("T3 新用户会话列表为空态", /还没有对话/.test(await page.loc
 await page.locator('[data-testid="guest-new-session"]').click();
 await page.waitForSelector('[data-testid="guest-chat"]', { timeout: 8000 }).catch(() => {});
 check("T4 点「新对话」进入聊天页", await exists('[data-testid="guest-chat"]'));
+// 消息是进页后异步拉的：先等空态出现（骨架帧里没有「还没有消息」）。
+await page.waitForSelector('[data-testid="guest-messages"] >> text=还没有消息', { timeout: 5000 }).catch(() => {});
 check("T5 空对话有说明", /还没有消息/.test(await page.locator('[data-testid="guest-messages"]').innerText()));
 
 /* 发送 → pending → approved */
@@ -111,6 +116,18 @@ const resumed = await page.evaluate(() => ({
   assistant: document.querySelectorAll('[data-testid="guest-message"][data-role="assistant"]').length,
 }));
 check("T12 继续会话：历史消息还在", resumed.users >= 1 && resumed.assistant >= 1, JSON.stringify(resumed));
+
+/* 刷新：会话已存在时首页要能直接渲染（P1 抓到的 React #31：title 是 {raw,display} 不是字符串） */
+await page.goto(`${APP_URL}/g/${CODE}`, { waitUntil: "networkidle" });
+await page.waitForSelector('[data-testid="guest-home"]', { timeout: 8000 }).catch(() => {});
+await page.waitForSelector('[data-testid="guest-session-row"]', { timeout: 8000 }).catch(() => {});
+const afterReload = await page.evaluate(() => ({
+  rows: document.querySelectorAll('[data-testid="guest-session-row"]').length,
+  text: [...document.querySelectorAll('[data-testid="guest-session-row"]')].map((el) => el.innerText).join(" | "),
+}));
+check("T16 刷新后首页能渲染（title 是对象也行）",
+  afterReload.rows >= 1 && /新对话/.test(afterReload.text) && pageErrors.length === 0,
+  `${JSON.stringify(afterReload).slice(0, 120)}；pageerrors=${pageErrors.slice(0, 2).join(" / ")}`);
 
 await context.close();
 await browser.close();
