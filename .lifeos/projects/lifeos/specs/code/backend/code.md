@@ -210,3 +210,21 @@
 - 机器检查：`test/child-link.test.mjs`（C-8 结构 / C-9 方向 / C-10 正向对照）、
   `test/session-rows-subtree.test.mjs`（S-13 存量 / S-14 正向对照 / S-15 方向）、
   `test/send-contract.test.mjs`（B-2：真实回执链落盘带 `direction:"back"`，且读侧不产生子边）。
+
+### 2.23 按调用者身份定位对象的工具，跨 Agent 时 owner 必须是显式可选参数（必须）
+
+- 场景：一个工具（或一族工具）定位的对象属于「某个 Agent」——检视、合并、挂会话、建 Task 都属这一类。
+- 规则：
+  - **必须** 把 owner 做成**显式的可选参数**，缺省 = 调用者自己；语义与既有同形工具一致
+    （本项目 `agentId`：`lifeos_merge` 先有，`lifeos_review_*` 照它写——同一件事只有一种写法）。
+  - **必须** 把参数加在**唯一那份参数形状**上（本项目 `reviewTaskLocator()`），六个工具同时获得；
+    **必须不** 逐个调用点各加一遍——那样下一次新增同族工具就会漏一个。
+  - **必须** 让报错与返回值都指向**目标** owner（`No task … in <目标 agent>/<project>`、
+    `details.task = {agentId, projectId, featureId, taskId}`）；说调用者会把排查方向拉反——
+    “我这儿明明没有这条”是真的，但被找的那条在别人名下。
+  - **必须不** 因为跨 Agent 加新的权限判据：工具可用性就是唯一的闸（Task 0072）；跨 Agent 检视/合并是协作常态。
+- 为什么：能力在**定位层**存在 ≠ **调用链**把口子开了。本项目实测三次同一形态：
+  Task 0059（`locateTaskDir` 支持 featureId，review 六工具没传）、Task 0074（`setSessionTask` 有了 featureId，唯一调用方没传）、
+  Task 0060（六工具共用 `resolveReviewTask`，恒用 `ctx.agentId` → reviewer 看不到 coder 的 Task，architect 的 P7 只能改用只读 git）。
+- 机器检查：`test/review-cross-agent.test.mjs`（RA-1…RA-7：跨 Agent 成功 / 缺省不变 / 同号消歧 / 报错点名目标 /
+  权限不放宽 / 六工具同一形状）。
