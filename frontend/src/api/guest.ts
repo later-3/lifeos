@@ -85,15 +85,60 @@ export type GuestScopeView = {
   projectId: string;
   featureId?: string;
   taskId?: string;
-  /** 后端给的展示名（Agent · Project · 任务）。缺省时前端回退成 `agentId · projectId`。 */
+  /** 后端给的展示名（Agent · Project · 任务）。缺省时用下面三个名字字段拼（M2c 的 label 项）。 */
   label?: string;
+  agentName?: string;
+  projectName?: string;
+  taskTitle?: string;
 };
 
-/** 访客自己的会话行（M2 才有数据；M1 只用于空态判定）。 */
+/**
+ * 范围/会话行的人话标签：`Agent 名 · 项目名`（有任务再加 ` · 任务`）。
+ *
+ * M1 曾直接显示 `agentId · projectId`（真后端 `/scopes` 只给 id 与名字字段，没有 `label`）；
+ * M2c 按拍板改成这里拼。名字缺失才回退成 id——**不猜、不空**。
+ */
+export function scopeLabelOf(scope: Pick<GuestScopeView, "agentId" | "projectId" | "label" | "agentName" | "projectName" | "taskTitle">): string {
+  if (typeof scope.label === "string" && scope.label !== "") return scope.label;
+  const agent = scope.agentName ?? scope.agentId;
+  const project = scope.projectName ?? scope.projectId;
+  return scope.taskTitle !== undefined && scope.taskTitle !== ""
+    ? `${agent} · ${project} · ${scope.taskTitle}`
+    : `${agent} · ${project}`;
+}
+
+/**
+ * 访客自己的会话行（M2c）。
+ *
+ * shape 与主界面的会话行同源（`sessionId` + `title`），另带它的范围坐标：
+ * 列表要显示"这条对话在哪个 Agent/项目里"，而访客只能看自己的。
+ */
 export type GuestSessionRow = {
   sessionId: string;
   title?: string;
+  agentId?: string;
+  projectId?: string;
+  featureId?: string;
+  taskId?: string;
+  createdAt?: string;
   updatedAt?: string;
+};
+
+/**
+ * 一条消息（M2b 对齐的 shape）：`{id, role, text, at}`。
+ * 访客侧只会有 user 与 **approved** 的 assistant（契约 §4：pending 不下发）。
+ */
+export type GuestMessage = {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  at: string;
+};
+
+/** `POST /messages` 的 202：消息已受理，回复进审批闸门（pending / autoReply 直接 approved）。 */
+export type GuestSendResult = {
+  messageId: string;
+  state: "pending" | "approved" | "failed";
 };
 
 export type CreateInviteInput = {
@@ -382,6 +427,20 @@ export const guestAuth = {
     const body = await request<{ items?: GuestSessionRow[] }>("/api/guest/sessions");
     return body.items ?? [];
   },
+
+  /** 新建会话：scope 必须在 allowed 内（契约 §3；越界由服务端 403）。 */
+  createSession: async (scope: { agentId: string; projectId: string; featureId?: string; taskId?: string }): Promise<GuestSessionRow> =>
+    request<GuestSessionRow>("/api/guest/sessions", json(scope)),
+
+  /** 自己的 + 已批准的回复（pending 不下发）。 */
+  messages: async (sessionId: string): Promise<GuestMessage[]> => {
+    const body = await request<{ items?: GuestMessage[] }>(`/api/guest/sessions/${encodeURIComponent(sessionId)}/messages`);
+    return body.items ?? [];
+  },
+
+  /** 发送：202 `{messageId, state}`；`state=pending` = 等主人批准，`approved` = 直接可见。 */
+  sendMessage: async (sessionId: string, text: string): Promise<GuestSendResult> =>
+    request<GuestSendResult>(`/api/guest/sessions/${encodeURIComponent(sessionId)}/messages`, json({ text })),
 };
 
 /* ── 范围选项的数据源（既有接口，不需要新端点）───────────────────────── */

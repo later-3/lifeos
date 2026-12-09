@@ -32,11 +32,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   emailProblem, guestAuth, guestErrorCode, guestErrorText, guestModeNow, isEmail,
-  oneTimeCodeProblem, usernameProblem,
-  type GuestMe, type GuestScopeView, type GuestSessionRow,
+  oneTimeCodeProblem, scopeLabelOf, usernameProblem,
+  type GuestMe, type GuestMessage, type GuestScopeView, type GuestSessionRow,
 } from "../api/guest";
+import { relativeTime } from "../api/relative-time";
+import { MessageView } from "./Message";
 import { AppIcon } from "../design/icons";
-import { Button, EmptyState, Field, Skeleton, Spinner, Tabs, controlClass } from "../design/ui";
+import { Button, EmptyState, Field, IconButton, Skeleton, Spinner, Tabs, controlClass } from "../design/ui";
 import { useToast } from "../design/toast";
 
 type Phase = "loading" | "invalid" | "form" | "pending" | "disabled" | "home";
@@ -60,6 +62,21 @@ export default function GuestPortal({ code }: { code: string }) {
   const [me, setMe] = useState<GuestMe>();
   const [scopes, setScopes] = useState<GuestScopeView[]>();
   const [sessions, setSessions] = useState<GuestSessionRow[]>();
+
+  /* ── 会话与聊天（M2c）── */
+  const [view, setView] = useState<"home" | "chat">("home");
+  const [activeSession, setActiveSession] = useState<GuestSessionRow>();
+  const [messages, setMessages] = useState<GuestMessage[]>();
+  const [messageError, setMessageError] = useState<string>();
+  const [composer, setComposer] = useState("");
+  const [sending, setSending] = useState(false);
+  /**
+   * 刚发出的那条消息在等主人处理（契约 §4：pending 不下发；这是唯一的"它会来"的提示）。
+   * 点开别的会话或刷新页面后它消失——服务端事实是"还没有已批准的回复"。
+   */
+  const [pending, setPending] = useState<{ sessionId: string; messageId: string } | undefined>(undefined);
+  const [newSessionOpen, setNewSessionOpen] = useState(false);
+  const [sessionBusy, setSessionBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [errorCode, setErrorCode] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -210,6 +227,83 @@ export default function GuestPortal({ code }: { code: string }) {
     }
   }, [draftEmail, me, toast]);
 
+  /* ── 会话与聊天（M2c）─────────────────────────────────────────── */
+
+  const refreshMessages = useCallback(async (sessionId: string, silent = false) => {
+    if (!silent) setMessageError(undefined);
+    try {
+      const items = await guestAuth.messages(sessionId);
+      if (!alive.current) return;
+      setMessages(items);
+      // 已经出现 approved 的 assistant 了 → pending 提示可以撤掉（它已经兑现）。
+      setPending((current) => {
+        if (current === undefined || current.sessionId !== sessionId) return current;
+        return items.some((message) => message.role === "assistant") ? undefined : current;
+      });
+    } catch (cause) {
+      if (alive.current && !silent) setMessageError(guestErrorText(cause));
+    }
+  }, []);
+
+  const openSession = useCallback(async (session: GuestSessionRow) => {
+    setActiveSession(session);
+    setView("chat");
+    setMessages(undefined);
+    setMessageError(undefined);
+    setPending(undefined);
+    setComposer("");
+    await refreshMessages(session.sessionId);
+  }, [refreshMessages]);
+
+  const startSession = useCallback(async (scope: GuestScopeView) => {
+    setSessionBusy(true);
+    setError(undefined);
+    try {
+      const created = await guestAuth.createSession({
+        agentId: scope.agentId, projectId: scope.projectId,
+        ...(scope.featureId !== undefined ? { featureId: scope.featureId } : {}),
+        ...(scope.taskId !== undefined ? { taskId: scope.taskId } : {}),
+      });
+      if (!alive.current) return;
+      setSessions((list) => [created, ...(list ?? [])]);
+      setNewSessionOpen(false);
+      await openSession(created);
+    } catch (cause) {
+      if (alive.current) setError(guestErrorText(cause));
+    } finally {
+      if (alive.current) setSessionBusy(false);
+    }
+  }, [openSession]);
+
+  const send = useCallback(async () => {
+    const text = composer.trim();
+    if (text === "" || activeSession === undefined || sending) return;
+    setSending(true);
+    setMessageError(undefined);
+    try {
+      const result = await guestAuth.sendMessage(activeSession.sessionId, text);
+      if (!alive.current) return;
+      setComposer("");
+      setPending({ sessionId: activeSession.sessionId, messageId: result.messageId });
+      await refreshMessages(activeSession.sessionId);
+      // 会话列表的"最近"要跟着动（不发新请求，按本地时间先到顶）。
+      setSessions((list) => (list ?? []).map((row) => (
+        row.sessionId === activeSession.sessionId ? { ...row, updatedAt: new Date().toISOString() } : row
+      )));
+    } catch (cause) {
+      if (alive.current) setMessageError(guestErrorText(cause));
+    } finally {
+      if (alive.current) setSending(false);
+    }
+  }, [activeSession, composer, refreshMessages, sending]);
+
+  /** pending 期间每 3 秒静默拉一次（mock 会在 6 秒后"自动批准"；真实实现由主人批准后可见）。 */
+  useEffect(() => {
+    if (pending === undefined) return;
+    const timer = setInterval(() => { void refreshMessages(pending.sessionId, true); }, 3000);
+    return () => clearInterval(timer);
+  }, [pending, refreshMessages]);
+
   /* ── 加载 ── */
   if (phase === "loading") {
     return (
@@ -348,6 +442,73 @@ export default function GuestPortal({ code }: { code: string }) {
     );
   }
 
+  /* ── 聊天（M2c）─────────────────────────────────────────────── */
+  if (view === "chat" && activeSession !== undefined) {
+    const scope = (scopes ?? []).find((entry) => entry.agentId === activeSession.agentId && entry.projectId === activeSession.projectId);
+    const label = scope === undefined ? undefined : scopeLabelOf(scope);
+    const waiting = pending !== undefined && pending.sessionId === activeSession.sessionId;
+    return (
+      <div className="flex min-h-dvh w-full flex-col bg-sunken" data-testid="guest-chat">
+        <header className="border-b border-line bg-surface">
+          <div className="mx-auto flex w-full max-w-settings items-center gap-2 px-3 py-2">
+            <IconButton label="返回对话列表" onClick={() => { setView("home"); setActiveSession(undefined); setMessages(undefined); setPending(undefined); }}>
+              <AppIcon name="arrow-left" size={18} />
+            </IconButton>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-meta font-medium text-ink-900">{activeSession.title ?? "对话"}</p>
+              <p className="truncate text-micro text-ink-500">{label ?? "—"} · 只读访问</p>
+            </div>
+          </div>
+        </header>
+
+        <main className="mx-auto flex w-full max-w-settings flex-1 flex-col gap-3 px-4 py-4">
+          {messageError !== undefined && (
+            <div role="alert" data-testid="guest-chat-error"
+              className="flex items-start gap-2 rounded-control bg-danger-soft p-2.5 text-meta text-danger ring-1 ring-danger/20">
+              <AppIcon name="alert" size={16} className="mt-0.5 shrink-0" />
+              <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{messageError}</span>
+              <Button size="sm" onClick={() => { void refreshMessages(activeSession.sessionId); }}>重试</Button>
+            </div>
+          )}
+
+          <div className="flex flex-1 flex-col gap-3" data-testid="guest-messages">
+            {messages === undefined && <Skeleton rows={3} />}
+            {messages !== undefined && messages.length === 0 && (
+              <EmptyState icon={<AppIcon name="message-circle" size={22} />} title="还没有消息"
+                hint="在下面输入你的问题；回复会先经过主人，他批准后出现在这里。" />
+            )}
+            {(messages ?? []).map((message) => (
+              <div key={message.id} data-testid="guest-message" data-role={message.role}>
+                <MessageView role={message.role} blocks={[{ type: "text" as const, text: message.text }]}
+                  busy={false} align="end" at={Date.parse(message.at)} />
+              </div>
+            ))}
+            {waiting && (
+              <div data-testid="guest-pending" className="flex items-center gap-2 self-end rounded-control bg-hover px-2.5 py-1.5 text-micro text-ink-700 ring-1 ring-line">
+                <Spinner size={12} />等待主人处理
+              </div>
+            )}
+          </div>
+
+          <form className="sticky bottom-0 flex items-end gap-2 border-t border-line bg-sunken pt-2"
+            onSubmit={(event) => { event.preventDefault(); void send(); }}>
+            <textarea name="guest-composer" data-testid="guest-composer" rows={2} disabled={sending}
+              value={composer} onChange={(event) => setComposer(event.currentTarget.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void send(); }
+              }}
+              placeholder="问点什么…（Enter 发送，Shift+Enter 换行）"
+              className={`${controlClass} min-h-11 resize-y py-2`} />
+            <Button variant="primary" type="submit" disabled={sending || composer.trim() === ""} data-testid="guest-send">
+              {sending ? "发送中…" : "发送"}
+            </Button>
+          </form>
+          <p className="text-micro text-ink-500">回复会先经过主人；他批准后你才看得到，所以这里会先显示「等待主人处理」。</p>
+        </main>
+      </div>
+    );
+  }
+
   /* ── 首页 ── */
   const status = me?.user.status;
   return (
@@ -419,8 +580,34 @@ export default function GuestPortal({ code }: { code: string }) {
         </section>
 
         <section className="rounded-panel bg-surface p-4" style={{ boxShadow: "var(--surface-card)" }} data-testid="guest-sessions">
-          <h2 className="text-body font-semibold text-ink-900">对话</h2>
-          <p className="mt-0.5 text-micro text-ink-500">你自己开过的对话会出现在这里，主人看不到别人的。</p>
+          <div className="flex items-center gap-2">
+            <div className="min-w-0 flex-1">
+              <h2 className="text-body font-semibold text-ink-900">对话</h2>
+              <p className="mt-0.5 text-micro text-ink-500">你自己开过的对话会出现在这里；主人的回复经他批准后你才看得到。</p>
+            </div>
+            <Button size="sm" variant="primary" data-testid="guest-new-session"
+              disabled={sessionBusy || (scopes ?? []).length === 0}
+              onClick={() => {
+                const list = scopes ?? [];
+                if (list.length === 1) { const only = list[0]; if (only !== undefined) void startSession(only); return; }
+                setNewSessionOpen((open) => !open);
+              }}>
+              <AppIcon name="plus" size={14} />新对话
+            </Button>
+          </div>
+
+          {newSessionOpen && (scopes ?? []).length > 1 && (
+            <div className="mt-2 flex flex-col gap-1 rounded-control p-2 ring-1 ring-line" data-testid="guest-new-session-scopes">
+              <span className="text-micro text-ink-500">选一个范围开始：</span>
+              {(scopes ?? []).map((scope) => (
+                <Button key={`${scope.agentId}/${scope.projectId}`} size="sm" className="justify-start"
+                  disabled={sessionBusy} onClick={() => { void startSession(scope); }}>
+                  {scopeLabelOf(scope)}
+                </Button>
+              ))}
+            </div>
+          )}
+
           <div className="mt-2">
             {sessions === undefined
               ? <Skeleton rows={2} />
@@ -429,14 +616,31 @@ export default function GuestPortal({ code }: { code: string }) {
                   <EmptyState
                     icon={<AppIcon name="message-circle" size={22} />}
                     title="还没有对话"
-                    hint="对话能力在下一阶段开放：到那时你可以在这里向 Agent 提问，回复会先经过主人。"
+                    hint="点「新对话」开始；你的提问会先经过主人，他批准后你才能看到回复。"
                   />
                 )
-                : sessions.map((session) => (
-                  <div key={session.sessionId} className="flex min-h-11 items-center gap-2 rounded-control px-1 sm:min-h-9">
-                    <span className="min-w-0 flex-1 truncate text-body text-ink-900">{session.title ?? session.sessionId}</span>
+                : (
+                  <div className="flex flex-col gap-1">
+                    {sessions.map((session) => {
+                      const scope = (scopes ?? []).find((entry) => entry.agentId === session.agentId && entry.projectId === session.projectId);
+                      const label = scope === undefined ? undefined : scopeLabelOf(scope);
+                      return (
+                        <button key={session.sessionId} type="button" data-testid="guest-session-row"
+                          onClick={() => { void openSession(session); }}
+                          className="flex min-h-11 w-full items-center gap-2 rounded-control px-1 text-left transition-colors hover:bg-wash-hover sm:min-h-9">
+                          <AppIcon name="message-circle" size={16} className="shrink-0 text-ink-500" />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-body text-ink-900">{session.title ?? "对话"}</span>
+                            <span className="block truncate text-micro text-ink-500">
+                              {label ?? "—"} · 最近 {relativeTime(session.updatedAt)}
+                            </span>
+                          </span>
+                          <AppIcon name="chevron-right" size={14} className="shrink-0 text-ink-300" />
+                        </button>
+                      );
+                    })}
                   </div>
-                ))}
+                )}
           </div>
         </section>
 

@@ -45,6 +45,30 @@ const ATTEMPT_LIMIT = 10;
 const CODE_ATTEMPT_LIMIT = 5;
 const LATENCY_MS = 90;
 
+/** 一条 mock 消息：assistant 带 `state`（契约 §4：pending 不下发，approved 才可见）。 */
+type MockMessage = {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  at: string;
+  state?: "pending" | "approved";
+  /** 演示用：到这个时刻自动变 approved（真实实现是主人点批准，M2c 没有审批 UI）。 */
+  approveAt?: number;
+};
+
+type MockSession = {
+  sessionId: string;
+  userId: string;
+  agentId: string;
+  projectId: string;
+  featureId?: string;
+  taskId?: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  messages: MockMessage[];
+};
+
 type MockLoginCode = {
   userId: string;
   code: string;
@@ -63,6 +87,8 @@ type MockState = {
   session?: string;
   /** 注册/登录尝试（按邀请码计）。 */
   attempts: Array<{ inviteId: string; at: number; kind: "register" | "login" }>;
+  /** 访客会话（M2c）。 */
+  sessions: MockSession[];
   seq: number;
 };
 
@@ -152,7 +178,18 @@ function seed(): MockState {
     loginCodes: [],
     tokens: [],
     attempts: [],
-    seq: 4,
+    sessions: [
+      {
+        sessionId: "gs_demo1", userId: "usr_demo1", agentId: "lifeosagent", projectId: "workspace",
+        title: "帮我看看这个项目怎么开始",
+        createdAt: iso(now() - 26 * 60 * 60 * 1000), updatedAt: iso(now() - 2 * 60 * 60 * 1000),
+        messages: [
+          { id: "gm_1", role: "user", text: "这个项目从哪开始看？", at: iso(now() - 26 * 60 * 60 * 1000) },
+          { id: "gm_2", role: "assistant", state: "approved", text: "先从 `README.md` 和 `docs/` 看起；目录说明在每个子目录的 `AGENTS.md` 里。", at: iso(now() - 2 * 60 * 60 * 1000) },
+        ],
+      },
+    ],
+    seq: 10,
   };
 }
 
@@ -166,7 +203,7 @@ function load(): MockState {
           invites: parsed.invites, users: parsed.users as GuestUser[],
           loginCodes: parsed.loginCodes ?? [], tokens: parsed.tokens ?? [],
           ...(parsed.session !== undefined ? { session: parsed.session } : {}),
-          attempts: parsed.attempts ?? [], seq: parsed.seq ?? 100,
+          attempts: parsed.attempts ?? [], sessions: parsed.sessions ?? [], seq: parsed.seq ?? 100,
         };
       }
     }
@@ -387,10 +424,81 @@ function route(state: MockState, path: string, method: string, body?: unknown): 
       return ok({ items });
     }
 
-    if (rest[0] === "sessions" && method === "GET") {
+    if (rest[0] === "sessions") {
       const user = currentUser(state);
       if (user === undefined) return fail(401, "invalid_credentials");
-      return ok({ items: [] }); // M1：会话在 M2
+
+      /** 到点自动批准（演示用：真实实现是主人点批准；契约 §4 的可见性闸门形状不变）。 */
+      const approveDue = (session: MockSession) => {
+        for (const message of session.messages) {
+          if (message.state === "pending" && message.approveAt !== undefined && message.approveAt <= now()) {
+            message.state = "approved";
+          }
+        }
+      };
+      const rowOf = (session: MockSession) => ({
+        sessionId: session.sessionId, title: session.title,
+        ...(session.agentId !== "" ? { agentId: session.agentId } : {}),
+        projectId: session.projectId,
+        ...(session.featureId !== undefined ? { featureId: session.featureId } : {}),
+        ...(session.taskId !== undefined ? { taskId: session.taskId } : {}),
+        createdAt: session.createdAt, updatedAt: session.updatedAt,
+      });
+
+      if (rest.length === 1 && method === "GET") {
+        const rows = state.sessions
+          .filter((session) => session.userId === user.id)
+          .map((session) => { approveDue(session); return rowOf(session); })
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        return ok({ items: rows });
+      }
+
+      if (rest.length === 1 && method === "POST") {
+        const input = (body ?? {}) as { agentId?: unknown; projectId?: unknown; featureId?: unknown; taskId?: unknown };
+        const invite = state.invites.find((entry) => entry.id === user.inviteId);
+        const allowed = invite?.allowed ?? [];
+        const scopeOk = allowed.some((scope) => scope.agentId === input.agentId && scope.projectId === input.projectId);
+        if (!scopeOk) return fail(403, "scope_forbidden");
+        const session: MockSession = {
+          sessionId: `gs_${state.seq++}`, userId: user.id,
+          agentId: String(input.agentId), projectId: String(input.projectId),
+          ...(typeof input.featureId === "string" ? { featureId: input.featureId } : {}),
+          ...(typeof input.taskId === "string" ? { taskId: input.taskId } : {}),
+          title: "新对话", createdAt: iso(now()), updatedAt: iso(now()), messages: [],
+        };
+        state.sessions.push(session);
+        return ok(rowOf(session));
+      }
+
+      if (rest.length === 3 && rest[2] === "messages") {
+        const session = state.sessions.find((entry) => entry.sessionId === rest[1] && entry.userId === user.id);
+        if (session === undefined) return fail(404, "session_not_found");
+        approveDue(session);
+        if (method === "GET") {
+          // 契约 §4：只下发自己的 user 消息 + **已批准**的回复（pending 不可见）。
+          const items = session.messages
+            .filter((message) => message.role === "user" || message.state === "approved")
+            .map((message) => ({ id: message.id, role: message.role, text: message.text, at: message.at }));
+          return ok({ items });
+        }
+        if (method === "POST") {
+          const input = body as { text?: unknown } | undefined;
+          const text = typeof input?.text === "string" ? input.text.trim() : "";
+          if (text === "") return fail(400, "invalid_request");
+          const invite = state.invites.find((entry) => entry.id === user.inviteId);
+          const autoReply = invite?.autoReply === true;
+          const userMessage: MockMessage = { id: `gm_${state.seq++}`, role: "user", text, at: iso(now()) };
+          const reply: MockMessage = {
+            id: `gm_${state.seq++}`, role: "assistant", at: iso(now()),
+            text: `（演示回复）收到「${text.slice(0, 40)}」。${autoReply ? "" : "主人批准后你才会看到这句。"}`,
+            state: autoReply ? "approved" : "pending",
+            ...(autoReply ? {} : { approveAt: now() + 6000 }),
+          };
+          session.messages.push(userMessage, reply);
+          session.updatedAt = iso(now());
+          return { status: 202, body: { messageId: userMessage.id, state: autoReply ? "approved" : "pending" } };
+        }
+      }
     }
 
     /* ── 管理段 ── */
