@@ -53,6 +53,7 @@ export const TOOL_POLICY: readonly ToolPolicy[] = [
   // ── 任务 ────────────────────────────────────────────────────────────────
   all("lifeos_task_create", "建自己的 task 是默认能力；跨 Agent 分支在工具内部校验管理员"),
   admin("lifeos_task_create_other", "跨 Agent 建 task 是越权动作 → 独立工具，默认只有管理员能用"),
+  admin("lifeos_merge", "把工作区合回 main 并删工作区——对「合并只由用户触发」的受控例外"),
   all("lifeos_task_list"),
   all("lifeos_task_enter"),
   // ── 项目：改共享注册表（所有 Agent 可见）→ admin ─────────────────────────

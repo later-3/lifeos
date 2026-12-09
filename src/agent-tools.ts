@@ -20,7 +20,7 @@ import { createFeature, addFeatureMember, addFeatureTask } from "./features.ts";
 import { readSharedFeature } from "./feature.ts";
 import { setSessionScope, validateScope } from "./session-scope.ts";
 import { readPeerSession } from "./session-read.ts";
-import { createTask, listTasks, resolveTaskDir } from "./tasks.ts";
+import { createTask, listTasks, resolveTaskCandidates, resolveTaskDir } from "./tasks.ts";
 import { addReply, pendingFor, readComments, setCommentState, upsertComment } from "./review-comments.ts";
 import { broadcast } from "./events.ts";
 import { formatReviewOverview, reviewOverviewOf } from "./review-overview.ts";
@@ -49,6 +49,7 @@ import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
 import { GRANT_TOOL_NAME, isToolAdmin, LIFEOS_TOOL_NAMES } from "./tool-policy.ts";
 import { setAgentToolGrants } from "./tool-grants.ts";
+import { mergeTask } from "./task-merge.ts";
 import { findEntry, isMediaId, readCatalog, readMediaBytes, searchEntries, type MediaEntry } from "./media.ts";
 import { setAgentAvatar } from "./avatar.ts";
 
@@ -683,6 +684,58 @@ export function createAgentTools(ctx: ToolContext) {
     // 复用同一个实现：execute 读 params.agent，而本工具的 schema 允许传
     async execute(toolCallId, params, signal, onUpdate, execCtx) {
       return await taskCreate.execute(toolCallId, params, signal, onUpdate, execCtx);
+    },
+  });
+
+  /*
+   * 合并（Task 0073）：把某个 Task 的两个工作区合回各自 main 并删掉工作区。
+   *
+   * 这是对「合并只由用户触发」的**受控破例**（用户 2026-12-09 拍板要交给 reviewer）：
+   * 所以它是 `admin` 档、可授予、且每次调用都留痕。
+   * 语义完全复用 `mergeTask`（主区脏则拒；冲突回滚并报冲突文件，**不自动解**）。
+   * **只做 git**：不 build、不重启——产物构建仍归用户，否则主区会跑出与进程错版的产物。
+   */
+  const mergeTaskTool = defineTool({
+    name: "lifeos_merge",
+    label: "Merge a task's worktrees into main",
+    description:
+      "Merge a task's project and home worktrees back into their main branches, then delete the worktrees. "
+      + "Refuses when the main area is dirty; on conflict it rolls back and reports the conflicting files (never auto-resolves). "
+      + "It does **not** build or restart anything: after merging, the user still has to run the build and restart.",
+    promptSnippet: "Merge a task's worktrees into main (admin only)",
+    promptGuidelines: [
+      "Only merge when the work has been reviewed and the branch is based on current main.",
+      "If it reports conflict, stop and hand the conflicts to the user — do not resolve them yourself.",
+    ],
+    parameters: Type.Object({
+      taskId: Type.String({ description: "Four-digit task id (e.g. 0072)." }),
+      featureId: Type.Optional(Type.String({ description: "Feature id — needed when the same task number exists in several features." })),
+    }),
+    async execute(_toolCallId, params) {
+      const featureId = params.featureId?.trim();
+      const taskDir = await resolveTaskDir(ctx, params.taskId.trim(), featureId === "" ? undefined : featureId);
+      if (taskDir === undefined) {
+        const candidates = await resolveTaskCandidates(ctx, params.taskId.trim());
+        throw new Error(
+          `task_not_found: 找不到唯一的 Task ${params.taskId}`
+          + (candidates.length > 1 ? `（同号在多个 feature：${candidates.join(" / ")}，请带 featureId）` : ""),
+        );
+      }
+      const result = await mergeTask(taskDir);
+      void log.info("agent-tools", "merge", "合并工作区", {
+        agentId: ctx.agentId,
+        details: { taskId: params.taskId, taskDir, ok: result.ok, steps: result.steps.map((step) => ({ kind: step.kind, status: step.status })) },
+      });
+      const lines = result.steps.map((step) =>
+        `- ${step.kind}: ${step.status} — ${step.message}`
+        + (step.conflicts !== undefined && step.conflicts.length > 0 ? `\n  冲突文件：${step.conflicts.join(", ")}` : ""));
+      return {
+        content: [{ type: "text" as const, text:
+          (result.ok ? "合并完成。\n" : "合并未完成（见下）。\n")
+          + lines.join("\n")
+          + (result.ok ? "\n\n**还需要用户构建并重启**：工具只做 git，不改产物。" : "") }],
+        details: result,
+      };
     },
   });
 
@@ -1954,7 +2007,7 @@ export function createAgentTools(ctx: ToolContext) {
   //
   // Task 0063（临时）：跨 Agent 协作工具**一律注册**——`allowsCrossAgentCollab()` 现在是恒真的，
   // 但不删判据，交给工具内部的同一条判据把守；F2 收紧时这里和判据一起改回。
-  const all = [create, remove, taskCreate, taskCreateOther, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionAttach, mediaCatalog, mediaAvatarSet, featureCreate];
+  const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionAttach, mediaCatalog, mediaAvatarSet, featureCreate];
   all.push(featureAddMember, featureAddTask, agentGrant);
   return all;
 }
