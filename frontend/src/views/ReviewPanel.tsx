@@ -1127,7 +1127,7 @@ export type TaskCandidateView = {
  */
 export type MergeStepView = {
   kind: "project" | "home";
-  status: "merged" | "skipped" | "conflict" | "dirty" | "failed";
+  status: "merged" | "skipped" | "conflict" | "dirty" | "blocked" | "failed";
   message: string;
   conflicts?: string[];
 };
