@@ -73,3 +73,16 @@ node scripts/e2e/guest-m1.mjs --real --base http://127.0.0.1:5173 [--agent <id>]
 - 错误体形如 `{error:{code}}`（契约 §8）；`/scopes` 数组字段接受 `scopes` 或 `items`。
 - 限流按“请求次数”计数（10 次/10 分钟/邀请码+IP）；若后端把校验放在限流之前，M1-5 会红（这是契约歧义，交给架构师裁决）。
 - 过期码只在 mock 模式验证（`expiresAt` 设为过去时间）；真实例以 `maxUses` 用尽覆盖同一 `401 invite_invalid` 错误族。
+
+## guest-m2.mjs（M2e：会话 / 消息 / 可见性）
+
+```bash
+node --experimental-strip-types scripts/e2e/guest-m2.mjs --keep
+```
+
+- 进程内起真 HTTP 服务（复用 `test/server-harness.mjs`），用 M2b 测试同款 stub（`stubPrompt` / `stubFailure`）
+  在 `getSession(session).prompt` 上打桩，**不调真实模型**；`--real` 不适用（stub 只在同进程里能打上）。
+- 5 组检查：建会话/列表/隔离（A 1、B 0、B 直读 404、匿名 401）；`autoReply=true` → approved；
+  `autoReply=false` → pending 不下发；failed 行可见、原始错误不外泄；主人列表/过滤/普通 session 可打开。
+- 报告：`tmp/e2e-guest-m2-<时间戳>/report.md` + `evidence/requests.jsonl`；`--keep` 保留临时 HOME（失败总是保留）。
+- UI 未覆盖：本仓无 Playwright/浏览器依赖；M2c 的 mock 测试覆盖 UI 行为，真 UI 不冒充。
