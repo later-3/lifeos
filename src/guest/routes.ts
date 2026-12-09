@@ -1,0 +1,551 @@
+// 访客 HTTP 外壳（契约 §7）：`/api/guest/*` 的访客段 + 主人段，以及 Agent 对外开关。
+//
+// 分层（backend 2.6）：本文件只做三件事——解析输入、调共享模块、把结果/错误转成 HTTP。
+// 业务判定（码是否可用、用户是否唯一、token 是否有效、scope 是否放行）都在各自模块里，
+// 且都能单测；这里不写"如果 A 且 B 则 C"这类分支。
+//
+// 主人段**没有鉴权**：与全仓现有 `/api/*` 一致（本地 API 无鉴权），公网/鉴权是契约 §0 的后置项。
+// 这条已写进 02-design §取舍 4，不允许被当成"已经安全"。
+import type { Context, Hono } from "hono";
+import { broadcast } from "../events.ts";
+import { readAgent, writeAgent } from "../agents.ts";
+import { problem } from "../problem.ts";
+import { getCookie } from "hono/cookie";
+import { clientIp, authenticate, clearGuestCookie, resolveSession, setGuestCookie } from "./auth.ts";
+import { recordAudit, listAudit } from "./audit.ts";
+import { isGuestError, guestError, type GuestError } from "./errors.ts";
+import {
+  createInvite, countSessionsOfInvite, countUsersOfInvite, inviteProblem, listInvites, readInvite,
+  readInviteByCode, revokeInvite, rotateInvite, unrevokeInvite, updateInvite, type Invite, type InviteProblem,
+} from "./invites.ts";
+import { hasOpenLoginCode, issueLoginCode, verifyLoginCode } from "./login-codes.ts";
+import { AUTH_RATE_LIMIT, LOGIN_CODE_RATE_LIMIT, consumeRateLimit } from "./rate-limit.ts";
+import { describeScopes, parseScope, parseScopes, validateScopes, type InviteScope } from "./scope.ts";
+import { TOKEN_COOKIE, issueToken, revokeToken } from "./tokens.ts";
+import {
+  assertGuestCanAccess, createGuestSession, listGuestSessionLinks, rowsOfLinks, type GuestSessionLink,
+} from "./sessions.ts";
+import { sendGuestMessage, visibleMessagesOf } from "./messages.ts";
+import { getSession } from "../agent-host.ts";
+import {
+  approveUser, findUserByLogin, listUsersOfInvite, readUser, registerGuestUser,
+  setUserStatus, updateUserEmail, type GuestUser,
+} from "./users.ts";
+
+const json = (error: GuestError) => ({ body: { error: { code: error.code, message: error.message } }, status: error.status });
+
+/** 访客可见的邀请码信息（**不含 id 与 code**：id 会通向无鉴权的主人段，code 就是口令本身）。 */
+function publicInvite(invite: Invite) {
+  return {
+    note: invite.note ?? null,
+    expiresAt: invite.expiresAt,
+    readOnly: invite.readOnly,
+    autoReply: invite.autoReply,
+    requireApproval: invite.requireApproval,
+    revoked: invite.revokedAt !== undefined,
+  };
+}
+
+/** 主人列表里的一行：邀请码本体 + 两个计数（单位写进字段名，api 2.10）。 */
+function adminInvite(invite: Invite) {
+  return {
+    ...invite,
+    userCount: countUsersOfInvite(invite.id),
+    sessionCount: countSessionsOfInvite(invite.id),
+  };
+}
+
+/** 对外可见的用户形状（**永不含** token/hash）。 */
+function publicUser(user: GuestUser) {
+  return {
+    id: user.id,
+    username: user.username,
+    email: user.email,
+    status: user.status,
+    createdAt: user.createdAt,
+    lastSeenAt: user.lastSeenAt ?? null,
+    disabledAt: user.disabledAt ?? null,
+  };
+}
+
+function inviteProblemMessage(problem: InviteProblem): GuestError {
+  const message = problem === "revoked" ? "邀请码已撤销" : problem === "expired" ? "邀请码已过期" : "邀请码可用次数已用完";
+  return guestError("invite_invalid", message, 401);
+}
+
+async function readJsonBody(c: Context): Promise<Record<string, unknown> | undefined> {
+  const raw: unknown = await c.req.json().catch(() => undefined);
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  return raw as Record<string, unknown>;
+}
+
+/** 注册/登录共用：限流 → 查码 → 判可用。返回错误时调用方直接回包。 */
+function gateByCode(c: Context, code: string, action: "register" | "login"): { invite: Invite; key: string } | { error: GuestError } {
+  const key = `${action}:${code}:${clientIp(c)}`;
+  const limit = consumeRateLimit(key, AUTH_RATE_LIMIT);
+  if (!limit.allowed) {
+    recordAudit({ action: "rate_limited" });
+    c.header("Retry-After", String(Math.ceil(limit.retryAfterMs / 1000)));
+    return { error: guestError("rate_limited", "尝试次数过多，请稍后再试", 429) };
+  }
+  const invite = readInviteByCode(code);
+  if (invite === undefined) return { error: guestError("invite_invalid", "邀请码无效", 401) };
+  const problemOfInvite = inviteProblem(invite);
+  if (problemOfInvite !== undefined) {
+    recordAudit({ action: "user_login_failed", inviteId: invite.id });
+    return { error: inviteProblemMessage(problemOfInvite) };
+  }
+  return { invite, key };
+}
+
+const str = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
+
+export function registerGuestRoutes(app: Hono): void {
+  // 身份/token 相关响应一律不缓存（代理与浏览器都不该留）。
+  app.use("/api/guest/*", async (c, next) => {
+    c.header("Cache-Control", "no-store");
+    await next();
+  });
+
+  // —— 访客段 ——
+
+  /** 公开探测：这个码现在能不能用（不泄露任何用户信息）。 */
+  app.get("/api/guest/invite/:code", (c) => {
+    const invite = readInviteByCode(c.req.param("code"));
+    if (invite === undefined) return c.json({ valid: false, reason: "invalid" as const });
+    const problemOfInvite = inviteProblem(invite);
+    if (problemOfInvite !== undefined) return c.json({ valid: false, reason: problemOfInvite });
+    return c.json({ valid: true, reason: null, ...publicInvite(invite) });
+  });
+
+  app.post("/api/guest/register", async (c) => {
+    const body = await readJsonBody(c);
+    if (body === undefined) { const error = json(guestError("invalid_request", "请求体无效", 400)); return c.json(error.body, error.status); }
+    const code = str(body.code);
+    const username = str(body.username);
+    const email = str(body.email);
+    if (code === undefined || code.trim() === "") { const error = json(guestError("invalid_request", "需要 code", 400)); return c.json(error.body, error.status); }
+    if (username === undefined || email === undefined) { const error = json(guestError("invalid_request", "需要 username 与 email", 400)); return c.json(error.body, error.status); }
+
+    const gate = gateByCode(c, code, "register");
+    if ("error" in gate) { const error = json(gate.error); return c.json(error.body, error.status); }
+
+    const result = registerGuestUser(gate.invite, { username, email });
+    if (isGuestError(result)) { const error = json(result); return c.json(error.body, error.status); }
+
+    const issued = issueToken(result.user, result.invite);
+    setGuestCookie(c, issued.token, issued.expiresAt);
+    recordAudit({ action: "user_register", userId: result.user.id, inviteId: result.invite.id });
+    return c.json({
+      user: publicUser(result.user),
+      invite: publicInvite(result.invite),
+      scopes: await describeScopes(result.invite.allowed),
+    });
+  });
+
+  app.post("/api/guest/login", async (c) => {
+    const body = await readJsonBody(c);
+    if (body === undefined) { const error = json(guestError("invalid_request", "请求体无效", 400)); return c.json(error.body, error.status); }
+    const code = str(body.code);
+    const username = str(body.username);
+    const email = str(body.email);
+    const oneTimeCode = str(body.oneTimeCode);
+    if (code === undefined || code.trim() === "") { const error = json(guestError("invalid_request", "需要 code", 400)); return c.json(error.body, error.status); }
+    if (username === undefined || email === undefined || oneTimeCode === undefined) {
+      const error = json(guestError("invalid_request", "需要 username / email / oneTimeCode", 400));
+      return c.json(error.body, error.status);
+    }
+
+    const gate = gateByCode(c, code, "login");
+    if ("error" in gate) { const error = json(gate.error); return c.json(error.body, error.status); }
+
+    const user = findUserByLogin(gate.invite.id, username, email);
+    if (user === undefined) {
+      recordAudit({ action: "user_login_failed", inviteId: gate.invite.id });
+      const error = json(guestError("invalid_credentials", "用户名或邮箱与记录不一致", 401));
+      return c.json(error.body, error.status);
+    }
+    if (user.status === "disabled") {
+      recordAudit({ action: "user_login_failed", userId: user.id, inviteId: gate.invite.id });
+      const error = json(guestError("user_disabled", "账号已被禁用，请联系主人", 403));
+      return c.json(error.body, error.status);
+    }
+    const codeKey = `login-code:${user.id}`;
+    const codeLimit = consumeRateLimit(codeKey, LOGIN_CODE_RATE_LIMIT);
+    if (!codeLimit.allowed) {
+      recordAudit({ action: "rate_limited", userId: user.id, inviteId: gate.invite.id });
+      c.header("Retry-After", String(Math.ceil(codeLimit.retryAfterMs / 1000)));
+      const error = json(guestError("rate_limited", "登录码尝试次数过多，请稍后再试", 429));
+      return c.json(error.body, error.status);
+    }
+    const verdict = verifyLoginCode(user.id, oneTimeCode);
+    if (verdict !== true) {
+      recordAudit({ action: "user_login_failed", userId: user.id, inviteId: gate.invite.id });
+      const message = verdict === "locked"
+        ? "登录码已失效，请让主人重新生成"
+        : verdict === "expired" ? "登录码已过期，请让主人重新生成" : "登录码不正确";
+      const error = json(guestError("invalid_credentials", message, 401));
+      return c.json(error.body, error.status);
+    }
+
+    const issued = issueToken(user, gate.invite);
+    setGuestCookie(c, issued.token, issued.expiresAt);
+    recordAudit({ action: "user_login", userId: user.id, inviteId: gate.invite.id });
+    return c.json({
+      user: publicUser(user),
+      invite: publicInvite(gate.invite),
+      scopes: await describeScopes(gate.invite.allowed),
+    });
+  });
+
+  /** 登出：撤销当前 token 并清 cookie。token 已失效也回成功（幂等）。 */
+  app.post("/api/guest/logout", (c) => {
+    const session = resolveSession(c);
+    if (!isGuestError(session)) {
+      revokeToken(session.token);
+      recordAudit({ action: "user_logout", userId: session.user.id, inviteId: session.invite.id });
+    }
+    clearGuestCookie(c);
+    return c.json({ ok: true });
+  });
+
+  /**
+   * 自己的资料。**同样过状态闸门**（契约 §8：disabled → 403 `user_disabled`、pending → 403 `user_pending`）：
+   * 访客从 403 的 code/message 就能读出"在等批准 / 被禁用"，比给一个 200 更不容易被界面漏掉。
+   */
+  app.get("/api/guest/me", (c) => {
+    const session = authenticate(c);
+    if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
+    return c.json({
+      user: publicUser(session.user),
+      invite: publicInvite(session.invite),
+      expiresAt: session.expiresAt,
+    });
+  });
+
+  app.patch("/api/guest/me", async (c) => {
+    const session = authenticate(c);
+    if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
+    const body = await readJsonBody(c);
+    if (body === undefined) { const error = json(guestError("invalid_request", "请求体无效", 400)); return c.json(error.body, error.status); }
+    const email = str(body.email);
+    if (email === undefined) {
+      const error = json(guestError("invalid_request", "需要 email", 400));
+      return c.json(error.body, error.status);
+    }
+    const updated = updateUserEmail(session.user.id, email);
+    if (isGuestError(updated)) { const error = json(updated); return c.json(error.body, error.status); }
+    recordAudit({ action: "email_updated", userId: updated.id, inviteId: updated.inviteId });
+    return c.json({ user: publicUser(updated) });
+  });
+
+  app.get("/api/guest/scopes", async (c) => {
+    const session = authenticate(c);
+    if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
+    return c.json({ items: await describeScopes(session.invite.allowed) });
+  });
+
+  // —— 访客会话（M2a，契约 §3/§7）——
+  //
+  // 三个端点都在这里：
+  // · `POST /sessions`：按 allowed scope 建**普通** Life OS 会话，工具只读四件；
+  // · `GET  /sessions`：带 guest cookie → 自己的；**没有** cookie → 主人看全部（可过滤）；
+  // · `GET  /sessions/:id`：自己的；越权一律 404（不泄露存在性）。
+
+  app.post("/api/guest/sessions", async (c) => {
+    const session = authenticate(c);
+    if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
+    const body = await readJsonBody(c);
+    if (body === undefined) { const error = json(guestError("invalid_request", "请求体无效", 400)); return c.json(error.body, error.status); }
+    const scope = parseScope(body);
+    if (scope === undefined) {
+      const error = json(guestError("invalid_request", "需要 {agentId, projectId, featureId?, taskId?}", 400));
+      return c.json(error.body, error.status);
+    }
+    if (scope.featureId !== undefined && scope.taskId === undefined) {
+      const error = json(guestError("invalid_request", "给了 feature 就必须给 taskId（契约 §1）", 400));
+      return c.json(error.body, error.status);
+    }
+    const created = await createGuestSession(session, scope);
+    if (isGuestError(created)) { const error = json(created); return c.json(error.body, error.status); }
+    recordAudit({
+      action: "session_created", userId: session.user.id, inviteId: session.invite.id,
+      agentId: created.link.agentId, projectId: created.link.projectId, sessionId: created.link.sessionId,
+    });
+    return c.json({ sessionId: created.link.sessionId, session: created.row ?? null }, 201);
+  });
+
+  app.get("/api/guest/sessions", async (c) => {
+    /*
+     * 同一个路径两种受众（契约 §7 的两张表都写了它）：
+     * **有 guest cookie → 访客视角（只自己的）**；**完全没有 cookie → 主人视角（全部，可过滤）**。
+     *
+     * 为什么"cookie 存在但无效"必须报 401 而不能落到主人分支：否则访客 token 一过期，
+     * 他的下一次请求就变成"主人视角"，直接看到所有访客的会话 —— 这是提权，不是降级。
+     */
+    const raw = getCookie(c, TOKEN_COOKIE);
+    if (raw !== undefined && raw !== "") {
+      const session = authenticate(c);
+      if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
+      const links = listGuestSessionLinks({ userId: session.user.id });
+      const rows = await rowsOfLinks(links);
+      return c.json({ items: rowsInOrder(links, rows) });
+    }
+    const links = listGuestSessionLinks({
+      ...(c.req.query("user") !== undefined ? { userId: String(c.req.query("user")) } : {}),
+      ...(c.req.query("invite") !== undefined ? { inviteId: String(c.req.query("invite")) } : {}),
+      ...(c.req.query("agent") !== undefined ? { agentId: String(c.req.query("agent")) } : {}),
+    });
+    const rows = await rowsOfLinks(links);
+    // 主人视角多一个 `guest` 关联（谁/哪个码带来的），行对象本身不变（api 2.7）。
+    return c.json({
+      items: links.flatMap((link) => {
+        const row = rows.get(link.sessionId);
+        return row === undefined ? [] : [{ ...row, guest: guestOf(link) }];
+      }),
+    });
+  });
+
+  app.get("/api/guest/sessions/:id", async (c) => {
+    const session = authenticate(c);
+    if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
+    const link = assertGuestCanAccess(session, c.req.param("id"));
+    if (isGuestError(link)) { const error = json(link); return c.json(error.body, error.status); }
+    const rows = await rowsOfLinks([link]);
+    const row = rows.get(link.sessionId);
+    if (row === undefined) {
+      // 索引在、会话文件不在 = 会话被主人删了；对访客仍是"找不到"（不泄露删除动作）。
+      const error = json(guestError("session_not_found", "找不到这个会话", 404));
+      return c.json(error.body, error.status);
+    }
+    return c.json(row);
+  });
+
+  // —— 访客消息（M2b，契约 §4）——
+  //
+  // 只有两条：发（202 立刻回，后台跑一轮）与读（自己的 user + 已批准回复；pending 不出现）。
+  // 审批/改稿/拒绝、未读、主人 UI 属于 M3/M4，不在这里。
+
+  app.post("/api/guest/sessions/:id/messages", async (c) => {
+    const session = authenticate(c);
+    if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
+    const link = assertGuestCanAccess(session, c.req.param("id"));
+    if (isGuestError(link)) { const error = json(link); return c.json(error.body, error.status); }
+    const body = await readJsonBody(c);
+    const text = body === undefined ? undefined : str(body.text);
+    if (text === undefined || text.trim() === "") {
+      const error = json(guestError("invalid_request", "需要非空的 text", 400));
+      return c.json(error.body, error.status);
+    }
+    const sent = await sendGuestMessage(session, link, text.trim());
+    if (isGuestError(sent)) { const error = json(sent); return c.json(error.body, error.status); }
+    return c.json({ messageId: sent.messageId, state: sent.state }, 202);
+  });
+
+  app.get("/api/guest/sessions/:id/messages", async (c) => {
+    const session = authenticate(c);
+    if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
+    const link = assertGuestCanAccess(session, c.req.param("id"));
+    if (isGuestError(link)) { const error = json(link); return c.json(error.body, error.status); }
+    const state = await getSession(link.agentId, link.sessionId);
+    if (state === undefined) {
+      const error = json(guestError("session_not_found", "找不到这个会话", 404));
+      return c.json(error.body, error.status);
+    }
+    return c.json({ items: visibleMessagesOf(state, session.user.id) });
+  });
+
+  // —— 主人段（本地；无鉴权，见文件头）——
+
+  app.get("/api/guest/invites", (c) => c.json({ items: listInvites().map(adminInvite) }));
+
+  app.post("/api/guest/invites", async (c) => {
+    const body = await readJsonBody(c);
+    if (body === undefined) { const error = json(guestError("invalid_request", "请求体无效", 400)); return c.json(error.body, error.status); }
+    const scopes: InviteScope[] | undefined = parseScopes(body.allowed);
+    if (scopes === undefined) {
+      const error = json(guestError("invalid_request", "allowed 需为 [{agentId, projectId, featureId?, taskId?}]", 400));
+      return c.json(error.body, error.status);
+    }
+    const scopeIssue = await validateScopes(scopes);
+    if (scopeIssue !== undefined) { const error = json(scopeIssue); return c.json(error.body, error.status); }
+    const maxUsesRaw = body.maxUses;
+    if (maxUsesRaw !== undefined && maxUsesRaw !== null && typeof maxUsesRaw !== "number") {
+      const error = json(guestError("invalid_request", "maxUses 需为数字或 null", 400));
+      return c.json(error.body, error.status);
+    }
+    const created = createInvite({
+      allowed: scopes,
+      ...(str(body.note) !== undefined ? { note: str(body.note) as string } : {}),
+      ...(str(body.expiresAt) !== undefined ? { expiresAt: str(body.expiresAt) as string } : {}),
+      ...(typeof maxUsesRaw === "number" ? { maxUses: maxUsesRaw } : {}),
+      ...(typeof body.autoReply === "boolean" ? { autoReply: body.autoReply } : {}),
+      ...(typeof body.requireApproval === "boolean" ? { requireApproval: body.requireApproval } : {}),
+    });
+    if (isGuestError(created)) { const error = json(created); return c.json(error.body, error.status); }
+    recordAudit({ action: "invite_created", inviteId: created.id });
+    return c.json(adminInvite(created), 201);
+  });
+
+  app.patch("/api/guest/invites/:id", async (c) => {
+    const id = c.req.param("id");
+    const body = await readJsonBody(c);
+    if (body === undefined) { const error = json(guestError("invalid_request", "请求体无效", 400)); return c.json(error.body, error.status); }
+    let scopes: InviteScope[] | undefined;
+    if (body.allowed !== undefined) {
+      const parsed = parseScopes(body.allowed);
+      if (parsed === undefined) {
+        const error = json(guestError("invalid_request", "allowed 需为 [{agentId, projectId, featureId?, taskId?}]", 400));
+        return c.json(error.body, error.status);
+      }
+      const scopeIssue = await validateScopes(parsed);
+      if (scopeIssue !== undefined) { const error = json(scopeIssue); return c.json(error.body, error.status); }
+      scopes = parsed;
+    }
+    if (body.note !== undefined && body.note !== null && typeof body.note !== "string") {
+      const error = json(guestError("invalid_request", "note 需为字符串或 null", 400));
+      return c.json(error.body, error.status);
+    }
+    if (body.maxUses !== undefined && body.maxUses !== null && typeof body.maxUses !== "number") {
+      const error = json(guestError("invalid_request", "maxUses 需为数字或 null", 400));
+      return c.json(error.body, error.status);
+    }
+    const updated = updateInvite(id, {
+      ...(body.note === null || typeof body.note === "string" ? { note: body.note } : {}),
+      ...(str(body.expiresAt) !== undefined ? { expiresAt: str(body.expiresAt) as string } : {}),
+      ...(body.maxUses === null || typeof body.maxUses === "number" ? { maxUses: body.maxUses } : {}),
+      ...(scopes !== undefined ? { allowed: scopes } : {}),
+      ...(typeof body.autoReply === "boolean" ? { autoReply: body.autoReply } : {}),
+      ...(typeof body.requireApproval === "boolean" ? { requireApproval: body.requireApproval } : {}),
+    });
+    if (isGuestError(updated)) { const error = json(updated); return c.json(error.body, error.status); }
+    let after = updated;
+    if (typeof body.revoked === "boolean" && body.revoked !== (updated.revokedAt !== undefined)) {
+      const toggled = body.revoked ? revokeInvite(id) : unrevokeInvite(id);
+      if (isGuestError(toggled)) { const error = json(toggled); return c.json(error.body, error.status); }
+      after = toggled;
+      recordAudit({ action: body.revoked ? "invite_revoked" : "invite_unrevoked", inviteId: id });
+    }
+    recordAudit({ action: "invite_updated", inviteId: id });
+    return c.json(adminInvite(after));
+  });
+
+  /** 契约 §7：删除 = 撤销（不物理删行：审计与用户归属还要能反查）。 */
+  app.delete("/api/guest/invites/:id", (c) => {
+    const revoked = revokeInvite(c.req.param("id"));
+    if (isGuestError(revoked)) { const error = json(revoked); return c.json(error.body, error.status); }
+    recordAudit({ action: "invite_revoked", inviteId: revoked.id });
+    return c.json(adminInvite(revoked));
+  });
+
+  app.post("/api/guest/invites/:id/rotate", (c) => {
+    const rotated = rotateInvite(c.req.param("id"));
+    if (isGuestError(rotated)) { const error = json(rotated); return c.json(error.body, error.status); }
+    recordAudit({ action: "invite_rotated", inviteId: rotated.id });
+    return c.json(adminInvite(rotated));
+  });
+
+  app.post("/api/guest/invites/:id/revoke", (c) => {
+    const revoked = revokeInvite(c.req.param("id"));
+    if (isGuestError(revoked)) { const error = json(revoked); return c.json(error.body, error.status); }
+    recordAudit({ action: "invite_revoked", inviteId: revoked.id });
+    return c.json(adminInvite(revoked));
+  });
+
+  app.get("/api/guest/invites/:id/users", (c) => {
+    const id = c.req.param("id");
+    if (readInvite(id) === undefined) {
+      const error = json(guestError("invite_not_found", "找不到这个邀请码", 404));
+      return c.json(error.body, error.status);
+    }
+    return c.json({ items: listUsersOfInvite(id).map((user) => ({ ...publicUser(user), hasLoginCode: hasOpenLoginCode(user.id) })) });
+  });
+
+  app.post("/api/guest/users/:id/disable", (c) => setStatusRoute(c, "disabled"));
+  app.post("/api/guest/users/:id/enable", (c) => setStatusRoute(c, "active"));
+
+  /** 契约 §1 的 `requireApproval` 出口：把 pending 用户转为 active（§7 未列，缺了它 pending 用户永远进不来）。 */
+  app.post("/api/guest/users/:id/approve", (c) => {
+    const approved = approveUser(c.req.param("id"));
+    if (isGuestError(approved)) { const error = json(approved); return c.json(error.body, error.status); }
+    recordAudit({ action: "user_approved", userId: approved.id, inviteId: approved.inviteId });
+    return c.json(publicUser(approved));
+  });
+
+  /** 主人生成一次性登录码：明文**只在这里出现一次**。 */
+  app.post("/api/guest/users/:id/login-code", (c) => {
+    const user = readUser(c.req.param("id"));
+    if (user === undefined) {
+      const error = json(guestError("user_not_found", "找不到这个访客用户", 404));
+      return c.json(error.body, error.status);
+    }
+    if (user.status === "disabled") {
+      const error = json(guestError("user_disabled", "用户已禁用，先恢复再生成登录码", 409));
+      return c.json(error.body, error.status);
+    }
+    const issued = issueLoginCode(user.id);
+    recordAudit({ action: "login_code_issued", userId: user.id, inviteId: user.inviteId });
+    return c.json({ code: issued.code, expiresAt: issued.expiresAt });
+  });
+
+  app.get("/api/guest/audit", (c) => {
+    const limitRaw = Number(c.req.query("limit"));
+    return c.json({
+      items: listAudit({
+        ...(c.req.query("userId") !== undefined ? { userId: String(c.req.query("userId")) } : {}),
+        ...(c.req.query("inviteId") !== undefined ? { inviteId: String(c.req.query("inviteId")) } : {}),
+        ...(c.req.query("action") !== undefined ? { action: String(c.req.query("action")) } : {}),
+        ...(Number.isFinite(limitRaw) && limitRaw > 0 ? { limit: limitRaw } : {}),
+      }),
+    });
+  });
+
+  // —— Agent 对外开关（契约 §1/§7：allowed 必须引用已开放 Agent）——
+  app.put("/api/agents/:id/external", async (c) => {
+    const id = c.req.param("id");
+    const agent = await readAgent(id);
+    if (agent === undefined) {
+      const error = problem("agent_not_found", "找不到这个 Agent", 404);
+      return c.json(error.body, error.status);
+    }
+    const body = await readJsonBody(c);
+    if (body === undefined || typeof body.enabled !== "boolean") {
+      const error = problem("invalid_request", "需要 enabled: boolean", 400);
+      return c.json(error.body, error.status);
+    }
+    const updated = { ...agent, external: { enabled: body.enabled } };
+    await writeAgent(updated);
+    recordAudit({ action: "agent_external_changed", agentId: id });
+    // 跨 Agent 的配置变更 → 广播（api 2.6：写层闭环，不靠轮询）。
+    broadcast({ type: "agents_changed" });
+    return c.json(updated);
+  });
+}
+
+/** 访客自己的列表：按索引顺序（最后活跃倒序）出行；还没落盘的会话跳过（不造空行）。 */
+function rowsInOrder(links: readonly GuestSessionLink[], rows: Awaited<ReturnType<typeof rowsOfLinks>>) {
+  return links.flatMap((link) => {
+    const row = rows.get(link.sessionId);
+    return row === undefined ? [] : [row];
+  });
+}
+
+/** 主人视角的关联信息（谁、哪个邀请码带来的）。 */
+function guestOf(link: GuestSessionLink) {
+  return {
+    userId: link.userId,
+    inviteId: link.inviteId,
+    ...(link.featureId !== undefined ? { featureId: link.featureId } : {}),
+    ...(link.taskId !== undefined ? { taskId: link.taskId } : {}),
+    createdAt: link.createdAt,
+    lastActiveAt: link.lastActiveAt,
+  };
+}
+
+/** disable/enable 共用的外壳（两条路由只差一个状态值）。 */
+function setStatusRoute(c: Context, status: "active" | "disabled") {
+  const result = setUserStatus(c.req.param("id") ?? "", status);
+  if (isGuestError(result)) { const error = json(result); return c.json(error.body, error.status); }
+  recordAudit({ action: status === "disabled" ? "user_disabled" : "user_enabled", userId: result.id, inviteId: result.inviteId });
+  return c.json(publicUser(result));
+}

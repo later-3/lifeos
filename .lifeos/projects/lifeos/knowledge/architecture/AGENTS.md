@@ -8,6 +8,7 @@
 | `agent-memory.md` | 记忆体系 |
 | `conversation.md` | 会话与回合（§13b `row` 补丁事件：发送规则、为什么合并成最后一次状态） |
 | `directory-structure.md` | 家目录结构 |
+| `guest-access.md` | **访客访问（场景一 M1）**：邀请码/访客用户/token/登录码/限流/审计的事实、HTTP 面、已知边界 |
 | `foundation.md` | 技术底座（含 §11 出站 HTTP 与代理：为什么必须装 undici dispatcher、`NODE_USE_ENV_PROXY` 为什么不够） |
 | `identifiers.md` | 实体 id 规则（url 类 ASCII / fs 类可读名；不再静默生成随机 id） |
 | `remote-access.md` | 跨设备访问 |

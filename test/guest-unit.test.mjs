@@ -1,0 +1,244 @@
+// 访客域单元测试（M1）：纯判定 + 库层。不起服务，不调模型，不碰真实家目录（testing 2.1）。
+//
+// 覆盖：
+// - 邀请码：12 位/字符表/四态判定（fresh/expired/revoked/exhausted）；
+// - scope：解析（含路径穿越）与放行矩阵（收窄方向只有一个）；
+// - 用户：归一化唯一（大小写）、码内唯一、maxUses、pending；
+// - token：到期取早、撤销、过期；
+// - 登录码：一次性、5 次失败锁定、过期；
+// - 限流：窗口与第 N+1 次；
+// - 库：0600 / state/AGENTS.md / 表齐全 / 同路径复用连接。
+import { test, beforeEach, after } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { closeGuestDb, guestDbPath, openGuestDb } from "../src/guest/db.ts";
+import {
+  INVITE_CODE_ALPHABET, INVITE_CODE_LENGTH, createInvite, inviteProblem, newInviteCode,
+  readInviteByCode, revokeInvite, rotateInvite, unrevokeInvite,
+} from "../src/guest/invites.ts";
+import { isScopeAllowed, parseScope, parseScopes } from "../src/guest/scope.ts";
+import { registerGuestUser, setUserStatus, findUserByLogin, updateUserEmail, usernameProblem, emailProblem } from "../src/guest/users.ts";
+import { issueToken, revokeToken, tokenExpiry, verifyToken } from "../src/guest/tokens.ts";
+import { issueLoginCode, verifyLoginCode } from "../src/guest/login-codes.ts";
+import { consumeRateLimit, resetRateLimits } from "../src/guest/rate-limit.ts";
+import { statusProblem } from "../src/guest/auth.ts";
+
+const scope = { agentId: "lifeosagent", projectId: "workspace" };
+
+beforeEach(async () => {
+  process.env.LIFEOS_HOME = await mkdtemp(join(tmpdir(), "lifeos-guest-unit-"));
+  resetRateLimits();
+});
+after(() => { closeGuestDb(); });
+
+const makeInvite = (over = {}) => {
+  const created = createInvite({ allowed: [scope], ...over });
+  assert.equal(typeof created.id, "string", `建码失败：${JSON.stringify(created)}`);
+  return created;
+};
+const makeUser = (invite, over = {}) => {
+  const result = registerGuestUser(invite, { username: "访客甲", email: "a@example.com", ...over });
+  assert.equal(typeof result.user?.id, "string", `注册失败：${JSON.stringify(result)}`);
+  return result;
+};
+
+test("邀请码：12 位、字符表内、不含易混字符", () => {
+  for (let i = 0; i < 200; i += 1) {
+    const code = newInviteCode();
+    assert.equal(code.length, INVITE_CODE_LENGTH);
+    for (const char of code) assert.ok(INVITE_CODE_ALPHABET.includes(char), `越界字符 ${char} in ${code}`);
+    for (const bad of ["I", "L", "O", "U", "0", "1"]) assert.ok(!code.includes(bad), `${code} 含易混字符 ${bad}`);
+  }
+});
+
+test("邀请码四态：可用 / 过期 / 撤销 / 次数用尽", () => {
+  const now = new Date("2026-12-09T00:00:00.000Z");
+  const base = { id: "gi-1", code: "AAAAAAAAAAAA", allowed: [scope], readOnly: true, autoReply: false, requireApproval: false, expiresAt: "2026-12-10T00:00:00.000Z", uses: 0, createdAt: "2026-12-09T00:00:00.000Z" };
+  assert.equal(inviteProblem(base, now), undefined);
+  assert.equal(inviteProblem({ ...base, expiresAt: "2026-12-08T00:00:00.000Z" }, now), "expired");
+  assert.equal(inviteProblem({ ...base, revokedAt: "2026-12-09T01:00:00.000Z" }, now), "revoked");
+  assert.equal(inviteProblem({ ...base, maxUses: 1, uses: 1 }, now), "exhausted");
+  assert.equal(inviteProblem({ ...base, maxUses: 2, uses: 1 }, now), undefined);
+});
+
+test("scope 解析：缺字段 / 路径穿越 / 非法 featureId / 非法 taskId 都拒绝", () => {
+  assert.deepEqual(parseScope(scope), scope);
+  assert.deepEqual(parseScope({ ...scope, featureId: "f-abc", taskId: "0006" }), { ...scope, featureId: "f-abc", taskId: "0006" });
+  assert.equal(parseScope(undefined), undefined);
+  assert.equal(parseScope({ projectId: "workspace" }), undefined);
+  assert.equal(parseScope({ ...scope, agentId: "../etc" }), undefined);
+  assert.equal(parseScope({ ...scope, projectId: ".." }), undefined);
+  assert.equal(parseScope({ ...scope, featureId: "f-..x" }), undefined);
+  assert.equal(parseScope({ ...scope, taskId: "6" }), undefined);
+  assert.equal(parseScopes([scope, { agentId: "x" }]), undefined, "任一条坏 → 整体拒绝");
+  assert.deepEqual(parseScopes([]), []);
+});
+
+test("scope 放行矩阵：邀请码只能收窄，不能扩", () => {
+  const onlyDefault = [scope];
+  assert.equal(isScopeAllowed(onlyDefault, scope), true);
+  assert.equal(isScopeAllowed(onlyDefault, { ...scope, featureId: "f-default" }), true, "显式 f-default 等价于默认 task");
+  assert.equal(isScopeAllowed(onlyDefault, { ...scope, featureId: "f-k8m2vx4qa9bd" }), false, "默认条目不能开别的 feature");
+  assert.equal(isScopeAllowed(onlyDefault, { agentId: "other", projectId: "workspace" }), false);
+  assert.equal(isScopeAllowed(onlyDefault, { agentId: "lifeosagent", projectId: "other" }), false);
+
+  const withFeature = [{ ...scope, featureId: "f-k8m2vx4qa9bd" }];
+  assert.equal(isScopeAllowed(withFeature, { ...scope, featureId: "f-k8m2vx4qa9bd", taskId: "0001" }), true);
+  assert.equal(isScopeAllowed(withFeature, { ...scope, featureId: "f-k8m2vx4qa9bd", taskId: "0002" }), true, "条目没限定 task → feature 内任一 task");
+  assert.equal(isScopeAllowed(withFeature, { ...scope, featureId: "f-other" }), false);
+  assert.equal(isScopeAllowed(withFeature, scope), false, "限定 feature 的条目不放行默认 task");
+
+  const withTask = [{ ...scope, featureId: "f-k8m2vx4qa9bd", taskId: "0001" }];
+  assert.equal(isScopeAllowed(withTask, { ...scope, featureId: "f-k8m2vx4qa9bd", taskId: "0001" }), true);
+  assert.equal(isScopeAllowed(withTask, { ...scope, featureId: "f-k8m2vx4qa9bd", taskId: "0002" }), false);
+});
+
+test("用户：码内唯一（大小写不敏感）、不同码可同名", () => {
+  const invite = makeInvite();
+  makeUser(invite);
+  const sameName = registerGuestUser(invite, { username: "访客甲", email: "b@example.com" });
+  assert.equal(sameName.code, "user_exists");
+  const sameNameCase = registerGuestUser(invite, { username: "  访客甲 ", email: "c@example.com" });
+  assert.equal(sameNameCase.code, "user_exists", "trim + 小写后同名");
+  const sameEmail = registerGuestUser(invite, { username: "访客乙", email: "A@Example.COM" });
+  assert.equal(sameEmail.code, "user_exists", "邮箱归一化后同值");
+
+  const otherInvite = makeInvite();
+  const other = registerGuestUser(otherInvite, { username: "访客甲", email: "a@example.com" });
+  assert.equal(typeof other.user?.id, "string", "不同邀请码下允许同名同邮箱");
+});
+
+test("用户：注册即 active；requireApproval → pending；pending 被状态闸门挡住", () => {
+  const open = makeInvite();
+  const active = makeUser(open).user;
+  assert.equal(active.status, "active");
+  assert.equal(statusProblem(active), undefined);
+
+  const gated = makeInvite({ requireApproval: true });
+  const pending = makeUser(gated, { username: "待批", email: "p@example.com" }).user;
+  assert.equal(pending.status, "pending");
+  assert.equal(statusProblem(pending)?.code, "user_pending");
+});
+
+test("用户：禁用/恢复即时生效（鉴权每次重读状态）", () => {
+  const invite = makeInvite();
+  const { user } = makeUser(invite);
+  const issued = issueToken(user, invite);
+  assert.equal(statusProblem(user), undefined);
+
+  const disabled = setUserStatus(user.id, "disabled");
+  assert.equal(disabled.status, "disabled");
+  const session = verifyToken(issued.token);
+  assert.equal(session.user?.status, "disabled", "token 仍然解析出用户（不删 token）");
+  assert.equal(statusProblem(session.user)?.code, "user_disabled");
+
+  const enabled = setUserStatus(user.id, "active");
+  assert.equal(enabled.status, "active");
+  assert.equal(verifyToken(issued.token).user?.status, "active", "恢复后同一个 token 立刻可用");
+});
+
+test("用户：邮箱格式/唯一校验，改完登录用新邮箱", () => {
+  assert.equal(emailProblem("nope"), "邮箱格式不正确");
+  assert.equal(emailProblem(""), "邮箱不能为空");
+  assert.equal(emailProblem("a@b.co"), undefined);
+  assert.equal(usernameProblem("  "), "用户名不能为空");
+  assert.equal(usernameProblem("a".repeat(33)), "用户名最多 32 个字符");
+
+  const invite = makeInvite();
+  const { user } = makeUser(invite);
+  makeUser(invite, { username: "访客乙", email: "b@example.com" });
+  assert.equal(updateUserEmail(user.id, "b@example.com").code, "user_exists");
+  const updated = updateUserEmail(user.id, "New@Example.com");
+  assert.equal(updated.email, "New@Example.com");
+  assert.equal(findUserByLogin(invite.id, "访客甲", "new@example.com")?.id, user.id, "登录匹配归一化后的新邮箱");
+  assert.equal(findUserByLogin(invite.id, "访客甲", "a@example.com"), undefined, "旧邮箱不再匹配");
+});
+
+test("邀请码 maxUses 用尽 → 注册被拒（invite_invalid）", () => {
+  const invite = makeInvite({ maxUses: 1 });
+  makeUser(invite);
+  const second = registerGuestUser(invite, { username: "第二人", email: "2@example.com" });
+  assert.equal(second.code, "invite_invalid");
+});
+
+test("轮换/撤销/恢复：旧码立刻失效，撤销后可恢复", () => {
+  const invite = makeInvite();
+  const rotated = rotateInvite(invite.id);
+  assert.notEqual(rotated.code, invite.code);
+  assert.equal(readInviteByCode(invite.code), undefined, "旧 code 查不到");
+  assert.equal(readInviteByCode(rotated.code)?.id, invite.id);
+
+  const revoked = revokeInvite(invite.id);
+  assert.equal(inviteProblem(revoked), "revoked");
+  const restored = unrevokeInvite(invite.id);
+  assert.equal(inviteProblem(restored), undefined);
+});
+
+test("token：到期取早（30 天 vs 邀请码到期）", () => {
+  const now = new Date("2026-12-09T00:00:00.000Z");
+  const soon = { ...makeInvite({ expiresAt: "2026-12-10T00:00:00.000Z" }) };
+  assert.equal(tokenExpiry(now, soon), "2026-12-10T00:00:00.000Z", "邀请码更早 → 用邀请码");
+  const far = makeInvite({ expiresAt: "2027-12-10T00:00:00.000Z" });
+  assert.equal(tokenExpiry(now, far), new Date(now.getTime() + 30 * 86400_000).toISOString(), "30 天更早 → 用 30 天");
+});
+
+test("token：撤销后失效；过期后失效", () => {
+  const invite = makeInvite();
+  const { user } = makeUser(invite);
+  const issued = issueToken(user, invite);
+  assert.equal(verifyToken(issued.token).user?.id, user.id);
+  revokeToken(issued.token);
+  assert.equal(verifyToken(issued.token).code, "invalid_credentials");
+
+  const later = issueToken(user, invite);
+  const afterExpiry = new Date(Date.parse(later.expiresAt) + 1000);
+  assert.equal(verifyToken(later.token, afterExpiry).code, "invalid_credentials", "自己的 expires_at 过去即失效");
+  assert.equal(verifyToken("not-a-token").code, "invalid_credentials");
+});
+
+test("登录码：一次性、错码计数、5 次锁定、过期", () => {
+  const invite = makeInvite();
+  const { user } = makeUser(invite);
+
+  const issued = issueLoginCode(user.id);
+  assert.match(issued.code, /^\d{6}$/);
+  assert.equal(verifyLoginCode(user.id, issued.code), true);
+  assert.equal(verifyLoginCode(user.id, issued.code), "invalid", "用过即废（一次性）");
+
+  const second = issueLoginCode(user.id);
+  const wrong = second.code === "000000" ? "000001" : "000000";
+  for (let i = 0; i < 4; i += 1) assert.equal(verifyLoginCode(user.id, wrong), "invalid", `第 ${i + 1} 次错码`);
+  assert.equal(verifyLoginCode(user.id, wrong), "locked", "第 5 次失败后锁定");
+  assert.equal(verifyLoginCode(user.id, second.code), "locked", "锁定时正确码也不放行");
+  assert.equal(verifyLoginCode(user.id, second.code, new Date(Date.now() + 11 * 60 * 1000)), "locked", "锁定不随时间自动解除（该码到期即作废）");
+
+  const expired = issueLoginCode(user.id, new Date(Date.now() - 11 * 60 * 1000));
+  assert.equal(verifyLoginCode(user.id, expired.code), "expired");
+});
+
+test("限流：10 次/10 分钟，第 11 次被挡；窗口滑过后恢复", () => {
+  const config = { windowMs: 10 * 60 * 1000, max: 10 };
+  const t0 = 1_000_000_000_000;
+  for (let i = 0; i < 10; i += 1) assert.equal(consumeRateLimit("k", config, t0 + i).allowed, true);
+  const blocked = consumeRateLimit("k", config, t0 + 100);
+  assert.equal(blocked.allowed, false);
+  assert.ok(blocked.retryAfterMs > 0 && blocked.retryAfterMs <= config.windowMs);
+  assert.equal(consumeRateLimit("k", config, t0 + config.windowMs + 1).allowed, true, "窗口滑过后恢复");
+  assert.equal(consumeRateLimit("other", config, t0).allowed, true, "键不同不互相影响");
+});
+
+test("库：0600、state/AGENTS.md 存在、表齐全、同路径复用连接", async () => {
+  const db = openGuestDb();
+  assert.equal(openGuestDb(), db, "同路径返回同一个连接");
+  const info = await stat(guestDbPath());
+  assert.equal(info.mode & 0o777, 0o600, "库文件必须 0600");
+  const note = await readFile(join(process.env.LIFEOS_HOME, "state", "AGENTS.md"), "utf8");
+  assert.match(note, /guest\.db/, "运行目录说明文件要写到访客库");
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map((row) => row.name);
+  for (const table of ["guest_audit", "guest_invites", "guest_login_codes", "guest_replies", "guest_sessions", "guest_tokens", "guest_users"]) {
+    assert.ok(tables.includes(table), `缺表 ${table}（有：${tables.join(",")}）`);
+  }
+});
