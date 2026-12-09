@@ -2,6 +2,7 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { execSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { defineConfig, type Plugin } from "vite";
 
 /*
@@ -28,11 +29,20 @@ function gitShortSha(): string {
 const buildId = `${gitShortSha()}-${Date.now().toString(36)}`;
 
 function lifeosBuildVersion(): Plugin {
+  /*
+   * 输出目录必须用**解析后的** `build.outDir`，不能写死 `"dist"`（Task 0002）：
+   * 构建入口 `scripts/build.mjs` 可以用 `--out <目录>` 把产物建到暂存目录，
+   * 写死的话 sw.js / index.html 会被改写回主路径——宿主正要避免的就是“在跑进程看到半截产物”。
+   * 不传 `--outDir` 时解析结果是 `<root>/dist`，与旧行为逐字节一致。
+   */
+  let outDir = "dist";
   return {
     name: "lifeos-build-version",
+    configResolved(config) {
+      outDir = config.build.outDir;
+    },
     closeBundle() {
-      const outDir = "dist";
-      const swPath = `${outDir}/sw.js`;
+      const swPath = join(outDir, "sw.js");
       const sw = readFileSync(swPath, "utf8");
       if (!sw.includes("__LIFEOS_SW_BUILD__")) {
         throw new Error("sw.js 缺少 __LIFEOS_SW_BUILD__ 占位符——缓存 key 无法注入构建版本（Task 0013 契约）");
@@ -41,7 +51,7 @@ function lifeosBuildVersion(): Plugin {
       // ① 壳：`/`、manifest、图标；② `index.html` 引用的 entry 与其 modulepreload 依赖（含 CSS）。
       // 不再扫 `assets/` 全目录：那里有 sourcemap（调试产物，浏览器正常不请求）与
       // 懒加载面板 chunk（没打开过就不需要，断线打开时由运行时缓存/失败提示兜底）。
-      const html = readFileSync(`${outDir}/index.html`, "utf8");
+      const html = readFileSync(join(outDir, "index.html"), "utf8");
       const firstScreen = [...html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((m) => m[1]);
       const shell = ["/", "/manifest.webmanifest", "/icon.svg", "/apple-touch-icon.png"];
       const precache = [...new Set([...shell, ...firstScreen])].filter((url) => !url.endsWith(".map"));
