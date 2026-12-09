@@ -1,0 +1,441 @@
+/**
+ * 访客（场景一 · M1）的**唯一调用面**：设置·对外/访客 与 `/g/:code` 都只走这里。
+ *
+ * ## 它管什么
+ *
+ * - 契约 §1/§2/§7 的字段与路径（只写一份；后端改名时只改这里）；
+ * - 契约 §8 的错误码 → 中文可行动文案（错误文案是设计内容，不是技术细节，规范 §7）；
+ * - 后端未就绪时的 **mock 自动降级**（2026-12-09 实测后端还没有 `/api/guest/*`）。
+ *
+ * ## 模式怎么定（三种入口，顺序即优先级）
+ *
+ * 1. `localStorage["lifeos.guest.api"] = "real"` / `"mock"`：强制（排障与截图用）；
+ * 2. **探测一次** `GET /api/guest/invite/__probe__`：按契约 §8，任何无效码必回
+ *    `401 {code:"invite_invalid"}` —— 拿到它 = 后端就绪；404（路由不存在）/HTML/网络错误 = 未就绪；
+ * 3. 未就绪 → mock（`guest-mock.ts`）。界面在设置页与访客页脚各显示「演示数据」标记，
+ *    不做"看起来是真的"的假象（规范 §7：状态必须可见）。
+ *
+ * ## 为什么不用"失败就重试 mock"
+ *
+ * 逐请求降级会让**同一屏一半真实一半 mock**；一次探测定模式，之后所有调用走同一条路。
+ *
+ * ## 纪律
+ *
+ * - 页面组件不许自己 `fetch("/api/guest/...")`（一个形状一处实现，api.md 2.7）；
+ * - mock 只照契约实现，不补契约里没有的字段语义（`userCount/sessionCount` 例外，见类型注）。
+ */
+import { rememberGuestNames } from "./guest-names";
+
+/* ── 类型（契约 §1/§2/§7）────────────────────────────────────────────── */
+
+/** 邀请码允许的范围。无 `featureId/taskId` = 该 Agent 在该 project 的默认任务（f-default）。 */
+export type GuestScope = {
+  agentId: string;
+  projectId: string;
+  featureId?: string;
+  taskId?: string;
+};
+
+export type GuestInvite = {
+  id: string;
+  /** 12 位大写字母+数字（去掉 I/L/O/U/0/1）；主人要复制，所以明文返回。 */
+  code: string;
+  note?: string;
+  allowed: GuestScope[];
+  readOnly: boolean;
+  autoReply: boolean;
+  requireApproval: boolean;
+  expiresAt: string;
+  /** 空 = 不限。 */
+  maxUses?: number;
+  uses: number;
+  rotatedAt?: string;
+  revokedAt?: string;
+  createdAt: string;
+  /**
+   * 列表行需要的两个聚合（契约 §9「用户数/会话数」）。
+   * **契约 §7 没写字段名** —— 这是前端与后端的口径约定；后端若换名，只改本文件与 mock。
+   */
+  userCount?: number;
+  sessionCount?: number;
+};
+
+export type GuestUserStatus = "active" | "pending" | "disabled";
+
+export type GuestUser = {
+  id: string;
+  inviteId: string;
+  username: string;
+  email: string;
+  status: GuestUserStatus;
+  createdAt: string;
+  lastSeenAt?: string;
+  disabledAt?: string;
+};
+
+/** `GET /api/guest/me`：访客自己 + 他能看到的邀请码元信息（不含别的用户）。 */
+export type GuestMe = {
+  user: GuestUser;
+  invite: { id: string; note?: string; expiresAt: string; autoReply?: boolean };
+};
+
+/** `GET /api/guest/scopes` 的一行：只给标签，不给别的用户/码。 */
+export type GuestScopeView = {
+  agentId: string;
+  projectId: string;
+  featureId?: string;
+  taskId?: string;
+  /** 后端给的展示名（Agent · Project · 任务）。缺省时前端回退成 `agentId · projectId`。 */
+  label?: string;
+};
+
+/** 访客自己的会话行（M2 才有数据；M1 只用于空态判定）。 */
+export type GuestSessionRow = {
+  sessionId: string;
+  title?: string;
+  updatedAt?: string;
+};
+
+export type CreateInviteInput = {
+  note?: string;
+  allowed: GuestScope[];
+  /** ISO 时间串；空 = 30 天后（契约 §11）。 */
+  expiresAt?: string;
+  maxUses?: number;
+  autoReply?: boolean;
+  requireApproval?: boolean;
+};
+
+/* ── 错误 ─────────────────────────────────────────────────────────── */
+
+/** 契约 §8 的错误信封：`{ code, message }` + HTTP 状态。 */
+export class GuestFailure extends Error {
+  readonly code: string;
+  readonly status: number;
+  constructor(code: string, message: string, status: number) {
+    super(message);
+    this.name = "GuestFailure";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+/**
+ * 错误码 → 用户能照着做的事（规范 §7：说"发生了什么 + 怎么恢复"）。
+ * 措辞刻意**不区分**「码无效 / 过期 / 撤销」三种原因（契约 §9：对访客只说"链接不可用"，
+ * 不泄露这条码曾经存在过）。
+ */
+export const GUEST_ERROR_COPY: Record<string, string> = {
+  invite_invalid: "这个链接不可用：邀请码无效、已过期或已被撤销。请向邀请你的人要一个新链接。",
+  user_exists: "这个邀请码里已经有相同的用户名或邮箱。换一个，或者直接用登录码登录。",
+  invalid_credentials: "用户名、邮箱或登录码对不上。登录码 10 分钟内有效，且只能用一次。",
+  user_disabled: "你的账号已被停用，请联系邀请你的人。",
+  user_pending: "还在等主人批准，稍后再打开这个页面。",
+  scope_forbidden: "这个范围不在邀请码允许的范围内。",
+  session_not_found: "这条对话不存在，或者不属于你。",
+  rate_limited: "尝试太频繁了，等 10 分钟再试；或者让主人重新生成一个登录码。",
+  invalid_request: "填写的内容不合要求：检查用户名（1–32 字）与邮箱格式。",
+  network: "连不上服务器。检查网络后再试。",
+};
+
+export function guestErrorText(cause: unknown): string {
+  if (cause instanceof GuestFailure) {
+    return GUEST_ERROR_COPY[cause.code] ?? `操作失败（${cause.code}）。稍后再试。`;
+  }
+  if (cause instanceof TypeError) return GUEST_ERROR_COPY.network ?? "连不上服务器。检查网络后再试。";
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+export function guestErrorCode(cause: unknown): string | undefined {
+  return cause instanceof GuestFailure ? cause.code : undefined;
+}
+
+/* ── 校验（与契约 §2 同一口径，前端只做即时提示；最终判定在服务端）──────── */
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+export function isEmail(value: string): boolean {
+  return EMAIL_RE.test(value.trim());
+}
+
+/** 用户名：去首尾空格后 1–32 字；不做字符集限制（契约只要求必填 + 码内唯一）。 */
+export function usernameProblem(value: string): string | undefined {
+  const name = value.trim();
+  if (name === "") return "用户名不能为空";
+  if ([...name].length > 32) return "用户名最多 32 个字";
+  return undefined;
+}
+
+export function emailProblem(value: string): string | undefined {
+  if (value.trim() === "") return "邮箱不能为空";
+  if (!isEmail(value)) return "邮箱格式不对，像 name@example.com 这样";
+  return undefined;
+}
+
+/** 6 位数字（契约 §2：一次性登录码）。 */
+export function oneTimeCodeProblem(value: string): string | undefined {
+  const code = value.replace(/\s+/g, "");
+  if (!/^\d{6}$/.test(code)) return "登录码是 6 位数字";
+  return undefined;
+}
+
+/** 访客链接（契约 §1：`/g/<code>`）。 */
+export function inviteLink(code: string): string {
+  const origin = typeof window === "undefined" ? "" : window.location.origin;
+  return `${origin}/g/${code}`;
+}
+
+/** 12 位码的阅读分组：`ABCD-EFGH-JK23`（只影响显示，复制/请求用原文）。 */
+export function groupCode(code: string): string {
+  const raw = code.replace(/-/g, "");
+  return raw.replace(/(.{4})(?=.)/g, "$1-");
+}
+
+/* ── 模式判定 ─────────────────────────────────────────────────────── */
+
+export type GuestMode = "real" | "mock";
+
+const FORCE_KEY = "lifeos.guest.api";
+const PROBE_CODE = "__probe__";
+let mode: GuestMode | undefined;
+let probing: Promise<GuestMode> | undefined;
+
+export function forcedGuestMode(): GuestMode | undefined {
+  try {
+    const value = localStorage.getItem(FORCE_KEY);
+    return value === "real" || value === "mock" ? value : undefined;
+  } catch { return undefined; }
+}
+
+/** 已经确定的模式（还没发过请求时为 undefined；界面据此决定是否画「演示数据」）。 */
+export function guestModeNow(): GuestMode | undefined {
+  return mode ?? forcedGuestMode();
+}
+
+async function resolveMode(): Promise<GuestMode> {
+  const forced = forcedGuestMode();
+  if (forced !== undefined) return (mode = forced);
+  if (mode !== undefined) return mode;
+  if (probing !== undefined) return probing;
+  probing = (async () => {
+    try {
+      const response = await fetch(`/api/guest/invite/${PROBE_CODE}`, { credentials: "same-origin" });
+      const body = (await response.json().catch(() => undefined)) as { valid?: unknown } | undefined;
+      /*
+       * 契约 v1.3 §7/§8：公开端点 `GET /api/guest/invite/:code` **恒 200**，用 `{valid, reason}`
+       * 表达有效/无效（无效码不再回 401 —— 401 `invite_invalid` 只留给注册/登录）。
+       * 判据因此是"200 且 `valid` 是布尔"；拿到 HTML/404/网络错误 = 后端没起。
+       */
+      mode = response.status === 200 && typeof body?.valid === "boolean" ? "real" : "mock";
+    } catch {
+      mode = "mock";
+    }
+    return mode;
+  })();
+  return probing;
+}
+
+/* ── 请求 ─────────────────────────────────────────────────────────── */
+
+type RawResponse = { status: number; body: unknown };
+
+/**
+ * 一次性 JSON 请求。成功返回 body；非 2xx 抛 `GuestFailure`（带契约 code）。
+ *
+ * `credentials: "same-origin"` 是**必备项**：访客身份是 httpOnly cookie（契约 §2），
+ * 不带它跨站点部署时 cookie 不会被发送。
+ */
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const chosen = await resolveMode();
+  const method = (init.method ?? "GET").toUpperCase();
+  const body = init.body === undefined ? undefined : JSON.parse(String(init.body)) as unknown;
+  let raw: RawResponse;
+  if (chosen === "mock") {
+    // 动态取 mock：它只服务"后端未就绪"，不该进主人应用的首屏 chunk（首屏预算见 check-bundle-size）。
+    const mock = await import("./guest-mock");
+    raw = await mock.guestMockRequest(path, method, body);
+  } else {
+    const response = await fetch(path, {
+      ...init,
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", ...(init.headers ?? {}) },
+    });
+    const parsed = (await response.json().catch(() => undefined)) as unknown;
+    raw = { status: response.status, body: parsed };
+  }
+  if (raw.status >= 200 && raw.status < 300) return raw.body as T;
+  /*
+   * 错误信封（契约 v1.3 §8 / `specs/code/api/api.md` 2.1）：`{error:{code,message}}`。
+   * mock 也发这个形状（`guest-mock.ts` 的 `fail()`）——**一份形状**，两种实现。
+   */
+  const envelope = raw.body as { error?: { code?: unknown; message?: unknown } } | undefined;
+  const code = typeof envelope?.error?.code === "string" ? envelope.error.code : "request_failed";
+  const message = typeof envelope?.error?.message === "string" ? envelope.error.message : GUEST_ERROR_COPY[code] ?? code;
+  throw new GuestFailure(code, message, raw.status);
+}
+
+const json = (value: unknown): RequestInit => ({ method: "POST", body: JSON.stringify(value) });
+const patch = (value: unknown): RequestInit => ({ method: "PATCH", body: JSON.stringify(value) });
+const del = (): RequestInit => ({ method: "DELETE" });
+
+/* ── 主人管理段（契约 §7 管理表）────────────────────────────────────── */
+
+export type LoginCode = { code: string; expiresAt: string };
+
+export const guestApi = {
+  listInvites: async (): Promise<GuestInvite[]> => {
+    const body = await request<{ items?: GuestInvite[] }>("/api/guest/invites");
+    return body.items ?? [];
+  },
+
+  createInvite: async (input: CreateInviteInput): Promise<GuestInvite> =>
+    request<GuestInvite>("/api/guest/invites", json(input)),
+
+  updateInvite: async (id: string, input: Partial<CreateInviteInput>): Promise<GuestInvite> =>
+    request<GuestInvite>(`/api/guest/invites/${encodeURIComponent(id)}`, patch(input)),
+
+  /** 轮换：生成新码，旧码立即失效；已有 token 保留（契约 §1）。 */
+  rotateInvite: async (id: string): Promise<GuestInvite> =>
+    request<GuestInvite>(`/api/guest/invites/${encodeURIComponent(id)}/rotate`, { method: "POST" }),
+
+  /** 撤销：新注册停止；已有 token 不自动失效（契约 §1）。 */
+  revokeInvite: async (id: string): Promise<GuestInvite> =>
+    request<GuestInvite>(`/api/guest/invites/${encodeURIComponent(id)}/revoke`, { method: "POST" }),
+
+  deleteInvite: async (id: string): Promise<void> => {
+    await request<unknown>(`/api/guest/invites/${encodeURIComponent(id)}`, del());
+  },
+
+  listUsers: async (inviteId?: string): Promise<GuestUser[]> => {
+    const query = inviteId === undefined ? "" : `?invite=${encodeURIComponent(inviteId)}`;
+    const body = await request<{ items?: GuestUser[] }>(`/api/guest/users${query}`);
+    return body.items ?? [];
+  },
+
+  setUserEnabled: async (id: string, enabled: boolean): Promise<GuestUser> =>
+    request<GuestUser>(`/api/guest/users/${encodeURIComponent(id)}/${enabled ? "enable" : "disable"}`, { method: "POST" }),
+
+  /** 一次性登录码（6 位 / 10 分钟 / 一次）：只在这里返回一次，界面必须提示"只显示一次"。 */
+  createLoginCode: async (id: string): Promise<LoginCode> =>
+    request<LoginCode>(`/api/guest/users/${encodeURIComponent(id)}/login-code`, { method: "POST" }),
+
+  /** Agent 对外开关（契约 §7 末行：`agent.json.external.enabled`）。 */
+  setAgentExternal: async (agentId: string, enabled: boolean): Promise<{ enabled: boolean }> =>
+    request<{ enabled: boolean }>(`/api/agents/${encodeURIComponent(agentId)}/external`, {
+      method: "PUT", body: JSON.stringify({ enabled }),
+    }),
+};
+
+/* ── 访客段（契约 §7 访客表）────────────────────────────────────────── */
+
+/**
+ * `GET /api/guest/invite/:code` 的公开返回（契约 v1.3）：**恒 200**，
+ * 用 `valid` 表达可用性；`note` 只给注册/登录后的 `/me`（公开端点不泄露主人备注的语义另说）。
+ */
+export type GuestInvitePublic = {
+  valid?: boolean;
+  reason?: string | null;
+  note?: string;
+  expiresAt?: string;
+  requireApproval?: boolean;
+};
+
+export const guestAuth = {
+  /**
+   * 公开：码是否可用。**不返回任何用户信息**（契约 §7）。
+   *
+   * v1.3 起无效码是 `200 {valid:false,reason}` 而不是 401 —— 所以"不可用"要在这里判，
+   * 转成与注册/登录一致的 `invite_invalid`（同一个错误码，界面只有一套文案与分支）。
+   */
+  invite: async (code: string): Promise<GuestInvitePublic> => {
+    const body = await request<GuestInvitePublic>(`/api/guest/invite/${encodeURIComponent(code)}`);
+    if (body.valid === false) {
+      throw new GuestFailure("invite_invalid", GUEST_ERROR_COPY.invite_invalid ?? "invite_invalid", 200);
+    }
+    return body;
+  },
+
+  register: async (code: string, username: string, email: string): Promise<GuestMe> =>
+    request<GuestMe>("/api/guest/register", json({ code, username: username.trim(), email: email.trim() })),
+
+  login: async (code: string, username: string, email: string, oneTimeCode: string): Promise<GuestMe> =>
+    request<GuestMe>("/api/guest/login", json({
+      code, username: username.trim(), email: email.trim(), oneTimeCode: oneTimeCode.replace(/\s+/g, ""),
+    })),
+
+  logout: async (): Promise<void> => {
+    await request<unknown>("/api/guest/logout", { method: "POST" });
+  },
+
+  /** 浏览器带着 cookie 打开页面时用它决定落在哪一屏；401 = 没登录。 */
+  me: async (): Promise<GuestMe> => request<GuestMe>("/api/guest/me"),
+
+  updateEmail: async (email: string): Promise<GuestMe> =>
+    request<GuestMe>("/api/guest/me", patch({ email: email.trim() })),
+
+  scopes: async (): Promise<GuestScopeView[]> => {
+    const body = await request<{ items?: GuestScopeView[] }>("/api/guest/scopes");
+    return body.items ?? [];
+  },
+
+  sessions: async (): Promise<GuestSessionRow[]> => {
+    const body = await request<{ items?: GuestSessionRow[] }>("/api/guest/sessions");
+    return body.items ?? [];
+  },
+};
+
+/* ── 范围选项的数据源（既有接口，不需要新端点）───────────────────────── */
+
+export type ScopeOptionAgent = { id: string; name: string; external: boolean };
+export type ScopeOptionProject = { id: string; name: string };
+export type ScopeOptionTask = { id: string; title: string; featureId: string; isDefault: boolean };
+
+/** `GET /api/agents`：`external` 字段后端可能还没有（M1 后端同批加），缺省按 false。 */
+export async function loadScopeAgents(): Promise<ScopeOptionAgent[]> {
+  const response = await fetch("/api/agents", { credentials: "same-origin" });
+  if (!response.ok) throw new GuestFailure("network", `读取 Agent 失败（HTTP ${response.status}）`, response.status);
+  const body = (await response.json()) as { items?: Array<{ id?: unknown; name?: unknown; external?: unknown }> };
+  const items = (body.items ?? []).flatMap((entry) => {
+    if (typeof entry.id !== "string") return [];
+    const external = typeof entry.external === "object" && entry.external !== null
+      ? (entry.external as { enabled?: unknown }).enabled === true
+      : false;
+    return [{ id: entry.id, name: typeof entry.name === "string" ? entry.name : entry.id, external }];
+  });
+  rememberGuestNames(Object.fromEntries(items.map((item) => [item.id, item.name])));
+  return items;
+}
+
+export async function loadScopeProjects(agentId: string): Promise<ScopeOptionProject[]> {
+  const response = await fetch(`/api/agents/${encodeURIComponent(agentId)}/projects`, { credentials: "same-origin" });
+  if (!response.ok) throw new GuestFailure("network", `读取项目失败（HTTP ${response.status}）`, response.status);
+  const body = (await response.json()) as { items?: Array<{ id?: unknown; name?: unknown }> };
+  const items = (body.items ?? []).flatMap((entry) => (
+    typeof entry.id === "string" ? [{ id: entry.id, name: typeof entry.name === "string" ? entry.name : entry.id }] : []
+  ));
+  rememberGuestNames(Object.fromEntries(items.map((item) => [item.id, item.name])));
+  return items;
+}
+
+/** `GET /api/agents/:id/projects/:pid/tasks` → 任务（带 featureId，用来拼 allowed 的 feature/task 对）。 */
+export async function loadScopeTasks(agentId: string, projectId: string): Promise<ScopeOptionTask[]> {
+  const response = await fetch(
+    `/api/agents/${encodeURIComponent(agentId)}/projects/${encodeURIComponent(projectId)}/tasks`,
+    { credentials: "same-origin" },
+  );
+  if (!response.ok) throw new GuestFailure("network", `读取任务失败（HTTP ${response.status}）`, response.status);
+  const body = (await response.json()) as {
+    items?: Array<{ id?: unknown; title?: unknown; featureId?: unknown; isDefault?: unknown }>;
+  };
+  const items = (body.items ?? []).flatMap((entry) => (typeof entry.id === "string"
+    ? [{
+      id: entry.id,
+      title: typeof entry.title === "string" ? entry.title : entry.id,
+      featureId: typeof entry.featureId === "string" ? entry.featureId : "",
+      isDefault: entry.isDefault === true,
+    }]
+    : []));
+  rememberGuestNames(Object.fromEntries(items.map((item) => [item.id, item.title])));
+  return items;
+}
+
