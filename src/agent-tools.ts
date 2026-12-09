@@ -709,13 +709,23 @@ export function createAgentTools(ctx: ToolContext) {
     ],
     parameters: Type.Object({
       taskId: Type.String({ description: "Four-digit task id (e.g. 0072)." }),
+      agentId: Type.Optional(Type.String({
+        description: "Owner agent of the task (default: yourself). Merging **another agent's** task needs this — e.g. the reviewer merges coder's task.",
+      })),
+      projectId: Type.Optional(Type.String({ description: "Project of the task (default: your current project)." })),
       featureId: Type.Optional(Type.String({ description: "Feature id — needed when the same task number exists in several features." })),
     }),
     async execute(_toolCallId, params) {
       const featureId = params.featureId?.trim();
-      const taskDir = await resolveTaskDir(ctx, params.taskId.trim(), featureId === "" ? undefined : featureId);
+      // 合并谁的 Task：默认自己；reviewer 合 coder 的 Task 时传 agentId（Task 0073）
+      const wantedOwner = (params.agentId ?? "").trim();
+      const ownerId = wantedOwner === "" ? ctx.agentId : wantedOwner;
+      const wantedProject = (params.projectId ?? "").trim();
+      const ownerProject = wantedProject === "" ? ctx.projectId : wantedProject;
+      const ownerCtx = { agentId: ownerId, projectId: ownerProject };
+      const taskDir = await resolveTaskDir(ownerCtx, params.taskId.trim(), featureId === "" ? undefined : featureId);
       if (taskDir === undefined) {
-        const candidates = await resolveTaskCandidates(ctx, params.taskId.trim());
+        const candidates = await resolveTaskCandidates(ownerCtx, params.taskId.trim());
         throw new Error(
           `task_not_found: 找不到唯一的 Task ${params.taskId}`
           + (candidates.length > 1 ? `（同号在多个 feature：${candidates.join(" / ")}，请带 featureId）` : ""),
@@ -724,7 +734,7 @@ export function createAgentTools(ctx: ToolContext) {
       const result = await mergeTask(taskDir);
       void log.info("agent-tools", "merge", "合并工作区", {
         agentId: ctx.agentId,
-        details: { taskId: params.taskId, taskDir, ok: result.ok, steps: result.steps.map((step) => ({ kind: step.kind, status: step.status })) },
+        details: { ownerId, taskId: params.taskId, taskDir, ok: result.ok, steps: result.steps.map((step) => ({ kind: step.kind, status: step.status })) },
       });
       const lines = result.steps.map((step) =>
         `- ${step.kind}: ${step.status} — ${step.message}`
