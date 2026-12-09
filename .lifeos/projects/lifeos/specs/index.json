@@ -71,6 +71,11 @@
       "id": "code-testing-e2e",
       "path": "code/testing/e2e-runbook.md",
       "required": false
+    },
+    {
+      "id": "quality-norms",
+      "path": "quality/quality-norms.md",
+      "required": false
     }
   ]
 }
