@@ -102,7 +102,7 @@ import { ConfirmDialog } from "./design/overlay";
 import { ComposerButton, EmptyState, IconButton, Label, Row, SessionRow, Skeleton, ClickableRow } from "./design/ui";
 import { SessionTreeToggle } from "./views/session-tree-toggle";
 import { buildHeaderSegments, findSessionRow, headerTaskOf, headerTitleOf, joinHeaderSegments, taskTitleKey } from "./api/header-strip";
-import { reviewSourcesPath } from "./api/review-sources-url";
+import { reviewPathFromCache, reviewSourcesPath, withReviewPath } from "./api/review-sources-url";
 import { shouldRequest } from "./api/task-title-cache";
 import { writeDraft } from "./api/composer-draft";
 import { historyNavigate, inputHistoryOf, NO_HISTORY_CURSOR, type HistoryCursor } from "./api/input-history";
@@ -5727,8 +5727,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     const featureId = currentSessionItem?.task?.featureId ?? fallbackTask?.featureId;
     const preferred = currentGroup?.project.id ?? selectedProjectId ?? "workspace";
     const candidates = [preferred, ...[...new Set(groups.map((g) => g.project.id))].filter((p) => p !== preferred)];
-    const knownKey = taskTitleKey(aid, preferred, taskId);
-    const known = reviewTaskPaths[knownKey];
+    /*
+     * 快路径的键必须带 featureId（Task 0001 · 2026-12-10 检视 D1）：
+     * Task 编号只在 feature 内唯一，同 Agent×project 跨 feature 同号时旧键会命中另一个 feature 的 taskDir，
+     * 先开①再开②会打开①的面板。键与请求身份同源（review-sources-url.ts 的 reviewCacheKey）。
+     */
+    const known = reviewPathFromCache(reviewTaskPaths, { agentId: aid, projectId: preferred, taskId, featureId });
     if (known !== undefined) { if (!reviewOpen) openReview(known); else closeReview(); return; }
     type SourceResp = { taskDir?: string; items?: Array<{ kind: string; path: string }> };
     /*
@@ -5757,9 +5761,9 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         }
         const lifeos = hit.data.items?.find((item) => item.kind === "lifeos");
         if (lifeos === undefined) continue;
-        const key = taskTitleKey(aid, hit.pid, taskId);
+        const key = { agentId: aid, projectId: hit.pid, taskId, featureId };
         const taskDir = typeof hit.data.taskDir === "string" ? hit.data.taskDir : lifeos.path.replace(/\/home$/, "");
-        setReviewTaskPaths((prev) => ({ ...prev, [key]: taskDir }));
+        setReviewTaskPaths((prev) => withReviewPath(prev, key, taskDir));
         if (!reviewOpen) openReview(taskDir); else closeReview();
         return;
       }

@@ -5,7 +5,7 @@
 // 所以这里不只测"字符串拼得对"，还要测"两处调用的那个形状能带上 featureId"。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { reviewSourcesPath } from "../frontend/src/api/review-sources-url.ts";
+import { reviewCacheKey, reviewPathFromCache, reviewSourcesPath, withReviewPath } from "../frontend/src/api/review-sources-url.ts";
 
 test("U1 给了 featureId 就带上（同号消歧的唯一手段）", () => {
   assert.equal(
@@ -49,4 +49,34 @@ test("U5 含 ? / & / # 的目录名不被当成 URL 结构", () => {
   assert.equal(path.split("?").length - 1, 1, "只允许出现一个问号（featureId 那个）");
   assert.equal(path.split("&").length - 1, 0, "目录名里的 & 必须被编码");
   assert.equal(path.split("#").length - 1, 0, "目录名里的 # 必须被编码");
+});
+
+// —— D1（Task 0001 · 2026-12-10 检视）：缓存键必须与请求身份同源 ——
+// 现场：同 Agent × project 下跨 feature 同号（architect 名下就有 5 个 `0001`）。
+// 旧键 `taskTitleKey(agent, project, taskId)` 不带 featureId → 先开会话①再开②，
+// ②命中①的缓存、打开①的面板（静默错内容）。这两个测试钉的是同一条失败路径。
+
+test("U6 缓存键带 featureId：同 Agent×project 的同号 Task 跨 feature 必须分开", () => {
+  const base = { agentId: "architect", projectId: "lifeos", taskId: "0001" };
+  const a = reviewCacheKey({ ...base, featureId: "f-a" });
+  const b = reviewCacheKey({ ...base, featureId: "f-b" });
+  assert.notEqual(a, b, "两个 feature 的同号 Task 不得共用一条缓存");
+  assert.equal(a, reviewCacheKey({ ...base, featureId: "f-a" }), "同作用域必须稳定命中同一条");
+  assert.notEqual(reviewCacheKey(base), a, "老会话（无 featureId）与任何真实 feature 都不相等");
+  assert.equal(reviewCacheKey({ ...base, featureId: "  " }), reviewCacheKey(base), "空白按未给处理");
+});
+
+test("U7 两次 open（不同 feature 同号）→ 两个不同 taskDir（缓存不串味）", () => {
+  const a = { agentId: "architect", projectId: "lifeos", taskId: "0001", featureId: "f-a" };
+  const b = { agentId: "architect", projectId: "lifeos", taskId: "0001", featureId: "f-b" };
+  let cache = {};
+  // 第一次 open：miss → 写入 A
+  assert.equal(reviewPathFromCache(cache, a), undefined);
+  cache = withReviewPath(cache, a, "/dirs/f-a/0001");
+  // 第二次 open：必须 miss（修前这里会命中 A），再写入 B
+  assert.equal(reviewPathFromCache(cache, b), undefined);
+  cache = withReviewPath(cache, b, "/dirs/f-b/0001");
+  // 两条各自保留；同 feature 再点仍命中同一条（快路径不能被修坏）
+  assert.equal(reviewPathFromCache(cache, a), "/dirs/f-a/0001");
+  assert.equal(reviewPathFromCache(cache, b), "/dirs/f-b/0001");
 });

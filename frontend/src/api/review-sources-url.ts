@@ -39,3 +39,36 @@ export function reviewSourcesPath(target: ReviewSourcesTarget): string {
   const featureId = target.featureId?.trim();
   return featureId === undefined || featureId === "" ? base : `${base}?featureId=${segment(featureId)}`;
 }
+
+/**
+ * 「已解析的检视 taskDir」缓存的键（Task 0001 · 2026-12-10 检视 D1）。
+ *
+ * 为什么不能沿用 `taskTitleKey(agent, project, taskId)`：Task 编号**只在 feature 内唯一**
+ * （协议 §3.7）。同一个 Agent × project 下跨 feature 同号时（architect 名下就有 5 个 `0001`），
+ * 先开会话①（feature A）再开会话②（feature B），旧键会让②命中①的缓存、打开①的面板
+ * —— 静默错内容，恰好是这条修复要解决的场景。键必须与请求身份同源：
+ * agent + project + featureId + taskId。
+ *
+ * 没给 featureId 的老会话单独一档（空串），与任何真实 featureId 都不相等；
+ * 后端在唯一命中时仍返回 200，同号时回 409（不猜）。
+ */
+export function reviewCacheKey(target: ReviewSourcesTarget): string {
+  return `${target.agentId}\u0000${target.projectId}\u0000${target.featureId?.trim() ?? ""}\u0000${target.taskId}`;
+}
+
+/** 命中快路径：key 与请求身份同源，避免同号跨 feature 串味。 */
+export function reviewPathFromCache(
+  cache: Readonly<Record<string, string>>,
+  target: ReviewSourcesTarget,
+): string | undefined {
+  return cache[reviewCacheKey(target)];
+}
+
+/** 写入一条已解析的 taskDir（不可变更新，React state 友好）。 */
+export function withReviewPath(
+  cache: Readonly<Record<string, string>>,
+  target: ReviewSourcesTarget,
+  taskDir: string,
+): Record<string, string> {
+  return { ...cache, [reviewCacheKey(target)]: taskDir };
+}
