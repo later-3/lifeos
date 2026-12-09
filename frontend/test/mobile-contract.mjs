@@ -637,9 +637,17 @@ for (const width of widths) {
 
     const cold = await openOnce(1);
     const warm = await openOnce(1);
-    // 冷启动要等一次完整往返（300ms 延迟 + 4G 下载）；热启动应当**明显更快**（只等内存）
-    check("[390] 会话缓存：二次打开明显更快", warm < cold / 3, `cold=${cold}ms warm=${warm}ms`);
-    check("[390] 会话缓存：二次打开 < 600ms", warm < 600, `${warm}ms`);
+    /*
+     * 判据（Task 0005）：
+     *  - 主判据是**热启动的绝对耗时** `warm < 600ms`（T1/T3 实测 warm 35–185ms，600 留余量）；
+     *  - 冷启动给绝对值上限 1500ms（隧道 300ms 延迟 + 1.6Mbps 首屏 + CPU 4x 的余量）；
+     *  - 比值 warm/cold **只打印**。原判据 `warm < cold / 3` 与种子规模耦合：
+     *    种子消息越多，warm 要渲染的也越多（分子涨），而 cold 的下载/解析涨得更慢——
+     *    缓存逻辑没变，比值却会自然破线（Task 0004 实测：调大种子后此条假红）。
+     */
+    console.log(`ℹ [390] 会话缓存：cold=${cold}ms warm=${warm}ms 比值=${(warm / cold).toFixed(2)}（只作信息输出，不作断言）`);
+    check("[390] 会话缓存：二次打开 < 600ms（主判据）", warm < 600, `${warm}ms`);
+    check("[390] 会话缓存：冷启动 < 1500ms（绝对上限）", cold < 1500, `${cold}ms`);
   }
   await context.close();
 }
@@ -888,8 +896,9 @@ for (const width of widths) {
 
 // ── 手机头部（Task 0016 · P7-S5）─────────────────────────────────────────────
 // 改之前头部平铺 6 个图标，标题可用宽度实测 430→78px / 390→38px / 360→8px / ≤336→0px。
-// 现在只留「返回/菜单 · 标题 · ⋯」，其余动作进"原地覆盖的动作层"。
-// 断言四条：标题 ≥120 / 头部按钮数 = 2 / 动作层 4 项且都 ≥44 / 三种关闭方式。
+// 现在只留「返回/菜单 · 标题 · 铃 · ⋯」，其余动作进"原地覆盖的动作层"。
+// 断言五条：标题 ≥120 / 头部按钮数 = 3（返回/菜单 + 铃 + ⋯）/ ⋯ 是最右控件 /
+// 动作层 4 项且都 ≥44、展开时不盖住 ⋯ / 三种关闭方式。
 for (const width of [320, 360, 390]) {
   const context = await browser.newContext({ viewport: { width, height: 844 }, hasTouch: true, isMobile: true });
   const page = await context.newPage();
@@ -899,14 +908,27 @@ for (const width of [320, 360, 390]) {
   const head = await page.evaluate(() => {
     const h1 = document.querySelector("header h1");
     const box = h1?.getBoundingClientRect();
+    const buttons = [...document.querySelectorAll("header button")].filter((b) => b.offsetParent !== null);
+    const rightOf = (el) => Math.round(el.getBoundingClientRect().right);
+    const more = document.querySelector("header [data-mobile-toolbar-more]");
     return {
       titleW: box === undefined ? 0 : Math.round(box.width),
-      buttons: [...document.querySelectorAll("header button")].filter((b) => b.offsetParent !== null).length,
+      buttons: buttons.length,
+      moreRight: more === null ? null : rightOf(more),
+      maxRight: buttons.length === 0 ? null : Math.max(...buttons.map(rightOf)),
     };
   });
   // 120px = 「Life OS 会话标题」这类短标题在 text-body 13.5px 下能显示 8–9 个汉字的下限
   check(`[${width}] 头部标题可用宽度 ≥120px`, head.titleW >= 120, `${head.titleW}px`);
-  check(`[${width}] 头部只留 2 个按钮（返回/菜单 + ⋯）`, head.buttons === 2, `${head.buttons} 个`);
+  /*
+   * 为什么是 3 而不是 2（Task 0005）：铃是**刻意控件**——通知中心（E2）在手机上比"完整历史"
+   * 更常被需要（后台会话的结果只能从这里回查），所以它不进动作层。这条断言锁的是"数量"，
+   * 而下面那条锁"位置"：⋯ 必须是这一行最右的控件，否则动作层的 `right-11` 留出的 44px
+   * 就落到别的控件上，动作层会把 ⋯ 盖住 → "再点 ⋯ 可关"失效（Task 0005 修的就是这个）。
+   */
+  check(`[${width}] 头部 3 个按钮（返回/菜单 + 铃 + ⋯）`, head.buttons === 3, `${head.buttons} 个`);
+  check(`[${width}] ⋯ 是头部最右控件`, head.moreRight !== null && head.maxRight !== null && Math.abs(head.moreRight - head.maxRight) <= 1,
+    `⋯=${head.moreRight} 最右=${head.maxRight}`);
 
   const moreBtn = page.locator("[data-mobile-toolbar-more]").first();
   if (await moreBtn.count() > 0) {
@@ -948,8 +970,14 @@ for (const width of [320, 360, 390]) {
       const layerBox = layer.getBoundingClientRect();
       const items = [...layer.querySelectorAll("[data-mobile-toolbar-action]")];
       const vw = window.innerWidth;
+      const more = document.querySelector("[data-mobile-toolbar-more]");
+      const moreBox = more?.getBoundingClientRect();
+      const moreTop = moreBox === undefined || moreBox === null ? null
+        : document.elementFromPoint(Math.round(moreBox.x + moreBox.width / 2), Math.round(moreBox.y + moreBox.height / 2));
       return {
         layerWidth: Math.round(layerBox.width),
+        /* 动作层展开时 ⋯ 必须仍可点到：它是"收起"的唯一常驻入口（Task 0005 的回归点）*/
+        moreHittable: more !== null && (moreTop === more || more.contains(moreTop)),
         actions: items.map((el) => {
           const r = el.getBoundingClientRect();
           const top = document.elementFromPoint(Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2));
@@ -972,6 +1000,13 @@ for (const width of [320, 360, 390]) {
     check(`[${width}] 每个动作中心点能点到（没被盖住）`,
       inViewport !== null && inViewport.actions.every((a) => a.hittable),
       inViewport === null ? "" : inViewport.actions.map((a) => `${a.id}:${a.hittable}`).join(" / "));
+    /*
+     * ⋯ 是关闭动作层的唯一常驻入口：层展开时它必须仍在最上层可点。
+     * 反例就是 Task 0005 修的那个：铃排在 ⋯ 右边 → 层的 `right-11` 留给了铃，
+     * 层正好盖住 ⋯ → 用户点"收起"却点在层上，关不掉。
+     */
+    check(`[${width}] 动作层展开时不盖住 ⋯（中心点仍点到 ⋯）`, inViewport !== null && inViewport.moreHittable,
+      inViewport === null ? "层没出现" : `moreHittable=${inViewport.moreHittable}`);
     check(`[${width}] 动作层展开时标题宽度不被挤掉`, layer !== null && layer.titleW >= 120, layer === null ? "" : `${layer.titleW}px`);
 
     // 关闭方式 1：Esc
