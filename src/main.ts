@@ -1,5 +1,6 @@
 // 进程入口：只校验家目录已安装（安装是 `pnpm home:install` 的事，启动不创建、不覆盖），然后起 HTTP 服务。
 import { createAdaptorServer } from "@hono/node-server";
+import { networkInterfaces } from "node:os";
 import { attachEventSocket } from "./event-socket.ts";
 import { installProxyIfConfigured } from "./http-proxy.ts";
 import { pathExists, resolveHome } from "./home.ts";
@@ -13,6 +14,23 @@ import { log } from "./logging.ts";
 
 const portArg = process.argv.find((arg) => arg.startsWith("--port="));
 const port = portArg === undefined ? 43120 : Number(portArg.slice("--port=".length));
+
+/**
+ * 本机的局域网 IPv4 地址（启动日志用）。
+ *
+ * 判据只有两条：`family === "IPv4"` 且 `internal === false` —— 回环与 Docker/utun 之类的虚拟口
+ * 一并过滤掉（`internal` 已经排除回环；`vEthernet`/`utun` 这类非 internal 的地址打出来也只是多一行）。
+ * 找不到就返回空数组，调用方不打印 —— **不编地址**。
+ */
+function lanAddresses(): string[] {
+  const out: string[] = [];
+  for (const entries of Object.values(networkInterfaces())) {
+    for (const entry of entries ?? []) {
+      if (entry.family === "IPv4" && !entry.internal) out.push(entry.address);
+    }
+  }
+  return out;
+}
 
 // 先装代理感知：必须在任何出站请求之前（pi-ai 的 openai SDK 用 globalThis.fetch）。
 // 没有代理变量时这一步什么都不做。原因见 src/http-proxy.ts 顶部。
@@ -81,9 +99,17 @@ if (compactionSync.ok) {
  */
 const server = createAdaptorServer({ fetch: createApp().fetch }) as unknown as import("node:http").Server;
 attachEventSocket(server);
-server.listen(port, "127.0.0.1", () => {
+server.listen(port, "0.0.0.0", () => {
   const info = server.address() as { port: number };
   console.log(`Life OS 后端已启动: http://127.0.0.1:${info.port}（家目录 ${home}）`);
+  /*
+   * 绑 `0.0.0.0` 之后，同一局域网的手机/平板也能打开（场景一 D4：让局域网能访问就够了，
+   * **不做** `--host`/`LIFEOS_HOST`/“局域网模式”/路径白名单 —— 那些是给公网用的，这里只是换一行绑定）。
+   * 多打一行局域网地址，省得用户自己去 `ifconfig` 找 IP；找不到（没连 Wi-Fi / 只有回环）就跳过。
+   */
+  for (const address of lanAddresses()) {
+    console.log(`Life OS 局域网地址: http://${address}:${info.port}/（同一 Wi-Fi 下的设备可打开）`);
+  }
   if (proxySetup.installed) {
     console.log(`出站代理已按环境变量启用：${proxySetup.proxy}（NO_PROXY 命中的地址仍直连）`);
   } else {
