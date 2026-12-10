@@ -49,6 +49,7 @@
   当输入本身是精确身份（如完整目录名）时按精确匹配，不得回落到更宽的模糊匹配。
 - 规则（2026-12-09 · Task 0001）：**同一个权限只能有一处判据**。工具在策略表声明了 `access`（或已拆成独立工具），执行路径就**不得**再判一次同一个权限；两份判据并存 = 授权了也调不通，而且删掉任何一份都不算修好（另一份还在）。删一个权限判据之前，先确认它挡住的入口已经关闭——Pi 的参数校验只校验/coerce，**不剥掉未声明属性**，“隐藏参数”能一路送到工具内部。
 - 依据（本条）：Task 0001 的缺陷 A1/A2（`lifeos_task_create_other` 转调 `taskCreate.execute`，内层还留着 `allowsCrossAgentCollab` ⇒ 被授予者一调即 `feature_forbidden`；而全员档工具一直在读未声明的 `params.agent`）。案例在该 Task 的 `cases/2026-12-09.md` C001/C002；机器检查：`test/task-cross-agent.test.mjs` 的 X-8/X-9。
+- 依据（第二例 · 2026-12-10 · Task 0006）：Task 0001 只修了建 Task 路径，同族的 feature 三个写工具仍各自 `isToolAdmin` ⇒ 同一个 Agent 的同一次授权里两个工具能用、一个被拒（项目案例 C004）。修法 = 三处一起换成 `effectiveToolsOf`（`src/agent-tools.ts` 的 `holdsTool` 只是适配器），并加**结构断言** `test/feature-tools.test.mjs` G-0（工具体非注释代码不得再出现 `isToolAdmin(`）；行为用例是 G-1/G-3/G-5（被授予者调得通）与 G-2/G-4/G-6（未授予仍拒、文案无过时概念）。
 - 依据（三态）：案例 C412（`src/tasks.ts` 已按 featureId 消歧，但 review 工具六个入口仍只传 taskId → 报 “No task” 或命中另一条）。
 - 依据：案例 C080（记忆 resolve.ts 穷举）。机器检查：`test/memory-resolve.test.mjs`。
 

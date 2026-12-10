@@ -2,7 +2,7 @@
  * 工具策略表（Task 0072 · 权限模型重做）——**唯一事实源**。
  *
  * 用户 2026-12-08/09 拍板：
- * - **只有一套机制 = 工具权限**；`capabilities`（`feature-admin` / `tool-admin`）**整个删掉**；
+ * - **只有一套机制 = 工具权限**；`capabilities`（`feature-admin` / `tool-admin`）**已删、不存在**（Task 0072，不要再加回来）；
  * - 每个工具声明 `access: "all" | "admin"`：`all` 默认全员可用，`admin` 默认只有超级管理员；
  * - **超级管理员不是能力位，就是"持有 `lifeos_agent_grant` 这个工具"**（模板里只有 Life Agent 有）；
  * - 三个场景：①开发时标 admin-only ②授予 ③收回（含默认 all 的工具）；
@@ -51,7 +51,7 @@ export const TOOL_POLICY: readonly ToolPolicy[] = [
   all("lifeos_agent_create"),
   all("lifeos_agent_delete"),
   // ── 任务 ────────────────────────────────────────────────────────────────
-  all("lifeos_task_create", "建自己的 task 是默认能力；跨 Agent 分支在工具内部校验管理员"),
+  all("lifeos_task_create", "建自己的 task 是默认能力；跨 Agent 建 task 是独立的 lifeos_task_create_other（admin 档、可授予）"),
   admin("lifeos_task_create_other", "跨 Agent 建 task 是越权动作 → 独立工具，默认只有管理员能用"),
   admin("lifeos_merge", "把工作区合回 main 并删工作区——对「合并只由用户触发」的受控例外"),
   all("lifeos_task_list"),
