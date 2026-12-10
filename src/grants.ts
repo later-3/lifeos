@@ -116,3 +116,63 @@ export function grantsOn(resourceType: ResourceType, resourceId: string, now: Da
 export function deleteGrant(id: string): boolean {
   return Number(openGuestDb().prepare("DELETE FROM grants WHERE id = ?").run(id).changes) > 0;
 }
+
+/**
+ * 幂等回填：给"D2 之前注册的访客"补 grants。
+ *
+ * 背景：grants 只在注册时写 → 存量用户（演示实例里 u5 / demouser / tooltest 这类）grants = 0，
+ * 在新逻辑下看不到任何 Agent。回填判据**只看"这个用户在这个资源上有没有一条 grant"**，
+ * 有就跳过 —— 所以重复启动不会重复插入，也不会覆盖主人后来手工改过的角色。
+ *
+ * 角色取邀请码的 `role`（缺省 viewer，最保守）；邀请码已被删掉的用户跳过（无从判断，不猜）。
+ */
+export function backfillGuestGrants(now: Date = new Date()): { users: number; inserted: number; skipped: number } {
+  const db = openGuestDb();
+  const rows = db.prepare("SELECT id, invite_id FROM guest_users").all();
+  let users = 0;
+  let inserted = 0;
+  let skipped = 0;
+
+  for (const row of rows) {
+    const userId = text(row, "id");
+    const inviteId = text(row, "invite_id");
+    if (userId === undefined || inviteId === undefined) continue;
+
+    const inviteRow = db.prepare("SELECT * FROM guest_invites WHERE id = ?").get(inviteId);
+    if (inviteRow === undefined) { skipped += 1; continue; }
+    const roleText = text(inviteRow, "role");
+    const role: Role = roleText === "editor" || roleText === "runner" || roleText === "owner" ? roleText : "viewer";
+    const allowedRaw = text(inviteRow, "allowed_json");
+    let allowed: Array<{ agentId?: unknown; projectId?: unknown }> = [];
+    try {
+      const parsed: unknown = allowedRaw === undefined ? [] : JSON.parse(allowedRaw);
+      if (Array.isArray(parsed)) allowed = parsed as Array<{ agentId?: unknown; projectId?: unknown }>;
+    } catch {
+      skipped += 1;
+      continue;   // 坏数据不猜
+    }
+
+    let touched = false;
+    for (const scope of allowed) {
+      if (typeof scope?.agentId !== "string" || scope.agentId === "") continue;
+      const wanted: Array<{ type: ResourceType; id: string }> = [{ type: "agent", id: scope.agentId }];
+      if (typeof scope.projectId === "string" && scope.projectId !== "") {
+        wanted.push({ type: "project", id: `${scope.agentId}/${scope.projectId}` });
+      }
+      for (const item of wanted) {
+        const exists = grantsOf("user", userId, now).some(
+          (grant) => grant.resourceType === item.type && grant.resourceId === item.id,
+        );
+        if (exists) continue;
+        createGrant({
+          resourceType: item.type, resourceId: item.id,
+          principalType: "user", principalId: userId, role,
+        });
+        inserted += 1;
+        touched = true;
+      }
+    }
+    if (touched) users += 1;
+  }
+  return { users, inserted, skipped };
+}
