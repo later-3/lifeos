@@ -422,6 +422,45 @@ async function mockApi(page, calls, options = {}) {
   await context.close();
 }
 
+/* 8 按权限渲染（D2 /api/me）：入口由 capabilities 决定，不再看 principal.kind */
+async function ownerPageWithCaps(canAdmin, canWrite) {
+  const context = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
+  const page = await context.newPage();
+  const json = (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  await page.route((url) => new URL(url).pathname.startsWith("/api/"), async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/me") return json(route, { kind: "user", user: { id: "xu", username: "xu" }, capabilities: { canAdmin, canWrite } });
+    if (path === "/api/agents") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" }] });
+    if (path === "/api/profile") return json(route, { id: "xu", name: "xu" });
+    if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [{ id: "workspace", name: "workspace", isDefault: true }] });
+    if (/\/groups$/.test(path)) return json(route, { items: [] });
+    if (/\/sessions$/.test(path)) return json(route, { items: [] });
+    return json(route, {});
+  });
+  await page.goto(APP_URL, { waitUntil: "networkidle" });
+  await page.waitForTimeout(900);
+  const state = await page.evaluate(() => ({
+    settings: document.querySelectorAll('nav[aria-label="左侧图标轨"] button[aria-label="设置"]').length,
+    attach: document.querySelectorAll('button[aria-label="添加图片"], button[aria-label="添加图片（没有写权限）"]').length,
+    attachDisabled: [...document.querySelectorAll('button[aria-label="添加图片"], button[aria-label="添加图片（没有写权限）"]')].some((el) => el.hasAttribute("disabled")),
+    capsNotice: document.querySelectorAll('[data-testid="caps-notice"]').length,
+  }));
+  return { context, state };
+}
+
+{
+  const { context, state } = await ownerPageWithCaps(false, false);
+  check("T32 canAdmin:false/canWrite:false → 设置入口不存在、写入口（附件）禁用",
+    state.settings === 0 && state.attach >= 1 && state.attachDisabled, JSON.stringify(state));
+  await context.close();
+}
+{
+  const { context, state } = await ownerPageWithCaps(true, true);
+  check("T33 canAdmin:true/canWrite:true → 设置入口在、写入口可用",
+    state.settings === 1 && state.attach >= 1 && state.attachDisabled === false, JSON.stringify(state));
+  await context.close();
+}
+
 await browser.close();
 const failed = results.filter((entry) => !entry.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);

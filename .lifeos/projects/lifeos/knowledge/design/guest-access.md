@@ -213,6 +213,14 @@ M1 的注册/登录/设置不动。
 
 **已知限制（B3b 由后端补）**：`GET .../messages` 不含工具条目——刷新后历史里的过程消失，只有实时能看到。
 
+## P2a：按权限渲染（2026-12-10）
+
+- 新增 `api/me.ts`：启动后**异步** `GET /api/me` → `{kind,user,capabilities:{canWrite,canAdmin}}`；界面入口只按 `capabilities` 决定
+  （设置入口、助手配置/删除、主人侧「访客」组、项目「＋」/概览、手机动作层设置项 → `canAdmin`；附件（写盘）→ `canWrite`）。
+  `principal.kind` 只保留给取数路径（启动取数/事件通道/发送 guard）。
+- 失败兜底：401 → 入口页照旧；403/网络/坏 JSON → 顶部「权限信息读取失败」提示但不崩；**404（路由未上线）→ 保持启动默认值**（主人 true、访客 false），不弹错。
+- 2026-12-10 实测：D2 分支与演示实例都**没有** `/api/me`（curl 43135 → SPA HTML），因此当前实际走"默认值"路径；接口落地后无需改 UI。
+
 ## 验收
 
 - 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）、`frontend/test/guest-approval.mjs`（12 条：待批准/批准带改稿/批准原文/拒绝/空态/失败）、
