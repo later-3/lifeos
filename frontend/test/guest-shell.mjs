@@ -249,6 +249,33 @@ async function mockApi(page, calls) {
   await context.close();
 }
 
+/* 5 注册后不刷新就进新壳（B3 修复：principal 重新解析） */
+{
+  const context = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
+  await context.addInitScript(() => {
+    try { localStorage.setItem("lifeos.guest.api", "mock"); } catch { /* 隐私模式 */ }
+  });
+  const page = await context.newPage();
+  const calls = [];
+  await mockApi(page, calls);
+  await page.goto(`${APP_URL}/g/K7QM9XPW4TRZ`, { waitUntil: "networkidle" });
+  await page.waitForSelector('[data-testid="guest-username"]', { timeout: 8000 }).catch(() => {});
+  await page.locator('[data-testid="guest-username"]').fill("新访客");
+  await page.locator('[data-testid="guest-email"]').fill("fresh@example.com");
+  await page.locator('[data-testid="guest-submit"]').click();
+  // **不刷新**：等 App 重新解析身份后是否进入新壳
+  await page.waitForTimeout(1200);
+  const after = await page.evaluate(() => ({
+    rail: document.querySelector('nav[aria-label="左侧图标轨"]') !== null,
+    agentsColumn: document.querySelector('[aria-label="助手列"]') !== null,
+    portalBanner: (document.body.innerText ?? "").includes("Life OS · 访客"),
+    portalScopes: document.querySelector('[data-testid="guest-scopes"]') !== null,
+  }));
+  check("T26 注册成功不刷新就进入新壳（有助手列、无旧门户）",
+    after.rail && after.agentsColumn && after.portalBanner === false && after.portalScopes === false, JSON.stringify(after));
+  await context.close();
+}
+
 await browser.close();
 const failed = results.filter((entry) => !entry.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);

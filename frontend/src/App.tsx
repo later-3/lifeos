@@ -7284,7 +7284,12 @@ export default function App() {
   if (principal.kind === "guest-entry") {
     return (
       <LazyPanel loading={<div className="flex min-h-dvh items-center justify-center bg-sunken"><Spinner size={16} /></div>}>
-        <GuestPortal code={principal.inviteCode} />
+        <GuestPortal
+          code={principal.inviteCode}
+          /* 注册/登录成功 → 重新解析身份（cookie 已经有了），**不刷新页面**就进入新壳。 */
+          onEntered={() => {
+            void resolvePrincipal(window.location.pathname, principal.inviteCode).then((next) => setPrincipal(next));
+          }} />
       </LazyPanel>
     );
   }
