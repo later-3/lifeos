@@ -8,6 +8,10 @@
     {
       "id": "agent-universal",
       "path": "agent-universal/agent-universal.md"
+    },
+    {
+      "id": "research",
+      "path": "research/research.md"
     }
   ]
 }

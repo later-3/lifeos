@@ -1,0 +1,8 @@
+# 合并约定（项目仓）：只给「纯追加、无唯一键、读侧容忍重复」的文件上 union。
+#
+# 判据、代价与手解做法：.lifeos/projects/lifeos/specs/development-harness/development-harness.md §7.9
+# 明确**不**上的两类（同样是结论，别凭直觉补行）：
+#   - 待办清单（唯一编号 #N 会被静默复制成两条）
+#   - specs/index.json（JSON 会被拼成非法语法）
+# 实测（2026-12-10 · Task 0013）：`evidence/union-merge-test.sh` 的四个场景。
+**/flywheel.md merge=union
