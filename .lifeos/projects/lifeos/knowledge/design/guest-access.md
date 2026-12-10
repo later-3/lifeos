@@ -204,7 +204,7 @@ M1 的注册/登录/设置不动。
 - 发送：`guestAuth.sendMessage`，乐观插入 + `pending`「等待主人处理」；**没有轮询**（旧 3 秒轮询已删）；
 - 实时：订阅 `api/guest-live.ts`（B1 已按 sessionId 过滤）的帧 → 喂给主人的 `applyStreamEvent/blocksOfStream`
   → 工具调用、流式增量、运行状态点全部同一套渲染；`turn idle`/`done` 时补拉一次历史（事件驱动，不轮询）；
-- 「＋ 新建会话」走 `guestAuth.createSession`，建完直接打开；
+- 「＋ 新建会话」走 `guestAuth.createSession`，建完直接打开；**访客没有"草稿态"，按钮恒可用**（主人仍是"已在该项目空草稿里→禁用"）；
 - 访客看不到主人动作（设置/配置/删除/重试）；`MessageView` 的「复制」是共用组件的行为（复制自己的文本），保留。
 
 **已知限制（B3b 由后端补）**：`GET .../messages` 不含工具条目——刷新后历史里的过程消失，只有实时能看到。

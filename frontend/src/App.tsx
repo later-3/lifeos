@@ -5561,7 +5561,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                       onToggle={() => setCollapsedGroups((previous) => ({ ...previous, [group.project.id]: open }))}
                       onSelect={() => { setSelectedProjectId(group.project.id); setCollapsedGroups((previous) => ({ ...previous, [group.project.id]: false })); }}
                       onNewSession={() => newSessionIn(group.project)}
-                      onNewSessionDisabled={group.project.id === selectedProjectId && sessionId === undefined}
+                      /*
+                       * 主人：已经在这个项目的空草稿里 → 再点「＋」是幂等的，禁用。
+                       * 访客：**没有"草稿态"这个概念**（那是主人前端行为），恒可用——否则第一个会话建不出来
+                       *（B2 让访客进来就自动选了项目，于是这个条件恒真，演示卡在"没有输入框"）。
+                       */
+                      onNewSessionDisabled={isOwner && group.project.id === selectedProjectId && sessionId === undefined}
                       // 概览卡入口 = 计数药丸（Task 0010）：锚 = 药丸按钮本身。
                       {...(isOwner ? {
                         onOverview: (anchor: HTMLElement) => {
