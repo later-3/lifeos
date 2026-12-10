@@ -18,6 +18,8 @@
   <img src="https://img.shields.io/badge/local--first-%E6%97%A0%E8%B4%A6%E5%8F%B7-777" alt="local-first">
 </p>
 
+<p align="center"><sub><b>状态：</b>早期版本，一个人为自己每天与 Agent 协作而建。「特性」一节里的东西现在就能用；还是 demo 的会在它出现的地方明确写成 demo。</sub></p>
+
 <p align="center"><img src="docs/images/hero.gif" width="100%" alt="一条消息变成一个正在跑的回合：状态条推进、正文流出、工具调用折成一行"></p>
 
 ## 它是什么
@@ -85,7 +87,7 @@ flowchart LR
 - **完整历史，按分区看** — 每次请求的系统提示被拆成分区：谁加的、改哪里会让它变动、占多少 token。
 - **发出的消息序列与回复** — 那一轮实际发出去的每条消息，以及回来的内容。
 - **对端执行面板** — Agent 与另一个 Agent 对话时，对端那一路的执行过程在侧栏可见，用的是同一套渲染组件。
-- **23 个 Agent 工具** — `lifeos_task_create`、`lifeos_task_enter`、`lifeos_ask`、`lifeos_send`、`lifeos_review_comments`、`lifeos_memory_record` 等，完整清单在 `src/agent-tools.ts`。
+- **30 个 Agent 工具** — 任务与需求、检视评论、记忆、素材、项目登记、Agent 之间的 `send` 与 `delegate`、合并；完整清单在 `src/agent-tools.ts`，每个工具都带模型读到的那段说明。
 
 > 代码：`frontend/src/SessionHistory.tsx` · `frontend/src/prompt-regions.ts` · `frontend/src/prompt-patches.ts` · `frontend/src/PeerPanel.tsx` · `src/agent-tools.ts`
 
@@ -94,8 +96,9 @@ flowchart LR
 ### Task 与工作区
 
 - **4 种任务类型** — 日常 / 开发 / 普通 / 问题定位修复；每种类型声明它必须有哪些文档，任务没法「只写一半」就开工。
+- **Task 上面还有一层需求** — 项目 → feature（需求）→ Task。每个 Task 只属于一个需求，所以跨 Agent 的活也有一个统一的入口可读；两个 Agent 各自的 `0003` 也不会撞号。
 - **每个 Task 一个工作区** — 两个 git worktree（项目仓与家目录仓），提交署 Agent 自己的名字，主工作区保持干净。
-- **合并由你触发** — Agent 不自动合并、不删工作区、不重建你正在用的实例；冲突就停下来等你。
+- **合并仍由你掌** — Agent 不自动合并。合要么是你点的那一下，要么是你明确授权了 `lifeos_merge` 的 Agent 去调；它只做 git，不构建、不重启，冲突就停下来问。
 
 > 代码：`src/tasks.ts` · `src/task-worktree.ts` · `.lifeos/interaction-harness/protocol.md`
 
@@ -115,7 +118,8 @@ flowchart LR
 ### 多 Agent
 
 - **能新建的 Agent** — 一次调用就给一个 Agent 自己的身份、工作区与默认项目；归档只是隐藏，它所有会话都保留。
-- **Agent 之间能派活** — `lifeos_ask` 问一句并等回复，`lifeos_send` 把活交出去，完成后的回执注入发起那条会话。
+- **Agent 之间能派活** — `lifeos_send` 把活交出去，完成后的回执注入发起那条会话；`lifeos_delegate` 是扇出版：几个子任务并行，全部收尾时才把你叫醒一次。
+- **工具授权按 Agent 配** — 每个生命 OS 工具都能单独批给或收走某个 Agent；被收走的工具不是「不建议用」，而是根本不在它的工具集里。
 - **四层记忆** — Agent × 项目 / 项目共享 / Agent / 用户；跨项目读取只能看到项目共享那一层。
 - **项目即工作区** — 把任意目录绑成项目；概览卡会数出它的任务、知识、案例、工具与规范。
 
@@ -173,17 +177,17 @@ flowchart LR
 
 ## 路线图
 
-已设计，**尚未实现**。下面的图都是设计稿，每张带「设计稿 · 未实现」水印。
+有三屏是先画图再实现的。它们今天各自停在哪里，就是下面这三行。
 
-<p align="center"><img src="docs/images/06-room.webp" width="100%" alt="设计稿：多个 Agent 的群聊房间（未实现）"></p>
-<p align="center"><img src="docs/images/07-delegate.webp" width="100%" alt="设计稿：一件事派给多个 Agent 并行（未实现）"></p>
-<p align="center"><img src="docs/images/08-project.webp" width="100%" alt="设计稿：项目工作台页（未实现）"></p>
+<p align="center"><img src="docs/images/07-delegate.webp" width="100%" alt="设计稿：一件事派给多个 Agent（已实现为 lifeos_delegate）"></p>
+<p align="center"><img src="docs/images/06-room.webp" width="100%" alt="设计稿：多个 Agent 的群聊房间（做了，又特意删了）"></p>
+<p align="center"><img src="docs/images/08-project.webp" width="100%" alt="设计稿：项目工作台页（开发中，仅 demo）"></p>
 
-| 设计稿 | 它会做什么 |
-| --- | --- |
-| **群聊房间** | 人与几个 Agent 在同一条持久时间线上，用 `@` 指定其中一个，handoff 走侧边会话。 |
-| **一次派给多个 Agent** | 一件事交给几个 Agent 并行，进度与汇总都留在发起的那个会话里。 |
-| **项目工作台** | 每个项目一页：项目里有谁、在干什么、有哪些任务开着。 |
+| 设计稿 | 现在的位置 | 它会做什么 |
+| --- | --- | --- |
+| **一次派给多个 Agent** | **已实现** — `lifeos_delegate` | 一件事交给几个 Agent 并行，进度与汇总都留在发起的那个会话里。 |
+| **群聊房间** | **做了，又特意删掉** | 人与几个 Agent 在同一条持久时间线上，用 `@` 指定其中一个。它真的能用，然后房间这层实体被删了：一个人一次只跟一个 Agent 说话时不需要 `@` —— 要跟别的 Agent 说，就进它的会话。投递链路留着，等 `@` 真被需要的那天。 |
+| **项目工作台** | **开发中 — 仅 demo** | 每个项目一页：项目里有谁、在干什么、有哪些任务开着。设计已定稿，demo 能渲染出来，但还没接真实数据。 |
 
 ## 快速开始
 
@@ -194,21 +198,16 @@ flowchart LR
 | 模型服务 | 任意 OpenAI 兼容的 base URL 与密钥 |
 
 ```bash
-# 1. 克隆（pi/ 是子模块，必须一起拿）
-git clone --recurse-submodules <仓库地址> && cd lifeos
+# 1. 克隆（Pi 现在是 npm 依赖，没有 pi/ 子模块要初始化）
+git clone <仓库地址> && cd lifeos
 
-# 2. 构建后端 import 的 Pi SDK
-npm --prefix pi ci --ignore-scripts
-npm --prefix pi run hydrate:model-data     # 首次需要联网
-npm --prefix pi run build:offline
-
-# 3. 安装本项目依赖
+# 2. 安装依赖（Pi SDK 那几个包也在一起）
 pnpm install
 
-# 4. 从模板（.lifeos/）搭出家目录
+# 3. 从模板（.lifeos/）搭出家目录
 pnpm home:install
 
-# 5. 指向一个模型（见下方「配置」），然后
+# 4. 指向一个模型（见下方「配置」），然后
 pnpm build && pnpm start                   # http://127.0.0.1:43120
 ```
 
@@ -264,7 +263,6 @@ pnpm build && pnpm start                   # http://127.0.0.1:43120
 lifeos/
 ├─ src/          后端：HTTP、会话、prompt 装配、任务、检视
 ├─ frontend/     浏览器界面（Vite + React），构建为静态产物
-├─ pi/           Pi SDK 源码（git 子模块，以源码方式使用）
 ├─ .lifeos/      家目录模板：协议、Agent、项目、知识库
 └─ test/         后端测试
 ```

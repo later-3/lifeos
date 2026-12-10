@@ -16,35 +16,19 @@
 ## 2 获取代码
 
 ```bash
-git clone --recurse-submodules <仓库地址>
+git clone <仓库地址>
 cd lifeos
 ```
 
-`pi/` 是 git 子模块，后端直接以源码方式使用它。克隆时忘了带 `--recurse-submodules`：
-
-```bash
-git submodule update --init
-```
+**没有 `pi/` 子模块**（2026-12-10 校正）：Pi 以 npm 依赖引入（`@earendil-works/pi-ai` / `pi-agent-core` / `pi-coding-agent`，见根 `package.json`），不需要 `--recurse-submodules`，也不需要单独构建 SDK 源码。仓库里出现 `pi/packages/...` 的地方是**注释里的出处引用**，不是构建输入。
 
 ## 3 安装依赖
 
-分两部分：`pi/`（Pi SDK 源码）和项目本身。
-
 ```bash
-# ① Pi SDK 自己的依赖（读 pi/package.json，装到 pi/node_modules）
-npm --prefix pi ci --ignore-scripts
-
-# ② 首次需要联网准备模型数据（Pi 的构建会校验它）
-npm --prefix pi run hydrate:model-data
-
-# ③ 构建 Pi SDK（产出 pi/packages/*/dist，后端 import 的就是它）
-npm --prefix pi run build:offline
-
-# ④ 本项目依赖（根 package.json 与 frontend/）
-pnpm install
+pnpm install        # 根 + frontend 一起，Pi SDK 的包也在其中
 ```
 
-这四条只在**首次安装、切换分支或依赖变化**时执行，日常开发无需重复。
+这一条只在**首次安装、切换分支或依赖变化**时执行，日常开发无需重复。
 
 ### 网络受限时
 
@@ -83,7 +67,7 @@ pnpm home:install
 ## 5 模型配置
 
 两个文件都在 `~/.lifeos/config/`，格式与 Pi Agent 一致
-（上游：<https://github.com/earendil-works/pi>，说明见 `packages/coding-agent/docs/models.md`；仓库内同一份在 `pi/packages/coding-agent/docs/models.md`）。
+（上游：<https://github.com/earendil-works/pi>，说明装在 `node_modules/@earendil-works/pi-coding-agent/docs/models.md`）。
 
 ```jsonc
 // models.json
@@ -131,24 +115,22 @@ pnpm home:install
 
 ## 7 更新 Pi SDK
 
-`pi/` 是 git 子模块，跟踪上游分支。
+Pi 是 npm 依赖（`@earendil-works/pi-ai` / `pi-agent-core` / `pi-coding-agent`，见根 `package.json`），不是子模块。升级就是把版本号改掉再重装：
 
 ```bash
-git -C pi fetch origin
-git -C pi reset --hard origin/<分支>
-git add pi && git commit -m "chore: bump pi"    # 父仓库记录新的提交
-npm --prefix pi ci --ignore-scripts && npm --prefix pi run build:offline
+pnpm add @earendil-works/pi-ai@<版本> @earendil-works/pi-agent-core@<版本> @earendil-works/pi-coding-agent@<版本>
+pnpm install
 ```
 
-父仓库里记录的提交号即为构建与部署使用的事实版本。
+`package.json` + `pnpm-lock.yaml` 里记录的版本号，就是构建与部署使用的事实版本。
 
 ## 8 常见问题
 
 | 现象 | 处理 |
 |---|---|
-| `import` 报找不到 `@earendil-works/...` | 依赖未安装或 Pi SDK 未构建，重跑第 3 节三步 |
+| `import` 报找不到 `@earendil-works/...` | 依赖未安装：重跑第 3 节的 `pnpm install` |
 | 拉取或安装缓慢、失败 | 配置代理后重试（第 3 节末） |
 | 开发端口被占用 | 改后端默认端口，或结束占用进程（`pnpm stop`） |
 | 启动报「家目录不存在」 | 先跑 `pnpm home:install` |
-| 想从零重建依赖 | 删 `node_modules/`、`pi/node_modules/`、`pi/packages/*/dist` 后重跑第 3 节 |
+| 想从零重建依赖 | 删 `node_modules/`（含 `frontend/node_modules/`）后重跑第 3 节 |
 | 界面一直是旧版本 | 前端产物与进程错版：重新 `pnpm build` 后重启；长开标签页需要刷新 |
