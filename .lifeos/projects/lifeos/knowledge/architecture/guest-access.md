@@ -49,7 +49,7 @@
 | 段 | 端点 |
 |---|---|
 | 访客 | `GET /api/guest/invite/:code` · `POST /register` · `POST /login` · `POST /logout` · `GET|PATCH /me` · `GET /scopes` |
-| 主人 | `GET|POST /api/guest/invites` · `PATCH|DELETE /invites/:id` · `POST /invites/:id/rotate|revoke` · `GET /invites/:id/users` · `POST /users/:id/disable|enable|approve|login-code` · `GET /audit` |
+| 主人 | `GET|POST /api/guest/invites` · `PATCH|DELETE /invites/:id` · `POST /invites/:id/rotate|revoke` · `GET /invites/:id/users` · **`GET /api/guest/users`（全量，`?invite=` 过滤、未知码回空数组）** · `POST /users/:id/disable|enable|approve|login-code` · `GET /audit` |
 | Agent 开关 | `PUT /api/agents/:id/external {enabled}` → 写 `agent.json.external` + 广播 `agents_changed` |
 
 - 响应：列表 `{items}`、错误 `{error:{code,message}}`（api 2.1）；注册/登录 200，建邀请码 201。
@@ -112,4 +112,9 @@
 - M1（邀请码/身份）的入口是同目录 `guest-m1.mjs`（mock + `--real`）。
 - 浏览器 UI flow（P1–P3）：`scripts/e2e/guest-ui.mjs`（Playwright + 同进程 stub；截图落 `evidence/p1/evidence/`）。
   已知缺陷：刷新 `/g/:code` 后访客首页渲染 `SessionRow.title` 的 `{raw,display}` 对象会崩（React #31，待修）。
+
+> **SPA 回退的坑（2026-12-10 实测）**：前端按契约调了一个后端**没实现**的 `GET /api/guest/users`，
+> 请求命中 `serveStatic` 的页面回退 → **200 + HTML** → `response.json()` 抛错 → `Promise.all` 整体 reject
+> → 设置页整页「连不上服务器」。**新增管理接口时，除了实现它，还要检查前端已经在调它**；
+> 反过来，前端调一个不存在的 `/api/*` 表现为"连不上"，不是 404。
 

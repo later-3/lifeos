@@ -116,6 +116,23 @@ export function listUsersOfInvite(inviteId: string): GuestUser[] {
   });
 }
 
+/**
+ * 主人段的全量用户列表（`GET /api/guest/users`）：最新的在前。
+ *
+ * `inviteId` 缺省 = 全部；给了就只该码下的。**与 `listUsersOfInvite()` 分开不是重复实现**：
+ * 那个是“码详情页”的顺序（旧的在前、且需要 `hasLoginCode`），这里是“全站用户列表”的顺序（新的在前）。
+ * 两者共用 `toUser()` 同一份行映射，字段口径不会漂。
+ */
+export function listGuestUsers(inviteId?: string): GuestUser[] {
+  const rows = inviteId === undefined
+    ? openGuestDb().prepare("SELECT * FROM guest_users ORDER BY created_at DESC").all()
+    : openGuestDb().prepare("SELECT * FROM guest_users WHERE invite_id = ? ORDER BY created_at DESC").all(inviteId);
+  return rows.flatMap((row) => {
+    const user = toUser(row);
+    return user === undefined ? [] : [user];
+  });
+}
+
 export type RegisterInput = { username: string; email: string };
 
 /**
