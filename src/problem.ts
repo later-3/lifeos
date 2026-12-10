@@ -5,7 +5,7 @@
 //   - 各写一份 → 两份信封形状会漂移（api 2.7 那个坑：同一个对象两处拼装）；
 //   - 抽出来一份 → 只有这一处定义。
 // 这里选后者。`server.ts` 只是把 `<function>` 换成 `import`，所有调用点一行不改。
-export type ProblemStatus = 400 | 403 | 404 | 409 | 413 | 422 | 503;
+export type ProblemStatus = 400 | 401 | 403 | 404 | 409 | 413 | 422 | 503;
 
 export function problem(code: string, message: string, status: ProblemStatus) {
   return { body: { error: { code, message } }, status } as const;

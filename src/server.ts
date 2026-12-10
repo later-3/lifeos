@@ -153,8 +153,9 @@ import { markNoticesRead, readNotices, unreadCountOf } from "./notices.ts";
 import { isSafeSegment } from "./safe-segment.ts";
 import { parseOriginInput } from "./turn-origin.ts";
 import { registerGuestRoutes } from "./guest/routes.ts";
-import { identityGate, resolvePrincipal } from "./identity.ts";
-import { canSee, isOwnerPrincipal } from "./authorize/index.ts";
+import { identityGate, readIdentityUser, resolvePrincipal } from "./identity.ts";
+import { readUser as readGuestUser } from "./guest/users.ts";
+import { canSee, capabilitiesOf, isOwnerPrincipal } from "./authorize/index.ts";
 
 
 /** 某 project 的会话目录：结构即事实（`agents/<id>/projects/<pid>/sessions/`，协议 §12.1）。 */
@@ -281,6 +282,50 @@ app.use(async (c, next) => {
 
   /** 全局项目列表（契约 §2）：合并键 = 全局 pid；没有 `project.json` 的不出现；不返回任务计数。 */
   app.get("/api/projects", async (c) => c.json({ items: await globalProjects() }));
+
+  /**
+   * 当前身份（前端 P2a 已按它渲染顶部菜单与写按钮）。
+   *
+   * 形状固定（前端已按此实现，**不要改名**）：
+   * `{ kind: "anonymous-local"|"user"|"guest", user: {id,username,kind}|null, capabilities: {canAdmin,canWrite} }`。
+   *
+   * 为什么需要它：capabilities 由后端算（grants 在库里），前端不该自己推。
+   * 纯匿名（远程、无有效 cookie）→ 401，与身份闸一致；这条路由在白名单外，闸门已经先挡一刀，
+   * 这里的 401 是给"闸门将来放宽白名单"时的兜底。
+   */
+  app.get("/api/me", async (c) => {
+    const principal = resolvePrincipal(c);
+    if (principal.kind === "anonymous") {
+      const error = problem("identity_required", "需要登录后才能访问", 401);
+      return c.json(error.body, error.status);
+    }
+    const capabilities = capabilitiesOf(principal);
+    if (principal.kind === "anonymous-local") {
+      return c.json({ kind: "anonymous-local", user: null, capabilities });
+    }
+    if (principal.kind === "guest") {
+      const guest = readGuestUser(principal.userId);
+      return c.json({
+        kind: "guest",
+        user: {
+          id: principal.userId,
+          username: guest?.username ?? principal.username ?? principal.userId,
+          kind: "external",
+        },
+        capabilities,
+      });
+    }
+    const identity = readIdentityUser(principal.userId);
+    return c.json({
+      kind: "user",
+      user: {
+        id: principal.userId,
+        username: identity?.username ?? principal.username,
+        kind: identity?.kind ?? (principal.isOwner ? "owner" : "external"),
+      },
+      capabilities,
+    });
+  });
 
   /**
    * 本机局域网地址（只读）：设置页「复制链接」要用它拼**别人能打开**的地址。
