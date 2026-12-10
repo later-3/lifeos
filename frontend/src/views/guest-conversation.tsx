@@ -166,7 +166,7 @@ export function GuestConversation({ principal, sessionId, title, live }: {
       <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-4">
         <div className="min-w-0">
           <h1 className="truncate text-body font-semibold text-ink-900">{title}</h1>
-          <p className="truncate text-micro text-ink-500">访客对话 · 只读工具 · 回复经主人批准</p>
+          <p className="truncate text-micro text-ink-500">由主人授权 · 回复直接可见</p>
         </div>
         {streaming?.running === true && <Spinner size={14} className="ml-auto text-accent" />}
       </header>
