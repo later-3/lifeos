@@ -55,7 +55,30 @@ function Centered({ children }: { children: React.ReactNode }) {
   );
 }
 
-export default function GuestPortal({ code }: { code: string }) {
+export default function GuestPortal({ code, onEntered }: {
+  code: string;
+  /**
+   * 注册/登录成功后的回调（B3 修复）：**App 的 principal 只在挂载时解析一次**，
+   * 入口页内部登录成功后必须让 App 重新解析身份，否则 cookie 有了、界面还停在旧门户，要手动刷新。
+   */
+  onEntered?: () => void;
+}) {
+  const entered = useRef(false);
+  /*
+   * 注册/登录成功后的"进入新壳"。
+   *
+   * **演示优先：直接重载一次**（2026-12-10 实测 43135：cookie 已写入、reload 后立刻进壳，
+   * 而 `onEntered → resolvePrincipal()` 在真实链路上不可靠——首屏 `resolveMode()` 的判定/竞态
+   * 会让 `me()` 落回 401，界面停在入口页）。重载是一次同 URL 导航，200ms 级别，用户无感。
+   * `onEntered` 仍保留：单页内重解析能成功时先切壳，重载只是兜底（顺序：先回调，随后 replace）。
+   */
+  const notifyEntered = () => {
+    if (entered.current) return;
+    entered.current = true;
+    onEntered?.();
+    // 同 URL 替换（不新增历史条目）；`replace` 避免用户点返回又回到"已登录的入口页"。
+    window.location.replace(window.location.href);
+  };
   const toast = useToast();
   const [phase, setPhase] = useState<Phase>("loading");
   const [tab, setTab] = useState<Tab>("register");
@@ -127,6 +150,7 @@ export default function GuestPortal({ code }: { code: string }) {
       setDraftEmail(profile.user.email);
       if (profile.user.status === "pending") { setPhase("pending"); return; }
       setPhase("home");
+      notifyEntered();
       await loadScopes();
     } catch (cause) {
       if (!alive.current) return;
@@ -175,6 +199,7 @@ export default function GuestPortal({ code }: { code: string }) {
       setLoginCode("");
       if (profile.user.status === "pending") { setPhase("pending"); return; }
       setPhase("home");
+      notifyEntered();
       await loadScopes();
     } catch (cause) {
       if (!alive.current) return;
@@ -452,7 +477,7 @@ export default function GuestPortal({ code }: { code: string }) {
         </div>
         <p className="mt-3 flex items-center gap-2 text-micro text-ink-500">
           <AppIcon name="info" size={12} />
-          只读访问 · 由 Life OS 提供
+          由主人授权 · Life OS
           {mock && <span className="rounded-control bg-hover px-1.5 py-0.5 text-micro text-ink-700 ring-1 ring-line">演示数据</span>}
         </p>
       </main>
@@ -599,7 +624,7 @@ export default function GuestPortal({ code }: { code: string }) {
                 <span className="min-w-0 flex-1 truncate text-body text-ink-900">
                   {scope.label ?? `${scope.agentId} · ${scope.projectId}`}
                 </span>
-                <span className="shrink-0 text-micro text-ink-500">只读</span>
+                <span className="shrink-0 text-micro text-ink-500">已授权</span>
               </div>
             ))}
           </div>
@@ -672,7 +697,7 @@ export default function GuestPortal({ code }: { code: string }) {
 
         <p className="flex items-center gap-2 px-1 text-micro text-ink-500">
           <AppIcon name="info" size={12} />
-          只读访问 · 由 Life OS 提供
+          由主人授权 · Life OS
           {mock && <span className="rounded-control bg-hover px-1.5 py-0.5 text-micro text-ink-700 ring-1 ring-line">演示数据</span>}
         </p>
       </main>
