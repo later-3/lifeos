@@ -113,3 +113,16 @@
 - 浏览器 UI flow（P1–P3）：`scripts/e2e/guest-ui.mjs`（Playwright + 同进程 stub；截图落 `evidence/p1/evidence/`）。
   已知缺陷：刷新 `/g/:code` 后访客首页渲染 `SessionRow.title` 的 `{raw,display}` 对象会崩（React #31，待修）。
 
+## 10 审批（M3）
+
+| 端点（主人段） | 说明 |
+|---|---|
+| `GET /api/guest/replies?state=&session=&user=&invite=&limit=` | 缺省 `state=pending`；`state=all` 不筛；非法值 400。形状 `{items:[{id,sessionId,text,state,createdAt,approvedAt?,approvedBy?,user:{id,username}\|null,invite:{id,note}\|null}]}`。user/invite 由 `guest_sessions` 索引 join 出来（投影只记 sessionId） |
+| `POST /api/guest/replies/:id/approve {text?}` | `pending → approved`，写 `approved_at/approved_by="owner"`；**带 text 只改 `guest_replies.text`**（契约 §4：不回写 session 文件） |
+| `POST /api/guest/replies/:id/reject {text?}` | `pending → rejected`；访客读侧自动不可见（`visibleMessagesOf` 只放 approved/failed） |
+
+- 错误码：不存在 404 `reply_not_found`；已处理过 409 `reply_not_pending`；空改稿/非字符串 400 `invalid_request`。
+- 状态机单向：`pending → approved | rejected`，终态不可复活（重复处理 409）。
+- **限流**：发消息按 guest user **20 条/分钟**（`MESSAGE_RATE_LIMIT`），超限 429 `rate_limited` + `Retry-After`。
+  口径：**计"被受理的请求"**——`session_running`（409）那次 `refundRateLimit()` 退还，否则客户端重试会耗尽额度。
+

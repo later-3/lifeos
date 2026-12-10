@@ -25,7 +25,9 @@ export type AuditAction =
   | "email_updated"
   | "rate_limited"
   | "agent_external_changed"
-  | "session_created";
+  | "session_created"
+  | "reply_approved"
+  | "reply_rejected";
 
 export type AuditEntry = {
   id: string;
@@ -51,7 +53,7 @@ const ACTIONS: ReadonlySet<string> = new Set<AuditAction>([
   "invite_created", "invite_updated", "invite_rotated", "invite_revoked", "invite_unrevoked",
   "user_register", "user_login", "user_login_failed", "user_logout",
   "user_disabled", "user_enabled", "user_approved", "login_code_issued", "email_updated",
-  "rate_limited", "agent_external_changed", "session_created",
+  "rate_limited", "agent_external_changed", "session_created", "reply_approved", "reply_rejected",
 ]);
 
 export function recordAudit(input: AuditInput): void {

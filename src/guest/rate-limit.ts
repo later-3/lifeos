@@ -11,6 +11,15 @@ export type RateLimitConfig = { windowMs: number; max: number };
 export const AUTH_RATE_LIMIT: RateLimitConfig = { windowMs: 10 * 60 * 1000, max: 10 };
 /** 一次性登录码（按用户；与库里的 attempts 双保险）。 */
 export const LOGIN_CODE_RATE_LIMIT: RateLimitConfig = { windowMs: 10 * 60 * 1000, max: 5 };
+/**
+ * 访客发消息（按 guest user）。
+ *
+ * 值怎么来的：一屏对话的节奏是"人打一句、等 Agent 回一句"，正常使用一分钟不会超过 3–5 条；
+ * 给到 **20 条/分钟** 是"留 4 倍余量、同时挡住脚本刷"的位置 —— 它**不是**产品限制，
+ * 而是防止一个访客把主人的机器当成免费 LLM 池（每次发消息都会跑一轮真模型）。
+ * 与注册/登录那档（10 次/10 分钟）不同：那档对抗的是猜码，这档对抗的是刷量，所以窗口更短、额度更高。
+ */
+export const MESSAGE_RATE_LIMIT: RateLimitConfig = { windowMs: 60 * 1000, max: 20 };
 
 export type RateLimitResult = {
   allowed: boolean;
@@ -34,6 +43,19 @@ export function consumeRateLimit(key: string, config: RateLimitConfig, now: numb
   kept.push(now);
   hits.set(key, kept);
   return { allowed: true, retryAfterMs: 0, remaining: config.max - kept.length };
+}
+
+/**
+ * 退一次额度（`consumeRateLimit` 的逆操作）。
+ *
+ * 用在哪：发消息时额度在**开跑之前**就要判（不然挡不住刷模型），但"这条会话正在回复"（409）的那次
+ * **没有真的发出消息** —— 不退的话，客户端一重试就把自己的额度烧光，20 条的额度看起来只有 10 条。
+ */
+export function refundRateLimit(key: string): void {
+  const kept = hits.get(key);
+  if (kept === undefined || kept.length === 0) return;
+  kept.pop();
+  if (kept.length === 0) hits.delete(key);
 }
 
 /** 清掉某个键（主人生成新登录码时用：新码 = 新密钥，旧码的失败计数不该连坐）。 */

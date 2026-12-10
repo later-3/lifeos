@@ -19,13 +19,17 @@ import {
   readInviteByCode, revokeInvite, rotateInvite, unrevokeInvite, updateInvite, type Invite, type InviteProblem,
 } from "./invites.ts";
 import { hasOpenLoginCode, issueLoginCode, verifyLoginCode } from "./login-codes.ts";
-import { AUTH_RATE_LIMIT, LOGIN_CODE_RATE_LIMIT, consumeRateLimit } from "./rate-limit.ts";
+import {
+  AUTH_RATE_LIMIT, LOGIN_CODE_RATE_LIMIT, MESSAGE_RATE_LIMIT, consumeRateLimit, refundRateLimit,
+} from "./rate-limit.ts";
 import { describeScopes, parseScope, parseScopes, validateScopes, type InviteScope } from "./scope.ts";
 import { TOKEN_COOKIE, issueToken, revokeToken } from "./tokens.ts";
 import {
-  assertGuestCanAccess, createGuestSession, listGuestSessionLinks, rowsOfLinks, type GuestSessionLink,
+  assertGuestCanAccess, createGuestSession, listGuestSessionLinks, readGuestSessionLink, rowsOfLinks,
+  type GuestSessionLink,
 } from "./sessions.ts";
-import { sendGuestMessage, visibleMessagesOf } from "./messages.ts";
+import type { GuestReply, GuestReplyState } from "./messages.ts";
+import { decideReply, listRepliesForOwner, sendGuestMessage, visibleMessagesOf } from "./messages.ts";
 import { getSession } from "../agent-host.ts";
 import {
   approveUser, findUserByLogin, listUsersOfInvite, readUser, registerGuestUser,
@@ -337,8 +341,25 @@ export function registerGuestRoutes(app: Hono): void {
       const error = json(guestError("invalid_request", "需要非空的 text", 400));
       return c.json(error.body, error.status);
     }
+    /*
+     * 发消息限流（M3 · G8）：每 guest user 每分钟 20 条（依据见 `rate-limit.ts` 的 `MESSAGE_RATE_LIMIT` 注释）。
+     * 放在归属校验**之后**：越权请求先得 404，不该消耗自己的额度，也不该让别人能替你打满额度。
+     */
+    const quotaKey = `guest-message:${session.user.id}`;
+    const quota = consumeRateLimit(quotaKey, MESSAGE_RATE_LIMIT);
+    if (!quota.allowed) {
+      recordAudit({ action: "rate_limited", userId: session.user.id, inviteId: session.invite.id, sessionId: link.sessionId });
+      c.header("Retry-After", String(Math.ceil(quota.retryAfterMs / 1000)));
+      const error = json(guestError("rate_limited", "发得太快了，稍等一会儿再试", 429));
+      return c.json(error.body, error.status);
+    }
     const sent = await sendGuestMessage(session, link, text.trim());
-    if (isGuestError(sent)) { const error = json(sent); return c.json(error.body, error.status); }
+    if (isGuestError(sent)) {
+      // 只有"真的开跑"才该消耗额度：409（会话正在回复）那次没发出消息，退回去。
+      if (sent.code === "session_running") refundRateLimit(quotaKey);
+      const error = json(sent);
+      return c.json(error.body, error.status);
+    }
     return c.json({ messageId: sent.messageId, state: sent.state }, 202);
   });
 
@@ -500,6 +521,32 @@ export function registerGuestRoutes(app: Hono): void {
     });
   });
 
+  // —— 审批（M3，契约 §4）：待批准列表 / 批准（可改稿）/ 拒绝 ——
+  //
+  // 全部在主人段（本机、无鉴权，与其余 `/api/guest/*` 管理接口同一档）。
+  // **改稿只改 projection**（`guest_replies.text`），不回写 session 文件 —— 会话文件仍是唯一事实源。
+
+  app.get("/api/guest/replies", (c) => {
+    const wanted = parseReplyState(c.req.query("state"));
+    if (wanted === "invalid") {
+      const error = json(guestError("invalid_request", "state 只能是 pending / approved / rejected / failed / all", 400));
+      return c.json(error.body, error.status);
+    }
+    const limitRaw = Number(c.req.query("limit"));
+    const replies = listRepliesForOwner({
+      // `?state=` 缺省 = pending（主人打开"待批准"就是这个意图）；`state=all` 表示不筛。
+      ...(wanted !== undefined ? { state: wanted } : {}),
+      ...(c.req.query("session") !== undefined ? { sessionId: String(c.req.query("session")) } : {}),
+      ...(c.req.query("user") !== undefined ? { userId: String(c.req.query("user")) } : {}),
+      ...(c.req.query("invite") !== undefined ? { inviteId: String(c.req.query("invite")) } : {}),
+      ...(Number.isFinite(limitRaw) && limitRaw > 0 ? { limit: limitRaw } : {}),
+    });
+    return c.json({ items: replies.map((reply) => withGuestContext(reply)) });
+  });
+
+  app.post("/api/guest/replies/:id/approve", async (c) => decideReplyRoute(c, "approved"));
+  app.post("/api/guest/replies/:id/reject", async (c) => decideReplyRoute(c, "rejected"));
+
   // —— Agent 对外开关（契约 §1/§7：allowed 必须引用已开放 Agent）——
   app.put("/api/agents/:id/external", async (c) => {
     const id = c.req.param("id");
@@ -539,6 +586,61 @@ function guestOf(link: GuestSessionLink) {
     ...(link.taskId !== undefined ? { taskId: link.taskId } : {}),
     createdAt: link.createdAt,
     lastActiveAt: link.lastActiveAt,
+  };
+}
+
+/**
+ * `?state=` 解析：缺省 pending；`all` = 不筛；其余必须是投影的四个状态之一。
+ * 非法值回 `"invalid"`（路由转 400）—— 静默当成 pending 会让"我筛 approved 却看到待批准"没法解释。
+ */
+function parseReplyState(raw: string | undefined): GuestReplyState | "invalid" | undefined {
+  if (raw === undefined || raw === "pending") return "pending";
+  if (raw === "all") return undefined;
+  return raw === "approved" || raw === "rejected" || raw === "failed" ? raw : "invalid";
+}
+
+/**
+ * 审批/拒绝共用的外壳：解析 `{text?}` → `decideReply()` → 回包 + 审计。
+ * 两条路由只差一个决策值（与 disable/enable 同一手法，避免两份分支）。
+ */
+async function decideReplyRoute(c: Context, decision: "approved" | "rejected") {
+  const body = await readJsonBody(c);
+  if (body !== undefined && body.text !== undefined && typeof body.text !== "string") {
+    const error = json(guestError("invalid_request", "text 需为字符串（省略 = 不改稿）", 400));
+    return c.json(error.body, error.status);
+  }
+  const decided = decideReply(c.req.param("id") ?? "", decision, {
+    ...(typeof body?.text === "string" ? { text: body.text } : {}),
+    by: "owner",
+  });
+  if (isGuestError(decided)) { const error = json(decided); return c.json(error.body, error.status); }
+  const link = readGuestSessionLink(decided.sessionId);
+  recordAudit({
+    action: decision === "approved" ? "reply_approved" : "reply_rejected",
+    ...(link !== undefined ? { userId: link.userId, inviteId: link.inviteId } : {}),
+    sessionId: decided.sessionId,
+  });
+  return c.json(withGuestContext(decided));
+}
+
+/**
+ * 一条投影 + 谁/哪个码（主人界面要显示"张三 通过「给张三」"）。
+ * 归属取 `guest_sessions` 索引；索引缺失（会话被删）时只给 id，不编名字。
+ */
+function withGuestContext(reply: GuestReply) {
+  const link = readGuestSessionLink(reply.sessionId);
+  const user = link === undefined ? undefined : readUser(link.userId);
+  const invite = link === undefined ? undefined : readInvite(link.inviteId);
+  return {
+    id: reply.id,
+    sessionId: reply.sessionId,
+    text: reply.text,
+    state: reply.state,
+    createdAt: reply.createdAt,
+    ...(reply.approvedAt !== undefined ? { approvedAt: reply.approvedAt } : {}),
+    ...(reply.approvedBy !== undefined ? { approvedBy: reply.approvedBy } : {}),
+    user: link === undefined ? null : { id: link.userId, username: user?.username ?? link.userId },
+    invite: link === undefined ? null : { id: link.inviteId, note: invite?.note ?? null },
   };
 }
 

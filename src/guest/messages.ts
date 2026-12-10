@@ -98,6 +98,59 @@ export function recordReply(input: {
   return reply;
 }
 
+/**
+ * 主人待办/历史列表（M3）：按状态查投影，可按 session / user / invite 收窄。
+ *
+ * `user` / `invite` 不是投影上的列 —— 它们从 `guest_sessions` 索引 join 出来（投影只记 sessionId）。
+ * 这一层 join 放在这里而不是路由里：同一个"投影 + 归属"的组装只该有一处（api 2.7）。
+ */
+export function listRepliesForOwner(
+  filter: { state?: GuestReplyState; sessionId?: string; userId?: string; inviteId?: string; limit?: number } = {},
+): GuestReply[] {
+  const where: string[] = [];
+  const args: string[] = [];
+  if (filter.state !== undefined) { where.push("r.state = ?"); args.push(filter.state); }
+  if (filter.sessionId !== undefined) { where.push("r.session_id = ?"); args.push(filter.sessionId); }
+  if (filter.userId !== undefined) { where.push("s.user_id = ?"); args.push(filter.userId); }
+  if (filter.inviteId !== undefined) { where.push("s.invite_id = ?"); args.push(filter.inviteId); }
+  const limit = Math.min(Math.max(1, filter.limit ?? 200), 1000);
+  const sql = `SELECT r.* FROM guest_replies r LEFT JOIN guest_sessions s ON s.session_id = r.session_id`
+    + `${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY r.created_at DESC LIMIT ?`;
+  return openGuestDb().prepare(sql).all(...args, limit).flatMap((row) => {
+    const reply = toReply(row);
+    return reply === undefined ? [] : [reply];
+  });
+}
+
+/**
+ * 审批：把一条 pending 投影转成终态（owner 段唯一写入口）。
+ *
+ * 三条纪律：
+ * - 只有 `pending` 能转（重复批准/批准已拒绝的 → `reply_not_pending`，让界面能说清"已经处理过了"）；
+ * - `text` 只改**投影**（契约 §4：改稿不回写 session 文件，会话文件仍是唯一事实源）；
+ * - 状态与 `approved_at/approved_by` 同一条 UPDATE，不留"半批准"的中间态。
+ */
+export function decideReply(
+  id: string,
+  decision: "approved" | "rejected",
+  options: { text?: string; by?: string } = {},
+): GuestReply | GuestError {
+  const row = openGuestDb().prepare("SELECT * FROM guest_replies WHERE id = ?").get(id);
+  if (row === undefined) return guestError("reply_not_found", "找不到这条回复", 404);
+  const current = toReply(row);
+  if (current === undefined) return guestError("reply_not_found", "找不到这条回复", 404);
+  if (current.state !== "pending") {
+    return guestError("reply_not_pending", `这条回复已经处理过（当前 ${current.state}），不能重复处理`, 409);
+  }
+  const text = options.text === undefined ? current.text : options.text.trim();
+  if (text === "") return guestError("invalid_request", "改稿后的正文不能为空", 400);
+  const at = nowIso();
+  openGuestDb().prepare(
+    "UPDATE guest_replies SET text = ?, state = ?, approved_at = ?, approved_by = ? WHERE id = ? AND state = 'pending'",
+  ).run(text, decision, at, options.by ?? "owner", id);
+  return { ...current, text, state: decision, approvedAt: at, approvedBy: options.by ?? "owner" };
+}
+
 /** 处理失败时给访客看的通用文案（**不**透出模型/工具的原始错误）。 */
 export const GUEST_FAILURE_TEXT = "处理失败，请稍后再试";
 
