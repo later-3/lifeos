@@ -204,6 +204,8 @@ export const GUEST_ERROR_COPY: Record<string, string> = {
 
 export function guestErrorText(cause: unknown): string {
   if (cause instanceof GuestFailure) {
+    // 服务端给了人话就用它（如审批的「这条回复已经处理过了」）；只有 message 缺省/等于码时才走错误码文案。
+    if (cause.message !== "" && cause.message !== cause.code) return cause.message;
     return GUEST_ERROR_COPY[cause.code] ?? `操作失败（${cause.code}）。稍后再试。`;
   }
   if (cause instanceof TypeError) return GUEST_ERROR_COPY.network ?? "连不上服务器。检查网络后再试。";
@@ -410,14 +412,43 @@ export type GuestOwnerSessionRow = {
   guest: { userId: string; username: string; inviteId: string };
 };
 
-async function ownerRequest<T>(path: string): Promise<T> {
-  const response = await fetch(path, { credentials: "same-origin" });
+async function ownerRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await fetch(path, {
+    ...init,
+    credentials: "same-origin",
+    ...(init.body === undefined ? {} : { headers: { "Content-Type": "application/json", ...(init.headers ?? {}) } }),
+  });
   const body = (await response.json().catch(() => undefined)) as unknown;
   if (response.ok) return body as T;
   const envelope = body as { error?: { code?: unknown; message?: unknown } } | undefined;
   const code = typeof envelope?.error?.code === "string" ? envelope.error.code : "request_failed";
-  throw new GuestFailure(code, GUEST_ERROR_COPY[code] ?? code, response.status);
+  // 服务端给了人话就用它（审批这种"具体原因"比通用文案有用）；没给才回退错误码文案。
+  const message = typeof envelope?.error?.message === "string" && envelope.error.message !== ""
+    ? envelope.error.message
+    : GUEST_ERROR_COPY[code] ?? code;
+  throw new GuestFailure(code, message, response.status);
 }
+
+/**
+ * 一条待处理/已处理的访客回复（M3 审批）。
+ *
+ * 后端形状（coder 0010）：`{id, sessionId, text, state, createdAt, approvedAt?, approvedBy?,
+ * user:{id,username}|null, invite:{id,note}|null}`。**只认这一份**；字段若差 1–2 个，改这里的映射，不重写组件。
+ */
+export type GuestReplyState = "pending" | "approved" | "rejected" | "failed";
+
+export type GuestReply = {
+  id: string;
+  sessionId: string;
+  /** 原稿/改稿后的正文（批准时服务端存的投影）。 */
+  text: string;
+  state: GuestReplyState;
+  createdAt: string;
+  approvedAt?: string;
+  approvedBy?: string;
+  user: { id: string; username: string } | null;
+  invite: { id: string; note?: string | null } | null;
+};
 
 export const guestOwner = {
   /** 全部访客会话（不传 filter = 全部）；按 `updatedAt/lastActiveAt` 倒序由调用方决定。 */
@@ -430,6 +461,41 @@ export const guestOwner = {
     const body = await ownerRequest<{ items?: GuestOwnerSessionRow[] }>(`/api/guest/sessions${search}`);
     return body.items ?? [];
   },
+
+  /**
+   * 访客回复（审批用）。`state=pending` = 待批准列表；不传 = `pending`（最常见的入口）。
+   * 时间是服务端给的 ISO；排序由调用方按 `createdAt` 倒序（列表语义"最新的在上"）。
+   */
+  replies: async (filter?: {
+    state?: GuestReplyState | "all";
+    sessionId?: string;
+    userId?: string;
+    inviteId?: string;
+    limit?: number;
+  }): Promise<GuestReply[]> => {
+    const query = new URLSearchParams();
+    query.set("state", filter?.state ?? "pending");
+    if (filter?.sessionId !== undefined) query.set("session", filter.sessionId);
+    if (filter?.userId !== undefined) query.set("user", filter.userId);
+    if (filter?.inviteId !== undefined) query.set("invite", filter.inviteId);
+    if (filter?.limit !== undefined) query.set("limit", String(filter.limit));
+    const body = await ownerRequest<{ items?: GuestReply[] }>(`/api/guest/replies?${query.toString()}`);
+    return body.items ?? [];
+  },
+
+  /** 批准；带 `text` = 改稿（只改投影，不回写 session）。 */
+  approve: async (id: string, text?: string): Promise<GuestReply> =>
+    ownerRequest<GuestReply>(`/api/guest/replies/${encodeURIComponent(id)}/approve`, {
+      method: "POST",
+      body: JSON.stringify(text === undefined ? {} : { text }),
+    }),
+
+  /** 拒绝；`text` 可选（给访客看的说明）；不传则访客看到通用「主人未回复」。 */
+  reject: async (id: string, text?: string): Promise<GuestReply> =>
+    ownerRequest<GuestReply>(`/api/guest/replies/${encodeURIComponent(id)}/reject`, {
+      method: "POST",
+      body: JSON.stringify(text === undefined ? {} : { text }),
+    }),
 };
 
 /* ── 访客段（契约 §7 访客表）────────────────────────────────────────── */
