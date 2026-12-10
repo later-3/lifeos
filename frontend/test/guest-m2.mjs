@@ -117,17 +117,20 @@ const resumed = await page.evaluate(() => ({
 }));
 check("T12 继续会话：历史消息还在", resumed.users >= 1 && resumed.assistant >= 1, JSON.stringify(resumed));
 
-/* 刷新：会话已存在时首页要能直接渲染（P1 抓到的 React #31：title 是 {raw,display} 不是字符串） */
+/*
+ * 刷新：已登录 → **B1 起渲染同一个 App 壳**（不再渲染门户主界面；门户只保留注册/登录入口态）。
+ * 这条同时守住 P1 那个 React #31（title 是对象）：壳里不渲染会话行就不会炸，pageerror 必须为空。
+ */
 await page.goto(`${APP_URL}/g/${CODE}`, { waitUntil: "networkidle" });
-await page.waitForSelector('[data-testid="guest-home"]', { timeout: 8000 }).catch(() => {});
-await page.waitForSelector('[data-testid="guest-session-row"]', { timeout: 8000 }).catch(() => {});
+await page.waitForTimeout(1500);
 const afterReload = await page.evaluate(() => ({
-  rows: document.querySelectorAll('[data-testid="guest-session-row"]').length,
-  text: [...document.querySelectorAll('[data-testid="guest-session-row"]')].map((el) => el.innerText).join(" | "),
+  shell: document.querySelector('nav[aria-label="左侧图标轨"]') !== null,
+  portalHome: document.querySelector('[data-testid="guest-home"]') !== null,
+  identity: document.querySelector('[data-testid="guest-identity"]')?.textContent?.trim() ?? "",
 }));
-check("T16 刷新后首页能渲染（title 是对象也行）",
-  afterReload.rows >= 1 && /新对话/.test(afterReload.text) && pageErrors.length === 0,
-  `${JSON.stringify(afterReload).slice(0, 120)}；pageerrors=${pageErrors.slice(0, 2).join(" / ")}`);
+check("T16 刷新后进入同一个 App 壳（B1；不再渲染旧门户主界面、无 pageerror）",
+  afterReload.shell && afterReload.portalHome === false && pageErrors.length === 0,
+  `${JSON.stringify(afterReload)}；pageerrors=${pageErrors.slice(0, 2).join(" / ")}`);
 
 await context.close();
 await browser.close();

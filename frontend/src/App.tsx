@@ -43,6 +43,8 @@ import { BADGE_DEFAULTS, badgeSoft, badgeVarsOf, type BadgePrefs } from "./api/b
 import { cachedBadgePrefs } from "./api/ui-prefs-client";
 import { hasProcess, statsOf, type ProcessStats } from "./api/process-stats";
 import { guestCodeFromPath } from "./api/guest-path";
+import { resolvePrincipal, type Principal, type ResolvedPrincipal } from "./principal";
+import { guestAuth } from "./api/guest";
 import { processOpenOf } from "./api/response-fold";
 import { SessionBar, type SessionBarTurn } from "./views/session-bar";
 import { MessageRail, type RailTickView } from "./views/message-rail";
@@ -101,7 +103,7 @@ import type { PeerTarget } from "./views/PeerPanel";
 import { NavRail } from "./design/rail";
 import { DragHandle, ResizeColumn } from "./design/resize-column";
 import { ConfirmDialog } from "./design/overlay";
-import { ComposerButton, EmptyState, IconButton, Label, Row, SessionRow, Skeleton, ClickableRow, Spinner } from "./design/ui";
+import { Button, ComposerButton, EmptyState, IconButton, Label, Row, SessionRow, Skeleton, ClickableRow, Spinner } from "./design/ui";
 import { SessionTreeToggle } from "./views/session-tree-toggle";
 import { buildHeaderSegments, findSessionRow, headerTaskOf, headerTitleOf, joinHeaderSegments, taskTitleKey } from "./api/header-strip";
 import { reviewPathFromCache, reviewSourcesPath, withReviewPath } from "./api/review-sources-url";
@@ -492,7 +494,12 @@ function userBlocks(text: string, images: readonly PendingImage[]): Block[] {
  * 主人应用（原 `App`）。改名只为让入口分流有一个明确的另一端：
  * `App` → `/g/<code>` 走访客页，否则走这里（场景一 M1）。
  */
-function OwnerApp() {
+function OwnerApp({ principal }: { principal: Principal }) {
+  /**
+   * B1（单壳）：访客渲染的是**同一个 App**，只是入口与数据来源不同。
+   * 渲染层只问这一个布尔值决定"有没有某个入口"；取数走 `api/transport.ts`（B2 接）。
+   */
+  const isOwner = principal.kind === "owner";
   /*
    * 工作区（Task 0017 · P5）：agents / agent / profile / groups / selectedProjectId /
    * collapsedGroups / loaded 整块搬进 `hooks/useWorkspace.ts`；折叠持久化抽到
@@ -1426,6 +1433,8 @@ function OwnerApp() {
   }, [sessionId, agent?.id]);
   // —— 用户档案（你本人）：取一次；失败不阻断界面（只是没头像/用默认名） ——
   useEffect(() => {
+    // B1：访客不取主人的档案（那是主人端点）；访客名字来自 principal.user。
+    if (!isOwner) return;
     let alive = true;
     void fetch("/api/profile").then((r) => r.ok ? r.json() : undefined)
       .then((data: { id?: unknown; name?: unknown; avatar?: unknown } | undefined) => {
@@ -2665,6 +2674,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   // 要重取一次列表 —— 否则会出现"数字对了、点还在呼吸"的反向不一致（与 2026-11-05 那个
   // "点在有数字没有"同一族，两次都是两条呈现路径各自为政）。重取只在**真不一致**时发生。
   useEffect(() => {
+    // B1：运行态对账是主人端点（/api/runtime）；访客不轮询它。
+    if (!isOwner) return;
     let cancelled = false;
     const reconcileRunning = async () => {
       if (document.visibilityState !== "visible") return;   // 后台标签页不做无意义请求
@@ -3362,6 +3373,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
      *
      * 排障时可用 `?transport=sse` 退回 SSE（服务端保留兼容路径，见 `src/server.ts` 的 426 分支）。
      */
+    // B1：访客不连主人的事件通道（它推的是主人的会话事件；访客的事件源在 B2/B3 接）。
+    if (!isOwner) return;
     const transport = new URLSearchParams(window.location.search).get("transport") === "sse" ? "sse" : "ws";
     const channel = createEventChannel({
       snapshot: (snapshot) => {
@@ -4006,6 +4019,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
      * `resolving` 必须**无论如何都收尾**（Task 0019）：它是"还没确定"的标志，
      * 卡在 true 就等于聊天区永久骨架。所以整个恢复流程包在 try/finally 里。
      */
+    // B1：访客不跑主人的启动取数（否则会打 /api/agents 等主人端点）。空态由空列表自然呈现。
+    if (!isOwner) { setAgentsReady(true); setGroupsReady(true); setResolving(false); return; }
     void tailStore.pruneTails();
     void (async () => {
       try {
@@ -5136,7 +5151,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 「这里的会话按钮还是不能少的，这是我们跟其他的项目不一样的，相当于你把我们之前的功能都减少了」。
    * 所以 rail 保留"列开关"这一层能力，同时用 `mode` 区分它与"功能页"（设置）。
    */
-  const railGroups = [
+  const railGroupsAll = [
     {
       id: "me",
       sep: true,
@@ -5295,7 +5310,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               {agentSurface === "ready" && agents.map((item) => (
                 <Row key={item.id} selected={item.id === agent?.id} onClick={() => void selectAgent(item)}
                   status={<StatusMarks status={derived.agents[item.id]} unit="会话" />}
-                  actions={
+                  actions={isOwner ? (
                     <>
                       <IconButton label={`配置 ${item.name}`} size="sm" onClick={() => setConfigAgent(item)}>
                         <AppIcon name="settings" size={14} />
@@ -5313,7 +5328,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                         <AppIcon name="trash" size={14} />
                       </IconButton>
                     </>
-                  }>
+                  ) : undefined}>
                   {/*
                     * **不能再嵌套 button**（2026-11-09 axe：`nested-interactive` 34 次）：
                     * 行本身已经是 `role="button"`，里面再放一个真 `<button>` 是非法结构，
@@ -5921,7 +5936,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
 
   return (
     <div className="relative flex bg-surface text-ink-900" style={{ height: "var(--app-height, 100dvh)" }}>
-      {!isMobile && <NavRail groups={railGroups} bottom={railBottom} />}
+      {!isMobile && (
+        <NavRail
+          groups={isOwner ? railGroupsAll : railGroupsAll.map((group) => ({ ...group, items: group.items.filter((item) => item.key !== "settings") }))}
+          bottom={isOwner ? railBottom : railBottom.filter((item) => item.key !== "settings")} />
+      )}
 
       {/*
         通知中心抽屉（E2）：浮在最上层（`layer-popover`），不进任何列的布局。
@@ -6004,6 +6023,18 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
             </p>
           </div>
           <span className="ml-auto" />
+          {/* B1：访客的身份在顶栏可见（同一套壳；设置入口已在 rail 里隐藏）。 */}
+          {principal.kind === "guest" && (
+            <>
+              <span data-testid="guest-identity" className="flex shrink-0 items-center gap-1 text-micro text-ink-700">
+                <AppIcon name="message-circle" size={14} className="text-ink-500" />
+                {principal.user.username}
+              </span>
+              <Button size="sm" data-testid="guest-logout" onClick={() => {
+                void guestAuth.logout().finally(() => { window.location.href = `/g/${principal.inviteCode}`; });
+              }}>登出</Button>
+            </>
+          )}
           {/*
             通知中心（E2）：铃铛 + 未读角标。**桌面与手机都放**——
             手机上它比"完整历史"更常被需要（后台会话的结果只能从这里回查）。
@@ -7077,13 +7108,32 @@ import { updateSnapshot } from "./api/freeze-snapshot";
 const GuestPortal = lazy(() => import("./views/guest-portal"));
 
 export default function App() {
+  /*
+   * 身份判定（B1 · 单壳）：`/g/<码>` 且已登录 → **同一个 App**（访客身份）；未登录 → 现有入口页；其余 → 主人。
+   * 主人路径同步渲染、零等待（`resolvePrincipal` 对非 `/g/` 立即返回 owner）。
+   */
   const guestCode = guestCodeFromPath(window.location.pathname);
-  if (guestCode !== undefined) {
+  const [principal, setPrincipal] = useState<ResolvedPrincipal | undefined>(
+    guestCode === undefined ? { kind: "owner" } : undefined,
+  );
+  useEffect(() => {
+    if (guestCode === undefined) return;
+    let alive = true;
+    void resolvePrincipal(window.location.pathname, guestCode).then((resolved) => {
+      if (alive) setPrincipal(resolved);
+    });
+    return () => { alive = false; };
+  }, [guestCode]);
+
+  if (principal === undefined) {
+    return <div className="flex min-h-dvh items-center justify-center bg-sunken"><Spinner size={16} /></div>;
+  }
+  if (principal.kind === "guest-entry") {
     return (
       <LazyPanel loading={<div className="flex min-h-dvh items-center justify-center bg-sunken"><Spinner size={16} /></div>}>
-        <GuestPortal code={guestCode} />
+        <GuestPortal code={principal.inviteCode} />
       </LazyPanel>
     );
   }
-  return <OwnerApp />;
+  return <OwnerApp principal={principal} />;
 }
