@@ -196,7 +196,10 @@ M1 的注册/登录/设置不动。
 `/g/<码>` 打开会话后是与主人**同一套**对话区（`views/guest-conversation.tsx`，懒加载）：同 `MessageView`、同输入框、
 同流式状态机。
 
-- 历史：`GET /api/guest/sessions/:id/messages`（user + approved）→ `MessageView`；
+- 历史：`GET /api/guest/sessions/:id/messages` → `MessageView`。条目三种（B3b）：user / assistant 文本，
+  以及 `{kind:"tool", name, status, argsSummary, at}` 工具条目（无 `role`、**无输出正文**）——工具条目走
+  `MessageView` 的 toolCall 块（`resultLength: 0` 表达"结果已终结、正文不在"），折叠行显示名称 + `argsSummary` + 完成/出错，
+  **没有结果区、不造输出**；pending/rejected/failed 回合的工具条目由后端闸门过滤，前端不再判一遍；
 - 发送：`guestAuth.sendMessage`，乐观插入 + `pending`「等待主人处理」；**没有轮询**（旧 3 秒轮询已删）；
 - 实时：订阅 `api/guest-live.ts`（B1 已按 sessionId 过滤）的帧 → 喂给主人的 `applyStreamEvent/blocksOfStream`
   → 工具调用、流式增量、运行状态点全部同一套渲染；`turn idle`/`done` 时补拉一次历史（事件驱动，不轮询）；

@@ -42,6 +42,7 @@ async function mockApi(page, calls) {
     if (path === "/api/guest/sessions/gs_mine/messages" && route.request().method() === "GET") {
       return json(route, { items: [
         { id: "m1", role: "user", text: "历史问题", at: NOW },
+        { kind: "tool", id: "t1", name: "bash", status: "ok", argsSummary: "echo lifeos-ok", at: NOW },
         { id: "m2", role: "assistant", text: "历史回复", at: NOW },
       ] });
     }
@@ -192,6 +193,15 @@ async function mockApi(page, calls) {
   await page.waitForTimeout(500);
   const historyText = await page.locator('[data-testid="guest-messages"]').innerText().catch(() => "");
   check("T18 历史消息经 MessageView 渲染（user + approved）", /历史问题/.test(historyText) && /历史回复/.test(historyText), historyText.replace(/\n/g, " | ").slice(0, 100));
+  // B3b：历史里的工具条目（kind:"tool"，无输出）→ 主人同一套工具行，只有名称 + argsSummary。
+  const toolRow = page.locator('[data-testid="guest-message"][data-kind="tool"]');
+  const toolText = await toolRow.first().innerText().catch(() => "");
+  check("T24 工具条目用主人工具行渲染（名称 + argsSummary）", /bash/.test(toolText) && /echo lifeos-ok/.test(toolText), toolText.replace(/\n/g, " | "));
+  const preCount = await toolRow.first().locator("pre").count();
+  const toolHtml = await toolRow.first().innerHTML().catch(() => "");
+  check("T25 没有工具输出（不造结果区）",
+    preCount === 0 && !/tool-result|tool-output/.test(toolHtml),
+    `pre=${preCount} text=${toolText.replace(/\n/g, " | ")}`);
 
   // 注入自己的会话帧 → 增量与工具行上屏
   await page.evaluate(() => {
