@@ -2976,10 +2976,13 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
        */
       setAgent(a);
       ctx.current = { agentId: a.id };
+      guestFocusRef.current = { agentId: a.id, sessionId: sid };
       setSessionId(sid);
       setMessages([]);
       setMeta(undefined);
       setResolving(false);
+      // 打开会话即报焦点：服务端据此把这条会话的 delta/tool 细节事件投到这个连接（与主人同一时机）。
+      sendFocus();
       return;
     }
     trail("open-session");
@@ -3065,6 +3068,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       // B2：访客的"切助手"不走 `/groups`（主人端点），直接用已取到的 guest 分组。
       setAgent(a);
       ctx.current = { agentId: a.id };
+      guestFocusRef.current = { ...guestFocusRef.current, agentId: a.id };
+      sendFocus();
       setSessionId(undefined);
       setMessages([]);
       setResolving(false);
@@ -3411,6 +3416,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   const guestOwnSessions = useRef<Set<string>>(new Set());
   /** 访客左栏数据（按 agentId 分组；B2 由 `loadGuestWorkspace()` 填，切助手时直接取）。 */
   const guestGroupsRef = useRef<Record<string, Group[]>>({});
+  /**
+   * 访客的焦点（B3 修：细节事件只投给"有焦点"的连接）。
+   * 用 ref 而不是读 state：openSession/selectAgent 里同一 tick 就要能把焦点发出去。
+   */
+  const guestFocusRef = useRef<{ agentId?: string; sessionId?: string }>({});
   const liveEvents = useRef({
     subscribe(listener: (event: unknown) => void) {
       liveSubscribers.current.add(listener);
@@ -3454,7 +3464,16 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     const channel = createEventChannel({
       snapshot: (snapshot) => {
         logger.debug("transport", "channel-snapshot");   // debug 只本地，不上报
-        if (!isOwner) return;                            // 访客不消费主人快照
+        if (!isOwner) {
+          /*
+           * 访客不消费主人的流式快照，但**必须**在这里记下 connectionId 并补报一次焦点——
+           * 细节事件（delta / thinking / tool_*）只投给"有焦点"的连接（`src/events.ts` 的 matchesFocus），
+           * 没有这一步访客永远只能收到 turn/done，界面就表现为"没有过程、最后直接回复"。
+           */
+          connectionRef.current = (snapshot as { connectionId?: string }).connectionId;
+          sendFocus();
+          return;
+        }
         streamHandlers.current?.snapshot(snapshot as StreamSnapshot);
       },
       event: (event) => {
@@ -3494,6 +3513,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       if (first !== undefined) {
         setAgent(first);
         ctx.current = { agentId: first.id };
+        guestFocusRef.current = { ...guestFocusRef.current, agentId: first.id };
         const groups = workspace.groupsByAgent[first.id] ?? [];
         setGroups(groups);
         setSelectedProjectId(groups[0]?.project.id);
@@ -3510,15 +3530,26 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     return () => { alive = false; };
   }, [isOwner, principal]);
 
-  /** 焦点上报的当前值（只读 ref，任何时候调用都是最新的）。 */
+  /**
+   * 焦点上报的当前值（只读 ref，任何时候调用都是最新的）。
+   *
+   * **认身份**（2026-12-10 演示：访客只收到 turn/done，没有 delta/tool —— 因为服务端只把细节事件
+   * 投给"有焦点"的连接，而访客侧读的是主人那套 `ctx.current`，永远是空的）。
+   */
   function currentFocus(): RouteFocus {
-    return { agentId: ctx.current.agentId, sessionId: current.current, visible: document.visibilityState === "visible" };
+    const visible = document.visibilityState === "visible";
+    if (!isOwner) {
+      return { agentId: guestFocusRef.current.agentId, sessionId: guestFocusRef.current.sessionId, visible };
+    }
+    return { agentId: ctx.current.agentId, sessionId: current.current, visible };
   }
 
   /** 把焦点告诉服务端（细节流路由 + 可见时记已读）。连接未建立时跳过，连接建立后快照里会再报一次。 */
   function sendFocus(): void {
     const connectionId = connectionRef.current;
     if (connectionId === undefined) return;
+    // 访客没有会话/助手时不发空焦点（空焦点等于"哪条都不投"，白耗一次请求）。
+    if (!isOwner && (guestFocusRef.current.agentId === undefined || guestFocusRef.current.sessionId === undefined)) return;
     const focus = currentFocus();
     void fetch("/api/events/focus", {
       method: "PUT", headers: { "content-type": "application/json" },
