@@ -245,10 +245,37 @@ export function oneTimeCodeProblem(value: string): string | undefined {
   return undefined;
 }
 
-/** 访客链接（契约 §1：`/g/<code>`）。 */
-export function inviteLink(code: string): string {
+/**
+ * 本机回环地址：从这些 origin 复制的链接**别人打不开**（主人的机器 vs 访客的手机）。
+ * 判断放在 host 上（`127.0.0.1` / `localhost` / `::1` / `[::1]`）。
+ */
+export function isLoopbackOrigin(origin: string): boolean {
+  try {
+    const host = new URL(origin).hostname;
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  } catch { return false; }
+}
+
+/**
+ * 生成访客链接（契约 §1：`/g/<code>`）——**纯函数**，便于测试。
+ *
+ * 规则：origin 是本机回环 **且** 有局域网地址时 → 换成第一个 LAN 地址（端口沿用当前 origin 的端口）；
+ * 否则用原 origin（已经是对外可用的地址，或拿不到 LAN 地址时不编一个假的）。
+ */
+export function guestLinkOf(input: { code: string; origin: string; lanList: readonly string[] }): string {
+  const base = input.origin.replace(/\/$/, "");
+  if (!isLoopbackOrigin(base)) return `${base}/g/${input.code}`;
+  const lan = input.lanList.map((entry) => entry.trim()).filter((entry) => entry !== "")[0];
+  if (lan === undefined) return `${base}/g/${input.code}`;
+  let port = "";
+  try { port = new URL(base).port; } catch { port = ""; }
+  return `http://${lan}${port === "" ? "" : `:${port}`}/g/${input.code}`;
+}
+
+/** 浏览器里的现成封装（设置页用）：LAN 地址由调用方先取好，避免复制时再等一次请求。 */
+export function inviteLink(code: string, lanList: readonly string[] = []): string {
   const origin = typeof window === "undefined" ? "" : window.location.origin;
-  return `${origin}/g/${code}`;
+  return guestLinkOf({ code, origin, lanList });
 }
 
 /** 12 位码的阅读分组：`ABCD-EFGH-JK23`（只影响显示，复制/请求用原文）。 */
@@ -384,6 +411,17 @@ export const guestApi = {
   /** 一次性登录码（6 位 / 10 分钟 / 一次）：只在这里返回一次，界面必须提示"只显示一次"。 */
   createLoginCode: async (id: string): Promise<LoginCode> =>
     request<LoginCode>(`/api/guest/users/${encodeURIComponent(id)}/login-code`, { method: "POST" }),
+
+  /**
+   * 本机的局域网地址（`GET /api/lan` → `{items: string[]}`）。
+   * **拿不到就返回空数组**：复制链接是主流程，不能因为一次探测失败把它拦住（后端这条接口在 0007 里加）。
+   */
+  lanAddresses: async (): Promise<string[]> => {
+    try {
+      const body = await ownerRequest<{ items?: unknown }>("/api/lan");
+      return Array.isArray(body.items) ? body.items.filter((item): item is string => typeof item === "string" && item !== "") : [];
+    } catch { return []; }
+  },
 
   /** Agent 对外开关（契约 §7 末行：`agent.json.external.enabled`）。 */
   setAgentExternal: async (agentId: string, enabled: boolean): Promise<{ enabled: boolean }> =>
