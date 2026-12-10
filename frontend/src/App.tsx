@@ -47,6 +47,7 @@ import { resolvePrincipal, type Principal, type ResolvedPrincipal } from "./prin
 import { guestAuth, guestErrorText, sessionTitleText } from "./api/guest";
 import { createGuestLiveStore, type GuestFrame } from "./api/guest-live";
 import { loadGuestWorkspace, sessionRowOf } from "./api/guest-workspace";
+import { fetchMe, type Capabilities } from "./api/me";
 /** B3：对话区只在访客身份下用（首屏预算只剩 ~2 KB，按需加载；主人首屏不背它）。 */
 const GuestConversation = lazy(() => import("./views/guest-conversation").then((module) => ({ default: module.GuestConversation })));
 import { processOpenOf } from "./api/response-fold";
@@ -533,6 +534,22 @@ function OwnerApp({ principal }: { principal: Principal }) {
    */
   const [channelReady, setChannelReady] = useState(false);
   const [bootTimedOut, setBootTimedOut] = useState(false);
+  /**
+   * 权限面（D2）：界面只按 `capabilities` 决定入口有无，不再看 `principal.kind`。
+   * 启动时的默认值只用于"`/api/me` 回来之前"：主人=true、访客=false（保守）；
+   * 接口 404/未知（当前 D2 没这条路由）时**保持默认**，不弹错。
+   */
+  const [caps, setCaps] = useState<Capabilities>(() => (isOwner ? { canWrite: true, canAdmin: true } : { canWrite: false, canAdmin: false }));
+  const [capsNotice, setCapsNotice] = useState<string>();
+  useEffect(() => {
+    let alive = true;
+    void fetchMe().then((result) => {
+      if (!alive) return;
+      if (result.kind === "ok") { setCaps(result.capabilities); setCapsNotice(undefined); return; }
+      if (result.kind === "error") setCapsNotice(result.message);
+    });
+    return () => { alive = false; };
+  }, []);
   useEffect(() => {
     if (channelReady) { setBootTimedOut(false); return; }
     const override = (window as { __lifeosBootTimeoutMs?: unknown }).__lifeosBootTimeoutMs;
@@ -5506,7 +5523,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               {agentSurface === "ready" && agents.map((item) => (
                 <Row key={item.id} selected={item.id === agent?.id} onClick={() => void selectAgent(item)}
                   status={<StatusMarks status={derived.agents[item.id]} unit="会话" />}
-                  actions={isOwner ? (
+                  actions={caps.canAdmin ? (
                     <>
                       <IconButton label={`配置 ${item.name}`} size="sm" onClick={() => setConfigAgent(item)}>
                         <AppIcon name="settings" size={14} />
@@ -5632,7 +5649,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                        */
                       onNewSessionDisabled={isOwner && group.project.id === selectedProjectId && sessionId === undefined}
                       // 概览卡入口 = 计数药丸（Task 0010）：锚 = 药丸按钮本身。
-                      {...(isOwner ? {
+                      {...(caps.canAdmin ? {
                         onOverview: (anchor: HTMLElement) => {
                           if (agent === undefined) return;
                           overviewAnchor.current = anchor;
@@ -5806,7 +5823,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               })}
               {/* 访客组（场景一 M2d）：项目列表之后，按"访客用户 → 会话"看外面的人聊了什么。
                   数据是 owner API（本地主人），与访客页的 cookie 路径无关；点一条走现有 session 视图。 */}
-              {isOwner && sessionSurface !== "loading" && (
+              {caps.canAdmin && sessionSurface !== "loading" && (
                 <GuestOwnerGroup onOpen={(openAgentId, openSessionId) => {
                   const owner = agentFor(openAgentId);
                   if (owner !== undefined) void openSession(owner, openSessionId);
@@ -5814,7 +5831,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               )}
             </div>
             {/* B2：访客没有"添加项目"（那会去调主人端点；项目来自 scope）。 */}
-            {isOwner && (
+            {caps.canAdmin && (
               <PanelFooter>
                 <AddProjectButton onClick={() => setAddingProject(true)} />
               </PanelFooter>
@@ -6142,6 +6159,13 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
 
   return (
     <div className="relative flex bg-surface text-ink-900" style={{ height: "var(--app-height, 100dvh)" }}>
+      {capsNotice !== undefined && (
+        <div role="status" data-testid="caps-notice"
+          className={`fixed left-1/2 top-3 -translate-x-1/2 ${LAYER_CLASS.toast} flex items-center gap-2 rounded-panel bg-surface px-3 py-2 text-meta text-ink-700 ring-1 ring-line`}
+          style={surfaceStyle("popover")}>
+          <span>权限信息读取失败：{capsNotice}（界面按保守默认显示）</span>
+        </div>
+      )}
       {bootTimedOut && !channelReady && (
         <div role="alert" data-testid="boot-offline"
           className={`fixed left-1/2 top-3 -translate-x-1/2 ${LAYER_CLASS.toast} flex items-center gap-2 rounded-panel bg-danger-soft px-3 py-2 text-meta text-danger ring-1 ring-danger/20`}
@@ -6154,8 +6178,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       )}
       {!isMobile && (
         <NavRail
-          groups={isOwner ? railGroupsAll : railGroupsAll.map((group) => ({ ...group, items: group.items.filter((item) => item.key !== "settings") }))}
-          bottom={isOwner ? railBottom : railBottom.filter((item) => item.key !== "settings")} />
+          groups={caps.canAdmin ? railGroupsAll : railGroupsAll.map((group) => ({ ...group, items: group.items.filter((item) => item.key !== "settings") }))}
+          bottom={caps.canAdmin ? railBottom : railBottom.filter((item) => item.key !== "settings")} />
       )}
 
       {/*
@@ -6308,6 +6332,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               onToggle={() => setMobileActionsOpen((open) => !open)}
               onClose={() => setMobileActionsOpen(false)}
               actions={MOBILE_HEADER_ACTIONS({
+                canAdmin: caps.canAdmin,
                 historyOpen: history !== undefined,
                 reviewOpen,
                 panelOpen,
@@ -6990,6 +7015,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               busy={busy}
               isMobile={isMobile}
               showAttachButton={isMobile || sessionTotals.turns === 0}
+              canWrite={caps.canWrite}
               draftMode={draftMode}
               /* 发送钮可用性：**有没有文字只有 Composer 知道**，所以只告诉它"文字之外"的条件
                  （待发批注 / 评论引用 / 有没有选中项目）。让 App 每键读一次文字才能算这个布尔，
@@ -7088,7 +7114,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
 
       {/* 设置表面（Task 0009 · P1-3）：全页——覆盖除图标轨外的所有区域（含 composer）。
           参照 Twenty/LobeHub：设置是独立页面，不是叠在对话上的浮层。 */}
-      {settingsOpen && !isMobile && (
+      {settingsOpen && caps.canAdmin && !isMobile && (
         <div className={`absolute inset-y-0 right-0 left-11 ${LAYER_CLASS.drawer}`}>
           <LazyPanel>
             <SettingsSurface section={settingsSection} onSection={setSettingsSection} selection={selectionPrefs} onSelection={setSelectionPrefsAndPersist}
@@ -7100,7 +7126,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           </LazyPanel>
         </div>
       )}
-      {settingsOpen && isMobile && (
+      {settingsOpen && caps.canAdmin && isMobile && (
         <div className={`fixed inset-0 ${LAYER_CLASS.drawer} bg-surface`}>
           <LazyPanel>
             <SettingsSurface section={settingsSection} onSection={setSettingsSection} selection={selectionPrefs} onSelection={setSelectionPrefsAndPersist}
