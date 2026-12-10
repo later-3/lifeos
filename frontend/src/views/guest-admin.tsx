@@ -110,7 +110,8 @@ const EXPIRY_CHOICES = [7, 30, 90] as const;
 
 function draftOf(invite?: GuestInvite): Draft {
   if (invite === undefined) {
-    return { note: "", days: 30, maxUses: "", autoReply: false, requireApproval: false, scopes: [newScope()] };
+    // 契约 v1.4：默认"给码即可聊，回复直接可见"；需要审批的码再把开关关掉（2026-12-09 用户拍板）。
+    return { note: "", days: 30, maxUses: "", autoReply: true, requireApproval: false, scopes: [newScope()] };
   }
   const left = Math.max(1, Math.round((new Date(invite.expiresAt).getTime() - Date.now()) / DAY_MS));
   return {
