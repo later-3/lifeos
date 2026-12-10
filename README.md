@@ -18,6 +18,8 @@
   <img src="https://img.shields.io/badge/local--first-no%20account-777" alt="local-first">
 </p>
 
+<p align="center"><sub><b>Status:</b> early, and built by one person for their own daily work. Everything under <b>Features</b> is usable today; what is still a demo is labelled a demo, in the section where it appears.</sub></p>
+
 <p align="center"><img src="docs/images/hero.gif" width="100%" alt="A message turns into a running turn: status bar advances, answer streams in"></p>
 
 ## What is Life OS
@@ -85,7 +87,7 @@ What happens inside a turn, and when you can step in.
 - **Full history, region by region** — every request shows its system prompt split into regions: who contributed it, what change makes it move, how many tokens it costs.
 - **The sent sequence and the reply** — the exact messages that went out for that turn, and what came back.
 - **Peer execution panel** — when an agent talks to another agent, the other side's run is visible in a side panel rendered by the same components.
-- **23 agent tools** — `lifeos_task_create`, `lifeos_task_enter`, `lifeos_ask`, `lifeos_send`, `lifeos_review_comments`, `lifeos_memory_record` and the rest; the full list is in `src/agent-tools.ts`.
+- **30 agent tools** — tasks and requirements, review comments, memory, media, project registration, agent-to-agent `send` and `delegate`, merging; the full list is in `src/agent-tools.ts`, and each tool carries the description the model reads.
 
 > Code: `frontend/src/SessionHistory.tsx` · `frontend/src/prompt-regions.ts` · `frontend/src/prompt-patches.ts` · `frontend/src/PeerPanel.tsx` · `src/agent-tools.ts`
 
@@ -94,8 +96,9 @@ What happens inside a turn, and when you can step in.
 ### Tasks & workspaces
 
 - **Four task types** — daily / development / general / troubleshooting; each type declares the documents it must have, so a task cannot start half-defined.
+- **A requirement above the task** — project → feature (需求) → task. Every task belongs to exactly one feature, so work that spans several agents still has one place it can be read from, and two agents can both own a `0003` without colliding.
 - **A workspace per task** — two git worktrees (the repository and the home directory), commits authored by the agent that made them, and the main checkout stays clean.
-- **Merging is yours** — agents never merge, never delete worktrees and never rebuild your running instance; a conflict stops and waits for you.
+- **Merging stays with you** — agents never merge on their own. Merging is your click, or a `lifeos_merge` call by an agent you explicitly granted that tool; it only does git, never a build and never a restart, and a conflict stops and asks.
 
 > Code: `src/tasks.ts` · `src/task-worktree.ts` · `.lifeos/interaction-harness/protocol.md`
 
@@ -115,7 +118,8 @@ What happens inside a turn, and when you can step in.
 ### Many agents
 
 - **Agents you can create** — one call gives an agent its own identity, workspace and default project; archiving hides it and keeps every session it ever had.
-- **Agents that hand work to each other** — `lifeos_ask` waits for an answer, `lifeos_send` hands work off and delivers the reply back into the originating conversation.
+- **Agents that hand work to each other** — `lifeos_send` hands work off and delivers the reply back into the originating conversation; `lifeos_delegate` is the fan-out form: several child tasks in parallel, one wake-up when all of them settle.
+- **Per-agent tool grants** — grant or revoke any Life OS tool per agent; a revoked tool is not "discouraged", it is absent from that agent's tool set.
 - **Four layers of memory** — agent × project, project-shared, agent, user; a cross-project read can only see the project-shared layer.
 - **Projects as workspaces** — bind any directory as a project; the overview card counts tasks, knowledge, cases, tools and specs for it.
 
@@ -172,17 +176,17 @@ What happens inside a turn, and when you can step in.
 
 ## Roadmap
 
-Designed, **not implemented**. The screenshots below are mockups, and each carries a "design, not implemented" watermark.
+Three screens were drawn before they were built. Here is where each one actually stands today.
 
-<p align="center"><img src="docs/images/06-room.webp" width="100%" alt="Design mockup: a group chat room with several agents (not implemented)"></p>
-<p align="center"><img src="docs/images/07-delegate.webp" width="100%" alt="Design mockup: fan out one job to several agents (not implemented)"></p>
-<p align="center"><img src="docs/images/08-project.webp" width="100%" alt="Design mockup: a project workspace page (not implemented)"></p>
+<p align="center"><img src="docs/images/07-delegate.webp" width="100%" alt="Mockup: fan out one job to several agents (now shipped as lifeos_delegate)"></p>
+<p align="center"><img src="docs/images/06-room.webp" width="100%" alt="Mockup: a group chat room with several agents (built, then deliberately removed)"></p>
+<p align="center"><img src="docs/images/08-project.webp" width="100%" alt="Mockup: a project workspace page (in progress, demo only)"></p>
 
-| Mockup | What it would do |
-| --- | --- |
-| **Group chat room** | People and several agents on one persistent timeline, `@` to address one of them, handoff through a side conversation. |
-| **Fan-out to several agents** | Hand one job to several agents, keep the progress and the summary inside the conversation that started it. |
-| **Project workspace** | A page per project: who is in it, what they are doing, which tasks are open. |
+| Mockup | Where it stands | What it does |
+| --- | --- | --- |
+| **Fan-out to several agents** | **Shipped** — `lifeos_delegate` | Hand one job to several agents, keep the progress and the summary inside the conversation that started it. |
+| **Group chat room** | **Built, then removed on purpose** | People and several agents on one persistent timeline with `@`. It worked, and then the room entity was deleted: one person talking to one agent at a time does not need `@` — to talk to another agent you open its conversation. The delivery path was kept for the day `@` is actually wanted. |
+| **Project workspace** | **In progress — demo only** | A page per project: who is in it, what they are doing, which tasks are open. The design is settled and a demo renders it; it is not wired to real data yet. |
 
 ## Quick start
 
@@ -193,21 +197,16 @@ Designed, **not implemented**. The screenshots below are mockups, and each carri
 | A model endpoint | any OpenAI-compatible base URL and key |
 
 ```bash
-# 1. Clone (pi/ is a submodule, it is required)
-git clone --recurse-submodules <repo-url> && cd lifeos
+# 1. Clone (Pi is an npm dependency now — there is no pi/ submodule to initialise)
+git clone <repo-url> && cd lifeos
 
-# 2. Build the Pi SDK that the backend imports
-npm --prefix pi ci --ignore-scripts
-npm --prefix pi run hydrate:model-data     # once, needs network
-npm --prefix pi run build:offline
-
-# 3. Install this project
+# 2. Install dependencies (this also brings the Pi SDK packages)
 pnpm install
 
-# 4. Create the home directory from the template (.lifeos/)
+# 3. Create the home directory from the template (.lifeos/)
 pnpm home:install
 
-# 5. Point it at a model — see Configuration below, then
+# 4. Point it at a model — see Configuration below, then
 pnpm build && pnpm start                   # http://127.0.0.1:43120
 ```
 
@@ -242,7 +241,7 @@ Two files under `~/.lifeos/config/`, both yours and both outside Git.
 | `LIFEOS_HOME` | Where the home directory lives. Default `~/.lifeos`. |
 | `LIFEOS_API` | Base URL the dev supervisor checks. Default `http://127.0.0.1:43120`. |
 
-The format is the same as Pi's (`pi/packages/coding-agent/docs/models.md`).
+The format is the same as Pi's (`node_modules/@earendil-works/pi-coding-agent/docs/models.md`).
 
 ## Development
 
@@ -263,7 +262,6 @@ Rules for contributing code live in [`AGENTS.md`](./AGENTS.md), which also maps 
 lifeos/
 ├─ src/          backend: HTTP, sessions, prompt assembly, tasks, review
 ├─ frontend/     browser app (Vite + React), built to static files
-├─ pi/           Pi SDK source (git submodule, used as source)
 ├─ .lifeos/      home-directory template: protocol, agents, projects, knowledge
 └─ test/         backend tests
 ```
