@@ -20,12 +20,12 @@ import {
 // ─────────────────────────────────────────────────────────────
 
 test("pickPrincipal：用户 cookie 优先于一切", () => {
-  const user = { id: "u1", username: "owner" };
+  const user = { id: "u1", username: "owner", isOwner: true };
   for (const requireLogin of [true, false]) {
     for (const loopback of [true, false]) {
       assert.deepEqual(
         pickPrincipal({ hasUser: true, hasGuest: true, loopback, requireLogin, user, guest: { userId: "g1", inviteId: "i1" } }),
-        { kind: "user", userId: "u1", username: "owner" },
+        { kind: "user", userId: "u1", username: "owner", isOwner: true },
         `requireLogin=${requireLogin} loopback=${loopback}`,
       );
     }

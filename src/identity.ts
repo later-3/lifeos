@@ -29,7 +29,8 @@ export const SESSION_COOKIE = "lifeos_session";
 export const GUEST_COOKIE = "lifeos_guest";
 
 export type Principal =
-  | { kind: "user"; userId: string; username: string }
+  /** `isOwner` = 这个登录用户是不是这个 Life OS 的主人（`users.kind === "owner"`）。 */
+  | { kind: "user"; userId: string; username: string; isOwner: boolean }
   | { kind: "guest"; userId: string; inviteId: string; username?: string }
   | { kind: "anonymous-local" }
   | { kind: "anonymous" };
@@ -53,11 +54,11 @@ export function pickPrincipal(facts: {
   hasGuest: boolean;
   loopback: boolean;
   requireLogin: boolean;
-  user?: { id: string; username: string };
+  user?: { id: string; username: string; isOwner: boolean };
   guest?: { userId: string; inviteId: string; username?: string };
 }): Principal {
   if (facts.hasUser && facts.user !== undefined) {
-    return { kind: "user", userId: facts.user.id, username: facts.user.username };
+    return { kind: "user", userId: facts.user.id, username: facts.user.username, isOwner: facts.user.isOwner };
   }
   if (facts.hasGuest && facts.guest !== undefined) {
     return {
@@ -257,7 +258,7 @@ export function resolvePrincipal(c: Context): Principal {
     hasGuest: guest !== undefined,
     loopback: isLoopbackRequest(c),
     requireLogin: authConfig().requireLogin,
-    ...(user !== undefined ? { user: { id: user.id, username: user.username } } : {}),
+    ...(user !== undefined ? { user: { id: user.id, username: user.username, isOwner: user.kind === "owner" } } : {}),
     ...(guest !== undefined ? { guest } : {}),
   });
 }

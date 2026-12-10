@@ -66,6 +66,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS users_username ON users(kind, username);
 CREATE TABLE IF NOT EXISTS user_sessions(
   id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL,
   created_at TEXT NOT NULL, last_seen_at TEXT, revoked_at TEXT, client_label TEXT);
+CREATE TABLE IF NOT EXISTS grants(
+  id TEXT PRIMARY KEY, resource_type TEXT NOT NULL, resource_id TEXT NOT NULL,
+  principal_type TEXT NOT NULL, principal_id TEXT NOT NULL,
+  role TEXT NOT NULL, expires_at TEXT, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS grants_principal ON grants(principal_type, principal_id);
+CREATE INDEX IF NOT EXISTS grants_resource ON grants(resource_type, resource_id);
 CREATE UNIQUE INDEX IF NOT EXISTS user_sessions_hash ON user_sessions(token_hash);
 CREATE INDEX IF NOT EXISTS user_sessions_user ON user_sessions(user_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS guest_tokens_hash ON guest_tokens(token_hash);
@@ -104,6 +110,11 @@ export function openGuestDb(home: string = resolveHome()): DatabaseSync {
   try {
     db.exec("PRAGMA foreign_keys = ON;");
     db.exec(SCHEMA);
+    // 加列式迁移（CREATE TABLE IF NOT EXISTS 不会给存量库加列）：
+    // - `guest_invites.role`：邀请码的角色（D2 起默认 viewer，主人可开 editor）；
+    // - `guest_sessions.owner_principal`：这条会话归谁（读侧以它为准，`user_id` 退化为索引列）。
+    ensureColumn(db, "guest_invites", "role", "TEXT DEFAULT 'viewer'");
+    ensureColumn(db, "guest_sessions", "owner_principal", "TEXT");
   } catch (error) {
     db.close();
     throw error;
@@ -151,6 +162,18 @@ export function tx<T>(db: DatabaseSync, run: () => T): T {
     }
     throw error;
   }
+}
+
+/**
+ * 幂等加列：只有列真的不存在时才 `ALTER TABLE`。
+ *
+ * 为什么不写在 SCHEMA 里：`CREATE TABLE IF NOT EXISTS` 对**已存在**的表什么都不做，
+ * 存量家目录（已经有 guest.db）永远拿不到新列 —— 那是"只加字段不迁移"的经典坑（backend 2.x）。
+ */
+function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string): void {
+  const columns = db.prepare(`PRAGMA table_info(${table})`).all().map((row) => String((row as { name?: unknown }).name ?? ""));
+  if (columns.includes(column)) return;
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 }
 
 /** 统一时间格式：ISO 8601 带毫秒（与全仓 `new Date().toISOString()` 一致，字符串比较即时间序）。 */

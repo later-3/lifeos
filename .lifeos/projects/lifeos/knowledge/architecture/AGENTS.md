@@ -11,6 +11,7 @@
 | `directory-structure.md` | 家目录结构 |
 | `guest-access.md` | **访客访问（场景一 M1）**：邀请码/访客用户/token/登录码/限流/审计的事实、HTTP 面、已知边界 |
 | `foundation.md` | 技术底座（含 §11 出站 HTTP 与代理：为什么必须装 undici dispatcher、`NODE_USE_ENV_PROXY` 为什么不够） |
+| `authorization.md` | **授权（D2）**：grants 表、`canSee` 与四份 policy、工具按角色（取代临时全开）、四个列表接口的过滤、会话归属 |
 | `identity.md` | **身份（D1）**：四种 principal、`/api` 白名单、`config/auth.json`、`users`/`user_sessions` 两张表、中间件位置、行为变化 |
 | `identifiers.md` | 实体 id 规则（url 类 ASCII / fs 类可读名；不再静默生成随机 id） |
 | `remote-access.md` | 跨设备访问 |

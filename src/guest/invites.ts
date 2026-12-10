@@ -8,6 +8,7 @@
 import { randomInt, randomUUID } from "node:crypto";
 import { guestError, type GuestError } from "./errors.ts";
 import { nowIso, num, openGuestDb, text } from "./db.ts";
+import type { Role } from "../grants.ts";
 import { parseScopes, type InviteScope } from "./scope.ts";
 
 /** 字符表：26 个大写字母去掉 `I L O U`（22）+ 数字 `2..9`（8）= 30 个。 */
@@ -32,6 +33,11 @@ export type Invite = {
   allowed: InviteScope[];
   /** 契约 §1：v1 写操作全关，固定 true。 */
   readOnly: true;
+  /**
+   * 这个码的**角色**（D2）：`viewer`（默认，只读）或 `editor`（可写）。
+   * 注册时落成一条 `grant(agent, user, role)`；工具集由角色算（`toolNamesForRole`），不再有"临时全开"。
+   */
+  role: Role;
   autoReply: boolean;
   requireApproval: boolean;
   expiresAt: string;
@@ -45,6 +51,10 @@ export type Invite = {
 export type InviteProblem = "revoked" | "expired" | "exhausted";
 
 const boolOf = (value: number | undefined): boolean => value === 1;
+
+/** 存量行没有 `role`（迁移前建的码）→ 按 `viewer` 对待（默认只读，最保守）。 */
+const roleOf = (value: string | undefined): Role =>
+  value === "editor" || value === "runner" || value === "owner" ? value : "viewer";
 
 /** SQLite 行 → Invite（**唯一映射**：事务内复查也用它，不另写一份）。 */
 export function inviteFromRow(row: Record<string, unknown>): Invite | undefined {
@@ -72,6 +82,7 @@ export function inviteFromRow(row: Record<string, unknown>): Invite | undefined 
     ...(note !== undefined && note !== "" ? { note } : {}),
     allowed,
     readOnly: true,
+    role: roleOf(text(row, "role")),
     autoReply: boolOf(num(row, "auto_reply")),
     requireApproval: boolOf(num(row, "require_approval")),
     expiresAt,
@@ -98,6 +109,8 @@ export type CreateInviteInput = {
   allowed: InviteScope[];
   autoReply?: boolean;
   requireApproval?: boolean;
+  /** 码的角色（D2）：`viewer`（默认）或 `editor`。 */
+  role?: Role;
 };
 
 const MAX_NOTE = 200;
@@ -122,6 +135,7 @@ export function createInvite(input: CreateInviteInput): Invite | GuestError {
       ...(note !== "" ? { note } : {}),
       allowed: input.allowed,
       readOnly: true,
+      role: input.role ?? "viewer",
       autoReply: input.autoReply === true,
       requireApproval: input.requireApproval === true,
       expiresAt,
@@ -132,12 +146,12 @@ export function createInvite(input: CreateInviteInput): Invite | GuestError {
     try {
       db.prepare(
         `INSERT INTO guest_invites(id, code, note, allowed_json, read_only, auto_reply, require_approval,
-           expires_at, max_uses, uses, rotated_at, revoked_at, created_at)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`,
+           expires_at, max_uses, uses, rotated_at, revoked_at, created_at, role)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
       ).run(
         invite.id, invite.code, invite.note ?? null, JSON.stringify(invite.allowed), 1,
         invite.autoReply ? 1 : 0, invite.requireApproval ? 1 : 0, invite.expiresAt,
-        invite.maxUses ?? null, invite.uses, invite.createdAt,
+        invite.maxUses ?? null, invite.uses, invite.createdAt, invite.role,
       );
       return invite;
     } catch (error) {
@@ -174,6 +188,7 @@ export type UpdateInviteInput = {
   allowed?: InviteScope[];
   autoReply?: boolean;
   requireApproval?: boolean;
+  role?: Role;
 };
 
 /** 改邀请码（只动给了的字段）。撤销/轮换有专用入口，不在这里。 */
@@ -200,13 +215,14 @@ export function updateInvite(id: string, patch: UpdateInviteInput): Invite | Gue
     next.allowed = patch.allowed;
   }
   if (patch.autoReply !== undefined) next.autoReply = patch.autoReply;
+  if (patch.role !== undefined) next.role = patch.role;
   if (patch.requireApproval !== undefined) next.requireApproval = patch.requireApproval;
   openGuestDb().prepare(
     `UPDATE guest_invites SET note = ?, allowed_json = ?, auto_reply = ?, require_approval = ?,
-       expires_at = ?, max_uses = ? WHERE id = ?`,
+       expires_at = ?, max_uses = ?, role = ? WHERE id = ?`,
   ).run(
     next.note ?? null, JSON.stringify(next.allowed), next.autoReply ? 1 : 0, next.requireApproval ? 1 : 0,
-    next.expiresAt, next.maxUses ?? null, next.id,
+    next.expiresAt, next.maxUses ?? null, next.role, next.id,
   );
   return next;
 }
@@ -251,6 +267,7 @@ export function unrevokeInvite(id: string): Invite | GuestError {
     ...(current.note !== undefined ? { note: current.note } : {}),
     allowed: current.allowed,
     readOnly: true,
+    role: current.role,
     autoReply: current.autoReply,
     requireApproval: current.requireApproval,
     expiresAt: current.expiresAt,
