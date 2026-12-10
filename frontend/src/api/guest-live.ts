@@ -30,6 +30,8 @@ export type GuestFrame = {
 export type GuestLiveStore = {
   /** 收一帧：`own` 是访客自己的 sessionId 集合；返回是否收下（不属于自己 → false）。 */
   apply: (event: GuestFrame, own: ReadonlySet<string>) => boolean;
+  /** 订阅**已被收下**的帧（B3 的对话区用它把流式/工具过程画出来）；返回取消订阅。 */
+  subscribe: (listener: (event: GuestFrame) => void) => () => void;
   /** 某条会话的最新正文（没有则空串）。B3 会换成正式的块状态机。 */
   textOf: (sessionId: string) => string;
   /** 某条会话最近一次收到帧的时间（毫秒；没有则 undefined）。 */
@@ -45,9 +47,15 @@ export function isOwnSessionFrame(event: GuestFrame, own: ReadonlySet<string>): 
 export function createGuestLiveStore(now: () => number = Date.now): GuestLiveStore {
   const texts = new Map<string, string>();
   const lastAt = new Map<string, number>();
+  const listeners = new Set<(event: GuestFrame) => void>();
   return {
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
     apply: (event, own) => {
       if (!isOwnSessionFrame(event, own)) return false;
+      for (const listener of listeners) listener(event);
       const sessionId = event.sessionId as string;
       lastAt.set(sessionId, now());
       if (typeof event.delta === "string" && event.delta !== "") {

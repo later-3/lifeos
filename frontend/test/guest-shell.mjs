@@ -11,6 +11,7 @@
  * 运行：`APP_URL=http://localhost:5176 node frontend/test/guest-shell.mjs`
  */
 import pw from "/Users/xulater/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright-core/index.js";
+import { EVENT_CHANNEL_STUB } from "./event-channel-stub.mjs";
 
 const { chromium } = pw;
 const APP_URL = process.env.APP_URL ?? "http://localhost:5173";
@@ -38,6 +39,15 @@ async function mockApi(page, calls) {
         { agentId: "lifeosagent", agentName: "Life Agent", projectId: "docs", projectName: "docs" },
       ],
     });
+    if (path === "/api/guest/sessions/gs_mine/messages" && route.request().method() === "GET") {
+      return json(route, { items: [
+        { id: "m1", role: "user", text: "历史问题", at: NOW },
+        { id: "m2", role: "assistant", text: "历史回复", at: NOW },
+      ] });
+    }
+    if (path === "/api/guest/sessions/gs_mine/messages" && route.request().method() === "POST") {
+      return route.fulfill({ status: 202, contentType: "application/json", body: JSON.stringify({ messageId: "u1", state: "pending" }) });
+    }
     if (path === "/api/guest/sessions") return json(route, {
       items: [
         {
@@ -162,6 +172,70 @@ async function mockApi(page, calls) {
   });
   check("T11 属于自己会话的帧被收下（正文写入 store）", filtered.mine === true && filtered.text === "你好", JSON.stringify(filtered));
   check("T12 不属于自己的帧被丢弃（不渲染、不报错）", filtered.foreign === false && filtered.foreignText === "", JSON.stringify(filtered));
+  await context.close();
+}
+
+/* 4 B3 对话区（UI 级）：同一套 MessageView + 事件帧上屏 */
+{
+  const context = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
+  await context.addInitScript(EVENT_CHANNEL_STUB);
+  const page = await context.newPage();
+  const calls = [];
+  await mockApi(page, calls);
+  await page.goto(`${APP_URL}/g/K7QM9XPW4TRZ`, { waitUntil: "networkidle" });
+  await page.waitForTimeout(800);
+
+  // 打开访客会话（左栏点它）
+  await page.getByText("访客的会话", { exact: false }).first().click();
+  await page.waitForSelector('[data-testid="guest-conversation"]', { timeout: 8000 }).catch(() => {});
+  check("T17 打开访客会话 → 主人同款对话区", (await page.locator('[data-testid="guest-conversation"]').count()) === 1);
+  await page.waitForTimeout(500);
+  const historyText = await page.locator('[data-testid="guest-messages"]').innerText().catch(() => "");
+  check("T18 历史消息经 MessageView 渲染（user + approved）", /历史问题/.test(historyText) && /历史回复/.test(historyText), historyText.replace(/\n/g, " | ").slice(0, 100));
+
+  // 注入自己的会话帧 → 增量与工具行上屏
+  await page.evaluate(() => {
+    window.__ssePush("message_start", { agentId: "lifeosagent", sessionId: "gs_mine", segment: "s1" });
+    window.__ssePush("delta", { agentId: "lifeosagent", sessionId: "gs_mine", segment: "s1", index: 0, text: "实时增量" });
+    window.__ssePush("tool_start", { agentId: "lifeosagent", sessionId: "gs_mine", id: "t1", name: "read", arguments: { path: "README.md" } });
+  });
+  await page.waitForTimeout(600);
+  const liveText = await page.locator('[data-testid="guest-messages"]').innerText().catch(() => "");
+  check("T19 自己的会话帧上屏（增量文本 + 工具行）", /实时增量/.test(liveText) && /read/.test(liveText), liveText.replace(/\n/g, " | ").slice(-120));
+
+  // 别人的会话帧 → 不进界面
+  await page.evaluate(() => {
+    window.__ssePush("delta", { agentId: "lifeosagent", sessionId: "gs_other", segment: "s9", index: 0, text: "别人的内容" });
+  });
+  await page.waitForTimeout(400);
+  const afterForeign = await page.locator('[data-testid="guest-messages"]').innerText().catch(() => "");
+  check("T20 别人的帧被丢弃（界面不变）", !/别人的内容/.test(afterForeign));
+
+  // 发送：乐观消息 + pending；再注入 approved 帧 → 提示撤掉、回复出现
+  await page.locator('[data-testid="guest-composer"]').fill("我要问一个问题");
+  await page.getByRole("button", { name: "发送" }).click();
+  await page.waitForTimeout(500);
+  const sentText = await page.locator('[data-testid="guest-messages"]').innerText();
+  check("T21 发送后自己的消息出现 + 「等待主人处理」", /我要问一个问题/.test(sentText) && (await page.locator('[data-testid="guest-pending"]').count()) === 1, sentText.replace(/\n/g, " | ").slice(-100));
+
+  await page.evaluate(() => {
+    window.__ssePush("message_start", { agentId: "lifeosagent", sessionId: "gs_mine", segment: "s2" });
+    window.__ssePush("delta", { agentId: "lifeosagent", sessionId: "gs_mine", segment: "s2", index: 0, text: "批准后的回复" });
+    window.__ssePush("message_end", { agentId: "lifeosagent", sessionId: "gs_mine", segment: "s2" });
+    window.__ssePush("turn", { agentId: "lifeosagent", sessionId: "gs_mine", state: "idle" });
+  });
+  await page.waitForTimeout(700);
+  const approvedText = await page.locator('[data-testid="guest-messages"]').innerText();
+  check("T22 approved 帧到达后 pending 撤掉、回复出现", /批准后的回复/.test(approvedText) && (await page.locator('[data-testid="guest-pending"]').count()) === 0, approvedText.replace(/\n/g, " | ").slice(-100));
+
+  // 访客看不到主人动作
+  const ownerActions = await page.evaluate(() => ({
+    settings: document.querySelectorAll('button[aria-label="设置"]').length,
+    agentActions: document.querySelectorAll('button[aria-label^="配置 "], button[aria-label="删除助手"]').length,
+    retry: document.querySelectorAll('button[aria-label*="重试"]').length,
+  }));
+  check("T23 访客对话区没有主人动作（设置/配置/删除/重试）",
+    ownerActions.settings === 0 && ownerActions.agentActions === 0 && ownerActions.retry === 0, JSON.stringify(ownerActions));
   await context.close();
 }
 

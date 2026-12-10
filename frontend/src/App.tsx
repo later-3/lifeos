@@ -44,9 +44,11 @@ import { cachedBadgePrefs } from "./api/ui-prefs-client";
 import { hasProcess, statsOf, type ProcessStats } from "./api/process-stats";
 import { guestCodeFromPath } from "./api/guest-path";
 import { resolvePrincipal, type Principal, type ResolvedPrincipal } from "./principal";
-import { guestAuth } from "./api/guest";
+import { guestAuth, guestErrorText, sessionTitleText } from "./api/guest";
 import { createGuestLiveStore, type GuestFrame } from "./api/guest-live";
-import { loadGuestWorkspace } from "./api/guest-workspace";
+import { loadGuestWorkspace, sessionRowOf } from "./api/guest-workspace";
+/** B3：对话区只在访客身份下用（首屏预算只剩 ~2 KB，按需加载；主人首屏不背它）。 */
+const GuestConversation = lazy(() => import("./views/guest-conversation").then((module) => ({ default: module.GuestConversation })));
 import { processOpenOf } from "./api/response-fold";
 import { SessionBar, type SessionBarTurn } from "./views/session-bar";
 import { MessageRail, type RailTickView } from "./views/message-rail";
@@ -496,6 +498,28 @@ function userBlocks(text: string, images: readonly PendingImage[]): Block[] {
  * 主人应用（原 `App`）。改名只为让入口分流有一个明确的另一端：
  * `App` → `/g/<code>` 走访客页，否则走这里（场景一 M1）。
  */
+/** B3：guest 新建出来的会话行（owner 行形状），用于把左栏列表补上一条。 */
+function guestCreatedRowOf(created: { sessionId: string; title?: { raw: string; display: string } }, agentId: string, project: Project, nowIso: string) {
+  return sessionRowOf({
+    sessionId: created.sessionId,
+    ...(created.title !== undefined ? { title: created.title } : {}),
+    agentId,
+    project: { id: project.id, name: project.name },
+    time: { createdAt: nowIso, lastActivityAt: nowIso, fileModifiedAt: nowIso },
+    // owner 行形状要求 guest 归属；刚建的会话属于当前访客自己（`principal` 里有 user，这里只用于映射占位）。
+    guest: { userId: "", inviteId: "" },
+  });
+}
+
+/** B3：当前访客会话的标题（左栏行 → title.display）；找不到给「对话」。 */
+function guestTitleOf(groups: Group[], sessionId: string): string {
+  for (const group of groups) {
+    const row = group.sessions.find((item) => item.sessionId === sessionId);
+    if (row !== undefined) return sessionTitleText(row.title, "对话");
+  }
+  return "对话";
+}
+
 function OwnerApp({ principal }: { principal: Principal }) {
   /**
    * B1（单壳）：访客渲染的是**同一个 App**，只是入口与数据来源不同。
@@ -4317,6 +4341,19 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    */
   function newSessionIn(project: Project) {
     if (agent === undefined) return;
+    if (!isOwner) {
+      // B3：访客的"新建会话"走 guest 端点，建完直接打开（不落草稿态）。
+      void guestAuth.createSession({ agentId: agent.id, projectId: project.id }).then((created) => {
+        const currentGroup = (guestGroupsRef.current[agent.id] ?? []).find((group) => group.project.id === project.id);
+        if (currentGroup !== undefined) {
+          currentGroup.sessions = [guestCreatedRowOf(created, agent.id, project, new Date().toISOString()), ...currentGroup.sessions];
+          setGroups((groups) => groups.map((group) => (group.project.id === project.id ? { ...group, sessions: currentGroup.sessions } : group)));
+        }
+        setSelectedProjectId(project.id);
+        void openSession(agent, created.sessionId);
+      }, (cause: unknown) => toast(guestErrorText(cause), "error"));
+      return;
+    }
     // 已经在这个项目的草稿里：幂等（本组按钮已禁用，这里是兜底，不重复 reset）
     if (selectedProjectId === project.id && sessionId === undefined) return;
     if (selectedProjectId !== project.id) {
@@ -6102,6 +6139,33 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
 
       {/* 主区 · 聊天（历史作为右侧并列列，不覆盖） */}
       <div className="flex h-full min-w-0 flex-1 flex-col bg-surface">
+        {/* B3：访客用同一个对话区组件（MessageView + 同一套流式状态机），不是第二套界面。 */}
+        {principal.kind === "guest" && sessionId !== undefined && (
+          <LazyPanel loading={<div className="flex h-full items-center justify-center"><Spinner size={16} /></div>}>
+            <GuestConversation
+              principal={principal}
+              sessionId={sessionId}
+              live={guestLive}
+              title={guestTitleOf(groups, sessionId)} />
+          </LazyPanel>
+        )}
+        {principal.kind === "guest" && sessionId === undefined && (
+          <>
+            <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-4">
+              <span data-testid="guest-identity" className="flex min-w-0 items-center gap-1 truncate text-micro text-ink-700">
+                <AppIcon name="message-circle" size={14} className="shrink-0 text-ink-500" />
+                {principal.user.username}
+              </span>
+              <Button size="sm" className="ml-auto" data-testid="guest-logout" onClick={() => {
+                void guestAuth.logout().finally(() => { window.location.href = `/g/${principal.inviteCode}`; });
+              }}>登出</Button>
+            </header>
+            <div className="flex flex-1 items-center justify-center bg-sunken text-meta text-ink-500" data-testid="guest-no-session">
+              从左侧选一条对话，或者点项目旁的「＋」新建一条。
+            </div>
+          </>
+        )}
+        {principal.kind === "owner" && (<>
         {/*
           `relative` 是手机动作层的**定位父级**（P7-S5 修正）：动作层展开时以头部为基准
           `left-11 right-11`，避开左侧返回/菜单按钮与右侧 ⋯ 本身。
@@ -6123,18 +6187,6 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
             </p>
           </div>
           <span className="ml-auto" />
-          {/* B1：访客的身份在顶栏可见（同一套壳；设置入口已在 rail 里隐藏）。 */}
-          {principal.kind === "guest" && (
-            <>
-              <span data-testid="guest-identity" className="flex shrink-0 items-center gap-1 text-micro text-ink-700">
-                <AppIcon name="message-circle" size={14} className="text-ink-500" />
-                {principal.user.username}
-              </span>
-              <Button size="sm" data-testid="guest-logout" onClick={() => {
-                void guestAuth.logout().finally(() => { window.location.href = `/g/${principal.inviteCode}`; });
-              }}>登出</Button>
-            </>
-          )}
           {/*
             通知中心（E2）：铃铛 + 未读角标。**桌面与手机都放**——
             手机上它比"完整历史"更常被需要（后台会话的结果只能从这里回查）。
@@ -6868,6 +6920,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
             />
           </div>
         </footer>
+        </>)}
       </div>
 
       {/* 完整历史 · 右侧并列列 */}
