@@ -78,4 +78,6 @@
 
 | 66 | ~~真后端 M1 没有 `GET /api/guest/sessions`（404 `text/plain`），访客首页 `Promise.all` 整体失败 → 错误条 + 范围列表空~~ **已按拍板降级**（2026-12-09）：`loadScopes()` 改 `allSettled`——`scopes` 失败仍报错，`sessions` 失败只显示空态；M2a 接上该端点后自然消失 | ~~访客首页对未实现端点更稳~~ | 完成（commit 555f76d）；`/scopes` 的 `label`（`agentName · projectName`）拼接留给 M2c guest shell |
 
+| 69 | `node scripts/reference-check.mjs` 在 Task 0014 之后仍有 **6 条预存红**（不是本次引入）：C4 磁盘上有 5 个未登记副本（`dify` `ds-bot` `folo` `karakeep` `openbot`）+ C3 `baseline.md` 里 `dify@2ab88fd` 引用了未登记的参考。本次只清掉了自己引入的 2 条（`oh-my-pi` / `orca`） | **参考体系预存红清零** | 逐项二选一：要用的补 `index.md` 登记 + `baseline.md` 场景行（如 dify、openbot），不用的 `rm -rf ~/.lifeos/reference/<name>`；dify 的引用要么按当前副本 commit 登记、要么改写成已登记版本。做完应只剩 C5 过期提示 |
+
 - [ ] 可选：用 Tauri/Electron 薄壳包住 Life OS 现有 Web 地址做桌面应用（零架构改动，用户想要桌面图标时再做）
