@@ -80,30 +80,73 @@ export function GuestOwnerGroup({ onOpen }: {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [busyReply, setBusyReply] = useState<string>();
 
-  const load = useCallback(async () => {
-    setError(undefined);
+  /**
+   * 拉数据。`silent` = 后台重拉（focus/可见/轮询）：
+   * - **不闪骨架**（`rows` 仍是上一次的值，渲染分支不变）；
+   * - **失败不清内容**（上一次的数据留着，不把主人的列表换成空/错误条——那正是"以为没人来"的误判源）。
+   */
+  const load = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = options?.silent === true;
+    if (!silent) setError(undefined);
     try {
       const items = await guestOwner.sessions();
       setRows(items);
+      if (silent) setError(undefined);
     } catch (cause) {
+      if (silent) return;
       setRows([]);
       setError(guestErrorText(cause));
     }
   }, []);
 
-  const loadReplies = useCallback(async () => {
-    setReplyError(undefined);
+  const loadReplies = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = options?.silent === true;
+    if (!silent) setReplyError(undefined);
     try {
       const items = await guestOwner.replies({ state: "pending" });
       // 最新的在上（服务端顺序不保证；列表语义是"刚来的先看"）。
       setReplies([...items].sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+      if (silent) setReplyError(undefined);
     } catch (cause) {
+      if (silent) return;
       setReplies([]);
       setReplyError(guestErrorText(cause));
     }
   }, []);
 
   useEffect(() => { void load(); void loadReplies(); }, [load, loadReplies]);
+
+  /**
+   * 访客在另一台设备上新建会话/发消息时，主界面**没有任何事件**（后端不广播）。
+   * 这条链路以前只在挂载时拉一次 → 主人开着页面就一直看不到，以为"访客没来"（2026-12-09 演示卡住）。
+   * 现在三个触发点，全部只在**页面可见**时重拉：
+   *  - 切回本页（`visibilitychange`）/ 窗口获得焦点（`focus`）；
+   *  - 组展开时每 10 秒一次；收起就停（不空转）。
+   */
+  useEffect(() => {
+    const refresh = () => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      void load({ silent: true });
+      void loadReplies({ silent: true });
+    };
+    const onVisibility = () => { refresh(); };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", refresh);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [load, loadReplies]);
+
+  useEffect(() => {
+    if (!open) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      void load({ silent: true });
+      void loadReplies({ silent: true });
+    }, 10_000);
+    return () => clearInterval(timer);
+  }, [open, load, loadReplies]);
 
   const decide = useCallback(async (reply: GuestReply, action: "approve" | "reject", text?: string) => {
     setBusyReply(reply.id);

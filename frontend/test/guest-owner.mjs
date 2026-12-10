@@ -47,6 +47,8 @@ const browser = await chromium.launch({ headless: true });
 async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
   const json = (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
   let failedOnce = false;
+  /** 重拉计数（T11/T12/T13 的打桩断言用）。 */
+  const state = { sessionsLoads: 0, repliesLoads: 0 };
   const AGENT = { schemaVersion: 1, id: "lifeosagent", name: "Life OS Agent", defaultProjectId: "workspace" };
   const PROJECT = { id: "workspace", name: "workspace", isDefault: true };
   const row = {
@@ -71,17 +73,24 @@ async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
       });
     }
     if (path === "/api/guest/sessions") {
+      state.sessionsLoads += 1;
       if (ownerFail && !failedOnce) { failedOnce = true; return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: { code: "internal", message: "读不到访客会话" } }) }); }
       return json(route, { items: empty ? [] : ROWS });
     }
+    // 待批准子块（T3）也会拉；这里没有回复数据，只计数（T11 要断言它跟着重拉）。
+    if (path === "/api/guest/replies" && route.request().method() === "GET") {
+      state.repliesLoads += 1;
+      return json(route, { items: [] });
+    }
     return json(route, { items: [] });
   });
+  return state;
 }
 
 {
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
   const page = await context.newPage();
-  await bootstrap(page);
+  const state = await bootstrap(page);
   await page.goto(APP_URL, { waitUntil: "networkidle" });
   await page.waitForSelector('[data-testid="guest-owner-group"]', { timeout: 8000 }).catch(() => {});
   check("T1 左栏出现「访客」组", (await page.locator('[data-testid="guest-owner-group"]').count()) === 1);
@@ -109,6 +118,34 @@ async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
   await page.waitForTimeout(1200);
   const openedText = await page.locator("body").innerText();
   check("T7 点会话打开现有 session 视图（读到消息）", /访客的问题请回答/.test(openedText), openedText.replace(/\n/g, " | ").slice(0, 120));
+
+  /*
+   * T11/T12（2026-12-09 演示卡住）：访客在另一台设备上新建会话/发消息时后端不广播，
+   * 主界面必须在 focus / 可见时**静默重拉**；页面不可见时不拉（不空转）。
+   */
+  await page.goto(APP_URL, { waitUntil: "networkidle" });
+  await page.waitForSelector('[data-testid="guest-owner-user"]', { timeout: 8000 }).catch(() => {});
+  await page.waitForTimeout(400);
+  const before = { sessions: state.sessionsLoads, replies: state.repliesLoads };
+  await page.evaluate(() => { window.dispatchEvent(new Event("focus")); });
+  await page.waitForTimeout(600);
+  const afterFocus = { sessions: state.sessionsLoads, replies: state.repliesLoads };
+  check("T11 window.focus → 静默重拉访客列表与待批准",
+    afterFocus.sessions > before.sessions && afterFocus.replies > before.replies,
+    `${JSON.stringify(before)} → ${JSON.stringify(afterFocus)}`);
+  const stillShown = await page.locator('[data-testid="guest-owner-user"]').count();
+  check("T12 重拉是静默的（列表不清空、不闪骨架）", stillShown === 2, `${stillShown} 人`);
+
+  // 页面不可见 → visibilitychange 不触发重拉
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.waitForTimeout(400);
+  const afterHidden = { sessions: state.sessionsLoads, replies: state.repliesLoads };
+  check("T13 页面不可见时不重拉", afterHidden.sessions === afterFocus.sessions && afterHidden.replies === afterFocus.replies,
+    `${JSON.stringify(afterFocus)} → ${JSON.stringify(afterHidden)}`);
+
   await context.close();
 }
 
