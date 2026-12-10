@@ -34,14 +34,13 @@
  */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { homedir } from "node:os";
 import { EVENT_CHANNEL_STUB } from "./event-channel-stub.mjs";
 
 const APP_URL = process.env.APP_URL ?? "http://localhost:5173";
 const CANDIDATES = [
   process.env.PLAYWRIGHT_CORE,
   join(process.cwd(), "frontend/node_modules/playwright-core/index.js"),
-  join(homedir(), ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright-core/index.js"),
+  join(process.cwd(), "node_modules/playwright-core/index.js"),
 ].filter(Boolean);
 let playwright;
 for (const candidate of CANDIDATES) {

@@ -85,4 +85,28 @@ node --experimental-strip-types scripts/e2e/guest-m2.mjs --keep
 - 5 组检查：建会话/列表/隔离（A 1、B 0、B 直读 404、匿名 401）；`autoReply=true` → approved；
   `autoReply=false` → pending 不下发；failed 行可见、原始错误不外泄；主人列表/过滤/普通 session 可打开。
 - 报告：`tmp/e2e-guest-m2-<时间戳>/report.md` + `evidence/requests.jsonl`；`--keep` 保留临时 HOME（失败总是保留）。
-- UI 未覆盖：本仓无 Playwright/浏览器依赖；M2c 的 mock 测试覆盖 UI 行为，真 UI 不冒充。
+- **UI 已覆盖**：`scripts/e2e/guest-ui.mjs` 用真浏览器跑访客 UI 全流程（P1 **7/7**、8.5s，
+  含刷新后无 pageerror、主人「访客 (n)」→ 用户 → 会话 → 打开、4 张截图），
+  `--break <selector-key>` 证明断言会红。`playwright-core` 是**仓库依赖**（`package.json` devDependencies，
+  2026-12-09 起；不再回退 Codex 缓存副本）。
+
+### 看页面（agent-browser）与 7 个已知坑
+
+「写脚本验已知断言」用 `guest-ui.mjs`；「先看看页面长什么样」走端口守卫：
+
+```bash
+# <dev-port> = 本实例的端口（不是 43120 / 5173）
+pnpm browser --port <dev-port> open http://127.0.0.1:PORT/
+pnpm browser --port <dev-port> snapshot -i      # 拿到 @e1 这类 ref
+```
+
+坑（都实测过，出处 `23-browser-decision.md` §7 / `knowledge/architecture/browser-capability.md`）：
+
+1. `--cdp` 模式下所有 session **共享 cookie** → 并行必须让它自己起浏览器；
+2. `--cdp` **拒绝** `--allowed-domains` → 安全策略只在自起浏览器上生效；
+3. `--action-policy` 的 `{"deny":[…]}` 形态**被接受但静默不生效**，必须 `{"default":"deny","allow":[…]}`（守卫已内置）；
+4. `--allowed-domains` 挡域名不挡端口（`127.0.0.1:43120` 能过）→ **端口守卫必须在入口**；
+5. 主人与访客共用同一个 `--cdp` 浏览器时要先清 cookie，否则 owner 带着访客 cookie 崩；
+6. stale ref：导航/DOM 变化后必须重新 `snapshot`（P4 里重试过 3 次）；
+7. 安装带 ~19MB 原生二进制（按平台 optionalDependencies），`--omit=optional` 会缺二进制；
+   我们**不跑** `agent-browser install`，用 `AGENT_BROWSER_EXECUTABLE_PATH` 指向已有 Chromium。

@@ -39,7 +39,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { homedir } from "node:os";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..");
@@ -59,10 +58,11 @@ const REPORT = (() => {
   return index >= 0 ? process.argv[index + 1] : join(SHOTS, "report.html");
 })();
 
+// 仓库依赖优先（2026-12-09 起 playwright-core 在 devDependencies）；不再回退 Codex 缓存副本。
 const CANDIDATES = [
   process.env.PLAYWRIGHT_CORE,
   join(ROOT, "frontend/node_modules/playwright-core/index.js"),
-  join(homedir(), ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright-core/index.js"),
+  join(ROOT, "node_modules/playwright-core/index.js"),
 ].filter(Boolean);
 
 let playwright;

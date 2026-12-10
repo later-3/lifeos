@@ -254,6 +254,23 @@ The format is the same as Pi's (`node_modules/@earendil-works/pi-coding-agent/do
 | `pnpm home:check` | Validate the home directory structure (read-only) |
 | `pnpm verify` | The full gate: typecheck, lint, backend tests, UI contracts, mobile, drafts, PWA |
 
+### Looking at the page
+
+`playwright-core` is a **repo dependency** (the UI and visual test suites use it — no fallback to any local cache),
+and `agent-browser` is the CLI an agent drives when it wants to *see* a page instead of scripting it.
+Always go through the port guard — it only allows `http://127.0.0.1:<--port>` and adds the safe flag set
+(`--allowed-domains`, `--action-policy` in the `{"default":"deny"}` form, `--content-boundaries`, `--max-output`):
+
+```bash
+# <dev-port> = the port your dev instance was given (never 43120 / 5173)
+pnpm browser --port <dev-port> open http://127.0.0.1:PORT/
+pnpm browser --port <dev-port> snapshot -i      # yields refs like @e1 for the next step
+```
+
+Point `AGENT_BROWSER_EXECUTABLE_PATH` at an existing Chromium — there is no `agent-browser install` step,
+and the guard refuses the user's own instance (43120) and the Vite default (5173).
+Details and the seven known pitfalls: `.lifeos/projects/lifeos/knowledge/architecture/browser-capability.md`.
+
 Rules for contributing code live in [`AGENTS.md`](./AGENTS.md), which also maps each kind of change to the documents to read first.
 
 ## Docs

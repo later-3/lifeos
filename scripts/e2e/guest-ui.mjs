@@ -22,7 +22,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -98,10 +98,12 @@ function sel(key) {
 // Playwright（载入/启动抄 ui-contract）
 // ---------------------------------------------------------------------------
 
+// playwright-core 是仓库依赖（2026-12-09 起，见 knowledge/architecture/browser-capability.md）；
+// 不再回退 Codex 缓存副本 —— 那个路径只在装了 Codex 的机器上存在。
 const PLAYWRIGHT_CANDIDATES = [
   process.env.PLAYWRIGHT_CORE,
   join(HERE, "../../frontend/node_modules/playwright-core/index.js"),
-  join(homedir(), ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright-core/index.js"),
+  join(HERE, "../../node_modules/playwright-core/index.js"),
 ].filter(Boolean);
 
 async function loadPlaywright() {

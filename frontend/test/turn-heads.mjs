@@ -22,7 +22,6 @@
  * 用法：APP_URL=http://localhost:5181 node frontend/test/turn-heads.mjs
  */
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { EVENT_CHANNEL_STUB } from "./event-channel-stub.mjs";
@@ -34,7 +33,6 @@ const CANDIDATES = [
   process.env.PLAYWRIGHT_CORE,
   join(HERE, "../node_modules/playwright-core/index.js"),
   join(HERE, "../../node_modules/playwright-core/index.js"),
-  join(homedir(), ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright-core/index.js"),
 ].filter(Boolean);
 let pw;
 for (const candidate of CANDIDATES) {

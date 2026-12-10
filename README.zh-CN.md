@@ -255,6 +255,23 @@ pnpm build && pnpm start                   # http://127.0.0.1:43120
 | `pnpm home:check` | 校验家目录结构（只读） |
 | `pnpm verify` | 全套门禁：类型、lint、后端测试、界面契约、手机、草稿、PWA |
 
+### 看一眼页面
+
+`playwright-core` 是**仓库依赖**（界面/视觉两套测试用它，不再回退任何本地缓存）；
+`agent-browser` 是 Agent「看页面」而不是「写脚本」时用的 CLI。
+一律走端口守卫——它只放行 `http://127.0.0.1:<--port>`，并自动带上安全参数
+（`--allowed-domains`、`--action-policy` 的 `{"default":"deny"}` 形态、`--content-boundaries`、`--max-output`）：
+
+```bash
+# <开发端口> = 你的开发实例分到的端口（不用 43120 / 5173）
+pnpm browser --port <开发端口> open http://127.0.0.1:PORT/
+pnpm browser --port <开发端口> snapshot -i      # 拿到 @e1 这类 ref，下一步直接用
+```
+
+`AGENT_BROWSER_EXECUTABLE_PATH` 指向已有的 Chromium——**不跑 `agent-browser install`**；
+守卫会拒绝用户实例（43120）与 Vite 默认端口（5173）。细节与 7 个已知坑：
+`.lifeos/projects/lifeos/knowledge/architecture/browser-capability.md`。
+
 改代码要遵守的规则在 [`AGENTS.md`](./AGENTS.md)，那里也按「改什么」列出了先读哪些文档。
 
 ## 文档
