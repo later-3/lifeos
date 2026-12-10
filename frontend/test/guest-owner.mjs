@@ -200,6 +200,26 @@ async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
   await context.close();
 }
 
+/* 5 访客链接：纯函数（回环 → LAN / 非回环原样 / 无 LAN 保留回环） */
+{
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+  const page = await context.newPage();
+  await bootstrap(page);
+  await page.goto(APP_URL, { waitUntil: "networkidle" });
+  const links = await page.evaluate(async () => {
+    const mod = await import("/src/api/guest.ts");
+    return {
+      loopbackLan: mod.guestLinkOf({ code: "ABCD2345", origin: "http://127.0.0.1:43135", lanList: ["172.20.10.10"] }),
+      external: mod.guestLinkOf({ code: "ABCD2345", origin: "http://10.0.0.5:43135", lanList: ["172.20.10.10"] }),
+      loopbackEmpty: mod.guestLinkOf({ code: "ABCD2345", origin: "http://localhost:43135", lanList: [] }),
+    };
+  });
+  check("T14 回环 + 有 LAN → 用 LAN 地址（带端口）", links.loopbackLan === "http://172.20.10.10:43135/g/ABCD2345", links.loopbackLan);
+  check("T15 非回环 → 原样用当前 origin", links.external === "http://10.0.0.5:43135/g/ABCD2345", links.external);
+  check("T16 回环 + 空 LAN 列表 → 保留回环（不编假地址）", links.loopbackEmpty === "http://localhost:43135/g/ABCD2345", links.loopbackEmpty);
+  await context.close();
+}
+
 await browser.close();
 const failed = results.filter((entry) => !entry.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);

@@ -120,6 +120,12 @@ pending 期间每 3 秒静默拉一次 `messages`；出现 approved 的 assistan
 - **失败行**：assistant 行带 `state:"failed"`、`text:"处理失败，请稍后再试"`；界面显示失败提示（danger 语义色），
   并**撤掉「等待主人处理」、停止轮询**（失败不是"还在等"）。mock 的演示触发：发送文本里带「失败」二字。
 
+### 链接要能给别人打开（LAN 地址）
+
+`inviteLink()` 在 origin 是**本机回环**（`127.0.0.1`/`localhost`/`::1`）且 `GET /api/lan` 有地址时，
+改用 `http://<LAN 地址>:<端口>/g/<码>`；否则用当前 origin。复制成功后的 toast 会显示**实际复制到的地址**
+（拿不到 LAN 时提示"请用本机 IP 手动替换 127.0.0.1"）。纯函数 `guestLinkOf({code, origin, lanList})` 便于测试。
+
 ### 明确不做
 
 主人侧访客组/审批 UI、审批/改稿/拒绝（M3）、真 API 联调（M2e/M2d）、e2e；
