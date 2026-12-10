@@ -221,6 +221,13 @@ M1 的注册/登录/设置不动。
 - 失败兜底：401 → 入口页照旧；403/网络/坏 JSON → 顶部「权限信息读取失败」提示但不崩；**404（路由未上线）→ 保持启动默认值**（主人 true、访客 false），不弹错。
 - 2026-12-10 实测：D2 分支与演示实例都**没有** `/api/me`（curl 43135 → SPA HTML），因此当前实际走"默认值"路径；接口落地后无需改 UI。
 
+## P2b：文件树 / 统计 / 思考同构（2026-12-10）
+
+- **文件树**：访客用主人同一个按需加载的 `FileTree`/`FilePanel`（`lazy` 已在 App 里）；访客对话区头部与无会话屏各有「文件」按钮（`guest-files-toggle`）。数据走同一 `/api/fs/*`（**D2 明确"不做文件树"**，按 grant 过滤留后端后续）；`canWrite=false` 时选目录/添加根**禁用**（不是隐藏整棵树）。
+- **响应统计**：流式行 `process.stats` 已供 `ResponseBar`（摘要非空，如「1 段思考」）。
+- **思考块**：`thinking` 帧进同一套 `applyStreamEvent` → 过程区渲染（与主人同一组件）。
+- `/api/me` 噪音：响应非 JSON（SPA 回退 200 + text/html）→ 按"路由未上线"用默认值，**不弹横幅**；只有 403/网络错误才提示。
+
 ## 验收
 
 - 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）、`frontend/test/guest-approval.mjs`（12 条：待批准/批准带改稿/批准原文/拒绝/空态/失败）、

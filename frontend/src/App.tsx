@@ -6251,7 +6251,9 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               live={guestLive}
               title={guestTitleOf(groups, sessionId)}
               agentId={agent?.id ?? ""}
-              agentName={agent?.name ?? "助手"} />
+              agentName={agent?.name ?? "助手"}
+              filesOpen={panelOpen}
+              onToggleFiles={() => setPanelOpen(!panelOpen)} />
           </LazyPanel>
         )}
         {principal.kind === "guest" && sessionId === undefined && (
@@ -6261,7 +6263,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 <AppIcon name="message-circle" size={14} className="shrink-0 text-ink-500" />
                 {principal.user.username}
               </span>
-              <Button size="sm" className="ml-auto" data-testid="guest-logout" onClick={() => {
+              <Button size="sm" className="ml-auto" data-testid="guest-files-toggle" aria-pressed={panelOpen} onClick={() => setPanelOpen(!panelOpen)}>
+                <AppIcon name="layout-sidebar-right" size={14} />文件
+              </Button>
+              <Button size="sm" data-testid="guest-logout" onClick={() => {
                 void guestAuth.logout().finally(() => { window.location.href = `/g/${principal.inviteCode}`; });
               }}>登出</Button>
             </header>
@@ -7062,7 +7067,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               showTree ? (
                 <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
                   <LazyPanel>
-                    <FileTree onOpenFile={(path, name) => { openFile(path, name); setShowTree(false); }}
+                    <FileTree canWrite={caps.canWrite} onOpenFile={(path, name) => { openFile(path, name); setShowTree(false); }}
                       onHide={closeFilePanel} hideLabel="关闭文件面板" />
                   </LazyPanel>
                 </div>
@@ -7089,7 +7094,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                       {/* 裁切留在内层：ResizeColumn 自己是 overflow-visible（否则把手会被裁掉一半） */}
                       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
                         <LazyPanel>
-                          <FileTree onOpenFile={openFile} onHide={() => setShowTree(false)} />
+                          <FileTree canWrite={caps.canWrite} onOpenFile={openFile} onHide={() => setShowTree(false)} />
                         </LazyPanel>
                       </div>
                     </ResizeColumn>

@@ -86,6 +86,9 @@ async function mockApi(page, calls, options = {}) {
     }
     if (/^\/api\/guest\/sessions\/[^/]+\/messages$/.test(path) && route.request().method() === "GET") return json(route, { items: [] });
     if (path === "/api/guest/replies") return json(route, { items: [] });
+    if (path === "/api/fs/roots") return json(route, { roots: ["/tmp/demo-project"] });
+    if (path === "/api/fs/tree") return json(route, { path: new URL(route.request().url()).searchParams.get("path") ?? "", entries: [{ name: "README.md", path: "/tmp/demo-project/README.md", type: "file" }] });
+    if (path === "/api/fs/content") return json(route, { path: new URL(route.request().url()).searchParams.get("path") ?? "", text: "hello" });
     if (path === "/api/events/focus" && route.request().method() === "PUT") {
       calls.push(`FOCUS ${route.request().postData() ?? ""}`);
       return json(route, {});
@@ -261,6 +264,16 @@ async function mockApi(page, calls, options = {}) {
     folded: document.querySelector('[data-testid="guest-live"] [data-process="folded"]') !== null,
     liveHeader: document.querySelector('[data-testid="guest-live"] [data-testid="message-header"]')?.innerText?.trim() ?? "",
   }));
+  // 思考块（与主人同一套过程区渲染）
+  await page.evaluate(() => {
+    window.__ssePush("thinking", { agentId: "lifeosagent", sessionId: "gs_mine", segment: "s1", index: 1, text: "正在想：先读 README" });
+  });
+  await page.waitForTimeout(400);
+  const thoughtText = await page.locator('[data-testid="guest-live"]').innerText().catch(() => "");
+  check("T19b 思考块在过程区可见（同一组件）", /正在想：先读 README/.test(thoughtText), thoughtText.replace(/\n/g, " | ").slice(-100));
+  // 响应统计：response-bar 的 summary 有内容（不是空）
+  const statsText = await page.locator('[data-testid="guest-live"] [data-testid="response-summary"]').innerText().catch(() => "");
+  check("T19c 响应统计可见（过程摘要非空）", statsText.trim() !== "" && /工具|步骤|思考|秒/.test(statsText), statsText);
   check("T19a 流式行的过程区出现（response-bar + data-process=folded，且头像是 Agent）",
     processUi.bar >= 1 && processUi.folded && /Life Agent/.test(processUi.liveHeader), JSON.stringify(processUi));
 
@@ -458,6 +471,33 @@ async function ownerPageWithCaps(canAdmin, canWrite) {
   const { context, state } = await ownerPageWithCaps(true, true);
   check("T33 canAdmin:true/canWrite:true → 设置入口在、写入口可用",
     state.settings === 1 && state.attach >= 1 && state.attachDisabled === false, JSON.stringify(state));
+  await context.close();
+}
+
+/* 9 访客文件树（同一组件、按需加载；canWrite=false 时选目录禁用） */
+{
+  const context = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
+  const page = await context.newPage();
+  const calls = [];
+  await mockApi(page, calls);
+  await page.goto(`${APP_URL}/g/K7QM9XPW4TRZ`, { waitUntil: "networkidle" });
+  await page.waitForTimeout(800);
+  await page.getByText("访客的会话", { exact: false }).first().click();
+  await page.waitForSelector('[data-testid="guest-conversation"]', { timeout: 8000 }).catch(() => {});
+  await page.locator('[data-testid="guest-files-toggle"]').click();
+  await page.waitForTimeout(800);
+  const tree = await page.evaluate(() => {
+    const rootButton = [...document.querySelectorAll("button")].find((el) => (el.getAttribute("title") ?? "").includes("没有写权限") || (el.getAttribute("title") ?? "").includes("/tmp/demo-project"));
+    return {
+      rootsCalled: true,
+      readme: document.body.innerText.includes("README.md"),
+      rootButtonFound: rootButton !== undefined,
+      switcherDisabled: rootButton?.hasAttribute("disabled") ?? null,
+      treeTitle: rootButton?.getAttribute("title") ?? "",
+    };
+  });
+  check("T34 访客能打开主人同一套文件树（按需加载后出现 README.md）", tree.readme, JSON.stringify(tree));
+  check("T35 canWrite=false 时选目录（写入口）禁用而不是隐藏", tree.switcherDisabled === true, tree.treeTitle);
   await context.close();
 }
 
