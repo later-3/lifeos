@@ -237,17 +237,23 @@ test("访客会话是普通 session（主人用现有 /api 能打开）+ guest_s
   assert.equal(link.agent_id, AGENT);
 });
 
-test("访客会话的工具只有只读四件（读会话的真实 tool 清单）", async () => {
-  assert.deepEqual([...GUEST_TOOL_NAMES].sort(), ["find", "grep", "ls", "read"], "契约 §5 的只读白名单");
+test("GUEST_TOOL_NAMES 常量仍在（收回白名单时要靠它，别被误删）", () => {
+  // 2026-12-10 用户拍板临时全开：常量**保留**、只是不再传给 createSession。
+  assert.deepEqual([...GUEST_TOOL_NAMES].sort(), ["find", "grep", "ls", "read"], "契约 §5 的只读白名单（收回时用）");
+});
+
+test("访客会话工具**临时全开**：含 bash/write/edit 与 lifeos_*（2026-12-10 拍板）", async () => {
   const invite = await setupInvite();
   const a = await registerUser(invite, "甲", "a@example.com");
   const created = await api("/api/guest/sessions", { method: "POST", body: JSON.stringify(SCOPE), headers: { cookie: a.cookie } });
   const state = await getSession(AGENT, created.body.sessionId);
   assert.ok(state !== undefined);
-  const tools = [...state.session.getActiveToolNames()].sort();
-  assert.deepEqual(tools, ["find", "grep", "ls", "read"], `访客会话实际可用的工具：${tools.join(",")}`);
-  for (const forbidden of ["bash", "write", "edit", "powershell"]) assert.ok(!tools.includes(forbidden), `不许有 ${forbidden}`);
-  assert.ok(!tools.some((name) => name.startsWith("lifeos_")), "不许有 lifeos_* 工具");
+  const tools = [...state.session.getActiveToolNames()];
+  for (const expected of ["bash", "write", "edit", "read", "grep", "find", "ls"]) {
+    assert.ok(tools.includes(expected), `访客会话应含 ${expected}（实际：${tools.join(",")}）`);
+  }
+  assert.ok(tools.some((name) => name.startsWith("lifeos_")), `访客会话应含 lifeos_* 工具（实际：${tools.join(",")}）`);
+  // 收回时：把 createSession 的第 4 个参数加回 GUEST_TOOL_NAMES，本条会自然变红 —— 那正是收回的信号。
 });
 
 test("主人会话的工具不受影响（收窄只在会话级）", async () => {
