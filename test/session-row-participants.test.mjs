@@ -42,3 +42,28 @@ test("SRP-5 profile 也缺（启动极早期）→ 兜底「我」，与原 mePa
   const verdict = rowMeParticipantOf({ hasPeer: false });
   assert.deepEqual(verdict, { id: "user", name: "我", kind: "user" });
 });
+
+// ==== Task 0009（2026-12-10 用户拍板）：头像只有唯一的来源 ====
+// 头像属于实体（agent.json / user.json），不属于"位置"；me 一侧必须把实体头像带出去，
+// 否则渲染侧只能自己画字母块（实测：会话行 A 字母 / 聊天区图像，用户报"头像对不上"）。
+test("SRP-6 peer 会话：me 带着实体头像出来（活代码：agent.avatar → me.avatar）", () => {
+  const verdict = rowMeParticipantOf({
+    hasPeer: true,
+    sidebarAgent: { id: "architect", name: "Architect", avatar: { kind: "image", file: "avatar.webp", revision: 1794454902994 } },
+    profile: { id: "xu", name: "xu" },
+  });
+  assert.deepEqual(verdict, {
+    id: "architect", name: "Architect", kind: "agent",
+    avatar: { kind: "image", file: "avatar.webp", revision: 1794454902994 },
+  }, "缺了这一条，渲染侧拿不到图，就会退回字母块（缺陷形态）");
+});
+
+test("SRP-7 用户会话：带用户实体头像；avatar=null（没设头像）不塞字段、不伪造", () => {
+  const withAvatar = rowMeParticipantOf({
+    hasPeer: false,
+    profile: { id: "xu", name: "xu", avatar: { kind: "image", file: "avatar-1.webp", revision: 5 } },
+  });
+  assert.deepEqual(withAvatar, { id: "xu", name: "xu", kind: "user", avatar: { kind: "image", file: "avatar-1.webp", revision: 5 } });
+  const without = rowMeParticipantOf({ hasPeer: false, profile: { id: "xu", name: "xu", avatar: null } });
+  assert.deepEqual(without, { id: "xu", name: "xu", kind: "user" }, "没有头像时字段缺省（渲染回落首字母，仍走同一套组件）");
+});

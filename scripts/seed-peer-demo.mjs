@@ -27,6 +27,17 @@ if (fd === undefined) {
 }
 const fdId = fd.id;
 console.log("fd:", fdId, fd.name);
+// 头像夹具（Task 0009）：会话行的 me 一侧要验证"用的是实体头像（图像）"，
+// 所以 fd 必须有图（没图时 AgentAvatar 回落到首字母，那句断言就测不到点子上）。
+// 1×1 PNG：只求 "有图 + 能取到 src"，形状大小由 CSS 决定（会话行 16px）。
+if (fd.avatar === undefined) {
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const res = await fetch(`${API_URL}/api/agents/${fdId}/avatar`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ data: png }),
+  });
+  if (!res.ok) throw new Error(`给 fd 写头像失败：${res.status} ${await res.text()}`);
+  console.log("fd 头像已写入（会话行 me 侧断言需要图像）");
+}
 const host = (list.items ?? []).find((agent) => agent.name === "Life Agent");
 const source = host === undefined ? "demo-coder" : host.id;
 const conv = await peerConversation(source, fdId, "workspace", home, { newSession: true });

@@ -18,10 +18,11 @@
  * - 组内行双行 56；组间距 8；列内边距 8。
  */
 import type { ReactNode } from "react";
-import { AgentAvatar, type AgentAvatarSpec } from "./agent-avatar";
+import { AgentAvatar } from "./agent-avatar";
 import { UserAvatar } from "./user-avatar";
+import type { RowParticipant, RowParticipantAvatar } from "../api/session-row-participants";
 import { Button, IconButton, Label, Row, SessionRow, ClickableRow } from "../design/ui";
-import { avatarBoxStyle, avatarOverlapOffset } from "../api/avatar-style";
+import { avatarOverlapOffset } from "../api/avatar-style";
 import { AppIcon } from "../design/icons";
 
 /** 分组头（项目）：section 字级 + 28 折叠列 + 右侧计数药丸（可点开概览卡）。 */
@@ -153,8 +154,8 @@ export function GroupBody({ children }: { children: ReactNode }) {
  * 左边那列已经写着了，不重复）。
  */
 export function ParticipantToken({ me, them, showMe, size = 16, ringClass }: {
-  me: { id: string; name: string; kind: "user" | "agent" };
-  them: { id: string; name: string; avatar?: AgentAvatarSpec } | undefined;
+  me: RowParticipant;
+  them: { id: string; name: string; avatar?: RowParticipantAvatar } | undefined;
   showMe: boolean;
   size?: number;
   ringClass: string;
@@ -181,15 +182,39 @@ export function ParticipantToken({ me, them, showMe, size = 16, ringClass }: {
   );
 }
 
-function MeAvatar({ spec, size }: { spec: { id: string; name: string; kind: "user" | "agent" }; size: number }) {
-  // data-kind：契约断言的锦点（testing 2.15 按语义属性断言，不比 class）——
-  // Task 0002 补充缺陷（Agent↔Agent 行混入用户头像）的回归锁靠它区分两种形态。
-  if (spec.kind === "user") return <span data-kind="user" className="contents"><UserAvatar profile={{ id: spec.id, name: spec.name, avatar: null }} size={size} /></span>;
-  return <span data-kind="agent" className="flex shrink-0 items-center justify-center rounded-full bg-accent font-medium text-white"
-    style={avatarBoxStyle(size)}>{spec.name.slice(0, 1)}</span>;
+/**
+ * me 一侧的头像（2026-12-10 用户拍板 · Task 0009）。
+ *
+ * **头像只有唯一的来源**：这里不再自己画字母块，而是把实体头像交给与 them 相同的组件——
+ * agent → `AgentAvatar`（图片优先，无图才 id 派生色 + 首字母）、user → `UserAvatar`。
+ * 同一实体在不同位置**只是 size 不同**，渲染实现只有一套；
+ * 曾经这里手画 `bg-accent` 字母，于是同一 Agent 在会话行是字母、在聊天区是图像（用户实测）。
+ *
+ * `data-kind` 保留：它是 testing 2.15 的语义锚点（Task 0002 补充缺陷的回归锁靠它区分两种形态），
+ * 换实现不换契约。
+ */
+function MeAvatar({ spec, size }: { spec: RowParticipant; size: number }) {
+  if (spec.kind === "user") {
+    return (
+      <span data-kind="user" className="contents">
+        <UserAvatar profile={{ id: spec.id, name: spec.name, avatar: userAvatarOf(spec.avatar) }} size={size} />
+      </span>
+    );
+  }
+  return (
+    <span data-kind="agent" className="contents">
+      <AgentAvatar id={spec.id} name={spec.name} {...(spec.avatar !== undefined ? { avatar: spec.avatar } : {})} size={size} />
+    </span>
+  );
 }
 
-function ThemAvatar({ id, name, avatar, size }: { id: string; name: string; avatar?: AgentAvatarSpec; size: number }) {
+/** 实体头像 → 用户头像组件的形状（`src` 只用 `revision` 破缓存，`file` 缺省给空串）。 */
+function userAvatarOf(avatar: RowParticipantAvatar | undefined): { file: string; revision: number } | null {
+  if (avatar === undefined) return null;
+  return { file: avatar.file ?? "", revision: avatar.revision ?? 0 };
+}
+
+function ThemAvatar({ id, name, avatar, size }: { id: string; name: string; avatar?: RowParticipantAvatar; size: number }) {
   return <AgentAvatar id={id} name={name} avatar={avatar} size={size} />;
 }
 

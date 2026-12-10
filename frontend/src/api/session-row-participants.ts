@@ -8,24 +8,52 @@
 // 发起方/目标 Agent，"我"这一侧是**当前侧栏 Agent**（会话列表属于它），不是用户。
 //
 // 规则（穷举锁定，test/session-row-participants.test.mjs）：
-// - 会话有对端（peer !== null）→ me = 当前侧栏 Agent（kind:"agent"，MeAvatar 已支持该形态）；
+// - 会话有对端（peer !== null）→ me = 当前侧栏 Agent（kind:"agent"）；
 // - 用户会话 → me = 用户 profile（kind:"user"，现状不变）；
 // - 侧栏 Agent 名字缺失/未就绪 → 回落用户 profile（宁可显"我"，不空）。
 // 纯函数（frontend 2.13：派生判定不写进组件）。
+//
+// 头像（2026-12-10 用户拍板 · Task 0009）：**头像只有唯一的来源**。
+// 头像属于**实体**（`agent.json` / `users/<id>/user.json` 的 `avatar`），不属于"位置"；
+// 尺寸可以有多个档，但必须来自同一套渲染实现（`AgentAvatar` / `UserAvatar`）。
+// 所以 me 这一侧也要把实体头像**带出来**——以前它只带 id+name，渲染侧只能自己画字母块，
+// 于是同一个 Agent 在会话行是字母、在聊天区是图像（用户实测："这里头像对不上"）。
+// 本类型与 `agent.json` / `user.json` 的 `avatar` 同形，只取渲染要用的三个字段。
 
-export type RowParticipant = { id: string; name: string; kind: "user" | "agent" };
+/** 头像描述（实体上的 `avatar`，与后端 `agent.json` / `user.json` 同形）。 */
+export type RowParticipantAvatar = { kind?: string; file?: string; revision?: number };
+
+export type RowParticipant = {
+  id: string;
+  name: string;
+  kind: "user" | "agent";
+  /** 实体头像；缺省 = 实体没有设头像（渲染侧回落首字母，仍然走同一套组件）。 */
+  avatar?: RowParticipantAvatar;
+};
+
+/** 只收"真的存在"的头像（`null` = 用户没设头像，与 `undefined` 同义，都不往结果里塞字段）。 */
+const avatarOf = (spec: RowParticipantAvatar | null | undefined): RowParticipantAvatar | undefined =>
+  spec === null || spec === undefined ? undefined : spec;
 
 export function rowMeParticipantOf(input: {
   hasPeer: boolean;
-  sidebarAgent?: { id: string; name: string } | undefined;
-  profile?: { id: string; name: string } | undefined;
+  sidebarAgent?: { id: string; name: string; avatar?: RowParticipantAvatar | null } | undefined;
+  profile?: { id: string; name: string; avatar?: RowParticipantAvatar | null } | undefined;
 }): RowParticipant {
   if (input.hasPeer && input.sidebarAgent !== undefined && input.sidebarAgent.name.trim() !== "") {
-    return { id: input.sidebarAgent.id, name: input.sidebarAgent.name, kind: "agent" };
+    const avatar = avatarOf(input.sidebarAgent.avatar);
+    return {
+      id: input.sidebarAgent.id,
+      name: input.sidebarAgent.name,
+      kind: "agent",
+      ...(avatar !== undefined ? { avatar } : {}),
+    };
   }
+  const avatar = avatarOf(input.profile?.avatar);
   return {
     id: input.profile?.id ?? "user",
     name: input.profile?.name ?? "我",
     kind: "user",
+    ...(avatar !== undefined ? { avatar } : {}),
   };
 }
