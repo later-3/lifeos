@@ -12,6 +12,7 @@ import { randomUUID } from "node:crypto";
 import { guestError, type GuestError } from "./errors.ts";
 import { nowIso, openGuestDb, text, tx } from "./db.ts";
 import { consumeInviteUse, inviteFromRow, inviteProblem, type Invite } from "./invites.ts";
+import { createGrant } from "../grants.ts";
 
 export type GuestUserStatus = "active" | "pending" | "disabled";
 
@@ -187,6 +188,29 @@ export function registerGuestUser(invite: Invite, input: RegisterInput): { user:
         throw error;
       }
       consumeInviteUse(fresh.id);
+      /*
+       * 授权落库（D2）：邀请码的 `allowed` 每条都变成一条 `grant(agent, user, role)`。
+       * 从此"这个访客能看到哪个 Agent"由 grants 决定，不再每次去算 `allowed`；
+       * 工具集由角色算（viewer=只读四件，editor=+write/edit），没有"临时全开"。
+       */
+      for (const scope of fresh.allowed) {
+        createGrant({
+          resourceType: "agent",
+          resourceId: scope.agentId,
+          principalType: "user",
+          principalId: user.id,
+          role: fresh.role,
+        });
+        if (scope.projectId !== undefined) {
+          createGrant({
+            resourceType: "project",
+            resourceId: `${scope.agentId}/${scope.projectId}`,
+            principalType: "user",
+            principalId: user.id,
+            role: fresh.role,
+          });
+        }
+      }
       return { user, invite: { ...fresh, uses: fresh.uses + 1 } };
     });
   } catch (error) {

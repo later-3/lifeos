@@ -15,16 +15,16 @@ import { setSessionScope } from "../session-scope.ts";
 import { nowIso, openGuestDb, text } from "./db.ts";
 import { guestError, type GuestError } from "./errors.ts";
 import { agentIsExternal, isScopeAllowed, type InviteScope } from "./scope.ts";
+import { canSee, toolNamesForRole } from "../authorize/index.ts";
 import type { TokenSession } from "./tokens.ts";
 
 /** 会话里标记"这条会话属于哪个访客"的 custom entry（契约 §3 第 3 步）。 */
 export const GUEST_SESSION_ENTRY = "lifeos_guest";
 /**
- * 访客会话**收窄后**可用的工具（契约 §5：只读四件；`bash/write/edit/lifeos_*` 一律不给）。
+ * `viewer` 角色的工具集（D2 起**按 grant 角色下发**，不再是 #96 的"临时全开"）。
  *
- * **2026-12-10 用户拍板临时全开**（演示期："能读就读，能写就写，包括工具调用，一步一步来"）：
- * `createGuestSession()` 现在**不传**这个白名单 → 走默认全集 `ALL_TOOL_NAMES`。
- * 常量与这段说明**保留**：收回时只要把 `createSession(...)` 的第 4 个参数加回来（见 todo #96）。
+ * 实现在 `src/authorize/tool.ts` 的 `TOOL_SETS` / `toolNamesForRole()`；
+ * 这个常量保留为"viewer 的别名"，给读代码的人一个稳定出口（`toolNamesForRole("viewer")` 与它同值）。
  */
 export const GUEST_TOOL_NAMES = ["read", "grep", "find", "ls"] as const;
 
@@ -38,6 +38,8 @@ export type GuestSessionLink = {
   taskId?: string;
   createdAt: string;
   lastActiveAt: string;
+  /** 这条会话归谁（`user:<id>` / `owner:local`）。读侧以它为准，`userId` 退化为索引列。 */
+  ownerPrincipal?: string;
 };
 
 function toLink(row: Record<string, unknown>): GuestSessionLink | undefined {
@@ -52,8 +54,10 @@ function toLink(row: Record<string, unknown>): GuestSessionLink | undefined {
   if (agentId === undefined || projectId === undefined || createdAt === undefined || lastActiveAt === undefined) return undefined;
   const featureId = text(row, "feature_id");
   const taskId = text(row, "task_id");
+  const ownerPrincipal = text(row, "owner_principal");
   return {
     sessionId, userId, inviteId, agentId, projectId,
+    ...(ownerPrincipal !== undefined ? { ownerPrincipal } : {}),
     ...(featureId !== undefined ? { featureId } : {}),
     ...(taskId !== undefined ? { taskId } : {}),
     createdAt, lastActiveAt,
@@ -83,11 +87,12 @@ export function listGuestSessionLinks(filter: GuestSessionFilter = {}): GuestSes
 
 function insertLink(link: GuestSessionLink): void {
   openGuestDb().prepare(
-    `INSERT INTO guest_sessions(session_id, user_id, invite_id, agent_id, project_id, feature_id, task_id, created_at, last_active_at)
-     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO guest_sessions(session_id, user_id, invite_id, agent_id, project_id, feature_id, task_id, created_at, last_active_at, owner_principal)
+     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     link.sessionId, link.userId, link.inviteId, link.agentId, link.projectId,
     link.featureId ?? null, link.taskId ?? null, link.createdAt, link.lastActiveAt,
+    link.ownerPrincipal ?? `user:${link.userId}`,
   );
 }
 
@@ -97,9 +102,14 @@ function insertLink(link: GuestSessionLink): void {
  */
 export function assertGuestCanAccess(session: TokenSession, sessionId: string): GuestSessionLink | GuestError {
   const link = readGuestSessionLink(sessionId);
-  if (link === undefined || link.userId !== session.user.id) {
-    return guestError("session_not_found", "找不到这个会话", 404);
-  }
+  if (link === undefined) return guestError("session_not_found", "找不到这个会话", 404);
+  // 归属判定走 `canSee`（唯一入口）：自己的会话才放行，别人的一律 404（不泄露存在性）。
+  const verdict = canSee(
+    { kind: "guest", userId: session.user.id, inviteId: session.invite.id, username: session.user.username },
+    "read",
+    { type: "session", sessionId: link.sessionId, agentId: link.agentId, ...(link.ownerPrincipal !== undefined ? { ownerPrincipal: link.ownerPrincipal } : {}) },
+  );
+  if (!verdict.allowed) return guestError("session_not_found", "找不到这个会话", 404);
   const allowed = isScopeAllowed(session.invite.allowed, {
     agentId: link.agentId,
     projectId: link.projectId,
@@ -161,7 +171,12 @@ export async function createGuestSession(
    * 工具：**临时全开**（2026-12-10 用户拍板，演示期"能读就读，能写就写"）。
    * 原来这里传 `GUEST_TOOL_NAMES`（只读四件）；收回时把第 4 个参数加回来即可，常量与说明都还在。
    */
-  const sessionId = await createSession(want.agentId, cwd.cwd, want.projectId);
+  /*
+   * 工具：**按角色**下发（D2）。`viewer` = 只读四件，`editor` = +write/edit。
+   * 这取代了 #96 的临时全开 —— "默认只读、按码开放写" 才是正确做法。
+   */
+  const role = session.invite.role;
+  const sessionId = await createSession(want.agentId, cwd.cwd, want.projectId, toolNamesForRole(role));
   const state = await getSession(want.agentId, sessionId);
   if (state === undefined) return guestError("session_create_failed", "会话创建后读不到（已记录日志）", 500);
 
@@ -187,6 +202,7 @@ export async function createGuestSession(
     inviteId: session.invite.id,
     agentId: want.agentId,
     projectId: want.projectId,
+    ownerPrincipal: `user:${session.user.id}`,
     ...(want.featureId !== undefined ? { featureId: want.featureId } : {}),
     ...(want.taskId !== undefined ? { taskId: want.taskId } : {}),
     createdAt: at,

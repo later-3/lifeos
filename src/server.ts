@@ -153,7 +153,8 @@ import { markNoticesRead, readNotices, unreadCountOf } from "./notices.ts";
 import { isSafeSegment } from "./safe-segment.ts";
 import { parseOriginInput } from "./turn-origin.ts";
 import { registerGuestRoutes } from "./guest/routes.ts";
-import { identityGate } from "./identity.ts";
+import { identityGate, resolvePrincipal } from "./identity.ts";
+import { canSee, isOwnerPrincipal } from "./authorize/index.ts";
 
 
 /** 某 project 的会话目录：结构即事实（`agents/<id>/projects/<pid>/sessions/`，协议 §12.1）。 */
@@ -250,8 +251,17 @@ app.use(async (c, next) => {
   });
 
   app.get("/api/agents", async (c) => {
-    // 列举口径只有一处（`listAgents`）：归档的不出现。工作台的 /api/tasks、/api/projects 调的是同一个。
-    return c.json({ items: await listAgents() });
+    /*
+     * 带 principal 的查询（D2）：**在数据层按身份取**，不在 handler 里逐条 if。
+     * - 主人（本机 local-owner / 登录主人）：全量（口径仍只有 `listAgents` 一处）；
+     * - 其他人：只返回 `canSee(agent, read)` 放行的（= grants 覆盖的）。
+     */
+    const principal = resolvePrincipal(c);
+    const all = await listAgents();
+    const visible = isOwnerPrincipal(principal)
+      ? all
+      : all.filter((agent) => canSee(principal, "read", { type: "agent", agentId: agent.id }).allowed);
+    return c.json({ items: visible });
   });
 
   app.get("/api/agents/:id", async (c) => {
