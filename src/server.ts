@@ -36,6 +36,7 @@ import {
 } from "./profile.ts";
 import { DEFAULT_PI_THINKING_LEVEL, resolveModelChoice } from "./assembly.ts";
 import { listTasks } from "./tasks.ts";
+import { lanAddresses } from "./lan.ts";
 import { dayIndex, globalProjects, globalTasks, isDateString } from "./workbench.ts";
 import { readUiPrefs, writeUiPrefs } from "./ui-prefs.ts";
 import { classifyFailure } from "./failure.ts";
@@ -261,6 +262,15 @@ app.use(async (c, next) => {
 
   /** 全局项目列表（契约 §2）：合并键 = 全局 pid；没有 `project.json` 的不出现；不返回任务计数。 */
   app.get("/api/projects", async (c) => c.json({ items: await globalProjects() }));
+
+  /**
+   * 本机局域网地址（只读）：设置页「复制链接」要用它拼**别人能打开**的地址。
+   *
+   * 为什么不用 `window.location.origin`：从 `127.0.0.1:<port>` 打开设置时，复制出来的链接
+   * 发给同网段的手机是打不开的（那台设备上 127.0.0.1 指着它自己）。
+   * 空数组是**正常结果**（没连 Wi-Fi / 只有回环），调用方自行回落。
+   */
+  app.get("/api/lan", (c) => c.json({ items: lanAddresses() }));
 
   /**
    * 日期索引（契约 §3）：`from`/`to` 必填、含两端；稀疏。
