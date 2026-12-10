@@ -24,15 +24,31 @@ import { Button, ComposerButton, EmptyState, Skeleton, Spinner, controlClass } f
 import { useToast } from "../design/toast";
 import { MessageView, type Block } from "./Message";
 
-type Row = { id: string; role: "user" | "assistant"; text: string; at: string; failed?: boolean };
+/**
+ * 历史里的一条（B3b 起三种）：user / assistant 文本、工具条目（无 role、无输出）。
+ * 工具条目也走 `MessageView` 的 toolCall 块——渲染是主人那一套，不新造工具行。
+ */
+type Row =
+  | { id: string; kind?: undefined; role: "user" | "assistant"; text: string; at: string; failed?: boolean }
+  | { id: string; kind: "tool"; name: string; status?: "ok" | "error"; argsSummary?: string; at: string };
 
-const rowOf = (message: GuestMessage): Row => ({
-  id: message.id,
-  role: message.role,
-  text: message.text,
-  at: message.at,
-  ...(message.state === "failed" ? { failed: true } : {}),
-});
+const rowOf = (message: GuestMessage): Row => {
+  if ("kind" in message && message.kind === "tool") {
+    return {
+      id: message.id, kind: "tool", name: message.name, at: message.at,
+      ...(message.status !== undefined ? { status: message.status } : {}),
+      ...(message.argsSummary !== undefined ? { argsSummary: message.argsSummary } : {}),
+    };
+  }
+  const textItem = message as Extract<GuestMessage, { role: "user" | "assistant" }>;
+  return {
+    id: textItem.id,
+    role: textItem.role,
+    text: textItem.text,
+    at: textItem.at,
+    ...(textItem.state === "failed" ? { failed: true } : {}),
+  };
+};
 
 /** 流式帧 → 主人的事件类型（只取对话区需要的；其余忽略）。 */
 const STREAM_TYPES = new Set([
@@ -174,7 +190,29 @@ export function GuestConversation({ principal, sessionId, title, live }: {
               hint="在下面输入你的问题；回复经主人批准后出现。" />
           )}
           {(history ?? []).map((row) => (
-            row.failed === true ? (
+            row.kind === "tool" ? (
+              /*
+               * 工具条目（B3b）：后端**有意不给输出**。用 `resultLength: 0` 表达"结果已终结、正文不在"
+               * （lobe-chat 的同一契约：有 resultLength 就不该当成"还在跑"），于是折叠行显示「完成」/「出错」，
+               * 展开只有参数、**没有结果区**——不编一个假的输出。
+               */
+              <div key={row.id} data-testid="guest-message" data-role="assistant" data-kind="tool">
+                <MessageView role="assistant" busy={false} align="end" at={Date.parse(row.at)}
+                  blocks={[{
+                    type: "toolCall" as const,
+                    id: row.id,
+                    name: row.name,
+                    /*
+                     * `argsSummary` 是后端给的**参数摘要字符串**（≤80 字符），后端不给原始参数对象。
+                     * 放进 `command` 槽只为让它显示在折叠行（`argPreview` 优先读 command）——
+                     * 展开后这一项不是事实源，真正的参数在主人侧；这里不伪造别的字段。
+                     */
+                    ...(row.argsSummary !== undefined ? { arguments: { command: row.argsSummary } } : {}),
+                    resultLength: 0,
+                    ...(row.status === "error" ? { isError: true } : {}),
+                  }]} />
+              </div>
+            ) : row.failed === true ? (
               <div key={row.id} data-testid="guest-message" data-role="assistant" data-state="failed"
                 className="flex items-start gap-2 self-start rounded-control bg-danger-soft px-3 py-2 text-meta text-danger ring-1 ring-danger/20">
                 <AppIcon name="alert" size={16} className="mt-0.5 shrink-0" />

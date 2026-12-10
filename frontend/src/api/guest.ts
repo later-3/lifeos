@@ -142,7 +142,17 @@ export type GuestSessionRow = {
  * 一条消息（M2b 对齐的 shape）：`{id, role, text, at}`。
  * 访客侧只会有 user 与 **approved** 的 assistant（契约 §4：pending 不下发）。
  */
-export type GuestMessage = {
+/** 工具条目（B3b）：**没有 `role`**，靠 `kind:"tool"` 区分；`argsSummary` ≤80 字符，**无输出正文**。 */
+export type GuestToolItem = {
+  kind: "tool";
+  id: string;
+  name: string;
+  status?: "ok" | "error";
+  argsSummary?: string;
+  at: string;
+};
+
+export type GuestTextItem = {
   id: string;
   role: "user" | "assistant";
   text: string;
@@ -153,6 +163,9 @@ export type GuestMessage = {
    */
   state?: "failed";
 };
+
+/** `messages` 的一条：文本（user/assistant）或工具条目（B3b），按时间序混排。 */
+export type GuestMessage = GuestTextItem | GuestToolItem;
 
 /** `POST /messages` 的 202：消息已受理，回复进审批闸门（pending / autoReply 直接 approved）。 */
 export type GuestSendResult = {
