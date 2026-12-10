@@ -27,7 +27,6 @@ import { guestNameOf } from "../api/guest-names";
 import { relativeTime } from "../api/relative-time";
 import { AppIcon } from "../design/icons";
 import { Button, ClickableRow, Label, Skeleton } from "../design/ui";
-import { PanelEmpty } from "./groups-panel";
 
 /** 一天的桶：今天 / 昨天 / 具体日期（用本地时区，与列表的"最近"同一口径）。 */
 function dayKeyOf(value: string | undefined): string {
@@ -104,6 +103,13 @@ export function GuestOwnerGroup({ onOpen }: {
 
   const total = rows?.length ?? 0;
 
+  /*
+   * G10（收口 T2）：**没用过这个功能的人不该看到一个空的「访客」组**。
+   * 只有"确认加载完 + 确实 0 条 + 没有错误"才整组不渲染；
+   * 加载中仍给骨架（用户知道这里在查），出错仍给错误条（这是需要处理的事）。
+   */
+  if (rows !== undefined && rows.length === 0 && error === undefined) return null;
+
   return (
     <div data-testid="guest-owner-group" className="mt-1 border-t border-line pt-2">
       <ClickableRow shape="row" aria-expanded={open} data-testid="guest-owner-header"
@@ -127,10 +133,6 @@ export function GuestOwnerGroup({ onOpen }: {
               <Button size="sm" onClick={() => { void load(); }}>重试</Button>
             </div>
           )}
-          {rows !== undefined && rows.length === 0 && error === undefined && (
-            <PanelEmpty title="还没有访客会话" hint="访客在 /g/<码> 里提问后，会出现在这里。" />
-          )}
-
           {users.map((user) => {
             const expanded = openUsers[user.userId] === true;
             return (

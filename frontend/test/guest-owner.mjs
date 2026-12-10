@@ -119,8 +119,9 @@ async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
   await page.goto(APP_URL, { waitUntil: "networkidle" });
   await page.waitForSelector('[data-testid="guest-owner-group"]', { timeout: 8000 }).catch(() => {});
   await page.waitForTimeout(600);
-  const text = await page.locator('[data-testid="guest-owner-group"]').innerText();
-  check("T8 空态可用（还没有访客会话）", /还没有访客会话/.test(text), text.replace(/\n/g, " | ").slice(0, 80));
+  // G10（收口 T2）：0 条会话时**整组不渲染**（未使用该功能的人看不到空「访客」）。
+  const emptyGroup = await page.locator('[data-testid="guest-owner-group"]').count();
+  check("T8 0 条会话时不渲染访客组", emptyGroup === 0, `group=${emptyGroup}`);
   await context.close();
 }
 
