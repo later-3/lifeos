@@ -44,7 +44,7 @@ export function createLifeOsToolLoadoutExtension(agentId: string): InlineExtensi
           });
         }
         const expected = effectiveToolsOf(record ?? { id: agentId });
-        // 注册层过滤：能力位裁剪掉的工具（如 feature-admin 专属）不在 registry 里，
+        // 注册层过滤：有效集里的工具不一定都在本次会话的 registry 里（按需注册 / 测试夹具），
         // 不能当成"缺失"每轮空转（setActiveTools 会忽略未知名字，但比对会永远不相等）。
         const registered = new Set(pi.getAllTools().map((tool) => tool.name));
         const target = expected.filter((name) => registered.has(name));
