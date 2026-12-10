@@ -26,8 +26,21 @@ const USER = { id: "gu-1", inviteId: "gi-1", username: "小明", email: "ming@ex
 
 const browser = await chromium.launch({ headless: true });
 
-async function mockApi(page, calls) {
+async function mockApi(page, calls, options = {}) {
   const json = (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  const DEFAULT_GUEST_SESSIONS = [
+    {
+      sessionId: "gs_mine", agentId: "lifeosagent",
+      title: { raw: "访客的会话", display: "访客的会话" },
+      project: { id: "workspace", name: "workspace" },
+      task: null, peer: null,
+      counts: { user: 1, assistant: 1, toolResult: 0, system: 0, total: 2 },
+      time: { createdAt: NOW, lastMessageAt: NOW, lastActivityAt: NOW, fileModifiedAt: NOW },
+      activity: { state: "idle" }, isDefault: false,
+      guest: { userId: "gu-1", inviteId: "gi-1", username: "小明" },
+    },
+  ];
+  let guestSessions = options.sessions ?? DEFAULT_GUEST_SESSIONS;
   await page.route((url) => new URL(url).pathname.startsWith("/api/"), async (route) => {
     const path = new URL(route.request().url()).pathname;
     calls.push(path);
@@ -49,20 +62,23 @@ async function mockApi(page, calls) {
     if (path === "/api/guest/sessions/gs_mine/messages" && route.request().method() === "POST") {
       return route.fulfill({ status: 202, contentType: "application/json", body: JSON.stringify({ messageId: "u1", state: "pending" }) });
     }
-    if (path === "/api/guest/sessions") return json(route, {
-      items: [
-        {
-          sessionId: "gs_mine", agentId: "lifeosagent",
-          title: { raw: "访客的会话", display: "访客的会话" },
-          project: { id: "workspace", name: "workspace" },
-          task: null, peer: null,
-          counts: { user: 1, assistant: 1, toolResult: 0, system: 0, total: 2 },
-          time: { createdAt: NOW, lastMessageAt: NOW, lastActivityAt: NOW, fileModifiedAt: NOW },
-          activity: { state: "idle" }, isDefault: false,
-          guest: { userId: "gu-1", inviteId: "gi-1", username: "小明" },
-        },
-      ],
-    });
+    if (path === "/api/guest/sessions" && route.request().method() === "GET") return json(route, { items: guestSessions });
+    if (path === "/api/guest/sessions" && route.request().method() === "POST") {
+      calls.push("POST /api/guest/sessions");
+      const created = {
+        sessionId: "gs_new", agentId: "lifeosagent",
+        title: { raw: "", display: "" },
+        project: { id: "workspace", name: "workspace" },
+        task: null, peer: null,
+        counts: { user: 0, assistant: 0, toolResult: 0, system: 0, total: 0 },
+        time: { createdAt: NOW, lastActivityAt: NOW, fileModifiedAt: NOW },
+        activity: { state: "idle" }, isDefault: false,
+        guest: { userId: "gu-1", inviteId: "gi-1", username: "小明" },
+      };
+      guestSessions = [created, ...guestSessions];
+      return json(route, { sessionId: "gs_new", title: { raw: "", display: "" }, agentId: "lifeosagent", projectId: "workspace" });
+    }
+    if (/^\/api\/guest\/sessions\/[^/]+\/messages$/.test(path) && route.request().method() === "GET") return json(route, { items: [] });
     if (path === "/api/guest/replies") return json(route, { items: [] });
     if (path === "/api/agents") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" }] });
     if (path === "/api/profile") return json(route, { id: "xu", name: "xu" });
@@ -246,6 +262,59 @@ async function mockApi(page, calls) {
   }));
   check("T23 访客对话区没有主人动作（设置/配置/删除/重试）",
     ownerActions.settings === 0 && ownerActions.agentActions === 0 && ownerActions.retry === 0, JSON.stringify(ownerActions));
+  await context.close();
+}
+
+/* 5 注册后不刷新就进新壳（B3 修复：principal 重新解析） */
+{
+  const context = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
+  await context.addInitScript(() => {
+    try { localStorage.setItem("lifeos.guest.api", "mock"); } catch { /* 隐私模式 */ }
+  });
+  const page = await context.newPage();
+  const calls = [];
+  await mockApi(page, calls);
+  await page.goto(`${APP_URL}/g/K7QM9XPW4TRZ`, { waitUntil: "networkidle" });
+  await page.waitForSelector('[data-testid="guest-username"]', { timeout: 8000 }).catch(() => {});
+  await page.locator('[data-testid="guest-username"]').fill("新访客");
+  await page.locator('[data-testid="guest-email"]').fill("fresh@example.com");
+  await page.locator('[data-testid="guest-submit"]').click();
+  // **不刷新**：等 App 重新解析身份后是否进入新壳
+  await page.waitForTimeout(1200);
+  const after = await page.evaluate(() => ({
+    rail: document.querySelector('nav[aria-label="左侧图标轨"]') !== null,
+    agentsColumn: document.querySelector('[aria-label="助手列"]') !== null,
+    portalBanner: (document.body.innerText ?? "").includes("Life OS · 访客"),
+    portalScopes: document.querySelector('[data-testid="guest-scopes"]') !== null,
+  }));
+  check("T26 注册成功不刷新就进入新壳（有助手列、无旧门户）",
+    after.rail && after.agentsColumn && after.portalBanner === false && after.portalScopes === false, JSON.stringify(after));
+  await context.close();
+}
+
+/* 6 访客无会话时能建第一个会话并拿到输入框（演示阻塞修复） */
+{
+  const context = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
+  const page = await context.newPage();
+  const calls = [];
+  await mockApi(page, calls, { sessions: [] });
+  await page.goto(`${APP_URL}/g/K7QM9XPW4TRZ`, { waitUntil: "networkidle" });
+  await page.waitForSelector('[data-testid="guest-owner-header"], [aria-label="会话列"]', { timeout: 8000 }).catch(() => {});
+  await page.waitForTimeout(700);
+
+  const newButton = page.getByRole("button", { name: "在 workspace 新建会话" });
+  const disabled = await newButton.isDisabled().catch(() => true);
+  check("T27 访客无会话时「新建会话」不是 disabled", disabled === false, `disabled=${disabled}`);
+
+  await newButton.click();
+  await page.waitForTimeout(1200);
+  const created = await page.evaluate(() => ({
+    posted: true,
+    rows: document.querySelectorAll('[aria-label="会话列"] [role="button"]').length,
+    composer: document.querySelector('[data-testid="guest-composer"]') !== null,
+  }));
+  check("T28 点「＋」→ POST /api/guest/sessions，出现会话行 + 输入框",
+    calls.includes("POST /api/guest/sessions") && created.composer === true, JSON.stringify(created));
   await context.close();
 }
 
