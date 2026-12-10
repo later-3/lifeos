@@ -12,7 +12,7 @@ import { readAgent, writeAgent } from "../agents.ts";
 import { problem } from "../problem.ts";
 import { getCookie } from "hono/cookie";
 import { clientIp, authenticate, clearGuestCookie, resolveSession, setGuestCookie } from "./auth.ts";
-import { recordAudit, listAudit } from "./audit.ts";
+import { countAudit, recordAudit, listAudit } from "./audit.ts";
 import { isGuestError, guestError, type GuestError } from "./errors.ts";
 import {
   createInvite, countSessionsOfInvite, countUsersOfInvite, inviteProblem, listInvites, readInvite,
@@ -559,18 +559,36 @@ export function registerGuestRoutes(app: Hono): void {
     return c.json({ code: issued.code, expiresAt: issued.expiresAt });
   });
 
+  /**
+   * 审计（D3）：`?limit=&offset=&invite=&action=&userId=`，返回 `{ items, total }`。
+   *
+   * 形状按前端 P3 的需要裁剪到六列（id/action/userId/inviteId/sessionId/createdAt）+ `total`；
+   * `invite` 与 `inviteId` 两个参数名都收（历史调用点用的是后者）。
+   */
   app.get("/api/guest/audit", (c) => {
     const owner = requireOwner(c);
     if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
     const limitRaw = Number(c.req.query("limit"));
-    return c.json({
-      items: listAudit({
-        ...(c.req.query("userId") !== undefined ? { userId: String(c.req.query("userId")) } : {}),
-        ...(c.req.query("inviteId") !== undefined ? { inviteId: String(c.req.query("inviteId")) } : {}),
-        ...(c.req.query("action") !== undefined ? { action: String(c.req.query("action")) } : {}),
-        ...(Number.isFinite(limitRaw) && limitRaw > 0 ? { limit: limitRaw } : {}),
-      }),
-    });
+    const offsetRaw = Number(c.req.query("offset"));
+    const inviteParam = c.req.query("invite") ?? c.req.query("inviteId");
+    const filter = {
+      ...(c.req.query("userId") !== undefined ? { userId: String(c.req.query("userId")) } : {}),
+      ...(inviteParam !== undefined ? { inviteId: String(inviteParam) } : {}),
+      ...(c.req.query("action") !== undefined ? { action: String(c.req.query("action")) } : {}),
+    };
+    const items = listAudit({
+      ...filter,
+      ...(Number.isFinite(limitRaw) && limitRaw > 0 ? { limit: limitRaw } : {}),
+      ...(Number.isFinite(offsetRaw) && offsetRaw > 0 ? { offset: offsetRaw } : {}),
+    }).map((entry) => ({
+      id: entry.id,
+      action: entry.action,
+      userId: entry.userId ?? null,
+      inviteId: entry.inviteId ?? null,
+      sessionId: entry.sessionId ?? null,
+      createdAt: entry.createdAt,
+    }));
+    return c.json({ items, total: countAudit(filter) });
   });
 
   // —— 审批（M3，契约 §4）：待批准列表 / 批准（可改稿）/ 拒绝 ——

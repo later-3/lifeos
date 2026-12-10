@@ -300,6 +300,8 @@ test("未登录不能建会话；建会话会进审计", async () => {
   await api("/api/guest/sessions", { method: "POST", body: JSON.stringify(SCOPE), headers: { cookie: a.cookie } });
   const audit = await api(`/api/guest/audit?action=session_created`);
   assert.equal(audit.body.items.length, 1);
-  assert.equal(audit.body.items[0].agentId, AGENT);
+  // D3 起审计的形状是六列 {id,action,userId,inviteId,sessionId,createdAt} + total
   assert.equal(audit.body.items[0].inviteId, invite.id);
+  assert.equal(audit.body.items[0].userId, a.user.id);
+  assert.equal(typeof audit.body.total, "number");
 });

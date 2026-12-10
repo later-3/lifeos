@@ -123,7 +123,7 @@ test("用户：注册即 active；requireApproval → pending；pending 被状�
   assert.equal(statusProblem(pending)?.code, "user_pending");
 });
 
-test("用户：禁用/恢复即时生效（鉴权每次重读状态）", () => {
+test("用户：禁用即时（D3：吊销 token，恢复后要重新登录）", () => {
   const invite = makeInvite();
   const { user } = makeUser(invite);
   const issued = issueToken(user, invite);
@@ -131,13 +131,16 @@ test("用户：禁用/恢复即时生效（鉴权每次重读状态）", () => {
 
   const disabled = setUserStatus(user.id, "disabled");
   assert.equal(disabled.status, "disabled");
-  const session = verifyToken(issued.token);
-  assert.equal(session.user?.status, "disabled", "token 仍然解析出用户（不删 token）");
-  assert.equal(statusProblem(session.user)?.code, "user_disabled");
+  // D3 起禁用会**吊销** token（同一事务），所以这里拿到的是错误而不是"带 disabled 状态的用户"
+  const afterDisable = verifyToken(issued.token);
+  assert.equal(afterDisable.code, "user_disabled", "语义上要说清是「被禁用」，不是「登录过期」");
 
   const enabled = setUserStatus(user.id, "active");
   assert.equal(enabled.status, "active");
-  assert.equal(verifyToken(issued.token).user?.status, "active", "恢复后同一个 token 立刻可用");
+  assert.equal(verifyToken(issued.token).code, "invalid_credentials", "恢复不复活旧 token：要主人生成新登录码");
+  // 新 token 立刻可用
+  const fresh = issueToken(user, invite);
+  assert.equal(verifyToken(fresh.token).user?.id, user.id);
 });
 
 test("用户：邮箱格式/唯一校验，改完登录用新邮箱", () => {

@@ -80,6 +80,24 @@ node --experimental-strip-types <task>/evidence/d2-browser.mjs      # 8 条：�
 取"最高角色"的原因：capabilities 是界面级开关（顶部菜单/写按钮），不是某个资源上的判定；
 具体资源仍由 `canSee()` 逐次判。
 
+## 6c 文件浏览（`/api/fs/*`）：按 principal 过滤
+
+- **主人**（本机 / 登录主人）→ 全部根（`readRoots()`：家目录 + 用户加过的根），行为与从前一致。
+- **访客 / 外部用户** → 只有 `grant(project)` 覆盖的项目目录（`resource_id = agent/project` 解析成真实路径）；
+  内置 `workspace` 没有文件系统路径 → **不给**；没有 project grant → `roots: []`。
+- **硬拒绝**：非主人访问 `LIFEOS_HOME` 内任何路径（`config/`、`state/`、`agents/`、`sessions/`）→ **403 `forbidden`**，
+  **不因为"它在某个根里面"就放行**（洞就出在这里：默认根 = 家目录）。
+- `POST /api/fs/roots`（加根）非主人 → 403；`browse`（目录选择器）也必须落在自己的根内。
+- 实现：`src/authorize/fs.ts` 的 `fsScopeFor()` + `src/fs.ts` 的 `guardPath()`（唯一硬判据）+ `server.ts` 五条路由。
+
+## 6d 生效性（D3）
+
+- **禁用用户**：`status=disabled` 与"吊销该用户全部 `guest_tokens` / `user_sessions`"在**同一事务**；
+  恢复（enable）**不**复活 token —— 禁用是作废凭据，恢复是允许重新登录（主人再发一次性登录码）。
+- 已吊销 + 用户被禁用 → 鉴权回 **403 `user_disabled`**（不是 401，否则用户只会以为登录过期）。
+- **撤销邀请码**：只停新注册；**已登录用户继续可用**（语义不变，测试锁住）。
+- **审计**：`GET /api/guest/audit?limit=&offset=&invite=&action=&userId=` → `{items:[{id,action,userId,inviteId,sessionId,createdAt}], total}`。
+
 ## 7 已知边界
 
 - 没有前端改造：主人/访客界面仍按老形状渲染（D3/D4 起）。

@@ -156,6 +156,7 @@ import { registerGuestRoutes } from "./guest/routes.ts";
 import { identityGate, readIdentityUser, resolvePrincipal } from "./identity.ts";
 import { readUser as readGuestUser } from "./guest/users.ts";
 import { canSee, capabilitiesOf, isOwnerPrincipal } from "./authorize/index.ts";
+import { fsScopeFor } from "./authorize/fs.ts";
 
 
 /** 某 project 的会话目录：结构即事实（`agents/<id>/projects/<pid>/sessions/`，协议 §12.1）。 */
@@ -2164,9 +2165,25 @@ app.use(async (c, next) => {
     return c.body(new Uint8Array(bytes), 200, { ...headers, "Content-Type": mimeType });
   });
 
-  app.get("/api/fs/roots", async (c) => c.json({ roots: await readRoots() }));
+  /*
+   * 文件浏览的授权（D2 后的安全洞，2026-12-10 修）：
+   * 五条路由全部走**同一个** `fsScopeOf(principal)` —— 主人拿全部根，其他人只拿 grants 覆盖的项目目录。
+   * 硬拒绝在 `src/fs.ts` 的 `guardPath()`：非主人碰 LIFEOS_HOME（config/state/agents/sessions）一律 403，
+   * 不因为"它在某个根里面"就放行。
+   */
+  const fsScope = async (c: Context) => {
+    const principal = resolvePrincipal(c);
+    const scope = await fsScopeFor(principal);
+    return scope.owner ? { owner: true, roots: await readRoots() } : scope;
+  };
+
+  app.get("/api/fs/roots", async (c) => c.json({ roots: (await fsScope(c)).roots }));
 
   app.post("/api/fs/roots", async (c) => {
+    const principal = resolvePrincipal(c);
+    if (!isOwnerPrincipal(principal)) {
+      const error = problem("forbidden", "只有主人可以添加文件根", 403); return c.json(error.body, error.status);
+    }
     const body = await c.req.json().catch(() => undefined) as { path?: unknown } | undefined;
     if (body === undefined || typeof body.path !== "string" || body.path.trim() === "") {
       const error = problem("invalid_request", "需要 path 字段（非空字符串）", 400); return c.json(error.body, error.status);
@@ -2177,7 +2194,7 @@ app.use(async (c, next) => {
   });
 
   app.get("/api/fs/browse", async (c) => {
-    const result = await browse(c.req.query("path"));
+    const result = await browse(c.req.query("path"), await fsScope(c));
     if ("code" in result) return fsError(c, result);
     return c.json(result);
   });
@@ -2187,7 +2204,7 @@ app.use(async (c, next) => {
     if (path === undefined || path === "") {
       const error = problem("invalid_request", "需要 path 查询参数", 400); return c.json(error.body, error.status);
     }
-    const result = await listTree(path);
+    const result = await listTree(path, await fsScope(c));
     if ("code" in result) return fsError(c, result);
     return c.json(result);
   });
@@ -2197,7 +2214,7 @@ app.use(async (c, next) => {
     if (path === undefined || path === "") {
       const error = problem("invalid_request", "需要 path 查询参数", 400); return c.json(error.body, error.status);
     }
-    const result = await readContent(path);
+    const result = await readContent(path, await fsScope(c));
     if ("code" in result) return fsError(c, result);
     return c.json(result);
   });
