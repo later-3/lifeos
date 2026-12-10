@@ -146,9 +146,19 @@ M1 的注册/登录/设置不动。
 - **不显示邀请码明文**：行里只有 `username` 与会话信息；码的管理在设置·访客（M1）。
 - **不做**（M3/M4）：回复框、审批、改稿/拒绝、未读/read。
 
+## M3：主人侧审批（2026-12-09）
+
+「访客」组里会话列表之前的「**待批准 (n)**」子块：
+
+- 数据：`guestOwner.replies()` → `GET /api/guest/replies?state=pending`；行 `{id,sessionId,text,state,createdAt,user:{id,username}|null,invite:{id,note}|null}`；
+- 行头：`username · 码备注 · 相对时间`；原稿 2 行截断；展开 → textarea 预填原稿；
+- 三个动作：**批准**（发 `{text}`，改稿只改投影）、**批准原文**（发 `{}`）、**拒绝**（发 `{}`；带 text 时是给访客的说明）；
+- 成功后该行从待批准列表移除（乐观）+ 重新拉一次计数；失败保留 textarea 内容并 toast 服务端原因；
+- 没有待批准 → 整块不渲染（与 G10 同原则）。
+
 ## 验收
 
-- 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）。
+- 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）、`frontend/test/guest-approval.mjs`（12 条：待批准/批准带改稿/批准原文/拒绝/空态/失败）。
 - 证据：Task `0002` 的 `evidence/shots/`（注册、登录、首页、无效码、设置·邀请码、设置·用户、手机）。
 
 ## 明确不做（v1）
