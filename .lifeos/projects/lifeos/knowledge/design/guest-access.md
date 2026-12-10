@@ -177,6 +177,9 @@ M1 的注册/登录/设置不动。
 - 入口差异（宿主只按 `principal.kind` 决定"有没有"）：访客 **没有** rail 上的「设置」、**没有**助手行的「配置/删除」；
   顶栏显示访客用户名 + 登出；三栏/列宽/组件与主人完全一致。
 - 访客不跑主人启动流程：不取 `/api/agents`、`/api/profile`、`/api/runtime`。
+- **焦点**：细节事件（delta/thinking/tool_*）只投给"有焦点"的连接（`src/events.ts` matchesFocus）。访客必须把自己的
+  `agentId/sessionId` 报给 `PUT /api/events/focus`（打开会话 / 切助手 / 可见性变化 / 重连 snapshot 后各一次）；
+  访客没有会话时不发空焦点。
 - **实时**：访客也连**同一条** `/api/events`（`api/guest-live.ts` 的 `createGuestLiveStore`），
   只收"自己会话 id 集合"的帧，其余丢弃（后端通道暂无鉴权，先用白名单挡，todo #89/#92）；
   旧访客页的 3 秒轮询已删除，改为「切回可见/聚焦」补拉。对话区渲染（含工具过程/流式/状态点）在 B3 接同一套 `MessageView` + 流式状态机。
