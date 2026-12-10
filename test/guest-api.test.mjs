@@ -501,3 +501,62 @@ test("换一个家目录 = 另一套库（邀请码不串）", async () => {
   const probe = await api(`/api/guest/invite/${invite.code}`);
   assert.equal(probe.body.valid, false);
 });
+
+// —— 主人段全量用户列表（`GET /api/guest/users`）——
+//
+// 这条接口是补的：前端设置页 `Promise.all([listInvites(), listUsers()])` 里第二个请求打的就是它，
+// 之前后端没实现 → 命中 SPA 回退 → 200 + HTML → `response.json()` 抛错 → 整页「连不上服务器」。
+
+test("GET /api/guest/users 无参数返回全部用户（按 createdAt 倒序，字段只有公开项）", async () => {
+  await enableExternal();
+  const invite1 = await createInvite();
+  const invite2 = await createInvite({ note: "第二个码" });
+  const first = await register(invite1, { username: "甲", email: "a@example.com" });
+  const second = await register(invite1, { username: "乙", email: "b@example.com" });
+  const third = await register(invite2, { username: "丙", email: "c@example.com" });
+
+  const response = await api("/api/guest/users");
+  assert.equal(response.status, 200);
+  const items = response.body.items;
+  assert.equal(items.length, 3);
+  // 倒序：最后建的在前
+  assert.deepEqual(items.map((item) => item.username), ["丙", "乙", "甲"]);
+
+  const row = items.find((item) => item.username === "甲");
+  assert.equal(row.id, first.body.user.id);
+  assert.equal(row.inviteId, invite1.id, "带 inviteId（主人要知道这人从哪个码来）");
+  assert.deepEqual(Object.keys(row).sort(),
+    ["createdAt", "disabledAt", "email", "id", "inviteId", "lastSeenAt", "status", "username"],
+    "只回公开字段（不含 token / 登录码）");
+  const raw = JSON.stringify(response.body);
+  assert.equal(raw.includes(invite1.code), false, "不回邀请码明文");
+  assert.equal(raw.includes("token"), false);
+  assert.ok(items.some((item) => item.id === third.body.user.id && item.inviteId === invite2.id));
+  assert.ok(items.some((item) => item.id === second.body.user.id));
+});
+
+test("GET /api/guest/users?invite= 只返回该码下的用户", async () => {
+  await enableExternal();
+  const invite1 = await createInvite();
+  const invite2 = await createInvite();
+  await register(invite1, { username: "甲", email: "a@example.com" });
+  await register(invite1, { username: "乙", email: "b@example.com" });
+  await register(invite2, { username: "丙", email: "c@example.com" });
+
+  const filtered = await api(`/api/guest/users?invite=${invite1.id}`);
+  assert.equal(filtered.status, 200);
+  assert.deepEqual(filtered.body.items.map((item) => item.username).sort(), ["乙", "甲"]);
+  assert.ok(filtered.body.items.every((item) => item.inviteId === invite1.id));
+});
+
+test("GET /api/guest/users?invite=未知码 → 空数组（不是 404）", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  await register(invite);
+  const unknown = await api("/api/guest/users?invite=gi-nope");
+  assert.equal(unknown.status, 200, "它是一次列表过滤，不是资源定位");
+  assert.deepEqual(unknown.body.items, []);
+  // 空字符串等价于"不过滤"（前端可能传空）
+  const blank = await api("/api/guest/users?invite=");
+  assert.equal(blank.body.items.length, 1);
+});

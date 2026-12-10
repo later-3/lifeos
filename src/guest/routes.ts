@@ -32,7 +32,7 @@ import type { GuestReply, GuestReplyState } from "./messages.ts";
 import { decideReply, listRepliesForOwner, sendGuestMessage, visibleMessagesOf } from "./messages.ts";
 import { getSession } from "../agent-host.ts";
 import {
-  approveUser, findUserByLogin, listUsersOfInvite, readUser, registerGuestUser,
+  approveUser, findUserByLogin, listGuestUsers, listUsersOfInvite, readUser, registerGuestUser,
   setUserStatus, updateUserEmail, type GuestUser,
 } from "./users.ts";
 
@@ -480,6 +480,22 @@ export function registerGuestRoutes(app: Hono): void {
       return c.json(error.body, error.status);
     }
     return c.json({ items: listUsersOfInvite(id).map((user) => ({ ...publicUser(user), hasLoginCode: hasOpenLoginCode(user.id) })) });
+  });
+
+  /**
+   * 主人段的全量用户列表（前端设置页 `guest-admin.tsx` 的 `listUsers()` 就调它）。
+   *
+   * 之前只有 `/invites/:id/users`，于是前端这个请求命中 SPA 回退 → **200 + HTML** → `response.json()` 抛错
+   * → `Promise.all([listInvites(), listUsers()])` 整体 reject → 整页「连不上服务器」。
+   *
+   * `?invite=<id>` 缺省 = 全部；**未知 invite 返回空数组**（不是 404）：它是一次列表过滤，不是一个资源定位。
+   */
+  app.get("/api/guest/users", (c) => {
+    const inviteId = c.req.query("invite");
+    const users = listGuestUsers(inviteId === undefined || inviteId === "" ? undefined : String(inviteId));
+    return c.json({
+      items: users.map((user) => ({ ...publicUser(user), inviteId: user.inviteId })),
+    });
   });
 
   app.post("/api/guest/users/:id/disable", (c) => setStatusRoute(c, "disabled"));
