@@ -246,3 +246,51 @@ lsof -nP -iTCP:<自己端口> -sTCP:LISTEN     # 应无输出
 
 **细节（按需读）**：架构与数据模型 → `knowledge/architecture/review-mode.md`；界面 → `knowledge/design/review-panel.md`；
 Agent 工具清单 → `review-mode.md` §7。
+
+## 7.9 合并共享清单：union 只给纯追加文件，带唯一键的清单手解（必须）
+
+**场景**：多个 Task 的工作区分支会往**同一份共享清单**里追加——`flywheel.md`（每层一份）、
+`todo/todo.md`、`specs/index.json`。两侧都在末尾加一行，git 必然报在同一处，
+**每合必冲突**（2026-12-10 实测：10 个 home 分支里 4 次纯追加冲突）。
+
+**本质**：冲突本身不是问题，**处理冲突的成本**才是。纯追加文件的"解决方案"永远是"两条都留"，
+这个决定可以由机械规则做出；而带唯一键的清单"两条都留"会**破坏不变式**。
+所以判据不是"是不是清单"，是"**两侧都留会不会坏**"。
+
+**条文**
+
+- **必须** 按三问判 `union`，全过才上（任何一问否 = 不上）：
+  1. 只有追加，没有修改/删除语义？
+  2. 没有唯一键（行没有编号、对象没有 id）？
+  3. 读侧/解析器容忍重复（重复条目是良性的，不产生歧义）？
+- **必须** `flywheel.md` 上 `merge=union`（三问全过：每条是一句独立结论，重复只是同一条经验写了两遍）。
+  落点是**两个仓各自**的 `.gitattributes` 根文件，规则一行 `**/flywheel.md merge=union`——
+  按**文件类型**判，不按路径枚举（新增一层飞轮不必回来改配置；枚举必然漂）。
+- **必须** 记住 `.gitattributes` **不在** `home:sync` 的同步范围（只同步 `interaction-harness/` 与
+  `projects/<pid>/specs/`）：它必须两个仓各写一份，改一份不等于改两份。
+- **必须不** 给 `todo/todo.md` 上 union：行有唯一编号 `#N`，且编号被 Task 文档与案例引用；
+  union 会把两条同号条目**静默**留下（实测：Task 0013 的 `evidence/union-merge-test.sh` 场景 4——
+  合并"成功"、`#47` 出现两次）。
+- **必须不** 给 `specs/index.json` 上 union：JSON 语法不容许"两侧都留"（同脚本场景 3——
+  合并"成功"，`JSON.parse` 报 `Unexpected non-whitespace character after JSON`）。
+- **必须** 这两份**手解**，解法固定：
+  - `todo/todo.md`：取两侧并集；同号时后合并方改号，并 `grep -rn "#<旧号>"` 全仓改引用（编号是引用锚点）。
+  - `specs/index.json`：取两侧条目并集、按 `id` 排序；解完 `node -e 'JSON.parse(...)'` 验语法，再跑
+    `pnpm home:check`（它查"索引指向的正文存在"）。
+- **应该** 把"按目录派生"当成 `specs/index.json` 的长期解，但**不在合并现场做**：派生要改 `src/assembly.ts`
+  的读取路径，并补一条"每条正文都在索引里"的**反向**校验（`home:check` 现在只查正向：索引 → 正文存在）。
+  那是代码改动，另立 Task（见 Task 0013 的 `todo/todo.md`）。
+- **必须** 合并后**看 diff**，不拿"没冲突"当结论：union 的代价是**一侧删掉的行、另一侧改到同一区域时会被保留**
+  （被取代的结论要在合并后人工删）。C168 的教训是"两边都在 ≠ 冲突已解决"。
+- **必须** 兜底靠门禁不靠记忆：存档类提交带 `-A`（`specs/code/architecture/architecture.md` 2.8），
+  所以冲突标记可能被一起提交——项目仓 `test/doc-markers.test.mjs`、家目录仓 `pnpm home:check`，
+  两边同一份判据（`src/conflict-markers.ts`）。
+
+**怎么检查**
+
+- `git check-attr merge -- <path>` → `union` / `unspecified`（一条命令回答"这个文件到底吃不吃这条规则"）。
+- 改 `.gitattributes` 后跑一遍实测脚本（Task 0013 的 `evidence/union-merge-test.sh`）：无属性必冲突、
+  有属性两侧都在、JSON 与编号清单各复现一次"静默坏"。
+- 合并后、`git add` 之前，两个仓各自的门禁必须绿。
+
+**依据**：2026-12-10 · Task 0013（本节即该 Task 的产物）；实测输出在该 Task 的 `log.md` 与 `evidence/`。
