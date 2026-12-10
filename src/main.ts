@@ -12,6 +12,7 @@ import { syncCompactionSettings } from "./compaction-settings-file.ts";
 import { log } from "./logging.ts";
 import { lanAddresses } from "./lan.ts";
 import { ensureOwnerUser } from "./identity.ts";
+import { backfillGuestGrants } from "./grants.ts";
 
 const portArg = process.argv.find((arg) => arg.startsWith("--port="));
 const port = portArg === undefined ? 43120 : Number(portArg.slice("--port=".length));
@@ -34,6 +35,18 @@ try {
   ensureOwnerUser();
 } catch (error) {
   void log.warn("main", "startup", "owner 用户自检失败（不影响启动）", {
+    details: { message: error instanceof Error ? error.message : String(error) },
+  });
+}
+// 授权回填（D2 补齐）：D2 之前注册的访客没有 grants，在新逻辑下看不到任何 Agent。
+// **幂等**：已有同名 grant 就跳过；重复启动不重复插入。只在真的插了东西时打日志。
+try {
+  const backfilled = backfillGuestGrants();
+  if (backfilled.inserted > 0) {
+    console.log(`授权回填：${backfilled.users} 个访客，补 ${backfilled.inserted} 条 grant`);
+  }
+} catch (error) {
+  void log.warn("main", "startup", "授权回填失败（不影响启动）", {
     details: { message: error instanceof Error ? error.message : String(error) },
   });
 }
