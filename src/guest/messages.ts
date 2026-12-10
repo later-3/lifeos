@@ -27,8 +27,8 @@ export type GuestReply = {
   approvedBy?: string;
 };
 
-/** 访客可见的一条消息（契约 §4 的 shape，前端 M2c 直接用）。 */
-export type GuestMessage = {
+/** 访客可见的一条**文本**消息（原 shape，字段与顺序不变）。 */
+export type GuestTextMessage = {
   id: string;
   role: "user" | "assistant";
   text: string;
@@ -36,6 +36,64 @@ export type GuestMessage = {
   /** 只在"这一轮处理失败"的助手段上出现：访客不能一直停在"等待"，要看到通用失败文案。 */
   state?: "failed";
 };
+
+/**
+ * 访客可见的一条**工具**条目（B3b：过程可回看）。
+ *
+ * 只给"调了什么、成没成"，**不给完整输出**（避免把环境细节整段交给访客）：
+ * - `argsSummary`：命令前 80 字符 / 路径 basename / 其余 JSON 前 80 字符；
+ * - `status`：`ok` | `error`（来自 `toolResult.isError`）。
+ *
+ * 它**没有** `role` 字段：与文本条目靠 `kind` 区分，既有断言（`role`/`text`）因此完全不受影响。
+ */
+export type GuestToolMessage = {
+  kind: "tool";
+  id: string;
+  name: string;
+  status: "ok" | "error";
+  argsSummary?: string;
+  at: string;
+};
+
+export type GuestMessage = GuestTextMessage | GuestToolMessage;
+
+/** 摘要上限：一条参数最多给这么长。 */
+const ARGS_SUMMARY_MAX = 80;
+
+/**
+ * 工具参数 → 一行摘要。
+ *
+ * 三类常见形态分别处理：`command`（bash）取前 80 字符；`path`/`file_path`/`pattern` 取 basename 或原文前 80；
+ * 其余 `JSON.stringify` 后截断。截断加省略号，让"还有更多"这件事可见。
+ */
+function summarizeArgs(args: unknown): string | undefined {
+  const cut = (text: string): string => {
+    const flat = text.replace(/\s+/g, " ").trim();
+    if (flat === "") return "";
+    return flat.length > ARGS_SUMMARY_MAX ? `${flat.slice(0, ARGS_SUMMARY_MAX)}…` : flat;
+  };
+  if (typeof args === "string") {
+    const text = cut(args);
+    return text === "" ? undefined : text;
+  }
+  if (typeof args !== "object" || args === null) return undefined;
+  const record = args as Record<string, unknown>;
+  const command = record.command ?? record.cmd;
+  if (typeof command === "string" && command.trim() !== "") return cut(command) || undefined;
+  for (const key of ["path", "file_path", "filePath", "pattern"]) {
+    const value = record[key];
+    if (typeof value !== "string" || value.trim() === "") continue;
+    const base = value.split("/").filter(Boolean).at(-1) ?? value;
+    return cut(base) || undefined;
+  }
+  if (Object.keys(record).length === 0) return undefined;
+  try {
+    const text = cut(JSON.stringify(record));
+    return text === "" ? undefined : text;
+  } catch {
+    return undefined;
+  }
+}
 
 const stateOf = (value: string | undefined): GuestReplyState =>
   value === "approved" || value === "rejected" || value === "failed" ? value : "pending";
@@ -115,11 +173,20 @@ export function visibleMessagesOf(state: Awaited<ReturnType<typeof getSession>>,
     listReplies(sessionId, ["approved"]).map((reply) => [reply.entryId, reply] as const),
   );
   const out: GuestMessage[] = [];
+  /*
+   * 当前这一轮累积的**工具条目**（B3b）。
+   *
+   * 为什么要缓冲：工具条目属于“回合”，而回合是否可见只有走到它的**最后一条 assistant** 才知道
+   * （那一条才对应 `guest_replies.entry_id`）。先收集、遇到已批准的回复才 flush，
+   * pending / rejected / failed 的那一轮工具就自然丢弃 —— 与文本用**同一个闸门**，不另立规则。
+   */
+  let buffered: GuestToolMessage[] = [];
   for (const message of displayMessagesOf(state)) {
     if (message.role === "user") {
       // 只放**这个访客**发的：主人自己在这条会话里说的话不该出现在访客的窗口里。
       const speaker = message.speaker;
       if (speaker === undefined || speaker.kind !== "guest" || speaker.userId !== userId) continue;
+      buffered = [];   // 新的一轮开始：上一轮没 flush 的工具属于不可见回合，丢掉
       out.push({
         id: speaker.turnId ?? message.id,
         role: "user",
@@ -129,8 +196,24 @@ export function visibleMessagesOf(state: Awaited<ReturnType<typeof getSession>>,
       continue;
     }
     if (message.role !== "assistant") continue;
+    // 这一条 assistant 里带的工具调用：名字 + 摘要 + 成败（**不带** result 全文）。
+    for (const block of message.blocks) {
+      if (block.type !== "toolCall") continue;
+      const argsSummary = summarizeArgs(block.arguments);
+      buffered.push({
+        kind: "tool",
+        // toolCall id 缺失时用「条目 id + 序号」作稳定键（不编成随机值，刷新后仍是同一个）。
+        id: block.id ?? `${message.id}:${buffered.length}`,
+        name: block.name,
+        status: block.isError === true ? "error" : "ok",
+        ...(argsSummary !== undefined ? { argsSummary } : {}),
+        at: new Date(block.resultAt ?? message.at ?? Date.now()).toISOString(),
+      });
+    }
     const reply = approved.get(message.id);
     if (reply === undefined) continue;   // 未批准的回复对访客不存在（不是"空"，是不出现）
+    out.push(...buffered);               // 这一轮可见了：先放过程（按会话时间序），再放文本
+    buffered = [];
     out.push({
       id: message.id,
       role: "assistant",

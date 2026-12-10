@@ -55,12 +55,38 @@ const waitFor = async (fn, label) => {
   throw new Error(`等不到：${label}`);
 };
 
-/** 打桩：模拟 Pi 的 prompt（写 user 消息 + 写 assistant 文本），不调模型。 */
-function stubPrompt(state, replyText) {
+/**
+ * 打桩：模拟 Pi 的 prompt（写 user 消息 + 可选工具调用/结果 + assistant 文本），不调模型。
+ *
+ * `options.tools`：`[{ name, arguments, result?, isError? }]` —— 每个调用写成 assistant 的一个 `toolCall` 内容块，
+ * 再补一条 `toolResult` 消息（与真实 Pi 的落盘形状一致，见 `test/api.test.mjs:194-205`）。
+ */
+function stubPrompt(state, replyText, options = {}) {
   const prompts = [];
   state.session.prompt = async (text) => {
     prompts.push(text);
     state.session.sessionManager.appendMessage({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+    const tools = options.tools ?? [];
+    if (tools.length > 0) {
+      state.session.sessionManager.appendMessage({
+        role: "assistant",
+        content: tools.map((tool, index) => ({ type: "toolCall", id: `c${index + 1}`, name: tool.name, arguments: tool.arguments })),
+        timestamp: Date.now(),
+        stopReason: "toolUse",
+        usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { total: 0 } },
+        api: "stub", provider: "stub", model: "stub",
+      });
+      for (const [index, tool] of tools.entries()) {
+        state.session.sessionManager.appendMessage({
+          role: "toolResult",
+          toolCallId: `c${index + 1}`,
+          toolName: tool.name,
+          content: [{ type: "text", text: tool.result ?? "ok" }],
+          isError: tool.isError === true,
+          timestamp: Date.now(),
+        });
+      }
+    }
     state.session.sessionManager.appendMessage({
       role: "assistant",
       content: [{ type: "text", text: replyText }],
@@ -263,4 +289,83 @@ test("同一会话同时只跑一轮：第二轮 409 session_running（并发纪
   assert.equal(second.status, 409);
   assert.equal(second.body.error.code, "session_running");
   release?.();
+});
+
+// ─────────────────────────────────────────────────────────────
+// B3b：已批准回合要能回看“过程”（工具条目）
+// ─────────────────────────────────────────────────────────────
+
+/** 发一条并等它的投影落地（避免后台回合与断言抢跑）。 */
+async function sendAndSettle(cookie, sessionId, text, expectedState = "approved") {
+  const sent = await api(`/api/guest/sessions/${sessionId}/messages`, {
+    method: "POST", body: JSON.stringify({ text }), headers: { cookie },
+  });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await waitFor(async () => {
+    const row = openGuestDb().prepare("SELECT * FROM guest_replies WHERE session_id = ? ORDER BY created_at DESC").get(sessionId);
+    return row !== undefined && row.state === expectedState;
+  }, `投影进入 ${expectedState}`);
+  return sent;
+}
+
+test("B3b：已批准的回合返回工具条目（名称/状态/摘要），文本条目字段与顺序不变", async () => {
+  const { a, sessionId, state } = await setup(true);
+  stubPrompt(state, "看完了", {
+    tools: [
+      { name: "bash", arguments: { command: "ls -la /Users/xulater/Code/lifeos" }, result: "SECRET-ENV-OUTPUT" },
+      { name: "read", arguments: { path: "/tmp/demo/notes.md" }, result: "note body" },
+    ],
+  });
+
+  await sendAndSettle(a.cookie, sessionId, "看看目录");
+
+  const list = await api(`/api/guest/sessions/${sessionId}/messages`, { headers: { cookie: a.cookie } });
+  assert.equal(list.status, 200);
+  const items = list.body.items;
+  assert.deepEqual(items.map((item) => (item.kind === "tool" ? `tool:${item.name}` : item.role)),
+    ["user", "tool:bash", "tool:read", "assistant"], "顺序：user → 工具（会话时间序）→ assistant 文本");
+
+  const bashItem = items.find((item) => item.kind === "tool" && item.name === "bash");
+  const readItem = items.find((item) => item.kind === "tool" && item.name === "read");
+  assert.equal(bashItem.status, "ok");
+  assert.equal(bashItem.argsSummary, "ls -la /Users/xulater/Code/lifeos", "命令摘要原样（短于 80 字符）");
+  assert.equal(typeof bashItem.at, "string");
+  assert.equal(readItem.argsSummary, "notes.md", "路径只给 basename");
+
+  const user = items[0];
+  assert.deepEqual(Object.keys(user).sort(), ["at", "id", "role", "text"], "user 条目字段不变");
+  const assistant = items.at(-1);
+  assert.deepEqual(Object.keys(assistant).sort(), ["at", "id", "role", "text"], "assistant 条目字段不变");
+  assert.equal(assistant.text, "看完了");
+
+  const raw = JSON.stringify(list.body);
+  assert.equal(raw.includes("SECRET-ENV-OUTPUT"), false, "工具输出不下发");
+  assert.equal(raw.includes("note body"), false, "工具输出不下发");
+});
+
+test("B3b：pending 回合的工具条目**不返回**（与文本同一闸门）", async () => {
+  const { a, sessionId, state } = await setup(false);
+  stubPrompt(state, "还没被批准", { tools: [{ name: "bash", arguments: { command: "pwd" } }] });
+
+  await sendAndSettle(a.cookie, sessionId, "问题一", "pending");
+
+  const list = await api(`/api/guest/sessions/${sessionId}/messages`, { headers: { cookie: a.cookie } });
+  assert.deepEqual(list.body.items.map((item) => item.role), ["user"], "只有 user；工具与文本一起不可见");
+  assert.equal(list.body.items.some((item) => item.kind === "tool"), false);
+});
+
+test("B3b：argsSummary 截断到 80 字符并带省略号；错误工具 status=error", async () => {
+  const { a, sessionId, state } = await setup(true);
+  const long = `echo ${"x".repeat(200)}`;
+  stubPrompt(state, "跑完了", { tools: [{ name: "bash", arguments: { command: long }, isError: true, result: "boom" }] });
+
+  await sendAndSettle(a.cookie, sessionId, "跑个长命令");
+
+  const list = await api(`/api/guest/sessions/${sessionId}/messages`, { headers: { cookie: a.cookie } });
+  const tool = list.body.items.find((item) => item.kind === "tool");
+  assert.ok(tool !== undefined);
+  assert.equal(tool.status, "error", "isError=true → status=error");
+  assert.ok(tool.argsSummary.length <= 81, `摘要过长：${tool.argsSummary.length}`);
+  assert.ok(tool.argsSummary.endsWith("…"), "截断要有省略号（让“还有更多”可见）");
+  assert.equal(tool.argsSummary.startsWith("echo xxxx"), true);
 });
