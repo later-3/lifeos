@@ -20,7 +20,7 @@
 import type { ReactNode } from "react";
 import { AgentAvatar } from "./agent-avatar";
 import { UserAvatar } from "./user-avatar";
-import type { RowParticipant, RowParticipantAvatar } from "../api/session-row-participants";
+import { userAvatarOf, type RowParticipant, type RowParticipantAvatar } from "../api/session-row-participants";
 import { Button, IconButton, Label, Row, SessionRow, ClickableRow } from "../design/ui";
 import { avatarOverlapOffset } from "../api/avatar-style";
 import { AppIcon } from "../design/icons";
@@ -206,12 +206,6 @@ function MeAvatar({ spec, size }: { spec: RowParticipant; size: number }) {
       <AgentAvatar id={spec.id} name={spec.name} {...(spec.avatar !== undefined ? { avatar: spec.avatar } : {})} size={size} />
     </span>
   );
-}
-
-/** 实体头像 → 用户头像组件的形状（`src` 只用 `revision` 破缓存，`file` 缺省给空串）。 */
-function userAvatarOf(avatar: RowParticipantAvatar | undefined): { file: string; revision: number } | null {
-  if (avatar === undefined) return null;
-  return { file: avatar.file ?? "", revision: avatar.revision ?? 0 };
 }
 
 function ThemAvatar({ id, name, avatar, size }: { id: string; name: string; avatar?: RowParticipantAvatar; size: number }) {

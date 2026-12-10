@@ -57,3 +57,15 @@ export function rowMeParticipantOf(input: {
     ...(avatar !== undefined ? { avatar } : {}),
   };
 }
+
+/**
+ * 实体头像 → `UserAvatar` 的档案形状。
+ *
+ * 用户档案里的 `avatar` 只用来取 `revision` 破缓存（`src` 是固定的 `/api/profile/avatar`），
+ * 所以 `file` 缺省给空串、`revision` 缺省给 0；**没有头像时返回 `null`**，
+ * 由 `UserAvatar` 回落首字母（仍是同一套组件，不是另写一个）。
+ */
+export function userAvatarOf(avatar: RowParticipantAvatar | undefined): { file: string; revision: number } | null {
+  if (avatar === undefined) return null;
+  return { file: avatar.file ?? "", revision: avatar.revision ?? 0 };
+}
