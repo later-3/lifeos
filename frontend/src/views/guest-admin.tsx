@@ -23,7 +23,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { copyText } from "../api/clipboard";
 import {
-  guestApi, guestErrorText, guestModeNow, groupCode, inviteLink,
+  guestApi, guestErrorText, guestModeNow, groupCode, inviteLink, isLoopbackOrigin,
   loadScopeAgents, loadScopeProjects, loadScopeTasks,
   type CreateInviteInput, type GuestInvite, type GuestScope, type GuestUser,
   type LoginCode, type ScopeOptionProject, type ScopeOptionTask,
@@ -110,7 +110,8 @@ const EXPIRY_CHOICES = [7, 30, 90] as const;
 
 function draftOf(invite?: GuestInvite): Draft {
   if (invite === undefined) {
-    return { note: "", days: 30, maxUses: "", autoReply: false, requireApproval: false, scopes: [newScope()] };
+    // 契约 v1.4：默认"给码即可聊，回复直接可见"；需要审批的码再把开关关掉（2026-12-09 用户拍板）。
+    return { note: "", days: 30, maxUses: "", autoReply: true, requireApproval: false, scopes: [newScope()] };
   }
   const left = Math.max(1, Math.round((new Date(invite.expiresAt).getTime() - Date.now()) / DAY_MS));
   return {
@@ -360,6 +361,8 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
   const [external, setExternal] = useState<Record<string, boolean>>({});
   /** mock 模式且后端没起时，Agent 列表也得有个来源（否则这一屏一个开关都没有）。 */
   const [agentFallback, setAgentFallback] = useState<Array<{ id: string; name: string }>>([]);
+  /** 本机局域网地址（复制链接时把 127.0.0.1 换成它，不然访客手机上打不开）。 */
+  const [lanList, setLanList] = useState<string[]>([]);
   const [externalBusy, setExternalBusy] = useState<string>();
   const [draft, setDraft] = useState<Draft>();
   const [saving, setSaving] = useState(false);
@@ -400,6 +403,11 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
     for (const agent of agents) next[agent.id] = guestMockExternal(agent.id) === true;
     setExternal(next);
   }, [agents]);
+
+  useEffect(() => {
+    // 拿不到就空数组（复制链接不能用它当门槛）；后端 `/api/lan` 在 0007 里加。
+    void guestApi.lanAddresses().then((items) => { if (alive.current) setLanList(items); });
+  }, []);
 
   useEffect(() => {
     void loadScopeAgents().then(
@@ -477,13 +485,19 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
   }, [load, toast]);
 
   const onCopy = useCallback(async (invite: GuestInvite) => {
+    const link = inviteLink(invite.code, lanList);
     try {
-      await copyText(inviteLink(invite.code));
-      toast("链接已复制，发给对方即可");
+      await copyText(link);
+      // 主人要一眼看出复制的是哪个 IP（回环地址别人打不开，这是演示里真踩过的坑）。
+      if (isLoopbackOrigin(window.location.origin) && lanList.length === 0) {
+        toast(`已复制：${link}（未取到局域网地址，请用本机 IP 手动替换 127.0.0.1）`, "error");
+      } else {
+        toast(`已复制：${link}`);
+      }
     } catch (cause) {
       toast(guestErrorText(cause), "error");
     }
-  }, [toast]);
+  }, [lanList, toast]);
 
   const onRotate = useCallback(async (invite: GuestInvite) => {
     setRowBusy(invite.id);
@@ -690,7 +704,7 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
                     <Button size="sm" onClick={() => setLoginCode(undefined)}>知道了</Button>
                   </div>
                   <p className="mt-1 text-micro text-ink-500">
-                    只显示这一次 · {relativeTime(loginCode.code.expiresAt)}过期 · 让对方打开 {inviteLink(inviteById.get(loginCode.user.inviteId)?.code ?? "…")} 登录
+                    只显示这一次 · {relativeTime(loginCode.code.expiresAt)}过期 · 让对方打开 {inviteLink(inviteById.get(loginCode.user.inviteId)?.code ?? "…", lanList)} 登录
                   </p>
                 </div>
               )}

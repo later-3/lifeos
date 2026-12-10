@@ -142,7 +142,17 @@ export type GuestSessionRow = {
  * 一条消息（M2b 对齐的 shape）：`{id, role, text, at}`。
  * 访客侧只会有 user 与 **approved** 的 assistant（契约 §4：pending 不下发）。
  */
-export type GuestMessage = {
+/** 工具条目（B3b）：**没有 `role`**，靠 `kind:"tool"` 区分；`argsSummary` ≤80 字符，**无输出正文**。 */
+export type GuestToolItem = {
+  kind: "tool";
+  id: string;
+  name: string;
+  status?: "ok" | "error";
+  argsSummary?: string;
+  at: string;
+};
+
+export type GuestTextItem = {
   id: string;
   role: "user" | "assistant";
   text: string;
@@ -153,6 +163,9 @@ export type GuestMessage = {
    */
   state?: "failed";
 };
+
+/** `messages` 的一条：文本（user/assistant）或工具条目（B3b），按时间序混排。 */
+export type GuestMessage = GuestTextItem | GuestToolItem;
 
 /** `POST /messages` 的 202：消息已受理，回复进审批闸门（pending / autoReply 直接 approved）。 */
 export type GuestSendResult = {
@@ -204,6 +217,8 @@ export const GUEST_ERROR_COPY: Record<string, string> = {
 
 export function guestErrorText(cause: unknown): string {
   if (cause instanceof GuestFailure) {
+    // 服务端给了人话就用它（如审批的「这条回复已经处理过了」）；只有 message 缺省/等于码时才走错误码文案。
+    if (cause.message !== "" && cause.message !== cause.code) return cause.message;
     return GUEST_ERROR_COPY[cause.code] ?? `操作失败（${cause.code}）。稍后再试。`;
   }
   if (cause instanceof TypeError) return GUEST_ERROR_COPY.network ?? "连不上服务器。检查网络后再试。";
@@ -243,10 +258,37 @@ export function oneTimeCodeProblem(value: string): string | undefined {
   return undefined;
 }
 
-/** 访客链接（契约 §1：`/g/<code>`）。 */
-export function inviteLink(code: string): string {
+/**
+ * 本机回环地址：从这些 origin 复制的链接**别人打不开**（主人的机器 vs 访客的手机）。
+ * 判断放在 host 上（`127.0.0.1` / `localhost` / `::1` / `[::1]`）。
+ */
+export function isLoopbackOrigin(origin: string): boolean {
+  try {
+    const host = new URL(origin).hostname;
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  } catch { return false; }
+}
+
+/**
+ * 生成访客链接（契约 §1：`/g/<code>`）——**纯函数**，便于测试。
+ *
+ * 规则：origin 是本机回环 **且** 有局域网地址时 → 换成第一个 LAN 地址（端口沿用当前 origin 的端口）；
+ * 否则用原 origin（已经是对外可用的地址，或拿不到 LAN 地址时不编一个假的）。
+ */
+export function guestLinkOf(input: { code: string; origin: string; lanList: readonly string[] }): string {
+  const base = input.origin.replace(/\/$/, "");
+  if (!isLoopbackOrigin(base)) return `${base}/g/${input.code}`;
+  const lan = input.lanList.map((entry) => entry.trim()).filter((entry) => entry !== "")[0];
+  if (lan === undefined) return `${base}/g/${input.code}`;
+  let port = "";
+  try { port = new URL(base).port; } catch { port = ""; }
+  return `http://${lan}${port === "" ? "" : `:${port}`}/g/${input.code}`;
+}
+
+/** 浏览器里的现成封装（设置页用）：LAN 地址由调用方先取好，避免复制时再等一次请求。 */
+export function inviteLink(code: string, lanList: readonly string[] = []): string {
   const origin = typeof window === "undefined" ? "" : window.location.origin;
-  return `${origin}/g/${code}`;
+  return guestLinkOf({ code, origin, lanList });
 }
 
 /** 12 位码的阅读分组：`ABCD-EFGH-JK23`（只影响显示，复制/请求用原文）。 */
@@ -383,6 +425,17 @@ export const guestApi = {
   createLoginCode: async (id: string): Promise<LoginCode> =>
     request<LoginCode>(`/api/guest/users/${encodeURIComponent(id)}/login-code`, { method: "POST" }),
 
+  /**
+   * 本机的局域网地址（`GET /api/lan` → `{items: string[]}`）。
+   * **拿不到就返回空数组**：复制链接是主流程，不能因为一次探测失败把它拦住（后端这条接口在 0007 里加）。
+   */
+  lanAddresses: async (): Promise<string[]> => {
+    try {
+      const body = await ownerRequest<{ items?: unknown }>("/api/lan");
+      return Array.isArray(body.items) ? body.items.filter((item): item is string => typeof item === "string" && item !== "") : [];
+    } catch { return []; }
+  },
+
   /** Agent 对外开关（契约 §7 末行：`agent.json.external.enabled`）。 */
   setAgentExternal: async (agentId: string, enabled: boolean): Promise<{ enabled: boolean }> =>
     request<{ enabled: boolean }>(`/api/agents/${encodeURIComponent(agentId)}/external`, {
@@ -399,25 +452,88 @@ export const guestApi = {
  * 这是**主人视角**，与访客的 `guestAuth.sessions()` 是两个调用面：
  * 后者按 cookie 过滤到"我自己"，前者回答"所有人"。
  */
+/**
+ * 主人段 `GET /api/guest/sessions` 的一行——**照真 API 抄**（2026-12-09 从 43135 实例 curl 到）：
+ *
+ * ```json
+ * { "sessionId": "...", "agentId": "lifeosagent",
+ *   "title": { "raw": "hi", "display": "hi" },
+ *   "project": { "id": "workspace", "name": "workspace" },
+ *   "task": {...}, "peer": null,
+ *   "counts": { "user": 1, ... },
+ *   "time": { "createdAt": "...", "lastMessageAt": "...", "lastActivityAt": "...", ... },
+ *   "activity": { "state": "idle" }, "isDefault": false,
+ *   "guest": { "userId": "gu-...", "inviteId": "gi-...", "username": "xxx" } }
+ * ```
+ *
+ * 它是**普通 session row + guest 关联**：时间在 `time.*` 里、项目在 `project.*` 里，**没有**顶层
+ * `projectId/createdAt/lastActiveAt`。C4 同款教训（mock 形状 ≠ 真 API）：mock/测试夹具必须照抄这段，
+ * 不要再自己编扁平字段。
+ */
 export type GuestOwnerSessionRow = {
   sessionId: string;
   title?: GuestSessionTitle;
   agentId: string;
-  projectId: string;
-  createdAt?: string;
-  updatedAt?: string;
-  lastActiveAt?: string;
-  guest: { userId: string; username: string; inviteId: string };
+  project: { id: string; name: string };
+  time?: {
+    createdAt?: string;
+    firstMessageAt?: string;
+    lastMessageAt?: string;
+    lastActivityAt?: string;
+    fileModifiedAt?: string;
+  };
+  task?: unknown | null;
+  peer?: unknown | null;
+  counts?: { user: number; assistant: number; toolResult: number; system: number; total: number };
+  activity?: { state: string };
+  isDefault?: boolean;
+  guest: {
+    userId: string;
+    inviteId: string;
+    createdAt?: string;
+    lastActiveAt?: string;
+    /** coder `0007` 正在补；缺的时候调用方回退成 `userId` 或「访客」，不要崩。 */
+    username?: string;
+  };
 };
 
-async function ownerRequest<T>(path: string): Promise<T> {
-  const response = await fetch(path, { credentials: "same-origin" });
+async function ownerRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await fetch(path, {
+    ...init,
+    credentials: "same-origin",
+    ...(init.body === undefined ? {} : { headers: { "Content-Type": "application/json", ...(init.headers ?? {}) } }),
+  });
   const body = (await response.json().catch(() => undefined)) as unknown;
   if (response.ok) return body as T;
   const envelope = body as { error?: { code?: unknown; message?: unknown } } | undefined;
   const code = typeof envelope?.error?.code === "string" ? envelope.error.code : "request_failed";
-  throw new GuestFailure(code, GUEST_ERROR_COPY[code] ?? code, response.status);
+  // 服务端给了人话就用它（审批这种"具体原因"比通用文案有用）；没给才回退错误码文案。
+  const message = typeof envelope?.error?.message === "string" && envelope.error.message !== ""
+    ? envelope.error.message
+    : GUEST_ERROR_COPY[code] ?? code;
+  throw new GuestFailure(code, message, response.status);
 }
+
+/**
+ * 一条待处理/已处理的访客回复（M3 审批）。
+ *
+ * 后端形状（coder 0010）：`{id, sessionId, text, state, createdAt, approvedAt?, approvedBy?,
+ * user:{id,username}|null, invite:{id,note}|null}`。**只认这一份**；字段若差 1–2 个，改这里的映射，不重写组件。
+ */
+export type GuestReplyState = "pending" | "approved" | "rejected" | "failed";
+
+export type GuestReply = {
+  id: string;
+  sessionId: string;
+  /** 原稿/改稿后的正文（批准时服务端存的投影）。 */
+  text: string;
+  state: GuestReplyState;
+  createdAt: string;
+  approvedAt?: string;
+  approvedBy?: string;
+  user: { id: string; username: string } | null;
+  invite: { id: string; note?: string | null } | null;
+};
 
 export const guestOwner = {
   /** 全部访客会话（不传 filter = 全部）；按 `updatedAt/lastActiveAt` 倒序由调用方决定。 */
@@ -430,6 +546,41 @@ export const guestOwner = {
     const body = await ownerRequest<{ items?: GuestOwnerSessionRow[] }>(`/api/guest/sessions${search}`);
     return body.items ?? [];
   },
+
+  /**
+   * 访客回复（审批用）。`state=pending` = 待批准列表；不传 = `pending`（最常见的入口）。
+   * 时间是服务端给的 ISO；排序由调用方按 `createdAt` 倒序（列表语义"最新的在上"）。
+   */
+  replies: async (filter?: {
+    state?: GuestReplyState | "all";
+    sessionId?: string;
+    userId?: string;
+    inviteId?: string;
+    limit?: number;
+  }): Promise<GuestReply[]> => {
+    const query = new URLSearchParams();
+    query.set("state", filter?.state ?? "pending");
+    if (filter?.sessionId !== undefined) query.set("session", filter.sessionId);
+    if (filter?.userId !== undefined) query.set("user", filter.userId);
+    if (filter?.inviteId !== undefined) query.set("invite", filter.inviteId);
+    if (filter?.limit !== undefined) query.set("limit", String(filter.limit));
+    const body = await ownerRequest<{ items?: GuestReply[] }>(`/api/guest/replies?${query.toString()}`);
+    return body.items ?? [];
+  },
+
+  /** 批准；带 `text` = 改稿（只改投影，不回写 session）。 */
+  approve: async (id: string, text?: string): Promise<GuestReply> =>
+    ownerRequest<GuestReply>(`/api/guest/replies/${encodeURIComponent(id)}/approve`, {
+      method: "POST",
+      body: JSON.stringify(text === undefined ? {} : { text }),
+    }),
+
+  /** 拒绝；`text` 可选（给访客看的说明）；不传则访客看到通用「主人未回复」。 */
+  reject: async (id: string, text?: string): Promise<GuestReply> =>
+    ownerRequest<GuestReply>(`/api/guest/replies/${encodeURIComponent(id)}/reject`, {
+      method: "POST",
+      body: JSON.stringify(text === undefined ? {} : { text }),
+    }),
 };
 
 /* ── 访客段（契约 §7 访客表）────────────────────────────────────────── */

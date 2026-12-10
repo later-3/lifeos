@@ -120,6 +120,12 @@ pending 期间每 3 秒静默拉一次 `messages`；出现 approved 的 assistan
 - **失败行**：assistant 行带 `state:"failed"`、`text:"处理失败，请稍后再试"`；界面显示失败提示（danger 语义色），
   并**撤掉「等待主人处理」、停止轮询**（失败不是"还在等"）。mock 的演示触发：发送文本里带「失败」二字。
 
+### 链接要能给别人打开（LAN 地址）
+
+`inviteLink()` 在 origin 是**本机回环**（`127.0.0.1`/`localhost`/`::1`）且 `GET /api/lan` 有地址时，
+改用 `http://<LAN 地址>:<端口>/g/<码>`；否则用当前 origin。复制成功后的 toast 会显示**实际复制到的地址**
+（拿不到 LAN 时提示"请用本机 IP 手动替换 127.0.0.1"）。纯函数 `guestLinkOf({code, origin, lanList})` 便于测试。
+
 ### 明确不做
 
 主人侧访客组/审批 UI、审批/改稿/拒绝（M3）、真 API 联调（M2e/M2d）、e2e；
@@ -140,15 +146,74 @@ M1 的注册/登录/设置不动。
 ```
 
 - **数据**：`guestOwner.sessions()` → `GET /api/guest/sessions`（**owner API**，本地主人、无 guest cookie，可选 `?user/?invite/?agent`）。
+  行是**普通 session row + `guest` 关联**：时间在 `time.lastActivityAt/lastMessageAt/createdAt`、项目在 `project.name`、
+  访客名在 `guest.username`（缺失回退 `userId`）；**没有**顶层 `projectId/createdAt/lastActiveAt`（C4 同款：mock 与夹具必须照抄真响应）。
   它与访客侧的 `guestAuth` 是两个调用面：前者回答"所有人"，后者按 cookie 过滤到"我自己"并会触发 mock 探测。
 - **排序**：用户按最近活跃倒序；用户内会话按时间倒序，按天分桶（今天 / 昨天 / 日期）。
 - **点开**：走 App 的 `openSession`（现有普通 session 视图，含工具），不新造消息渲染。
 - **不显示邀请码明文**：行里只有 `username` 与会话信息；码的管理在设置·访客（M1）。
 - **不做**（M3/M4）：回复框、审批、改稿/拒绝、未读/read。
 
+## M3：主人侧审批（2026-12-09）
+
+「访客」组里会话列表之前的「**待批准 (n)**」子块：
+
+- 数据：`guestOwner.replies()` → `GET /api/guest/replies?state=pending`；行 `{id,sessionId,text,state,createdAt,user:{id,username}|null,invite:{id,note}|null}`；
+- 行头：`username · 码备注 · 相对时间`；原稿 2 行截断；展开 → textarea 预填原稿；
+- 三个动作：**批准**（发 `{text}`，改稿只改投影）、**批准原文**（发 `{}`）、**拒绝**（发 `{}`；带 text 时是给访客的说明）；
+- 成功后该行从待批准列表移除（乐观）+ 重新拉一次计数；失败保留 textarea 内容并 toast 服务端原因；
+- 没有待批准 → 整块不渲染（与 G10 同原则）。
+- **实时性**：访客在另一台设备上的新会话/新回复，主界面靠 `visibilitychange`（仅可见时）+ `window.focus` + 「访客」组**展开时每 10 秒**轮询感知；
+  重拉是静默的（不闪骨架、失败不清已显示内容）。后端不广播（无 SSE），这是 2026-12-09 演示卡住的根因。
+
+## B1：一套界面两种身份（单壳，2026-12-10）
+
+`/g/<码>` **登录后渲染的就是主人那套 App**（`App.tsx` 的同一个 `OwnerApp`），不是第二套页面：
+
+- 身份：`frontend/src/principal.ts` 的 `resolvePrincipal()` —— `/g/<码>` 且 `GET /api/guest/me` 成功 → `guest`；
+  401/网络错误 → `guest-entry`（仍走现有注册/登录页）；其余 → `owner`。
+- 取数：`frontend/src/api/transport.ts` 只决定前缀（owner `/api`、guest `/api/guest`）；**B1 只搭骨架**，
+  App 里既有取数调用下一片再替换。
+- 入口差异（宿主只按 `principal.kind` 决定"有没有"）：访客 **没有** rail 上的「设置」、**没有**助手行的「配置/删除」；
+  顶栏显示访客用户名 + 登出；三栏/列宽/组件与主人完全一致。
+- 访客不跑主人启动流程：不取 `/api/agents`、`/api/profile`、`/api/runtime`。
+- **实时**：访客也连**同一条** `/api/events`（`api/guest-live.ts` 的 `createGuestLiveStore`），
+  只收"自己会话 id 集合"的帧，其余丢弃（后端通道暂无鉴权，先用白名单挡，todo #89/#92）；
+  旧访客页的 3 秒轮询已删除，改为「切回可见/聚焦」补拉。对话区渲染（含工具过程/流式/状态点）在 B3 接同一套 `MessageView` + 流式状态机。
+- 未登录（`guest-entry`）仍显示现有注册/登录页；**注册/登录成功 → 同 URL `location.replace()` 重载一次进入新壳**（实测 43135：cookie 已写入、reload 后立刻进壳，而单页内 `resolvePrincipal()` 在真实链路不可靠；`onEntered` 仍保留作先手，重载是兜底）；登录后不再渲染门户主界面（B4 删旧页）。
+- 旧门户文案：页脚「由主人授权 · Life OS」、范围行「已授权」（不再说"只读"，访客工具已全开）。
+
+## B2：访客左栏数据（2026-12-10）
+
+- 新增 `api/guest-workspace.ts`：`loadGuestWorkspace(principal)` 经 `transportOf(principal)` 取
+  `GET /api/guest/scopes`（助手 + 项目，同一 agentId 的多个 project **聚成一个助手行**）与
+  `GET /api/guest/sessions`（真形状），映射成主人同一套 `Agent / Group / SessionRow`——左列组件一行未改。
+- 会话行的项目名来自 scope 的 `projectName`（不是 id 猜测）；三层层级与主人一致：助手 → 项目 → 会话。
+- 访客身份下隐藏：设置、助手配置/删除、项目「＋」与项目概览（解绑/任务卡入口）、主人侧的「访客」组。
+- 访客点会话只切选中态（`openSession` 早返回），**不调** `/api/agents/.../sessions/:id`；消息区在 B3 接。
+
+## B3：访客对话区（2026-12-10）
+
+`/g/<码>` 打开会话后是与主人**同一套**对话区（`views/guest-conversation.tsx`，懒加载）：同 `MessageView`、同输入框、
+同流式状态机。
+
+- 历史：`GET /api/guest/sessions/:id/messages` → `MessageView`。条目三种（B3b）：user / assistant 文本，
+  以及 `{kind:"tool", name, status, argsSummary, at}` 工具条目（无 `role`、**无输出正文**）——工具条目走
+  `MessageView` 的 toolCall 块（`resultLength: 0` 表达"结果已终结、正文不在"），折叠行显示名称 + `argsSummary` + 完成/出错，
+  **没有结果区、不造输出**；pending/rejected/failed 回合的工具条目由后端闸门过滤，前端不再判一遍；
+- 发送：`guestAuth.sendMessage`（`/api/guest/sessions/:id/messages`），乐观插入 + `pending`「等待主人处理」；**没有轮询**（旧 3 秒轮询已删）。访客身份下主人 Composer 的发送函数也加了 guard（任何落到它的路径都改走 guest 端点，绝不请求 `/api/agents/.../messages`）；
+- 实时：订阅 `api/guest-live.ts`（B1 已按 sessionId 过滤）的帧 → 喂给主人的 `applyStreamEvent/blocksOfStream`
+  → 工具调用、流式增量、运行状态点全部同一套渲染；`turn idle`/`done` 时补拉一次历史（事件驱动，不轮询）；
+- 「＋ 新建会话」走 `guestAuth.createSession`，建完直接打开；**访客没有"草稿态"，按钮恒可用**（主人仍是"已在该项目空草稿里→禁用"）；
+- 消息头与过程区与主人同一套：`authorName`（助手 = scope 的 `agentName`、user = 访客用户名）+ `avatar`（`AgentAvatar`/`UserAvatar`，默认 22px）；流式行传 `process` + `responseBar`，工具/思考收进可折叠过程条（`data-process="folded"`）。
+- 访客看不到主人动作（设置/配置/删除/重试；会话行 `readOnly`：无「历史/重命名/删除」）；标题写「由主人授权 · 回复直接可见」；`MessageView` 的「复制」是共用组件的行为（复制自己的文本），保留。
+
+**已知限制（B3b 由后端补）**：`GET .../messages` 不含工具条目——刷新后历史里的过程消失，只有实时能看到。
+
 ## 验收
 
-- 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）。
+- 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）、`frontend/test/guest-approval.mjs`（12 条：待批准/批准带改稿/批准原文/拒绝/空态/失败）、
+`frontend/test/guest-shell.mjs`（25 条：B3 的对话区历史/实时帧上屏/别人帧丢弃/发送+pending/approved/无主人动作；单壳三栏/无设置/无助手动作/顶栏身份/不调主人端点/事件通道 + 访客左栏数据（助手行、项目分组、会话 title、无主人访客组）+ 主人路径回归）。
 - 证据：Task `0002` 的 `evidence/shots/`（注册、登录、首页、无效码、设置·邀请码、设置·用户、手机）。
 
 ## 明确不做（v1）

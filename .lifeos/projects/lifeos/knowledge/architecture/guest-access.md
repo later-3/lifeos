@@ -49,7 +49,7 @@
 | 段 | 端点 |
 |---|---|
 | 访客 | `GET /api/guest/invite/:code` · `POST /register` · `POST /login` · `POST /logout` · `GET|PATCH /me` · `GET /scopes` |
-| 主人 | `GET|POST /api/guest/invites` · `PATCH|DELETE /invites/:id` · `POST /invites/:id/rotate|revoke` · `GET /invites/:id/users` · `POST /users/:id/disable|enable|approve|login-code` · `GET /audit` |
+| 主人 | `GET|POST /api/guest/invites` · `PATCH|DELETE /invites/:id` · `POST /invites/:id/rotate|revoke` · `GET /invites/:id/users` · **`GET /api/guest/users`（全量，`?invite=` 过滤、未知码回空数组）** · `POST /users/:id/disable|enable|approve|login-code` · `GET /audit` |
 | Agent 开关 | `PUT /api/agents/:id/external {enabled}` → 写 `agent.json.external` + 广播 `agents_changed` |
 
 - 响应：列表 `{items}`、错误 `{error:{code,message}}`（api 2.1）；注册/登录 200，建邀请码 201。
@@ -71,9 +71,12 @@
 - 建会话五步（契约 §3）：`isScopeAllowed` → `createSession(agentId, cwd, projectId, GUEST_TOOL_NAMES)` →
   （allowed 带 feature/task 时才）`setSessionScope` → `appendCustomEntry("lifeos_guest")` → 写 `guest_sessions`。
   `cwd` 走 `cwdOfProject()`（唯一实现），不自己拼 workspace/外部项目的路径。
-- **只读工具是会话级**：`GUEST_TOOL_NAMES = read/grep/find/ls`，经 `createSession` 的第 4 个参数传进
-  `createAgentSession({tools})`（Pi 的白名单）；普通会话仍是 `ALL_TOOL_NAMES`（不外溢）。测试用
-  `session.getActiveToolNames()` 断言真实清单。
+- **工具（当前：临时全开）**：2026-12-10 用户拍板，访客会话**不传**白名单 → 走默认全集 `ALL_TOOL_NAMES`
+  （含 `bash/write/edit/powershell` 与 `lifeos_*`）。演示期口径："能读就读，能写就写，包括工具调用"。
+- **收回方式（保留待用）**：常量 `GUEST_TOOL_NAMES = read/grep/find/ls` 仍在 `src/guest/sessions.ts`，
+  把 `createSession(...)` 的第 4 个参数加回它即可；测试「访客会话工具临时全开」那条会自然变红，作为收回信号（todo #96）。
+- 收窄机制本身没变：`createSession` 的第 4 个参数是**会话级**白名单（Pi `createAgentSession({tools})`），
+  缺省 `ALL_TOOL_NAMES`；所以"全开"只影响访客会话，主人会话照旧。
 - **归属只有一处**：`assertGuestCanAccess(tokenSession, sessionId)`；行不存在 / 不是他的 / scope 已不在 allowed
   → 一律 **404 `session_not_found`**。
 - **待落盘会话**：Pi 延迟到第一条用户消息才写会话文件，所以 M2a 建出来的会话只在内存里。
@@ -94,7 +97,13 @@
   写进投影：`autoReply ? approved : pending`；失败/空文本 → `failed`。202 返回 `{messageId, state}`。
 - **`messageId` = 这一轮的 `turnId`**：202 是同步返回（那时 user 条目还没落盘），而 `turnId` 随 origin 一起落盘，
   所以读侧 user 消息的 `id` 用它 —— 前端拿 202 的 id 就能对上列表里的那条。
-- `GET /api/guest/sessions/:id/messages` → `{items:[{id, role:"user"|"assistant", text, at, state?}]}`：
+- `GET /api/guest/sessions/:id/messages` → `{items:[...]}`，两种条目：
+  - **文本**：`{id, role:"user"|"assistant", text, at, state?}`（字段与顺序不变）；
+  - **工具**（B3b）：`{kind:"tool", id, name, status:"ok"|"error", argsSummary?, at}`，
+    只对**已批准的回合**出现，顺序按会话文件时间（user → 工具 → assistant 文本）；
+    `argsSummary` ≤80 字符 + 省略号（command 原文 / path 取 basename / 其余 JSON），**工具输出一律不下发**。
+    pending / rejected / failed 的回合工具随文本一起丢弃（同一个闸门，不另立规则）。
+
   自己的 user 消息（`speaker.kind==="guest"` 且 userId 匹配）+ **approved** 投影 + **failed 的通用提示**
   （`{text:"处理失败，请稍后再试", state:"failed"}`，id 用投影行 id、不透出原始错误）；
   **pending / rejected 不出现**；按 `at` 升序。`failed` 属消息可见性、不是审批态——
@@ -112,4 +121,22 @@
 - M1（邀请码/身份）的入口是同目录 `guest-m1.mjs`（mock + `--real`）。
 - 浏览器 UI flow（P1–P3）：`scripts/e2e/guest-ui.mjs`（Playwright + 同进程 stub；截图落 `evidence/p1/evidence/`）。
   已知缺陷：刷新 `/g/:code` 后访客首页渲染 `SessionRow.title` 的 `{raw,display}` 对象会崩（React #31，待修）。
+
+## 10 审批（M3）
+
+| 端点（主人段） | 说明 |
+|---|---|
+| `GET /api/guest/replies?state=&session=&user=&invite=&limit=` | 缺省 `state=pending`；`state=all` 不筛；非法值 400。形状 `{items:[{id,sessionId,text,state,createdAt,approvedAt?,approvedBy?,user:{id,username}\|null,invite:{id,note}\|null}]}`。user/invite 由 `guest_sessions` 索引 join 出来（投影只记 sessionId） |
+| `POST /api/guest/replies/:id/approve {text?}` | `pending → approved`，写 `approved_at/approved_by="owner"`；**带 text 只改 `guest_replies.text`**（契约 §4：不回写 session 文件） |
+| `POST /api/guest/replies/:id/reject {text?}` | `pending → rejected`；访客读侧自动不可见（`visibleMessagesOf` 只放 approved/failed） |
+
+- 错误码：不存在 404 `reply_not_found`；已处理过 409 `reply_not_pending`；空改稿/非字符串 400 `invalid_request`。
+- 状态机单向：`pending → approved | rejected`，终态不可复活（重复处理 409）。
+- **限流**：发消息按 guest user **20 条/分钟**（`MESSAGE_RATE_LIMIT`），超限 429 `rate_limited` + `Retry-After`。
+  口径：**计"被受理的请求"**——`session_running`（409）那次 `refundRateLimit()` 退还，否则客户端重试会耗尽额度。
+
+> **SPA 回退的坑（2026-12-10 实测）**：前端按契约调了一个后端**没实现**的 `GET /api/guest/users`，
+> 请求命中 `serveStatic` 的页面回退 → **200 + HTML** → `response.json()` 抛错 → `Promise.all` 整体 reject
+> → 设置页整页「连不上服务器」。**新增管理接口时，除了实现它，还要检查前端已经在调它**；
+> 反过来，前端调一个不存在的 `/api/*` 表现为"连不上"，不是 404。
 

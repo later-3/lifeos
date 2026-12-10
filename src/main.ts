@@ -10,6 +10,7 @@ import { backfillUserLayer } from "./user-layer-backfill.ts";
 import { backfillChildLinksOnce } from "./child-link-backfill.ts";
 import { syncCompactionSettings } from "./compaction-settings-file.ts";
 import { log } from "./logging.ts";
+import { lanAddresses } from "./lan.ts";
 
 const portArg = process.argv.find((arg) => arg.startsWith("--port="));
 const port = portArg === undefined ? 43120 : Number(portArg.slice("--port=".length));
@@ -81,9 +82,17 @@ if (compactionSync.ok) {
  */
 const server = createAdaptorServer({ fetch: createApp().fetch }) as unknown as import("node:http").Server;
 attachEventSocket(server);
-server.listen(port, "127.0.0.1", () => {
+server.listen(port, "0.0.0.0", () => {
   const info = server.address() as { port: number };
   console.log(`Life OS 后端已启动: http://127.0.0.1:${info.port}（家目录 ${home}）`);
+  /*
+   * 绑 `0.0.0.0` 之后，同一局域网的手机/平板也能打开（场景一 D4：让局域网能访问就够了，
+   * **不做** `--host`/`LIFEOS_HOST`/“局域网模式”/路径白名单 —— 那些是给公网用的，这里只是换一行绑定）。
+   * 多打一行局域网地址，省得用户自己去 `ifconfig` 找 IP；找不到（没连 Wi-Fi / 只有回环）就跳过。
+   */
+  for (const address of lanAddresses()) {
+    console.log(`Life OS 局域网地址: http://${address}:${info.port}/（同一 Wi-Fi 下的设备可打开）`);
+  }
   if (proxySetup.installed) {
     console.log(`出站代理已按环境变量启用：${proxySetup.proxy}（NO_PROXY 命中的地址仍直连）`);
   } else {

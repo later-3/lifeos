@@ -55,7 +55,30 @@ function Centered({ children }: { children: React.ReactNode }) {
   );
 }
 
-export default function GuestPortal({ code }: { code: string }) {
+export default function GuestPortal({ code, onEntered }: {
+  code: string;
+  /**
+   * 注册/登录成功后的回调（B3 修复）：**App 的 principal 只在挂载时解析一次**，
+   * 入口页内部登录成功后必须让 App 重新解析身份，否则 cookie 有了、界面还停在旧门户，要手动刷新。
+   */
+  onEntered?: () => void;
+}) {
+  const entered = useRef(false);
+  /*
+   * 注册/登录成功后的"进入新壳"。
+   *
+   * **演示优先：直接重载一次**（2026-12-10 实测 43135：cookie 已写入、reload 后立刻进壳，
+   * 而 `onEntered → resolvePrincipal()` 在真实链路上不可靠——首屏 `resolveMode()` 的判定/竞态
+   * 会让 `me()` 落回 401，界面停在入口页）。重载是一次同 URL 导航，200ms 级别，用户无感。
+   * `onEntered` 仍保留：单页内重解析能成功时先切壳，重载只是兜底（顺序：先回调，随后 replace）。
+   */
+  const notifyEntered = () => {
+    if (entered.current) return;
+    entered.current = true;
+    onEntered?.();
+    // 同 URL 替换（不新增历史条目）；`replace` 避免用户点返回又回到"已登录的入口页"。
+    window.location.replace(window.location.href);
+  };
   const toast = useToast();
   const [phase, setPhase] = useState<Phase>("loading");
   const [tab, setTab] = useState<Tab>("register");
@@ -66,7 +89,8 @@ export default function GuestPortal({ code }: { code: string }) {
   /* ── 会话与聊天（M2c）── */
   const [view, setView] = useState<"home" | "chat">("home");
   const [activeSession, setActiveSession] = useState<GuestSessionRow>();
-  const [messages, setMessages] = useState<GuestMessage[]>();
+  /** 旧门户只画文本行（工具条目属于 B3 对话区）；类型也就收窄到文本条目。 */
+  const [messages, setMessages] = useState<Array<Extract<GuestMessage, { role: "user" | "assistant" }>>>();
   const [messageError, setMessageError] = useState<string>();
   const [composer, setComposer] = useState("");
   const [sending, setSending] = useState(false);
@@ -126,6 +150,7 @@ export default function GuestPortal({ code }: { code: string }) {
       setDraftEmail(profile.user.email);
       if (profile.user.status === "pending") { setPhase("pending"); return; }
       setPhase("home");
+      notifyEntered();
       await loadScopes();
     } catch (cause) {
       if (!alive.current) return;
@@ -174,6 +199,7 @@ export default function GuestPortal({ code }: { code: string }) {
       setLoginCode("");
       if (profile.user.status === "pending") { setPhase("pending"); return; }
       setPhase("home");
+      notifyEntered();
       await loadScopes();
     } catch (cause) {
       if (!alive.current) return;
@@ -234,13 +260,14 @@ export default function GuestPortal({ code }: { code: string }) {
     try {
       const items = await guestAuth.messages(sessionId);
       if (!alive.current) return;
-      setMessages(items);
+      // 旧门户（B4 删）只画文本行；工具条目是 B3 对话区的事（这里跳过，不另画一套）。
+      setMessages(items.filter((item): item is Extract<GuestMessage, { role: "user" | "assistant" }> => "role" in item));
       // 已经出现 approved 的 assistant 了 → pending 提示可以撤掉（它已经兑现）。
       setPending((current) => {
         if (current === undefined || current.sessionId !== sessionId) return current;
         // 出现任何 assistant 行（approved 回复或 failed）都说明这一轮有结果了：
         // 撤掉「等待主人处理」并停止轮询。failed 不是"还在等"。
-        return items.some((message) => message.role === "assistant") ? undefined : current;
+        return items.some((message) => "role" in message && message.role === "assistant") ? undefined : current;
       });
     } catch (cause) {
       if (alive.current && !silent) setMessageError(guestErrorText(cause));
@@ -299,11 +326,24 @@ export default function GuestPortal({ code }: { code: string }) {
     }
   }, [activeSession, composer, refreshMessages, sending]);
 
-  /** pending 期间每 3 秒静默拉一次（mock 会在 6 秒后"自动批准"；真实实现由主人批准后可见）。 */
+  /**
+   * pending 期间**不再轮询**（B1 追加：访客与主人一样走 `/api/events`，见 `api/guest-live.ts`；
+   * 这条旧路径是 M2c 的临时方案，用户明确要求"不要发完等几秒轮询才看到回复"）。
+   * 现在只在**切回本页/重新聚焦**时补拉一次（事件驱动；配合事件通道的推送）。
+   * 真实主人在 M3 批准后，批准会触发一次会话事件，B3 的对话区据此更新。
+   */
   useEffect(() => {
     if (pending === undefined) return;
-    const timer = setInterval(() => { void refreshMessages(pending.sessionId, true); }, 3000);
-    return () => clearInterval(timer);
+    const refresh = () => {
+      if (document.visibilityState !== "visible") return;
+      void refreshMessages(pending.sessionId, true);
+    };
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("focus", refresh);
+    return () => {
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("focus", refresh);
+    };
   }, [pending, refreshMessages]);
 
   /* ── 加载 ── */
@@ -437,7 +477,7 @@ export default function GuestPortal({ code }: { code: string }) {
         </div>
         <p className="mt-3 flex items-center gap-2 text-micro text-ink-500">
           <AppIcon name="info" size={12} />
-          只读访问 · 由 Life OS 提供
+          由主人授权 · Life OS
           {mock && <span className="rounded-control bg-hover px-1.5 py-0.5 text-micro text-ink-700 ring-1 ring-line">演示数据</span>}
         </p>
       </main>
@@ -480,7 +520,7 @@ export default function GuestPortal({ code }: { code: string }) {
                 hint="在下面输入你的问题；回复会先经过主人，他批准后出现在这里。" />
             )}
             {(messages ?? []).map((message) => (
-              message.role === "assistant" && message.state === "failed" ? (
+              "role" in message && message.role === "assistant" && message.state === "failed" ? (
                 /* 失败行：不是回复，是"这次没成"。用与错误条同一套语义色，并停止等待。 */
                 <div key={message.id} data-testid="guest-message" data-role="assistant" data-state="failed"
                   className="flex items-start gap-2 self-start rounded-control bg-danger-soft px-3 py-2 text-meta text-danger ring-1 ring-danger/20">
@@ -584,7 +624,7 @@ export default function GuestPortal({ code }: { code: string }) {
                 <span className="min-w-0 flex-1 truncate text-body text-ink-900">
                   {scope.label ?? `${scope.agentId} · ${scope.projectId}`}
                 </span>
-                <span className="shrink-0 text-micro text-ink-500">只读</span>
+                <span className="shrink-0 text-micro text-ink-500">已授权</span>
               </div>
             ))}
           </div>
@@ -657,7 +697,7 @@ export default function GuestPortal({ code }: { code: string }) {
 
         <p className="flex items-center gap-2 px-1 text-micro text-ink-500">
           <AppIcon name="info" size={12} />
-          只读访问 · 由 Life OS 提供
+          由主人授权 · Life OS
           {mock && <span className="rounded-control bg-hover px-1.5 py-0.5 text-micro text-ink-700 ring-1 ring-line">演示数据</span>}
         </p>
       </main>

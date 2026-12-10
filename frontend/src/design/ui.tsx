@@ -558,7 +558,7 @@ export function Segmented<T extends string>({ value, options, onChange }: {
  * 因为它属于元信息，且左边 Agent 列已经表达了"和谁"。
  * 第二行：`[参与者小头像] 对端 · Task · 状态`（"和谁、属于什么、现在怎样"）。
  */
-export function SessionRow({ selected, title, titleFallback, participants, meta, status, leading, onSelect, onRename, onHistory, onDelete, renameValue, renaming, onRenameChange, onRenameCommit, onRenameCancel, testId }: {
+export function SessionRow({ selected, title, titleFallback, participants, meta, status, leading, onSelect, onRename, onHistory, onDelete, renameValue, renaming, onRenameChange, onRenameCommit, onRenameCancel, testId, readOnly = false }: {
   selected: boolean;
   title: string;
   titleFallback: boolean;
@@ -578,6 +578,11 @@ export function SessionRow({ selected, title, titleFallback, participants, meta,
   onRenameChange: (value: string) => void;
   onRenameCommit: (value: string) => void;
   onRenameCancel: () => void;
+  /**
+   * 只读（访客身份）：不渲染「会话历史/重命名/删除」三个动作。
+   * 访客没有这些能力（后端也没有对应端点），出现就是假控件（2026-12-10 演示实测泄漏）。
+   */
+  readOnly?: boolean;
 }) {
   /*
    * **薄包装，不是第二份实现**（Task 0017 · P3）。
@@ -605,13 +610,13 @@ export function SessionRow({ selected, title, titleFallback, participants, meta,
       onRenameChange={onRenameChange}
       onRenameCommit={onRenameCommit}
       onRenameCancel={onRenameCancel}
-      actions={
+      actions={readOnly ? undefined : (
         <>
           <IconButton label="会话历史" size="sm" onClick={(event) => { event.stopPropagation(); onHistory(); }}><AppIcon name="history" size={14} /></IconButton>
           <IconButton label="重命名会话" size="sm" onClick={(event) => { event.stopPropagation(); onRename(); }}><AppIcon name="pencil" size={14} /></IconButton>
           <IconButton label="删除会话" size="sm" onClick={(event) => { event.stopPropagation(); onDelete(); }}><AppIcon name="trash" size={14} /></IconButton>
         </>
-      }
+      )}
       onClick={onSelect}
     />
   );
