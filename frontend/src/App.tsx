@@ -526,6 +526,20 @@ function OwnerApp({ principal }: { principal: Principal }) {
    * 渲染层只问这一个布尔值决定"有没有某个入口"；取数走 `api/transport.ts`（B2 接）。
    */
   const isOwner = principal.kind === "owner";
+  /**
+   * 启动兜底（Demo1 P1）：首个事件通道 `snapshot` 到了没有。
+   * 10 秒没到 → 顶部给「连接不上后端」+ 重试（不白屏，也不挡本地已缓存的界面）。
+   * 测试可用 `window.__lifeosBootTimeoutMs` 缩短（只读一个数字，不改变正常路径）。
+   */
+  const [channelReady, setChannelReady] = useState(false);
+  const [bootTimedOut, setBootTimedOut] = useState(false);
+  useEffect(() => {
+    if (channelReady) { setBootTimedOut(false); return; }
+    const override = (window as { __lifeosBootTimeoutMs?: unknown }).__lifeosBootTimeoutMs;
+    const ms = typeof override === "number" && Number.isFinite(override) && override > 0 ? override : 10_000;
+    const timer = window.setTimeout(() => { if (connectionRef.current === undefined) setBootTimedOut(true); }, ms);
+    return () => window.clearTimeout(timer);
+  }, [channelReady]);
   /*
    * 工作区（Task 0017 · P5）：agents / agent / profile / groups / selectedProjectId /
    * collapsedGroups / loaded 整块搬进 `hooks/useWorkspace.ts`；折叠持久化抽到
@@ -3464,6 +3478,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     const channel = createEventChannel({
       snapshot: (snapshot) => {
         logger.debug("transport", "channel-snapshot");   // debug 只本地，不上报
+        setChannelReady(true);
         if (!isOwner) {
           /*
            * 访客不消费主人的流式快照，但**必须**在这里记下 connectionId 并补报一次焦点——
@@ -6127,6 +6142,16 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
 
   return (
     <div className="relative flex bg-surface text-ink-900" style={{ height: "var(--app-height, 100dvh)" }}>
+      {bootTimedOut && !channelReady && (
+        <div role="alert" data-testid="boot-offline"
+          className={`fixed left-1/2 top-3 -translate-x-1/2 ${LAYER_CLASS.toast} flex items-center gap-2 rounded-panel bg-danger-soft px-3 py-2 text-meta text-danger ring-1 ring-danger/20`}
+          style={surfaceStyle("toast")}>
+          <span>连接不上后端（10 秒没收到服务端消息）。检查服务是否在运行。</span>
+          <Button size="sm" data-testid="boot-offline-retry" className="pointer-events-auto ml-1" onClick={() => { window.location.reload(); }}>
+            重试
+          </Button>
+        </div>
+      )}
       {!isMobile && (
         <NavRail
           groups={isOwner ? railGroupsAll : railGroupsAll.map((group) => ({ ...group, items: group.items.filter((item) => item.key !== "settings") }))}
