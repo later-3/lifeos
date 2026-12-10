@@ -278,17 +278,21 @@ async function mockApi(page, calls, options = {}) {
   await page.waitForSelector('[data-testid="guest-username"]', { timeout: 8000 }).catch(() => {});
   await page.locator('[data-testid="guest-username"]').fill("新访客");
   await page.locator('[data-testid="guest-email"]').fill("fresh@example.com");
+  // 标记：注册成功后的"进入新壳"走**同 URL 重载**（真实链路实测：单页重解析不可靠）。
+  // 重载后新文档里这个标记不存在 → 用它证明重载确实发生，而不是断言"看起来进了壳"。
+  await page.evaluate(() => { window.__beforeRegister = true; });
   await page.locator('[data-testid="guest-submit"]').click();
-  // **不刷新**：等 App 重新解析身份后是否进入新壳
-  await page.waitForTimeout(1200);
+  await page.waitForTimeout(2000);
+  const reloaded = await page.evaluate(() => typeof window.__beforeRegister === "undefined").catch(() => false);
   const after = await page.evaluate(() => ({
     rail: document.querySelector('nav[aria-label="左侧图标轨"]') !== null,
     agentsColumn: document.querySelector('[aria-label="助手列"]') !== null,
     portalBanner: (document.body.innerText ?? "").includes("Life OS · 访客"),
     portalScopes: document.querySelector('[data-testid="guest-scopes"]') !== null,
   }));
-  check("T26 注册成功不刷新就进入新壳（有助手列、无旧门户）",
-    after.rail && after.agentsColumn && after.portalBanner === false && after.portalScopes === false, JSON.stringify(after));
+  check("T26 注册成功 → 同 URL 重载进入新壳（有助手列、无旧门户）",
+    reloaded && after.rail && after.agentsColumn && after.portalBanner === false && after.portalScopes === false,
+    `${JSON.stringify(after)} reloaded=${reloaded}`);
   await context.close();
 }
 

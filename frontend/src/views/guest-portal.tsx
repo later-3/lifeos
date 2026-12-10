@@ -64,10 +64,20 @@ export default function GuestPortal({ code, onEntered }: {
   onEntered?: () => void;
 }) {
   const entered = useRef(false);
+  /*
+   * 注册/登录成功后的"进入新壳"。
+   *
+   * **演示优先：直接重载一次**（2026-12-10 实测 43135：cookie 已写入、reload 后立刻进壳，
+   * 而 `onEntered → resolvePrincipal()` 在真实链路上不可靠——首屏 `resolveMode()` 的判定/竞态
+   * 会让 `me()` 落回 401，界面停在入口页）。重载是一次同 URL 导航，200ms 级别，用户无感。
+   * `onEntered` 仍保留：单页内重解析能成功时先切壳，重载只是兜底（顺序：先回调，随后 replace）。
+   */
   const notifyEntered = () => {
     if (entered.current) return;
     entered.current = true;
     onEntered?.();
+    // 同 URL 替换（不新增历史条目）；`replace` 避免用户点返回又回到"已登录的入口页"。
+    window.location.replace(window.location.href);
   };
   const toast = useToast();
   const [phase, setPhase] = useState<Phase>("loading");
