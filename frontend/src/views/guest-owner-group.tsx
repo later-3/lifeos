@@ -52,7 +52,14 @@ function dayLabelOf(key: string): string {
 }
 
 function sessionTimeOf(row: GuestOwnerSessionRow): string | undefined {
-  return row.lastActiveAt ?? row.updatedAt ?? row.createdAt;
+  return row.time?.lastActivityAt ?? row.time?.lastMessageAt ?? row.time?.createdAt;
+}
+
+/** 访客的显示名：后端 `guest.username`（coder 0007 在补）→ `userId` → 「访客」。 */
+function guestNameOfRow(row: GuestOwnerSessionRow): string {
+  const username = row.guest.username?.trim() ?? "";
+  if (username !== "") return username;
+  return row.guest.userId !== "" ? row.guest.userId : "访客";
 }
 
 type UserGroup = {
@@ -171,7 +178,7 @@ export function GuestOwnerGroup({ onOpen }: {
   const users = useMemo<UserGroup[]>(() => {
     const byUser = new Map<string, UserGroup>();
     for (const row of rows ?? []) {
-      const current = byUser.get(row.guest.userId) ?? { userId: row.guest.userId, username: row.guest.username, rows: [], latest: undefined };
+      const current = byUser.get(row.guest.userId) ?? { userId: row.guest.userId, username: guestNameOfRow(row), rows: [], latest: undefined };
       current.rows.push(row);
       const at = sessionTimeOf(row);
       if (at !== undefined && (current.latest === undefined || at > current.latest)) current.latest = at;
@@ -318,9 +325,9 @@ export function GuestOwnerGroup({ onOpen }: {
                           <ClickableRow shape="row" data-testid="guest-owner-session" onClick={() => onOpen(row.agentId, row.sessionId)}
                             className="min-h-11 px-1 py-1 sm:min-h-8">
                             <span className="min-w-0 flex-1">
-                              <span className="block truncate text-body text-ink-900">{sessionTitleText(row.title, row.sessionId)}</span>
+                              <span className="block truncate text-body text-ink-900">{sessionTitleText(row.title, "还没有消息")}</span>
                               <span className="block truncate text-micro text-nav-muted">
-                                {guestNameOf(row.agentId)} · {guestNameOf(row.projectId)} · {relativeTime(sessionTimeOf(row))}
+                                {guestNameOf(row.agentId)} · {row.project.name} · {relativeTime(sessionTimeOf(row))}
                               </span>
                             </span>
                             <AppIcon name="chevron-right" size={12} className="shrink-0 text-ink-300" />

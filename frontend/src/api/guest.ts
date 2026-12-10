@@ -401,15 +401,44 @@ export const guestApi = {
  * 这是**主人视角**，与访客的 `guestAuth.sessions()` 是两个调用面：
  * 后者按 cookie 过滤到"我自己"，前者回答"所有人"。
  */
+/**
+ * 主人段 `GET /api/guest/sessions` 的一行——**照真 API 抄**（2026-12-09 从 43135 实例 curl 到）：
+ *
+ * ```json
+ * { "sessionId": "...", "agentId": "lifeosagent",
+ *   "title": { "raw": "hi", "display": "hi" },
+ *   "project": { "id": "workspace", "name": "workspace" },
+ *   "task": {...}, "peer": null,
+ *   "counts": { "user": 1, ... },
+ *   "time": { "createdAt": "...", "lastMessageAt": "...", "lastActivityAt": "...", ... },
+ *   "activity": { "state": "idle" }, "isDefault": false,
+ *   "guest": { "userId": "gu-...", "inviteId": "gi-...", "username": "xxx" } }
+ * ```
+ *
+ * 它是**普通 session row + guest 关联**：时间在 `time.*` 里、项目在 `project.*` 里，**没有**顶层
+ * `projectId/createdAt/lastActiveAt`。C4 同款教训（mock 形状 ≠ 真 API）：mock/测试夹具必须照抄这段，
+ * 不要再自己编扁平字段。
+ */
 export type GuestOwnerSessionRow = {
   sessionId: string;
   title?: GuestSessionTitle;
   agentId: string;
-  projectId: string;
-  createdAt?: string;
-  updatedAt?: string;
-  lastActiveAt?: string;
-  guest: { userId: string; username: string; inviteId: string };
+  project: { id: string; name: string };
+  time?: {
+    createdAt?: string;
+    firstMessageAt?: string;
+    lastMessageAt?: string;
+    lastActivityAt?: string;
+    fileModifiedAt?: string;
+  };
+  guest: {
+    userId: string;
+    inviteId: string;
+    createdAt?: string;
+    lastActiveAt?: string;
+    /** coder `0007` 正在补；缺的时候调用方回退成 `userId` 或「访客」，不要崩。 */
+    username?: string;
+  };
 };
 
 async function ownerRequest<T>(path: string, init: RequestInit = {}): Promise<T> {

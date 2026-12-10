@@ -140,6 +140,8 @@ M1 的注册/登录/设置不动。
 ```
 
 - **数据**：`guestOwner.sessions()` → `GET /api/guest/sessions`（**owner API**，本地主人、无 guest cookie，可选 `?user/?invite/?agent`）。
+  行是**普通 session row + `guest` 关联**：时间在 `time.lastActivityAt/lastMessageAt/createdAt`、项目在 `project.name`、
+  访客名在 `guest.username`（缺失回退 `userId`）；**没有**顶层 `projectId/createdAt/lastActiveAt`（C4 同款：mock 与夹具必须照抄真响应）。
   它与访客侧的 `guestAuth` 是两个调用面：前者回答"所有人"，后者按 cookie 过滤到"我自己"并会触发 mock 探测。
 - **排序**：用户按最近活跃倒序；用户内会话按时间倒序，按天分桶（今天 / 昨天 / 日期）。
 - **点开**：走 App 的 `openSession`（现有普通 session 视图，含工具），不新造消息渲染。

@@ -24,21 +24,37 @@ const check = (name, ok, detail = "") => {
 const NOW = Date.now();
 const iso = (ms) => new Date(NOW - ms).toISOString();
 const ROWS = [
-  // 小明：今天 + 昨天各一条
+  // **照真 API 抄**（2026-12-09 从 43135 curl 到的形状；C4 同款：夹具不自己编字段）。
   {
-    sessionId: "gs_a1", title: "怎么开始看这个项目", agentId: "lifeosagent", projectId: "workspace",
-    lastActiveAt: iso(10 * 60 * 1000), updatedAt: iso(10 * 60 * 1000), createdAt: iso(3 * 60 * 60 * 1000),
-    guest: { userId: "gu1", username: "小明", inviteId: "inv_x" },
+    sessionId: "gs_a1", agentId: "lifeosagent",
+    title: { raw: "怎么开始看这个项目", display: "怎么开始看这个项目" },
+    project: { id: "workspace", name: "workspace" },
+    task: null, peer: null,
+    counts: { user: 1, assistant: 1, toolResult: 0, system: 0, total: 2 },
+    time: { createdAt: iso(3 * 60 * 60 * 1000), firstMessageAt: iso(3 * 60 * 60 * 1000), lastMessageAt: iso(10 * 60 * 1000), lastActivityAt: iso(10 * 60 * 1000), fileModifiedAt: iso(10 * 60 * 1000) },
+    activity: { state: "idle" }, isDefault: false,
+    guest: { userId: "gu1", inviteId: "gi_x", createdAt: iso(30 * 24 * 60 * 60 * 1000), lastActiveAt: iso(10 * 60 * 1000), username: "小明" },
   },
   {
-    sessionId: "gs_a2", title: "昨天的那个问题", agentId: "lifeosagent", projectId: "workspace",
-    lastActiveAt: iso(26 * 60 * 60 * 1000), updatedAt: iso(26 * 60 * 60 * 1000), createdAt: iso(30 * 60 * 60 * 1000),
-    guest: { userId: "gu1", username: "小明", inviteId: "inv_x" },
+    sessionId: "gs_a2", agentId: "lifeosagent",
+    title: { raw: "昨天的那个问题", display: "昨天的那个问题" },
+    project: { id: "workspace", name: "workspace" },
+    task: null, peer: null,
+    counts: { user: 1, assistant: 1, toolResult: 0, system: 0, total: 2 },
+    time: { createdAt: iso(30 * 60 * 60 * 1000), firstMessageAt: iso(30 * 60 * 60 * 1000), lastMessageAt: iso(26 * 60 * 60 * 1000), lastActivityAt: iso(26 * 60 * 60 * 1000), fileModifiedAt: iso(26 * 60 * 60 * 1000) },
+    activity: { state: "idle" }, isDefault: false,
+    guest: { userId: "gu1", inviteId: "gi_x", createdAt: iso(30 * 24 * 60 * 60 * 1000), lastActiveAt: iso(10 * 60 * 1000), username: "小明" },
   },
   {
-    sessionId: "gs_b1", title: "老张的提问", agentId: "lifeosagent", projectId: "workspace",
-    lastActiveAt: iso(5 * 60 * 60 * 1000), updatedAt: iso(5 * 60 * 60 * 1000), createdAt: iso(6 * 60 * 60 * 1000),
-    guest: { userId: "gu2", username: "老张", inviteId: "inv_y" },
+    sessionId: "gs_b1", agentId: "lifeosagent",
+    // 空标题：显示「还没有消息」，不显示 sessionId（真后端 title.display 可能为空）
+    title: { raw: "", display: "" },
+    project: { id: "workspace", name: "workspace" },
+    task: null, peer: null,
+    counts: { user: 0, assistant: 0, toolResult: 0, system: 0, total: 0 },
+    time: { createdAt: iso(6 * 60 * 60 * 1000), firstMessageAt: iso(6 * 60 * 60 * 1000), lastMessageAt: iso(5 * 60 * 60 * 1000), lastActivityAt: iso(5 * 60 * 60 * 1000), fileModifiedAt: iso(5 * 60 * 60 * 1000) },
+    activity: { state: "idle" }, isDefault: false,
+    guest: { userId: "gu2", inviteId: "gi_y", createdAt: iso(30 * 24 * 60 * 60 * 1000), lastActiveAt: iso(5 * 60 * 60 * 1000), username: "老张" },
   },
 ];
 
@@ -112,6 +128,15 @@ async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
   const sessionsText = await page.locator('[data-testid="guest-owner-group"]').innerText();
   check("T5 展开用户 → 会话列表（2 条）", sessionCount === 2, `${sessionCount} 条`);
   check("T6 按日期分桶（今天/昨天）", /今天/.test(sessionsText) && /昨天/.test(sessionsText), sessionsText.replace(/\n/g, " | ").slice(0, 160));
+  // 真形状回归（C4 同款）：时间取 time.*，不能是「时间未知」；用户名来自 guest.username。
+  check("T6a 会话时间来自 time.lastActivityAt（不是「时间未知」）",
+    !/时间未知/.test(sessionsText) && /10分钟前/.test(sessionsText), sessionsText.replace(/\n/g, " | ").slice(0, 160));
+  check("T6b 用户行显示 guest.username", /小明/.test(sessionsText) && /老张/.test(sessionsText), sessionsText.replace(/\n/g, " | ").slice(0, 160));
+  // 空标题 → 「还没有消息」，不显示 sessionId（展开老张那一条）
+  await page.locator('[data-testid="guest-owner-user"]').filter({ hasText: "老张" }).first().getByRole("button").first().click();
+  await page.waitForTimeout(300);
+  const zhangText = await page.locator('[data-testid="guest-owner-group"]').innerText();
+  check("T6c 空标题显示「还没有消息」而不是 sessionId", /还没有消息/.test(zhangText) && !/gs_b1/.test(zhangText), zhangText.replace(/\n/g, " | ").slice(0, 160));
 
   // 点会话 → 现有普通 session 视图
   await page.locator('[data-testid="guest-owner-session"]').first().click();
