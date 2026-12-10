@@ -1,6 +1,5 @@
 // 进程入口：只校验家目录已安装（安装是 `pnpm home:install` 的事，启动不创建、不覆盖），然后起 HTTP 服务。
 import { createAdaptorServer } from "@hono/node-server";
-import { networkInterfaces } from "node:os";
 import { attachEventSocket } from "./event-socket.ts";
 import { installProxyIfConfigured } from "./http-proxy.ts";
 import { pathExists, resolveHome } from "./home.ts";
@@ -11,26 +10,10 @@ import { backfillUserLayer } from "./user-layer-backfill.ts";
 import { backfillChildLinksOnce } from "./child-link-backfill.ts";
 import { syncCompactionSettings } from "./compaction-settings-file.ts";
 import { log } from "./logging.ts";
+import { lanAddresses } from "./lan.ts";
 
 const portArg = process.argv.find((arg) => arg.startsWith("--port="));
 const port = portArg === undefined ? 43120 : Number(portArg.slice("--port=".length));
-
-/**
- * 本机的局域网 IPv4 地址（启动日志用）。
- *
- * 判据只有两条：`family === "IPv4"` 且 `internal === false` —— 回环与 Docker/utun 之类的虚拟口
- * 一并过滤掉（`internal` 已经排除回环；`vEthernet`/`utun` 这类非 internal 的地址打出来也只是多一行）。
- * 找不到就返回空数组，调用方不打印 —— **不编地址**。
- */
-function lanAddresses(): string[] {
-  const out: string[] = [];
-  for (const entries of Object.values(networkInterfaces())) {
-    for (const entry of entries ?? []) {
-      if (entry.family === "IPv4" && !entry.internal) out.push(entry.address);
-    }
-  }
-  return out;
-}
 
 // 先装代理感知：必须在任何出站请求之前（pi-ai 的 openai SDK 用 globalThis.fetch）。
 // 没有代理变量时这一步什么都不做。原因见 src/http-proxy.ts 顶部。
