@@ -43,6 +43,12 @@ import { BADGE_DEFAULTS, badgeSoft, badgeVarsOf, type BadgePrefs } from "./api/b
 import { cachedBadgePrefs } from "./api/ui-prefs-client";
 import { hasProcess, statsOf, type ProcessStats } from "./api/process-stats";
 import { guestCodeFromPath } from "./api/guest-path";
+import { resolvePrincipal, type Principal, type ResolvedPrincipal } from "./principal";
+import { guestAuth, guestErrorText, sessionTitleText } from "./api/guest";
+import { createGuestLiveStore, type GuestFrame } from "./api/guest-live";
+import { loadGuestWorkspace, sessionRowOf } from "./api/guest-workspace";
+/** B3：对话区只在访客身份下用（首屏预算只剩 ~2 KB，按需加载；主人首屏不背它）。 */
+const GuestConversation = lazy(() => import("./views/guest-conversation").then((module) => ({ default: module.GuestConversation })));
 import { processOpenOf } from "./api/response-fold";
 import { SessionBar, type SessionBarTurn } from "./views/session-bar";
 import { MessageRail, type RailTickView } from "./views/message-rail";
@@ -101,7 +107,7 @@ import type { PeerTarget } from "./views/PeerPanel";
 import { NavRail } from "./design/rail";
 import { DragHandle, ResizeColumn } from "./design/resize-column";
 import { ConfirmDialog } from "./design/overlay";
-import { ComposerButton, EmptyState, IconButton, Label, Row, SessionRow, Skeleton, ClickableRow, Spinner } from "./design/ui";
+import { Button, ComposerButton, EmptyState, IconButton, Label, Row, SessionRow, Skeleton, ClickableRow, Spinner } from "./design/ui";
 import { SessionTreeToggle } from "./views/session-tree-toggle";
 import { buildHeaderSegments, findSessionRow, headerTaskOf, headerTitleOf, joinHeaderSegments, taskTitleKey } from "./api/header-strip";
 import { reviewPathFromCache, reviewSourcesPath, withReviewPath } from "./api/review-sources-url";
@@ -492,7 +498,34 @@ function userBlocks(text: string, images: readonly PendingImage[]): Block[] {
  * 主人应用（原 `App`）。改名只为让入口分流有一个明确的另一端：
  * `App` → `/g/<code>` 走访客页，否则走这里（场景一 M1）。
  */
-function OwnerApp() {
+/** B3：guest 新建出来的会话行（owner 行形状），用于把左栏列表补上一条。 */
+function guestCreatedRowOf(created: { sessionId: string; title?: { raw: string; display: string } }, agentId: string, project: Project, nowIso: string) {
+  return sessionRowOf({
+    sessionId: created.sessionId,
+    ...(created.title !== undefined ? { title: created.title } : {}),
+    agentId,
+    project: { id: project.id, name: project.name },
+    time: { createdAt: nowIso, lastActivityAt: nowIso, fileModifiedAt: nowIso },
+    // owner 行形状要求 guest 归属；刚建的会话属于当前访客自己（`principal` 里有 user，这里只用于映射占位）。
+    guest: { userId: "", inviteId: "" },
+  });
+}
+
+/** B3：当前访客会话的标题（左栏行 → title.display）；找不到给「对话」。 */
+function guestTitleOf(groups: Group[], sessionId: string): string {
+  for (const group of groups) {
+    const row = group.sessions.find((item) => item.sessionId === sessionId);
+    if (row !== undefined) return sessionTitleText(row.title, "对话");
+  }
+  return "对话";
+}
+
+function OwnerApp({ principal }: { principal: Principal }) {
+  /**
+   * B1（单壳）：访客渲染的是**同一个 App**，只是入口与数据来源不同。
+   * 渲染层只问这一个布尔值决定"有没有某个入口"；取数走 `api/transport.ts`（B2 接）。
+   */
+  const isOwner = principal.kind === "owner";
   /*
    * 工作区（Task 0017 · P5）：agents / agent / profile / groups / selectedProjectId /
    * collapsedGroups / loaded 整块搬进 `hooks/useWorkspace.ts`；折叠持久化抽到
@@ -1426,6 +1459,8 @@ function OwnerApp() {
   }, [sessionId, agent?.id]);
   // —— 用户档案（你本人）：取一次；失败不阻断界面（只是没头像/用默认名） ——
   useEffect(() => {
+    // B1：访客不取主人的档案（那是主人端点）；访客名字来自 principal.user。
+    if (!isOwner) return;
     let alive = true;
     void fetch("/api/profile").then((r) => r.ok ? r.json() : undefined)
       .then((data: { id?: unknown; name?: unknown; avatar?: unknown } | undefined) => {
@@ -2665,6 +2700,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   // 要重取一次列表 —— 否则会出现"数字对了、点还在呼吸"的反向不一致（与 2026-11-05 那个
   // "点在有数字没有"同一族，两次都是两条呈现路径各自为政）。重取只在**真不一致**时发生。
   useEffect(() => {
+    // B1：运行态对账是主人端点（/api/runtime）；访客不轮询它。
+    if (!isOwner) return;
     let cancelled = false;
     const reconcileRunning = async () => {
       if (document.visibilityState !== "visible") return;   // 后台标签页不做无意义请求
@@ -2932,6 +2969,19 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   }
 
   async function openSession(a: Agent, sid: string, scope?: ProjectScope) {
+    if (!isOwner) {
+      /*
+       * B2：访客**不能**走访主的会话详情端点（`GET /api/agents/.../sessions/:id`）。
+       * 这里只把"当前会话"指过去（左栏选中态正确）；消息区在 B3 用 guest 端点接。
+       */
+      setAgent(a);
+      ctx.current = { agentId: a.id };
+      setSessionId(sid);
+      setMessages([]);
+      setMeta(undefined);
+      setResolving(false);
+      return;
+    }
     trail("open-session");
     resetChatState();
     setTailError(undefined);              // 切会话：旧会话的失败残留不带到新会话
@@ -3011,6 +3061,19 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   }
 
   async function selectAgent(a: Agent) {
+    if (!isOwner) {
+      // B2：访客的"切助手"不走 `/groups`（主人端点），直接用已取到的 guest 分组。
+      setAgent(a);
+      ctx.current = { agentId: a.id };
+      setSessionId(undefined);
+      setMessages([]);
+      setResolving(false);
+      const groups = guestGroupsRef.current[a.id] ?? [];
+      setGroups(groups);
+      setSelectedProjectId(groups[0]?.project.id);
+      setShowGroups(true);
+      return;
+    }
     /*
      * 切助手 = 一次新的会话解析（Task 0019）：列表要重取，之后还要挑这个助手的默认/最近会话。
      * 这段期间不写"没有会话"的结论 —— 实测（列表接口慢 500ms）改前会先画
@@ -3340,6 +3403,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   // 被动订阅者（右侧"与其他 Agent 对话"面板要自己挑属于对端会话的事件）。
   // 复用同一条 SSE 连接：服务端把对端会话加进 focus.watching 后，细节事件本来就会推到这里。
   const liveSubscribers = useRef<Set<(event: unknown) => void>>(new Set());
+  /**
+   * 访客的实时帧（B1 追加）：**同一个事件通道**，按"自己的会话 id 集合"过滤。
+   * B3 的对话区消费这个 store；B1 只负责"连上 + 过滤 + 丢弃别人的帧"。
+   */
+  const guestLive = useRef(createGuestLiveStore()).current;
+  const guestOwnSessions = useRef<Set<string>>(new Set());
+  /** 访客左栏数据（按 agentId 分组；B2 由 `loadGuestWorkspace()` 填，切助手时直接取）。 */
+  const guestGroupsRef = useRef<Record<string, Group[]>>({});
   const liveEvents = useRef({
     subscribe(listener: (event: unknown) => void) {
       liveSubscribers.current.add(listener);
@@ -3362,14 +3433,37 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
      *
      * 排障时可用 `?transport=sse` 退回 SSE（服务端保留兼容路径，见 `src/server.ts` 的 426 分支）。
      */
+    /*
+     * 访客也连**同一条** `/api/events`（B1 追加，用户要求"流程一模一样"）：
+     * 只处理属于自己会话的帧，其余直接丢弃（后端通道暂时无鉴权，先用过滤挡）。
+     */
+    let alive = true;
+    let guestFocusHandler: (() => void) | undefined;
+    if (!isOwner) {
+      const loadOwnSessions = () => {
+        void guestAuth.sessions().then((items) => {
+          if (alive) guestOwnSessions.current = new Set(items.map((item) => item.sessionId));
+        }, () => { /* 取不到就空集合：等于把所有帧都丢弃（安全方向） */ });
+      };
+      loadOwnSessions();
+      // 新开会话后集合要更新：切回本页/重新聚焦时刷一次（事件驱动，不轮询）。
+      guestFocusHandler = loadOwnSessions;
+      window.addEventListener("focus", guestFocusHandler);
+    }
     const transport = new URLSearchParams(window.location.search).get("transport") === "sse" ? "sse" : "ws";
     const channel = createEventChannel({
       snapshot: (snapshot) => {
         logger.debug("transport", "channel-snapshot");   // debug 只本地，不上报
+        if (!isOwner) return;                            // 访客不消费主人快照
         streamHandlers.current?.snapshot(snapshot as StreamSnapshot);
       },
       event: (event) => {
         const parsed = event as unknown as AgentEvent;
+        if (!isOwner) {
+          // 访客：只收自己会话的帧；别人的帧**丢弃**（不渲染、不报错）。B3 用 guestLive 渲染。
+          guestLive.apply(parsed as GuestFrame, guestOwnSessions.current);
+          return;
+        }
         streamHandlers.current?.event(parsed);
         for (const listener of liveSubscribers.current) listener(parsed);
       },
@@ -3378,8 +3472,43 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         else if (state === "retry") logger.warn("transport", "channel-retry", { transport });
       },
     }, { transport, pingMs: STREAM_PING_MS, staleMs: STREAM_STALE_MS, watchdogMs: STREAM_WATCHDOG_MS });
-    return () => { channel.close(); };
+    return () => {
+      alive = false;
+      if (guestFocusHandler !== undefined) window.removeEventListener("focus", guestFocusHandler);
+      channel.close();
+    };
   }, []);
+
+  /**
+   * B2：访客左栏（助手 ← `/api/guest/scopes`，会话 ← `/api/guest/sessions`）。
+   * 映射成与主人同一套 `Agent / Group / SessionRow`，所以左列组件一行不用改。
+   */
+  useEffect(() => {
+    if (isOwner) return;
+    let alive = true;
+    void loadGuestWorkspace(principal).then((workspace) => {
+      if (!alive) return;
+      guestGroupsRef.current = workspace.groupsByAgent;
+      setAgents(workspace.agents);
+      const first = workspace.agents[0];
+      if (first !== undefined) {
+        setAgent(first);
+        ctx.current = { agentId: first.id };
+        const groups = workspace.groupsByAgent[first.id] ?? [];
+        setGroups(groups);
+        setSelectedProjectId(groups[0]?.project.id);
+      }
+      setAgentsReady(true);
+      setGroupsReady(true);
+      setResolving(false);
+    }, () => {
+      if (!alive) return;
+      setAgentsReady(true);
+      setGroupsReady(true);
+      setResolving(false);
+    });
+    return () => { alive = false; };
+  }, [isOwner, principal]);
 
   /** 焦点上报的当前值（只读 ref，任何时候调用都是最新的）。 */
   function currentFocus(): RouteFocus {
@@ -4006,6 +4135,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
      * `resolving` 必须**无论如何都收尾**（Task 0019）：它是"还没确定"的标志，
      * 卡在 true 就等于聊天区永久骨架。所以整个恢复流程包在 try/finally 里。
      */
+    /*
+     * B1/B2：访客**不跑主人的启动取数**（会打 /api/agents 等主人端点）。
+     * B2 起改由下面那个专门 effect 用 guest 端点填左栏（助手 ← scopes，会话 ← sessions）。
+     */
+    if (!isOwner) { setAgentsReady(true); setGroupsReady(true); setResolving(false); return; }
     void tailStore.pruneTails();
     void (async () => {
       try {
@@ -4207,6 +4341,19 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    */
   function newSessionIn(project: Project) {
     if (agent === undefined) return;
+    if (!isOwner) {
+      // B3：访客的"新建会话"走 guest 端点，建完直接打开（不落草稿态）。
+      void guestAuth.createSession({ agentId: agent.id, projectId: project.id }).then((created) => {
+        const currentGroup = (guestGroupsRef.current[agent.id] ?? []).find((group) => group.project.id === project.id);
+        if (currentGroup !== undefined) {
+          currentGroup.sessions = [guestCreatedRowOf(created, agent.id, project, new Date().toISOString()), ...currentGroup.sessions];
+          setGroups((groups) => groups.map((group) => (group.project.id === project.id ? { ...group, sessions: currentGroup.sessions } : group)));
+        }
+        setSelectedProjectId(project.id);
+        void openSession(agent, created.sessionId);
+      }, (cause: unknown) => toast(guestErrorText(cause), "error"));
+      return;
+    }
     // 已经在这个项目的草稿里：幂等（本组按钮已禁用，这里是兜底，不重复 reset）
     if (selectedProjectId === project.id && sessionId === undefined) return;
     if (selectedProjectId !== project.id) {
@@ -5136,7 +5283,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 「这里的会话按钮还是不能少的，这是我们跟其他的项目不一样的，相当于你把我们之前的功能都减少了」。
    * 所以 rail 保留"列开关"这一层能力，同时用 `mode` 区分它与"功能页"（设置）。
    */
-  const railGroups = [
+  const railGroupsAll = [
     {
       id: "me",
       sep: true,
@@ -5295,7 +5442,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               {agentSurface === "ready" && agents.map((item) => (
                 <Row key={item.id} selected={item.id === agent?.id} onClick={() => void selectAgent(item)}
                   status={<StatusMarks status={derived.agents[item.id]} unit="会话" />}
-                  actions={
+                  actions={isOwner ? (
                     <>
                       <IconButton label={`配置 ${item.name}`} size="sm" onClick={() => setConfigAgent(item)}>
                         <AppIcon name="settings" size={14} />
@@ -5313,7 +5460,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                         <AppIcon name="trash" size={14} />
                       </IconButton>
                     </>
-                  }>
+                  ) : undefined}>
                   {/*
                     * **不能再嵌套 button**（2026-11-09 axe：`nested-interactive` 34 次）：
                     * 行本身已经是 `role="button"`，里面再放一个真 `<button>` 是非法结构，
@@ -5416,11 +5563,13 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                       onNewSession={() => newSessionIn(group.project)}
                       onNewSessionDisabled={group.project.id === selectedProjectId && sessionId === undefined}
                       // 概览卡入口 = 计数药丸（Task 0010）：锚 = 药丸按钮本身。
-                      onOverview={(anchor) => {
-                        if (agent === undefined) return;
-                        overviewAnchor.current = anchor;
-                        setOverview({ agentId: agent.id, projectId: group.project.id, name: group.project.name });
-                      }}
+                      {...(isOwner ? {
+                        onOverview: (anchor: HTMLElement) => {
+                          if (agent === undefined) return;
+                          overviewAnchor.current = anchor;
+                          setOverview({ agentId: agent.id, projectId: group.project.id, name: group.project.name });
+                        },
+                      } : {})}
                       actions={<StatusMarks status={status} unit="会话" />} />
                     {open && (
                       <GroupBody>
@@ -5588,16 +5737,19 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               })}
               {/* 访客组（场景一 M2d）：项目列表之后，按"访客用户 → 会话"看外面的人聊了什么。
                   数据是 owner API（本地主人），与访客页的 cookie 路径无关；点一条走现有 session 视图。 */}
-              {sessionSurface !== "loading" && (
+              {isOwner && sessionSurface !== "loading" && (
                 <GuestOwnerGroup onOpen={(openAgentId, openSessionId) => {
                   const owner = agentFor(openAgentId);
                   if (owner !== undefined) void openSession(owner, openSessionId);
                 }} />
               )}
             </div>
-            <PanelFooter>
-              <AddProjectButton onClick={() => setAddingProject(true)} />
-            </PanelFooter>
+            {/* B2：访客没有"添加项目"（那会去调主人端点；项目来自 scope）。 */}
+            {isOwner && (
+              <PanelFooter>
+                <AddProjectButton onClick={() => setAddingProject(true)} />
+              </PanelFooter>
+            )}
           </ResizeColumn>
         </>
       )}
@@ -5921,7 +6073,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
 
   return (
     <div className="relative flex bg-surface text-ink-900" style={{ height: "var(--app-height, 100dvh)" }}>
-      {!isMobile && <NavRail groups={railGroups} bottom={railBottom} />}
+      {!isMobile && (
+        <NavRail
+          groups={isOwner ? railGroupsAll : railGroupsAll.map((group) => ({ ...group, items: group.items.filter((item) => item.key !== "settings") }))}
+          bottom={isOwner ? railBottom : railBottom.filter((item) => item.key !== "settings")} />
+      )}
 
       {/*
         通知中心抽屉（E2）：浮在最上层（`layer-popover`），不进任何列的布局。
@@ -5983,6 +6139,33 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
 
       {/* 主区 · 聊天（历史作为右侧并列列，不覆盖） */}
       <div className="flex h-full min-w-0 flex-1 flex-col bg-surface">
+        {/* B3：访客用同一个对话区组件（MessageView + 同一套流式状态机），不是第二套界面。 */}
+        {principal.kind === "guest" && sessionId !== undefined && (
+          <LazyPanel loading={<div className="flex h-full items-center justify-center"><Spinner size={16} /></div>}>
+            <GuestConversation
+              principal={principal}
+              sessionId={sessionId}
+              live={guestLive}
+              title={guestTitleOf(groups, sessionId)} />
+          </LazyPanel>
+        )}
+        {principal.kind === "guest" && sessionId === undefined && (
+          <>
+            <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-4">
+              <span data-testid="guest-identity" className="flex min-w-0 items-center gap-1 truncate text-micro text-ink-700">
+                <AppIcon name="message-circle" size={14} className="shrink-0 text-ink-500" />
+                {principal.user.username}
+              </span>
+              <Button size="sm" className="ml-auto" data-testid="guest-logout" onClick={() => {
+                void guestAuth.logout().finally(() => { window.location.href = `/g/${principal.inviteCode}`; });
+              }}>登出</Button>
+            </header>
+            <div className="flex flex-1 items-center justify-center bg-sunken text-meta text-ink-500" data-testid="guest-no-session">
+              从左侧选一条对话，或者点项目旁的「＋」新建一条。
+            </div>
+          </>
+        )}
+        {principal.kind === "owner" && (<>
         {/*
           `relative` 是手机动作层的**定位父级**（P7-S5 修正）：动作层展开时以头部为基准
           `left-11 right-11`，避开左侧返回/菜单按钮与右侧 ⋯ 本身。
@@ -6737,6 +6920,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
             />
           </div>
         </footer>
+        </>)}
       </div>
 
       {/* 完整历史 · 右侧并列列 */}
@@ -7077,13 +7261,32 @@ import { updateSnapshot } from "./api/freeze-snapshot";
 const GuestPortal = lazy(() => import("./views/guest-portal"));
 
 export default function App() {
+  /*
+   * 身份判定（B1 · 单壳）：`/g/<码>` 且已登录 → **同一个 App**（访客身份）；未登录 → 现有入口页；其余 → 主人。
+   * 主人路径同步渲染、零等待（`resolvePrincipal` 对非 `/g/` 立即返回 owner）。
+   */
   const guestCode = guestCodeFromPath(window.location.pathname);
-  if (guestCode !== undefined) {
+  const [principal, setPrincipal] = useState<ResolvedPrincipal | undefined>(
+    guestCode === undefined ? { kind: "owner" } : undefined,
+  );
+  useEffect(() => {
+    if (guestCode === undefined) return;
+    let alive = true;
+    void resolvePrincipal(window.location.pathname, guestCode).then((resolved) => {
+      if (alive) setPrincipal(resolved);
+    });
+    return () => { alive = false; };
+  }, [guestCode]);
+
+  if (principal === undefined) {
+    return <div className="flex min-h-dvh items-center justify-center bg-sunken"><Spinner size={16} /></div>;
+  }
+  if (principal.kind === "guest-entry") {
     return (
       <LazyPanel loading={<div className="flex min-h-dvh items-center justify-center bg-sunken"><Spinner size={16} /></div>}>
-        <GuestPortal code={guestCode} />
+        <GuestPortal code={principal.inviteCode} />
       </LazyPanel>
     );
   }
-  return <OwnerApp />;
+  return <OwnerApp principal={principal} />;
 }

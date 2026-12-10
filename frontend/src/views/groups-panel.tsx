@@ -57,7 +57,8 @@ export function GroupHeader({ name, count, open, onToggle, onSelect, selected = 
    * "状态 ↔ hover 动作同格互换"机制（`design/ui.tsx` Row / SessionRow）——
    * 旧版把入口藏在计数里（点数字），不可发现，已废弃。
    */
-  onOverview: (anchor: HTMLElement) => void;
+  /** 项目概览卡入口；访客身份没有这个卡（B2），传 undefined 时不渲染这个按钮。 */
+  onOverview?: (anchor: HTMLElement) => void;
   /**
    * 状态徽标（running/unread/error）：**挂在项目名旁**（Task 0010）。
    *
@@ -104,9 +105,11 @@ export function GroupHeader({ name, count, open, onToggle, onSelect, selected = 
         */}
       <span aria-label={`${count} 条会话`} data-shot-mask="group-count"
         className="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-wash-chip px-1.5 text-micro font-medium leading-none tabular-nums text-nav-muted">{count}</span>
-      <IconButton size="sm" label={`${name} 项目概览`} onClick={(event) => onOverview(event.currentTarget)}>
-        <AppIcon name="info" size={14} />
-      </IconButton>
+      {onOverview !== undefined && (
+        <IconButton size="sm" label={`${name} 项目概览`} onClick={(event) => onOverview(event.currentTarget)}>
+          <AppIcon name="info" size={14} />
+        </IconButton>
+      )}
       {/* 新建会话：在计数之后（Task 0010：计数左·动作右，行尾成熟排法）。
           旧顺序（＋在计数前）读起来像 "workspace ＋ 12" 算式。 */}
       {onNewSession !== undefined && (

@@ -1,0 +1,223 @@
+/**
+ * 访客的对话区（B3）：**与主人同一套**消息组件与输入框，不另写气泡。
+ *
+ * - 历史：`GET /api/guest/sessions/:id/messages`（user + approved 文本）→ `MessageView`；
+ * - 发送：`guestAuth.sendMessage`，乐观插入自己的消息 + `pending`「等待主人处理」；
+ * - 实时：订阅 B1 的 `guestLive`（App 已按 sessionId 过滤），帧交给**与主人同一个**流式状态机
+ *   `api/stream-blocks.ts` → `blocksOfStream()` → `MessageView`。于是工具过程、流式增量、
+ *   状态点全部沿用主人那一套，没有第二套渲染。
+ *
+ * ## 已知限制（B3b 由后端补）
+ *
+ * `GET .../messages` 只回 user + approved 文本、不含工具条目：**刷新后历史里的"过程"会消失**，
+ * 只有实时时能看到。这里"能显示就显示、缺就空"，不为它写第二套渲染。
+ */
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  applyStreamEvent, blocksOfStream, createStreamState, type StreamState,
+} from "../api/stream-blocks";
+import { guestAuth, guestErrorText, type GuestMessage } from "../api/guest";
+import type { GuestFrame, GuestLiveStore } from "../api/guest-live";
+import type { Principal } from "../principal";
+import { AppIcon } from "../design/icons";
+import { Button, ComposerButton, EmptyState, Skeleton, Spinner, controlClass } from "../design/ui";
+import { useToast } from "../design/toast";
+import { MessageView, type Block } from "./Message";
+
+type Row = { id: string; role: "user" | "assistant"; text: string; at: string; failed?: boolean };
+
+const rowOf = (message: GuestMessage): Row => ({
+  id: message.id,
+  role: message.role,
+  text: message.text,
+  at: message.at,
+  ...(message.state === "failed" ? { failed: true } : {}),
+});
+
+/** 流式帧 → 主人的事件类型（只取对话区需要的；其余忽略）。 */
+const STREAM_TYPES = new Set([
+  "message_start", "message_end", "thinking", "thinking_end", "delta", "tool_call", "tool_start", "tool_update", "tool_result",
+]);
+
+export function GuestConversation({ principal, sessionId, title, live }: {
+  principal: Extract<Principal, { kind: "guest" }>;
+  sessionId: string;
+  title: string;
+  live: GuestLiveStore;
+}) {
+  void principal;
+  const toast = useToast();
+  const [history, setHistory] = useState<Row[]>();
+  const [error, setError] = useState<string>();
+  const [composer, setComposer] = useState("");
+  const [sending, setSending] = useState(false);
+  /** 刚发出的消息在等主人处理（服务端不下发 pending，只有我们知道它存在）。 */
+  const [pending, setPending] = useState(false);
+  /** 实时段（流式正文 + 工具块 + 是否在跑）。 */
+  const [streaming, setStreaming] = useState<{ blocks: Block[]; running: boolean }>();
+  const stream = useRef<StreamState>(createStreamState());
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const followTail = useRef(true);
+  const alive = useRef(true);
+
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
+
+  const load = useCallback(async () => {
+    setError(undefined);
+    try {
+      const items = await guestAuth.messages(sessionId);
+      if (alive.current) setHistory(items.map(rowOf));
+    } catch (cause) {
+      if (alive.current) setError(guestErrorText(cause));
+    }
+  }, [sessionId]);
+
+  useEffect(() => {
+    setHistory(undefined);
+    setStreaming(undefined);
+    setPending(false);
+    stream.current = createStreamState();
+    void load();
+  }, [load]);
+
+  /** 同一套流式状态机消费实时帧。 */
+  useEffect(() => {
+    return live.subscribe((frame: GuestFrame) => {
+      if (frame.sessionId !== sessionId) return;
+      const type = typeof frame.type === "string" ? frame.type : "";
+      if (type === "turn") {
+        const running = frame.state === "running";
+        if (running) {
+          stream.current = createStreamState();
+          setStreaming({ blocks: [], running: true });
+        } else {
+          setStreaming((current) => (current === undefined ? current : { ...current, running: false }));
+          // 一轮结束：已批准的回复可能刚落到 messages 里，补拉一次（不是轮询；只在事件到达时拉）。
+          window.setTimeout(() => { void load(); }, 600);
+        }
+        return;
+      }
+      if (type === "user_message") return; // 自己发的那条本地已乐观插入
+      if (type === "done" || type === "error") {
+        setStreaming((current) => (current === undefined ? current : { ...current, running: false }));
+        window.setTimeout(() => { void load(); }, 600);
+        return;
+      }
+      if (!STREAM_TYPES.has(type)) return;
+      if (type === "message_start") setPending(false);
+      stream.current = applyStreamEvent(stream.current, { ...(frame as object), type } as never);
+      setStreaming({ blocks: blocksOfStream(stream.current), running: true });
+    });
+  }, [live, load, sessionId]);
+
+  // 贴底跟随（与主人同款）：往上翻就不再抢滚动。
+  useLayoutEffect(() => {
+    const node = scrollRef.current;
+    if (node === null || !followTail.current) return;
+    node.scrollTop = node.scrollHeight;
+  }, [history, streaming, pending]);
+
+  const send = useCallback(async () => {
+    const text = composer.trim();
+    if (text === "" || sending) return;
+    const at = new Date().toISOString();
+    setSending(true);
+    setError(undefined);
+    setHistory((current) => [...(current ?? []), { id: `local_${at}`, role: "user", text, at }]);
+    setComposer("");
+    try {
+      const result = await guestAuth.sendMessage(sessionId, text);
+      if (!alive.current) return;
+      setPending(result.state === "pending");
+      if (result.state === "failed") {
+        // 直接失败：行标红，并给一句可行动的话（事件通道若在，也能看到失败帧）。
+        setHistory((current) => [...(current ?? []), { id: `failed_${at}`, role: "assistant", text: "处理失败，请稍后再试", at, failed: true }]);
+      }
+    } catch (cause) {
+      if (!alive.current) return;
+      setError(guestErrorText(cause));
+      toast(guestErrorText(cause), "error");
+    } finally {
+      if (alive.current) setSending(false);
+    }
+  }, [composer, sending, sessionId, toast]);
+
+  return (
+    <div className="flex h-full min-w-0 flex-1 flex-col" data-testid="guest-conversation">
+      <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-4">
+        <div className="min-w-0">
+          <h1 className="truncate text-body font-semibold text-ink-900">{title}</h1>
+          <p className="truncate text-micro text-ink-500">访客对话 · 只读工具 · 回复经主人批准</p>
+        </div>
+        {streaming?.running === true && <Spinner size={14} className="ml-auto text-accent" />}
+      </header>
+
+      <div ref={scrollRef} onScroll={(event) => {
+        const node = event.currentTarget;
+        followTail.current = node.scrollHeight - node.scrollTop - node.clientHeight < 60;
+      }} className="min-h-0 flex-1 overflow-y-auto px-4 py-4" data-testid="guest-messages">
+        <div className="mx-auto flex w-full max-w-reading flex-col gap-4">
+          {error !== undefined && (
+            <div role="alert" data-testid="guest-chat-error"
+              className="flex items-start gap-2 rounded-control bg-danger-soft p-2.5 text-meta text-danger ring-1 ring-danger/20">
+              <AppIcon name="alert" size={16} className="mt-0.5 shrink-0" />
+              <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{error}</span>
+              <Button size="sm" onClick={() => { void load(); }}>重试</Button>
+            </div>
+          )}
+          {history === undefined && <Skeleton rows={4} />}
+          {history !== undefined && history.length === 0 && streaming === undefined && (
+            <EmptyState icon={<AppIcon name="message-circle" size={22} />} title="还没有消息"
+              hint="在下面输入你的问题；回复经主人批准后出现。" />
+          )}
+          {(history ?? []).map((row) => (
+            row.failed === true ? (
+              <div key={row.id} data-testid="guest-message" data-role="assistant" data-state="failed"
+                className="flex items-start gap-2 self-start rounded-control bg-danger-soft px-3 py-2 text-meta text-danger ring-1 ring-danger/20">
+                <AppIcon name="alert" size={16} className="mt-0.5 shrink-0" />
+                <span className="min-w-0 flex-1">{row.text}</span>
+              </div>
+            ) : (
+              <div key={row.id} data-testid="guest-message" data-role={row.role}>
+                <MessageView role={row.role} blocks={[{ type: "text" as const, text: row.text }]} busy={false}
+                  align="end" at={Date.parse(row.at)} />
+              </div>
+            )
+          ))}
+          {streaming !== undefined && streaming.blocks.length > 0 && (
+            <div data-testid="guest-live" data-running={streaming.running ? "true" : "false"}>
+              <MessageView role="assistant" blocks={streaming.blocks} busy={streaming.running} align="end" />
+            </div>
+          )}
+          {pending && (
+            <div data-testid="guest-pending"
+              className="flex items-center gap-2 self-end rounded-control bg-hover px-2.5 py-1.5 text-micro text-ink-700 ring-1 ring-line">
+              <Spinner size={12} />等待主人处理
+            </div>
+          )}
+        </div>
+      </div>
+
+      <footer className="shrink-0 px-4 pb-safe sm:px-6 sm:pb-4">
+        <div className="mx-auto w-full max-w-reading">
+          <form className="flex items-end gap-2 border-t border-line pt-2" onSubmit={(event) => { event.preventDefault(); void send(); }}>
+            <textarea name="guest-composer" data-testid="guest-composer" rows={2} disabled={sending}
+              value={composer} onChange={(event) => setComposer(event.currentTarget.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); }
+              }}
+              placeholder="输入消息 · Enter 发送 · Shift+Enter 换行"
+              className={`${controlClass} min-h-11 resize-y py-2`} />
+            <ComposerButton label={sending ? "发送中" : "发送"} disabled={sending || composer.trim() === ""}
+              onClick={() => { void send(); }}>
+              <AppIcon name="arrow-up" size={16} />
+            </ComposerButton>
+          </form>
+        </div>
+      </footer>
+    </div>
+  );
+}

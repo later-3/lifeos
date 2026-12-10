@@ -166,9 +166,49 @@ M1 的注册/登录/设置不动。
 - **实时性**：访客在另一台设备上的新会话/新回复，主界面靠 `visibilitychange`（仅可见时）+ `window.focus` + 「访客」组**展开时每 10 秒**轮询感知；
   重拉是静默的（不闪骨架、失败不清已显示内容）。后端不广播（无 SSE），这是 2026-12-09 演示卡住的根因。
 
+## B1：一套界面两种身份（单壳，2026-12-10）
+
+`/g/<码>` **登录后渲染的就是主人那套 App**（`App.tsx` 的同一个 `OwnerApp`），不是第二套页面：
+
+- 身份：`frontend/src/principal.ts` 的 `resolvePrincipal()` —— `/g/<码>` 且 `GET /api/guest/me` 成功 → `guest`；
+  401/网络错误 → `guest-entry`（仍走现有注册/登录页）；其余 → `owner`。
+- 取数：`frontend/src/api/transport.ts` 只决定前缀（owner `/api`、guest `/api/guest`）；**B1 只搭骨架**，
+  App 里既有取数调用下一片再替换。
+- 入口差异（宿主只按 `principal.kind` 决定"有没有"）：访客 **没有** rail 上的「设置」、**没有**助手行的「配置/删除」；
+  顶栏显示访客用户名 + 登出；三栏/列宽/组件与主人完全一致。
+- 访客不跑主人启动流程：不取 `/api/agents`、`/api/profile`、`/api/runtime`。
+- **实时**：访客也连**同一条** `/api/events`（`api/guest-live.ts` 的 `createGuestLiveStore`），
+  只收"自己会话 id 集合"的帧，其余丢弃（后端通道暂无鉴权，先用白名单挡，todo #89/#92）；
+  旧访客页的 3 秒轮询已删除，改为「切回可见/聚焦」补拉。对话区渲染（含工具过程/流式/状态点）在 B3 接同一套 `MessageView` + 流式状态机。
+- 未登录（`guest-entry`）仍显示现有注册/登录页；登录后不再渲染门户主界面（B4 删旧页）。
+
+## B2：访客左栏数据（2026-12-10）
+
+- 新增 `api/guest-workspace.ts`：`loadGuestWorkspace(principal)` 经 `transportOf(principal)` 取
+  `GET /api/guest/scopes`（助手 + 项目，同一 agentId 的多个 project **聚成一个助手行**）与
+  `GET /api/guest/sessions`（真形状），映射成主人同一套 `Agent / Group / SessionRow`——左列组件一行未改。
+- 会话行的项目名来自 scope 的 `projectName`（不是 id 猜测）；三层层级与主人一致：助手 → 项目 → 会话。
+- 访客身份下隐藏：设置、助手配置/删除、项目「＋」与项目概览（解绑/任务卡入口）、主人侧的「访客」组。
+- 访客点会话只切选中态（`openSession` 早返回），**不调** `/api/agents/.../sessions/:id`；消息区在 B3 接。
+
+## B3：访客对话区（2026-12-10）
+
+`/g/<码>` 打开会话后是与主人**同一套**对话区（`views/guest-conversation.tsx`，懒加载）：同 `MessageView`、同输入框、
+同流式状态机。
+
+- 历史：`GET /api/guest/sessions/:id/messages`（user + approved）→ `MessageView`；
+- 发送：`guestAuth.sendMessage`，乐观插入 + `pending`「等待主人处理」；**没有轮询**（旧 3 秒轮询已删）；
+- 实时：订阅 `api/guest-live.ts`（B1 已按 sessionId 过滤）的帧 → 喂给主人的 `applyStreamEvent/blocksOfStream`
+  → 工具调用、流式增量、运行状态点全部同一套渲染；`turn idle`/`done` 时补拉一次历史（事件驱动，不轮询）；
+- 「＋ 新建会话」走 `guestAuth.createSession`，建完直接打开；
+- 访客看不到主人动作（设置/配置/删除/重试）；`MessageView` 的「复制」是共用组件的行为（复制自己的文本），保留。
+
+**已知限制（B3b 由后端补）**：`GET .../messages` 不含工具条目——刷新后历史里的过程消失，只有实时能看到。
+
 ## 验收
 
-- 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）、`frontend/test/guest-approval.mjs`（12 条：待批准/批准带改稿/批准原文/拒绝/空态/失败）。
+- 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）、`frontend/test/guest-approval.mjs`（12 条：待批准/批准带改稿/批准原文/拒绝/空态/失败）、
+`frontend/test/guest-shell.mjs`（25 条：B3 的对话区历史/实时帧上屏/别人帧丢弃/发送+pending/approved/无主人动作；单壳三栏/无设置/无助手动作/顶栏身份/不调主人端点/事件通道 + 访客左栏数据（助手行、项目分组、会话 title、无主人访客组）+ 主人路径回归）。
 - 证据：Task `0002` 的 `evidence/shots/`（注册、登录、首页、无效码、设置·邀请码、设置·用户、手机）。
 
 ## 明确不做（v1）

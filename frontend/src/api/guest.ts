@@ -469,6 +469,11 @@ export type GuestOwnerSessionRow = {
     lastActivityAt?: string;
     fileModifiedAt?: string;
   };
+  task?: unknown | null;
+  peer?: unknown | null;
+  counts?: { user: number; assistant: number; toolResult: number; system: number; total: number };
+  activity?: { state: string };
+  isDefault?: boolean;
   guest: {
     userId: string;
     inviteId: string;
