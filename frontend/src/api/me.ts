@@ -46,9 +46,12 @@ export async function fetchMe(): Promise<MeResult> {
   const text = await response.text().catch(() => "");
   let body: MeResponse | undefined;
   try { body = text === "" ? undefined : JSON.parse(text) as MeResponse; } catch { body = undefined; }
-  // 404 / SPA 回退（HTML）/ 坏 JSON：接口还没上 —— 不是错误弹窗，交给调用方用默认值。
+  /*
+   * 404 / SPA 回退（HTML）/ 坏 JSON：接口还没上 —— 按"未知"处理，**不弹横幅**。
+   * 2026-12-10 实测：`/api/*` 未命中会落 SPA 回退（200 + text/html），被当成"读取失败"弹在主人界面顶部（噪音）。
+   */
   if (body === undefined || !/json/i.test(response.headers.get("content-type") ?? "")) {
-    return response.status === 404 ? { kind: "unknown" } : { kind: "error", message: `权限接口返回异常（HTTP ${response.status}）` };
+    return { kind: "unknown" };
   }
   if (response.status === 403) return { kind: "error", message: "没有权限读取身份信息（403）" };
   if (!response.ok) return { kind: "error", message: `权限接口失败（HTTP ${response.status}）` };

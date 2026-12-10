@@ -58,7 +58,7 @@ const STREAM_TYPES = new Set([
   "message_start", "message_end", "thinking", "thinking_end", "delta", "tool_call", "tool_start", "tool_update", "tool_result",
 ]);
 
-export function GuestConversation({ principal, sessionId, title, live, agentId, agentName }: {
+export function GuestConversation({ principal, sessionId, title, live, agentId, agentName, onToggleFiles, filesOpen = false }: {
   principal: Extract<Principal, { kind: "guest" }>;
   sessionId: string;
   title: string;
@@ -66,6 +66,9 @@ export function GuestConversation({ principal, sessionId, title, live, agentId, 
   /** 当前会话所属 Agent（头像按 id 推色阶 + 首字母，与主人同一个 `AgentAvatar`）。 */
   agentId: string;
   agentName: string;
+  /** 右侧文件面板开关（与主人同一个 FileTree/FilePanel，按需加载）。 */
+  onToggleFiles?: () => void;
+  filesOpen?: boolean;
 }) {
   const toast = useToast();
   const [history, setHistory] = useState<Row[]>();
@@ -179,7 +182,13 @@ export function GuestConversation({ principal, sessionId, title, live, agentId, 
           <h1 className="truncate text-body font-semibold text-ink-900">{title}</h1>
           <p className="truncate text-micro text-ink-500">由主人授权 · 回复直接可见</p>
         </div>
-        {streaming?.running === true && <Spinner size={14} className="ml-auto text-accent" />}
+        <span className="ml-auto" />
+        {onToggleFiles !== undefined && (
+          <Button size="sm" data-testid="guest-files-toggle" aria-pressed={filesOpen} onClick={onToggleFiles}>
+            <AppIcon name="layout-sidebar-right" size={14} />文件
+          </Button>
+        )}
+        {streaming?.running === true && <Spinner size={14} className="text-accent" />}
       </header>
 
       <div ref={scrollRef} onScroll={(event) => {
