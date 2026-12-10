@@ -72,11 +72,18 @@ async function main() {
 
   const meAgent = row.locator('[data-kind="agent"]');
   const meUser = row.locator('[data-kind="user"]');
-  check("SRA-3 peer 行 me 一侧 = Agent 头像（data-kind=agent 存在且有盒）", (await meAgent.count()) >= 1
-    && (await meAgent.first().boundingBox()) !== null, `count=${await meAgent.count()}`);
+  /*
+   * data-kind 的包裹层现在是 `display: contents`（只做语义锚点，**不产生盒**）——
+   * 所以"有盒"必须量它里面真正绘制的那个元素（有图是 img，无图是字母 span）。
+   * 这一步不能省：以前量包裹层，是因为包裹层自己就是字母圆（旧实现）。
+   */
+  const mePaint = meAgent.first().locator("img, span").first();
+  check("SRA-3 peer 行 me 一侧 = Agent 头像（data-kind=agent 存在且有实际绘制的元素）", (await meAgent.count()) >= 1
+    && (await mePaint.count()) === 1 && (await mePaint.boundingBox()) !== null,
+  `count=${await meAgent.count()}`);
   check("SRA-4 peer 行不得出现用户头像（缺陷回归锁：修前 data-kind=user 恒在）",
     (await meUser.count()) === 0, `count=${await meUser.count()}`);
-  const avatarBox = await row.locator('[data-kind="agent"]').first().boundingBox();
+  const avatarBox = await mePaint.boundingBox();
   check("SRA-5 头像有真实几何（≥16×16，testing 2.15）", avatarBox !== null && avatarBox.width >= 16 && avatarBox.height >= 16,
     avatarBox === null ? "无布局盒" : `${Math.round(avatarBox.width)}x${Math.round(avatarBox.height)}`);
 

@@ -20,10 +20,14 @@ if (home === "" || home === "/" || home === resolve(real) || home.startsWith(res
 const list = await (await fetch(`${API_URL}/api/agents`)).json();
 let fd = (list.items ?? []).find((agent) => agent.name === "Frontend Developer");
 if (fd === undefined) {
-  fd = await (await fetch(`${API_URL}/api/agents`, {
+  // `POST /api/agents` 返回 `{ agent }`（不是裸 agent）——原来这里把整包当 agent 用，
+  // fdId 会是 undefined（2026-12-10 Task 0009 卡到 404 才发现）。
+  const created = await (await fetch(`${API_URL}/api/agents`, {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ name: "Frontend Developer", description: "演示成员 fd" }),
   })).json();
+  fd = created.agent;
+  if (fd === undefined) throw new Error(`建 fd 失败：${JSON.stringify(created)}`);
 }
 const fdId = fd.id;
 console.log("fd:", fdId, fd.name);
