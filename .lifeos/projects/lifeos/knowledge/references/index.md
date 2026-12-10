@@ -64,12 +64,14 @@
 | **memos** | 前端·后端架构 | `main` | `ce572cc` | 2026-11-18 | 只读源码（浅克隆） | https://github.com/usememos/memos | — |
 | **misskey** | 前端 | `develop` | `4ff2edf` | 2026-11-06 | 只读源码（浅克隆） | https://github.com/misskey-dev/misskey | — |
 | **nanoclaw** | 方法论 | `HEAD` | `0c0f4c2` | 2026-07-09 | 只读源码 | https://github.com/nanocoai/nanoclaw | — |
+| **oh-my-pi** | 后端架构 | `main` | `0a7b644` | 2026-12-10 | 只读源码（部分克隆：blobless + sparse） | https://github.com/can1357/oh-my-pi | Pi 生态的另一分支：README 自述是 `badlogic/pi-mono` 的 fork（omp.sh）。工作树只含 `packages/ crates/ docs/ sdk/ scripts/` 与根文件，**不含** `site/ assets/ python/ infra/ nix/ .github/`；blob 按需取，读未检出的路径需网络（`git -C … show HEAD:<path>` 会触发 fetch）。 |
 | **open-design** | 后端架构 | `main` | `034c389` | 2026-07-22 | 只读源码（浅克隆） | https://github.com/nexu-io/open-design | — |
 | **open-webui** | 前端 | `main` | `c38885a` | 2026-11-03 | 只读源码（浅克隆） | https://github.com/open-webui/open-webui | — |
 | **opencode** | 后端架构·测试 | `dev` | `6a89e9f` | 2026-11-07 | 只读源码 | https://github.com/sst/opencode | — |
 | **OpenOPC** | 方法论 | `main` | `4bc18dc` | 2026-07-13 | 只读源码（浅克隆） | https://github.com/HKUDS/OpenOPC | — |
 | **openpi** | 后端架构 | `main` | `2c8e43d` | 2026-11-01 | 只读源码（浅克隆） | https://github.com/heyhuynhgiabuu/openpi | — |
 | **opensandbox** | 方法论 | `main` | `b4011b3` | 2026-07-22 | 只读源码（浅克隆） | https://github.com/opensandbox-group/OpenSandbox | — |
+| **orca** | 前端·后端架构 | `main` | `31cfcb6` | 2026-12-10 | 只读源码（部分克隆：blobless + sparse） | https://github.com/stablyai/orca | Electron agent IDE（桌面 + 移动 + 远程 runtime）；README 的 Supported Agents 里同时列 Pi 与 oh-my-pi。工作树只含 `src/ docs/ tests/ skills/ skill-guides/ mobile/ cloud/ config/ examples/` 与根文件，**不含** `resources/ native/ Casks/ .github/`；blob 按需取，读未检出的路径需网络。 |
 | **outline** | 前端 | `main` | `f70428c` | 2026-11-06 | 只读源码（浅克隆） | https://github.com/outline/outline | — |
 | **pi** | 后端架构 | `main` | `0de2a50` | 2026-11-26 | 只读源码（浅克隆） | https://github.com/earendil-works/pi | 上游 earendil-works/pi。**运行时用的是 npm 依赖** `@earendil-works/pi-*@1.6.0`（在 node_modules），这份是读源码用。 |
 | **pi-bot** | 后端架构 | `main` | `f4b8f89` | 2026-11-26 | 只读源码（浅克隆） | https://github.com/w01fb0ss/PiBot | — |
@@ -98,12 +100,12 @@
 | **zeroclaw** | 方法论 | `master` | `42fa197` | 2026-07-12 | 只读源码（浅克隆） | https://github.com/zeroclaw-labs/zeroclaw | — |
 | **zulip** | 后端架构 | `main` | `3e9bc1e` | 2026-10-27 | 只读源码（浅克隆） | https://github.com/zulip/zulip | — |
 
-共 65 项。
+共 73 项（口径：`pnpm reference:check` 解析到的登记行数；旧值 65 已过期，2026-12-10 按脚本输出校正）。
 
 ## 按面看（先找面，再找项目）
 
-- **前端**：affine、ai-chatbot、butterfly、cal.com、element、gitea、koharu、linear、livecodes、lobe-chat、lobehub、memos、misskey、open-webui、outline、pi-desktop、pi-web、plane、radix-primitives、react-hn、signal、simple-icons、tabler-icons、tailwind-typography、twenty、vikunja、vscode
-- **后端架构**：gitea、lobe-chat、mattermost、memos、open-design、opencode、openpi、pi、pi-bot、pi-web、plane、Rocket.Chat、twenty、vikunja、zulip
+- **前端**：affine、ai-chatbot、butterfly、cal.com、element、gitea、koharu、linear、livecodes、lobe-chat、lobehub、memos、misskey、open-webui、orca、outline、pi-desktop、pi-web、plane、radix-primitives、react-hn、signal、simple-icons、tabler-icons、tailwind-typography、twenty、vikunja、vscode
+- **后端架构**：gitea、lobe-chat、mattermost、memos、oh-my-pi、open-design、opencode、openpi、orca、pi、pi-bot、pi-web、plane、Rocket.Chat、twenty、vikunja、zulip
 - **测试**：gitea、lobehub、opencode、pi-desktop、pi-web、Rocket.Chat、twenty
 - **文档素材**：a2a、awesome-resume、awesome-resume-for-chinese、butterfly、dicebear、koharu、logo-design-skill、reactive-resume、rendercv、simple-icons、tabler-icons、tailwind-typography
 - **方法论**：BMAD-METHOD-v4.44.3、danielmiessler-LifeOS、dyad、hermes-agent、nanoclaw、OpenOPC、opensandbox、pipecat、QwenPaw、rive-wasm、sandbox-runtime、sherpa-onnx、surfsense、workflow-examples、zeroclaw
