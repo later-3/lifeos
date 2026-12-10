@@ -65,6 +65,21 @@ node --experimental-strip-types <task>/evidence/d2-acceptance.mjs   # 12 条：�
 node --experimental-strip-types <task>/evidence/d2-browser.mjs      # 8 条：真 Chromium 里的授权边界
 ```
 
+## 6b `GET /api/me`（前端据此渲染）
+
+```json
+{ "kind": "anonymous-local" | "user" | "guest",
+  "user": { "id": "...", "username": "...", "kind": "owner|external" } | null,
+  "capabilities": { "canAdmin": true, "canWrite": true } }
+```
+
+- `anonymous-local`（本机未开登录）与登录 owner → 两个都是 true；
+- `guest` 与外部登录用户 → 按 grants 的**最高角色**：viewer / runner → 都 false，editor → `canWrite:true`，`canAdmin` 恒 false；
+- 纯匿名 → 401 `identity_required`。
+
+取"最高角色"的原因：capabilities 是界面级开关（顶部菜单/写按钮），不是某个资源上的判定；
+具体资源仍由 `canSee()` 逐次判。
+
 ## 7 已知边界
 
 - 没有前端改造：主人/访客界面仍按老形状渲染（D3/D4 起）。
