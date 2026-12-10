@@ -4511,6 +4511,24 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 乐观补行：不 @ 或 @ 别的成员时补一条时间线行；@ root 自己的那条由会话流承担（同源去重会跳过房间行）。
    */
   async function sendText(raw: string) {
+    /*
+     * B3 修复（演示实测：访客在主人 Composer 里发消息 → 打到主人端点，绕过了投影闸门）：
+     * 访客身份的**任何**发送都必须走 `guestAuth.sendMessage`（`/api/guest/sessions/:id/messages`）。
+     * 这里是双保险：访客正常用 GuestConversation 的输入框（它本来就走 guest 端点），
+     * 但只要有路径落到主人的发送函数，也必须被拦到 guest 端点，绝不走 `/api/agents/.../messages`。
+     */
+    if (!isOwner && sessionId !== undefined) {
+      const text = raw.trim();
+      if (text === "") return;
+      clearInput();
+      try {
+        await guestAuth.sendMessage(sessionId, text);
+      } catch (cause) {
+        toast(guestErrorText(cause), "error");
+        fillInput(text);
+      }
+      return;
+    }
     const text = raw.trim();
     const pending = pendingImages();      // 本次发送携带的图片（发送成功才真正清空）
     if ((text === "" && pending.length === 0) || agent === undefined) return;
@@ -5662,7 +5680,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                             <div key={item.sessionId} data-tree-depth={treeRow.depth}
                               className={treeRow.depth > 0 ? "border-l border-line" : undefined}
                               style={indent > 0 ? { paddingLeft: indent } : undefined}>
-                            <SessionRow testId={item.sessionId}
+                            <SessionRow testId={item.sessionId} readOnly={!isOwner}
                               selected={item.sessionId === sessionId}
                               leading={treeLeading}
                               title={titleOf(item)} titleFallback={isIdFallback(item)}

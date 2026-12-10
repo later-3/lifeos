@@ -60,7 +60,13 @@ async function mockApi(page, calls, options = {}) {
       ] });
     }
     if (path === "/api/guest/sessions/gs_mine/messages" && route.request().method() === "POST") {
+      calls.push(`POST ${path}`);
       return route.fulfill({ status: 202, contentType: "application/json", body: JSON.stringify({ messageId: "u1", state: "pending" }) });
+    }
+    // 主人发送端点：访客**绝不允许**打到它（演示实测曾走错这条）
+    if (/^\/api\/agents\/[^/]+\/sessions\/[^/]+\/messages$/.test(path) && route.request().method() === "POST") {
+      calls.push(`POST ${path}`);
+      return json(route, {});
     }
     if (path === "/api/guest/sessions" && route.request().method() === "GET") return json(route, { items: guestSessions });
     if (path === "/api/guest/sessions" && route.request().method() === "POST") {
@@ -243,6 +249,11 @@ async function mockApi(page, calls, options = {}) {
   await page.waitForTimeout(500);
   const sentText = await page.locator('[data-testid="guest-messages"]').innerText();
   check("T21 发送后自己的消息出现 + 「等待主人处理」", /我要问一个问题/.test(sentText) && (await page.locator('[data-testid="guest-pending"]').count()) === 1, sentText.replace(/\n/g, " | ").slice(-100));
+  const messagePosts = calls.filter((entry) => entry.startsWith("POST ") && entry.includes("/messages"));
+  check("T21a 发送走 guest 端点（不是 /api/agents/.../messages）",
+    messagePosts.includes("POST /api/guest/sessions/gs_mine/messages")
+    && !messagePosts.some((entry) => entry.includes("/api/agents/")),
+    messagePosts.join(" | "));
 
   await page.evaluate(() => {
     window.__ssePush("message_start", { agentId: "lifeosagent", sessionId: "gs_mine", segment: "s2" });
@@ -262,6 +273,13 @@ async function mockApi(page, calls, options = {}) {
   }));
   check("T23 访客对话区没有主人动作（设置/配置/删除/重试）",
     ownerActions.settings === 0 && ownerActions.agentActions === 0 && ownerActions.retry === 0, JSON.stringify(ownerActions));
+  const sessionActions = await page.evaluate(() => ({
+    rename: document.querySelectorAll('button[aria-label="重命名会话"]').length,
+    remove: document.querySelectorAll('button[aria-label="删除会话"]').length,
+    history: document.querySelectorAll('button[aria-label="会话历史"]').length,
+  }));
+  check("T23a 访客会话行没有「重命名/删除/历史」动作",
+    sessionActions.rename === 0 && sessionActions.remove === 0 && sessionActions.history === 0, JSON.stringify(sessionActions));
   await context.close();
 }
 

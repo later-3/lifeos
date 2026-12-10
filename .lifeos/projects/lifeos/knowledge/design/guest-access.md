@@ -201,11 +201,11 @@ M1 的注册/登录/设置不动。
   以及 `{kind:"tool", name, status, argsSummary, at}` 工具条目（无 `role`、**无输出正文**）——工具条目走
   `MessageView` 的 toolCall 块（`resultLength: 0` 表达"结果已终结、正文不在"），折叠行显示名称 + `argsSummary` + 完成/出错，
   **没有结果区、不造输出**；pending/rejected/failed 回合的工具条目由后端闸门过滤，前端不再判一遍；
-- 发送：`guestAuth.sendMessage`，乐观插入 + `pending`「等待主人处理」；**没有轮询**（旧 3 秒轮询已删）；
+- 发送：`guestAuth.sendMessage`（`/api/guest/sessions/:id/messages`），乐观插入 + `pending`「等待主人处理」；**没有轮询**（旧 3 秒轮询已删）。访客身份下主人 Composer 的发送函数也加了 guard（任何落到它的路径都改走 guest 端点，绝不请求 `/api/agents/.../messages`）；
 - 实时：订阅 `api/guest-live.ts`（B1 已按 sessionId 过滤）的帧 → 喂给主人的 `applyStreamEvent/blocksOfStream`
   → 工具调用、流式增量、运行状态点全部同一套渲染；`turn idle`/`done` 时补拉一次历史（事件驱动，不轮询）；
 - 「＋ 新建会话」走 `guestAuth.createSession`，建完直接打开；**访客没有"草稿态"，按钮恒可用**（主人仍是"已在该项目空草稿里→禁用"）；
-- 访客看不到主人动作（设置/配置/删除/重试）；`MessageView` 的「复制」是共用组件的行为（复制自己的文本），保留。
+- 访客看不到主人动作（设置/配置/删除/重试；会话行 `readOnly`：无「历史/重命名/删除」）；标题写「由主人授权 · 回复直接可见」；`MessageView` 的「复制」是共用组件的行为（复制自己的文本），保留。
 
 **已知限制（B3b 由后端补）**：`GET .../messages` 不含工具条目——刷新后历史里的过程消失，只有实时能看到。
 
