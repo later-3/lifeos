@@ -71,9 +71,12 @@
 - 建会话五步（契约 §3）：`isScopeAllowed` → `createSession(agentId, cwd, projectId, GUEST_TOOL_NAMES)` →
   （allowed 带 feature/task 时才）`setSessionScope` → `appendCustomEntry("lifeos_guest")` → 写 `guest_sessions`。
   `cwd` 走 `cwdOfProject()`（唯一实现），不自己拼 workspace/外部项目的路径。
-- **只读工具是会话级**：`GUEST_TOOL_NAMES = read/grep/find/ls`，经 `createSession` 的第 4 个参数传进
-  `createAgentSession({tools})`（Pi 的白名单）；普通会话仍是 `ALL_TOOL_NAMES`（不外溢）。测试用
-  `session.getActiveToolNames()` 断言真实清单。
+- **工具（当前：临时全开）**：2026-12-10 用户拍板，访客会话**不传**白名单 → 走默认全集 `ALL_TOOL_NAMES`
+  （含 `bash/write/edit/powershell` 与 `lifeos_*`）。演示期口径："能读就读，能写就写，包括工具调用"。
+- **收回方式（保留待用）**：常量 `GUEST_TOOL_NAMES = read/grep/find/ls` 仍在 `src/guest/sessions.ts`，
+  把 `createSession(...)` 的第 4 个参数加回它即可；测试「访客会话工具临时全开」那条会自然变红，作为收回信号（todo #96）。
+- 收窄机制本身没变：`createSession` 的第 4 个参数是**会话级**白名单（Pi `createAgentSession({tools})`），
+  缺省 `ALL_TOOL_NAMES`；所以"全开"只影响访客会话，主人会话照旧。
 - **归属只有一处**：`assertGuestCanAccess(tokenSession, sessionId)`；行不存在 / 不是他的 / scope 已不在 allowed
   → 一律 **404 `session_not_found`**。
 - **待落盘会话**：Pi 延迟到第一条用户消息才写会话文件，所以 M2a 建出来的会话只在内存里。

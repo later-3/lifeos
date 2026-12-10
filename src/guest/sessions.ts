@@ -19,7 +19,13 @@ import type { TokenSession } from "./tokens.ts";
 
 /** 会话里标记"这条会话属于哪个访客"的 custom entry（契约 §3 第 3 步）。 */
 export const GUEST_SESSION_ENTRY = "lifeos_guest";
-/** 访客会话可用的工具（契约 §5：只读四件；`bash/write/edit/lifeos_*` 一律不给）。 */
+/**
+ * 访客会话**收窄后**可用的工具（契约 §5：只读四件；`bash/write/edit/lifeos_*` 一律不给）。
+ *
+ * **2026-12-10 用户拍板临时全开**（演示期："能读就读，能写就写，包括工具调用，一步一步来"）：
+ * `createGuestSession()` 现在**不传**这个白名单 → 走默认全集 `ALL_TOOL_NAMES`。
+ * 常量与这段说明**保留**：收回时只要把 `createSession(...)` 的第 4 个参数加回来（见 todo #96）。
+ */
 export const GUEST_TOOL_NAMES = ["read", "grep", "find", "ls"] as const;
 
 export type GuestSessionLink = {
@@ -151,7 +157,11 @@ export async function createGuestSession(
   const cwd = await cwdOfProject(want.agentId, want.projectId);
   if (!cwd.ok) return guestError("scope_forbidden", cwd.message, 403);
 
-  const sessionId = await createSession(want.agentId, cwd.cwd, want.projectId, GUEST_TOOL_NAMES);
+  /*
+   * 工具：**临时全开**（2026-12-10 用户拍板，演示期"能读就读，能写就写"）。
+   * 原来这里传 `GUEST_TOOL_NAMES`（只读四件）；收回时把第 4 个参数加回来即可，常量与说明都还在。
+   */
+  const sessionId = await createSession(want.agentId, cwd.cwd, want.projectId);
   const state = await getSession(want.agentId, sessionId);
   if (state === undefined) return guestError("session_create_failed", "会话创建后读不到（已记录日志）", 500);
 
