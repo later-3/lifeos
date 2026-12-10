@@ -322,6 +322,59 @@ async function mockApi(page, calls, options = {}) {
   await context.close();
 }
 
+/* 7 入口 → 注册 → 再次 me → 进新壳（真实链路形状：先 401，注册后才 200） */
+{
+  const context = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
+  const page = await context.newPage();
+  let registered = false;
+  const counts = { me: 0, register: 0 };
+  const json = (route, body, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+  await page.route((url) => new URL(url).pathname.startsWith("/api/"), async (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname;
+    const method = route.request().method();
+    // 模式探测：真后端形状（200 + valid 布尔）
+    if (path === "/api/guest/invite/__probe__") return json(route, { valid: true, reason: null });
+    if (path === "/api/guest/invite/K7QM9XPW4TRZ") return json(route, { valid: true, reason: null, note: "邀请" });
+    // 关键：注册前 me 是 401（真实"未登录"），注册成功后才是 200
+    if (path === "/api/guest/me") {
+      counts.me += 1;
+      return registered
+        ? json(route, { user: USER, invite: { id: "gi-1", note: "邀请", expiresAt: NOW } })
+        : json(route, { error: { code: "invalid_credentials", message: "请先登录" } }, 401);
+    }
+    if (path === "/api/guest/register" && method === "POST") {
+      counts.register += 1;
+      registered = true;
+      return json(route, { user: USER, invite: { id: "gi-1", note: "邀请", expiresAt: NOW } });
+    }
+    if (path === "/api/guest/scopes") return json(route, { items: [{ agentId: "lifeosagent", agentName: "Life Agent", projectId: "workspace", projectName: "workspace" }] });
+    if (path === "/api/guest/sessions") return json(route, { items: [] });
+    if (path === "/api/guest/replies") return json(route, { items: [] });
+    return json(route, {});
+  });
+  await page.goto(`${APP_URL}/g/K7QM9XPW4TRZ`, { waitUntil: "networkidle" });
+  await page.waitForSelector('[data-testid="guest-username"]', { timeout: 8000 }).catch(() => {});
+  const entry = await page.evaluate(() => ({
+    form: document.querySelector('[data-testid="guest-username"]') !== null,
+    portal: (document.body.innerText ?? "").includes("进入对话空间"),
+  }));
+  check("T29 先 401 → 落在入口页（不是新壳）", entry.form && entry.portal, JSON.stringify(entry));
+
+  await page.locator('[data-testid="guest-username"]').fill("过渡访客");
+  await page.locator('[data-testid="guest-email"]').fill("transition@example.com");
+  await page.locator('[data-testid="guest-submit"]').click();
+  await page.waitForTimeout(2200);
+  const after = await page.evaluate(() => ({
+    rail: document.querySelector('nav[aria-label="左侧图标轨"]') !== null,
+    agentsColumn: document.querySelector('[aria-label="助手列"]') !== null,
+    portal: (document.body.innerText ?? "").includes("进入对话空间"),
+  }));
+  check("T30 注册后**再次请求 /api/guest/me**（读侧真的重跑）", counts.me >= 2, `me=${counts.me} register=${counts.register}`);
+  check("T31 注册后进入新壳（无入口页表单）", after.rail && after.agentsColumn && after.portal === false, JSON.stringify(after));
+  await context.close();
+}
+
 await browser.close();
 const failed = results.filter((entry) => !entry.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
