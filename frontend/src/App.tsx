@@ -104,6 +104,7 @@ import { ConfirmDialog } from "./design/overlay";
 import { ComposerButton, EmptyState, IconButton, Label, Row, SessionRow, Skeleton, ClickableRow, Spinner } from "./design/ui";
 import { SessionTreeToggle } from "./views/session-tree-toggle";
 import { buildHeaderSegments, findSessionRow, headerTaskOf, headerTitleOf, joinHeaderSegments, taskTitleKey } from "./api/header-strip";
+import { reviewPathFromCache, reviewSourcesPath, withReviewPath } from "./api/review-sources-url";
 import { shouldRequest } from "./api/task-title-cache";
 import { writeDraft } from "./api/composer-draft";
 import { historyNavigate, inputHistoryOf, NO_HISTORY_CURSOR, type HistoryCursor } from "./api/input-history";
@@ -317,7 +318,15 @@ type RowPatchPayload = {
    */
   task?: { id: string; title: string; status: string; type: string; featureId: string; featureTitle?: string } | null;
 };
-type TaskItem = { id: string; title: string; status: string; type: string; category: string; date?: string; isDefault?: boolean };
+type TaskItem = {
+  id: string; title: string; status: string; type: string; category: string; date?: string; isDefault?: boolean;
+  /**
+   * 所属 feature（服务端 `/tasks` 直接 spread `TaskSummary`，字段已经在响应里）。
+   * 前端需要它的理由与 `RowTask.featureId` 同：**Task 编号只在 feature 内唯一**，
+   * 任何“按编号定位一个 Task”的请求都必须能带上 featureId（Task 0001 修复）。
+   */
+  featureId?: string;
+};
 /**
  * 这一条 user 消息是谁说的（Task 0014 · D8′）。
  *
@@ -959,7 +968,7 @@ function OwnerApp() {
   // - **有会话**：直接取行对象的 `task`（`SessionRow.task` 带标题与 feature，Task 0011）——不查清单；
   // - **无会话**（草稿）：显示项目默认 Task，需要查一次 `/tasks`（见下方 effect）。
   /** 项目默认 Task 缓存（key = taskTitleKey(agent, project, "default")）：无会话时头部显示它 */
-  const [projectDefaultTasks, setProjectDefaultTasks] = useState<Record<string, { id: string; title: string }>>({});
+  const [projectDefaultTasks, setProjectDefaultTasks] = useState<Record<string, { id: string; title: string; featureId?: string }>>({});
   /**
    * 已经**请求过**默认 Task 清单的 key（Task 0008 修复）。
    *
@@ -5005,7 +5014,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         requestedDefaultTasks.current.add(key);
         const fallback = data.items.find((task) => task.isDefault === true);
         if (fallback === undefined) return;   // 项目还没有默认 Task：该段缺席，不编造
-        setProjectDefaultTasks((previous) => ({ ...previous, [key]: { id: fallback.id, title: fallback.title } }));
+        setProjectDefaultTasks((previous) => ({
+          ...previous,
+          [key]: {
+            id: fallback.id,
+            title: fallback.title,
+            ...(fallback.featureId !== undefined ? { featureId: fallback.featureId } : {}),
+          },
+        }));
       })
       .catch(() => { /* 失败可见性：该段缺席即可；没有默认 Task 时也不重发 */ });
     return () => { cancelled = true; };
@@ -5708,39 +5724,66 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    */
   const openCurrentReview = useCallback(() => {
     const aid = agent?.id;
-    const taskId = meta?.activeTaskId
-      ?? projectDefaultTasks[taskTitleKey(aid ?? "", currentGroup?.project.id ?? selectedProjectId ?? "workspace", "default")]?.id;
+    const fallbackTask = projectDefaultTasks[taskTitleKey(aid ?? "", currentGroup?.project.id ?? selectedProjectId ?? "workspace", "default")];
+    const taskId = meta?.activeTaskId ?? fallbackTask?.id;
     if (aid === undefined || taskId === undefined) {
       // eslint 不适用：这里要给用户可行动的原因（不是静默 return）
       toast("当前没有可检视的 Task（这条会话还没有归属 Task）", "error");
       return;
     }
+    /*
+     * featureId 必须带上（Task 0001 · 2026-12-09 实测）：Task 编号**只在 feature 内唯一**（协议 §3.7），
+     * 而这条请求原来只发 `activeTaskId` 四位编号 → 后端 resolveTaskDir 同号不猜 → 404 `task_not_found`。
+     * 实测：architect 有 5 个 `0001`，点“检视当前 Task 的改动”直接“找不到”；同一个 Task 用完整目录名是 200。
+     * 来源分两档（都是已经拿到的数据，不额外请求）：会话行 `task.featureId` → 项目默认 Task 缓存。
+     * 两档都拿不到就不带（后端唯一命中仍 200，同号则 409 并回候选）。
+     */
+    const featureId = currentSessionItem?.task?.featureId ?? fallbackTask?.featureId;
     const preferred = currentGroup?.project.id ?? selectedProjectId ?? "workspace";
     const candidates = [preferred, ...[...new Set(groups.map((g) => g.project.id))].filter((p) => p !== preferred)];
-    const knownKey = taskTitleKey(aid, preferred, taskId);
-    const known = reviewTaskPaths[knownKey];
+    /*
+     * 快路径的键必须带 featureId（Task 0001 · 2026-12-10 检视 D1）：
+     * Task 编号只在 feature 内唯一，同 Agent×project 跨 feature 同号时旧键会命中另一个 feature 的 taskDir，
+     * 先开①再开②会打开①的面板。键与请求身份同源（review-sources-url.ts 的 reviewCacheKey）。
+     */
+    const known = reviewPathFromCache(reviewTaskPaths, { agentId: aid, projectId: preferred, taskId, featureId });
     if (known !== undefined) { if (!reviewOpen) openReview(known); else closeReview(); return; }
     type SourceResp = { taskDir?: string; items?: Array<{ kind: string; path: string }> };
+    /*
+     * 409 `task_ambiguous`（同号且没带 featureId）不是“换个 project 再试就能成”。
+     * 它的出口是“带 featureId”——直接把它的话放给用户听，而不是全部试完后笼统说“都没找到”。
+     */
+    let ambiguous: string | undefined;
     const probe = (pid: string): Promise<{ pid: string; data: SourceResp } | undefined> =>
-      fetch(`/api/agents/${aid}/projects/${pid}/tasks/${taskId}/review-sources`)
-        .then((response) => (response.ok ? response.json() as Promise<SourceResp> : undefined))
+      fetch(reviewSourcesPath({ agentId: aid, projectId: pid, taskId, ...(featureId !== undefined ? { featureId } : {}) }))
+        .then(async (response) => {
+          if (response.status === 409) {
+            const body = await response.json().catch(() => undefined) as { error?: { message?: string } } | undefined;
+            ambiguous = body?.error?.message ?? `Task ${taskId} 在多个 feature 下都存在：带 featureId 再试`;
+            return undefined;
+          }
+          return response.ok ? response.json() as Promise<SourceResp> : undefined;
+        })
         .then((data) => (data === undefined ? undefined : { pid, data }))
         .catch(() => undefined);
     void (async () => {
       for (const pid of candidates) {
         const hit = await probe(pid);
-        if (hit === undefined) continue;
+        if (hit === undefined) {
+          if (ambiguous !== undefined) { toast(ambiguous, "error"); return; }
+          continue;
+        }
         const lifeos = hit.data.items?.find((item) => item.kind === "lifeos");
         if (lifeos === undefined) continue;
-        const key = taskTitleKey(aid, hit.pid, taskId);
+        const key = { agentId: aid, projectId: hit.pid, taskId, featureId };
         const taskDir = typeof hit.data.taskDir === "string" ? hit.data.taskDir : lifeos.path.replace(/\/home$/, "");
-        setReviewTaskPaths((prev) => ({ ...prev, [key]: taskDir }));
+        setReviewTaskPaths((prev) => withReviewPath(prev, key, taskDir));
         if (!reviewOpen) openReview(taskDir); else closeReview();
         return;
       }
       toast(`Task ${taskId} 在 ${candidates.join(" / ")} 都没找到：可能刚被合并/归档，或后端在重启。刷新后再试`, "error");
     })();
-  }, [agent?.id, meta?.activeTaskId, projectDefaultTasks, currentGroup?.project.id, selectedProjectId, groups, reviewTaskPaths, reviewOpen, openReview, closeReview, toast]);
+  }, [agent?.id, meta?.activeTaskId, currentSessionItem?.task?.featureId, projectDefaultTasks, currentGroup?.project.id, selectedProjectId, groups, reviewTaskPaths, reviewOpen, openReview, closeReview, toast]);
 
   /**
    * 文件面板开合（头部与手机动作层共用）。
@@ -6033,53 +6076,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
 {/* 检视（桌面）：手机走头部动作层（P7-S5），见 openCurrentReview */}
           {!isMobile && (
           <IconButton label="检视当前 Task 的改动" size="lg" active={reviewOpen}
-            onClick={() => {
-              const aid = agent?.id;
-              const taskId = meta?.activeTaskId ?? projectDefaultTasks[taskTitleKey(aid ?? "", currentGroup?.project.id ?? selectedProjectId ?? "workspace", "default")]?.id;
-              if (aid === undefined || taskId === undefined) {
-      // eslint 不适用：这里要给用户可行动的原因（不是静默 return）
-      toast("当前没有可检视的 Task（这条会话还没有归属 Task）", "error");
-      return;
-    }
-              /*
-               * Task 归属的 project **不能只看当前选中的列**（2026-11-15 用户实测 workspace/0015）：
-               * 会话的 `activeTaskId` 记的是 Task 编号，而 Task 编号**只在 Agent × Project 内唯一**——
-               * 当前列是 workspace 时会话却指向 lifeos 的 0015，于是请求打到 workspace/0015 → 404
-               * `task_not_found` → 用户看到"检视接口没响应"，而那个 Task 明明存在。
-               *
-               * 现在：先试当前列（最常见，一次请求），404 时**按已知 project 逐个试**——
-               * 找到哪一个能返回 lifeos 源就用它。请求数有界（project 数 + 1）。
-               */
-              const preferred = currentGroup?.project.id ?? selectedProjectId ?? "workspace";
-              const candidates = [preferred, ...[...new Set(groups.map((g) => g.project.id))].filter((p) => p !== preferred)];
-
-              // 快路径：本会话已经解析过这个 Task 的目录 → 直接开（省一次往返）
-              const knownKey = taskTitleKey(aid, preferred, taskId);
-              const known = reviewTaskPaths[knownKey];
-              if (known !== undefined) { if (!reviewOpen) openReview(known); else closeReview(); return; }
-
-              type SourceResp = { taskDir?: string; items?: Array<{ kind: string; path: string }> };
-              const probe = (pid: string): Promise<{ pid: string; data: SourceResp } | undefined> =>
-                fetch(`/api/agents/${aid}/projects/${pid}/tasks/${taskId}/review-sources`)
-                  .then((response) => response.ok ? response.json() as Promise<SourceResp> : undefined)
-                  .then((data) => data === undefined ? undefined : { pid, data })
-                  .catch(() => undefined);
-
-              void (async () => {
-                for (const pid of candidates) {
-                  const hit = await probe(pid);
-                  if (hit === undefined) continue;
-                  const lifeos = hit.data.items?.find((item) => item.kind === "lifeos");
-                  if (lifeos === undefined) continue;
-                  const key = taskTitleKey(aid, hit.pid, taskId);
-                  const taskDir = typeof hit.data.taskDir === "string" ? hit.data.taskDir : lifeos.path.replace(/\/home$/, "");
-                  setReviewTaskPaths((prev) => ({ ...prev, [key]: taskDir }));
-                  if (!reviewOpen) openReview(taskDir); else closeReview();
-                  return;
-                }
-                toast(`Task ${taskId} 在 ${candidates.join(" / ")} 都没找到：可能刚被合并/归档，或后端在重启。刷新后再试`, "error");
-              })();
-            }}>
+            onClick={openCurrentReview}>
             <AppIcon name="git-compare" size={18} />
           </IconButton>
           )}

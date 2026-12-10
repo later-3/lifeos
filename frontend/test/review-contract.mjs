@@ -134,7 +134,7 @@ async function openPage(viewport) {
   await page.route(/\/api\/review\/diff$/, (route) => route.fulfill({
     status: 200, contentType: "application/json", body: JSON.stringify(FIXTURE),
   }));
-  await page.route(/\/review-sources$/, (route) => route.fulfill({
+  await page.route(/\/review-sources(\?|$)/, (route) => route.fulfill({
     status: 200, contentType: "application/json",
     body: JSON.stringify({ taskDir: "/tmp/demo-lifeos", items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }),
   }));
@@ -778,7 +778,7 @@ async function openReview(page, options = {}) {
     addedLine.text = "const b = 999;";
     await page.unrouteAll({ behavior: "ignoreErrors" });
     await page.route(/\/api\/review\/diff$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(changed) }));
-    await page.route(/\/review-sources$/, (route) => route.fulfill({
+    await page.route(/\/review-sources(\?|$)/, (route) => route.fulfill({
       status: 200, contentType: "application/json",
       body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }),
     }));
@@ -1111,7 +1111,7 @@ async function openReview(page, options = {}) {
   const page = await context.newPage();
   page.on("pageerror", (error) => check(`无页面崩溃（${String(error).slice(0, 60)}）`, false));
   await page.route(/\/api\/review\/diff$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(FIXTURE) }));
-  await page.route(/\/review-sources$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
+  await page.route(/\/review-sources(\?|$)/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
   await page.goto(APP_URL, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => localStorage.clear());
   await page.reload({ waitUntil: "domcontentloaded" });
@@ -1310,7 +1310,7 @@ async function openReview(page, options = {}) {
   const page = await context.newPage();
   page.on("pageerror", (error) => check(`无页面崩溃（${String(error).slice(0, 60)}）`, false));
   await page.route(/\/api\/review\/diff$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(FIXTURE) }));
-  await page.route(/\/review-sources$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
+  await page.route(/\/review-sources(\?|$)/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
   await page.goto(APP_URL, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => localStorage.clear());
   await page.reload({ waitUntil: "domcontentloaded" });
@@ -1426,7 +1426,7 @@ async function openReview(page, options = {}) {
   const page = await context.newPage();
   page.on("pageerror", (error) => check(`无页面崩溃（${String(error).slice(0, 60)}）`, false));
   await page.route(/\/api\/review\/diff$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(FIXTURE) }));
-  await page.route(/\/review-sources$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
+  await page.route(/\/review-sources(\?|$)/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
   await page.goto(APP_URL, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => localStorage.clear());
   await page.reload({ waitUntil: "domcontentloaded" });
@@ -1588,7 +1588,7 @@ async function openReview(page, options = {}) {
   const page = await context.newPage();
   page.on("pageerror", (error) => check(`无页面崩溃（${String(error).slice(0, 60)}）`, false));
   await page.route(/\/api\/review\/diff$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(FIXTURE) }));
-  await page.route(/\/review-sources$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
+  await page.route(/\/review-sources(\?|$)/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
   await page.goto(APP_URL, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => localStorage.clear());
   await page.reload({ waitUntil: "domcontentloaded" });
@@ -1684,7 +1684,7 @@ async function openReview(page, options = {}) {
   const page = await context.newPage();
   page.on("pageerror", (error) => check(`无页面崩溃（${String(error).slice(0, 60)}）`, false));
   await page.route(/\/api\/review\/diff$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(FIXTURE) }));
-  await page.route(/\/review-sources$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
+  await page.route(/\/review-sources(\?|$)/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
   await page.goto(APP_URL, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => localStorage.clear());
   await page.reload({ waitUntil: "domcontentloaded" });
@@ -1809,7 +1809,7 @@ async function openReview(page, options = {}) {
    * 缺它就 `toast("拿不到这个 Task 的目录")` 且面板不出现——整段用例会静默跳过（假绿）。
    * 这是本用例第一次写漏的东西，由「前置断言先行」当场抓出来。
    */
-  await page.route(/\/review-sources$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
+  await page.route(/\/review-sources(\?|$)/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
   await page.goto(APP_URL, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => localStorage.clear());
   await page.reload({ waitUntil: "domcontentloaded" });
@@ -1883,7 +1883,7 @@ async function openReview(page, options = {}) {
   const page = await context.newPage();
   page.on("pageerror", (error) => check(`无页面崩溃（${String(error).slice(0, 60)}）`, false));
   await page.route(/\/api\/review\/diff$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(FIXTURE) }));
-  await page.route(/\/review-sources$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
+  await page.route(/\/review-sources(\?|$)/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
   await page.goto(APP_URL, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => localStorage.clear());
   await page.reload({ waitUntil: "domcontentloaded" });
@@ -1979,7 +1979,7 @@ async function openReview(page, options = {}) {
     body: JSON.stringify({ content: TS_SOURCE, truncated: false }),
   }));
   await page.route(/\/api\/review\/diff$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(FIXTURE) }));
-  await page.route(/\/review-sources$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
+  await page.route(/\/review-sources(\?|$)/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
   await page.goto(APP_URL, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => localStorage.clear());
   await page.reload({ waitUntil: "domcontentloaded" });
@@ -2030,7 +2030,7 @@ async function openReview(page, options = {}) {
     status: 200, contentType: "application/json", body: JSON.stringify({ content: G14_FULL, truncated: false }),
   }));
   await page.route(/\/api\/review\/diff$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(FIXTURE) }));
-  await page.route(/\/review-sources$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
+  await page.route(/\/review-sources(\?|$)/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
   await page.goto(APP_URL, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => localStorage.clear());
   await page.reload({ waitUntil: "domcontentloaded" });
@@ -2098,7 +2098,7 @@ async function openReview(page, options = {}) {
     body: JSON.stringify({ content: "const a = 1;\nconst b = 2;\nconst c = 3;\n", truncated: false }),
   }));
   await page.route(/\/api\/review\/diff$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(FIXTURE) }));
-  await page.route(/\/review-sources$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
+  await page.route(/\/review-sources(\?|$)/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
   await page.goto(APP_URL, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => localStorage.clear());
   await page.reload({ waitUntil: "domcontentloaded" });
@@ -2186,7 +2186,7 @@ async function openReview(page, options = {}) {
     body: JSON.stringify({ content: `${OLD_LINE}\n${NEW_LINE}\n`, truncated: false }),
   }));
   await page.route(/\/api\/review\/diff$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(WORD_FIX) }));
-  await page.route(/\/review-sources$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
+  await page.route(/\/review-sources(\?|$)/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
   await page.goto(APP_URL, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => localStorage.clear());
   await page.reload({ waitUntil: "domcontentloaded" });
@@ -2247,7 +2247,7 @@ async function openReview(page, options = {}) {
   ], elapsedMs: 12 };
   await page.route(/\/review-candidates$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(CANDIDATES) }));
   await page.route(/\/api\/review\/diff$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(FIXTURE) }));
-  await page.route(/\/review-sources$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
+  await page.route(/\/review-sources(\?|$)/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
   await page.goto(APP_URL, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => localStorage.clear());
   await page.reload({ waitUntil: "domcontentloaded" });
@@ -2338,7 +2338,7 @@ async function openReview(page, options = {}) {
     return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ content: side, truncated: false }) });
   });
   await page.route(/\/api\/review\/diff$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(MD_FIX) }));
-  await page.route(/\/review-sources$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "lifeos", path: "/tmp/md-task" }] }) }));
+  await page.route(/\/review-sources(\?|$)/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "lifeos", path: "/tmp/md-task" }] }) }));
   await page.goto(APP_URL, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => localStorage.clear());
   await page.reload({ waitUntil: "domcontentloaded" });
@@ -2425,7 +2425,7 @@ async function openReview(page, options = {}) {
   const page = await context.newPage();
   page.on("pageerror", (error) => check(`无页面崩溃（${String(error).slice(0, 60)}）`, false));
   await page.route(/\/api\/review\/diff$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(FIXTURE) }));
-  await page.route(/\/review-sources$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
+  await page.route(/\/review-sources(\?|$)/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [{ kind: "worktree", path: "/tmp/demo-worktree" }, { kind: "lifeos", path: "/tmp/demo-lifeos" }] }) }));
   await page.goto(APP_URL, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => localStorage.clear());
   await page.reload({ waitUntil: "domcontentloaded" });
