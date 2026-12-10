@@ -21,6 +21,11 @@ test("超时 vs 连不上：Pi 自己的 Request timed out 是超时；connectio
 
 test("鉴权 / 限流 / 额度 / 服务端", () => {
   assert.equal(classify("401 Unauthorized"), "auth");
+  // 2026-12-09（issue #3）：401/403/429 要带词边界——长数字里含这几个数字
+  // （端口 4010/8429、毫秒数 14030）不是鉴权/限流，不能抢在 network/timeout 前面误判。
+  assert.equal(classify("connect ECONNREFUSED 127.0.0.1:4010"), "network");
+  assert.equal(classify("connect ECONNREFUSED 127.0.0.1:8429"), "network");
+  assert.equal(classify("Request timed out after 14030ms"), "timeout");
   // 2026-11-03（Task 0017）契约变更："key 压根没给" 从 auth 拆出来成 model_not_configured。
   // 依据：Pi 在 models.json 用 `${VAR}` 引用环境变量，变量缺失时抛的是**本地解析失败**
   // （`Failed to resolve API key … from environment variable: AMR_LINK_API_KEY`），

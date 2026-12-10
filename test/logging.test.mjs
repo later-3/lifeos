@@ -5,7 +5,7 @@ import { mkdir, readFile, writeFile, rm, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { start } from "./server-harness.mjs";
-import { initLogs, logsDir, log, appendFrontendRows } from "../src/logging.ts";
+import { initLogs, logsDir, log, appendFrontendRows, flushLogs } from "../src/logging.ts";
 // 与 src/logging.ts 的 localDate 同口径：日志按**本地**日期分文件；测试若用 UTC 日期，
 // 北京时间 0–8 点两者不一致，会每天在这个时段假红（2026-10-25 实测）。
 const localDay = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -83,4 +83,42 @@ test("T5d 滚动：14 天前的日志文件被启动清理；8 天前不被清�
     assert.ok(!list.includes(`backend-${staleAt}.jsonl`), "20 天前的应该被清掉");
     assert.ok(list.includes(`backend-${recentAt}.jsonl`), "8 天前的应该保留");
   } catch (error) { throw error; }
+});
+
+/*
+ * T5e（issue #2，2026-12-10）：一次写失败**不允许**毒化后续写。
+ *
+ * 修复前 `appendLine` 把 rejected 的 promise 留在链上，`previous.then(fn)` 在 rejected 上
+ * 直接跳过 `fn` → 之后每一条 `log.*` 都静默不写，直到进程重启（cause 早就消失了也没用）。
+ *
+ * 造失败的方式：把今天这份 jsonl 换成**同名目录** → `appendFile` 报 EISDIR。
+ * 不用 ENOSPC/EACCES，是因为那个要 root 或平台相关；EISDIR 在任意 tmpdir 都能稳定复现
+ * （architect 2026-11-23 手工验修复用的也是这个手法）。
+ *
+ * 这条断言必须「修复前红、修复后绿」：
+ *   - 修复后：恢复目录后第二条真的落盘 → rows.length === 1；
+ *   - 修复前：第二条被跳过（`fn` 不执行）→ 文件根本不存在 → readFile 抛 ENOENT。
+ */
+test("T5e 一次写失败不毒化后续：报一次 stderr，恢复后下一条必须真的落盘", async () => {
+  const { home } = await freshLogsHome();
+  const file = join(home, "logs", `backend-${localDay()}.jsonl`);
+  await mkdir(file, { recursive: true });          // 同名目录 → appendFile 报 EISDIR
+
+  const reported = [];
+  const originalError = console.error;
+  console.error = (...args) => { reported.push(args.map((arg) => String(arg)).join(" ")); };
+  try {
+    await log.info("agent-host", "runTurn", "第一条：注定失败的写", {});
+  } finally { console.error = originalError; }
+  assert.equal(reported.length, 1, "失败必须被报出来一次（否则用户不知道日志已经坏了）");
+  assert.match(reported[0], /写失败/);
+
+  await rm(file, { recursive: true });             // cause 消失（磁盘/权限恢复正常）
+  await log.info("agent-host", "runTurn", "第二条：失败之后的写", {});
+  await flushLogs();
+
+  const rows = (await readFile(file, "utf8")).trim().split("\n").map((tag) => JSON.parse(tag));
+  assert.equal(rows.length, 1, "失败那一条不进文件，但后续条目必须能写（链没被毒化）");
+  assert.equal(rows[0].msg, "第二条：失败之后的写");
+  await rm(join(home, "logs"), { recursive: true });
 });
