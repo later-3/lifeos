@@ -86,6 +86,10 @@ async function mockApi(page, calls, options = {}) {
     }
     if (/^\/api\/guest\/sessions\/[^/]+\/messages$/.test(path) && route.request().method() === "GET") return json(route, { items: [] });
     if (path === "/api/guest/replies") return json(route, { items: [] });
+    if (path === "/api/events/focus" && route.request().method() === "PUT") {
+      calls.push(`FOCUS ${route.request().postData() ?? ""}`);
+      return json(route, {});
+    }
     if (path === "/api/agents") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" }] });
     if (path === "/api/profile") return json(route, { id: "xu", name: "xu" });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [{ id: "workspace", name: "workspace", isDefault: true }] });
@@ -207,11 +211,21 @@ async function mockApi(page, calls, options = {}) {
   await mockApi(page, calls);
   await page.goto(`${APP_URL}/g/K7QM9XPW4TRZ`, { waitUntil: "networkidle" });
   await page.waitForTimeout(800);
+  // 假 WebSocket：先推一条 snapshot 拿到 connectionId（真实服务端建连后会发），否则 sendFocus 会因没有连接 id 而跳过。
+  await page.evaluate(() => { window.__ssePush("snapshot", { connectionId: "c-guest-1" }); });
+  await page.waitForTimeout(200);
 
   // 打开访客会话（左栏点它）
   await page.getByText("访客的会话", { exact: false }).first().click();
   await page.waitForSelector('[data-testid="guest-conversation"]', { timeout: 8000 }).catch(() => {});
   check("T17 打开访客会话 → 主人同款对话区", (await page.locator('[data-testid="guest-conversation"]').count()) === 1);
+  // 焦点：细节事件只投给"有焦点"的连接（服务端 matchesFocus），访客必须把自己的 agent/session 报上去。
+  await page.waitForTimeout(500);
+  const focusCalls = calls.filter((entry) => entry.startsWith("FOCUS "));
+  const focusBody = focusCalls.length === 0 ? "" : focusCalls[focusCalls.length - 1] ?? "";
+  check("T17a 打开访客会话后 PUT /api/events/focus，body 是访客自己的 agent/session",
+    focusCalls.length >= 1 && focusBody.includes('"agentId":"lifeosagent"') && focusBody.includes('"sessionId":"gs_mine"'),
+    `count=${focusCalls.length} body=${focusBody}`.slice(0, 240));
   await page.waitForTimeout(500);
   const historyText = await page.locator('[data-testid="guest-messages"]').innerText().catch(() => "");
   check("T18 历史消息经 MessageView 渲染（user + approved）", /历史问题/.test(historyText) && /历史回复/.test(historyText), historyText.replace(/\n/g, " | ").slice(0, 100));
