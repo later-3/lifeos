@@ -49,6 +49,8 @@ async function mockApi(page, calls) {
   const context = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
   const page = await context.newPage();
   const calls = [];
+  const sockets = [];
+  page.on("websocket", (socket) => sockets.push(socket.url()));
   await mockApi(page, calls);
   await page.goto(`${APP_URL}/g/K7QM9XPW4TRZ`, { waitUntil: "networkidle" });
   await page.waitForTimeout(900);
@@ -82,6 +84,8 @@ async function mockApi(page, calls) {
     !calls.includes("/api/agents") && !calls.includes("/api/profile") && !calls.some((path) => path.endsWith("/groups")),
     calls.filter((path) => !path.startsWith("/api/guest")).slice(0, 6).join(" | "));
   check("T6 访客拿自己的身份（/api/guest/me 被调用）", calls.includes("/api/guest/me"));
+  // B1 追加：访客也连同一条事件通道（不是轮询）。
+  check("T6a 访客连接 /api/events（WebSocket）", sockets.some((url) => url.includes("/api/events")), sockets.slice(0, 2).join(" | "));
   await context.close();
 }
 
@@ -105,6 +109,26 @@ async function mockApi(page, calls) {
   check("T8 主人助手行仍有「配置」动作", owner.agentActions >= 1, `actions=${owner.agentActions}`);
   check("T9 主人看不到访客身份/登出", owner.guestIdentity === 0);
   check("T10 主人仍走 /api/agents", calls.includes("/api/agents"));
+  await context.close();
+}
+
+/* 3 访客实时帧过滤（B1 追加）：同一条事件通道，只收自己的会话帧 */
+{
+  const context = await browser.newContext({ viewport: { width: 1200, height: 900 } });
+  const page = await context.newPage();
+  const calls = [];
+  await mockApi(page, calls);
+  await page.goto(APP_URL, { waitUntil: "domcontentloaded" });
+  const filtered = await page.evaluate(async () => {
+    const mod = await import("/src/api/guest-live.ts");
+    const store = mod.createGuestLiveStore();
+    const own = new Set(["gs_mine"]);
+    const mine = store.apply({ sessionId: "gs_mine", type: "delta", delta: "你好" }, own);
+    const foreign = store.apply({ sessionId: "gs_other", type: "delta", delta: "别人的" }, own);
+    return { mine, foreign, text: store.textOf("gs_mine"), foreignText: store.textOf("gs_other") };
+  });
+  check("T11 属于自己会话的帧被收下（正文写入 store）", filtered.mine === true && filtered.text === "你好", JSON.stringify(filtered));
+  check("T12 不属于自己的帧被丢弃（不渲染、不报错）", filtered.foreign === false && filtered.foreignText === "", JSON.stringify(filtered));
   await context.close();
 }
 

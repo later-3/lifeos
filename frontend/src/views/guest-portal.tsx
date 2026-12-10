@@ -299,11 +299,24 @@ export default function GuestPortal({ code }: { code: string }) {
     }
   }, [activeSession, composer, refreshMessages, sending]);
 
-  /** pending 期间每 3 秒静默拉一次（mock 会在 6 秒后"自动批准"；真实实现由主人批准后可见）。 */
+  /**
+   * pending 期间**不再轮询**（B1 追加：访客与主人一样走 `/api/events`，见 `api/guest-live.ts`；
+   * 这条旧路径是 M2c 的临时方案，用户明确要求"不要发完等几秒轮询才看到回复"）。
+   * 现在只在**切回本页/重新聚焦**时补拉一次（事件驱动；配合事件通道的推送）。
+   * 真实主人在 M3 批准后，批准会触发一次会话事件，B3 的对话区据此更新。
+   */
   useEffect(() => {
     if (pending === undefined) return;
-    const timer = setInterval(() => { void refreshMessages(pending.sessionId, true); }, 3000);
-    return () => clearInterval(timer);
+    const refresh = () => {
+      if (document.visibilityState !== "visible") return;
+      void refreshMessages(pending.sessionId, true);
+    };
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("focus", refresh);
+    return () => {
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("focus", refresh);
+    };
   }, [pending, refreshMessages]);
 
   /* ── 加载 ── */

@@ -71,7 +71,10 @@ check("T7 pending 显示「等待主人处理」且回复尚未可见",
 const pendingText = await page.locator('[data-testid="guest-pending"]').innerText().catch(() => "");
 check("T8 pending 文案可读", /等待主人处理/.test(pendingText), pendingText);
 
-await page.waitForSelector('[data-testid="guest-message"][data-role="assistant"]', { timeout: 12000 }).catch(() => {});
+// 轮询已停用（B1 追加）：等 mock 的 6 秒批准窗口后，用「切回本页/聚焦」触发一次补拉。
+await page.waitForTimeout(6500);
+await page.evaluate(() => { window.dispatchEvent(new Event("focus")); });
+await page.waitForSelector('[data-testid="guest-message"][data-role="assistant"]', { timeout: 5000 }).catch(() => {});
 const approved = await page.evaluate(() => ({
   assistant: document.querySelectorAll('[data-testid="guest-message"][data-role="assistant"]').length,
   pending: document.querySelector('[data-testid="guest-pending"]') !== null,

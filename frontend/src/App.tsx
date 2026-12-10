@@ -45,6 +45,7 @@ import { hasProcess, statsOf, type ProcessStats } from "./api/process-stats";
 import { guestCodeFromPath } from "./api/guest-path";
 import { resolvePrincipal, type Principal, type ResolvedPrincipal } from "./principal";
 import { guestAuth } from "./api/guest";
+import { createGuestLiveStore, type GuestFrame } from "./api/guest-live";
 import { processOpenOf } from "./api/response-fold";
 import { SessionBar, type SessionBarTurn } from "./views/session-bar";
 import { MessageRail, type RailTickView } from "./views/message-rail";
@@ -3351,6 +3352,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   // 被动订阅者（右侧"与其他 Agent 对话"面板要自己挑属于对端会话的事件）。
   // 复用同一条 SSE 连接：服务端把对端会话加进 focus.watching 后，细节事件本来就会推到这里。
   const liveSubscribers = useRef<Set<(event: unknown) => void>>(new Set());
+  /**
+   * 访客的实时帧（B1 追加）：**同一个事件通道**，按"自己的会话 id 集合"过滤。
+   * B3 的对话区消费这个 store；B1 只负责"连上 + 过滤 + 丢弃别人的帧"。
+   */
+  const guestLive = useRef(createGuestLiveStore()).current;
+  const guestOwnSessions = useRef<Set<string>>(new Set());
   const liveEvents = useRef({
     subscribe(listener: (event: unknown) => void) {
       liveSubscribers.current.add(listener);
@@ -3373,16 +3380,37 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
      *
      * 排障时可用 `?transport=sse` 退回 SSE（服务端保留兼容路径，见 `src/server.ts` 的 426 分支）。
      */
-    // B1：访客不连主人的事件通道（它推的是主人的会话事件；访客的事件源在 B2/B3 接）。
-    if (!isOwner) return;
+    /*
+     * 访客也连**同一条** `/api/events`（B1 追加，用户要求"流程一模一样"）：
+     * 只处理属于自己会话的帧，其余直接丢弃（后端通道暂时无鉴权，先用过滤挡）。
+     */
+    let alive = true;
+    let guestFocusHandler: (() => void) | undefined;
+    if (!isOwner) {
+      const loadOwnSessions = () => {
+        void guestAuth.sessions().then((items) => {
+          if (alive) guestOwnSessions.current = new Set(items.map((item) => item.sessionId));
+        }, () => { /* 取不到就空集合：等于把所有帧都丢弃（安全方向） */ });
+      };
+      loadOwnSessions();
+      // 新开会话后集合要更新：切回本页/重新聚焦时刷一次（事件驱动，不轮询）。
+      guestFocusHandler = loadOwnSessions;
+      window.addEventListener("focus", guestFocusHandler);
+    }
     const transport = new URLSearchParams(window.location.search).get("transport") === "sse" ? "sse" : "ws";
     const channel = createEventChannel({
       snapshot: (snapshot) => {
         logger.debug("transport", "channel-snapshot");   // debug 只本地，不上报
+        if (!isOwner) return;                            // 访客不消费主人快照
         streamHandlers.current?.snapshot(snapshot as StreamSnapshot);
       },
       event: (event) => {
         const parsed = event as unknown as AgentEvent;
+        if (!isOwner) {
+          // 访客：只收自己会话的帧；别人的帧**丢弃**（不渲染、不报错）。B3 用 guestLive 渲染。
+          guestLive.apply(parsed as GuestFrame, guestOwnSessions.current);
+          return;
+        }
         streamHandlers.current?.event(parsed);
         for (const listener of liveSubscribers.current) listener(parsed);
       },
@@ -3391,7 +3419,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         else if (state === "retry") logger.warn("transport", "channel-retry", { transport });
       },
     }, { transport, pingMs: STREAM_PING_MS, staleMs: STREAM_STALE_MS, watchdogMs: STREAM_WATCHDOG_MS });
-    return () => { channel.close(); };
+    return () => {
+      alive = false;
+      if (guestFocusHandler !== undefined) window.removeEventListener("focus", guestFocusHandler);
+      channel.close();
+    };
   }, []);
 
   /** 焦点上报的当前值（只读 ref，任何时候调用都是最新的）。 */
