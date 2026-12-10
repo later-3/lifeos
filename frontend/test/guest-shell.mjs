@@ -32,8 +32,26 @@ async function mockApi(page, calls) {
     calls.push(path);
     if (path === "/api/guest/invite/__probe__") return json(route, { valid: true, reason: null });
     if (path === "/api/guest/me") return json(route, { user: USER, invite: { id: "gi-1", note: "邀请", expiresAt: NOW } });
-    if (path === "/api/guest/scopes") return json(route, { items: [{ agentId: "lifeosagent", agentName: "Life Agent", projectId: "workspace", projectName: "workspace" }] });
-    if (path === "/api/guest/sessions") return json(route, { items: [] });
+    if (path === "/api/guest/scopes") return json(route, {
+      items: [
+        { agentId: "lifeosagent", agentName: "Life Agent", projectId: "workspace", projectName: "workspace" },
+        { agentId: "lifeosagent", agentName: "Life Agent", projectId: "docs", projectName: "docs" },
+      ],
+    });
+    if (path === "/api/guest/sessions") return json(route, {
+      items: [
+        {
+          sessionId: "gs_mine", agentId: "lifeosagent",
+          title: { raw: "访客的会话", display: "访客的会话" },
+          project: { id: "workspace", name: "workspace" },
+          task: null, peer: null,
+          counts: { user: 1, assistant: 1, toolResult: 0, system: 0, total: 2 },
+          time: { createdAt: NOW, lastMessageAt: NOW, lastActivityAt: NOW, fileModifiedAt: NOW },
+          activity: { state: "idle" }, isDefault: false,
+          guest: { userId: "gu-1", inviteId: "gi-1", username: "小明" },
+        },
+      ],
+    });
     if (path === "/api/guest/replies") return json(route, { items: [] });
     if (path === "/api/agents") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" }] });
     if (path === "/api/profile") return json(route, { id: "xu", name: "xu" });
@@ -86,6 +104,17 @@ async function mockApi(page, calls) {
   check("T6 访客拿自己的身份（/api/guest/me 被调用）", calls.includes("/api/guest/me"));
   // B1 追加：访客也连同一条事件通道（不是轮询）。
   check("T6a 访客连接 /api/events（WebSocket）", sockets.some((url) => url.includes("/api/events")), sockets.slice(0, 2).join(" | "));
+
+  const left = await page.evaluate(() => ({
+    agents: document.querySelector('[aria-label="助手列"]')?.innerText?.replace(/\n/g, " | ") ?? "",
+    sessions: document.querySelector('[aria-label="会话列"]')?.innerText?.replace(/\n/g, " | ") ?? "",
+    guestOwnerGroup: document.querySelectorAll('[data-testid="guest-owner-group"]').length,
+  }));
+  check("T13 访客左栏出现助手行（scopes 聚合）", /Life Agent/.test(left.agents), left.agents.slice(0, 80));
+  check("T14 访客左栏按项目分组（workspace + docs 两个项目头）",
+    /workspace/.test(left.sessions) && /docs/.test(left.sessions), left.sessions.slice(0, 120));
+  check("T15 会话行 title 与主人同款（title.display）", /访客的会话/.test(left.sessions), left.sessions.slice(0, 120));
+  check("T16 访客身份下没有主人侧的「访客」组", left.guestOwnerGroup === 0, `group=${left.guestOwnerGroup}`);
   await context.close();
 }
 
@@ -109,6 +138,10 @@ async function mockApi(page, calls) {
   check("T8 主人助手行仍有「配置」动作", owner.agentActions >= 1, `actions=${owner.agentActions}`);
   check("T9 主人看不到访客身份/登出", owner.guestIdentity === 0);
   check("T10 主人仍走 /api/agents", calls.includes("/api/agents"));
+  // 主人侧「访客」组仍在（B2 只在访客身份下隐藏它）。
+  await page.waitForTimeout(400);
+  const ownerGuestGroup = await page.locator('[data-testid="guest-owner-group"]').count();
+  check("T11 主人路径仍显示「访客」组（未被 B2 误删）", ownerGuestGroup === 1, `group=${ownerGuestGroup}`);
   await context.close();
 }
 

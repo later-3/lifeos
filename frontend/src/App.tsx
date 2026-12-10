@@ -46,6 +46,7 @@ import { guestCodeFromPath } from "./api/guest-path";
 import { resolvePrincipal, type Principal, type ResolvedPrincipal } from "./principal";
 import { guestAuth } from "./api/guest";
 import { createGuestLiveStore, type GuestFrame } from "./api/guest-live";
+import { loadGuestWorkspace } from "./api/guest-workspace";
 import { processOpenOf } from "./api/response-fold";
 import { SessionBar, type SessionBarTurn } from "./views/session-bar";
 import { MessageRail, type RailTickView } from "./views/message-rail";
@@ -2944,6 +2945,19 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   }
 
   async function openSession(a: Agent, sid: string, scope?: ProjectScope) {
+    if (!isOwner) {
+      /*
+       * B2：访客**不能**走访主的会话详情端点（`GET /api/agents/.../sessions/:id`）。
+       * 这里只把"当前会话"指过去（左栏选中态正确）；消息区在 B3 用 guest 端点接。
+       */
+      setAgent(a);
+      ctx.current = { agentId: a.id };
+      setSessionId(sid);
+      setMessages([]);
+      setMeta(undefined);
+      setResolving(false);
+      return;
+    }
     trail("open-session");
     resetChatState();
     setTailError(undefined);              // 切会话：旧会话的失败残留不带到新会话
@@ -3023,6 +3037,19 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   }
 
   async function selectAgent(a: Agent) {
+    if (!isOwner) {
+      // B2：访客的"切助手"不走 `/groups`（主人端点），直接用已取到的 guest 分组。
+      setAgent(a);
+      ctx.current = { agentId: a.id };
+      setSessionId(undefined);
+      setMessages([]);
+      setResolving(false);
+      const groups = guestGroupsRef.current[a.id] ?? [];
+      setGroups(groups);
+      setSelectedProjectId(groups[0]?.project.id);
+      setShowGroups(true);
+      return;
+    }
     /*
      * 切助手 = 一次新的会话解析（Task 0019）：列表要重取，之后还要挑这个助手的默认/最近会话。
      * 这段期间不写"没有会话"的结论 —— 实测（列表接口慢 500ms）改前会先画
@@ -3358,6 +3385,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    */
   const guestLive = useRef(createGuestLiveStore()).current;
   const guestOwnSessions = useRef<Set<string>>(new Set());
+  /** 访客左栏数据（按 agentId 分组；B2 由 `loadGuestWorkspace()` 填，切助手时直接取）。 */
+  const guestGroupsRef = useRef<Record<string, Group[]>>({});
   const liveEvents = useRef({
     subscribe(listener: (event: unknown) => void) {
       liveSubscribers.current.add(listener);
@@ -3425,6 +3454,37 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       channel.close();
     };
   }, []);
+
+  /**
+   * B2：访客左栏（助手 ← `/api/guest/scopes`，会话 ← `/api/guest/sessions`）。
+   * 映射成与主人同一套 `Agent / Group / SessionRow`，所以左列组件一行不用改。
+   */
+  useEffect(() => {
+    if (isOwner) return;
+    let alive = true;
+    void loadGuestWorkspace(principal).then((workspace) => {
+      if (!alive) return;
+      guestGroupsRef.current = workspace.groupsByAgent;
+      setAgents(workspace.agents);
+      const first = workspace.agents[0];
+      if (first !== undefined) {
+        setAgent(first);
+        ctx.current = { agentId: first.id };
+        const groups = workspace.groupsByAgent[first.id] ?? [];
+        setGroups(groups);
+        setSelectedProjectId(groups[0]?.project.id);
+      }
+      setAgentsReady(true);
+      setGroupsReady(true);
+      setResolving(false);
+    }, () => {
+      if (!alive) return;
+      setAgentsReady(true);
+      setGroupsReady(true);
+      setResolving(false);
+    });
+    return () => { alive = false; };
+  }, [isOwner, principal]);
 
   /** 焦点上报的当前值（只读 ref，任何时候调用都是最新的）。 */
   function currentFocus(): RouteFocus {
@@ -4051,7 +4111,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
      * `resolving` 必须**无论如何都收尾**（Task 0019）：它是"还没确定"的标志，
      * 卡在 true 就等于聊天区永久骨架。所以整个恢复流程包在 try/finally 里。
      */
-    // B1：访客不跑主人的启动取数（否则会打 /api/agents 等主人端点）。空态由空列表自然呈现。
+    /*
+     * B1/B2：访客**不跑主人的启动取数**（会打 /api/agents 等主人端点）。
+     * B2 起改由下面那个专门 effect 用 guest 端点填左栏（助手 ← scopes，会话 ← sessions）。
+     */
     if (!isOwner) { setAgentsReady(true); setGroupsReady(true); setResolving(false); return; }
     void tailStore.pruneTails();
     void (async () => {
@@ -5463,11 +5526,13 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                       onNewSession={() => newSessionIn(group.project)}
                       onNewSessionDisabled={group.project.id === selectedProjectId && sessionId === undefined}
                       // 概览卡入口 = 计数药丸（Task 0010）：锚 = 药丸按钮本身。
-                      onOverview={(anchor) => {
-                        if (agent === undefined) return;
-                        overviewAnchor.current = anchor;
-                        setOverview({ agentId: agent.id, projectId: group.project.id, name: group.project.name });
-                      }}
+                      {...(isOwner ? {
+                        onOverview: (anchor: HTMLElement) => {
+                          if (agent === undefined) return;
+                          overviewAnchor.current = anchor;
+                          setOverview({ agentId: agent.id, projectId: group.project.id, name: group.project.name });
+                        },
+                      } : {})}
                       actions={<StatusMarks status={status} unit="会话" />} />
                     {open && (
                       <GroupBody>
@@ -5635,16 +5700,19 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               })}
               {/* 访客组（场景一 M2d）：项目列表之后，按"访客用户 → 会话"看外面的人聊了什么。
                   数据是 owner API（本地主人），与访客页的 cookie 路径无关；点一条走现有 session 视图。 */}
-              {sessionSurface !== "loading" && (
+              {isOwner && sessionSurface !== "loading" && (
                 <GuestOwnerGroup onOpen={(openAgentId, openSessionId) => {
                   const owner = agentFor(openAgentId);
                   if (owner !== undefined) void openSession(owner, openSessionId);
                 }} />
               )}
             </div>
-            <PanelFooter>
-              <AddProjectButton onClick={() => setAddingProject(true)} />
-            </PanelFooter>
+            {/* B2：访客没有"添加项目"（那会去调主人端点；项目来自 scope）。 */}
+            {isOwner && (
+              <PanelFooter>
+                <AddProjectButton onClick={() => setAddingProject(true)} />
+              </PanelFooter>
+            )}
           </ResizeColumn>
         </>
       )}

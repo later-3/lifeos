@@ -182,10 +182,19 @@ M1 的注册/登录/设置不动。
   旧访客页的 3 秒轮询已删除，改为「切回可见/聚焦」补拉。对话区渲染（含工具过程/流式/状态点）在 B3 接同一套 `MessageView` + 流式状态机。
 - 未登录（`guest-entry`）仍显示现有注册/登录页；登录后不再渲染门户主界面（B4 删旧页）。
 
+## B2：访客左栏数据（2026-12-10）
+
+- 新增 `api/guest-workspace.ts`：`loadGuestWorkspace(principal)` 经 `transportOf(principal)` 取
+  `GET /api/guest/scopes`（助手 + 项目，同一 agentId 的多个 project **聚成一个助手行**）与
+  `GET /api/guest/sessions`（真形状），映射成主人同一套 `Agent / Group / SessionRow`——左列组件一行未改。
+- 会话行的项目名来自 scope 的 `projectName`（不是 id 猜测）；三层层级与主人一致：助手 → 项目 → 会话。
+- 访客身份下隐藏：设置、助手配置/删除、项目「＋」与项目概览（解绑/任务卡入口）、主人侧的「访客」组。
+- 访客点会话只切选中态（`openSession` 早返回），**不调** `/api/agents/.../sessions/:id`；消息区在 B3 接。
+
 ## 验收
 
 - 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）、`frontend/test/guest-approval.mjs`（12 条：待批准/批准带改稿/批准原文/拒绝/空态/失败）、
-`frontend/test/guest-shell.mjs`（10 条：单壳三栏/无设置/无助手动作/顶栏身份/不调主人端点 + 主人路径回归）。
+`frontend/test/guest-shell.mjs`（18 条：单壳三栏/无设置/无助手动作/顶栏身份/不调主人端点/事件通道 + 访客左栏数据（助手行、项目分组、会话 title、无主人访客组）+ 主人路径回归）。
 - 证据：Task `0002` 的 `evidence/shots/`（注册、登录、首页、无效码、设置·邀请码、设置·用户、手机）。
 
 ## 明确不做（v1）
