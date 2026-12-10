@@ -54,6 +54,20 @@ CREATE TABLE IF NOT EXISTS guest_replies(
 CREATE TABLE IF NOT EXISTS guest_audit(
   id TEXT PRIMARY KEY, user_id TEXT, invite_id TEXT, action TEXT,
   agent_id TEXT, project_id TEXT, session_id TEXT, created_at TEXT);
+-- 身份地基（D1，2026-12-10）：与访客那套并列，不复用 guest_users。
+-- 为什么另开两张表：访客是“某个邀请码下的外部人”，这里装的是“这个 Life OS 的用户”（kind: owner|external）。
+-- 两者的唯一性、生命周期、归属全不一样；塞进一张表会让每处查询都要带 where kind = …（下一次漏条件的源头）。
+CREATE TABLE IF NOT EXISTS users(
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL,          -- owner | external
+  username TEXT NOT NULL, email TEXT,
+  status TEXT NOT NULL DEFAULT 'active',            -- active | pending | disabled
+  created_at TEXT NOT NULL, last_seen_at TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS users_username ON users(kind, username);
+CREATE TABLE IF NOT EXISTS user_sessions(
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL, last_seen_at TEXT, revoked_at TEXT, client_label TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS user_sessions_hash ON user_sessions(token_hash);
+CREATE INDEX IF NOT EXISTS user_sessions_user ON user_sessions(user_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS guest_tokens_hash ON guest_tokens(token_hash);
 CREATE INDEX IF NOT EXISTS guest_users_invite ON guest_users(invite_id);
 CREATE INDEX IF NOT EXISTS guest_login_codes_user ON guest_login_codes(user_id, created_at);

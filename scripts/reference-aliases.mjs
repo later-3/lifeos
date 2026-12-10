@@ -30,6 +30,8 @@ export const ALIASES = {
   "hoppscotch": ["hoppscotch", "hoppscotch/hoppscotch"],
   "novu": ["novu", "novuhq/novu"],
   "Astryx": ["Astryx", "astryx", "astryxdesign"],
+  "oh-my-pi": ["oh-my-pi", "oh-my-pi (omp)", "omp", "omp.sh", "can1357/oh-my-pi"],
+  "orca": ["orca", "Orca", "stablyai/orca", "orca.dev"],
 };
 
 /** 把文档里的写法归一到登记名；返回 null 表示不认识。 */

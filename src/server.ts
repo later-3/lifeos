@@ -153,6 +153,7 @@ import { markNoticesRead, readNotices, unreadCountOf } from "./notices.ts";
 import { isSafeSegment } from "./safe-segment.ts";
 import { parseOriginInput } from "./turn-origin.ts";
 import { registerGuestRoutes } from "./guest/routes.ts";
+import { identityGate } from "./identity.ts";
 
 
 /** 某 project 的会话目录：结构即事实（`agents/<id>/projects/<pid>/sessions/`，协议 §12.1）。 */
@@ -218,6 +219,14 @@ app.use(async (c, next) => {
   const status = c.res.status;
   void log.info("http", undefined, "request", { details: { method: c.req.method, path, status, millis: Date.now() - startedAt, requestId } });
 });
+
+  /*
+   * 身份闸门（D1）：`/api/*` 除白名单外，未认证的请求一律 401 `identity_required`。
+   *
+   * **必须注册在所有 /api 路由之前**：Hono 按注册顺序匹配，晚于路由注册的 `use` 对已响应的请求不会再跑
+   * （第一版放在路由表末尾，实测 `/api/agents` 仍是 200 —— 闸门等于没装）。
+   */
+  app.use("/api/*", identityGate());
 
   // 创建助手（模型侧走 lifeos_agent_create 工具，界面暂无入口——用户 2026-10-19 定）
   app.post("/api/agents", async (c) => {

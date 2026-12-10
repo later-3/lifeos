@@ -66,7 +66,6 @@
 | 57 | `scripts/readme-shots.mjs` 的 `06-room` mockup 仍是一段房间界面的静态 HTML（不 import 任何模块，只产 README 图） | **README 素材里的房间设计稿** | Task 0061 删前端 room 时决定：删掉这张图，或改成 root session 子树的稿；在此之前它不影响任何代码路径 |
 | 58 | ~~`src/session-dispatch.ts` 没有生产调用方~~ **已接线**（2026-12-08 · Task 0005：messages 路由改调它，第二份实现删掉）。`src/mention.ts` 也已删除（@ 暂缓，见 #67） | ~~投递模块的接线~~ → 剩一件事：@ 功能本身仍暂缓 | 等用户重新提出 @ 需求时，在 `dispatchToSession` 之上接入解析与入口；能力已在，不需要重建 |
 | 59 | 子边回填是一次性全量扫（所有 Agent × 所有 project 的会话）。实测 **228 个会话 ≈ +3.4s**；已改成**后台跑不阻塞启动**并打耗时日志（2026-12-08 · Task 0005），但扫描本身仍是全量 | **回填在会话数上千时的启动成本** | 需要时改分批/增量：按 agent×project 分片、每片之间让出事件循环；或只扫「可能产生边」的时间窗（按文件 mtime 过滤）。**先看日志里的 elapsedMs 到多少再定阈值**（§3.13：不拍数字） |
-| 67 | Task 0001 把建 Task 路径的权限判据删干净了（`src/agent-tools.ts`），但**同族的旧文案还在**：`src/tool-policy.ts:54` 的 `why` 仍写「跨 Agent 分支在工具内部校验管理员」；`featureCreate` / `featureAddMember` / `featureAddTask` 的 description 与报错共 5 处仍叫人加 `capabilities`/`feature-admin`（Task 0072 已删这个概念，照做无效） | **权限模型的文案清理**：策略表 `why` + feature 工具的 5 处 `feature-admin` 文案 | 归清理 Task（Task 0001 为避免与并行 Task 碰同一文件而未改）：把判据描述改成「权限 = 有没有这个工具」，过时句子删掉而不是改写 |
 | 68 | 安装副本 `~/.lifeos/projects/lifeos/knowledge/architecture/agent.md` **落后仓库模板**：模板有「跨 Agent 建 Task」段（含 Task 0001 的新口径），安装副本整段没有；`~/.lifeos` 的主区工作树还有大量未提交改动（home 仓 HEAD 里 todo 只到 #45，主区已到 #59） | **安装副本与仓库模板的漂移**（不只这一个文件） | 不要在安装副本上手工补单段（会造第二份正文）；找一次 `pnpm home:install` 的时机整体对齐，失败/被改的文件先列出来再决定 |
 
 | 60 | ~~场景一 M1 前端靠 `/api/agents` 的 `external.enabled` 显示“Agent 对外开关”，但该接口不返回这个字段~~ **已解决**（2026-12-09 真 API 核读：`dev/coder/.../0006 @ b7e599c` 的 `GET /api/agents` 与 `/api/agents/:id` 都返回 `external.enabled`；UI 读回 4/4） | ~~`/api/agents` 暴露 external.enabled~~ | 完成：开关写后刷新不丢（证据见 Task 0002 `evidence/real-api/ui-readback.mjs`）；本条保留一行作溯源，可删 |
@@ -77,5 +76,7 @@
 | 65 | **已解决（2026-12-09 v1.3）**：错误信封统一 `{error:{code,message}}`（mock 同形），`request()` 改读 `body.error`。原记录：`/api/guest/*` 的错误信封是 `{error:{code,message}}`（实测 `GET /api/guest/me` 未登录 → 401 `{"error":{"code":"invalid_credentials","message":"请先登录"}}`），而契约 §8 的示例与前端解析都是扁平 `{code,message}`。后果：错误码全部落到 `request_failed`，用户看到"操作失败（request_failed）"而不是可行动文案（`invite_invalid`/`user_exists`/`rate_limited` 全部失效） | **错误信封统一** | 后端改扁平（契约形状），或前端 `request()` 加 `body.error` 兼容分支（一处，`api/guest.ts`）；同时 `/me` 未登录用 `invalid_credentials` 语义偏"凭据错"，建议 `unauthenticated`/`not_logged_in`（契约 §8 没列，需补一行） |
 
 | 66 | ~~真后端 M1 没有 `GET /api/guest/sessions`（404 `text/plain`），访客首页 `Promise.all` 整体失败 → 错误条 + 范围列表空~~ **已按拍板降级**（2026-12-09）：`loadScopes()` 改 `allSettled`——`scopes` 失败仍报错，`sessions` 失败只显示空态；M2a 接上该端点后自然消失 | ~~访客首页对未实现端点更稳~~ | 完成（commit 555f76d）；`/scopes` 的 `label`（`agentName · projectName`）拼接留给 M2c guest shell |
+
+| 69 | `node scripts/reference-check.mjs` 在 Task 0014 之后仍有 **6 条预存红**（不是本次引入）：C4 磁盘上有 5 个未登记副本（`dify` `ds-bot` `folo` `karakeep` `openbot`）+ C3 `baseline.md` 里 `dify@2ab88fd` 引用了未登记的参考。本次只清掉了自己引入的 2 条（`oh-my-pi` / `orca`） | **参考体系预存红清零** | 逐项二选一：要用的补 `index.md` 登记 + `baseline.md` 场景行（如 dify、openbot），不用的 `rm -rf ~/.lifeos/reference/<name>`；dify 的引用要么按当前副本 commit 登记、要么改写成已登记版本。做完应只剩 C5 过期提示 |
 
 - [ ] 可选：用 Tauri/Electron 薄壳包住 Life OS 现有 Web 地址做桌面应用（零架构改动，用户想要桌面图标时再做）

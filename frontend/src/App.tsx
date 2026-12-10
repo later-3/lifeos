@@ -5732,8 +5732,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                               participants={<ParticipantToken
                                 me={rowMeParticipantOf({
                                   hasPeer: item.peer !== null,
-                                  ...(agent !== undefined ? { sidebarAgent: { id: agent.id, name: agent.name } } : {}),
-                                  ...(profile !== undefined ? { profile: { id: profile.id, name: profile.name } } : {}),
+                                  ...(agent !== undefined ? { sidebarAgent: { id: agent.id, name: agent.name, avatar: agent.avatar } } : {}),
+                                  ...(profile !== undefined ? { profile: { id: profile.id, name: profile.name, avatar: profile.avatar } } : {}),
                                 })}
                                 them={peer === undefined ? undefined : { id: peer.id, name: peer.name, ...(peer.avatar !== undefined ? { avatar: peer.avatar } : {}) }}
                                 showMe={item.peer !== null}

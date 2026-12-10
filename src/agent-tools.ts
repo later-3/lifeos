@@ -47,7 +47,7 @@ import { readQueue } from "./session-queue.ts";
 import { dispatchGateOf } from "./dispatch-gate.ts";
 import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
-import { GRANT_TOOL_NAME, isToolAdmin, LIFEOS_TOOL_NAMES } from "./tool-policy.ts";
+import { effectiveToolsOf, GRANT_TOOL_NAME, LIFEOS_TOOL_NAMES } from "./tool-policy.ts";
 import { setAgentToolGrants } from "./tool-grants.ts";
 import { mergeTask } from "./task-merge.ts";
 import { findEntry, isMediaId, readCatalog, readMediaBytes, searchEntries, type MediaEntry } from "./media.ts";
@@ -411,6 +411,20 @@ export function createAgentTools(ctx: ToolContext) {
   // Task 0072：`capabilities` 已删除——工具可用性是唯一闸。
   // 管理员判据 = 持有 `lifeos_agent_grant`（见 tool-policy.ts 的 isToolAdmin）。
   // 建 Task 路径不判管理员（Task 0001）：跨 Agent 建 task 的权限 = 有没有 `lifeos_task_create_other`。
+
+  /**
+   * 「持有某个工具」的**唯一判据**（Task 0006）：管理员（结构身份）或 `agent.json.tools.granted` 里被授予。
+   *
+   * 实现只走 `effectiveToolsOf`（`tool-policy.ts` 的有效集：`isToolAdmin || granted`）。调用点**不得**
+   * 各自再判 `isToolAdmin`——同一判据四处实现过一次：策略表说「admin 档、可授予」，工具体却只认
+   * 「id === lifeosagent」，被授予的非管理员一调就 `feature_forbidden`（Task 0001 的 defects + Task 0006）。
+   *
+   * 读不到 `agent.json` 时按「没持有」处理（失败方向是**关**，不是开）；管理员由 id 决定，不依赖档案存在。
+   */
+  const holdsTool = async (name: string): Promise<boolean> => {
+    const record = await readAgent(ctx.agentId).catch(() => undefined);
+    return effectiveToolsOf(record ?? { id: ctx.agentId }).includes(name);
+  };
 
   const create = defineTool({
     name: "lifeos_agent_create",
@@ -2010,7 +2024,8 @@ export function createAgentTools(ctx: ToolContext) {
 
   /**
    * 建 feature（需求）：建两层目录与 feature.json。
-   * 在自己 project 下建是默认能力；跨 project 需要 feature-admin（协议 §8）。
+   * 在自己 project 下建是默认能力；跨 project 需要**持有该工具**（管理员或 `tools.granted` 被授予），
+   * 判据只走 `holdsTool` → `effectiveToolsOf`（Task 0006）。
    */
   const featureCreate = defineTool({
     name: "lifeos_feature_create",
@@ -2021,7 +2036,7 @@ export function createAgentTools(ctx: ToolContext) {
     promptSnippet: "Create a feature (需求) under a project",
     promptGuidelines: [
       "Use when a requirement needs to span multiple agents/tasks. Then write the background/goal docs into docs/ yourself.",
-      "Creating in another agent's project requires the feature-admin capability; without it this tool is absent.",
+      "Creating under another project requires holding this tool (admins do; others need it granted with lifeos_agent_grant).",
     ],
     parameters: Type.Object({
       title: Type.String({ description: "Feature title (display only, not used in the id)." }),
@@ -2029,8 +2044,8 @@ export function createAgentTools(ctx: ToolContext) {
       docs: Type.Optional(Type.Array(Type.String(), { description: "Relative doc paths to register, e.g. ['docs/需求.md']." })),
     }),
     async execute(_toolCallId, params) {
-      if (params.projectId.trim() !== ctx.projectId && !isToolAdmin({ id: ctx.agentId })) {
-        throw new Error(`feature_forbidden: 跨 project 建 feature 需要 feature-admin（当前 project ${ctx.projectId}，目标 ${params.projectId}）`);
+      if (params.projectId.trim() !== ctx.projectId && !(await holdsTool("lifeos_feature_create"))) {
+        throw new Error(`feature_forbidden: 跨 project 建 feature 需要持有 lifeos_feature_create（当前 project ${ctx.projectId}，目标 ${params.projectId}）——让 Life Agent 用 lifeos_agent_grant 给 ${ctx.agentId} 授 lifeos_feature_create`);
       }
       const result = await createFeature({
         title: params.title, projectId: params.projectId, createdBy: ctx.agentId,
@@ -2050,7 +2065,7 @@ export function createAgentTools(ctx: ToolContext) {
     description:
       "Register an agent as a participant of a feature (creates that agent's pointer directory). Idempotent: adding an existing member is a no-op.",
     promptSnippet: "Add an agent to a feature",
-    promptGuidelines: ["Requires feature-admin, or being the feature's creator."],
+    promptGuidelines: ["Requires holding this tool (admins do; others need it granted) or being the feature's creator."],
     parameters: Type.Object({
       featureId: Type.String({ description: "Feature id." }),
       agentId: Type.String({ description: "Agent id to add." }),
@@ -2059,8 +2074,9 @@ export function createAgentTools(ctx: ToolContext) {
     async execute(_toolCallId, params) {
       const projectId = (params.projectId ?? ctx.projectId).trim();
       const manifest = await readSharedFeature(projectId, params.featureId.trim());
-      const allowed = isToolAdmin({ id: ctx.agentId }) || manifest?.createdBy === ctx.agentId;
-      if (!allowed) throw new Error(`feature_forbidden: 加成员需要 feature-admin 或是该 feature 的创建者`);
+      // 创建者宽限保留（Task 0006 明确不改它）：创建过这个 feature 的 Agent 不必再持有本工具。
+      const allowed = (await holdsTool("lifeos_feature_add_member")) || manifest?.createdBy === ctx.agentId;
+      if (!allowed) throw new Error(`feature_forbidden: 加成员需要持有 lifeos_feature_add_member 或是该 feature 的创建者——让 Life Agent 用 lifeos_agent_grant 给 ${ctx.agentId} 授 lifeos_feature_add_member`);
       const result = await addFeatureMember({ projectId, featureId: params.featureId, agentId: params.agentId });
       if ("code" in result) throw new Error(`${result.code}: ${result.message}`);
       return {
@@ -2075,7 +2091,7 @@ export function createAgentTools(ctx: ToolContext) {
     label: "Register a task in a feature",
     description:
       "Register an existing task (of any agent) into a feature: writes feature.json.tasks[] and the task.md Feature: line. Idempotent. "
-      + "The task must already exist. Adding another agent's task requires feature-admin.",
+      + "The task must already exist. Adding another agent's task requires holding this tool (admins do; others need it granted).",
     promptSnippet: "Register a task in a feature",
     promptGuidelines: ["Use after creating a task, to say which requirement it belongs to."],
     parameters: Type.Object({
@@ -2087,8 +2103,8 @@ export function createAgentTools(ctx: ToolContext) {
     }),
     async execute(_toolCallId, params) {
       const projectId = (params.projectId ?? ctx.projectId).trim();
-      if (params.agentId.trim() !== ctx.agentId && !isToolAdmin({ id: ctx.agentId })) {
-        throw new Error(`feature_forbidden: 登记别的 Agent 的 task 需要 feature-admin`);
+      if (params.agentId.trim() !== ctx.agentId && !(await holdsTool("lifeos_feature_add_task"))) {
+        throw new Error(`feature_forbidden: 登记别的 Agent 的 task 需要持有 lifeos_feature_add_task——让 Life Agent 用 lifeos_agent_grant 给 ${ctx.agentId} 授 lifeos_feature_add_task`);
       }
       const result = await addFeatureTask({
         projectId, featureId: params.featureId, agentId: params.agentId, taskId: params.taskId,

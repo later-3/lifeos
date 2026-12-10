@@ -11,6 +11,7 @@ import { backfillChildLinksOnce } from "./child-link-backfill.ts";
 import { syncCompactionSettings } from "./compaction-settings-file.ts";
 import { log } from "./logging.ts";
 import { lanAddresses } from "./lan.ts";
+import { ensureOwnerUser } from "./identity.ts";
 
 const portArg = process.argv.find((arg) => arg.startsWith("--port="));
 const port = portArg === undefined ? 43120 : Number(portArg.slice("--port=".length));
@@ -27,6 +28,15 @@ if (!await pathExists(home)) {
 }
 await initLogs();
 await ensureMediaDir(home);   // 媒体库目录与说明文件（协议 §5.2）；已存在不覆盖
+// 身份地基（D1）：没有 owner 就建一个。**不强制登录**（`config/auth.json` 缺省 requireLogin=false）。
+// 失败只 warn：这不该挡住启动 —— 身份闸门在没有 owner 时仍能工作（本机 = anonymous-local）。
+try {
+  ensureOwnerUser();
+} catch (error) {
+  void log.warn("main", "startup", "owner 用户自检失败（不影响启动）", {
+    details: { message: error instanceof Error ? error.message : String(error) },
+  });
+}
 // 用户层回填（协议 §4.2.1 · Task 0035）：存量全局项目不会重走注册，所以这里补一次。
 // create-only、幂等；失败只留一条 warn（不阻断启动，home:check 会把缺口报出来）。
 await backfillUserLayer(home);
