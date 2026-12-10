@@ -215,6 +215,13 @@ async function mockApi(page, calls, options = {}) {
   await page.waitForTimeout(500);
   const historyText = await page.locator('[data-testid="guest-messages"]').innerText().catch(() => "");
   check("T18 历史消息经 MessageView 渲染（user + approved）", /历史问题/.test(historyText) && /历史回复/.test(historyText), historyText.replace(/\n/g, " | ").slice(0, 100));
+  // 与主人同一套消息头：助手 = Agent 头像 + agentName；user = 访客自己的头像 + username。
+  const headers = await page.evaluate(() => ({
+    assistant: [...document.querySelectorAll('[data-testid="guest-message"][data-role="assistant"] [data-testid="message-header"]')].map((el) => el.innerText.trim()),
+    user: [...document.querySelectorAll('[data-testid="guest-message"][data-role="user"] [data-testid="message-header"]')].map((el) => el.innerText.trim()),
+  }));
+  check("T18a 助手消息有作者名（Life Agent）+ 头像节点", headers.assistant.some((text) => text.includes("Life Agent")), JSON.stringify(headers.assistant));
+  check("T18b 用户消息有作者名（访客自己）", headers.user.some((text) => text.includes("小明")), JSON.stringify(headers.user));
   // B3b：历史里的工具条目（kind:"tool"，无输出）→ 主人同一套工具行，只有名称 + argsSummary。
   const toolRow = page.locator('[data-testid="guest-message"][data-kind="tool"]');
   const toolText = await toolRow.first().innerText().catch(() => "");
@@ -234,6 +241,14 @@ async function mockApi(page, calls, options = {}) {
   await page.waitForTimeout(600);
   const liveText = await page.locator('[data-testid="guest-messages"]').innerText().catch(() => "");
   check("T19 自己的会话帧上屏（增量文本 + 工具行）", /实时增量/.test(liveText) && /read/.test(liveText), liveText.replace(/\n/g, " | ").slice(-120));
+  // 过程区（与主人同一套 process/responseBar）：过程条 + data-process=folded 结构
+  const processUi = await page.evaluate(() => ({
+    bar: document.querySelectorAll('[data-testid="guest-live"] [data-testid="response-bar"]').length,
+    folded: document.querySelector('[data-testid="guest-live"] [data-process="folded"]') !== null,
+    liveHeader: document.querySelector('[data-testid="guest-live"] [data-testid="message-header"]')?.innerText?.trim() ?? "",
+  }));
+  check("T19a 流式行的过程区出现（response-bar + data-process=folded，且头像是 Agent）",
+    processUi.bar >= 1 && processUi.folded && /Life Agent/.test(processUi.liveHeader), JSON.stringify(processUi));
 
   // 别人的会话帧 → 不进界面
   await page.evaluate(() => {

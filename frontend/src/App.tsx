@@ -6169,7 +6169,9 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               principal={principal}
               sessionId={sessionId}
               live={guestLive}
-              title={guestTitleOf(groups, sessionId)} />
+              title={guestTitleOf(groups, sessionId)}
+              agentId={agent?.id ?? ""}
+              agentName={agent?.name ?? "助手"} />
           </LazyPanel>
         )}
         {principal.kind === "guest" && sessionId === undefined && (

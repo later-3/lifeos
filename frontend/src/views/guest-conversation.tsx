@@ -16,6 +16,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import {
   applyStreamEvent, blocksOfStream, createStreamState, type StreamState,
 } from "../api/stream-blocks";
+import { statsOf } from "../api/process-stats";
 import { guestAuth, guestErrorText, type GuestMessage } from "../api/guest";
 import type { GuestFrame, GuestLiveStore } from "../api/guest-live";
 import type { Principal } from "../principal";
@@ -23,6 +24,8 @@ import { AppIcon } from "../design/icons";
 import { Button, ComposerButton, EmptyState, Skeleton, Spinner, controlClass } from "../design/ui";
 import { useToast } from "../design/toast";
 import { MessageView, type Block } from "./Message";
+import { AgentAvatar } from "./agent-avatar";
+import { UserAvatar } from "./user-avatar";
 
 /**
  * 历史里的一条（B3b 起三种）：user / assistant 文本、工具条目（无 role、无输出）。
@@ -55,13 +58,15 @@ const STREAM_TYPES = new Set([
   "message_start", "message_end", "thinking", "thinking_end", "delta", "tool_call", "tool_start", "tool_update", "tool_result",
 ]);
 
-export function GuestConversation({ principal, sessionId, title, live }: {
+export function GuestConversation({ principal, sessionId, title, live, agentId, agentName }: {
   principal: Extract<Principal, { kind: "guest" }>;
   sessionId: string;
   title: string;
   live: GuestLiveStore;
+  /** 当前会话所属 Agent（头像按 id 推色阶 + 首字母，与主人同一个 `AgentAvatar`）。 */
+  agentId: string;
+  agentName: string;
 }) {
-  void principal;
   const toast = useToast();
   const [history, setHistory] = useState<Row[]>();
   const [error, setError] = useState<string>();
@@ -135,6 +140,12 @@ export function GuestConversation({ principal, sessionId, title, live }: {
     if (node === null || !followTail.current) return;
     node.scrollTop = node.scrollHeight;
   }, [history, streaming, pending]);
+
+  /* 与主人同一套头像/作者名（2026-12-10 演示：访客侧缺这两样，截图红框处空白）。 */
+  const avatarSize = 22; // 访客没有字号偏好可读；用主人的默认档，不自造尺寸体系
+  const assistantAvatar = <AgentAvatar id={agentId} name={agentName} size={avatarSize} />;
+  const userAvatar = <UserAvatar profile={{ id: principal.user.id, name: principal.user.username, avatar: null }} size={avatarSize} />;
+  const authorOf = (role: "user" | "assistant") => (role === "user" ? principal.user.username : agentName);
 
   const send = useCallback(async () => {
     const text = composer.trim();
@@ -221,15 +232,29 @@ export function GuestConversation({ principal, sessionId, title, live }: {
             ) : (
               <div key={row.id} data-testid="guest-message" data-role={row.role}>
                 <MessageView role={row.role} blocks={[{ type: "text" as const, text: row.text }]} busy={false}
-                  align="end" at={Date.parse(row.at)} />
+                  align="end" at={Date.parse(row.at)}
+                  avatar={row.role === "assistant" ? assistantAvatar : userAvatar}
+                  authorName={authorOf(row.role)} />
               </div>
             )
           ))}
-          {streaming !== undefined && streaming.blocks.length > 0 && (
-            <div data-testid="guest-live" data-running={streaming.running ? "true" : "false"}>
-              <MessageView role="assistant" blocks={streaming.blocks} busy={streaming.running} align="end" />
-            </div>
-          )}
+          {streaming !== undefined && streaming.blocks.length > 0 && (() => {
+            /*
+             * 过程区（与主人同一套 `process` + `responseBar`）：工具/思考收进可折叠的过程条，
+             * 最终正文留在外面。访客侧没有字号偏好，用默认 22 的头像尺寸。
+             */
+            const liveStats = statsOf(streaming.blocks);
+            const textIndexes = streaming.blocks
+              .map((block, index) => (block.type === "text" && block.text.trim() !== "" ? index : -1))
+              .filter((index) => index >= 0);
+            return (
+              <div data-testid="guest-live" data-running={streaming.running ? "true" : "false"}>
+                <MessageView role="assistant" blocks={streaming.blocks} busy={streaming.running} align="end"
+                  avatar={assistantAvatar} authorName={agentName}
+                  process={{ stats: liveStats, live: streaming.running, textIndexes }} responseBar={{}} />
+              </div>
+            );
+          })()}
           {pending && (
             <div data-testid="guest-pending"
               className="flex items-center gap-2 self-end rounded-control bg-hover px-2.5 py-1.5 text-micro text-ink-700 ring-1 ring-line">
