@@ -579,8 +579,12 @@ function rowsInOrder(links: readonly GuestSessionLink[], rows: Awaited<ReturnTyp
 
 /** 主人视角的关联信息（谁、哪个邀请码带来的）。 */
 function guestOf(link: GuestSessionLink) {
+  // `username` 是主人侧「访客」组里那行用户名的唯一来源：只带了 userId 的话界面是空白（演示实例实测）。
+  // 读不到给 `null`，不回落到 id、也不猜（与 `withGuestContext()` 同一纪律）。
+  const username = readUser(link.userId)?.username ?? null;
   return {
     userId: link.userId,
+    username,
     inviteId: link.inviteId,
     ...(link.featureId !== undefined ? { featureId: link.featureId } : {}),
     ...(link.taskId !== undefined ? { taskId: link.taskId } : {}),

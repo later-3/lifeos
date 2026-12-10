@@ -202,6 +202,10 @@ test("主人列表看到 A/B 全部；?user= / ?invite= / ?agent= 过滤生效",
   const all = await api("/api/guest/sessions");
   assert.equal(all.body.items.length, 3);
   assert.ok(all.body.items.every((row) => typeof row.guest?.userId === "string"), "主人视角带 guest 关联");
+  // 主人侧「访客」组要显示用户名；只给 userId 的话那一行是空白（演示实例实测）。
+  const guestRow = all.body.items.find((row) => row.guest.userId === a.user.id);
+  assert.equal(guestRow.guest.username, "甲", "guest.username 来自 guest_users（夹具用户「甲」）");
+  assert.equal(all.body.items.every((row) => typeof row.guest.username === "string"), true, "每条都带 username");
 
   const byUser = await api(`/api/guest/sessions?user=${a.user.id}`);
   assert.equal(byUser.body.items.length, 1);
