@@ -94,7 +94,13 @@
   写进投影：`autoReply ? approved : pending`；失败/空文本 → `failed`。202 返回 `{messageId, state}`。
 - **`messageId` = 这一轮的 `turnId`**：202 是同步返回（那时 user 条目还没落盘），而 `turnId` 随 origin 一起落盘，
   所以读侧 user 消息的 `id` 用它 —— 前端拿 202 的 id 就能对上列表里的那条。
-- `GET /api/guest/sessions/:id/messages` → `{items:[{id, role:"user"|"assistant", text, at, state?}]}`：
+- `GET /api/guest/sessions/:id/messages` → `{items:[...]}`，两种条目：
+  - **文本**：`{id, role:"user"|"assistant", text, at, state?}`（字段与顺序不变）；
+  - **工具**（B3b）：`{kind:"tool", id, name, status:"ok"|"error", argsSummary?, at}`，
+    只对**已批准的回合**出现，顺序按会话文件时间（user → 工具 → assistant 文本）；
+    `argsSummary` ≤80 字符 + 省略号（command 原文 / path 取 basename / 其余 JSON），**工具输出一律不下发**。
+    pending / rejected / failed 的回合工具随文本一起丢弃（同一个闸门，不另立规则）。
+
   自己的 user 消息（`speaker.kind==="guest"` 且 userId 匹配）+ **approved** 投影 + **failed 的通用提示**
   （`{text:"处理失败，请稍后再试", state:"failed"}`，id 用投影行 id、不透出原始错误）；
   **pending / rejected 不出现**；按 `at` 升序。`failed` 属消息可见性、不是审批态——
