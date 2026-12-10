@@ -49,9 +49,14 @@ async function bootstrap(page, { replies, approveFails = false }) {
     if (path === "/api/guest/sessions") {
       return json(route, {
         items: [{
-          sessionId: "gs_a1", title: { raw: "访客的问题", display: "访客的问题" }, agentId: "lifeosagent", projectId: "workspace",
-          lastActiveAt: row.time.lastActivityAt, updatedAt: row.time.lastActivityAt, createdAt: row.time.createdAt,
-          guest: { userId: "gu1", username: "小明", inviteId: "inv_x" },
+          sessionId: "gs_a1", agentId: "lifeosagent",
+          title: { raw: "访客的问题", display: "访客的问题" },
+          project: { id: "workspace", name: "workspace" },
+          task: null, peer: null,
+          counts: row.counts,
+          time: { createdAt: row.time.createdAt, lastMessageAt: row.time.lastActivityAt, lastActivityAt: row.time.lastActivityAt, fileModifiedAt: row.time.fileModifiedAt },
+          activity: { state: "idle" }, isDefault: false,
+          guest: { userId: "gu1", inviteId: "inv_x", createdAt: iso(30 * 24 * 60 * 60 * 1000), lastActiveAt: row.time.lastActivityAt, username: "小明" },
         }],
       });
     }
