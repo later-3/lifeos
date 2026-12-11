@@ -158,6 +158,8 @@ import { apiAccessOf, routeAllows } from "./authorize/routes.ts";
 import { readUser as readGuestUser } from "./guest/users.ts";
 import { canSee, capabilitiesOf, isOwnerPrincipal } from "./authorize/index.ts";
 import { fsScopeFor } from "./authorize/fs.ts";
+import { withinRoots } from "./attachment-serve.ts";
+import { realpath } from "node:fs/promises";
 import { listGuestSessionLinks, readGuestSessionLink } from "./guest/sessions.ts";
 import { findSessionFile } from "./agent-host.ts";
 
@@ -2173,9 +2175,24 @@ app.use(async (c, next) => {
      */
     const attachmentPrincipal = resolvePrincipal(c);
     if (!isOwnerPrincipal(attachmentPrincipal)) {
-      const ownedRefs = await ownedAttachmentRefs(attachmentPrincipal);
+      /*
+       * 非主人的附件判据（r3-M1 / r3-Minor-2），**三条同时满足**才放行：
+       * ① `ownedRefs`：这张图出现在**自己拥有的会话**里（不是"随便写一行就算"）；
+       * ② `withinRoots`：它落在 `fsScopeFor(principal)` 的根内 —— 与文件树同一套 scope 求交。
+       *    没有这一条，访客在对话里打一行 `screenshot /Users/…/x.png` 就是**自选白名单**
+       *    （`parseImageRefs` 不校验扩展名与根）；
+       * ③ 先 `realpath` 再判：符号链接不能把路径指向根外（今天不可利用，给了写工具之后就是逃逸口）。
+       * 任何一步失败都回 403（不泄露"这张图存在不存在"）。
+       */
       const wanted = raw === undefined ? undefined : resolve(raw);
-      if (wanted === undefined || !ownedRefs.has(wanted)) {
+      const realWanted = wanted === undefined ? undefined : await realpath(wanted).catch(() => undefined);
+      const ownedRefs = realWanted === undefined ? new Set<string>() : await ownedAttachmentRefs(attachmentPrincipal);
+      const scope = await fsScopeFor(attachmentPrincipal);
+      // 根也要 realpath：macOS 上 `/var/...` 是 `/private/var/...` 的软链，只 realpath 一侧会永远判"不在根内"。
+      const realRoots = await Promise.all(scope.roots.map(async (root) => (await realpath(root).catch(() => root))));
+      const inRoots = realWanted !== undefined && withinRoots(realWanted, realRoots);
+      const referenced = wanted !== undefined && (ownedRefs.has(wanted) || (realWanted !== undefined && ownedRefs.has(realWanted)));
+      if (!referenced || !inRoots) {
         const error = problem("forbidden", "这张图不在你能看的会话里", 403);
         return c.json(error.body, error.status);
       }

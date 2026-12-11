@@ -162,9 +162,17 @@ function matchesFocus(focus: Focus | undefined, event: AgentEvent): boolean {
 }
 
 function deliver(reg: Registration, event: AgentEvent): void {
-  // **一处判身份**（r2-C1b）：投递前先问订阅方"这条你能不能看"，再判焦点。
-  if (reg.sub.visible !== undefined && !reg.sub.visible(event)) return;
+  /*
+   * 顺序（r3-Minor-1）：**先判焦点，再判身份**。
+   *
+   * 细节事件（delta/thinking/tool_*）占事件的绝大多数，"不在焦点"是最廉价的拒绝理由；
+   * 先判它就能把几乎所有事件挡在 `visible()` 之前 —— 而 `visible()` 对访客要查一次库
+   * （`guest_sessions` 的归属）。顺序反过来会把数据库查询摊到每条 delta 上。
+   * 正确性不变：两个条件都是必要条件，谁先谁后结果一样。
+   */
   if (isDetailEvent(event.type) && !matchesFocus(reg.sub.focus, event)) return;
+  // **一处判身份**（r2-C1b）：焦点之外，再问订阅方"这条你能不能看"。
+  if (reg.sub.visible !== undefined && !reg.sub.visible(event)) return;
   if (reg.sub.offer(event)) return;
   registry.delete(reg.sub.id);
   reg.sub.overflowed();
