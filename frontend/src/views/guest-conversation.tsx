@@ -19,6 +19,8 @@ import {
 import { statsOf } from "../api/process-stats";
 import { guestAuth, guestErrorText, type GuestMessage } from "../api/guest";
 import type { GuestFrame, GuestLiveStore } from "../api/guest-live";
+import { Composer, type ComposerCommand, type ComposerHandle } from "./Composer";
+import { useIsMobile } from "../use-mobile";
 import type { Principal } from "../principal";
 import { AppIcon } from "../design/icons";
 import { Button, ComposerButton, EmptyState, Skeleton, Spinner, controlClass } from "../design/ui";
@@ -54,11 +56,14 @@ const rowOf = (message: GuestMessage): Row => {
 };
 
 /** 流式帧 → 主人的事件类型（只取对话区需要的；其余忽略）。 */
+/** 访客没有斜杠命令（命令面板是主人的能力；权限驱动的"没有命令"不是第二套输入框）。 */
+const GUEST_COMMANDS: readonly ComposerCommand[] = [];
+
 const STREAM_TYPES = new Set([
   "message_start", "message_end", "thinking", "thinking_end", "delta", "tool_call", "tool_start", "tool_update", "tool_result",
 ]);
 
-export function GuestConversation({ principal, sessionId, title, live, agentId, agentName, onToggleFiles, filesOpen = false }: {
+export function GuestConversation({ principal, sessionId, title, live, agentId, agentName, onToggleFiles, filesOpen = false, canWrite = true }: {
   principal: Extract<Principal, { kind: "guest" }>;
   sessionId: string;
   title: string;
@@ -69,11 +74,14 @@ export function GuestConversation({ principal, sessionId, title, live, agentId, 
   /** 右侧文件面板开关（与主人同一个 FileTree/FilePanel，按需加载）。 */
   onToggleFiles?: () => void;
   filesOpen?: boolean;
+  /** 写能力（D2）：只读时输入区的写盘入口（附件）禁用，不隐藏整条栏。 */
+  canWrite?: boolean;
 }) {
   const toast = useToast();
   const [history, setHistory] = useState<Row[]>();
   const [error, setError] = useState<string>();
-  const [composer, setComposer] = useState("");
+  const composerRef = useRef<ComposerHandle>(null);
+  const isMobile = useIsMobile();
   const [sending, setSending] = useState(false);
   /** 刚发出的消息在等主人处理（服务端不下发 pending，只有我们知道它存在）。 */
   const [pending, setPending] = useState(false);
@@ -89,13 +97,16 @@ export function GuestConversation({ principal, sessionId, title, live, agentId, 
     return () => { alive.current = false; };
   }, []);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (): Promise<boolean> => {
     setError(undefined);
     try {
       const items = await guestAuth.messages(sessionId);
-      if (alive.current) setHistory(items.map(rowOf));
+      if (!alive.current) return false;
+      setHistory(items.map(rowOf));
+      return true;
     } catch (cause) {
       if (alive.current) setError(guestErrorText(cause));
+      return false;
     }
   }, [sessionId]);
 
@@ -119,15 +130,26 @@ export function GuestConversation({ principal, sessionId, title, live, agentId, 
           setStreaming({ blocks: [], running: true });
         } else {
           setStreaming((current) => (current === undefined ? current : { ...current, running: false }));
-          // 一轮结束：已批准的回复可能刚落到 messages 里，补拉一次（不是轮询；只在事件到达时拉）。
-          window.setTimeout(() => { void load(); }, 600);
+          /*
+           * 一轮结束：补拉历史；**成功了就把流式块清掉**（A 修复：不清理会出现"历史最终回复 + 流式块"两条同文）。
+           * 失败时保留流式块（用户至少还看得到刚才的内容），不闪。
+           */
+          window.setTimeout(() => {
+            void load().then((ok) => {
+              if (ok && alive.current) { setStreaming(undefined); stream.current = createStreamState(); }
+            });
+          }, 600);
         }
         return;
       }
       if (type === "user_message") return; // 自己发的那条本地已乐观插入
       if (type === "done" || type === "error") {
         setStreaming((current) => (current === undefined ? current : { ...current, running: false }));
-        window.setTimeout(() => { void load(); }, 600);
+        window.setTimeout(() => {
+          void load().then((ok) => {
+            if (ok && alive.current) { setStreaming(undefined); stream.current = createStreamState(); }
+          });
+        }, 600);
         return;
       }
       if (!STREAM_TYPES.has(type)) return;
@@ -150,14 +172,13 @@ export function GuestConversation({ principal, sessionId, title, live, agentId, 
   const userAvatar = <UserAvatar profile={{ id: principal.user.id, name: principal.user.username, avatar: null }} size={avatarSize} />;
   const authorOf = (role: "user" | "assistant") => (role === "user" ? principal.user.username : agentName);
 
-  const send = useCallback(async () => {
-    const text = composer.trim();
+  const send = useCallback(async (raw: string) => {
+    const text = raw.trim();
     if (text === "" || sending) return;
     const at = new Date().toISOString();
     setSending(true);
     setError(undefined);
     setHistory((current) => [...(current ?? []), { id: `local_${at}`, role: "user", text, at }]);
-    setComposer("");
     try {
       const result = await guestAuth.sendMessage(sessionId, text);
       if (!alive.current) return;
@@ -170,10 +191,23 @@ export function GuestConversation({ principal, sessionId, title, live, agentId, 
       if (!alive.current) return;
       setError(guestErrorText(cause));
       toast(guestErrorText(cause), "error");
+      composerRef.current?.setText(text);   // 失败回填
     } finally {
       if (alive.current) setSending(false);
     }
-  }, [composer, sending, sessionId, toast]);
+  }, [sending, sessionId, toast]);
+
+  /*
+   * A 修复的双保险：即使某次补拉失败、streaming 没被清，只要**历史里最后一条 assistant 的正文**
+   * 与流式正文相同，就不再渲染流式那一条（页面上同一句回复只出现一次）。
+   */
+  const lastAssistantText = [...(history ?? [])].reverse()
+    .find((row) => row.kind !== "tool" && row.role === "assistant" && row.failed !== true) as { text: string } | undefined;
+  const liveText = (streaming?.blocks ?? [])
+    .filter((block): block is Extract<typeof block, { type: "text" }> => block.type === "text")
+    .map((block) => block.text).join("").trim();
+  const showLive = streaming !== undefined && streaming.blocks.length > 0
+    && !(lastAssistantText !== undefined && lastAssistantText.text.trim() !== "" && liveText === lastAssistantText.text.trim());
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col" data-testid="guest-conversation">
@@ -247,7 +281,7 @@ export function GuestConversation({ principal, sessionId, title, live, agentId, 
               </div>
             )
           ))}
-          {streaming !== undefined && streaming.blocks.length > 0 && (() => {
+          {showLive && streaming !== undefined && (() => {
             /*
              * 过程区（与主人同一套 `process` + `responseBar`）：工具/思考收进可折叠的过程条，
              * 最终正文留在外面。访客侧没有字号偏好，用默认 22 的头像尺寸。
@@ -275,19 +309,35 @@ export function GuestConversation({ principal, sessionId, title, live, agentId, 
 
       <footer className="shrink-0 px-4 pb-safe sm:px-6 sm:pb-4">
         <div className="mx-auto w-full max-w-reading">
-          <form className="flex items-end gap-2 border-t border-line pt-2" onSubmit={(event) => { event.preventDefault(); void send(); }}>
-            <textarea name="guest-composer" data-testid="guest-composer" rows={2} disabled={sending}
-              value={composer} onChange={(event) => setComposer(event.currentTarget.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); }
-              }}
-              placeholder="输入消息 · Enter 发送 · Shift+Enter 换行"
-              className={`${controlClass} min-h-11 resize-y py-2`} />
-            <ComposerButton label={sending ? "发送中" : "发送"} disabled={sending || composer.trim() === ""}
-              onClick={() => { void send(); }}>
-              <AppIcon name="arrow-up" size={16} />
-            </ComposerButton>
-          </form>
+          {/*
+            * B 修复：**直接用主人的 Composer**（同一份），不再手工拼 textarea。
+            * 主人有的工具条/范围行/附件行在访客侧同样存在；只读时由 `canWrite` 把写入口禁用（不隐藏整条栏）。
+            */}
+          <Composer
+            ref={composerRef}
+            draftKey={`guest:${sessionId}`}
+            commands={GUEST_COMMANDS}
+            history={[]}
+            historyScope={`guest:${sessionId}`}
+            onSend={() => { void send(composerRef.current?.getText() ?? ""); }}
+            onAbort={() => { /* 访客没有"打断"能力：后端按 grant 判，UI 上不做动作 */ }}
+            onStop={() => { /* 同上 */ }}
+            onCommandDisabled={() => { /* 访客没有命令面板里的命令 */ }}
+            onPickImages={() => toast("访客消息暂不支持图片附件", "error")}
+            attachments={[]}
+            onRemoveAttachment={() => { /* 没有附件可移除 */ }}
+            commentRefs={[]}
+            onRemoveCommentRef={() => { /* 访客没有检视评论 */ }}
+            busy={sending}
+            isMobile={isMobile}
+            showAttachButton={true}
+            canWrite={canWrite}
+            draftMode={false}
+            canSendWithoutText={false}
+            projectSelected={true}
+            placeholder="输入消息 · Enter 发送 · Shift+Enter 换行"
+            onComposingChange={() => { /* 全局 Esc 打断对访客无意义 */ }}
+          />
         </div>
       </footer>
     </div>

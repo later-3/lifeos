@@ -228,6 +228,13 @@ M1 的注册/登录/设置不动。
 - **思考块**：`thinking` 帧进同一套 `applyStreamEvent` → 过程区渲染（与主人同一组件）。
 - `/api/me` 噪音：响应非 JSON（SPA 回退 200 + text/html）→ 按"路由未上线"用默认值，**不弹横幅**；只有 403/网络错误才提示。
 
+## 体验修复（2026-12-10 用户实测）
+
+- **不重复渲染**：一轮结束（`turn` 非 running / `done` / `error`）补拉历史**成功后清空流式块**并重置状态机；
+  渲染再加一道保险——历史最后一条 assistant 正文与流式正文相同就不渲染流式那条。
+- **输入区同款**：访客直接使用主人的 `Composer`（同一份组件、同一份工具条/附件行），命令清单为空；
+  `canWrite=false` 时附件（写盘）入口**禁用**（`aria-label` 带「没有写权限」），不隐藏整条栏。
+
 ## 验收
 
 - 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）、`frontend/test/guest-approval.mjs`（12 条：待批准/批准带改稿/批准原文/拒绝/空态/失败）、
