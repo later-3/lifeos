@@ -13,6 +13,7 @@ import { Component, Suspense, type ReactNode } from "react";
 import { AppIcon } from "../design/icons";
 import { LAYER_CLASS } from "../design/surface";
 import { Button, EmptyState, Spinner } from "../design/ui";
+import { classifyPanelError } from "./panel-error";
 
 /** 面板加载中：占满容器（抽屉/全页都适用），读屏可感知。 */
 export function PanelLoading({ label = "正在加载面板" }: { label?: string }) {
@@ -32,31 +33,38 @@ export function PanelLoadingOverlay({ label = "正在加载面板" }: { label?: 
   );
 }
 
-/** 面板 chunk 加载失败：说明 + 重试（重载后 SW/HTTP 缓存会重新尝试同一份壳）。 */
-export function PanelFailed({ onRetry }: { onRetry: () => void }) {
+/**
+ * 面板失败：说明 + 重试（重载后 SW/HTTP 缓存会重新尝试同一份壳）。
+ * 文案按错误归因区分——网络失败才说"网络恢复后重试"；渲染/数据错误说"不是网络问题"，
+ * 否则数据错误被误报成断网，用户一直重试也不会好（W7b）。
+ */
+export function PanelFailed({ kind = "network", onRetry }: { kind?: "network" | "render"; onRetry: () => void }) {
+  const network = kind === "network";
   return (
     <EmptyState
       icon={<AppIcon name="alert" size={22} />}
-      title="面板加载失败"
-      hint="网络恢复后重试；已打开过并缓存的内容不受影响。"
+      title={network ? "面板加载失败" : "面板渲染出错"}
+      hint={network
+        ? "网络恢复后重试；已打开过并缓存的内容不受影响。"
+        : "界面数据出错（不是网络问题）；重新加载页面后再试，仍不行请反馈这一屏。"}
       action={<Button size="sm" onClick={onRetry}>重新加载</Button>}
     />
   );
 }
 
-class ChunkBoundary extends Component<{ loading: ReactNode; children: ReactNode }, { failed: boolean }> {
-  state = { failed: false };
+class ChunkBoundary extends Component<{ loading: ReactNode; children: ReactNode }, { kind?: "network" | "render" }> {
+  state: { kind?: "network" | "render" } = {};
 
-  static getDerivedStateFromError() {
-    return { failed: true };
+  static getDerivedStateFromError(error: unknown) {
+    return { kind: classifyPanelError(error) };
   }
 
   componentDidCatch(error: unknown) {
-    console.error("[lifeos] 面板代码块加载失败", error);
+    console.error(`[lifeos] 面板失败（${classifyPanelError(error)}）`, error);
   }
 
   render() {
-    if (this.state.failed) return <PanelFailed onRetry={() => window.location.reload()} />;
+    if (this.state.kind !== undefined) return <PanelFailed kind={this.state.kind} onRetry={() => window.location.reload()} />;
     return <Suspense fallback={this.props.loading}>{this.props.children}</Suspense>;
   }
 }

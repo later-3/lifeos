@@ -270,7 +270,7 @@ async function openGuestSection(page, calls, auditRows) {
   check("T18 审计行带用户/邀请码/时间", /小明/.test(text) && /邀请码甲/.test(text), text.replace(/\n/g, " | ").slice(0, 120));
   // inviteId/userId/sessionId 为 null 的行必须正常渲染成「—」，不许把 null 传进 groupCode（43120 的面板崩溃）。
   check("T18a null 归属行正常渲染（显示 —，面板不崩）",
-    /调整 Agent 对外开放/.test(text) && /—/.test(text) && !/面板加载失败/.test(text),
+    /调整 Agent 对外开放/.test(text) && /—/.test(text) && !/面板加载失败|面板渲染出错/.test(text),
     text.replace(/\n/g, " | ").slice(0, 160));
 
   await page.locator('[data-testid="guest-audit-invite-filter"]').selectOption("inv_x");
@@ -353,7 +353,7 @@ async function openGuestSection(page, calls, auditRows) {
   // Critical：先点开关再打开访客面板 → 审计里那条 null 归属的行不许把面板打崩。
   const panelText = await page.locator('[data-testid="guest-admin"]').innerText().catch(() => "");
   check("T37a 点过开关后打开访客面板不崩（无「面板加载失败」，审计显示 —）",
-    !/面板加载失败/.test(panelText) && /调整 Agent 对外开放/.test(panelText),
+    !/面板加载失败|面板渲染出错/.test(panelText) && /调整 Agent 对外开放/.test(panelText),
     panelText.replace(/\n/g, " | ").slice(0, 160));
 
   // 创建 runner 码：角色选「可运行」，请求体必须带 role
