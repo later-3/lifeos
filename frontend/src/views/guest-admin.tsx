@@ -37,6 +37,13 @@ import { useToast } from "../design/toast";
 
 /* ── 小工具 ───────────────────────────────────────────────────────── */
 
+/** 角色 → 一句话能力说明（表单底部）。与 `INVITE_ROLE_INFO[tools]` 同一事实的两种粒度。 */
+const INVITE_ROLE_SUMMARY: Record<GuestInviteRole, string> = {
+  viewer: "访客能看、能问，不能改你的任何文件。",
+  runner: "访客能看、能问、能运行命令（bash），不能改你的任何文件。",
+  editor: "访客能看、能问、能运行命令，也能在授权目录内改文件。",
+};
+
 /* 相对时间与本列表共用一份实现：`api/relative-time.ts`（M2c 的会话列表也用）。 */
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -348,7 +355,8 @@ function InviteForm({ draft, agents, saving, onSubmit, onCancel }: {
           <Switch checked={state.requireApproval} label="注册后需要我批准"
             onCheckedChange={(next) => patch({ requireApproval: next })} />
         </label>
-        <p className="text-micro text-ink-500">访客始终只读：他们能看、能问，不能改你的任何文件。</p>
+        {/* 文案跟角色走：这句话挂在可选角色的表单里，写死「始终只读」与 runner/editor 自相矛盾（W8）。 */}
+        <p className="text-micro text-ink-500" data-testid="guest-role-summary">{INVITE_ROLE_SUMMARY[state.role]}</p>
       </div>
 
       {touched && maxUsesProblem !== undefined && <p className="text-micro text-danger">{maxUsesProblem}</p>}

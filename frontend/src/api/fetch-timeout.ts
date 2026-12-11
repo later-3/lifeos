@@ -30,6 +30,12 @@ export type LoadFailure = {
   status?: number;
   /** 技术细节（进日志，不上界面当主文案）。 */
   detail?: string;
+  /**
+   * 服务端错误信封里的码与说明（`{error:{code,message}}`，契约 v1.3）。
+   * 4xx 时说清是 pending / disabled / forbidden —— 只写 HTTP 403 分不出该等批准还是被停用（W9）。
+   */
+  code?: string;
+  message?: string;
   /** 这个请求在业务上叫什么（用于日志定位："session" / "groups" / "turns-last" / "thinking"）。 */
   label: string;
   /** 实际耗时（ms）：排障时区分"秒回 500"与"挂满 15 秒"。 */
@@ -96,7 +102,15 @@ export async function fetchJsonWithTimeout<T>(
   const response = result.value;
   const ms = Date.now() - started;
   if (!response.ok) {
-    return { ok: false, failure: { kind: "http", status: response.status, label, ms } };
+    // 读一次服务端错误信封（拿不到就退化为只报状态码，不因此把请求算成"非 JSON"）。
+    let code: string | undefined;
+    let message: string | undefined;
+    try {
+      const body = await response.clone().json() as { error?: { code?: unknown; message?: unknown } };
+      if (typeof body.error?.code === "string") code = body.error.code;
+      if (typeof body.error?.message === "string") message = body.error.message;
+    } catch { /* 无信封（代理页/空体）：保持 undefined */ }
+    return { ok: false, failure: { kind: "http", status: response.status, label, ms, ...(code !== undefined ? { code } : {}), ...(message !== undefined ? { message } : {}) } };
   }
   try {
     return { ok: true, value: (await response.json()) as T };
@@ -121,7 +135,11 @@ export function failureTextOf(failure: LoadFailure): string {
   if (failure.status === 404) return "加载失败：这个会话或项目不存在（可能已被删除）";
   if (failure.status === 409) return "加载失败：数据正在变化（刚发生过压缩或分支切换），重试即可";
   if (failure.status !== undefined && failure.status >= 500) return `加载失败：后端报错（HTTP ${failure.status}）`;
-  if (failure.status !== undefined && failure.status >= 400) return `加载失败：请求被拒绝（HTTP ${failure.status}）`;
+  if (failure.status !== undefined && failure.status >= 400) {
+    // 带服务端信封：`请求被拒绝（HTTP 403 · forbidden：…）`——下次一眼看出 pending/disabled/forbidden。
+    const reason = [failure.code, failure.message].filter((part): part is string => part !== undefined && part !== "").join("：");
+    return `加载失败：请求被拒绝（HTTP ${failure.status}${reason === "" ? "" : ` · ${reason}`}）`;
+  }
   return "加载失败";
 }
 
@@ -133,6 +151,7 @@ export function failureLogOf(failure: LoadFailure): Record<string, unknown> {
     ...(failure.status !== undefined ? { status: failure.status } : {}),
     ms: failure.ms,
     ...(failure.detail !== undefined ? { detail: failure.detail } : {}),
+    ...(failure.code !== undefined ? { code: failure.code } : {}),
   };
 }
 
