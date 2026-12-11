@@ -36,6 +36,16 @@ export type GuestScope = {
   taskId?: string;
 };
 
+/** 邀请码角色（后端口径）：决定注册时落到 grant 的角色，从而决定可用工具集。 */
+export type GuestInviteRole = "viewer" | "runner" | "editor";
+
+/** 角色 → 人读名与工具集说明（工具集照 `src/authorize/tool.ts` 的 viewer/runner/editor）。 */
+export const INVITE_ROLE_INFO: Record<GuestInviteRole, { label: string; tools: string }> = {
+  viewer: { label: "只读", tools: "read / grep / find / ls" },
+  runner: { label: "可运行", tools: "只读 + bash" },
+  editor: { label: "可编辑", tools: "只读 + bash + write / edit" },
+};
+
 export type GuestInvite = {
   id: string;
   /** 12 位大写字母+数字（去掉 I/L/O/U/0/1）；主人要复制，所以明文返回。 */
@@ -49,6 +59,8 @@ export type GuestInvite = {
   /** 空 = 不限。 */
   maxUses?: number;
   uses: number;
+  /** 角色（后端默认 viewer；存量码没有这个字段 → 按 viewer）。 */
+  role?: GuestInviteRole;
   rotatedAt?: string;
   revokedAt?: string;
   createdAt: string;
@@ -175,6 +187,7 @@ export type GuestSendResult = {
 
 export type CreateInviteInput = {
   note?: string;
+  role?: GuestInviteRole;
   allowed: GuestScope[];
   /** ISO 时间串；空 = 30 天后（契约 §11）。 */
   expiresAt?: string;
