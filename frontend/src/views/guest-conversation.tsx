@@ -63,7 +63,7 @@ const STREAM_TYPES = new Set([
   "message_start", "message_end", "thinking", "thinking_end", "delta", "tool_call", "tool_start", "tool_update", "tool_result",
 ]);
 
-export function GuestConversation({ principal, sessionId, title, live, agentId, agentName, onToggleFiles, filesOpen = false, canWrite = true }: {
+export function GuestConversation({ principal, sessionId, title, live, agentId, agentName, onToggleFiles, filesOpen = false, canWrite = true, refreshKey = 0 }: {
   principal: Extract<Principal, { kind: "guest" }>;
   sessionId: string;
   title: string;
@@ -76,6 +76,8 @@ export function GuestConversation({ principal, sessionId, title, live, agentId, 
   filesOpen?: boolean;
   /** 写能力（D2）：只读时输入区的写盘入口（附件）禁用，不隐藏整条栏。 */
   canWrite?: boolean;
+  /** 外部对账键（W9）：回前台/上网后 App 递增，本组件据此重拉消息（只走 guest 端点）。 */
+  refreshKey?: number;
 }) {
   const toast = useToast();
   const [history, setHistory] = useState<Row[]>();
@@ -117,6 +119,14 @@ export function GuestConversation({ principal, sessionId, title, live, agentId, 
     stream.current = createStreamState();
     void load();
   }, [load]);
+
+  /** 外部对账（W9）：refreshKey 变化时**保留屏幕内容**重拉一次，不闪骨架、不清流式段。 */
+  const lastRefreshKey = useRef(refreshKey);
+  useEffect(() => {
+    if (refreshKey === lastRefreshKey.current) return;
+    lastRefreshKey.current = refreshKey;
+    void load();
+  }, [refreshKey, load]);
 
   /** 同一套流式状态机消费实时帧。 */
   useEffect(() => {

@@ -532,6 +532,8 @@ function OwnerApp({ principal }: { principal: Principal }) {
   const guestTransport = principal.kind === "guest";
   // `/api/ui-prefs` 是 owner-only：访客不发起 GET/PUT（本地缓存照旧，主题用默认/本地值）。
   setUiPrefsRemoteEnabled(isOwner);
+  // `/api/logs` 也是 owner-only（W9）：访客页不再上报，只留 console。
+  setLogUploadEnabled(isOwner);
   /**
    * 启动兜底（Demo1 P1）：首个事件通道 `snapshot` 到了没有。
    * 10 秒没到 → 顶部给「连接不上后端」+ 重试（不白屏，也不挡本地已缓存的界面）。
@@ -1373,8 +1375,8 @@ function OwnerApp({ principal }: { principal: Principal }) {
    * 装配幂等（StrictMode 双跑 effect 由 installFreezeWatch 内部挡住）。
    */
   useEffect(() => {
-    installFreezeWatch();
-  }, []);
+    if (isOwner) installFreezeWatch();   // 冻结监视的 worker 会 POST /api/logs（owner-only）
+  }, [isOwner]);
 
   /* 快照登记：状态一变就把"能解释卡顿的因子"写进寄存器（一次属性赋值，不触发渲染）。 */
   useEffect(() => {
@@ -3433,6 +3435,17 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     const aid = ctx.current.agentId;
     const sid = current.current;
     logger.info("load", "revalidate", { reason, agentId: aid, sessionId: sid });
+    /*
+     * 访客（W9）：对账**不许**走主人端点——`/groups`、`/api/agents/.../messages`、`/api/logs`
+     * 对访客都是 403（C2 默认拒绝），切回标签页就会看到"加载失败：请求被拒绝"。
+     * 访客的对账路径 = 重新拉一次自己的 workspace（左栏），并让对话区重拉自己的消息。
+     */
+    if (!isOwner) {
+      const focus = guestFocusRef.current;
+      if (focus.sessionId !== undefined) setGuestRefreshKey((key) => key + 1);
+      void refreshGuestWorkspace();
+      return;
+    }
     if (aid !== undefined && sid !== undefined && !busyRef.current) void loadMessages(aid, sid);
     if (aid !== undefined) void reloadGroups();
   }
@@ -3452,6 +3465,26 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   const guestOwnSessions = useRef<Set<string>>(new Set());
   /** 访客左栏数据（按 agentId 分组；B2 由 `loadGuestWorkspace()` 填，切助手时直接取）。 */
   const guestGroupsRef = useRef<Record<string, Group[]>>({});
+  /** 访客对话区的重拉键（W9：回前台/上网对账时 +1，GuestConversation 据此重拉自己的消息）。 */
+  const [guestRefreshKey, setGuestRefreshKey] = useState(0);
+  /**
+   * 访客对账一次左栏（W9）：只走 guest 端点，主人端点（`/groups` 等）对访客是 403。
+   * 与首屏那段同一套应用逻辑：更新助手/分组，保留当前选中的助手与会话。
+   */
+  async function refreshGuestWorkspace(): Promise<void> {
+    try {
+      const workspace = await loadGuestWorkspace(principal);
+      guestGroupsRef.current = workspace.groupsByAgent;
+      setAgents(workspace.agents);
+      const active = guestFocusRef.current.agentId ?? workspace.agents[0]?.id;
+      if (active !== undefined) {
+        const nextGroups = workspace.groupsByAgent[active] ?? [];
+        setGroups(nextGroups);
+        setSelectedProjectId((previous) => (nextGroups.some((group) => group.project.id === previous) ? previous : nextGroups[0]?.project.id));
+      }
+      setGroupsReady(true);
+    } catch { /* 网络还没恢复：保留现有列表，下一次事件再试 */ }
+  }
   /**
    * 访客的焦点（B3 修：细节事件只投给"有焦点"的连接）。
    * 用 ref 而不是读 state：openSession/selectAgent 里同一 tick 就要能把焦点发出去。
@@ -4171,6 +4204,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   // 不依赖事件重放；只问"这一轮还在跑吗"，不在跑就交给 reconcileLostRun（完成/中断三分支）。
   useEffect(() => {
     const reconcileTransport = () => {
+      if (!isOwner) return;   // 访客对账走 guest 端点（revalidateNow 的访客分支），不碰主人会话端点
       const aid = ctx.current.agentId;
       const sid = busySessionRef.current;
       if (aid === undefined || sid === undefined || !busyRef.current || sid !== current.current) return;
@@ -6259,6 +6293,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               principal={principal}
               sessionId={sessionId}
               live={guestLive}
+              refreshKey={guestRefreshKey}
               title={guestTitleOf(groups, sessionId)}
               agentId={agent?.id ?? ""}
               agentName={agent?.name ?? "助手"}
@@ -7348,7 +7383,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   );
 }
 
-import { logger } from "./api/logger";
+import { logger, setLogUploadEnabled } from "./api/logger";
 import { emptyRunFacts, isRunning, markViewed, applyQueueSnapshot, applyRunEvent, applyRunningFacts, applySnapshotFacts, rememberMeta, settleStopped, startedAtOf } from "./api/run-facts";
 import type { QueueItem } from "./api/run-facts";
 

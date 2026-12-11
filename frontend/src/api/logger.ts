@@ -10,6 +10,13 @@ const UPLOAD_BODY_MAX = 16 * 1024;
 const INFO_SAMPLE = 0.1;
 
 const queue: QueueRow[] = [];
+/**
+ * 是否允许上报 `/api/logs`（W9）。该端点是 owner-only：访客页上报必然是 403，
+ * 而且浏览器会把 403 打进 console——用户看到的就是"请求被拒绝"。
+ * 访客身份下关掉上报，只保留 console 输出（排障还能看）。
+ */
+let uploadEnabled = true;
+export function setLogUploadEnabled(enabled: boolean): void { uploadEnabled = enabled; }
 function consoleOut(level: LogLevel, row: QueueRow): void {
   const args = [row.msg, { module: row.module, details: row.details }];
   if (level === "error") console.error(...args);
@@ -33,6 +40,7 @@ function enqueue(level: LogLevel, module: string, msg: string, details?: Record<
 /** 批量上报；失败静默（列不为空，等于自发丢订阅——绝不阻塞 UI 流）。 */
 export async function flush(): Promise<void> {
   if (queue.length === 0) return;
+  if (!uploadEnabled) { queue.length = 0; return; }   // 访客：不发请求，也不攒队列
   const batch = queue.splice(0, UPLOAD_BATCH_MAX);
   const body = JSON.stringify({ events: batch });
   if (body.length > UPLOAD_BODY_MAX) return;  // 超限（极端）按丢弃处理
