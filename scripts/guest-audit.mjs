@@ -57,6 +57,15 @@ const VERBS = {
   reply_rejected: "拒绝回复",
 };
 
+/**
+ * 这些动作的**执行者是主人**，而库里记的 `user_id` 是"被作用的那个访客"。
+ * （批准/拒绝回复、禁用/恢复/批准用户、发登录码都是主人段接口。）
+ * 显示时把"谁做的"和"对谁"分开写，否则会读成"laterzxhp 批准了自己的回复"。
+ */
+const TARGET_USER_ACTIONS = new Set([
+  "reply_approved", "reply_rejected", "user_disabled", "user_enabled", "user_approved", "login_code_issued",
+]);
+
 /** 某个 ID 对应的名字；找不到就 undefined（调用方显示原 ID）。 */
 const agentName = async (id) => (await readAgent(id))?.name;
 const userName = (id) => readGuestUser(id)?.username ?? listIdentityUsers().find((user) => user.id === id)?.username;
@@ -89,7 +98,8 @@ function readableDetail(detail) {
 }
 
 async function toLine(entry) {
-  const who = entry.userId === undefined ? "主人" : (userName(entry.userId) ?? entry.userId);
+  const target = TARGET_USER_ACTIONS.has(entry.action);
+  const who = target || entry.userId === undefined ? "主人" : (userName(entry.userId) ?? entry.userId);
   // `session_created` 把邀请码读进动词里（样例：`laterzxhp  用 verify-runner 建会话  01a264a5`），
   // 其余动作把码作为独立列在后面。两种都只在**能翻译出来**时显示备注，否则显示码的原 ID。
   const inviteText = entry.inviteId === undefined ? undefined : (inviteLabel(entry.inviteId) ?? entry.inviteId);
@@ -99,6 +109,7 @@ async function toLine(entry) {
   const parts = [stamp(entry.createdAt), who, verb];
   if (entry.agentId !== undefined) parts.push((await agentName(entry.agentId)) ?? entry.agentId);
   if (entry.inviteId !== undefined && entry.action !== "session_created") parts.push(`码 ${inviteText}`);
+  if (target && entry.userId !== undefined) parts.push(`对 ${userName(entry.userId) ?? entry.userId}`);
   if (entry.sessionId !== undefined) parts.push(sessionLabel(entry.sessionId) ?? entry.sessionId.slice(0, 8));
   return parts.join("  ") + readableDetail(entry.detail);
 }
