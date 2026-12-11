@@ -96,7 +96,21 @@ node --experimental-strip-types <task>/evidence/d2-browser.mjs      # 8 条：�
   恢复（enable）**不**复活 token —— 禁用是作废凭据，恢复是允许重新登录（主人再发一次性登录码）。
 - 已吊销 + 用户被禁用 → 鉴权回 **403 `user_disabled`**（不是 401，否则用户只会以为登录过期）。
 - **撤销邀请码**：只停新注册；**已登录用户继续可用**（语义不变，测试锁住）。
-- **审计**：`GET /api/guest/audit?limit=&offset=&invite=&action=&userId=` → `{items:[{id,action,userId,inviteId,sessionId,createdAt}], total}`。
+- **审计**：`GET /api/guest/audit?limit=&offset=&invite=&action=&userId=&agent=` →
+  `{items:[{id,action,userId,inviteId,agentId,sessionId,createdAt,detail}], total}`。
+  `detail` 是变更摘要（`enabled=true` / `role=runner autoReply=true`），老行为 NULL。
+- **审计的唯一读法是 CLI**（用户 2026-12-10 拍板：不在前端呈现，只做后端留痕）：
+
+  ```bash
+  pnpm audit:guest                                  # 最近 50 条，一行一条、人读
+  node --experimental-strip-types scripts/guest-audit.mjs --action agent_external_changed --limit 5
+  node --experimental-strip-types scripts/guest-audit.mjs --user laterzxhp --invite verify-runner --json
+  ```
+
+  输出形如 `18:20  主人  调整对外  Life Agent → 已开放` / `18:35  laterzxhp  用 verify-runner 建会话  Life Agent  01a264a5`。
+  ID 一律翻成名字（agent 名 / 用户名 / 邀请码备注 / 会话 id 前 8 位），**翻不到显示原 ID，不猜**。
+  过滤与接口共用 `auditWhereOf()`（一处实现）；`reply_approved` 这类"主人做的、作用于某访客"的动作，
+  显示成 `主人 … 对 <username>`（库里记的 `user_id` 是被作用者，不是执行者）。
 
 ## 7 已知边界
 

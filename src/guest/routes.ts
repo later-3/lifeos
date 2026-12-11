@@ -467,7 +467,16 @@ export function registerGuestRoutes(app: Hono): void {
       after = toggled;
       recordAudit({ action: body.revoked ? "invite_revoked" : "invite_unrevoked", inviteId: id });
     }
-    recordAudit({ action: "invite_updated", inviteId: id });
+    // B1：把这次实际生效的变更写成摘要（只列真给了的字段，按固定顺序，便于 grep）。
+    const changed: string[] = [];
+    if (body.role !== undefined) changed.push(`role=${after.role}`);
+    if (body.autoReply !== undefined) changed.push(`autoReply=${after.autoReply}`);
+    if (body.requireApproval !== undefined) changed.push(`requireApproval=${after.requireApproval}`);
+    if (body.maxUses !== undefined) changed.push(`maxUses=${after.maxUses ?? "unlimited"}`);
+    if (body.expiresAt !== undefined) changed.push(`expiresAt=${after.expiresAt}`);
+    if (body.note !== undefined) changed.push("note=edited");
+    if (body.allowed !== undefined) changed.push(`allowed=${after.allowed.length}`);
+    recordAudit({ action: "invite_updated", inviteId: id, ...(changed.length > 0 ? { detail: changed.join(" ") } : {}) });
     return c.json(adminInvite(after));
   });
 
@@ -575,6 +584,7 @@ export function registerGuestRoutes(app: Hono): void {
       ...(c.req.query("userId") !== undefined ? { userId: String(c.req.query("userId")) } : {}),
       ...(inviteParam !== undefined ? { inviteId: String(inviteParam) } : {}),
       ...(c.req.query("action") !== undefined ? { action: String(c.req.query("action")) } : {}),
+      ...(c.req.query("agent") !== undefined ? { agentId: String(c.req.query("agent")) } : {}),
     };
     const items = listAudit({
       ...filter,
@@ -585,8 +595,11 @@ export function registerGuestRoutes(app: Hono): void {
       action: entry.action,
       userId: entry.userId ?? null,
       inviteId: entry.inviteId ?? null,
+      agentId: entry.agentId ?? null,
       sessionId: entry.sessionId ?? null,
       createdAt: entry.createdAt,
+      // B1：变更摘要（`enabled=true` / `role=runner` …）。前端不再展示，留给 CLI 与以后。
+      detail: entry.detail ?? null,
     }));
     return c.json({ items, total: countAudit(filter) });
   });
@@ -636,7 +649,8 @@ export function registerGuestRoutes(app: Hono): void {
     }
     const updated = { ...agent, external: { enabled: body.enabled } };
     await writeAgent(updated);
-    recordAudit({ action: "agent_external_changed", agentId: id });
+    // B1：记下"开成了什么"——否则事后只看得到"调整过对外"，看不到是开还是关。
+    recordAudit({ action: "agent_external_changed", agentId: id, detail: `enabled=${body.enabled}` });
     // 跨 Agent 的配置变更 → 广播（api 2.6：写层闭环，不靠轮询）。
     broadcast({ type: "agents_changed" });
     return c.json(updated);
