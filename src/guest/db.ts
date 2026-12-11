@@ -110,11 +110,7 @@ export function openGuestDb(home: string = resolveHome()): DatabaseSync {
   try {
     db.exec("PRAGMA foreign_keys = ON;");
     db.exec(SCHEMA);
-    // 加列式迁移（CREATE TABLE IF NOT EXISTS 不会给存量库加列）：
-    // - `guest_invites.role`：邀请码的角色（D2 起默认 viewer，主人可开 editor）；
-    // - `guest_sessions.owner_principal`：这条会话归谁（读侧以它为准，`user_id` 退化为索引列）。
-    ensureColumn(db, "guest_invites", "role", "TEXT DEFAULT 'viewer'");
-    ensureColumn(db, "guest_sessions", "owner_principal", "TEXT");
+    applyColumnMigrations(db);
   } catch (error) {
     db.close();
     throw error;
@@ -162,6 +158,19 @@ export function tx<T>(db: DatabaseSync, run: () => T): T {
     }
     throw error;
   }
+}
+
+/**
+ * 加列式迁移（`CREATE TABLE IF NOT EXISTS` 不会给存量库加列）。**幂等**，每次打开都跑。
+ *
+ * - `guest_invites.role`（D2）：邀请码的角色，缺省 viewer；
+ * - `guest_sessions.owner_principal`（D2）：会话归谁，读侧以它为准；
+ * - `guest_audit.detail`（B1）：变更摘要（`enabled=true` / `role=runner`），老行留 NULL。
+ */
+export function applyColumnMigrations(db: DatabaseSync): void {
+  ensureColumn(db, "guest_invites", "role", "TEXT DEFAULT 'viewer'");
+  ensureColumn(db, "guest_sessions", "owner_principal", "TEXT");
+  ensureColumn(db, "guest_audit", "detail", "TEXT");
 }
 
 /**
