@@ -33,6 +33,11 @@ export type AuditEntry = {
   id: string;
   action: AuditAction;
   createdAt: string;
+  /**
+   * 这次动作的**可读细节**（B1）。只放"变了什么"这类结构化短串（如 `enabled=true`、`role=runner`），
+   * **不写正文/凭据**——与"审计不写邮箱与邀请码明文"同一条纪律。
+   */
+  detail?: string;
   userId?: string;
   inviteId?: string;
   agentId?: string;
@@ -42,6 +47,8 @@ export type AuditEntry = {
 
 export type AuditInput = {
   action: AuditAction;
+  /** 变更摘要（如 `enabled=true`、`role=runner`）；不传则不写。 */
+  detail?: string;
   userId?: string;
   inviteId?: string;
   agentId?: string;
@@ -60,11 +67,12 @@ export function recordAudit(input: AuditInput): void {
   const createdAt = nowIso();
   try {
     openGuestDb().prepare(
-      `INSERT INTO guest_audit(id, user_id, invite_id, action, agent_id, project_id, session_id, created_at)
-       VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO guest_audit(id, user_id, invite_id, action, agent_id, project_id, session_id, created_at, detail)
+       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       `ga-${randomUUID()}`, input.userId ?? null, input.inviteId ?? null, input.action,
       input.agentId ?? null, input.projectId ?? null, input.sessionId ?? null, createdAt,
+      input.detail ?? null,
     );
   } catch (error) {
     // 审计写失败不影响业务结果，但必须可见（否则"审计缺行"永远不会有人发现）。
@@ -77,18 +85,38 @@ export function recordAudit(input: AuditInput): void {
   }
 }
 
-export type AuditFilter = { userId?: string; inviteId?: string; action?: string; limit?: number; offset?: number };
+export type AuditFilter = {
+  userId?: string;
+  inviteId?: string;
+  action?: string;
+  /** 只按 agent 过滤（B2 的 `--agent` 用；`/api/guest/audit` 也支持）。 */
+  agentId?: string;
+  limit?: number;
+  offset?: number;
+};
+
+/**
+ * 过滤条件 → SQL 片段（**唯一实现**，`listAudit` / `countAudit` / CLI 共用）。
+ *
+ * 为什么单独抽出来：CLI 要"和接口同一套过滤"，各写一份 `WHERE` 一定会漂
+ * （例如接口支持 `?invite=` 而脚本只按 code 查 —— 两个看起来都"对"的口径）。
+ */
+export function auditWhereOf(filter: Omit<AuditFilter, "limit" | "offset">): { where: string; args: Array<string | number> } {
+  const clauses: string[] = [];
+  const args: Array<string | number> = [];
+  if (filter.userId !== undefined) { clauses.push("user_id = ?"); args.push(filter.userId); }
+  if (filter.inviteId !== undefined) { clauses.push("invite_id = ?"); args.push(filter.inviteId); }
+  if (filter.action !== undefined) { clauses.push("action = ?"); args.push(filter.action); }
+  if (filter.agentId !== undefined) { clauses.push("agent_id = ?"); args.push(filter.agentId); }
+  return { where: clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : "", args };
+}
 
 /** 读审计（主人段）。`limit` 默认 200、上限 1000（避免一次拉爆整库）。 */
 export function listAudit(filter: AuditFilter = {}): AuditEntry[] {
-  const where: string[] = [];
-  const args: Array<string | number> = [];
-  if (filter.userId !== undefined) { where.push("user_id = ?"); args.push(filter.userId); }
-  if (filter.inviteId !== undefined) { where.push("invite_id = ?"); args.push(filter.inviteId); }
-  if (filter.action !== undefined) { where.push("action = ?"); args.push(filter.action); }
+  const { where, args } = auditWhereOf(filter);
   const limit = Math.min(Math.max(1, filter.limit ?? 200), 1000);
   const offset = Math.max(0, filter.offset ?? 0);
-  const sql = `SELECT * FROM guest_audit${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC LIMIT ? OFFSET ?`;
+  const sql = `SELECT * FROM guest_audit${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`;
   const rows = openGuestDb().prepare(sql).all(...args, limit, offset);
   return rows.flatMap((row) => {
     const id = text(row, "id");
@@ -101,8 +129,10 @@ export function listAudit(filter: AuditFilter = {}): AuditEntry[] {
     const agentId = text(row, "agent_id");
     const projectId = text(row, "project_id");
     const sessionId = text(row, "session_id");
+    const detail = text(row, "detail");
     return [{
       id, action: action as AuditAction, createdAt,
+      ...(detail !== undefined ? { detail } : {}),
       ...(userId !== undefined ? { userId } : {}),
       ...(inviteId !== undefined ? { inviteId } : {}),
       ...(agentId !== undefined ? { agentId } : {}),
@@ -114,12 +144,8 @@ export function listAudit(filter: AuditFilter = {}): AuditEntry[] {
 
 /** 同一组过滤条件命中的总数（前端分页要 `total`）。 */
 export function countAudit(filter: Omit<AuditFilter, "limit" | "offset"> = {}): number {
-  const where: string[] = [];
-  const args: string[] = [];
-  if (filter.userId !== undefined) { where.push("user_id = ?"); args.push(filter.userId); }
-  if (filter.inviteId !== undefined) { where.push("invite_id = ?"); args.push(filter.inviteId); }
-  if (filter.action !== undefined) { where.push("action = ?"); args.push(filter.action); }
-  const sql = `SELECT COUNT(*) AS n FROM guest_audit${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""}`;
+  const { where, args } = auditWhereOf(filter);
+  const sql = `SELECT COUNT(*) AS n FROM guest_audit${where}`;
   const row = openGuestDb().prepare(sql).get(...args);
   return Number((row as { n?: unknown } | undefined)?.n ?? 0);
 }

@@ -191,8 +191,9 @@ test("审计接口：{items,total} + limit/offset 分页 + ?invite= 过滤 + 三
     assert.ok(actions.includes(expected), `审计缺 ${expected}（有：${actions.join(",")}）`);
   }
   // 六列形状
+  // B1 起多了 `detail` 与 `agentId`（变更摘要 / 资源列）；仍是固定六列 + 两列
   assert.deepEqual(Object.keys(all.body.items[0]).sort(),
-    ["action", "createdAt", "id", "inviteId", "sessionId", "userId"]);
+    ["action", "agentId", "createdAt", "detail", "id", "inviteId", "sessionId", "userId"]);
   assert.equal(all.body.total, all.body.items.length, "limit 足够时 total = items.length");
 
   // 分页：limit=2 时只回 2 条，total 仍是全量

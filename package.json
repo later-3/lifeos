@@ -89,7 +89,8 @@
     "test:error": "node frontend/test/error-overflow.mjs",
     "test:groups-failure": "node frontend/test/groups-failure.mjs",
     "home:sync": "node --experimental-strip-types src/home-sync-cli.ts",
-    "browser": "node scripts/browser/guard.mjs"
+    "browser": "node scripts/browser/guard.mjs",
+    "audit:guest": "node --experimental-strip-types scripts/guest-audit.mjs"
   },
   "type": "module",
   "devDependencies": {
