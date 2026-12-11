@@ -235,6 +235,12 @@ M1 的注册/登录/设置不动。
 - **输入区同款**：访客直接使用主人的 `Composer`（同一份组件、同一份工具条/附件行），命令清单为空；
   `canWrite=false` 时附件（写盘）入口**禁用**（`aria-label` 带「没有写权限」），不隐藏整条栏。
 
+## 实时性补丁（2026-12-10 第二处）
+
+- **新会话的帧不再被丢**：`guestOwnSessions` 在 `createSession` 成功后加入新 id；列表刷新**合并**而不是覆盖
+  （否则刚建好、列表还没返回的会话会被这次刷新抹掉，其 turn/delta 全被丢弃 → 无实时、也不补拉）。
+- **发送成功清空输入框**：`Composer` 的 `clear()` 在 202/200 后调用（失败才 `setText` 回填）。
+
 ## 验收
 
 - 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）、`frontend/test/guest-approval.mjs`（12 条：待批准/批准带改稿/批准原文/拒绝/空态/失败）、

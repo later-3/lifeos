@@ -321,6 +321,8 @@ async function mockApi(page, calls, options = {}) {
   await page.waitForTimeout(500);
   const sentText = await page.locator('[data-testid="guest-messages"]').innerText();
   check("T21 发送后自己的消息出现 + 「等待主人处理」", /我要问一个问题/.test(sentText) && (await page.locator('[data-testid="guest-pending"]').count()) === 1, sentText.replace(/\n/g, " | ").slice(-100));
+  const composerAfterSend = await page.locator('[data-testid="guest-conversation"] textarea[aria-label="输入消息"]').inputValue().catch(() => "MISSING");
+  check("T21b 发送成功后输入框已清空", composerAfterSend === "", `value=${JSON.stringify(composerAfterSend)}`);
   const messagePosts = calls.filter((entry) => entry.startsWith("POST ") && entry.includes("/messages"));
   check("T21a 发送走 guest 端点（不是 /api/agents/.../messages）",
     messagePosts.includes("POST /api/guest/sessions/gs_mine/messages")
@@ -389,6 +391,7 @@ async function mockApi(page, calls, options = {}) {
 /* 6 访客无会话时能建第一个会话并拿到输入框（演示阻塞修复） */
 {
   const context = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
+  await context.addInitScript(EVENT_CHANNEL_STUB);
   const page = await context.newPage();
   const calls = [];
   await mockApi(page, calls, { sessions: [] });
@@ -409,6 +412,16 @@ async function mockApi(page, calls, options = {}) {
   }));
   check("T28 点「＋」→ POST /api/guest/sessions，出现会话行 + 输入框",
     calls.includes("POST /api/guest/sessions") && created.composer === true, JSON.stringify(created));
+
+  // (1) 新会话必须进"自己的会话集合"，否则它的 turn/delta 会被 guestLive 丢掉（既没实时也不补拉）。
+  await page.waitForTimeout(300);
+  await page.evaluate(() => {
+    window.__ssePush("turn", { agentId: "lifeosagent", sessionId: "gs_new", state: "running" });
+    window.__ssePush("delta", { agentId: "lifeosagent", sessionId: "gs_new", segment: "n1", index: 0, text: "新会话的增量" });
+  });
+  await page.waitForTimeout(600);
+  const newLive = await page.locator('[data-testid="guest-messages"]').innerText().catch(() => "");
+  check("T43 新建会话的帧能进来（界面出现增量，不是被丢弃）", /新会话的增量/.test(newLive), newLive.replace(/\n/g, " | ").slice(-80));
   await context.close();
 }
 
