@@ -11,7 +11,7 @@ import { bootId, drainingForMs, expireDrainIfStale, expireFreezeIfStale, FREEZE_
 import { sessionRowsWithChildren, sessionsByTask } from "./session-rows.ts";
 
 import { sessionViewsOf } from "./session-views.ts";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { computeReviewDiff, locateSources, readReviewBlob, readReviewRaw, type ReviewError } from "./review.ts";
 import { clearComments, readComments, removeComment, removeReply, addReply, upsertReply, setCommentAwaiting, setCommentState, toCommentInput, upsertComment } from "./review-comments.ts";
 import { clearViewed, readViewed, setFileViewed, setFilesViewed } from "./review-viewed.ts";
@@ -26,7 +26,7 @@ import {
 } from "./agent-host.ts";
 import { browse, listTree, readContent, readRoots, registerRoot } from "./fs.ts";
 import { cacheControlForAttachmentPath, ifNoneMatchMatches, loadAttachmentForServe, needsReferencedSet, thumbnailForRequest } from "./attachment-serve.ts";
-import { referencedImagePaths } from "./attachment-references.ts";
+import { referencedImagePaths, referencedImagePathsOfFiles } from "./attachment-references.ts";
 import { railTicksOf } from "./rail-ticks.ts";
 import { pageSlice } from "./session-page.ts";
 import { bindProject, cwdOfProject, listAgentProjects, projectOverview, readProjectManifest, readProjectManifests, resolveProjectTarget, unbindProject, type ProjectTarget } from "./projects.ts";
@@ -158,7 +158,8 @@ import { apiAccessOf, routeAllows } from "./authorize/routes.ts";
 import { readUser as readGuestUser } from "./guest/users.ts";
 import { canSee, capabilitiesOf, isOwnerPrincipal } from "./authorize/index.ts";
 import { fsScopeFor } from "./authorize/fs.ts";
-import { readGuestSessionLink } from "./guest/sessions.ts";
+import { listGuestSessionLinks, readGuestSessionLink } from "./guest/sessions.ts";
+import { findSessionFile } from "./agent-host.ts";
 
 
 /** 某 project 的会话目录：结构即事实（`agents/<id>/projects/<pid>/sessions/`，协议 §12.1）。 */
@@ -2164,6 +2165,22 @@ app.use(async (c, next) => {
   app.get("/api/attachment", async (c) => {
     const raw = c.req.query("path");
     /*
+     * 访客的附件鉴权（r2-M6）：**不能凭路径任意取** —— 只放行"他自己的会话里引用过的图"。
+     *
+     * 判据：该 principal 拥有的会话（`guest_sessions.owner_principal`）的会话文件里出现过的绝对路径集合。
+     * 没有拥有的会话 / 图不在集合里 → 403 forbidden（不泄露"这张图存在不存在"）。
+     * 主人走原来的根白名单 + 全库引用集（行为不变）。
+     */
+    const attachmentPrincipal = resolvePrincipal(c);
+    if (!isOwnerPrincipal(attachmentPrincipal)) {
+      const ownedRefs = await ownedAttachmentRefs(attachmentPrincipal);
+      const wanted = raw === undefined ? undefined : resolve(raw);
+      if (wanted === undefined || !ownedRefs.has(wanted)) {
+        const error = problem("forbidden", "这张图不在你能看的会话里", 403);
+        return c.json(error.body, error.status);
+      }
+    }
+    /*
      * 放行判据 = "在已注册根内" **或** "被某个会话的引用行提到过"（P3 修正）。
      *
      * 只按根判会误杀工具 `read` 读过的图（实测：73 张里 0 张在根内 → 全 403 → 界面碎图）。
@@ -2217,6 +2234,19 @@ app.use(async (c, next) => {
    * 硬拒绝在 `src/fs.ts` 的 `guardPath()`：非主人碰 LIFEOS_HOME（config/state/agents/sessions）一律 403，
    * 不因为"它在某个根里面"就放行。
    */
+  /** 非主人能看的附件：他自己会话文件里引用过的图片（绝对路径）。 */
+  async function ownedAttachmentRefs(principal: ReturnType<typeof resolvePrincipal>): Promise<ReadonlySet<string>> {
+    if (principal.kind !== "guest" && principal.kind !== "user") return new Set();
+    const owner = `user:${principal.userId}`;
+    const files: string[] = [];
+    for (const link of listGuestSessionLinks()) {
+      if ((link.ownerPrincipal ?? `user:${link.userId}`) !== owner) continue;
+      const found = await findSessionFile(link.agentId, link.sessionId);
+      if (found !== undefined) files.push(found.path);
+    }
+    return files.length === 0 ? new Set() : referencedImagePathsOfFiles(files);
+  }
+
   const fsScope = async (c: Context) => {
     const principal = resolvePrincipal(c);
     const scope = await fsScopeFor(principal);

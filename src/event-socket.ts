@@ -53,8 +53,8 @@ import { createBoundedSink } from "./bounded-sink.ts";
 import { subscribeBus, eventsSeq } from "./events.ts";
 import { globalSnapshot, pruneSessionViewsOnce } from "./agent-host.ts";
 import { principalFromCookieHeader, type Principal } from "./identity.ts";
-import { isOwnerPrincipal } from "./authorize/index.ts";
-import { listGuestSessionLinks } from "./guest/sessions.ts";
+import { canSee, isOwnerPrincipal } from "./authorize/index.ts";
+import { listGuestSessionLinks, readGuestSessionLink } from "./guest/sessions.ts";
 import { log } from "./logging.ts";
 
 /** 每连接发送积压上限（字节）：与 SSE 分支同一口径（`events.ts` 的过载即摘除）。 */
@@ -158,6 +158,42 @@ function snapshotFor(principal: Principal): ReturnType<typeof globalSnapshot> {
   };
 }
 
+/**
+ * 一条事件能不能发给这个 principal（r2-C1b 的唯一判定）。
+ *
+ * - **主人**：全发（行为不变）；
+ * - **owner-only 事件**：`queue_changed`（含消息正文与图片 base64）、`notices_changed`（正文）、
+ *   `review_open`（taskDir 是主人的路径）、`error`（模型/工具原始错误信息）→ 一律不发；
+ * - **带会话的回合级事件**（`row` / `turn` / `done`）：只发给"能看见那条会话"的连接 ——
+ *   `row.patch.title.raw` 就是首条用户消息原文，泄漏的就是它；
+ * - **细节事件**（delta / thinking / tool_*）：除了"能看见"，`deliver()` 原有的焦点判定继续生效；
+ * - `agents_changed`（无会话）：发（它只触发前端重取，重取走的列表已经按 principal 过滤）。
+ *
+ * 访客/外部用户的"能看见"由 `guest_sessions.owner_principal` 决定（`canSee(session, read)`）。
+ */
+function eventVisibleTo(principal: Principal, event: { type: string; sessionId?: string; agentId?: string }): boolean {
+  if (isOwnerPrincipal(principal)) return true;
+  if (OWNER_ONLY_EVENTS.has(event.type)) return false;
+  const sessionId = event.sessionId;
+  if (sessionId === undefined) return true;      // agents_changed / 无会话的全局事件
+  return canSeeSession(principal, sessionId);
+}
+
+/** 主人专属的事件类型（对非主人一律不发）。 */
+const OWNER_ONLY_EVENTS = new Set(["queue_changed", "notices_changed", "review_open", "error"]);
+
+/** 这个 principal 能不能看见这条会话（归属取 `strong>guest_sessions.owner_principal`，与读侧同源）。 */
+function canSeeSession(principal: Principal, sessionId: string): boolean {
+  const link = readGuestSessionLink(sessionId);
+  const verdict = canSee(principal, "read", {
+    type: "session",
+    sessionId,
+    ...(link?.agentId !== undefined ? { agentId: link.agentId } : {}),
+    ...(link?.ownerPrincipal !== undefined ? { ownerPrincipal: link.ownerPrincipal } : {}),
+  });
+  return verdict.allowed;
+}
+
 /** 这个 principal 自己拥有的会话 id（访客/外部用户按 `owner_principal`）。 */
 function ownSessionIds(principal: Principal): Set<string> {
   if (principal.kind !== "guest" && principal.kind !== "user") return new Set();
@@ -192,6 +228,8 @@ async function serve(
   });
   const bus = subscribeBus({
     id: connectionId,
+    // 身份过滤（r2-C1b）：连上之后的**实时事件**也要按 principal 判，不能只过滤快照。
+    visible: (event) => eventVisibleTo(principal, event),
     offer: (event) => sink.offer(event),
     // 过载：关闭连接让客户端重连（**绝不静默丢事件**，`specs/code/backend/code.md` 2.12）
     overflowed: () => { try { ws.close(CLOSE_OVERLOAD, "overload"); } catch { /* 已断 */ } finished(); },
