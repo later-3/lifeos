@@ -388,6 +388,38 @@ const del = (): RequestInit => ({ method: "DELETE" });
 
 export type LoginCode = { code: string; expiresAt: string };
 
+/**
+ * 审计（契约 §8）：只记 ID 与动作名，不写正文/邮箱/码。
+ * 形状照后端 `AuditEntry`（`src/guest/audit.ts`）：`{id,action,createdAt,userId?,inviteId?,agentId?,projectId?,sessionId?}`。
+ */
+export type GuestAuditAction =
+  | "invite_created" | "invite_updated" | "invite_rotated" | "invite_revoked" | "invite_unrevoked"
+  | "user_register" | "user_login" | "user_login_failed" | "user_logout"
+  | "user_disabled" | "user_enabled" | "user_approved" | "login_code_issued" | "email_updated"
+  | "rate_limited" | "agent_external_changed" | "session_created" | "reply_approved" | "reply_rejected";
+
+export type GuestAuditRow = {
+  id: string;
+  action: GuestAuditAction;
+  createdAt: string;
+  userId?: string;
+  inviteId?: string;
+  agentId?: string;
+  projectId?: string;
+  sessionId?: string;
+};
+
+/** 动作名 → 人读中文（闭集，与 `GuestAuditAction` 一一对应；新增动作先补这张表）。 */
+export const AUDIT_ACTION_LABELS: Record<GuestAuditAction, string> = {
+  invite_created: "创建邀请码", invite_updated: "修改邀请码", invite_rotated: "轮换邀请码",
+  invite_revoked: "撤销邀请码", invite_unrevoked: "恢复邀请码",
+  user_register: "访客注册", user_login: "访客登录", user_login_failed: "登录失败", user_logout: "访客登出",
+  user_disabled: "禁用用户", user_enabled: "恢复用户", user_approved: "批准用户",
+  login_code_issued: "生成登录码", email_updated: "修改邮箱", rate_limited: "触发限流",
+  agent_external_changed: "调整 Agent 对外开放", session_created: "新建会话",
+  reply_approved: "已批准", reply_rejected: "已拒绝",
+};
+
 export const guestApi = {
   listInvites: async (): Promise<GuestInvite[]> => {
     const body = await request<{ items?: GuestInvite[] }>("/api/guest/invites");
@@ -434,6 +466,26 @@ export const guestApi = {
       const body = await ownerRequest<{ items?: unknown }>("/api/lan");
       return Array.isArray(body.items) ? body.items.filter((item): item is string => typeof item === "string" && item !== "") : [];
     } catch { return []; }
+  },
+
+  /**
+   * 审计列表（分页）。后端口径（D3）：`?limit&offset&invite` → `{items,total}`。
+   * 兼容只有 `limit` 的旧实现：没有 `total` 时调用方按"本页是否整页"判断有没有下一页。
+   */
+  audit: async (filter?: { inviteId?: string; limit?: number; offset?: number }): Promise<{ items: GuestAuditRow[]; total?: number }> => {
+    const query = new URLSearchParams();
+    if (filter?.inviteId !== undefined) {
+      query.set("invite", filter.inviteId);
+      query.set("inviteId", filter.inviteId);   // 兼容旧的 `inviteId` 参数名
+    }
+    if (filter?.limit !== undefined) query.set("limit", String(filter.limit));
+    if (filter?.offset !== undefined) query.set("offset", String(filter.offset));
+    const suffix = query.toString() === "" ? "" : `?${query.toString()}`;
+    const body = await request<{ items?: GuestAuditRow[]; total?: unknown }>(`/api/guest/audit${suffix}`);
+    return {
+      items: body.items ?? [],
+      ...(typeof body.total === "number" ? { total: body.total } : {}),
+    };
   },
 
   /** Agent 对外开关（契约 §7 末行：`agent.json.external.enabled`）。 */
