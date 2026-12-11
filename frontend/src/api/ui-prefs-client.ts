@@ -19,6 +19,16 @@ import { parseBadges, type BadgePrefs } from "./badge-prefs";
 import { DEFAULT_SELECTION_PREFS, parseSelectionPrefs, type SelectionPrefs } from "./selection-prefs";
 import { clampState, loadTheme, saveTheme, type ThemeState } from "../design/theme";
 
+/**
+ * 远端偏好的开关（W3 · 身份收口）：`/api/ui-prefs` 是 owner-only。
+ * 访客身份下**不发起** GET/PUT（本地缓存照旧），避免 403。
+ */
+let remoteEnabled = true;
+export function setUiPrefsRemoteEnabled(enabled: boolean): void {
+  remoteEnabled = enabled;
+  if (!enabled) pending = {};
+}
+
 const DISPLAY_CACHE_KEY = "lifeos.displayPrefs";
 const BADGES_CACHE_KEY = "lifeos.badgePrefs";
 const SELECTION_CACHE_KEY = "lifeos.selectionPrefs";
@@ -45,6 +55,7 @@ export function cachedTheme(): ThemeState {
  * 调用方保持本地默认值 —— **不拿默认值去覆盖用户本地已经调过的偏好**。
  */
 export async function fetchUiPrefs(): Promise<{ theme?: ThemeState; display?: DisplayPrefs; badges?: BadgePrefs; selection?: SelectionPrefs } | undefined> {
+  if (!remoteEnabled) return undefined;   // 访客：owner-only 端点不调（用本地缓存/默认值）
   try {
     const response = await fetch("/api/ui-prefs");
     if (!response.ok) return undefined;
@@ -97,6 +108,7 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 
 function flush(): void {
   timer = undefined;
+  if (!remoteEnabled) { pending = {}; return; }
   const body = pending;
   pending = {};
   if (body.theme === undefined && body.display === undefined && body.badges === undefined && body.selection === undefined) return;

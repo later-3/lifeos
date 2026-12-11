@@ -48,6 +48,7 @@ import { guestAuth, guestErrorText, sessionTitleText } from "./api/guest";
 import { createGuestLiveStore, type GuestFrame } from "./api/guest-live";
 import { loadGuestWorkspace, sessionRowOf } from "./api/guest-workspace";
 import { fetchMe, type Capabilities } from "./api/me";
+import { setUiPrefsRemoteEnabled } from "./api/ui-prefs-client";
 /** B3：对话区只在访客身份下用（首屏预算只剩 ~2 KB，按需加载；主人首屏不背它）。 */
 const GuestConversation = lazy(() => import("./views/guest-conversation").then((module) => ({ default: module.GuestConversation })));
 import { processOpenOf } from "./api/response-fold";
@@ -527,6 +528,10 @@ function OwnerApp({ principal }: { principal: Principal }) {
    * 渲染层只问这一个布尔值决定"有没有某个入口"；取数走 `api/transport.ts`（B2 接）。
    */
   const isOwner = principal.kind === "owner";
+  /** 身份只用来决定**取数前缀**（B1/W3 收口）：它是访客 → guest 端点、事件过滤、发送 guard。 */
+  const guestTransport = principal.kind === "guest";
+  // `/api/ui-prefs` 是 owner-only：访客不发起 GET/PUT（本地缓存照旧，主题用默认/本地值）。
+  setUiPrefsRemoteEnabled(isOwner);
   /**
    * 启动兜底（Demo1 P1）：首个事件通道 `snapshot` 到了没有。
    * 10 秒没到 → 顶部给「连接不上后端」+ 重试（不白屏，也不挡本地已缓存的界面）。
@@ -5230,6 +5235,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   // 无会话时头部也要有 task 段：显示**项目默认 Task**（新建会话必然绑到它，见 headerTaskOf 的注释）。
   // 有会话时不拉这个列表——会话的 Task 由它自己的行对象决定，拿默认顶上会撒谎。
   useEffect(() => {
+    // `/api/agents/:id/projects/:pid/tasks` 是 owner-only（W3：访客页 403 的来源之一）——访客不拉。
+    if (!isOwner) return;
     const aid = agent?.id;
     const pid = currentGroup?.project.id ?? selectedProjectId;
     if (aid === undefined || pid === undefined || sessionId !== undefined) return;
@@ -5746,7 +5753,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                             <div key={item.sessionId} data-tree-depth={treeRow.depth}
                               className={treeRow.depth > 0 ? "border-l border-line" : undefined}
                               style={indent > 0 ? { paddingLeft: indent } : undefined}>
-                            <SessionRow testId={item.sessionId} readOnly={!isOwner}
+                            <SessionRow testId={item.sessionId} readOnly={!caps.canWrite}
                               selected={item.sessionId === sessionId}
                               leading={treeLeading}
                               title={titleOf(item)} titleFallback={isIdFallback(item)}
@@ -6246,7 +6253,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       {/* 主区 · 聊天（历史作为右侧并列列，不覆盖） */}
       <div className="flex h-full min-w-0 flex-1 flex-col bg-surface">
         {/* B3：访客用同一个对话区组件（MessageView + 同一套流式状态机），不是第二套界面。 */}
-        {principal.kind === "guest" && sessionId !== undefined && (
+        {guestTransport && sessionId !== undefined && (
           <LazyPanel loading={<div className="flex h-full items-center justify-center"><Spinner size={16} /></div>}>
             <GuestConversation
               principal={principal}
@@ -6260,7 +6267,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               onToggleFiles={() => setPanelOpen(!panelOpen)} />
           </LazyPanel>
         )}
-        {principal.kind === "guest" && sessionId === undefined && (
+        {guestTransport && sessionId === undefined && (
           <>
             <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-4">
               <span data-testid="guest-identity" className="flex min-w-0 items-center gap-1 truncate text-micro text-ink-700">
