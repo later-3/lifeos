@@ -220,8 +220,8 @@ async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
   await context.close();
 }
 
-/* 6 审计（P3）：中文动作名 / 按邀请码过滤 / 空态 */
-async function openGuestSection(page, calls, auditRows) {
+/* 6 设置·访客：三块（对外开关 / 邀请码 / 访客用户）——W10 已删审计整块 */
+async function openGuestSection(page, calls) {
   const json = (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
   await page.route((url) => new URL(url).pathname.startsWith("/api/"), async (route) => {
     const url = new URL(route.request().url());
@@ -235,10 +235,6 @@ async function openGuestSection(page, calls, auditRows) {
     if (/\/sessions$/.test(path) && !path.startsWith("/api/guest")) return json(route, { items: [] });
     if (path === "/api/guest/invites") return json(route, { items: [{ id: "inv_x", code: "K7QM9XPW4TRZ", note: "邀请码甲", allowed: [{ agentId: "lifeosagent", projectId: "workspace" }], readOnly: true, autoReply: true, requireApproval: false, expiresAt: NOW, uses: 1, createdAt: NOW }] });
     if (path === "/api/guest/users") return json(route, { items: [{ id: "gu-1", inviteId: "inv_x", username: "小明", email: "ming@example.com", status: "active", createdAt: NOW }] });
-    if (path === "/api/guest/audit") {
-      calls.push(`AUDIT ${url.search}`);
-      return json(route, { items: auditRows, total: auditRows.length });
-    }
     if (path === "/api/guest/sessions") return json(route, { items: [] });
     if (path === "/api/guest/replies") return json(route, { items: [] });
     void method;
@@ -251,41 +247,33 @@ async function openGuestSection(page, calls, auditRows) {
   await page.evaluate(() => {
     [...document.querySelectorAll('nav[aria-label="设置分区"] button')].find((b) => (b.innerText ?? "").includes("访客"))?.click();
   });
-  await page.waitForSelector('[data-testid="guest-audit-card"]', { timeout: 8000 }).catch(() => {});
+  await page.waitForSelector('[data-testid="guest-admin"]', { timeout: 8000 }).catch(() => {});
   await page.waitForTimeout(500);
 }
 
 {
+  // W10：审计已从设置里删除 —— 面板只剩三块，且没有任何「审计/活动/历史」字样或 testid。
   const context = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
   const page = await context.newPage();
-  const calls = [];
-  await openGuestSection(page, calls, [
-    { id: "a1", action: "reply_approved", createdAt: new Date(NOW - 5 * 60 * 1000).toISOString(), userId: "gu-1", inviteId: "inv_x", sessionId: "gs_a1" },
-    { id: "a2", action: "user_disabled", createdAt: new Date(NOW - 10 * 60 * 1000).toISOString(), userId: "gu-1", inviteId: "inv_x" },
-    // 与码/会话无关的动作：后端写的是 null（43120 上崩掉访客面板的就是这种行）
-    { id: "a3", action: "agent_external_changed", createdAt: new Date(NOW - 60 * 1000).toISOString(), userId: null, inviteId: null, sessionId: null },
-  ]);
-  const text = await page.locator('[data-testid="guest-audit-card"]').innerText();
-  check("T17 审计列表渲染中文动作名（已批准 / 禁用用户）", /已批准/.test(text) && /禁用用户/.test(text), text.replace(/\n/g, " | ").slice(0, 120));
-  check("T18 审计行带用户/邀请码/时间", /小明/.test(text) && /邀请码甲/.test(text), text.replace(/\n/g, " | ").slice(0, 120));
-  // inviteId/userId/sessionId 为 null 的行必须正常渲染成「—」，不许把 null 传进 groupCode（43120 的面板崩溃）。
-  check("T18a null 归属行正常渲染（显示 —，面板不崩）",
-    /调整 Agent 对外开放/.test(text) && /—/.test(text) && !/面板加载失败|面板渲染出错/.test(text),
-    text.replace(/\n/g, " | ").slice(0, 160));
-
-  await page.locator('[data-testid="guest-audit-invite-filter"]').selectOption("inv_x");
-  await page.waitForTimeout(600);
-  const filtered = calls.filter((entry) => entry.startsWith("AUDIT ")).pop() ?? "";
-  check("T19 按邀请码过滤 → 请求带 invite=inv_x", filtered.includes("invite=inv_x"), filtered);
-  await context.close();
-}
-
-{
-  const context = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
-  const page = await context.newPage();
-  await openGuestSection(page, [], []);
-  const text = await page.locator('[data-testid="guest-audit-card"]').innerText();
-  check("T20 审计空态", /还没有审计记录/.test(text), text.replace(/\n/g, " | ").slice(0, 80));
+  await openGuestSection(page, []);
+  const panel = await page.evaluate(() => {
+    const root = document.querySelector('[data-testid="guest-admin"]');
+    const text = root?.innerText ?? "";
+    const sections = [...(root?.querySelectorAll("section") ?? [])].map((node) => node.getAttribute("data-testid"));
+    return {
+      text,
+      sections,
+      switch_: document.querySelector('[data-testid="guest-agent-switch-lifeosagent"]')?.getAttribute("aria-checked") ?? "",
+    };
+  });
+  check("T17 访客面板只剩三块（对外开关 / 邀请码 / 访客用户）",
+    JSON.stringify(panel.sections) === JSON.stringify(["guest-agents-card", "guest-invites-card", "guest-users-card"]),
+    JSON.stringify(panel.sections));
+  check("T18 面板上没有任何「审计 / 活动 / 历史」字样",
+    !/审计|活动|历史/.test(panel.text), panel.text.replace(/\n/g, " | ").slice(0, 140));
+  check("T18a 面板正常渲染（不是错误态，开关可操作）",
+    !/加载失败|渲染出错/.test(panel.text) && panel.switch_ !== "",
+    `switch=${panel.switch_}`);
   await context.close();
 }
 
@@ -350,11 +338,14 @@ async function openGuestSection(page, calls, auditRows) {
   check("T37 agents 刷新/整页刷新后开关仍是「已开放」（不回弹）",
     (await page.locator('[data-testid="guest-agent-switch-lifeosagent"]').getAttribute("aria-checked")) === "true",
     `enabled(server)=${enabled}`);
-  // Critical：先点开关再打开访客面板 → 审计里那条 null 归属的行不许把面板打崩。
+  // W10：先点开关再打开访客面板 —— 面板仍正常渲染（三块都在、开关回显「已开放」），
+  // 判据不再依赖审计存在（审计已从设置删除）。
   const panelText = await page.locator('[data-testid="guest-admin"]').innerText().catch(() => "");
-  check("T37a 点过开关后打开访客面板不崩（无「面板加载失败」，审计显示 —）",
-    !/面板加载失败|面板渲染出错/.test(panelText) && /调整 Agent 对外开放/.test(panelText),
-    panelText.replace(/\n/g, " | ").slice(0, 160));
+  const panelSections = await page.locator('[data-testid="guest-admin"] section').evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-testid")));
+  check("T37a 点过开关后打开访客面板不崩（三块都在、无错误态）",
+    !/加载失败|渲染出错/.test(panelText)
+    && JSON.stringify(panelSections) === JSON.stringify(["guest-agents-card", "guest-invites-card", "guest-users-card"]),
+    `${JSON.stringify(panelSections)} | ${panelText.replace(/\n/g, " | ").slice(0, 100)}`);
 
   // 创建 runner 码：角色选「可运行」，请求体必须带 role
   await page.locator('[data-testid="guest-create-invite"]').click();
