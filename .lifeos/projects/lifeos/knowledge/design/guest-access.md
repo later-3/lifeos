@@ -255,6 +255,12 @@ M1 的注册/登录/设置不动。
 - **邀请码角色**：创建/编辑表单加「角色」三选一（只读 viewer / 可运行 runner / 可编辑 editor，默认 viewer），
   旁注各自可用工具（read·grep·find·ls / +bash / +write·edit）；列表行显示「角色：…」。
 
+## W7 追加：审计行 null 归属（2026-12-10 Critical）
+
+- 后端对与码/会话无关的动作（如 `agent_external_changed`）写 `invite_id = null`；类型 `GuestAuditRow` 的归属字段显式允许 `null`。
+- 渲染判据全部改 `== null` → 显示「—」；`groupCode()` / `inviteLink()` 对非字符串入参直接返回「—」（纯函数不抛）。
+- 用例：审计里放一条 `inviteId:null,userId:null,sessionId:null` 的行 + 「先点开关再开面板」→ 面板正常、无「面板加载失败」。
+
 ## 验收
 
 - 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）、`frontend/test/guest-approval.mjs`（12 条：待批准/批准带改稿/批准原文/拒绝/空态/失败）、

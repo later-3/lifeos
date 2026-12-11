@@ -262,10 +262,16 @@ async function openGuestSection(page, calls, auditRows) {
   await openGuestSection(page, calls, [
     { id: "a1", action: "reply_approved", createdAt: new Date(NOW - 5 * 60 * 1000).toISOString(), userId: "gu-1", inviteId: "inv_x", sessionId: "gs_a1" },
     { id: "a2", action: "user_disabled", createdAt: new Date(NOW - 10 * 60 * 1000).toISOString(), userId: "gu-1", inviteId: "inv_x" },
+    // 与码/会话无关的动作：后端写的是 null（43120 上崩掉访客面板的就是这种行）
+    { id: "a3", action: "agent_external_changed", createdAt: new Date(NOW - 60 * 1000).toISOString(), userId: null, inviteId: null, sessionId: null },
   ]);
   const text = await page.locator('[data-testid="guest-audit-card"]').innerText();
   check("T17 审计列表渲染中文动作名（已批准 / 禁用用户）", /已批准/.test(text) && /禁用用户/.test(text), text.replace(/\n/g, " | ").slice(0, 120));
   check("T18 审计行带用户/邀请码/时间", /小明/.test(text) && /邀请码甲/.test(text), text.replace(/\n/g, " | ").slice(0, 120));
+  // inviteId/userId/sessionId 为 null 的行必须正常渲染成「—」，不许把 null 传进 groupCode（43120 的面板崩溃）。
+  check("T18a null 归属行正常渲染（显示 —，面板不崩）",
+    /调整 Agent 对外开放/.test(text) && /—/.test(text) && !/面板加载失败/.test(text),
+    text.replace(/\n/g, " | ").slice(0, 160));
 
   await page.locator('[data-testid="guest-audit-invite-filter"]').selectOption("inv_x");
   await page.waitForTimeout(600);
@@ -314,7 +320,11 @@ async function openGuestSection(page, calls, auditRows) {
       return json(route, created, 201);
     }
     if (path === "/api/guest/users") return json(route, { items: [] });
-    if (path === "/api/guest/audit") return json(route, { items: [], total: 0 });
+    if (path === "/api/guest/audit") {
+      // 开关被点过 → 后端会写一条 inviteId=null 的 agent_external_changed（43120 面板崩溃的那类行）。
+      const items = enabled ? [{ id: "a9", action: "agent_external_changed", createdAt: NOW, userId: null, inviteId: null, sessionId: null }] : [];
+      return json(route, { items, total: items.length });
+    }
     if (path === "/api/guest/sessions") return json(route, { items: [] });
     if (path === "/api/guest/replies") return json(route, { items: [] });
     return json(route, {});
@@ -340,6 +350,11 @@ async function openGuestSection(page, calls, auditRows) {
   check("T37 agents 刷新/整页刷新后开关仍是「已开放」（不回弹）",
     (await page.locator('[data-testid="guest-agent-switch-lifeosagent"]').getAttribute("aria-checked")) === "true",
     `enabled(server)=${enabled}`);
+  // Critical：先点开关再打开访客面板 → 审计里那条 null 归属的行不许把面板打崩。
+  const panelText = await page.locator('[data-testid="guest-admin"]').innerText().catch(() => "");
+  check("T37a 点过开关后打开访客面板不崩（无「面板加载失败」，审计显示 —）",
+    !/面板加载失败/.test(panelText) && /调整 Agent 对外开放/.test(panelText),
+    panelText.replace(/\n/g, " | ").slice(0, 160));
 
   // 创建 runner 码：角色选「可运行」，请求体必须带 role
   await page.locator('[data-testid="guest-create-invite"]').click();

@@ -299,13 +299,18 @@ export function guestLinkOf(input: { code: string; origin: string; lanList: read
 }
 
 /** 浏览器里的现成封装（设置页用）：LAN 地址由调用方先取好，避免复制时再等一次请求。 */
-export function inviteLink(code: string, lanList: readonly string[] = []): string {
+export function inviteLink(code: string | null | undefined, lanList: readonly string[] = []): string {
+  if (typeof code !== "string" || code === "") return "—";   // 防御：null 透传不许抛
   const origin = typeof window === "undefined" ? "" : window.location.origin;
   return guestLinkOf({ code, origin, lanList });
 }
 
-/** 12 位码的阅读分组：`ABCD-EFGH-JK23`（只影响显示，复制/请求用原文）。 */
-export function groupCode(code: string): string {
+/**
+ * 12 位码的阅读分组：`ABCD-EFGH-JK23`（只影响显示，复制/请求用原文）。
+ * 非字符串（null/undefined，后端对"与码无关的动作"写 null）→ `—`：纯函数不抛。
+ */
+export function groupCode(code: string | null | undefined): string {
+  if (typeof code !== "string" || code === "") return "—";
   const raw = code.replace(/-/g, "");
   return raw.replace(/(.{4})(?=.)/g, "$1-");
 }
@@ -415,11 +420,15 @@ export type GuestAuditRow = {
   id: string;
   action: GuestAuditAction;
   createdAt: string;
-  userId?: string;
-  inviteId?: string;
-  agentId?: string;
-  projectId?: string;
-  sessionId?: string;
+  /**
+   * 归属 id 都可能为 **null**（不是缺席）：例如 `agent_external_changed` 与邀请码/会话无关，
+   * 后端写的就是 `invite_id = null`。类型里显式带上 null——渲染层漏了它就会像 43120 那次一样崩。
+   */
+  userId?: string | null;
+  inviteId?: string | null;
+  agentId?: string | null;
+  projectId?: string | null;
+  sessionId?: string | null;
 };
 
 /** 动作名 → 人读中文（闭集，与 `GuestAuditAction` 一一对应；新增动作先补这张表）。 */

@@ -831,15 +831,16 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
                   hint="创建邀请码、访客注册/登录、批准/拒绝等动作会出现在这里。" />
               )}
               {(auditRows ?? []).map((row) => {
-                const user = (users ?? []).find((entry) => entry.id === row.userId);
-                const invite = (invites ?? []).find((entry) => entry.id === row.inviteId);
+                const user = row.userId == null ? undefined : (users ?? []).find((entry) => entry.id === row.userId);
+                const invite = row.inviteId == null ? undefined : (invites ?? []).find((entry) => entry.id === row.inviteId);
                 return (
                   <div key={row.id} data-testid="guest-audit-row"
                     className="flex min-h-11 flex-wrap items-center gap-x-2 gap-y-0.5 rounded-control px-2 py-1 text-meta ring-1 ring-line">
                     <span className="shrink-0 font-medium text-ink-900">{AUDIT_ACTION_LABELS[row.action] ?? row.action}</span>
-                    <span className="min-w-0 truncate text-ink-700">{user?.username ?? (row.userId === undefined ? "—" : row.userId)}</span>
-                    <span className="min-w-0 truncate text-micro text-ink-500">{invite?.note ?? (row.inviteId === undefined ? "—" : groupCode(invite?.code ?? row.inviteId))}</span>
-                    <span className="min-w-0 truncate text-micro text-ink-500">{row.sessionId === undefined ? "—" : row.sessionId.slice(0, 8)}</span>
+                    <span className="min-w-0 truncate text-ink-700">{user?.username ?? row.userId ?? "—"}</span>
+                    {/* 码与动作无关时后端写 null（如 agent_external_changed）→ 显示 —，绝不把 null 传进 groupCode。 */}
+                    <span className="min-w-0 truncate text-micro text-ink-500">{invite?.note ?? (row.inviteId == null ? "—" : groupCode(invite?.code ?? row.inviteId))}</span>
+                    <span className="min-w-0 truncate text-micro text-ink-500">{row.sessionId == null ? "—" : row.sessionId.slice(0, 8)}</span>
                     <span className="ml-auto shrink-0 text-micro text-ink-500">{relativeTime(row.createdAt)}</span>
                   </div>
                 );
