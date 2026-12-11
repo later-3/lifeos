@@ -157,6 +157,7 @@ import { identityGate, readIdentityUser, resolvePrincipal } from "./identity.ts"
 import { readUser as readGuestUser } from "./guest/users.ts";
 import { canSee, capabilitiesOf, isOwnerPrincipal } from "./authorize/index.ts";
 import { fsScopeFor } from "./authorize/fs.ts";
+import { readGuestSessionLink } from "./guest/sessions.ts";
 
 
 /** 某 project 的会话目录：结构即事实（`agents/<id>/projects/<pid>/sessions/`，协议 §12.1）。 */
@@ -1293,6 +1294,34 @@ app.use(async (c, next) => {
       }
       if (watching.length > MAX_WATCHING) {
         const error = problem("too_many_watching", `同时查看的会话最多 ${MAX_WATCHING} 条`, 400); return c.json(error.body, error.status);
+      }
+    }
+    /*
+     * 归属校验（reviewer M5）：focus / watching 会订阅该会话的**细节事件**（delta/thinking/tool_*），
+     * 不校验的话，访客可以把自己订阅到主人的任意会话上。
+     *
+     * 判据复用 `canSee(session, read)`（唯一入口）：主人放行；访客只看得到自己的会话。
+     * 不符 → 403 `forbidden`（不是 404：这里没有"路径不存在"的问题，是"这个会话不归你"）。
+     */
+    const principal = resolvePrincipal(c);
+    const denied = (agentId: string, sessionId: string): boolean => {
+      const link = readGuestSessionLink(sessionId);
+      const verdict = canSee(principal, "read", {
+        type: "session",
+        sessionId,
+        agentId,
+        ...(link?.ownerPrincipal !== undefined ? { ownerPrincipal: link.ownerPrincipal } : {}),
+      });
+      return !verdict.allowed;
+    };
+    if (hasTarget && denied(body.agentId as string, body.sessionId as string)) {
+      const error = problem("forbidden", "这个会话不归你：不能订阅它的过程事件", 403);
+      return c.json(error.body, error.status);
+    }
+    for (const target of watching) {
+      if (denied(target.agentId, target.sessionId)) {
+        const error = problem("forbidden", `不能订阅会话 ${target.sessionId} 的过程事件`, 403);
+        return c.json(error.body, error.status);
       }
     }
     const focus = hasTarget
