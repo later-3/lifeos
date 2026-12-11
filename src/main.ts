@@ -11,6 +11,9 @@ import { backfillChildLinksOnce } from "./child-link-backfill.ts";
 import { syncCompactionSettings } from "./compaction-settings-file.ts";
 import { log } from "./logging.ts";
 import { lanAddresses } from "./lan.ts";
+import { ensureOwnerUser } from "./identity.ts";
+import { backfillGuestGrants } from "./grants.ts";
+import { backfillOwnerPrincipal } from "./guest/sessions.ts";
 
 const portArg = process.argv.find((arg) => arg.startsWith("--port="));
 const port = portArg === undefined ? 43120 : Number(portArg.slice("--port=".length));
@@ -27,6 +30,37 @@ if (!await pathExists(home)) {
 }
 await initLogs();
 await ensureMediaDir(home);   // 媒体库目录与说明文件（协议 §5.2）；已存在不覆盖
+// 身份地基（D1）：没有 owner 就建一个。**不强制登录**（`config/auth.json` 缺省 requireLogin=false）。
+// 失败只 warn：这不该挡住启动 —— 身份闸门在没有 owner 时仍能工作（本机 = anonymous-local）。
+try {
+  ensureOwnerUser();
+} catch (error) {
+  void log.warn("main", "startup", "owner 用户自检失败（不影响启动）", {
+    details: { message: error instanceof Error ? error.message : String(error) },
+  });
+}
+// 会话归属回填（M2 补齐）：D2 之前写的 `guest_sessions` 行没有 owner_principal，
+// 读侧以它为准 → 那些会话"列表可见、详情 404"。只补 NULL，已有值不动（幂等）。
+try {
+  const ownerBackfill = backfillOwnerPrincipal();
+  if (ownerBackfill.rows > 0) console.log(`会话归属回填：补 ${ownerBackfill.rows} 行 owner_principal`);
+} catch (error) {
+  void log.warn("main", "startup", "会话归属回填失败（不影响启动）", {
+    details: { message: error instanceof Error ? error.message : String(error) },
+  });
+}
+// 授权回填（D2 补齐）：D2 之前注册的访客没有 grants，在新逻辑下看不到任何 Agent。
+// **幂等**：已有同名 grant 就跳过；重复启动不重复插入。只在真的插了东西时打日志。
+try {
+  const backfilled = backfillGuestGrants();
+  if (backfilled.inserted > 0) {
+    console.log(`授权回填：${backfilled.users} 个访客，补 ${backfilled.inserted} 条 grant`);
+  }
+} catch (error) {
+  void log.warn("main", "startup", "授权回填失败（不影响启动）", {
+    details: { message: error instanceof Error ? error.message : String(error) },
+  });
+}
 // 用户层回填（协议 §4.2.1 · Task 0035）：存量全局项目不会重走注册，所以这里补一次。
 // create-only、幂等；失败只留一条 warn（不阻断启动，home:check 会把缺口报出来）。
 await backfillUserLayer(home);

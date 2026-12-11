@@ -276,7 +276,7 @@ test("登出撤销当前 token：旧 cookie 之后 401", async () => {
 
 // —— 验收 4：禁用 / 恢复 / 改邮箱 ——
 
-test("禁用用户 → 旧 token 立即 403；恢复后同一个 token 可用；改邮箱后登录用新邮箱", async () => {
+test("禁用用户 → 旧 token 立即 403（D3：token 被吊销）；恢复后要重新登录；改邮箱后登录用新邮箱", async () => {
   await enableExternal();
   const invite = await createInvite();
   const registered = await register(invite);
@@ -292,19 +292,32 @@ test("禁用用户 → 旧 token 立即 403；恢复后同一个 token 可用；
 
   const enabled = await api(`/api/guest/users/${userId}/enable`, { method: "POST" });
   assert.equal(enabled.status, 200);
-  assert.equal((await api("/api/guest/me", withCookie(cookie))).status, 200, "恢复后不要求重新登录");
+  // D3：禁用已吊销 token → 恢复后旧 cookie 仍无效，必须重新登录（主人生成登录码）
+  const afterEnable = await api("/api/guest/me", withCookie(cookie));
+  assert.equal(afterEnable.status, 401);
+  assert.equal(afterEnable.body.error.code, "invalid_credentials");
 
-  const email = await api("/api/guest/me", { method: "PATCH", body: JSON.stringify({ email: "new@example.com" }), ...withCookie(cookie) });
+  // 用登录码换回一个新 cookie（证明"恢复后能重新进来"）
+  const issued = await api(`/api/guest/users/${userId}/login-code`, { method: "POST" });
+  const relogin = await api("/api/guest/login", {
+    method: "POST", body: JSON.stringify({ code: invite.code, username: "张三", email: "zs@example.com", oneTimeCode: issued.body.code }),
+  });
+  assert.equal(relogin.status, 200, "恢复后可以用登录码重新登录");
+  const freshCookie = cookieOf(relogin);
+  assert.equal((await api("/api/guest/me", withCookie(freshCookie))).status, 200);
+
+  // 改邮箱（用新 cookie），随后的登录用新邮箱匹配
+  const email = await api("/api/guest/me", { method: "PATCH", body: JSON.stringify({ email: "new@example.com" }), ...withCookie(freshCookie) });
   assert.equal(email.status, 200);
   assert.equal(email.body.user.email, "new@example.com");
 
-  const issued = await api(`/api/guest/users/${userId}/login-code`, { method: "POST" });
+  const next = await api(`/api/guest/users/${userId}/login-code`, { method: "POST" });
   const oldEmail = await api("/api/guest/login", {
-    method: "POST", body: JSON.stringify({ code: invite.code, username: "张三", email: "zs@example.com", oneTimeCode: issued.body.code }),
+    method: "POST", body: JSON.stringify({ code: invite.code, username: "张三", email: "zs@example.com", oneTimeCode: next.body.code }),
   });
   assert.equal(oldEmail.status, 401, "旧邮箱不再匹配");
   const newEmail = await api("/api/guest/login", {
-    method: "POST", body: JSON.stringify({ code: invite.code, username: "张三", email: "new@example.com", oneTimeCode: issued.body.code }),
+    method: "POST", body: JSON.stringify({ code: invite.code, username: "张三", email: "new@example.com", oneTimeCode: next.body.code }),
   });
   assert.equal(newEmail.status, 200);
 });

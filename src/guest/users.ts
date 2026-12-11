@@ -12,6 +12,7 @@ import { randomUUID } from "node:crypto";
 import { guestError, type GuestError } from "./errors.ts";
 import { nowIso, openGuestDb, text, tx } from "./db.ts";
 import { consumeInviteUse, inviteFromRow, inviteProblem, type Invite } from "./invites.ts";
+import { createGrant } from "../grants.ts";
 
 export type GuestUserStatus = "active" | "pending" | "disabled";
 
@@ -187,6 +188,29 @@ export function registerGuestUser(invite: Invite, input: RegisterInput): { user:
         throw error;
       }
       consumeInviteUse(fresh.id);
+      /*
+       * 授权落库（D2）：邀请码的 `allowed` 每条都变成一条 `grant(agent, user, role)`。
+       * 从此"这个访客能看到哪个 Agent"由 grants 决定，不再每次去算 `allowed`；
+       * 工具集由角色算（viewer=只读四件，editor=+write/edit），没有"临时全开"。
+       */
+      for (const scope of fresh.allowed) {
+        createGrant({
+          resourceType: "agent",
+          resourceId: scope.agentId,
+          principalType: "user",
+          principalId: user.id,
+          role: fresh.role,
+        });
+        if (scope.projectId !== undefined) {
+          createGrant({
+            resourceType: "project",
+            resourceId: `${scope.agentId}/${scope.projectId}`,
+            principalType: "user",
+            principalId: user.id,
+            role: fresh.role,
+          });
+        }
+      }
       return { user, invite: { ...fresh, uses: fresh.uses + 1 } };
     });
   } catch (error) {
@@ -210,12 +234,33 @@ export function updateUserEmail(userId: string, email: string): GuestUser | Gues
 }
 
 /** 禁用 / 恢复（`disabled` 立即让 token 失效：鉴权每次重读状态）。 */
-export function setUserStatus(userId: string, status: "active" | "disabled"): GuestUser | GuestError {
+export function setUserStatus(
+  userId: string,
+  status: "active" | "disabled",
+  now: Date = new Date(),
+): GuestUser | GuestError {
   const user = readUser(userId);
   if (user === undefined) return guestError("user_not_found", "找不到这个访客用户", 404);
-  const disabledAt = status === "disabled" ? (user.disabledAt ?? nowIso()) : null;
-  openGuestDb().prepare("UPDATE guest_users SET status = ?, disabled_at = ? WHERE id = ?").run(status, disabledAt, userId);
-  return { ...user, status, ...(disabledAt !== null ? { disabledAt } : {}) };
+  const disabledAt = status === "disabled" ? (user.disabledAt ?? now.toISOString()) : null;
+  const at = now.toISOString();
+  const db = openGuestDb();
+  /*
+   * 禁用要**立即生效**（D3）：状态与两类凭据的吊销放在**同一个事务**里。
+   *
+   * 为什么不能只改 `status`：鉴权是"每次重读用户状态"（所以状态位本身就足够挡住），
+   * 但审计与排查需要"这些 token 已被吊销"这个事实——否则事后看库，分不清"用户被禁用导致失效"
+   * 与"token 还活着只是被状态挡着"。顺带把身份会话（`user_sessions`，将来外部账号）一起吊销。
+   *
+   * 恢复（enable）**不**恢复 token：禁用是"作废凭据"，恢复是"允许重新登录"。
+   */
+  return tx(db, () => {
+    db.prepare("UPDATE guest_users SET status = ?, disabled_at = ? WHERE id = ?").run(status, disabledAt, userId);
+    if (status === "disabled") {
+      db.prepare("UPDATE guest_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL").run(at, userId);
+      db.prepare("UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL").run(at, userId);
+    }
+    return { ...user, status, ...(disabledAt !== null ? { disabledAt } : {}) };
+  });
 }
 
 /** 主人批准 pending 用户（契约 §1 requireApproval 的出口）。 */

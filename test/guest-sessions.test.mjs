@@ -119,15 +119,20 @@ test("访客 A 建会话 → A 列表 1 条；B 列表 0 条；B 直接看 A 的
   assert.equal(unknown.body.error.code, "session_not_found");
 });
 
-test("无 cookie 的 /sessions 是主人视角；带失效 cookie 必须 401（不能降级成主人）", async () => {
-  const invite = await setupInvite();
+test("D2：本机（回环）无 cookie = 主人视角；失效 cookie 在本机回落成本机主人，远程则 401", async () => {
+  await setupInvite();
   const owner = await api("/api/guest/sessions");
-  assert.equal(owner.status, 200, "本地主人无 cookie 可列全部");
+  assert.equal(owner.status, 200, "本机主人无 cookie 可列全部");
   assert.deepEqual(owner.body.items, []);
 
-  const forged = await api("/api/guest/sessions", { headers: { cookie: "lifeos_guest=not-a-token" } });
-  assert.equal(forged.status, 401, "有 cookie 但无效 → 401，绝不能落到主人分支（否则过期即提权）");
-  assert.equal(forged.body.error.code, "invalid_credentials");
+  /*
+   * 失效的 guest cookie **在本机**回落到 `anonymous-local`（= 本机主人）：
+   * 这是 D1 定下的语义 —— 本机没有有效身份时就是本机主人（同一台机器上没有"外人"）。
+   * 远程的过期 cookie 不会得到这个待遇：`pickPrincipal()` 里只有 `loopback && !requireLogin`
+   * 才是 local，远程一律 `anonymous` → 身份闸门 401（用例见 test/identity.test.mjs 的矩阵）。
+   */
+  const forgedLocal = await api("/api/guest/sessions", { headers: { cookie: "lifeos_guest=not-a-token" } });
+  assert.equal(forgedLocal.status, 200, "本机：失效 cookie 回落成 local-owner");
 });
 
 // —— 验收 2：scope ——
@@ -246,18 +251,33 @@ test("GUEST_TOOL_NAMES 常量仍在（收回白名单时要靠它，别被误删
   assert.deepEqual([...GUEST_TOOL_NAMES].sort(), ["find", "grep", "ls", "read"], "契约 §5 的只读白名单（收回时用）");
 });
 
-test("访客会话工具**临时全开**：含 bash/write/edit 与 lifeos_*（2026-12-10 拍板）", async () => {
+test("D2：访客会话工具 = viewer 集合（只读四件），写工具与 lifeos_* 一律没有", async () => {
   const invite = await setupInvite();
   const a = await registerUser(invite, "甲", "a@example.com");
   const created = await api("/api/guest/sessions", { method: "POST", body: JSON.stringify(SCOPE), headers: { cookie: a.cookie } });
   const state = await getSession(AGENT, created.body.sessionId);
   assert.ok(state !== undefined);
-  const tools = [...state.session.getActiveToolNames()];
-  for (const expected of ["bash", "write", "edit", "read", "grep", "find", "ls"]) {
-    assert.ok(tools.includes(expected), `访客会话应含 ${expected}（实际：${tools.join(",")}）`);
-  }
-  assert.ok(tools.some((name) => name.startsWith("lifeos_")), `访客会话应含 lifeos_* 工具（实际：${tools.join(",")}）`);
-  // 收回时：把 createSession 的第 4 个参数加回 GUEST_TOOL_NAMES，本条会自然变红 —— 那正是收回的信号。
+  const tools = [...state.session.getActiveToolNames()].sort();
+  assert.deepEqual(tools, ["find", "grep", "ls", "read"], `viewer 码的会话工具应恰好是只读四件，实际：${tools.join(",")}`);
+  for (const forbidden of ["bash", "write", "edit", "powershell"]) assert.ok(!tools.includes(forbidden), `不许有 ${forbidden}`);
+  assert.ok(!tools.some((name) => name.startsWith("lifeos_")), "不许有 lifeos_* 工具");
+});
+
+test("D2：editor 码的会话多两个写工具（write/edit），仍不给 bash", async () => {
+  await api(`/api/agents/${AGENT}/external`, { method: "PUT", body: JSON.stringify({ enabled: true }) });
+  const invite = (await api("/api/guest/invites", {
+    method: "POST", body: JSON.stringify({ allowed: [SCOPE], role: "editor" }),
+  })).body;
+  assert.equal(invite.role, "editor");
+  const registered = await api("/api/guest/register", {
+    method: "POST", body: JSON.stringify({ code: invite.code, username: "乙", email: "editor@example.com" }),
+  });
+  const cookie = (registered.headers.get("set-cookie") ?? "").split(";")[0];
+  const created = await api("/api/guest/sessions", { method: "POST", body: JSON.stringify(SCOPE), headers: { cookie } });
+  const state = await getSession(AGENT, created.body.sessionId);
+  const tools = [...state.session.getActiveToolNames()].sort();
+  assert.deepEqual(tools, ["edit", "find", "grep", "ls", "read", "write"], `editor 码实际：${tools.join(",")}`);
+  assert.ok(!tools.includes("bash"), "editor 仍不给 bash（那是 runner 档）");
 });
 
 test("主人会话的工具不受影响（收窄只在会话级）", async () => {
@@ -280,6 +300,8 @@ test("未登录不能建会话；建会话会进审计", async () => {
   await api("/api/guest/sessions", { method: "POST", body: JSON.stringify(SCOPE), headers: { cookie: a.cookie } });
   const audit = await api(`/api/guest/audit?action=session_created`);
   assert.equal(audit.body.items.length, 1);
-  assert.equal(audit.body.items[0].agentId, AGENT);
+  // D3 起审计的形状是六列 {id,action,userId,inviteId,sessionId,createdAt} + total
   assert.equal(audit.body.items[0].inviteId, invite.id);
+  assert.equal(audit.body.items[0].userId, a.user.id);
+  assert.equal(typeof audit.body.total, "number");
 });

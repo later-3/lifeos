@@ -131,6 +131,15 @@ export type Focus = { agentId: string; sessionId: string; visible: boolean; watc
 export type Subscriber = {
   readonly id: string;
   focus?: Focus | undefined;
+  /**
+   * 这条连接**能不能收到**这条事件（reviewer r2-C1b）。
+   *
+   * 为什么由订阅方给、而不在 `deliver()` 里写规则：判定要用 `canSee(session, …)`，
+   * 而那个模块（guest/sessions → agent-host）反过来依赖本文件 —— 在这里 import 会成环。
+   * 于是把"怎么判"留给 event-socket（它已经有 principal），`deliver()` 只负责"一处调用"。
+   * 缺省（不提供）= 全部可见：SSE 兼容路径与既有测试走这条。
+   */
+  visible?(event: AgentEvent): boolean;
   /** 投递一条事件；返回 false = 过载或已断开，总线据此摘除。 */
   offer(event: AgentEvent): boolean;
   /** 被摘除时回调（HTTP 层在此关闭连接）。 */
@@ -153,7 +162,17 @@ function matchesFocus(focus: Focus | undefined, event: AgentEvent): boolean {
 }
 
 function deliver(reg: Registration, event: AgentEvent): void {
+  /*
+   * 顺序（r3-Minor-1）：**先判焦点，再判身份**。
+   *
+   * 细节事件（delta/thinking/tool_*）占事件的绝大多数，"不在焦点"是最廉价的拒绝理由；
+   * 先判它就能把几乎所有事件挡在 `visible()` 之前 —— 而 `visible()` 对访客要查一次库
+   * （`guest_sessions` 的归属）。顺序反过来会把数据库查询摊到每条 delta 上。
+   * 正确性不变：两个条件都是必要条件，谁先谁后结果一样。
+   */
   if (isDetailEvent(event.type) && !matchesFocus(reg.sub.focus, event)) return;
+  // **一处判身份**（r2-C1b）：焦点之外，再问订阅方"这条你能不能看"。
+  if (reg.sub.visible !== undefined && !reg.sub.visible(event)) return;
   if (reg.sub.offer(event)) return;
   registry.delete(reg.sub.id);
   reg.sub.overflowed();

@@ -12,7 +12,7 @@ import { readAgent, writeAgent } from "../agents.ts";
 import { problem } from "../problem.ts";
 import { getCookie } from "hono/cookie";
 import { clientIp, authenticate, clearGuestCookie, resolveSession, setGuestCookie } from "./auth.ts";
-import { recordAudit, listAudit } from "./audit.ts";
+import { countAudit, recordAudit, listAudit } from "./audit.ts";
 import { isGuestError, guestError, type GuestError } from "./errors.ts";
 import {
   createInvite, countSessionsOfInvite, countUsersOfInvite, inviteProblem, listInvites, readInvite,
@@ -31,6 +31,9 @@ import {
 import type { GuestReply, GuestReplyState } from "./messages.ts";
 import { decideReply, listRepliesForOwner, sendGuestMessage, visibleMessagesOf } from "./messages.ts";
 import { getSession } from "../agent-host.ts";
+import { resolvePrincipal, type Principal } from "../identity.ts";
+import { canSee, isOwnerPrincipal } from "../authorize/index.ts";
+import { grantsOf } from "../grants.ts";
 import {
   approveUser, findUserByLogin, listGuestUsers, listUsersOfInvite, readUser, registerGuestUser,
   setUserStatus, updateUserEmail, type GuestUser,
@@ -281,33 +284,36 @@ export function registerGuestRoutes(app: Hono): void {
 
   app.get("/api/guest/sessions", async (c) => {
     /*
-     * 同一个路径两种受众（契约 §7 的两张表都写了它）：
-     * **有 guest cookie → 访客视角（只自己的）**；**完全没有 cookie → 主人视角（全部，可过滤）**。
+     * 带 principal 的查询（D2）：**在数据层按身份取**，不在 handler 里 if 两遍。
      *
-     * 为什么"cookie 存在但无效"必须报 401 而不能落到主人分支：否则访客 token 一过期，
-     * 他的下一次请求就变成"主人视角"，直接看到所有访客的会话 —— 这是提权，不是降级。
+     * - 主人（本机 local-owner 或登录主人）：自己 Agent 下的**全部**访客会话；
+     * - 访客 / 外部用户：只有自己的；
+     * - 匿名：身份闸门已经 401（本路由不再有"无 cookie = 主人视角"这条分支 —— 那是 D2 之前的提权口）。
      */
-    const raw = getCookie(c, TOKEN_COOKIE);
-    if (raw !== undefined && raw !== "") {
-      const session = authenticate(c);
-      if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
-      const links = listGuestSessionLinks({ userId: session.user.id });
-      const rows = await rowsOfLinks(links);
-      return c.json({ items: rowsInOrder(links, rows) });
+    const principal = resolvePrincipal(c);
+    if (principal.kind === "anonymous") {
+      const error = json(guestError("identity_required", "需要登录后才能访问", 401));
+      return c.json(error.body, error.status);
     }
-    const links = listGuestSessionLinks({
-      ...(c.req.query("user") !== undefined ? { userId: String(c.req.query("user")) } : {}),
-      ...(c.req.query("invite") !== undefined ? { inviteId: String(c.req.query("invite")) } : {}),
-      ...(c.req.query("agent") !== undefined ? { agentId: String(c.req.query("agent")) } : {}),
-    });
+    if (isOwnerPrincipal(principal)) {
+      const links = listGuestSessionLinks({
+        ...(c.req.query("user") !== undefined ? { userId: String(c.req.query("user")) } : {}),
+        ...(c.req.query("invite") !== undefined ? { inviteId: String(c.req.query("invite")) } : {}),
+        ...(c.req.query("agent") !== undefined ? { agentId: String(c.req.query("agent")) } : {}),
+      });
+      const rows = await rowsOfLinks(links);
+      return c.json({
+        items: links.flatMap((link) => {
+          const row = rows.get(link.sessionId);
+          return row === undefined ? [] : [{ ...row, guest: guestOf(link) }];
+        }),
+      });
+    }
+    // 非主人：只自己的（`owner_principal` 命中）。
+    const mine = principal.kind === "user" || principal.kind === "guest" ? `user:${principal.userId}` : undefined;
+    const links = mySessionLinks(mine);
     const rows = await rowsOfLinks(links);
-    // 主人视角多一个 `guest` 关联（谁/哪个码带来的），行对象本身不变（api 2.7）。
-    return c.json({
-      items: links.flatMap((link) => {
-        const row = rows.get(link.sessionId);
-        return row === undefined ? [] : [{ ...row, guest: guestOf(link) }];
-      }),
-    });
+    return c.json({ items: rowsInOrder(links, rows) });
   });
 
   app.get("/api/guest/sessions/:id", async (c) => {
@@ -378,9 +384,15 @@ export function registerGuestRoutes(app: Hono): void {
 
   // —— 主人段（本地；无鉴权，见文件头）——
 
-  app.get("/api/guest/invites", (c) => c.json({ items: listInvites().map(adminInvite) }));
+  app.get("/api/guest/invites", (c) => {
+    const owner = requireOwner(c);
+    if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
+    return c.json({ items: listInvites().map(adminInvite) });
+  });
 
   app.post("/api/guest/invites", async (c) => {
+    const owner = requireOwner(c);
+    if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
     const body = await readJsonBody(c);
     if (body === undefined) { const error = json(guestError("invalid_request", "请求体无效", 400)); return c.json(error.body, error.status); }
     const scopes: InviteScope[] | undefined = parseScopes(body.allowed);
@@ -402,13 +414,20 @@ export function registerGuestRoutes(app: Hono): void {
       ...(typeof maxUsesRaw === "number" ? { maxUses: maxUsesRaw } : {}),
       ...(typeof body.autoReply === "boolean" ? { autoReply: body.autoReply } : {}),
       ...(typeof body.requireApproval === "boolean" ? { requireApproval: body.requireApproval } : {}),
+      ...(body.role === "viewer" || body.role === "editor" || body.role === "runner" ? { role: body.role } : {}),
     });
+    if (body.role !== undefined && body.role !== "viewer" && body.role !== "editor" && body.role !== "runner") {
+      const error = json(guestError("invalid_request", "role 只能是 viewer / editor / runner", 400));
+      return c.json(error.body, error.status);
+    }
     if (isGuestError(created)) { const error = json(created); return c.json(error.body, error.status); }
     recordAudit({ action: "invite_created", inviteId: created.id });
     return c.json(adminInvite(created), 201);
   });
 
   app.patch("/api/guest/invites/:id", async (c) => {
+    const owner = requireOwner(c);
+    if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
     const id = c.req.param("id");
     const body = await readJsonBody(c);
     if (body === undefined) { const error = json(guestError("invalid_request", "请求体无效", 400)); return c.json(error.body, error.status); }
@@ -438,6 +457,7 @@ export function registerGuestRoutes(app: Hono): void {
       ...(scopes !== undefined ? { allowed: scopes } : {}),
       ...(typeof body.autoReply === "boolean" ? { autoReply: body.autoReply } : {}),
       ...(typeof body.requireApproval === "boolean" ? { requireApproval: body.requireApproval } : {}),
+      ...(body.role === "viewer" || body.role === "editor" || body.role === "runner" ? { role: body.role } : {}),
     });
     if (isGuestError(updated)) { const error = json(updated); return c.json(error.body, error.status); }
     let after = updated;
@@ -453,6 +473,8 @@ export function registerGuestRoutes(app: Hono): void {
 
   /** 契约 §7：删除 = 撤销（不物理删行：审计与用户归属还要能反查）。 */
   app.delete("/api/guest/invites/:id", (c) => {
+    const owner = requireOwner(c);
+    if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
     const revoked = revokeInvite(c.req.param("id"));
     if (isGuestError(revoked)) { const error = json(revoked); return c.json(error.body, error.status); }
     recordAudit({ action: "invite_revoked", inviteId: revoked.id });
@@ -460,6 +482,8 @@ export function registerGuestRoutes(app: Hono): void {
   });
 
   app.post("/api/guest/invites/:id/rotate", (c) => {
+    const owner = requireOwner(c);
+    if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
     const rotated = rotateInvite(c.req.param("id"));
     if (isGuestError(rotated)) { const error = json(rotated); return c.json(error.body, error.status); }
     recordAudit({ action: "invite_rotated", inviteId: rotated.id });
@@ -467,6 +491,8 @@ export function registerGuestRoutes(app: Hono): void {
   });
 
   app.post("/api/guest/invites/:id/revoke", (c) => {
+    const owner = requireOwner(c);
+    if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
     const revoked = revokeInvite(c.req.param("id"));
     if (isGuestError(revoked)) { const error = json(revoked); return c.json(error.body, error.status); }
     recordAudit({ action: "invite_revoked", inviteId: revoked.id });
@@ -474,6 +500,8 @@ export function registerGuestRoutes(app: Hono): void {
   });
 
   app.get("/api/guest/invites/:id/users", (c) => {
+    const owner = requireOwner(c);
+    if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
     const id = c.req.param("id");
     if (readInvite(id) === undefined) {
       const error = json(guestError("invite_not_found", "找不到这个邀请码", 404));
@@ -491,6 +519,8 @@ export function registerGuestRoutes(app: Hono): void {
    * `?invite=<id>` 缺省 = 全部；**未知 invite 返回空数组**（不是 404）：它是一次列表过滤，不是一个资源定位。
    */
   app.get("/api/guest/users", (c) => {
+    const owner = requireOwner(c);
+    if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
     const inviteId = c.req.query("invite");
     const users = listGuestUsers(inviteId === undefined || inviteId === "" ? undefined : String(inviteId));
     return c.json({
@@ -503,6 +533,8 @@ export function registerGuestRoutes(app: Hono): void {
 
   /** 契约 §1 的 `requireApproval` 出口：把 pending 用户转为 active（§7 未列，缺了它 pending 用户永远进不来）。 */
   app.post("/api/guest/users/:id/approve", (c) => {
+    const owner = requireOwner(c);
+    if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
     const approved = approveUser(c.req.param("id"));
     if (isGuestError(approved)) { const error = json(approved); return c.json(error.body, error.status); }
     recordAudit({ action: "user_approved", userId: approved.id, inviteId: approved.inviteId });
@@ -511,6 +543,8 @@ export function registerGuestRoutes(app: Hono): void {
 
   /** 主人生成一次性登录码：明文**只在这里出现一次**。 */
   app.post("/api/guest/users/:id/login-code", (c) => {
+    const owner = requireOwner(c);
+    if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
     const user = readUser(c.req.param("id"));
     if (user === undefined) {
       const error = json(guestError("user_not_found", "找不到这个访客用户", 404));
@@ -525,16 +559,36 @@ export function registerGuestRoutes(app: Hono): void {
     return c.json({ code: issued.code, expiresAt: issued.expiresAt });
   });
 
+  /**
+   * 审计（D3）：`?limit=&offset=&invite=&action=&userId=`，返回 `{ items, total }`。
+   *
+   * 形状按前端 P3 的需要裁剪到六列（id/action/userId/inviteId/sessionId/createdAt）+ `total`；
+   * `invite` 与 `inviteId` 两个参数名都收（历史调用点用的是后者）。
+   */
   app.get("/api/guest/audit", (c) => {
+    const owner = requireOwner(c);
+    if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
     const limitRaw = Number(c.req.query("limit"));
-    return c.json({
-      items: listAudit({
-        ...(c.req.query("userId") !== undefined ? { userId: String(c.req.query("userId")) } : {}),
-        ...(c.req.query("inviteId") !== undefined ? { inviteId: String(c.req.query("inviteId")) } : {}),
-        ...(c.req.query("action") !== undefined ? { action: String(c.req.query("action")) } : {}),
-        ...(Number.isFinite(limitRaw) && limitRaw > 0 ? { limit: limitRaw } : {}),
-      }),
-    });
+    const offsetRaw = Number(c.req.query("offset"));
+    const inviteParam = c.req.query("invite") ?? c.req.query("inviteId");
+    const filter = {
+      ...(c.req.query("userId") !== undefined ? { userId: String(c.req.query("userId")) } : {}),
+      ...(inviteParam !== undefined ? { inviteId: String(inviteParam) } : {}),
+      ...(c.req.query("action") !== undefined ? { action: String(c.req.query("action")) } : {}),
+    };
+    const items = listAudit({
+      ...filter,
+      ...(Number.isFinite(limitRaw) && limitRaw > 0 ? { limit: limitRaw } : {}),
+      ...(Number.isFinite(offsetRaw) && offsetRaw > 0 ? { offset: offsetRaw } : {}),
+    }).map((entry) => ({
+      id: entry.id,
+      action: entry.action,
+      userId: entry.userId ?? null,
+      inviteId: entry.inviteId ?? null,
+      sessionId: entry.sessionId ?? null,
+      createdAt: entry.createdAt,
+    }));
+    return c.json({ items, total: countAudit(filter) });
   });
 
   // —— 审批（M3，契约 §4）：待批准列表 / 批准（可改稿）/ 拒绝 ——
@@ -543,6 +597,8 @@ export function registerGuestRoutes(app: Hono): void {
   // **改稿只改 projection**（`guest_replies.text`），不回写 session 文件 —— 会话文件仍是唯一事实源。
 
   app.get("/api/guest/replies", (c) => {
+    const owner = requireOwner(c);
+    if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
     const wanted = parseReplyState(c.req.query("state"));
     if (wanted === "invalid") {
       const error = json(guestError("invalid_request", "state 只能是 pending / approved / rejected / failed / all", 400));
@@ -565,6 +621,8 @@ export function registerGuestRoutes(app: Hono): void {
 
   // —— Agent 对外开关（契约 §1/§7：allowed 必须引用已开放 Agent）——
   app.put("/api/agents/:id/external", async (c) => {
+    const owner = requireOwner(c);
+    if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
     const id = c.req.param("id");
     const agent = await readAgent(id);
     if (agent === undefined) {
@@ -583,6 +641,12 @@ export function registerGuestRoutes(app: Hono): void {
     broadcast({ type: "agents_changed" });
     return c.json(updated);
   });
+}
+
+/** 某个主体自己的会话（按 `owner_principal`，D2 起读侧以它为准）。 */
+function mySessionLinks(ownerPrincipal: string | undefined): GuestSessionLink[] {
+  if (ownerPrincipal === undefined) return [];
+  return listGuestSessionLinks().filter((link) => (link.ownerPrincipal ?? `user:${link.userId}`) === ownerPrincipal);
 }
 
 /** 访客自己的列表：按索引顺序（最后活跃倒序）出行；还没落盘的会话跳过（不造空行）。 */
@@ -664,8 +728,22 @@ function withGuestContext(reply: GuestReply) {
   };
 }
 
+/**
+ * 主人段守卫（D2）：只有"主人"能调管理接口。
+ *
+ * 为什么在 D2 补：身份闸门放行 `guest` 之后，管理接口若不判角色，访客就能自己建邀请码/看全部用户。
+ * 任务书只点名四个**列表**接口，但"能看的列表"与"能改的管理"必须同一档，否则等于留后门。
+ */
+function requireOwner(c: Context): { ok: true; principal: Principal } | { ok: false; error: GuestError } {
+  const principal = resolvePrincipal(c);
+  if (isOwnerPrincipal(principal)) return { ok: true, principal };
+  return { ok: false, error: guestError("forbidden", "只有主人可以访问这个接口", 403) };
+}
+
 /** disable/enable 共用的外壳（两条路由只差一个状态值）。 */
 function setStatusRoute(c: Context, status: "active" | "disabled") {
+  const owner = requireOwner(c);
+  if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
   const result = setUserStatus(c.req.param("id") ?? "", status);
   if (isGuestError(result)) { const error = json(result); return c.json(error.body, error.status); }
   recordAudit({ action: status === "disabled" ? "user_disabled" : "user_enabled", userId: result.id, inviteId: result.inviteId });

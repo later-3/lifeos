@@ -34,7 +34,7 @@
 // `:37-40` `Fingerprint { size, mtimeMs }`、`:147-165` 指纹命中不读 / 只对"变大"的文件续读、
 // `:396-447` 续读用 inode + 头部样本校验、`:1-14` 头注记录了指纹的已知盲区（同尺寸原地改写）。
 // 我们借"指纹增量 + 续读"，不借它的落盘索引与哈希校验（会话是 append-only，进程内缓存足够）。
-import { open, readdir, stat } from "node:fs/promises";
+import { open, readFile, readdir, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseImageRefs } from "./image-note.ts";
 
@@ -248,4 +248,21 @@ export function clearReferenceCache(): void {
   inFlight = undefined;
   scanCount = 0;
   lastScan = undefined;
+}
+
+/**
+ * 指定会话文件里出现过的图片引用（绝对路径集合）——**按会话**取，给访客的附件鉴权用。
+ *
+ * 与 `referencedImagePaths()` 的区别：那个是"全库引用集"，用来放行**越界但被会话提到过**的图；
+ * 这里是"**这几条会话**提到过的图"，用来回答"这个访客能不能看这张图"（D2/r2-M6）。
+ * 不做增量索引：访客的会话数量少、请求也少，每次现读几个文件足够，且不会污染全局索引。
+ */
+export async function referencedImagePathsOfFiles(files: readonly string[]): Promise<ReadonlySet<string>> {
+  const out = new Set<string>();
+  for (const file of files) {
+    const buffer = await readFile(file).catch(() => undefined);
+    if (buffer === undefined) continue;
+    for (const ref of refsOfChunk(buffer).refs) out.add(ref);
+  }
+  return out;
 }

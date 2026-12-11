@@ -77,7 +77,7 @@ export function recordAudit(input: AuditInput): void {
   }
 }
 
-export type AuditFilter = { userId?: string; inviteId?: string; action?: string; limit?: number };
+export type AuditFilter = { userId?: string; inviteId?: string; action?: string; limit?: number; offset?: number };
 
 /** 读审计（主人段）。`limit` 默认 200、上限 1000（避免一次拉爆整库）。 */
 export function listAudit(filter: AuditFilter = {}): AuditEntry[] {
@@ -87,8 +87,9 @@ export function listAudit(filter: AuditFilter = {}): AuditEntry[] {
   if (filter.inviteId !== undefined) { where.push("invite_id = ?"); args.push(filter.inviteId); }
   if (filter.action !== undefined) { where.push("action = ?"); args.push(filter.action); }
   const limit = Math.min(Math.max(1, filter.limit ?? 200), 1000);
-  const sql = `SELECT * FROM guest_audit${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC LIMIT ?`;
-  const rows = openGuestDb().prepare(sql).all(...args, limit);
+  const offset = Math.max(0, filter.offset ?? 0);
+  const sql = `SELECT * FROM guest_audit${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC LIMIT ? OFFSET ?`;
+  const rows = openGuestDb().prepare(sql).all(...args, limit, offset);
   return rows.flatMap((row) => {
     const id = text(row, "id");
     const action = text(row, "action");
@@ -109,4 +110,16 @@ export function listAudit(filter: AuditFilter = {}): AuditEntry[] {
       ...(sessionId !== undefined ? { sessionId } : {}),
     }];
   });
+}
+
+/** 同一组过滤条件命中的总数（前端分页要 `total`）。 */
+export function countAudit(filter: Omit<AuditFilter, "limit" | "offset"> = {}): number {
+  const where: string[] = [];
+  const args: string[] = [];
+  if (filter.userId !== undefined) { where.push("user_id = ?"); args.push(filter.userId); }
+  if (filter.inviteId !== undefined) { where.push("invite_id = ?"); args.push(filter.inviteId); }
+  if (filter.action !== undefined) { where.push("action = ?"); args.push(filter.action); }
+  const sql = `SELECT COUNT(*) AS n FROM guest_audit${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""}`;
+  const row = openGuestDb().prepare(sql).get(...args);
+  return Number((row as { n?: unknown } | undefined)?.n ?? 0);
 }

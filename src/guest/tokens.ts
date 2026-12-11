@@ -73,7 +73,15 @@ export function verifyToken(token: string, now: Date = new Date()): TokenSession
   if (row === undefined || userId === undefined) return guestError("invalid_credentials", "登录已失效，请重新登录", 401);
   const revokedAt = text(row, "revoked_at");
   const expiresAt = text(row, "expires_at");
-  if (revokedAt !== undefined) return guestError("invalid_credentials", "登录已失效，请重新登录", 401);
+  if (revokedAt !== undefined) {
+    /*
+     * 被吊销的 token 有两种原因：主人**禁用**了用户（D3：禁用时在同一事务里吊销全部 token），
+     * 或者正常登出。前者要给出可行动的文案（"账号已被禁用"），否则用户只会看到"登录过期"而去反复重登。
+     */
+    const revokedUser = readUser(userId);
+    if (revokedUser?.status === "disabled") return guestError("user_disabled", "账号已被禁用，请联系主人", 403);
+    return guestError("invalid_credentials", "登录已失效，请重新登录", 401);
+  }
   if (expiresAt === undefined || Date.parse(expiresAt) <= now.getTime()) {
     return guestError("invalid_credentials", "登录已过期，请重新登录", 401);
   }

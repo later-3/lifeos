@@ -11,7 +11,7 @@ import { bootId, drainingForMs, expireDrainIfStale, expireFreezeIfStale, FREEZE_
 import { sessionRowsWithChildren, sessionsByTask } from "./session-rows.ts";
 
 import { sessionViewsOf } from "./session-views.ts";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { computeReviewDiff, locateSources, readReviewBlob, readReviewRaw, type ReviewError } from "./review.ts";
 import { clearComments, readComments, removeComment, removeReply, addReply, upsertReply, setCommentAwaiting, setCommentState, toCommentInput, upsertComment } from "./review-comments.ts";
 import { clearViewed, readViewed, setFileViewed, setFilesViewed } from "./review-viewed.ts";
@@ -26,7 +26,7 @@ import {
 } from "./agent-host.ts";
 import { browse, listTree, readContent, readRoots, registerRoot } from "./fs.ts";
 import { cacheControlForAttachmentPath, ifNoneMatchMatches, loadAttachmentForServe, needsReferencedSet, thumbnailForRequest } from "./attachment-serve.ts";
-import { referencedImagePaths } from "./attachment-references.ts";
+import { referencedImagePaths, referencedImagePathsOfFiles } from "./attachment-references.ts";
 import { railTicksOf } from "./rail-ticks.ts";
 import { pageSlice } from "./session-page.ts";
 import { bindProject, cwdOfProject, listAgentProjects, projectOverview, readProjectManifest, readProjectManifests, resolveProjectTarget, unbindProject, type ProjectTarget } from "./projects.ts";
@@ -153,6 +153,15 @@ import { markNoticesRead, readNotices, unreadCountOf } from "./notices.ts";
 import { isSafeSegment } from "./safe-segment.ts";
 import { parseOriginInput } from "./turn-origin.ts";
 import { registerGuestRoutes } from "./guest/routes.ts";
+import { identityGate, readIdentityUser, resolvePrincipal } from "./identity.ts";
+import { apiAccessOf, routeAllows } from "./authorize/routes.ts";
+import { readUser as readGuestUser } from "./guest/users.ts";
+import { canSee, capabilitiesOf, isOwnerPrincipal } from "./authorize/index.ts";
+import { fsScopeFor } from "./authorize/fs.ts";
+import { withinRoots } from "./attachment-serve.ts";
+import { realpath } from "node:fs/promises";
+import { listGuestSessionLinks, readGuestSessionLink } from "./guest/sessions.ts";
+import { findSessionFile } from "./agent-host.ts";
 
 
 /** 某 project 的会话目录：结构即事实（`agents/<id>/projects/<pid>/sessions/`，协议 §12.1）。 */
@@ -219,6 +228,30 @@ app.use(async (c, next) => {
   void log.info("http", undefined, "request", { details: { method: c.req.method, path, status, millis: Date.now() - startedAt, requestId } });
 });
 
+  /*
+   * 身份闸门（D1）：`/api/*` 除白名单外，未认证的请求一律 401 `identity_required`。
+   *
+   * **必须注册在所有 /api 路由之前**：Hono 按注册顺序匹配，晚于路由注册的 `use` 对已响应的请求不会再跑
+   * （第一版放在路由表末尾，实测 `/api/agents` 仍是 200 —— 闸门等于没装）。
+   */
+  app.use("/api/*", identityGate());
+
+  /*
+   * 授权闸（reviewer C2）：**默认拒绝**。
+   *
+   * 只有三类放行：`public`（身份白名单）、`guest-scoped`（`/api/guest/*` 内部自判）、
+   * `principal`（处理器按 principal 过滤数据的那几个）。其余 `/api/*` 一律 owner-only ——
+   * 新加路由默认就是"主人才能用"，想放宽必须显式写进 `src/authorize/routes.ts`。
+   */
+  app.use("/api/*", async (c, next) => {
+    const principal = resolvePrincipal(c);
+    if (routeAllows(principal, c.req.method, new URL(c.req.url).pathname)) return await next();
+    // 403 而不是 404：路由**存在**，只是这个身份不该用（与"不泄露存在性"的 404 场景不同：
+    // 这里不泄露的是数据，不是路由表）。
+    const error = problem("forbidden", "这个接口只允许主人使用", 403);
+    return c.json(error.body, error.status);
+  });
+
   // 创建助手（模型侧走 lifeos_agent_create 工具，界面暂无入口——用户 2026-10-19 定）
   app.post("/api/agents", async (c) => {
     const body = await c.req.json().catch(() => undefined) as { name?: unknown; description?: unknown } | undefined;
@@ -241,8 +274,17 @@ app.use(async (c, next) => {
   });
 
   app.get("/api/agents", async (c) => {
-    // 列举口径只有一处（`listAgents`）：归档的不出现。工作台的 /api/tasks、/api/projects 调的是同一个。
-    return c.json({ items: await listAgents() });
+    /*
+     * 带 principal 的查询（D2）：**在数据层按身份取**，不在 handler 里逐条 if。
+     * - 主人（本机 local-owner / 登录主人）：全量（口径仍只有 `listAgents` 一处）；
+     * - 其他人：只返回 `canSee(agent, read)` 放行的（= grants 覆盖的）。
+     */
+    const principal = resolvePrincipal(c);
+    const all = await listAgents();
+    const visible = isOwnerPrincipal(principal)
+      ? all
+      : all.filter((agent) => canSee(principal, "read", { type: "agent", agentId: agent.id }).allowed);
+    return c.json({ items: visible });
   });
 
   app.get("/api/agents/:id", async (c) => {
@@ -262,6 +304,50 @@ app.use(async (c, next) => {
 
   /** 全局项目列表（契约 §2）：合并键 = 全局 pid；没有 `project.json` 的不出现；不返回任务计数。 */
   app.get("/api/projects", async (c) => c.json({ items: await globalProjects() }));
+
+  /**
+   * 当前身份（前端 P2a 已按它渲染顶部菜单与写按钮）。
+   *
+   * 形状固定（前端已按此实现，**不要改名**）：
+   * `{ kind: "anonymous-local"|"user"|"guest", user: {id,username,kind}|null, capabilities: {canAdmin,canWrite} }`。
+   *
+   * 为什么需要它：capabilities 由后端算（grants 在库里），前端不该自己推。
+   * 纯匿名（远程、无有效 cookie）→ 401，与身份闸一致；这条路由在白名单外，闸门已经先挡一刀，
+   * 这里的 401 是给"闸门将来放宽白名单"时的兜底。
+   */
+  app.get("/api/me", async (c) => {
+    const principal = resolvePrincipal(c);
+    if (principal.kind === "anonymous") {
+      const error = problem("identity_required", "需要登录后才能访问", 401);
+      return c.json(error.body, error.status);
+    }
+    const capabilities = capabilitiesOf(principal);
+    if (principal.kind === "anonymous-local") {
+      return c.json({ kind: "anonymous-local", user: null, capabilities });
+    }
+    if (principal.kind === "guest") {
+      const guest = readGuestUser(principal.userId);
+      return c.json({
+        kind: "guest",
+        user: {
+          id: principal.userId,
+          username: guest?.username ?? principal.username ?? principal.userId,
+          kind: "external",
+        },
+        capabilities,
+      });
+    }
+    const identity = readIdentityUser(principal.userId);
+    return c.json({
+      kind: "user",
+      user: {
+        id: principal.userId,
+        username: identity?.username ?? principal.username,
+        kind: identity?.kind ?? (principal.isOwner ? "owner" : "external"),
+      },
+      capabilities,
+    });
+  });
 
   /**
    * 本机局域网地址（只读）：设置页「复制链接」要用它拼**别人能打开**的地址。
@@ -1230,6 +1316,34 @@ app.use(async (c, next) => {
         const error = problem("too_many_watching", `同时查看的会话最多 ${MAX_WATCHING} 条`, 400); return c.json(error.body, error.status);
       }
     }
+    /*
+     * 归属校验（reviewer M5）：focus / watching 会订阅该会话的**细节事件**（delta/thinking/tool_*），
+     * 不校验的话，访客可以把自己订阅到主人的任意会话上。
+     *
+     * 判据复用 `canSee(session, read)`（唯一入口）：主人放行；访客只看得到自己的会话。
+     * 不符 → 403 `forbidden`（不是 404：这里没有"路径不存在"的问题，是"这个会话不归你"）。
+     */
+    const principal = resolvePrincipal(c);
+    const denied = (agentId: string, sessionId: string): boolean => {
+      const link = readGuestSessionLink(sessionId);
+      const verdict = canSee(principal, "read", {
+        type: "session",
+        sessionId,
+        agentId,
+        ...(link?.ownerPrincipal !== undefined ? { ownerPrincipal: link.ownerPrincipal } : {}),
+      });
+      return !verdict.allowed;
+    };
+    if (hasTarget && denied(body.agentId as string, body.sessionId as string)) {
+      const error = problem("forbidden", "这个会话不归你：不能订阅它的过程事件", 403);
+      return c.json(error.body, error.status);
+    }
+    for (const target of watching) {
+      if (denied(target.agentId, target.sessionId)) {
+        const error = problem("forbidden", `不能订阅会话 ${target.sessionId} 的过程事件`, 403);
+        return c.json(error.body, error.status);
+      }
+    }
     const focus = hasTarget
       ? {
         agentId: body.agentId as string, sessionId: body.sessionId as string, visible: body.visible,
@@ -2053,6 +2167,37 @@ app.use(async (c, next) => {
   app.get("/api/attachment", async (c) => {
     const raw = c.req.query("path");
     /*
+     * 访客的附件鉴权（r2-M6）：**不能凭路径任意取** —— 只放行"他自己的会话里引用过的图"。
+     *
+     * 判据：该 principal 拥有的会话（`guest_sessions.owner_principal`）的会话文件里出现过的绝对路径集合。
+     * 没有拥有的会话 / 图不在集合里 → 403 forbidden（不泄露"这张图存在不存在"）。
+     * 主人走原来的根白名单 + 全库引用集（行为不变）。
+     */
+    const attachmentPrincipal = resolvePrincipal(c);
+    if (!isOwnerPrincipal(attachmentPrincipal)) {
+      /*
+       * 非主人的附件判据（r3-M1 / r3-Minor-2），**三条同时满足**才放行：
+       * ① `ownedRefs`：这张图出现在**自己拥有的会话**里（不是"随便写一行就算"）；
+       * ② `withinRoots`：它落在 `fsScopeFor(principal)` 的根内 —— 与文件树同一套 scope 求交。
+       *    没有这一条，访客在对话里打一行 `screenshot /Users/…/x.png` 就是**自选白名单**
+       *    （`parseImageRefs` 不校验扩展名与根）；
+       * ③ 先 `realpath` 再判：符号链接不能把路径指向根外（今天不可利用，给了写工具之后就是逃逸口）。
+       * 任何一步失败都回 403（不泄露"这张图存在不存在"）。
+       */
+      const wanted = raw === undefined ? undefined : resolve(raw);
+      const realWanted = wanted === undefined ? undefined : await realpath(wanted).catch(() => undefined);
+      const ownedRefs = realWanted === undefined ? new Set<string>() : await ownedAttachmentRefs(attachmentPrincipal);
+      const scope = await fsScopeFor(attachmentPrincipal);
+      // 根也要 realpath：macOS 上 `/var/...` 是 `/private/var/...` 的软链，只 realpath 一侧会永远判"不在根内"。
+      const realRoots = await Promise.all(scope.roots.map(async (root) => (await realpath(root).catch(() => root))));
+      const inRoots = realWanted !== undefined && withinRoots(realWanted, realRoots);
+      const referenced = wanted !== undefined && (ownedRefs.has(wanted) || (realWanted !== undefined && ownedRefs.has(realWanted)));
+      if (!referenced || !inRoots) {
+        const error = problem("forbidden", "这张图不在你能看的会话里", 403);
+        return c.json(error.body, error.status);
+      }
+    }
+    /*
      * 放行判据 = "在已注册根内" **或** "被某个会话的引用行提到过"（P3 修正）。
      *
      * 只按根判会误杀工具 `read` 读过的图（实测：73 张里 0 张在根内 → 全 403 → 界面碎图）。
@@ -2100,9 +2245,38 @@ app.use(async (c, next) => {
     return c.body(new Uint8Array(bytes), 200, { ...headers, "Content-Type": mimeType });
   });
 
-  app.get("/api/fs/roots", async (c) => c.json({ roots: await readRoots() }));
+  /*
+   * 文件浏览的授权（D2 后的安全洞，2026-12-10 修）：
+   * 五条路由全部走**同一个** `fsScopeOf(principal)` —— 主人拿全部根，其他人只拿 grants 覆盖的项目目录。
+   * 硬拒绝在 `src/fs.ts` 的 `guardPath()`：非主人碰 LIFEOS_HOME（config/state/agents/sessions）一律 403，
+   * 不因为"它在某个根里面"就放行。
+   */
+  /** 非主人能看的附件：他自己会话文件里引用过的图片（绝对路径）。 */
+  async function ownedAttachmentRefs(principal: ReturnType<typeof resolvePrincipal>): Promise<ReadonlySet<string>> {
+    if (principal.kind !== "guest" && principal.kind !== "user") return new Set();
+    const owner = `user:${principal.userId}`;
+    const files: string[] = [];
+    for (const link of listGuestSessionLinks()) {
+      if ((link.ownerPrincipal ?? `user:${link.userId}`) !== owner) continue;
+      const found = await findSessionFile(link.agentId, link.sessionId);
+      if (found !== undefined) files.push(found.path);
+    }
+    return files.length === 0 ? new Set() : referencedImagePathsOfFiles(files);
+  }
+
+  const fsScope = async (c: Context) => {
+    const principal = resolvePrincipal(c);
+    const scope = await fsScopeFor(principal);
+    return scope.owner ? { owner: true, roots: await readRoots() } : scope;
+  };
+
+  app.get("/api/fs/roots", async (c) => c.json({ roots: (await fsScope(c)).roots }));
 
   app.post("/api/fs/roots", async (c) => {
+    const principal = resolvePrincipal(c);
+    if (!isOwnerPrincipal(principal)) {
+      const error = problem("forbidden", "只有主人可以添加文件根", 403); return c.json(error.body, error.status);
+    }
     const body = await c.req.json().catch(() => undefined) as { path?: unknown } | undefined;
     if (body === undefined || typeof body.path !== "string" || body.path.trim() === "") {
       const error = problem("invalid_request", "需要 path 字段（非空字符串）", 400); return c.json(error.body, error.status);
@@ -2113,7 +2287,7 @@ app.use(async (c, next) => {
   });
 
   app.get("/api/fs/browse", async (c) => {
-    const result = await browse(c.req.query("path"));
+    const result = await browse(c.req.query("path"), await fsScope(c));
     if ("code" in result) return fsError(c, result);
     return c.json(result);
   });
@@ -2123,7 +2297,7 @@ app.use(async (c, next) => {
     if (path === undefined || path === "") {
       const error = problem("invalid_request", "需要 path 查询参数", 400); return c.json(error.body, error.status);
     }
-    const result = await listTree(path);
+    const result = await listTree(path, await fsScope(c));
     if ("code" in result) return fsError(c, result);
     return c.json(result);
   });
@@ -2133,7 +2307,7 @@ app.use(async (c, next) => {
     if (path === undefined || path === "") {
       const error = problem("invalid_request", "需要 path 查询参数", 400); return c.json(error.body, error.status);
     }
-    const result = await readContent(path);
+    const result = await readContent(path, await fsScope(c));
     if ("code" in result) return fsError(c, result);
     return c.json(result);
   });
