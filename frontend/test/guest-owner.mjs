@@ -220,6 +220,69 @@ async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
   await context.close();
 }
 
+/* 6 审计（P3）：中文动作名 / 按邀请码过滤 / 空态 */
+async function openGuestSection(page, calls, auditRows) {
+  const json = (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  await page.route((url) => new URL(url).pathname.startsWith("/api/"), async (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname;
+    const method = route.request().method();
+    if (path === "/api/guest/invite/__probe__") return json(route, { valid: true, reason: null });
+    if (path === "/api/agents") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" }] });
+    if (path === "/api/profile") return json(route, { id: "xu", name: "xu" });
+    if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [{ id: "workspace", name: "workspace", isDefault: true }] });
+    if (/\/groups$/.test(path)) return json(route, { items: [] });
+    if (/\/sessions$/.test(path) && !path.startsWith("/api/guest")) return json(route, { items: [] });
+    if (path === "/api/guest/invites") return json(route, { items: [{ id: "inv_x", code: "K7QM9XPW4TRZ", note: "邀请码甲", allowed: [{ agentId: "lifeosagent", projectId: "workspace" }], readOnly: true, autoReply: true, requireApproval: false, expiresAt: NOW, uses: 1, createdAt: NOW }] });
+    if (path === "/api/guest/users") return json(route, { items: [{ id: "gu-1", inviteId: "inv_x", username: "小明", email: "ming@example.com", status: "active", createdAt: NOW }] });
+    if (path === "/api/guest/audit") {
+      calls.push(`AUDIT ${url.search}`);
+      return json(route, { items: auditRows, total: auditRows.length });
+    }
+    if (path === "/api/guest/sessions") return json(route, { items: [] });
+    if (path === "/api/guest/replies") return json(route, { items: [] });
+    void method;
+    return json(route, {});
+  });
+  await page.goto(APP_URL, { waitUntil: "networkidle" });
+  await page.waitForTimeout(500);
+  await page.locator('nav[aria-label="左侧图标轨"] button[aria-label="设置"]').click();
+  await page.waitForTimeout(300);
+  await page.evaluate(() => {
+    [...document.querySelectorAll('nav[aria-label="设置分区"] button')].find((b) => (b.innerText ?? "").includes("访客"))?.click();
+  });
+  await page.waitForSelector('[data-testid="guest-audit-card"]', { timeout: 8000 }).catch(() => {});
+  await page.waitForTimeout(500);
+}
+
+{
+  const context = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
+  const page = await context.newPage();
+  const calls = [];
+  await openGuestSection(page, calls, [
+    { id: "a1", action: "reply_approved", createdAt: new Date(NOW - 5 * 60 * 1000).toISOString(), userId: "gu-1", inviteId: "inv_x", sessionId: "gs_a1" },
+    { id: "a2", action: "user_disabled", createdAt: new Date(NOW - 10 * 60 * 1000).toISOString(), userId: "gu-1", inviteId: "inv_x" },
+  ]);
+  const text = await page.locator('[data-testid="guest-audit-card"]').innerText();
+  check("T17 审计列表渲染中文动作名（已批准 / 禁用用户）", /已批准/.test(text) && /禁用用户/.test(text), text.replace(/\n/g, " | ").slice(0, 120));
+  check("T18 审计行带用户/邀请码/时间", /小明/.test(text) && /邀请码甲/.test(text), text.replace(/\n/g, " | ").slice(0, 120));
+
+  await page.locator('[data-testid="guest-audit-invite-filter"]').selectOption("inv_x");
+  await page.waitForTimeout(600);
+  const filtered = calls.filter((entry) => entry.startsWith("AUDIT ")).pop() ?? "";
+  check("T19 按邀请码过滤 → 请求带 invite=inv_x", filtered.includes("invite=inv_x"), filtered);
+  await context.close();
+}
+
+{
+  const context = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
+  const page = await context.newPage();
+  await openGuestSection(page, [], []);
+  const text = await page.locator('[data-testid="guest-audit-card"]').innerText();
+  check("T20 审计空态", /还没有审计记录/.test(text), text.replace(/\n/g, " | ").slice(0, 80));
+  await context.close();
+}
+
 await browser.close();
 const failed = results.filter((entry) => !entry.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);

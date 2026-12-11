@@ -23,9 +23,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { copyText } from "../api/clipboard";
 import {
-  guestApi, guestErrorText, guestModeNow, groupCode, inviteLink, isLoopbackOrigin,
+  AUDIT_ACTION_LABELS, guestApi, guestErrorText, guestModeNow, groupCode, inviteLink, isLoopbackOrigin,
   loadScopeAgents, loadScopeProjects, loadScopeTasks,
-  type CreateInviteInput, type GuestInvite, type GuestScope, type GuestUser,
+  type CreateInviteInput, type GuestAuditRow, type GuestInvite, type GuestScope, type GuestUser,
   type LoginCode, type ScopeOptionProject, type ScopeOptionTask,
 } from "../api/guest";
 import { guestMockAgents, guestMockExternal, guestMockScopeProjects, guestMockScopeTasks } from "../api/guest-mock";
@@ -369,6 +369,13 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
   const [rowBusy, setRowBusy] = useState<string>();
   const [confirmRevoke, setConfirmRevoke] = useState<string>();
   const [loginCode, setLoginCode] = useState<{ user: GuestUser; code: LoginCode }>();
+  /* ── 审计（P3）：分页 + 按邀请码过滤 ── */
+  const AUDIT_PAGE_SIZE = 20;
+  const [auditRows, setAuditRows] = useState<GuestAuditRow[]>();
+  const [auditTotal, setAuditTotal] = useState<number>();
+  const [auditError, setAuditError] = useState<string>();
+  const [auditPage, setAuditPage] = useState(0);
+  const [auditInvite, setAuditInvite] = useState("");
   const [mode, setMode] = useState(guestModeNow());
   const alive = useRef(true);
   useEffect(() => {
@@ -396,6 +403,23 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
   }, []);
 
   useEffect(() => { void load(); }, [load]);
+
+  const loadAudit = useCallback(async (inviteId: string, page: number) => {
+    setAuditError(undefined);
+    try {
+      const result = await guestApi.audit({
+        ...(inviteId !== "" ? { inviteId } : {}),
+        limit: AUDIT_PAGE_SIZE, offset: page * AUDIT_PAGE_SIZE,
+      });
+      setAuditRows(result.items);
+      setAuditTotal(result.total);
+    } catch (cause) {
+      setAuditRows([]);
+      setAuditTotal(undefined);
+      setAuditError(guestErrorText(cause));
+    }
+  }, []);
+  useEffect(() => { void loadAudit(auditInvite, auditPage); }, [auditInvite, auditPage, loadAudit]);
 
   /* 对外开关：先用 props 里的 cached agents，再读一次真实 `/api/agents`（可能带 `external`）。 */
   useEffect(() => {
@@ -559,7 +583,7 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
         <div className="min-w-0">
           <h2 className="text-title font-semibold text-ink-900" style={{ letterSpacing: "var(--tracking-title)" }}>对外 · 访客</h2>
           <p className="mt-1 text-meta text-ink-500">
-            建一个邀请码，把链接发给对方；他打开 /g/&lt;码&gt; 注册后，就能在你开放的 Agent 上只读对话（不能改你的文件）。
+            建一个邀请码，把链接发给对方；他打开 /g/&lt;码&gt; 注册后，就能在你授权的 Agent/项目里对话（能不能改文件由权限决定）。
           </p>
         </div>
         {/*
@@ -737,6 +761,66 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
                   </div>
                 );
               })}
+            </div>
+          </section>
+
+          {/* 审计（P3）：谁、在哪个码/会话上做了什么。只列 ID 映射出的名字，不显示正文。 */}
+          <section className="rounded-panel bg-surface" style={{ boxShadow: "var(--surface-card)" }} data-testid="guest-audit-card">
+            <header className="flex flex-wrap items-center gap-2 border-b border-line px-4 py-2.5">
+              <div className="min-w-0 flex-1">
+                <h3 className="text-body font-semibold text-ink-900">审计</h3>
+                <p className="mt-0.5 text-micro text-ink-500">谁在哪个码/会话上做了什么；只记动作与时间，不记正文。</p>
+              </div>
+              <label className="flex shrink-0 items-center gap-1.5 text-micro text-ink-500">
+                邀请码
+                <select className={`${controlClass} h-11 w-40 sm:h-9`} data-testid="guest-audit-invite-filter"
+                  value={auditInvite} onChange={(event) => { setAuditPage(0); setAuditInvite(event.currentTarget.value); }}>
+                  <option value="">全部</option>
+                  {(invites ?? []).map((invite) => (
+                    <option key={invite.id} value={invite.id}>{invite.note ?? groupCode(invite.code)}</option>
+                  ))}
+                </select>
+              </label>
+            </header>
+            <div className="flex flex-col gap-1 p-3">
+              {auditError !== undefined && (
+                <div data-testid="guest-audit-error" role="alert"
+                  className="flex items-start gap-2 rounded-panel bg-danger-soft px-2 py-1.5 text-micro text-danger">
+                  <AppIcon name="info" size={12} className="mt-0.5 shrink-0" aria-hidden="true" />
+                  <span className="min-w-0 flex-1">{auditError}</span>
+                  <Button size="sm" onClick={() => { void loadAudit(auditInvite, auditPage); }}>重试</Button>
+                </div>
+              )}
+              {auditRows === undefined && <Skeleton rows={3} />}
+              {auditRows !== undefined && auditRows.length === 0 && auditError === undefined && (
+                <EmptyState icon={<AppIcon name="history" size={22} />} title="还没有审计记录"
+                  hint="创建邀请码、访客注册/登录、批准/拒绝等动作会出现在这里。" />
+              )}
+              {(auditRows ?? []).map((row) => {
+                const user = (users ?? []).find((entry) => entry.id === row.userId);
+                const invite = (invites ?? []).find((entry) => entry.id === row.inviteId);
+                return (
+                  <div key={row.id} data-testid="guest-audit-row"
+                    className="flex min-h-11 flex-wrap items-center gap-x-2 gap-y-0.5 rounded-control px-2 py-1 text-meta ring-1 ring-line">
+                    <span className="shrink-0 font-medium text-ink-900">{AUDIT_ACTION_LABELS[row.action] ?? row.action}</span>
+                    <span className="min-w-0 truncate text-ink-700">{user?.username ?? (row.userId === undefined ? "—" : row.userId)}</span>
+                    <span className="min-w-0 truncate text-micro text-ink-500">{invite?.note ?? (row.inviteId === undefined ? "—" : groupCode(invite?.code ?? row.inviteId))}</span>
+                    <span className="min-w-0 truncate text-micro text-ink-500">{row.sessionId === undefined ? "—" : row.sessionId.slice(0, 8)}</span>
+                    <span className="ml-auto shrink-0 text-micro text-ink-500">{relativeTime(row.createdAt)}</span>
+                  </div>
+                );
+              })}
+              <div className="mt-1 flex items-center justify-end gap-2 text-micro text-ink-500">
+                <span data-testid="guest-audit-total">
+                  {auditTotal !== undefined ? `共 ${auditTotal} 条` : `本页 ${(auditRows ?? []).length} 条`}
+                </span>
+                <Button size="sm" disabled={auditPage === 0} onClick={() => setAuditPage((page) => Math.max(0, page - 1))}>上一页</Button>
+                <Button size="sm" data-testid="guest-audit-next"
+                  disabled={auditTotal !== undefined
+                    ? (auditPage + 1) * AUDIT_PAGE_SIZE >= auditTotal
+                    : (auditRows ?? []).length < AUDIT_PAGE_SIZE}
+                  onClick={() => setAuditPage((page) => page + 1)}>下一页</Button>
+              </div>
             </div>
           </section>
         </div>
