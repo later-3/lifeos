@@ -148,13 +148,13 @@ function seed(): MockState {
     invites: [
       {
         id: inviteId, code: "K7QM9XPW4TRZ", note: "小明（前端组）", allowed,
-        readOnly: true, autoReply: false, requireApproval: false,
+        readOnly: true, autoReply: false, requireApproval: false, role: "viewer",
         expiresAt: days(INVITE_DAYS), maxUses: 10, uses: 3, createdAt: iso(now() - 2 * 24 * 60 * 60 * 1000),
         userCount: 3, sessionCount: 0,
       },
       {
         id: revokedId, code: "BRXW2NQK8MVT", note: "已停用的合作方", allowed,
-        readOnly: true, autoReply: false, requireApproval: true,
+        readOnly: true, autoReply: false, requireApproval: true, role: "viewer",
         expiresAt: days(7), uses: 0, createdAt: iso(now() - 12 * 24 * 60 * 60 * 1000),
         revokedAt: iso(now() - 2 * 24 * 60 * 60 * 1000), rotatedAt: iso(now() - 5 * 24 * 60 * 60 * 1000),
         userCount: 0, sessionCount: 0,
@@ -527,7 +527,7 @@ function route(state: MockState, path: string, method: string, body?: unknown): 
       if (rest.length === 1 && method === "POST") {
         const input = (body ?? {}) as {
           note?: unknown; allowed?: unknown; expiresAt?: unknown; maxUses?: unknown;
-          autoReply?: unknown; requireApproval?: unknown;
+          autoReply?: unknown; requireApproval?: unknown; role?: unknown;
         };
         const allowed = Array.isArray(input.allowed)
           ? input.allowed.filter((entry): entry is GuestScope => {
@@ -536,9 +536,11 @@ function route(state: MockState, path: string, method: string, body?: unknown): 
           })
           : [];
         if (allowed.length === 0) return fail(400, "invalid_request");
+        const role = input.role === "runner" || input.role === "editor" ? input.role : "viewer";
         const invite: GuestInvite = {
           id: `inv_${state.seq++}`,
           code: randomCode(),
+          role,
           ...(typeof input.note === "string" && input.note.trim() !== "" ? { note: input.note.trim() } : {}),
           allowed,
           readOnly: true,
@@ -561,8 +563,9 @@ function route(state: MockState, path: string, method: string, body?: unknown): 
       if (rest.length === 2 && method === "PATCH") {
         const input = (body ?? {}) as {
           note?: unknown; allowed?: unknown; expiresAt?: unknown; maxUses?: unknown;
-          autoReply?: unknown; requireApproval?: unknown;
+          autoReply?: unknown; requireApproval?: unknown; role?: unknown;
         };
+        if (input.role === "viewer" || input.role === "runner" || input.role === "editor") invite.role = input.role;
         if (typeof input.note === "string") invite.note = input.note.trim() === "" ? undefined : input.note.trim();
         if (Array.isArray(input.allowed)) {
           invite.allowed = input.allowed.filter((entry): entry is GuestScope => {

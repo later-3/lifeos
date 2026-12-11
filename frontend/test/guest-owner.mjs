@@ -262,10 +262,16 @@ async function openGuestSection(page, calls, auditRows) {
   await openGuestSection(page, calls, [
     { id: "a1", action: "reply_approved", createdAt: new Date(NOW - 5 * 60 * 1000).toISOString(), userId: "gu-1", inviteId: "inv_x", sessionId: "gs_a1" },
     { id: "a2", action: "user_disabled", createdAt: new Date(NOW - 10 * 60 * 1000).toISOString(), userId: "gu-1", inviteId: "inv_x" },
+    // 与码/会话无关的动作：后端写的是 null（43120 上崩掉访客面板的就是这种行）
+    { id: "a3", action: "agent_external_changed", createdAt: new Date(NOW - 60 * 1000).toISOString(), userId: null, inviteId: null, sessionId: null },
   ]);
   const text = await page.locator('[data-testid="guest-audit-card"]').innerText();
   check("T17 审计列表渲染中文动作名（已批准 / 禁用用户）", /已批准/.test(text) && /禁用用户/.test(text), text.replace(/\n/g, " | ").slice(0, 120));
   check("T18 审计行带用户/邀请码/时间", /小明/.test(text) && /邀请码甲/.test(text), text.replace(/\n/g, " | ").slice(0, 120));
+  // inviteId/userId/sessionId 为 null 的行必须正常渲染成「—」，不许把 null 传进 groupCode（43120 的面板崩溃）。
+  check("T18a null 归属行正常渲染（显示 —，面板不崩）",
+    /调整 Agent 对外开放/.test(text) && /—/.test(text) && !/面板加载失败/.test(text),
+    text.replace(/\n/g, " | ").slice(0, 160));
 
   await page.locator('[data-testid="guest-audit-invite-filter"]').selectOption("inv_x");
   await page.waitForTimeout(600);
@@ -280,6 +286,89 @@ async function openGuestSection(page, calls, auditRows) {
   await openGuestSection(page, [], []);
   const text = await page.locator('[data-testid="guest-audit-card"]').innerText();
   check("T20 审计空态", /还没有审计记录/.test(text), text.replace(/\n/g, " | ").slice(0, 80));
+  await context.close();
+}
+
+/* 7 W7：对外开关刷新不回弹 + 创建邀请码带角色 */
+{
+  const context = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
+  const page = await context.newPage();
+  const json = (route, body, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+  let enabled = false;
+  let createdBody = undefined;
+  let invites = [];
+  const AGENT = { schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" };
+  await page.route((url) => new URL(url).pathname.startsWith("/api/"), async (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname;
+    const method = route.request().method();
+    if (path === "/api/guest/invite/__probe__") return json(route, { valid: true, reason: null });
+    if (path === "/api/agents" && method === "GET") return json(route, { items: [{ ...AGENT, external: { enabled } }] });
+    if (/^\/api\/agents\/[^/]+\/external$/.test(path) && method === "PUT") {
+      enabled = JSON.parse(route.request().postData() ?? "{}").enabled === true;
+      return json(route, { ...AGENT, external: { enabled } });
+    }
+    if (path === "/api/agents/lifeosagent") return json(route, { ...AGENT, external: { enabled } });
+    if (path === "/api/profile") return json(route, { id: "xu", name: "xu" });
+    if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [{ id: "workspace", name: "workspace", isDefault: true }] });
+    if (/\/groups$/.test(path)) return json(route, { items: [] });
+    if (path === "/api/guest/invites" && method === "GET") return json(route, { items: invites });
+    if (path === "/api/guest/invites" && method === "POST") {
+      createdBody = JSON.parse(route.request().postData() ?? "{}");
+      const created = { id: "inv_new", code: "NEWCODE23456", role: createdBody.role ?? "viewer", allowed: createdBody.allowed ?? [], readOnly: true, autoReply: true, requireApproval: false, expiresAt: NOW, uses: 0, createdAt: NOW };
+      invites = [created, ...invites];
+      return json(route, created, 201);
+    }
+    if (path === "/api/guest/users") return json(route, { items: [] });
+    if (path === "/api/guest/audit") {
+      // 开关被点过 → 后端会写一条 inviteId=null 的 agent_external_changed（43120 面板崩溃的那类行）。
+      const items = enabled ? [{ id: "a9", action: "agent_external_changed", createdAt: NOW, userId: null, inviteId: null, sessionId: null }] : [];
+      return json(route, { items, total: items.length });
+    }
+    if (path === "/api/guest/sessions") return json(route, { items: [] });
+    if (path === "/api/guest/replies") return json(route, { items: [] });
+    return json(route, {});
+  });
+  const openSection = async () => {
+    await page.waitForTimeout(400);
+    await page.locator('nav[aria-label="左侧图标轨"] button[aria-label="设置"]').click();
+    await page.waitForTimeout(300);
+    await page.evaluate(() => {
+      [...document.querySelectorAll('nav[aria-label="设置分区"] button')].find((b) => (b.innerText ?? "").includes("访客"))?.click();
+    });
+    await page.waitForSelector('[data-testid="guest-admin"]', { timeout: 8000 });
+    await page.waitForTimeout(400);
+  };
+  await page.goto(APP_URL, { waitUntil: "networkidle" });
+  await openSection();
+  await page.locator('[data-testid="guest-agent-switch-lifeosagent"]').click();
+  await page.waitForTimeout(700);
+  check("T36 开关初次点击后为开", (await page.locator('[data-testid="guest-agent-switch-lifeosagent"]').getAttribute("aria-checked")) === "true");
+
+  await page.reload({ waitUntil: "networkidle" });
+  await openSection();
+  check("T37 agents 刷新/整页刷新后开关仍是「已开放」（不回弹）",
+    (await page.locator('[data-testid="guest-agent-switch-lifeosagent"]').getAttribute("aria-checked")) === "true",
+    `enabled(server)=${enabled}`);
+  // Critical：先点开关再打开访客面板 → 审计里那条 null 归属的行不许把面板打崩。
+  const panelText = await page.locator('[data-testid="guest-admin"]').innerText().catch(() => "");
+  check("T37a 点过开关后打开访客面板不崩（无「面板加载失败」，审计显示 —）",
+    !/面板加载失败/.test(panelText) && /调整 Agent 对外开放/.test(panelText),
+    panelText.replace(/\n/g, " | ").slice(0, 160));
+
+  // 创建 runner 码：角色选「可运行」，请求体必须带 role
+  await page.locator('[data-testid="guest-create-invite"]').click();
+  await page.waitForSelector('[data-testid="guest-invite-form"]');
+  await page.locator('input[name="guest-note"]').fill("runner 码");
+  await page.getByRole("button", { name: "可运行", exact: true }).click();
+  await page.waitForTimeout(300);
+  await page.locator('[data-testid="guest-scope-project"]').first().selectOption("workspace");
+  await page.waitForTimeout(300);
+  await page.locator('[data-testid="guest-save-invite"]').click();
+  await page.waitForTimeout(800);
+  check("T38 创建 runner 码 → POST body 含 role:\"runner\"", createdBody?.role === "runner", JSON.stringify(createdBody).slice(0, 120));
+  const rowsText = await page.locator('[data-testid="guest-invites-card"]').innerText();
+  check("T39 列表显示角色（可运行）", /角色：可运行/.test(rowsText), rowsText.replace(/\n/g, " | ").slice(0, 120));
   await context.close();
 }
 

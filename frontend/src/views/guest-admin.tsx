@@ -23,16 +23,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { copyText } from "../api/clipboard";
 import {
-  AUDIT_ACTION_LABELS, guestApi, guestErrorText, guestModeNow, groupCode, inviteLink, isLoopbackOrigin,
+  AUDIT_ACTION_LABELS, INVITE_ROLE_INFO, guestApi, guestErrorText, guestModeNow, groupCode, inviteLink, isLoopbackOrigin,
   loadScopeAgents, loadScopeProjects, loadScopeTasks,
-  type CreateInviteInput, type GuestAuditRow, type GuestInvite, type GuestScope, type GuestUser,
+  type CreateInviteInput, type GuestAuditRow, type GuestInvite, type GuestInviteRole, type GuestScope, type GuestUser,
   type LoginCode, type ScopeOptionProject, type ScopeOptionTask,
 } from "../api/guest";
 import { guestMockAgents, guestMockExternal, guestMockScopeProjects, guestMockScopeTasks } from "../api/guest-mock";
 import { readGuestNames } from "../api/guest-names";
 import { relativeTime } from "../api/relative-time";
 import { AppIcon } from "../design/icons";
-import { Button, EmptyState, Field, IconButton, Label, Skeleton, Switch, controlClass } from "../design/ui";
+import { Button, EmptyState, Field, IconButton, Label, Segmented, Skeleton, Switch, controlClass } from "../design/ui";
 import { useToast } from "../design/toast";
 
 /* ── 小工具 ───────────────────────────────────────────────────────── */
@@ -100,6 +100,8 @@ type Draft = {
   maxUses: string;
   autoReply: boolean;
   requireApproval: boolean;
+  /** 角色：决定访客注册后能用的工具集（后端默认 viewer）。 */
+  role: GuestInviteRole;
   scopes: ScopeDraft[];
 };
 
@@ -111,7 +113,7 @@ const EXPIRY_CHOICES = [7, 30, 90] as const;
 function draftOf(invite?: GuestInvite): Draft {
   if (invite === undefined) {
     // 契约 v1.4：默认"给码即可聊，回复直接可见"；需要审批的码再把开关关掉（2026-12-09 用户拍板）。
-    return { note: "", days: 30, maxUses: "", autoReply: true, requireApproval: false, scopes: [newScope()] };
+    return { note: "", days: 30, maxUses: "", autoReply: true, requireApproval: false, role: "viewer", scopes: [newScope()] };
   }
   const left = Math.max(1, Math.round((new Date(invite.expiresAt).getTime() - Date.now()) / DAY_MS));
   return {
@@ -121,6 +123,7 @@ function draftOf(invite?: GuestInvite): Draft {
     maxUses: invite.maxUses === undefined ? "" : String(invite.maxUses),
     autoReply: invite.autoReply,
     requireApproval: invite.requireApproval,
+    role: invite.role ?? "viewer",
     scopes: invite.allowed.length === 0
       ? [newScope()]
       : invite.allowed.map((scope) => ({
@@ -300,6 +303,17 @@ function InviteForm({ draft, agents, saving, onSubmit, onCancel }: {
       </div>
 
       <div>
+        <Label>角色（访客能用的工具）</Label>
+        <div className="mt-1.5 flex flex-wrap items-center gap-2">
+          <Segmented<GuestInviteRole> value={state.role}
+            options={(["viewer", "runner", "editor"] as const).map((role) => ({ value: role, label: INVITE_ROLE_INFO[role].label }))}
+            onChange={(role) => patch({ role })} />
+          <span className="text-micro text-ink-500" data-testid="guest-role-tools">{INVITE_ROLE_INFO[state.role].tools}</span>
+        </div>
+        <p className="mt-1 text-micro text-ink-500">只读最安全；可运行给 bash；可编辑才能写文件。默认只读。</p>
+      </div>
+
+      <div>
         <div className="mb-1.5 flex items-center justify-between gap-2">
           <Label>访客能看到什么（范围）</Label>
           <Button size="sm" onClick={() => patch({ scopes: [...state.scopes, newScope()] })} data-testid="guest-add-scope">
@@ -421,11 +435,19 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
   }, []);
   useEffect(() => { void loadAudit(auditInvite, auditPage); }, [auditInvite, auditPage, loadAudit]);
 
-  /* 对外开关：先用 props 里的 cached agents，再读一次真实 `/api/agents`（可能带 `external`）。 */
+  /*
+   * 对外开关：先用 props 里的 cached agents，再读一次真实 `/api/agents`（可能带 `external`）。
+   * **只补未知 id**：agents 变化（agents_changed 刷新）时不能用 mock/缺省值覆盖已知的真实状态，
+   * 否则"打开开关 → 父层刷新 agents → 回显被打回未开放"（43120 实测）。
+   */
   useEffect(() => {
-    const next: Record<string, boolean> = {};
-    for (const agent of agents) next[agent.id] = guestMockExternal(agent.id) === true;
-    setExternal(next);
+    setExternal((current) => {
+      const next = { ...current };
+      for (const agent of agents) {
+        if (!(agent.id in next)) next[agent.id] = guestMockExternal(agent.id) === true;
+      }
+      return next;
+    });
   }, [agents]);
 
   useEffect(() => {
@@ -464,7 +486,17 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
     setExternalBusy(agentId);
     setExternal((current) => ({ ...current, [agentId]: enabled }));
     try {
-      await guestApi.setAgentExternal(agentId, enabled);
+      const result = await guestApi.setAgentExternal(agentId, enabled);
+      // 以**服务端**为准回显（PUT 返回体；再拉一次 `/api/agents` 兜底真实值）。
+      setExternal((current) => ({ ...current, [agentId]: result.enabled === true }));
+      void loadScopeAgents().then((items) => {
+        if (!alive.current) return;
+        setExternal((current) => {
+          const next = { ...current };
+          for (const item of items) next[item.id] = item.external;
+          return next;
+        });
+      }, () => { /* 拉不到就保留 PUT 的结果 */ });
       toast(enabled ? "已开放给访客" : "已关闭对外");
     } catch (cause) {
       setExternal((current) => ({ ...current, [agentId]: !enabled }));
@@ -493,6 +525,7 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
       ...(value.maxUses.trim() !== "" ? { maxUses: Number(value.maxUses.trim()) } : {}),
       autoReply: value.autoReply,
       requireApproval: value.requireApproval,
+      role: value.role,
     };
     setSaving(true);
     try {
@@ -677,6 +710,7 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
                         `范围：${scopeSummary(invite)}`,
                         invite.revokedAt !== undefined ? `撤销于 ${relativeTime(invite.revokedAt)}` : `到期 ${relativeTime(invite.expiresAt)}`,
                         `已用 ${invite.uses}/${invite.maxUses === undefined ? "不限" : invite.maxUses}`,
+                        `角色：${INVITE_ROLE_INFO[invite.role ?? "viewer"].label}`,
                         `${invite.userCount ?? 0} 位访客`,
                         `${invite.sessionCount ?? 0} 条对话`,
                         invite.autoReply ? "回复直接可见" : "回复需批准",
@@ -797,15 +831,16 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
                   hint="创建邀请码、访客注册/登录、批准/拒绝等动作会出现在这里。" />
               )}
               {(auditRows ?? []).map((row) => {
-                const user = (users ?? []).find((entry) => entry.id === row.userId);
-                const invite = (invites ?? []).find((entry) => entry.id === row.inviteId);
+                const user = row.userId == null ? undefined : (users ?? []).find((entry) => entry.id === row.userId);
+                const invite = row.inviteId == null ? undefined : (invites ?? []).find((entry) => entry.id === row.inviteId);
                 return (
                   <div key={row.id} data-testid="guest-audit-row"
                     className="flex min-h-11 flex-wrap items-center gap-x-2 gap-y-0.5 rounded-control px-2 py-1 text-meta ring-1 ring-line">
                     <span className="shrink-0 font-medium text-ink-900">{AUDIT_ACTION_LABELS[row.action] ?? row.action}</span>
-                    <span className="min-w-0 truncate text-ink-700">{user?.username ?? (row.userId === undefined ? "—" : row.userId)}</span>
-                    <span className="min-w-0 truncate text-micro text-ink-500">{invite?.note ?? (row.inviteId === undefined ? "—" : groupCode(invite?.code ?? row.inviteId))}</span>
-                    <span className="min-w-0 truncate text-micro text-ink-500">{row.sessionId === undefined ? "—" : row.sessionId.slice(0, 8)}</span>
+                    <span className="min-w-0 truncate text-ink-700">{user?.username ?? row.userId ?? "—"}</span>
+                    {/* 码与动作无关时后端写 null（如 agent_external_changed）→ 显示 —，绝不把 null 传进 groupCode。 */}
+                    <span className="min-w-0 truncate text-micro text-ink-500">{invite?.note ?? (row.inviteId == null ? "—" : groupCode(invite?.code ?? row.inviteId))}</span>
+                    <span className="min-w-0 truncate text-micro text-ink-500">{row.sessionId == null ? "—" : row.sessionId.slice(0, 8)}</span>
                     <span className="ml-auto shrink-0 text-micro text-ink-500">{relativeTime(row.createdAt)}</span>
                   </div>
                 );
