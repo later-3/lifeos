@@ -52,6 +52,9 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { createBoundedSink } from "./bounded-sink.ts";
 import { subscribeBus, eventsSeq } from "./events.ts";
 import { globalSnapshot, pruneSessionViewsOnce } from "./agent-host.ts";
+import { principalFromCookieHeader, type Principal } from "./identity.ts";
+import { isOwnerPrincipal } from "./authorize/index.ts";
+import { listGuestSessionLinks } from "./guest/sessions.ts";
 import { log } from "./logging.ts";
 
 /** 每连接发送积压上限（字节）：与 SSE 分支同一口径（`events.ts` 的过载即摘除）。 */
@@ -96,6 +99,21 @@ export function attachEventSocket(server: HttpServer, options: EventSocketOption
   const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer): void => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     if (url.pathname !== "/api/events") { socket.destroy(); return; }
+    /*
+     * 身份闸（reviewer C1）：upgrade **不经过** Hono 的中间件，之前只判 path ——
+     * 于是局域网里没有 cookie 的客户端也能拿到 101 + 全量快照（含所有会话的 unread/turns）。
+     *
+     * 这里复用同一套解析（cookie → principal），规则与 `/api/*` 闸门一致：
+     * 纯匿名（远程、无有效 cookie）→ **401**，不发 101；其余（主人/访客/登录用户）放行，
+     * 快照再按 principal 过滤（见 `serve()` 的 `filterSnapshot`）。
+     */
+    const remoteAddress = (socket as unknown as { remoteAddress?: string }).remoteAddress;
+    const principal = principalFromCookieHeader(req.headers.cookie, remoteAddress ?? "");
+    if (principal.kind === "anonymous") {
+      socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      socket.destroy();
+      return;
+    }
     wss.handleUpgrade(req, socket, head, (ws) => {
       /*
        * `.catch(...)` 不能省：`serve()` 是 async 函数且**没有调用者**，它 reject 出去就是
@@ -103,7 +121,7 @@ export function attachEventSocket(server: HttpServer, options: EventSocketOption
        * （快照还没写出去就断了）就能把后端打掉，这是只需一次就能复现的全站故障。
        * 这里的失败全部是"这条连接没建立起来"，属于可预期路径，记一条 warn 即可。
        */
-      void serve(ws, { pingMs, highWaterBytes, snapshotGate }).catch((error: unknown) => {
+      void serve(ws, { pingMs, highWaterBytes, snapshotGate, principal }).catch((error: unknown) => {
         log.warn("event-socket", "serve", "ws 连接异常结束", { details: { reason: error instanceof Error ? error.message : String(error) } });
       });
     });
@@ -119,9 +137,49 @@ export function attachEventSocket(server: HttpServer, options: EventSocketOption
   };
 }
 
+/**
+ * 按 principal 过滤快照（C1 的后半条）。
+ *
+ * - 主人（本机/登录主人）→ 原样（`globalSnapshot()`）；
+ * - 访客 / 外部用户 → 只保留**自己**的会话行（`running` / `unread` / `turns`），聚合计数清零
+ *   （聚合是"全站多少会话"级别的信息，给外人没有意义）。
+ *
+ * 归属判据用 `guest_sessions.owner_principal`（D2 起读侧以它为准），没有索引行的一律不给。
+ */
+function snapshotFor(principal: Principal): ReturnType<typeof globalSnapshot> {
+  const full = globalSnapshot();
+  if (isOwnerPrincipal(principal)) return full;
+  const mine = ownSessionIds(principal);
+  return {
+    running: full.running.filter((entry) => mine.has(entry.sessionId)),
+    unread: full.unread.filter((entry) => mine.has(entry.sessionId)),
+    turns: full.turns.filter((entry) => mine.has(entry.sessionId)),
+    aggregate: [],
+  };
+}
+
+/** 这个 principal 自己拥有的会话 id（访客/外部用户按 `owner_principal`）。 */
+function ownSessionIds(principal: Principal): Set<string> {
+  if (principal.kind !== "guest" && principal.kind !== "user") return new Set();
+  const owner = `user:${principal.userId}`;
+  const ids = new Set<string>();
+  for (const link of listGuestSessionLinks()) {
+    if ((link.ownerPrincipal ?? `user:${link.userId}`) === owner) ids.add(link.sessionId);
+  }
+  return ids;
+}
+
 /** 一条连接的生命周期：订阅 → 快照 → 心跳 → 等关闭。 */
-async function serve(ws: WebSocket, options: { pingMs: number; highWaterBytes: number; snapshotGate?: (() => Promise<void>) | undefined }): Promise<void> {
-  const { pingMs, highWaterBytes, snapshotGate } = options;
+async function serve(
+  ws: WebSocket,
+  options: {
+    pingMs: number;
+    highWaterBytes: number;
+    snapshotGate?: (() => Promise<void>) | undefined;
+    principal: Principal;
+  },
+): Promise<void> {
+  const { pingMs, highWaterBytes, snapshotGate, principal } = options;
   await pruneSessionViewsOnce();   // 先清孤儿未读，再生成快照（与 SSE 分支同序）
   const connectionId = randomUUID();
 
@@ -140,7 +198,7 @@ async function serve(ws: WebSocket, options: { pingMs: number; highWaterBytes: n
   });
 
   // 同步块：订阅之后立刻取快照（bus.seq 即基线）—— 与 SSE 分支一字不差
-  const snapshot = { connectionId, seq: bus.seq, ...globalSnapshot() };
+  const snapshot = { connectionId, seq: bus.seq, ...snapshotFor(principal) };
 
   const ping = setInterval(() => {
     // 心跳也走 sink 之外直发：它不该被积压上限卡住（否则客户端会误判"服务端已死"）
