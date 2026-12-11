@@ -1,4 +1,5 @@
 /** 头像：图片优先，否则 id 推导色阶 + 首字母（列表与配置面板共用）。 */
+import { useState } from "react";
 import { avatarBoxStyle } from "../api/avatar-style";
 
 export type AgentAvatarSpec = { kind?: string; file?: string; revision?: number };
@@ -25,9 +26,15 @@ export function AgentAvatar({ id, name, avatar, size = 24, className = "" }: {
   id: string; name: string; avatar?: AgentAvatarSpec; size?: number; className?: string;
 }) {
   const style = avatarBoxStyle(size);   // 尺寸与首字母字号唯一实现在 avatar-style.ts
-  if (avatar?.kind === "image" && typeof avatar.file === "string") {
+  /*
+   * 图片加载失败要**回落首字母**（r2-M6）：头像图现在是按 principal 放行的只读资源，
+   * 访客在某些情况下拿不到（例如没被授权的 Agent），没有 onError 的话界面上就是一张破图。
+   */
+  const [failed, setFailed] = useState(false);
+  if (!failed && avatar?.kind === "image" && typeof avatar.file === "string") {
     return (
       <img src={`/api/agents/${id}/avatar?v=${avatar.revision ?? 0}`} alt={name} style={style}
+        onError={() => setFailed(true)}
         className={`shrink-0 rounded-full object-cover ${className}`} />
     );
   }

@@ -41,6 +41,12 @@ export const PRINCIPAL_SCOPED: ReadonlyArray<{ method: string; pattern: RegExp; 
     pattern: /^\/api\/media\/catalog$/,
     why: "只读的素材索引（id/pack/keywords/source/license），不含用户数据；访客页的头像/表情选择器要用",
   },
+  // 只读**资源**（r2-M6）：头像图、素材图、会话图片。它们不是 owner 数据面，
+  // 但也不能"凭 id 任意取"——附件另有按会话的 canSee 校验（见 server.ts 的 ownedAttachmentRefs）。
+  { method: "GET", pattern: /^\/api\/agents\/[^/]+\/avatar$/, why: "Agent 头像图（公开资源；取不到时前端回落首字母）" },
+  { method: "GET", pattern: /^\/api\/profile\/avatar$/, why: "主人／访客自己的头像图（公开资源）" },
+  { method: "GET", pattern: /^\/api\/media\/[^/]+$/, why: "素材图片字节（表情/头像素材）" },
+  { method: "GET", pattern: /^\/api\/attachment$/, why: "会话图片：**按会话 canSee 校验**（只放行自己会话引用过的图）" },
   // `/api/events`（SSE 兼容路径）**不在**这里：访客走 WebSocket（`event-socket.ts` 自己有身份闸 + 快照过滤），
   // SSE 是主人的排障通道，按 owner-only 处理（少一条"要记得过滤"的路径）。
   { method: "PUT", pattern: /^\/api\/events\/focus$/, why: "焦点/旁看逐项 canSee(session, read)" },
