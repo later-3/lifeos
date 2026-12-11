@@ -3483,8 +3483,9 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     if (!isOwner) {
       const loadOwnSessions = () => {
         void guestAuth.sessions().then((items) => {
-          if (alive) guestOwnSessions.current = new Set(items.map((item) => item.sessionId));
-        }, () => { /* 取不到就空集合：等于把所有帧都丢弃（安全方向） */ });
+          // **合并**而不是覆盖：刚在本地建好、列表还没返回的新会话不能被这次刷新抹掉。
+          if (alive) for (const item of items) guestOwnSessions.current.add(item.sessionId);
+        }, () => { /* 取不到就保留现有集合（空集合 = 所有帧都丢弃，安全方向） */ });
       };
       loadOwnSessions();
       // 新开会话后集合要更新：切回本页/重新聚焦时刷一次（事件驱动，不轮询）。
@@ -4407,6 +4408,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     if (!isOwner) {
       // B3：访客的"新建会话"走 guest 端点，建完直接打开（不落草稿态）。
       void guestAuth.createSession({ agentId: agent.id, projectId: project.id }).then((created) => {
+        // 新会话的帧也要能进来（否则 guestLive 会把它的 turn/delta 全丢掉：既没实时、也不会补拉）。
+        guestOwnSessions.current.add(created.sessionId);
         const currentGroup = (guestGroupsRef.current[agent.id] ?? []).find((group) => group.project.id === project.id);
         if (currentGroup !== undefined) {
           currentGroup.sessions = [guestCreatedRowOf(created, agent.id, project, new Date().toISOString()), ...currentGroup.sessions];

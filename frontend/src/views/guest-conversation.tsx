@@ -182,6 +182,8 @@ export function GuestConversation({ principal, sessionId, title, live, agentId, 
     try {
       const result = await guestAuth.sendMessage(sessionId, text);
       if (!alive.current) return;
+      // 成功（202/200）→ 清空输入框（之前只在失败时回填，成功一直留着）。
+      composerRef.current?.clear();
       setPending(result.state === "pending");
       if (result.state === "failed") {
         // 直接失败：行标红，并给一句可行动的话（事件通道若在，也能看到失败帧）。
