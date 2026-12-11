@@ -50,6 +50,7 @@ export type { AgentEvent } from "./events.ts";
 export type { RunSnapshot } from "./session-runtime.ts";
 
 import { activeScopeOf, setSessionScope, type SessionScope } from "./session-scope.ts";
+import { readInvite as readGuestInvite } from "./guest/invites.ts";
 import { DEFAULT_FEATURE_ID, readFeatureTitle } from "./feature.ts";
 
 /**
@@ -305,9 +306,15 @@ async function createHostedSession(
     const currentTaskId = scope.taskId !== "" ? scope.taskId : activeTaskOf(sessionManager) ?? taskId;
     const base = await buildPromptParts(agentId, projectId, currentTaskId, scope.featureId);
     const origin = currentOriginOf(sessionManager);
+    /*
+     * 访客轮要带上**这个访客的角色**（W6）：身份段的措辞随角色变，
+     * viewer 说"不能写"、editor 说"可以写（限授权目录）"—— 不能一律说"只读"。
+     * 角色来源与工具下发同源（邀请码的 role），读不到就按 viewer 说（最保守）。
+     */
+    const role = origin?.kind === "guest" ? guestRoleOf(origin.inviteId) : undefined;
     return {
       ...base,
-      ...(origin !== undefined ? { speakerSection: speakerSection(origin) } : {}),
+      ...(origin !== undefined ? { speakerSection: speakerSection(origin, role !== undefined ? { role } : {}) } : {}),
     };
   };
   const resourceLoader = await createHostedResourceLoader({
@@ -1156,6 +1163,12 @@ export function appendTurnOrigin(
     ...(turnId !== undefined ? { turnId } : {}),
     at: new Date().toISOString(),
   });
+}
+
+/** 访客的角色（邀请码上的 `role`；读不到按 viewer —— 与工具下发的兜底同一口径）。 */
+function guestRoleOf(inviteId: string): "viewer" | "runner" | "editor" | "owner" {
+  const invite = readGuestInvite(inviteId);
+  return invite?.role ?? "viewer";
 }
 
 /**
