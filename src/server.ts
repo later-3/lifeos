@@ -154,6 +154,7 @@ import { isSafeSegment } from "./safe-segment.ts";
 import { parseOriginInput } from "./turn-origin.ts";
 import { registerGuestRoutes } from "./guest/routes.ts";
 import { identityGate, readIdentityUser, resolvePrincipal } from "./identity.ts";
+import { apiAccessOf, routeAllows } from "./authorize/routes.ts";
 import { readUser as readGuestUser } from "./guest/users.ts";
 import { canSee, capabilitiesOf, isOwnerPrincipal } from "./authorize/index.ts";
 import { fsScopeFor } from "./authorize/fs.ts";
@@ -231,6 +232,22 @@ app.use(async (c, next) => {
    * （第一版放在路由表末尾，实测 `/api/agents` 仍是 200 —— 闸门等于没装）。
    */
   app.use("/api/*", identityGate());
+
+  /*
+   * 授权闸（reviewer C2）：**默认拒绝**。
+   *
+   * 只有三类放行：`public`（身份白名单）、`guest-scoped`（`/api/guest/*` 内部自判）、
+   * `principal`（处理器按 principal 过滤数据的那几个）。其余 `/api/*` 一律 owner-only ——
+   * 新加路由默认就是"主人才能用"，想放宽必须显式写进 `src/authorize/routes.ts`。
+   */
+  app.use("/api/*", async (c, next) => {
+    const principal = resolvePrincipal(c);
+    if (routeAllows(principal, c.req.method, new URL(c.req.url).pathname)) return await next();
+    // 403 而不是 404：路由**存在**，只是这个身份不该用（与"不泄露存在性"的 404 场景不同：
+    // 这里不泄露的是数据，不是路由表）。
+    const error = problem("forbidden", "这个接口只允许主人使用", 403);
+    return c.json(error.body, error.status);
+  });
 
   // 创建助手（模型侧走 lifeos_agent_create 工具，界面暂无入口——用户 2026-10-19 定）
   app.post("/api/agents", async (c) => {
