@@ -6253,6 +6253,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               agentId={agent?.id ?? ""}
               agentName={agent?.name ?? "助手"}
               filesOpen={panelOpen}
+              canWrite={caps.canWrite}
               onToggleFiles={() => setPanelOpen(!panelOpen)} />
           </LazyPanel>
         )}
