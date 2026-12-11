@@ -242,7 +242,39 @@ const cookieValue = (c: Context, name: string): string | undefined => {
 export function isLoopbackRequest(c: Context): boolean {
   const env = c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined;
   const raw = env?.incoming?.socket?.remoteAddress;
-  if (raw === undefined) return false;
+  return raw === undefined ? false : isLoopbackAddress(raw);
+}
+
+/**
+ * 从 **cookie 头 + 远端地址** 解析 principal（给不走 Hono 的入口用：WebSocket upgrade）。
+ *
+ * 与 `resolvePrincipal(c)` 共用同一套判定（`pickPrincipal`）与同一份校验实现，
+ * 只是"事实从哪来"不同：upgrade 只有 `req.headers.cookie` 与 socket 地址。
+ */
+export function principalFromCookieHeader(cookieHeader: string | undefined, remoteAddress: string): Principal {
+  const cookies = new Map<string, string>();
+  for (const part of (cookieHeader ?? "").split(";")) {
+    const [key, ...rest] = part.trim().split("=");
+    if (key === undefined || key === "") continue;
+    const value = rest.join("=").trim();
+    if (value !== "") cookies.set(key, decodeURIComponent(value));
+  }
+  const sessionToken = cookies.get(SESSION_COOKIE);
+  const guestToken = cookies.get(GUEST_COOKIE);
+  const user = sessionToken === undefined ? undefined : verifyUserSession(sessionToken);
+  const guest = guestToken === undefined ? undefined : verifyGuestToken(guestToken);
+  return pickPrincipal({
+    hasUser: user !== undefined,
+    hasGuest: guest !== undefined,
+    loopback: isLoopbackAddress(remoteAddress),
+    requireLogin: authConfig().requireLogin,
+    ...(user !== undefined ? { user: { id: user.id, username: user.username, isOwner: user.kind === "owner" } } : {}),
+    ...(guest !== undefined ? { guest } : {}),
+  });
+}
+
+/** socket 地址是否回环（`::ffff:127.0.0.1` 与 `::1` 都算）。 */
+export function isLoopbackAddress(raw: string): boolean {
   const address = raw.startsWith("::ffff:") ? raw.slice("::ffff:".length) : raw;
   return address === "127.0.0.1" || address === "::1";
 }

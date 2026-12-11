@@ -13,6 +13,7 @@ import { log } from "./logging.ts";
 import { lanAddresses } from "./lan.ts";
 import { ensureOwnerUser } from "./identity.ts";
 import { backfillGuestGrants } from "./grants.ts";
+import { backfillOwnerPrincipal } from "./guest/sessions.ts";
 
 const portArg = process.argv.find((arg) => arg.startsWith("--port="));
 const port = portArg === undefined ? 43120 : Number(portArg.slice("--port=".length));
@@ -35,6 +36,16 @@ try {
   ensureOwnerUser();
 } catch (error) {
   void log.warn("main", "startup", "owner 用户自检失败（不影响启动）", {
+    details: { message: error instanceof Error ? error.message : String(error) },
+  });
+}
+// 会话归属回填（M2 补齐）：D2 之前写的 `guest_sessions` 行没有 owner_principal，
+// 读侧以它为准 → 那些会话"列表可见、详情 404"。只补 NULL，已有值不动（幂等）。
+try {
+  const ownerBackfill = backfillOwnerPrincipal();
+  if (ownerBackfill.rows > 0) console.log(`会话归属回填：补 ${ownerBackfill.rows} 行 owner_principal`);
+} catch (error) {
+  void log.warn("main", "startup", "会话归属回填失败（不影响启动）", {
     details: { message: error instanceof Error ? error.message : String(error) },
   });
 }

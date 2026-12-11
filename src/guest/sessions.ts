@@ -215,3 +215,29 @@ export async function createGuestSession(
   const rows = await rowsOfLinks([link]);
   return { link, row: rows.get(sessionId) };
 }
+
+/**
+ * 幂等回填 `guest_sessions.owner_principal`（reviewer M2）。
+ *
+ * 现场：0006 那个库 163 行里有 6 行 NULL —— 那些会话**列表可见、详情 404**
+ * （读侧以 `owner_principal` 为准，NULL 就等于"谁都不是"）。
+ *
+ * 判据：只补 `NULL` 或空串的行，按 `user_id` 推成 `user:<userId>`（这是唯一能推出来的事实）；
+ * 已有值一律不动（不覆盖主人手工改过的归属），所以重复启动不会重复写。
+ */
+export function backfillOwnerPrincipal(): { rows: number } {
+  const db = openGuestDb();
+  const stale = db.prepare(
+    "SELECT session_id, user_id FROM guest_sessions WHERE owner_principal IS NULL OR owner_principal = ''",
+  ).all();
+  let rows = 0;
+  for (const row of stale) {
+    const sessionId = text(row, "session_id");
+    const userId = text(row, "user_id");
+    if (sessionId === undefined || userId === undefined) continue;
+    db.prepare("UPDATE guest_sessions SET owner_principal = ? WHERE session_id = ?")
+      .run(`user:${userId}`, sessionId);
+    rows += 1;
+  }
+  return { rows };
+}
