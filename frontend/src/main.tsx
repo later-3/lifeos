@@ -9,6 +9,7 @@ import type { IconSetId } from "./design/icon-sets";
 import { primeEmojiShortcodes } from "./api/emoji-catalog";
 import { installVitals } from "./api/vitals";
 import "./index.css";
+import { BootErrorBoundary } from "./boot-guard";
 
 /*
  * 真机 Web Vitals（Task 0004 · P1）：在 React 之前装，越早越好。
@@ -66,9 +67,11 @@ function Root() {
   }, []);
   return (
     <IconSetContext value={{ set: iconSet, ready: iconSetLoaded(iconSet) }}>
-      <ToastProvider>
-        <App />
-      </ToastProvider>
+      <BootErrorBoundary>
+        <ToastProvider>
+          <App />
+        </ToastProvider>
+      </BootErrorBoundary>
     </IconSetContext>
   );
 }

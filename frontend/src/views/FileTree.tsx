@@ -21,7 +21,13 @@ const ROOT_KEY = "lifeos.fsRoot";
  * - 树：懒加载（展开才拉）+ 按路径缓存（不重拉）；刷新=清缓存并重拉根与所有已展开层；
  * - 本组件只负责树列本身，宽度由外层（App 面板布局）控制。
  */
-export function FileTree({ onOpenFile, onHide, hideLabel = "收起文件树" }: { onOpenFile: (path: string, name: string) => void; onHide?: () => void; hideLabel?: string }) {
+export function FileTree({ onOpenFile, onHide, hideLabel = "收起文件树", canWrite = true }: {
+  onOpenFile: (path: string, name: string) => void;
+  onHide?: () => void;
+  hideLabel?: string;
+  /** 写能力（D2）：没有写权限时"选目录/注册根"禁用（不是隐藏整棵树）。 */
+  canWrite?: boolean;
+}) {
   const mobile = useIsMobile();
   const panel = useRef<HTMLDivElement>(null);
   useDialogFocus(panel, () => onHide?.(), { enabled: mobile && onHide !== undefined });
@@ -184,8 +190,9 @@ export function FileTree({ onOpenFile, onHide, hideLabel = "收起文件树" }: 
         className="flex h-full min-h-0 flex-col bg-sunken">
         {/* 树列头（与三列同 40px）：根名 + 选择目录 + 刷新 + 收起 */}
         <div className="flex h-10 shrink-0 items-center gap-1 border-b border-line pl-3 pr-1 max-sm:h-auto max-sm:min-h-12 max-sm:pt-safe">
-          <button type="button" onClick={() => void openSwitcher()} title={root ?? ""}
-            className="flex min-w-0 flex-1 items-center gap-0.5 rounded-control px-0.5 text-left text-micro text-ink-500 transition-colors hover:text-ink-900 max-sm:min-h-11">
+          <button type="button" onClick={() => { if (canWrite) void openSwitcher(); }} disabled={!canWrite}
+            title={canWrite ? root ?? "" : "没有写权限：不能切换/添加目录"}
+            className="flex min-w-0 flex-1 items-center gap-0.5 rounded-control px-0.5 text-left text-micro text-ink-500 transition-colors hover:text-ink-900 disabled:cursor-not-allowed disabled:opacity-60 max-sm:min-h-11">
             <span className="min-w-0 truncate font-mono">· {rootLabel}</span>
             <AppIcon name="chevron-down" size={12} className="shrink-0" />
           </button>

@@ -125,6 +125,8 @@ type Props = {
   isMobile: boolean;
   /** 桌面上图片入口在 SessionBar 里；空会话时 SessionBar 不渲染，入口回落到输入框（既有行为）。 */
   showAttachButton: boolean;
+  /** 写能力（D2）：没有写权限时附件（写盘）入口禁用；不改其它任何行为。 */
+  canWrite?: boolean;
   /** 草稿态（没有会话）：命令面板顶部给一句说明。 */
   draftMode: boolean;
   /**
@@ -179,7 +181,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer({
   draftKey, commands, history, historyScope,
   onSend, onAbort, onStop, onCommandDisabled, onPickImages,
   attachments, onRemoveAttachment, commentRefs, onRemoveCommentRef,
-  busy, isMobile, showAttachButton, draftMode, canSendWithoutText, projectSelected, placeholder, onComposingChange,
+  busy, isMobile, showAttachButton, canWrite = true, draftMode, canSendWithoutText, projectSelected, placeholder, onComposingChange,
   mentionMembers,
 }, ref) {
   /** 逐键变化的就是这一个（+ 与它同源的 palette）。 */
@@ -556,7 +558,8 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer({
               但**空会话时 SessionBar 整条不渲染**（2026-11-09 审核：空白条 + 孤立图标看着像坏了），
               这时入口回落到 composer 内 —— 功能一个都不能少，位置随状态走。 */}
           {showAttachButton && (
-            <IconButton label="添加图片" onClick={() => fileRef.current?.click()}
+            <IconButton label={canWrite ? "添加图片" : "添加图片（没有写权限）"} disabled={!canWrite}
+              onClick={() => fileRef.current?.click()}
               data-testid="attach-image" className="shrink-0">
               <AppIcon name="photo" size={16} />
             </IconButton>

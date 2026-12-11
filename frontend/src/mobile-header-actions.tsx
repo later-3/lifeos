@@ -159,6 +159,8 @@ export function MOBILE_HEADER_ACTIONS(input: {
   reviewOpen: boolean;
   panelOpen: boolean;
   settingsOpen: boolean;
+  /** 管理能力：没有设置入口的角色的动作层里不出现「打开设置」。 */
+  canAdmin?: boolean;
   sessionId: string | undefined;
   onHistory: () => void;
   onReview: () => void;
@@ -177,6 +179,8 @@ export function MOBILE_HEADER_ACTIONS(input: {
     },
     { id: "review", label: "检视当前 Task 的改动", icon: "git-compare", active: input.reviewOpen, onSelect: input.onReview },
     { id: "files", label: input.panelOpen ? "收起文件面板" : "展开文件面板", icon: "layout-sidebar-right", active: input.panelOpen, onSelect: input.onFiles },
-    { id: "settings", label: "打开设置", icon: "settings", active: input.settingsOpen, onSelect: input.onSettings },
+    ...(input.canAdmin === false ? [] : [
+      { id: "settings" as const, label: "打开设置", icon: "settings" as const, active: input.settingsOpen, onSelect: input.onSettings },
+    ]),
   ];
 }

@@ -86,6 +86,9 @@ async function mockApi(page, calls, options = {}) {
     }
     if (/^\/api\/guest\/sessions\/[^/]+\/messages$/.test(path) && route.request().method() === "GET") return json(route, { items: [] });
     if (path === "/api/guest/replies") return json(route, { items: [] });
+    if (path === "/api/fs/roots") return json(route, { roots: ["/tmp/demo-project"] });
+    if (path === "/api/fs/tree") return json(route, { path: new URL(route.request().url()).searchParams.get("path") ?? "", entries: [{ name: "README.md", path: "/tmp/demo-project/README.md", type: "file" }] });
+    if (path === "/api/fs/content") return json(route, { path: new URL(route.request().url()).searchParams.get("path") ?? "", text: "hello" });
     if (path === "/api/events/focus" && route.request().method() === "PUT") {
       calls.push(`FOCUS ${route.request().postData() ?? ""}`);
       return json(route, {});
@@ -105,7 +108,11 @@ async function mockApi(page, calls, options = {}) {
   const page = await context.newPage();
   const calls = [];
   const sockets = [];
+  const consoleErrors = [];
+  const pageErrors = [];
   page.on("websocket", (socket) => sockets.push(socket.url()));
+  page.on("console", (message) => { if (message.type() === "error") consoleErrors.push(message.text()); });
+  page.on("pageerror", (error) => pageErrors.push(String(error)));
   await mockApi(page, calls);
   await page.goto(`${APP_URL}/g/K7QM9XPW4TRZ`, { waitUntil: "networkidle" });
   await page.waitForTimeout(900);
@@ -141,6 +148,13 @@ async function mockApi(page, calls, options = {}) {
   check("T6 访客拿自己的身份（/api/guest/me 被调用）", calls.includes("/api/guest/me"));
   // B1 追加：访客也连同一条事件通道（不是轮询）。
   check("T6a 访客连接 /api/events（WebSocket）", sockets.some((url) => url.includes("/api/events")), sockets.slice(0, 2).join(" | "));
+
+  // W3：访客不调 owner-only 的 ui-prefs / tasks（否则 403）；console 无 403、无 pageerror。
+  const ownerOnly = calls.filter((path) => path === "/api/ui-prefs" || /\/tasks$/.test(path));
+  check("T6b 访客不发起 /api/ui-prefs 与 /tasks", ownerOnly.length === 0, ownerOnly.join(" | "));
+  const forbidden = consoleErrors.filter((text) => text.includes("403") || text.includes("Forbidden"));
+  check("T6c 访客页 console 无 403、无 pageerror", forbidden.length === 0 && pageErrors.length === 0,
+    `bad=${forbidden.slice(0, 2).join(" / ")}；pageerror=${pageErrors.slice(0, 2).join(" / ")}`);
 
   const left = await page.evaluate(() => ({
     agents: document.querySelector('[aria-label="助手列"]')?.innerText?.replace(/\n/g, " | ") ?? "",
@@ -219,6 +233,20 @@ async function mockApi(page, calls, options = {}) {
   await page.getByText("访客的会话", { exact: false }).first().click();
   await page.waitForSelector('[data-testid="guest-conversation"]', { timeout: 8000 }).catch(() => {});
   check("T17 打开访客会话 → 主人同款对话区", (await page.locator('[data-testid="guest-conversation"]').count()) === 1);
+  // B 修复：输入区就是主人的 Composer（同一份），canWrite=false（访客默认）时附件禁用而不是缺席。
+  await page.waitForTimeout(400);
+  const composerUi = await page.evaluate(() => {
+    const composer = document.querySelector('[data-testid="guest-conversation"] [data-testid="composer"]');
+    const attach = [...document.querySelectorAll('[data-testid="guest-conversation"] button[aria-label="添加图片"], [data-testid="guest-conversation"] button[aria-label="添加图片（没有写权限）"]')];
+    return {
+      composer: composer !== null,
+      textarea: composer?.querySelector("textarea") !== undefined && composer?.querySelector("textarea") !== null,
+      attach: attach.length,
+      attachDisabled: attach.some((el) => el.hasAttribute("disabled")),
+    };
+  });
+  check("T41 访客输入区是主人同款 Composer（同一份结构）", composerUi.composer && composerUi.textarea, JSON.stringify(composerUi));
+  check("T42 canWrite=false 时附件禁用（不是隐藏整条栏）", composerUi.attach >= 1 && composerUi.attachDisabled, JSON.stringify(composerUi));
   // 焦点：细节事件只投给"有焦点"的连接（服务端 matchesFocus），访客必须把自己的 agent/session 报上去。
   await page.waitForTimeout(500);
   const focusCalls = calls.filter((entry) => entry.startsWith("FOCUS "));
@@ -261,6 +289,31 @@ async function mockApi(page, calls, options = {}) {
     folded: document.querySelector('[data-testid="guest-live"] [data-process="folded"]') !== null,
     liveHeader: document.querySelector('[data-testid="guest-live"] [data-testid="message-header"]')?.innerText?.trim() ?? "",
   }));
+  // 思考块（与主人同一套过程区渲染）
+  await page.evaluate(() => {
+    window.__ssePush("thinking", { agentId: "lifeosagent", sessionId: "gs_mine", segment: "s1", index: 1, text: "正在想：先读 README" });
+  });
+  await page.waitForTimeout(400);
+  const thoughtText = await page.locator('[data-testid="guest-live"]').innerText().catch(() => "");
+  check("T19b 思考块在过程区可见（同一组件）", /正在想：先读 README/.test(thoughtText), thoughtText.replace(/\n/g, " | ").slice(-100));
+  // 响应统计：response-bar 的 summary 有内容（不是空）
+  const statsText = await page.locator('[data-testid="guest-live"] [data-testid="response-summary"]').innerText().catch(() => "");
+  check("T19c 响应统计可见（过程摘要非空）", statsText.trim() !== "" && /工具|步骤|思考|秒/.test(statsText), statsText);
+  /*
+   * A 修复：一轮结束时，历史里的最终回复与流式块**不能同时出现**。
+   * 这里让流式正文与历史最后一条 assistant 相同（"历史回复"），再注入 turn done → 补拉后只应剩一条。
+   */
+  await page.evaluate(() => {
+    window.__ssePush("message_start", { agentId: "lifeosagent", sessionId: "gs_mine", segment: "s9" });
+    window.__ssePush("delta", { agentId: "lifeosagent", sessionId: "gs_mine", segment: "s9", index: 0, text: "历史回复" });
+    window.__ssePush("turn", { agentId: "lifeosagent", sessionId: "gs_mine", state: "idle" });
+  });
+  await page.waitForTimeout(1600);
+  const dup = await page.evaluate(() => {
+    const text = [...document.querySelectorAll('[data-testid="guest-messages"]')].map((el) => el.innerText).join("");
+    return { occurrences: text.split("历史回复").length - 1, live: document.querySelectorAll('[data-testid="guest-live"]').length };
+  });
+  check("T40 回复不重复渲染（同一句只出现一次，流式块已清）", dup.occurrences === 1 && dup.live === 0, JSON.stringify(dup));
   check("T19a 流式行的过程区出现（response-bar + data-process=folded，且头像是 Agent）",
     processUi.bar >= 1 && processUi.folded && /Life Agent/.test(processUi.liveHeader), JSON.stringify(processUi));
 
@@ -273,11 +326,14 @@ async function mockApi(page, calls, options = {}) {
   check("T20 别人的帧被丢弃（界面不变）", !/别人的内容/.test(afterForeign));
 
   // 发送：乐观消息 + pending；再注入 approved 帧 → 提示撤掉、回复出现
-  await page.locator('[data-testid="guest-composer"]').fill("我要问一个问题");
-  await page.getByRole("button", { name: "发送" }).click();
+  // B 修复后输入区是主人的 Composer：文字框 `aria-label="输入消息"`，发送钮 `aria-label="发送"`。
+  await page.locator('[data-testid="guest-conversation"] textarea[aria-label="输入消息"]').fill("我要问一个问题");
+  await page.locator('[data-testid="guest-conversation"] button[aria-label="发送"]').click();
   await page.waitForTimeout(500);
   const sentText = await page.locator('[data-testid="guest-messages"]').innerText();
   check("T21 发送后自己的消息出现 + 「等待主人处理」", /我要问一个问题/.test(sentText) && (await page.locator('[data-testid="guest-pending"]').count()) === 1, sentText.replace(/\n/g, " | ").slice(-100));
+  const composerAfterSend = await page.locator('[data-testid="guest-conversation"] textarea[aria-label="输入消息"]').inputValue().catch(() => "MISSING");
+  check("T21b 发送成功后输入框已清空", composerAfterSend === "", `value=${JSON.stringify(composerAfterSend)}`);
   const messagePosts = calls.filter((entry) => entry.startsWith("POST ") && entry.includes("/messages"));
   check("T21a 发送走 guest 端点（不是 /api/agents/.../messages）",
     messagePosts.includes("POST /api/guest/sessions/gs_mine/messages")
@@ -288,7 +344,7 @@ async function mockApi(page, calls, options = {}) {
     window.__ssePush("message_start", { agentId: "lifeosagent", sessionId: "gs_mine", segment: "s2" });
     window.__ssePush("delta", { agentId: "lifeosagent", sessionId: "gs_mine", segment: "s2", index: 0, text: "批准后的回复" });
     window.__ssePush("message_end", { agentId: "lifeosagent", sessionId: "gs_mine", segment: "s2" });
-    window.__ssePush("turn", { agentId: "lifeosagent", sessionId: "gs_mine", state: "idle" });
+    // 不推 turn idle：那会触发"补拉历史 + 清流式"，而 mock 历史里没有这句，属于另一条断言（T40）的事。
   });
   await page.waitForTimeout(700);
   const approvedText = await page.locator('[data-testid="guest-messages"]').innerText();
@@ -346,6 +402,7 @@ async function mockApi(page, calls, options = {}) {
 /* 6 访客无会话时能建第一个会话并拿到输入框（演示阻塞修复） */
 {
   const context = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
+  await context.addInitScript(EVENT_CHANNEL_STUB);
   const page = await context.newPage();
   const calls = [];
   await mockApi(page, calls, { sessions: [] });
@@ -362,10 +419,20 @@ async function mockApi(page, calls, options = {}) {
   const created = await page.evaluate(() => ({
     posted: true,
     rows: document.querySelectorAll('[aria-label="会话列"] [role="button"]').length,
-    composer: document.querySelector('[data-testid="guest-composer"]') !== null,
+    composer: document.querySelector('[data-testid="guest-conversation"] textarea[aria-label="输入消息"]') !== null,
   }));
   check("T28 点「＋」→ POST /api/guest/sessions，出现会话行 + 输入框",
     calls.includes("POST /api/guest/sessions") && created.composer === true, JSON.stringify(created));
+
+  // (1) 新会话必须进"自己的会话集合"，否则它的 turn/delta 会被 guestLive 丢掉（既没实时也不补拉）。
+  await page.waitForTimeout(300);
+  await page.evaluate(() => {
+    window.__ssePush("turn", { agentId: "lifeosagent", sessionId: "gs_new", state: "running" });
+    window.__ssePush("delta", { agentId: "lifeosagent", sessionId: "gs_new", segment: "n1", index: 0, text: "新会话的增量" });
+  });
+  await page.waitForTimeout(600);
+  const newLive = await page.locator('[data-testid="guest-messages"]').innerText().catch(() => "");
+  check("T43 新建会话的帧能进来（界面出现增量，不是被丢弃）", /新会话的增量/.test(newLive), newLive.replace(/\n/g, " | ").slice(-80));
   await context.close();
 }
 
@@ -419,6 +486,72 @@ async function mockApi(page, calls, options = {}) {
   }));
   check("T30 注册后**再次请求 /api/guest/me**（读侧真的重跑）", counts.me >= 2, `me=${counts.me} register=${counts.register}`);
   check("T31 注册后进入新壳（无入口页表单）", after.rail && after.agentsColumn && after.portal === false, JSON.stringify(after));
+  await context.close();
+}
+
+/* 8 按权限渲染（D2 /api/me）：入口由 capabilities 决定，不再看 principal.kind */
+async function ownerPageWithCaps(canAdmin, canWrite) {
+  const context = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
+  const page = await context.newPage();
+  const json = (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  await page.route((url) => new URL(url).pathname.startsWith("/api/"), async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/me") return json(route, { kind: "user", user: { id: "xu", username: "xu" }, capabilities: { canAdmin, canWrite } });
+    if (path === "/api/agents") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" }] });
+    if (path === "/api/profile") return json(route, { id: "xu", name: "xu" });
+    if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [{ id: "workspace", name: "workspace", isDefault: true }] });
+    if (/\/groups$/.test(path)) return json(route, { items: [] });
+    if (/\/sessions$/.test(path)) return json(route, { items: [] });
+    return json(route, {});
+  });
+  await page.goto(APP_URL, { waitUntil: "networkidle" });
+  await page.waitForTimeout(900);
+  const state = await page.evaluate(() => ({
+    settings: document.querySelectorAll('nav[aria-label="左侧图标轨"] button[aria-label="设置"]').length,
+    attach: document.querySelectorAll('button[aria-label="添加图片"], button[aria-label="添加图片（没有写权限）"]').length,
+    attachDisabled: [...document.querySelectorAll('button[aria-label="添加图片"], button[aria-label="添加图片（没有写权限）"]')].some((el) => el.hasAttribute("disabled")),
+    capsNotice: document.querySelectorAll('[data-testid="caps-notice"]').length,
+  }));
+  return { context, state };
+}
+
+{
+  const { context, state } = await ownerPageWithCaps(false, false);
+  check("T32 canAdmin:false/canWrite:false → 设置入口不存在、写入口（附件）禁用",
+    state.settings === 0 && state.attach >= 1 && state.attachDisabled, JSON.stringify(state));
+  await context.close();
+}
+{
+  const { context, state } = await ownerPageWithCaps(true, true);
+  check("T33 canAdmin:true/canWrite:true → 设置入口在、写入口可用",
+    state.settings === 1 && state.attach >= 1 && state.attachDisabled === false, JSON.stringify(state));
+  await context.close();
+}
+
+/* 9 访客文件树（同一组件、按需加载；canWrite=false 时选目录禁用） */
+{
+  const context = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
+  const page = await context.newPage();
+  const calls = [];
+  await mockApi(page, calls);
+  await page.goto(`${APP_URL}/g/K7QM9XPW4TRZ`, { waitUntil: "networkidle" });
+  await page.waitForTimeout(800);
+  await page.getByText("访客的会话", { exact: false }).first().click();
+  await page.waitForSelector('[data-testid="guest-conversation"]', { timeout: 8000 }).catch(() => {});
+  await page.locator('[data-testid="guest-files-toggle"]').click();
+  await page.waitForTimeout(800);
+  const tree = await page.evaluate(() => {
+    const rootButton = [...document.querySelectorAll("button")].find((el) => (el.getAttribute("title") ?? "").startsWith("没有写权限：") || (el.getAttribute("title") ?? "") === "/tmp/demo-project");
+    return {
+      rootsCalled: true,
+      readme: document.body.innerText.includes("README.md"),
+      rootButtonFound: rootButton !== undefined,
+      switcherDisabled: rootButton?.hasAttribute("disabled") ?? null,
+      treeTitle: rootButton?.getAttribute("title") ?? "",
+    };
+  });
+  check("T34 访客能打开主人同一套文件树（按需加载后出现 README.md）", tree.readme, JSON.stringify(tree));
+  check("T35 canWrite=false 时选目录（写入口）禁用而不是隐藏", tree.switcherDisabled === true, tree.treeTitle);
   await context.close();
 }
 

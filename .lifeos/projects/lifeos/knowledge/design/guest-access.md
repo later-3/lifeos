@@ -213,6 +213,41 @@ M1 的注册/登录/设置不动。
 
 **已知限制（B3b 由后端补）**：`GET .../messages` 不含工具条目——刷新后历史里的过程消失，只有实时能看到。
 
+## P2a：按权限渲染（2026-12-10）
+
+- 新增 `api/me.ts`：启动后**异步** `GET /api/me` → `{kind,user,capabilities:{canWrite,canAdmin}}`；界面入口只按 `capabilities` 决定
+  （设置入口、助手配置/删除、主人侧「访客」组、项目「＋」/概览、手机动作层设置项 → `canAdmin`；附件（写盘）→ `canWrite`）。
+  `principal.kind` 只保留给取数路径（启动取数/事件通道/发送 guard）。
+- 失败兜底：401 → 入口页照旧；403/网络/坏 JSON → 顶部「权限信息读取失败」提示但不崩；**404（路由未上线）→ 保持启动默认值**（主人 true、访客 false），不弹错。
+- 2026-12-10 实测：D2 分支与演示实例都**没有** `/api/me`（curl 43135 → SPA HTML），因此当前实际走"默认值"路径；接口落地后无需改 UI。
+
+## P2b：文件树 / 统计 / 思考同构（2026-12-10）
+
+- **文件树**：访客用主人同一个按需加载的 `FileTree`/`FilePanel`（`lazy` 已在 App 里）；访客对话区头部与无会话屏各有「文件」按钮（`guest-files-toggle`）。数据走同一 `/api/fs/*`（**D2 明确"不做文件树"**，按 grant 过滤留后端后续）；`canWrite=false` 时选目录/添加根**禁用**（不是隐藏整棵树）。
+- **响应统计**：流式行 `process.stats` 已供 `ResponseBar`（摘要非空，如「1 段思考」）。
+- **思考块**：`thinking` 帧进同一套 `applyStreamEvent` → 过程区渲染（与主人同一组件）。
+- `/api/me` 噪音：响应非 JSON（SPA 回退 200 + text/html）→ 按"路由未上线"用默认值，**不弹横幅**；只有 403/网络错误才提示。
+
+## 体验修复（2026-12-10 用户实测）
+
+- **不重复渲染**：一轮结束（`turn` 非 running / `done` / `error`）补拉历史**成功后清空流式块**并重置状态机；
+  渲染再加一道保险——历史最后一条 assistant 正文与流式正文相同就不渲染流式那条。
+- **输入区同款**：访客直接使用主人的 `Composer`（同一份组件、同一份工具条/附件行），命令清单为空；
+  `canWrite=false` 时附件（写盘）入口**禁用**（`aria-label` 带「没有写权限」），不隐藏整条栏。
+
+## 实时性补丁（2026-12-10 第二处）
+
+- **新会话的帧不再被丢**：`guestOwnSessions` 在 `createSession` 成功后加入新 id；列表刷新**合并**而不是覆盖
+  （否则刚建好、列表还没返回的会话会被这次刷新抹掉，其 turn/delta 全被丢弃 → 无实时、也不补拉）。
+- **发送成功清空输入框**：`Composer` 的 `clear()` 在 202/200 后调用（失败才 `setText` 回填）。
+
+## W3 · 身份收口（2026-12-10）
+
+- `principal` 只回答**取数前缀**（`/api` vs `/api/guest`）与事件/发送 guard；"能做什么"一律看 `/api/me` 的 `capabilities`。
+  会话行 `readOnly` 改按 `caps.canWrite`；`isOwner` 仅剩取数路径（启动取数/事件通道/发送 guard/访客左栏/ui-prefs 开关）。
+- 访客**不再调用** owner-only 端点：`/api/ui-prefs`（GET/PUT 全关，本地缓存照旧）与
+  `/api/agents/:id/projects/:pid/tasks`（左栏任务标签对访客不请求）。
+
 ## 验收
 
 - 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）、`frontend/test/guest-approval.mjs`（12 条：待批准/批准带改稿/批准原文/拒绝/空态/失败）、
