@@ -261,6 +261,14 @@ M1 的注册/登录/设置不动。
 - 渲染判据全部改 `== null` → 显示「—」；`groupCode()` / `inviteLink()` 对非字符串入参直接返回「—」（纯函数不抛）。
 - 用例：审计里放一条 `inviteId:null,userId:null,sessionId:null` 的行 + 「先点开关再开面板」→ 面板正常、无「面板加载失败」。
 
+## W10：审计从设置里删除（2026-12-10 用户拍板）
+
+- 用户原话：「审计从设置里彻底删掉（我也不关心长得像日志的审计）」；后端由 coder 补 detail + CLI，前端不再呈现。
+- 前端删除：`guest-admin` 的审计 state/`loadAudit`/渲染段；`api/guest` 的 `GuestAuditRow`/`AUDIT_ACTION_LABELS`/`guestApi.audit`。
+- 设置·访客只剩三块：**Agent 对外开关 / 邀请码 / 访客用户**；页面上没有任何「审计 / 活动 / 历史」字样。
+- 判据：`grep -rn "guest-audit\|GuestAudit\|AUDIT_ACTION\|guestApi.audit" frontend` = **0**；
+  `guest-owner` T17 三块顺序、T18 无审计字样、T18a 面板正常、T37a 点开关后仍三块。
+
 ## 验收
 
 - 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）、`frontend/test/guest-approval.mjs`（12 条：待批准/批准带改稿/批准原文/拒绝/空态/失败）、
