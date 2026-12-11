@@ -364,11 +364,18 @@ async function openGuestSection(page, calls, auditRows) {
   await page.waitForTimeout(300);
   await page.locator('[data-testid="guest-scope-project"]').first().selectOption("workspace");
   await page.waitForTimeout(300);
+  // W8：表单能力说明跟角色走，不得再出现「始终只读」（与可选角色矛盾）。表单还开着时断言。
+  const summary = await page.locator('[data-testid="guest-role-summary"]').innerText().catch(() => "");
+  const formText = await page.locator('[data-testid="guest-invite-form"]').innerText().catch(() => "");
+  check("T40 角色说明按角色给（runner：能运行命令、不能改文件），全文无「始终只读」",
+    /运行命令/.test(summary) && /不能改/.test(summary) && !/始终只读/.test(formText) && !/始终只读/.test(panelText),
+    `summary=${summary} | formHasAlwaysReadOnly=${/始终只读/.test(formText)}`);
   await page.locator('[data-testid="guest-save-invite"]').click();
   await page.waitForTimeout(800);
   check("T38 创建 runner 码 → POST body 含 role:\"runner\"", createdBody?.role === "runner", JSON.stringify(createdBody).slice(0, 120));
   const rowsText = await page.locator('[data-testid="guest-invites-card"]').innerText();
   check("T39 列表显示角色（可运行）", /角色：可运行/.test(rowsText), rowsText.replace(/\n/g, " | ").slice(0, 120));
+
   await context.close();
 }
 

@@ -44,6 +44,14 @@ async function mockApi(page, calls, options = {}) {
   await page.route((url) => new URL(url).pathname.startsWith("/api/"), async (route) => {
     const path = new URL(route.request().url()).pathname;
     calls.push(path);
+    /*
+     * W9：owner-only 端点按**真实后端**回 403（C2 默认拒绝）。
+     * 用来复现"切回标签页 → 访客页打 /groups、/api/agents/.../messages、/api/logs → 403"。
+     */
+    if (options.owner403 === true && (path.startsWith("/api/agents") || path === "/api/logs" || path === "/api/ui-prefs")) {
+      calls.push(`403 ${path}`);
+      return route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ error: { code: "forbidden", message: "访客无权访问这个接口" } }) });
+    }
     if (path === "/api/guest/invite/__probe__") return json(route, { valid: true, reason: null });
     if (path === "/api/guest/me") return json(route, { user: USER, invite: { id: "gi-1", note: "邀请", expiresAt: NOW } });
     if (path === "/api/guest/scopes") return json(route, {
@@ -166,6 +174,40 @@ async function mockApi(page, calls, options = {}) {
     /workspace/.test(left.sessions) && /docs/.test(left.sessions), left.sessions.slice(0, 120));
   check("T15 会话行 title 与主人同款（title.display）", /访客的会话/.test(left.sessions), left.sessions.slice(0, 120));
   check("T16 访客身份下没有主人侧的「访客」组", left.guestOwnerGroup === 0, `group=${left.guestOwnerGroup}`);
+  await context.close();
+}
+
+/* 1b W9：回前台/上网/聚焦时访客对账**只走 guest 端点**（owner 端点回 403 也不许打） */
+{
+  const context = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
+  const page = await context.newPage();
+  const calls = [];
+  const bad = [];
+  page.on("response", (response) => {
+    if (response.status() >= 400) bad.push(`${response.status()} ${new URL(response.url()).pathname}`);
+  });
+  await mockApi(page, calls, { owner403: true });
+  await page.goto(`${APP_URL}/g/K7QM9XPW4TRZ`, { waitUntil: "networkidle" });
+  await page.waitForTimeout(900);
+
+  const before = calls.filter((path) => path === "/api/guest/sessions").length;
+  const ownerBefore = calls.filter((path) => path.startsWith("/api/agents") || path === "/api/logs").length;
+  await page.evaluate(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("online"));
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.waitForTimeout(1800);
+  const after = calls.filter((path) => path === "/api/guest/sessions").length;
+  const ownerAfter = calls.filter((path) => path.startsWith("/api/agents") || path === "/api/logs").length;
+  const left = await page.evaluate(() => document.querySelector('[aria-label="会话列"]')?.innerText?.replace(/\n/g, " | ") ?? "");
+
+  check("T44 回前台/上网/聚焦后 **0 条 4xx**（owner 端点即使回 403 也不许打）", bad.length === 0, bad.slice(0, 4).join(" | "));
+  check("T45 访客对账走 guest 端点（/api/guest/sessions 再次请求）且不碰 /api/agents|/api/logs",
+    after > before && ownerAfter === ownerBefore,
+    `guestSessions ${before}→${after}；owner ${ownerBefore}→${ownerAfter}：${calls.filter((path) => path.startsWith("/api/")).slice(-6).join(" | ")}`);
+  check("T46 对账后左栏会话仍在（列表刷新成功，不是「加载失败」）",
+    /访客的会话/.test(left) && !/加载失败/.test(left), left.slice(0, 100));
   await context.close();
 }
 
