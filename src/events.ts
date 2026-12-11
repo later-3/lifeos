@@ -131,6 +131,15 @@ export type Focus = { agentId: string; sessionId: string; visible: boolean; watc
 export type Subscriber = {
   readonly id: string;
   focus?: Focus | undefined;
+  /**
+   * 这条连接**能不能收到**这条事件（reviewer r2-C1b）。
+   *
+   * 为什么由订阅方给、而不在 `deliver()` 里写规则：判定要用 `canSee(session, …)`，
+   * 而那个模块（guest/sessions → agent-host）反过来依赖本文件 —— 在这里 import 会成环。
+   * 于是把"怎么判"留给 event-socket（它已经有 principal），`deliver()` 只负责"一处调用"。
+   * 缺省（不提供）= 全部可见：SSE 兼容路径与既有测试走这条。
+   */
+  visible?(event: AgentEvent): boolean;
   /** 投递一条事件；返回 false = 过载或已断开，总线据此摘除。 */
   offer(event: AgentEvent): boolean;
   /** 被摘除时回调（HTTP 层在此关闭连接）。 */
@@ -153,6 +162,8 @@ function matchesFocus(focus: Focus | undefined, event: AgentEvent): boolean {
 }
 
 function deliver(reg: Registration, event: AgentEvent): void {
+  // **一处判身份**（r2-C1b）：投递前先问订阅方"这条你能不能看"，再判焦点。
+  if (reg.sub.visible !== undefined && !reg.sub.visible(event)) return;
   if (isDetailEvent(event.type) && !matchesFocus(reg.sub.focus, event)) return;
   if (reg.sub.offer(event)) return;
   registry.delete(reg.sub.id);
