@@ -52,6 +52,22 @@ export type { RunSnapshot } from "./session-runtime.ts";
 import { activeScopeOf, setSessionScope, type SessionScope } from "./session-scope.ts";
 import { DEFAULT_FEATURE_ID, readFeatureTitle } from "./feature.ts";
 
+/**
+ * 会话允许的工具集（D2/C3）：**落盘**，恢复时读回。
+ *
+ * 为什么必须落盘：`createHostedSession(..., toolNames)` 只在**创建**时生效；恢复路径原来不传 →
+ * 缺省 `ALL_TOOL_NAMES`，于是"访客会话重启后拿到 bash/write"（reviewer C3 实测）。
+ * 条目是 plain custom（不进模型上下文、不进界面消息），与 `lifeos_guest` / `lifeos_turn_origin` 同一手法。
+ */
+const ALLOWED_TOOLS_ENTRY = "lifeos_allowed_tools";
+/*
+ * 访客标记与"访客默认工具集"：**值**与 `src/guest/sessions.ts` 的 `GUEST_SESSION_ENTRY` / `GUEST_TOOL_NAMES` 相同，
+ * 但这里不 import 它们 —— guest/sessions 依赖 agent-host，反向 import 会成环。
+ * 一致性由 `test/guest-tools-persist.test.mjs` 断言（两处值漂了会红）。
+ */
+const GUEST_SESSION_MARKER = "lifeos_guest";
+const GUEST_DEFAULT_TOOLS = ["read", "grep", "find", "ls"] as const;
+
 /** 会话当前选中的 Task（自定义条目；不参与模型上下文）。存量兼容读，写侧用 session-scope。 */
 const ACTIVE_TASK_ENTRY = "lifeos_active_task";
 
@@ -471,6 +487,10 @@ export async function createSession(
   // 默认 Task（协议 §6.1）：每个 Agent × 项目一个。分片不在这里建：只有真正发起对话（每轮）才按当天日期建。
   const task = await ensureDefaultTask({ agentId, projectId });
   const manager = SessionManager.create(cwd, sessionDir(agentId, projectId));
+  // 落盘工具集（C3）：恢复时靠它还原，而不是靠"创建时传没传"。
+  if (toolNames !== undefined) {
+    manager.appendCustomEntry(ALLOWED_TOOLS_ENTRY, { tools: [...toolNames] });
+  }
   const { session, modelRuntime, modelLabel } = await createHostedSession(agentId, manager, "new", task.id, toolNames);
   const sessionId = manager.getSessionId();
   // 持久化 scope（协议 §3.7）：默认落到 f-default + 默认 task；一条原子写。
@@ -822,7 +842,9 @@ export async function getSession(agentId: string, sessionId: string, cwd?: strin
       await setSessionScope(manager, { projectId, featureId: DEFAULT_FEATURE_ID, taskId: task.id }, agentId);
     } catch { /* 项目已被移除等：保持无 Task，不阻断会话读取 */ }
   }
-  const { session, modelRuntime } = await createHostedSession(agentId, manager, "restored", taskId);
+  const { session, modelRuntime } = await createHostedSession(
+    agentId, manager, "restored", taskId, allowedToolsOf(manager),
+  );
   const restored: SessionState = { session, modelRuntime, ...(taskId !== undefined ? { taskId } : {}) };
   state.sessions.set(sessionId, restored);
   state.pending.delete(sessionId);
@@ -1134,6 +1156,37 @@ export function appendTurnOrigin(
     ...(turnId !== undefined ? { turnId } : {}),
     at: new Date().toISOString(),
   });
+}
+
+/**
+ * 会话落盘的工具集 → 数组；没有条目时返回 `undefined`（= 走 `ALL_TOOL_NAMES`）。
+ *
+ * **访客会话的兜底**：老会话（C3 之前建的）没有这个条目，但它有 `lifeos_guest` 标记 ——
+ * 那就按 viewer 的只读四件收窄（宁可少给，不可多给）。主人会话没有条目 → `undefined` → 全集（行为不变）。
+ */
+export function allowedToolsOf(manager: ReturnType<typeof SessionManager.open>): string[] | undefined {
+  const branch = manager.getBranch() as ReadonlyArray<{ type?: string; customType?: string; data?: unknown }>;
+  for (let i = branch.length - 1; i >= 0; i -= 1) {
+    const entry = branch[i];
+    if (entry?.type !== "custom" || entry.customType !== ALLOWED_TOOLS_ENTRY) continue;
+    const tools = (entry.data as { tools?: unknown } | undefined)?.tools;
+    if (!Array.isArray(tools)) continue;
+    const list = tools.filter((item): item is string => typeof item === "string" && item !== "");
+    return list.length > 0 ? list : undefined;
+  }
+  const isGuest = branch.some((entry) => entry?.type === "custom" && entry.customType === GUEST_SESSION_MARKER);
+  return isGuest ? [...GUEST_DEFAULT_TOOLS] : undefined;
+}
+
+/**
+ * **仅测试用**：把会话从内存态摘掉，模拟"进程重启后第一次打开"（走 `getSession()` 的恢复分支）。
+ *
+ * 生产路径没有任何调用点；之所以需要它：进程内的 `stateOf()` 映射跨测试共享，
+ * 不摘掉的话 `getSession()` 会直接命中内存态，测不到"落盘 → 恢复"这条链路。
+ */
+export function forgetSessionForRestartTest(agentId: string, sessionId: string): void {
+  stateOf(agentId).sessions.delete(sessionId);
+  stateOf(agentId).pending.delete(sessionId);
 }
 
 /** 会话当前这一轮的发起方（从分支末尾往前找，与 `activeTaskOf()` 同一手法）。 */
