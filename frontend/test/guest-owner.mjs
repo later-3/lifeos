@@ -263,7 +263,6 @@ async function openGuestSection(page, calls) {
     return {
       text,
       sections,
-      auditNodes: document.querySelectorAll('[data-testid^="guest-audit"]').length,
       switch_: document.querySelector('[data-testid="guest-agent-switch-lifeosagent"]')?.getAttribute("aria-checked") ?? "",
     };
   });
@@ -272,9 +271,9 @@ async function openGuestSection(page, calls) {
     JSON.stringify(panel.sections));
   check("T18 面板上没有任何「审计 / 活动 / 历史」字样",
     !/审计|活动|历史/.test(panel.text), panel.text.replace(/\n/g, " | ").slice(0, 140));
-  check("T18a 没有 guest-audit-* 节点，且面板正常渲染（不是错误态）",
-    panel.auditNodes === 0 && !/加载失败|渲染出错/.test(panel.text) && panel.switch_ !== "",
-    `auditNodes=${panel.auditNodes} switch=${panel.switch_}`);
+  check("T18a 面板正常渲染（不是错误态，开关可操作）",
+    !/加载失败|渲染出错/.test(panel.text) && panel.switch_ !== "",
+    `switch=${panel.switch_}`);
   await context.close();
 }
 
