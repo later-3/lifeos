@@ -108,7 +108,11 @@ async function mockApi(page, calls, options = {}) {
   const page = await context.newPage();
   const calls = [];
   const sockets = [];
+  const consoleErrors = [];
+  const pageErrors = [];
   page.on("websocket", (socket) => sockets.push(socket.url()));
+  page.on("console", (message) => { if (message.type() === "error") consoleErrors.push(message.text()); });
+  page.on("pageerror", (error) => pageErrors.push(String(error)));
   await mockApi(page, calls);
   await page.goto(`${APP_URL}/g/K7QM9XPW4TRZ`, { waitUntil: "networkidle" });
   await page.waitForTimeout(900);
@@ -144,6 +148,13 @@ async function mockApi(page, calls, options = {}) {
   check("T6 访客拿自己的身份（/api/guest/me 被调用）", calls.includes("/api/guest/me"));
   // B1 追加：访客也连同一条事件通道（不是轮询）。
   check("T6a 访客连接 /api/events（WebSocket）", sockets.some((url) => url.includes("/api/events")), sockets.slice(0, 2).join(" | "));
+
+  // W3：访客不调 owner-only 的 ui-prefs / tasks（否则 403）；console 无 403、无 pageerror。
+  const ownerOnly = calls.filter((path) => path === "/api/ui-prefs" || /\/tasks$/.test(path));
+  check("T6b 访客不发起 /api/ui-prefs 与 /tasks", ownerOnly.length === 0, ownerOnly.join(" | "));
+  const forbidden = consoleErrors.filter((text) => text.includes("403") || text.includes("Forbidden"));
+  check("T6c 访客页 console 无 403、无 pageerror", forbidden.length === 0 && pageErrors.length === 0,
+    `bad=${forbidden.slice(0, 2).join(" / ")}；pageerror=${pageErrors.slice(0, 2).join(" / ")}`);
 
   const left = await page.evaluate(() => ({
     agents: document.querySelector('[aria-label="助手列"]')?.innerText?.replace(/\n/g, " | ") ?? "",

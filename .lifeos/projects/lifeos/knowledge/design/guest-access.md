@@ -241,6 +241,13 @@ M1 的注册/登录/设置不动。
   （否则刚建好、列表还没返回的会话会被这次刷新抹掉，其 turn/delta 全被丢弃 → 无实时、也不补拉）。
 - **发送成功清空输入框**：`Composer` 的 `clear()` 在 202/200 后调用（失败才 `setText` 回填）。
 
+## W3 · 身份收口（2026-12-10）
+
+- `principal` 只回答**取数前缀**（`/api` vs `/api/guest`）与事件/发送 guard；"能做什么"一律看 `/api/me` 的 `capabilities`。
+  会话行 `readOnly` 改按 `caps.canWrite`；`isOwner` 仅剩取数路径（启动取数/事件通道/发送 guard/访客左栏/ui-prefs 开关）。
+- 访客**不再调用** owner-only 端点：`/api/ui-prefs`（GET/PUT 全关，本地缓存照旧）与
+  `/api/agents/:id/projects/:pid/tasks`（左栏任务标签对访客不请求）。
+
 ## 验收
 
 - 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）、`frontend/test/guest-approval.mjs`（12 条：待批准/批准带改稿/批准原文/拒绝/空态/失败）、
