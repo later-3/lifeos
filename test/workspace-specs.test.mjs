@@ -7,6 +7,7 @@ import { join, sep } from "node:path";
 import { installHome } from "../src/home.ts";
 import { buildPromptParts } from "../src/assembly.ts";
 import { createSession, getSession, deleteSession } from "../src/agent-host.ts";
+import { activeScopeOf } from "../src/session-scope.ts";
 import { createTask, ensureDailyShard, ensureDefaultTask, listTasks, localDate } from "../src/tasks.ts";
 import { registerProject } from "../src/projects.ts";
 import { ensureSharedWorkspace, readGlobalProject } from "../src/project-registry.ts";
@@ -70,7 +71,7 @@ test("默认 Task（协议 §6.1）：每 Agent×项目一个；当天分片按�
 
   const sessionId = await createSession("lifeosagent", home, "workspace");
   const state = await getSession("lifeosagent", sessionId, home);
-  assert.equal(state?.taskId, first.id, "会话应引用默认 Task（NNNN）");
+  assert.equal(activeScopeOf(state.session.sessionManager, "workspace").taskId, first.id, "会话指针应引用默认 Task（NNNN；T0 起读指针）");
   const parts = await buildPromptParts("lifeosagent", "workspace", first.id);
   assert.match(parts.harnessSection, /当前 Task · 0001-default\/task\.md/);
   assert.match(parts.harnessSection, /任务类型规则 · daily\/AGENTS\.md/);

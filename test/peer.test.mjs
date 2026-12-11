@@ -10,6 +10,7 @@ import { effectiveToolsOf } from "../src/tool-policy.ts";
 import { createAgent } from "../src/agents.ts";
 import { LIFEOS_TOOL_NAMES } from "../src/agent-tools.ts";
 import { PEER_ENTRY, peerConversation, resolvePeer } from "../src/peer.ts";
+import { activeScopeOf } from "../src/session-scope.ts";
 
 const setupHome = async () => {
   const home = await mkdtemp(join(tmpdir(), "lifeos-peer-"));
@@ -83,7 +84,7 @@ test("目标会话是完整 Life OS 会话：出现在它自己的项目里、�
     // Task 0072：期望从策略表派生（目标 Agent 不是管理员 → admin 档工具不在 active set 里）
     const expected = effectiveToolsOf({ id: target }).sort();
     assert.deepEqual(tools, expected, "目标会话的工具集 = 策略表给它的有效集");
-    assert.ok(state.taskId !== undefined, "应当带当前 Task（与普通会话一致）");
+    assert.ok(activeScopeOf(state.session.sessionManager, "workspace").taskId !== undefined, "应当带当前 Task 指针（与普通会话一致；T0 起内存腿已删，读指针）");
   } finally { await rm(home, { recursive: true, force: true }); }
 });
 
