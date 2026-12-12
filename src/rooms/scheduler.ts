@@ -29,7 +29,7 @@ import { resolveHome } from "../home.ts";
 import {
   appendRoomMessage,
   finishRoomTurn,
-  latestMessageMentioningUser,
+  latestUnansweredMentionOf,
   memberDisplayNames,
   readAgentCursor,
   readAgentRoomSession,
@@ -144,7 +144,7 @@ export function scheduleRoomTurns(message: RoomMessage): void {
     triggers.set(agentId, message.authorType === "agent" ? message.authorId : undefined);
   }
   if (message.authorType === "user" && message.mentions.all === false) {
-    const last = latestMessageMentioningUser(message.roomId, message.authorId);
+    const last = latestUnansweredMentionOf(message.roomId, message.authorId, message.seq);
     if (last !== undefined && last.authorType === "agent" && !triggers.has(last.authorId)) {
       triggers.set(last.authorId, undefined); // 被唤醒者跑完不需要再通知谁（触发链是用户）
       void log.info("rooms", "schedule", "用户答复了 @ 他的人 → 唤醒该 agent", {

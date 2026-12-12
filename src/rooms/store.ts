@@ -495,18 +495,26 @@ export function setAgentCursor(roomId: string, agentId: string, readSeq: number)
 }
 
 /**
- * 最近一条 mention 该 user 的消息（D1 第三行的查询）：
+ * 最近一条**还没被答过**的 mention（D1 第三行 / architect 2026-12-12 复核修订）：
  * 用户发言时用它判定“叫他人”——作者是 Agent 就唤醒它（用户答复裁判的闭环）。
- * 不限作者（D1 字面）：最近一条 mention 他是另一个用户 → 不唤醒任何 Agent。
+ *
+ * 窗口 = 「(用户上一条发言, 当前这条消息) 之间」的 mention —— 那才是“还没答的”：
+ * 用户答完之后再发言，之前的 mention 已被“越过”，不再重复唤醒
+ * （否则 seq5 @ 他一次，seq50/51/52 每条都白唤醒一次，且唤醒理由是假的）。
+ * 子查询带 `seq < 当前`：本查询发生在当前消息 append **之后**，不排除它窗口就恒空、闭环失效。
+ * 用户首次发言 → 子查询 0 → 窗口是全部历史（正确）。
+ * 多个 Agent 都在窗口内 @ 过他：只唤醒最近一个（R1 接受，todo 登记遗留）。
  */
-export function latestMessageMentioningUser(roomId: string, userId: string): RoomMessage | undefined {
+export function latestUnansweredMentionOf(roomId: string, userId: string, currentSeq: number): RoomMessage | undefined {
   const row = openGuestDb()
     .prepare(
       "SELECT * FROM room_messages WHERE room_id = ? AND json_valid(mention_json)"
       + " AND ? IN (SELECT CAST(j.value AS TEXT) FROM json_each(room_messages.mention_json, '$.users') j)"
+      + " AND seq > COALESCE((SELECT MAX(seq) FROM room_messages"
+      + "   WHERE room_id = ? AND author_type = 'user' AND author_id = ? AND seq < ?), 0)"
       + " ORDER BY seq DESC LIMIT 1",
     )
-    .get(roomId, userId) as Record<string, unknown> | undefined;
+    .get(roomId, userId, roomId, userId, currentSeq) as Record<string, unknown> | undefined;
   return row === undefined ? undefined : messageRowOf(row);
 }
 

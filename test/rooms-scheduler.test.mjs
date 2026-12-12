@@ -222,17 +222,29 @@ test("验收7a agent trigger notifies：agent 投影 @ 另一个 agent → 完�
   replyTexts.set(agentA, `回复-${agentA}`);
 });
 
-test("验收7b user reply wakes mentioner：agent @ 用户 → 用户答复 → 唤醒该 agent（裁判闭环）", async () => {
+test("验收7b user reply wakes mentioner：agent @ 用户 → 用户答复 → 唤醒该 agent（裁判闭环，含未答窗口）", async () => {
   const mark = calls.length;
   replyTexts.set(agentA, `@${ownerName} 你想先做哪个`);
   await say(`@${agentNameA} 我们规划一下`);   // A 跑，回复里 @ 用户
   await waitForIdle();
+  replyTexts.set(agentA, "好的，就做调度器"); // 唤醒轮的回复不带 @ —— 让循环到此为止，才能测“答完不再唤醒”
   await say("先做调度器");                     // 用户答复（无 @ 任何人）
   await waitForIdle();
   const wake = calls.slice(mark).filter((call) => call.agentId === agentA);
   assert.ok(wake.length >= 2, "用户答复后 A 被再次唤醒（规划轮 + 答复轮）");
   const lastCall = wake[wake.length - 1];
   assert.ok(lastCall.text.includes("先做调度器"), "唤醒轮的注入含用户答复正文");
+  // 未答窗口（architect 2026-12-12 复核）：答完之后再发一条无关消息，管家不得再被唤醒 ——
+  // 否则每次用户发言都白唤醒一次，且唤醒理由是假的（它以为自己刚问的被答了）。
+  const aCallsBefore = calls.filter((call) => call.agentId === agentA).length;
+  await say("（和规划无关的闲聊，不该唤醒任何人）");
+  await waitForIdle();
+  assert.equal(
+    calls.filter((call) => call.agentId === agentA).length,
+    aCallsBefore,
+    "答完之后的无关发言不再唤醒管家（窗口 = 用户上一条发言之后）",
+  );
+  replyTexts.delete(agentA);
 });
 
 test("验收7c user trigger silent：用户 @ 完成后零通知（只有投影）", async () => {
