@@ -153,6 +153,9 @@ import { markNoticesRead, readNotices, unreadCountOf } from "./notices.ts";
 import { isSafeSegment } from "./safe-segment.ts";
 import { parseOriginInput } from "./turn-origin.ts";
 import { registerGuestRoutes } from "./guest/routes.ts";
+import { registerRoomRoutes } from "./rooms/routes.ts";
+import { onRoomMessage } from "./rooms/scheduler.ts";
+import { setRoomMessageListener } from "./rooms/store.ts";
 import { identityGate, readIdentityUser, resolvePrincipal } from "./identity.ts";
 import { apiAccessOf, routeAllows } from "./authorize/routes.ts";
 import { readUser as readGuestUser } from "./guest/users.ts";
@@ -2315,6 +2318,13 @@ app.use(async (c, next) => {
   // 访客域（场景一 M1）：`/api/guest/*` 与 `PUT /api/agents/:id/external`。
   // 一整段在 `src/guest/routes.ts`，这里只有这一行接入（路由段归口，不把访客逻辑摊进 server.ts）。
   registerGuestRoutes(app);
+
+  // 房间（R1 · B1）：`/api/rooms*` 六条，业务在 `src/rooms/`，这里只有一行接入。
+  // 全部 owner-only（不进 routes.ts 的放行清单，默认拒绝自动生效）。
+  registerRoomRoutes(app);
+  // 房间触发与事件（R1 · B2）：B1 单槽监听器的唯一注入点 ——
+  // 先广播 room_message，再 scheduleRoomTurns（被 @ 才跑）；用户/投影两条写入路径都经这里。
+  setRoomMessageListener(onRoomMessage);
 
   // 静态产物（Task 0008）：
   // 1) 缓存分级 —— 带 hash 的 `/assets/*` 永久缓存；`index.html` / `sw.js` 一律回源校验。

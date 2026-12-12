@@ -1,0 +1,527 @@
+// 房间存储与业务动作（R1 · B1）：四张表的**唯一读写实现**（backend 2.6：业务动作只在共享模块，
+// HTTP 是外壳）。路由层不写 SQL。
+//
+// ## seq 语义（38 §9 AG2）
+//
+// `seq` 是**房间内服务端单调整数**（从 1 起），不用时间戳 —— 粗时钟会重复/回拨。
+// 分配：`BEGIN IMMEDIATE` 事务内 `MAX(seq)+1`（写锁独占，正常无并发冲突）；
+// `UNIQUE(room_id, seq)` 是防御纵深 —— 撞索引说明分配被并发绕过，**重试一次**，
+// 再撞就抛（连续两次说明有系统性问题，静默重试会把 bug 藏起来）。
+//
+// ## 变更钩子（B1 不发事件，B2 接到 /api/events）
+//
+// 与 `session-queue.ts` 的 `setQueueChangeListener` 同一手法：写侧唯一出口 `emit`，
+// 监听方注入。理由：一处写入、一处广播 —— 让 append 的各调用点自己发事件必然漏（backend 2.1）。
+import { randomUUID } from "node:crypto";
+import { listAgents } from "../agents.ts";
+import { log } from "../logging.ts";
+import { nowIso, num, openGuestDb, text, tx } from "../guest/db.ts";
+import { parseMentions, type MentionMember, type MentionResult } from "./mentions.ts";
+
+export type RoomMember = {
+  principalType: "user" | "agent";
+  principalId: string;
+  role: "owner" | "member";
+};
+
+export type RoomRecord = {
+  id: string;
+  title: string;
+  ownerUserId: string;
+  speakMode: string;
+  createdAt: string;
+  archivedAt?: string;
+  members: RoomMember[];
+};
+
+export type RoomMessage = {
+  id: string;
+  roomId: string;
+  seq: number;
+  authorType: "user" | "agent";
+  authorId: string;
+  text: string;
+  mentions: MentionResult;
+  triggerSeq?: number;
+  state: string;
+  createdAt: string;
+};
+
+/** 房间状态读：members + cursors + running/pending（B2 起真读 room_turns）。 */
+export type RoomState = {
+  members: RoomMember[];
+  cursors: Array<{ consumerType: "agent" | "user"; consumerId: string; readSeq: number; updatedAt?: string }>;
+  running: Array<{ agentId: string; triggerSeq: number; startedAt?: string }>;
+  pending: Array<{ agentId: string; triggerSeq: number }>;
+};
+
+/** 房间回合（room_turns 一行）：队列与串行语义的唯一载体（02-design 抽象定义）。 */
+export type RoomTurn = {
+  id: string;
+  roomId: string;
+  agentId: string;
+  triggerSeq: number;
+  state: "queued" | "running" | "done" | "error";
+  /** 跑完要唤醒的触发者（D1：agent 触发才填）；缺省 = 不通知。 */
+  notifyAgentId?: string;
+  /** 该 Agent 在本房间的 agent_session（首跑回填，D3）。 */
+  sessionId?: string;
+  createdAt: string;
+  updatedAt?: string;
+  finishedAt?: string;
+};
+
+/**
+ * 变更监听（B2 注入）：append 成功后调一次，参数是**写完之后的这条消息**。
+ * B1 不注册监听方（不发事件）；抛错不外泄 —— 通知不是事务的一部分。
+ */
+type MessageListener = (message: RoomMessage) => void;
+let onMessage: MessageListener | undefined;
+
+export function setRoomMessageListener(fn: MessageListener | undefined): void {
+  onMessage = fn;
+}
+
+function emit(message: RoomMessage): void {
+  try {
+    onMessage?.(message);
+  } catch (error) {
+    void log.warn("rooms", "emit", "房间消息监听方抛错（不影响消息本身）", {
+      details: { message: error instanceof Error ? error.message : String(error) },
+    });
+  }
+}
+
+// ---- 读 ----
+
+const memberRowOf = (row: Record<string, unknown>): RoomMember => ({
+  principalType: text(row, "principal_type") === "agent" ? "agent" : "user",
+  principalId: String(row.principal_id ?? ""),
+  role: text(row, "role") === "owner" ? "owner" : "member",
+});
+
+const messageRowOf = (row: Record<string, unknown>): RoomMessage => {
+  let mentions: MentionResult = { agents: [], users: [], all: false, unknown: [] };
+  const raw = text(row, "mention_json");
+  if (raw !== undefined) {
+    try {
+      const parsed = JSON.parse(raw) as MentionResult;
+      if (Array.isArray(parsed.agents) && Array.isArray(parsed.users) && Array.isArray(parsed.unknown)) {
+        mentions = parsed;
+      }
+    } catch {
+      // 存量脏数据按"无 mention"处理：读接口不因一行坏 JSON 全体 500（降级 + 不静默由日志层管）。
+    }
+  }
+  const triggerSeq = num(row, "trigger_seq");
+  return {
+    id: String(row.id ?? ""),
+    roomId: String(row.room_id ?? ""),
+    seq: num(row, "seq") ?? 0,
+    authorType: text(row, "author_type") === "agent" ? "agent" : "user",
+    authorId: String(row.author_id ?? ""),
+    text: String(row.text ?? ""),
+    mentions,
+    ...(triggerSeq !== undefined ? { triggerSeq } : {}),
+    state: text(row, "state") ?? "logged",
+    createdAt: String(row.created_at ?? ""),
+  };
+};
+
+function readMembers(roomId: string): RoomMember[] {
+  return openGuestDb()
+    .prepare("SELECT * FROM room_members WHERE room_id = ? ORDER BY joined_at, principal_id")
+    .all(roomId)
+    .map((row) => memberRowOf(row as Record<string, unknown>));
+}
+
+/**
+ * 房间成员显示名（B2）：agent 名来自 `agent.json.name`，user 名来自 users 表 username。
+ * @ 解析（appendRoomMessage）与增量注入署名（scheduler）共用这一个实现 ——
+ * backend 2.7：同一件事只有一处实现，两处各写一份迟早漂移。
+ */
+export async function memberDisplayNames(roomId: string): Promise<Map<string, string>> {
+  const db = openGuestDb();
+  const agents = await listAgents();
+  const map = new Map<string, string>();
+  for (const member of readMembers(roomId)) {
+    const name =
+      member.principalType === "agent"
+        ? agents.find((agent) => agent.id === member.principalId)?.name ?? member.principalId
+        : String(
+            (db.prepare("SELECT username FROM users WHERE id = ?").get(member.principalId) as
+              | { username?: unknown }
+              | undefined)?.username ?? member.principalId,
+          );
+    map.set(`${member.principalType}:${member.principalId}`, name);
+  }
+  return map;
+}
+
+export function readRoom(roomId: string): RoomRecord | undefined {
+  const row = openGuestDb().prepare("SELECT * FROM rooms WHERE id = ? AND archived_at IS NULL").get(roomId) as
+    | Record<string, unknown>
+    | undefined;
+  if (row === undefined) return undefined;
+  const archivedAt = text(row, "archived_at");
+  return {
+    id: String(row.id),
+    title: String(row.title),
+    ownerUserId: String(row.owner_user_id),
+    speakMode: text(row, "speak_mode") ?? "open",
+    createdAt: String(row.created_at),
+    ...(archivedAt !== undefined ? { archivedAt } : {}),
+    members: readMembers(roomId),
+  };
+}
+
+export function listRooms(): RoomRecord[] {
+  const rows = openGuestDb()
+    .prepare("SELECT id FROM rooms WHERE archived_at IS NULL ORDER BY created_at, id")
+    .all() as Array<Record<string, unknown>>;
+  return rows.map((row) => readRoom(String(row.id))).filter((room) => room !== undefined);
+}
+
+/**
+ * R1 的可见性：只有房主能进（外部成员 R2 再接）。`ownerUserId` 传当前 owner 用户的 id；
+ * 授权闸已把非 owner 挡成 403，这里是数据面的兜底（房主 ≠ 当前人）。
+ */
+export const canSeeRoom = (room: RoomRecord, ownerUserId: string): boolean => room.ownerUserId === ownerUserId;
+
+export function listRoomMessages(roomId: string, options: { before?: number; limit?: number } = {}): RoomMessage[] {
+  const limit = options.limit ?? 50;
+  const before = options.before;
+  const rows = (
+    before === undefined
+      ? openGuestDb()
+          .prepare("SELECT * FROM room_messages WHERE room_id = ? ORDER BY seq DESC LIMIT ?")
+          .all(roomId, limit)
+      : openGuestDb()
+          .prepare("SELECT * FROM room_messages WHERE room_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?")
+          .all(roomId, before, limit)
+  ) as Array<Record<string, unknown>>;
+  return rows.map(messageRowOf).reverse(); // 时间线顺序：seq 升序（旧 → 新）
+}
+
+export function readRoomState(roomId: string): RoomState {
+  const db = openGuestDb();
+  const cursorRows = db
+    .prepare("SELECT * FROM room_cursors WHERE room_id = ? ORDER BY consumer_type, consumer_id")
+    .all(roomId) as Array<Record<string, unknown>>;
+  const turnRows = db
+    .prepare("SELECT * FROM room_turns WHERE room_id = ? AND state IN ('running','queued') ORDER BY trigger_seq")
+    .all(roomId) as Array<Record<string, unknown>>;
+  const running: RoomState["running"] = [];
+  const pending: RoomState["pending"] = [];
+  for (const row of turnRows) {
+    const entry = { agentId: String(row.agent_id ?? ""), triggerSeq: num(row, "trigger_seq") ?? 0 };
+    if (text(row, "state") === "running") {
+      const startedAt = text(row, "updated_at");
+      running.push(startedAt !== undefined ? { ...entry, startedAt } : entry);
+    } else pending.push(entry);
+  }
+  return {
+    members: readMembers(roomId),
+    cursors: cursorRows.map((row) => {
+      const updatedAt = text(row, "updated_at");
+      return {
+        consumerType: text(row, "consumer_type") === "agent" ? "agent" : "user",
+        consumerId: String(row.consumer_id ?? ""),
+        readSeq: num(row, "read_seq") ?? 0,
+        ...(updatedAt !== undefined ? { updatedAt } : {}),
+      };
+    }),
+    running,
+    pending,
+  };
+}
+
+// ---- 写 ----
+
+/**
+ * 建房（每次调用都是新房间 —— 房间没有自然键，"同名建房"是合法动作）。
+ *
+ * 同名拒绝（任务书 §2"歧义不进解析层"）：`agentIds` 里任意两个 Agent 显示名相同，
+ * 或与房内已有成员显示名（含房主 username）相同 → 报错，**建房前**就挡，
+ * 不让 @ 解析层面对"一个名字两个人"。
+ */
+export async function createRoom(input: {
+  title: string;
+  agentIds: string[];
+  ownerUserId: string;
+  ownerUsername: string;
+}): Promise<{ ok: true; room: RoomRecord } | { ok: false; code: string; message: string }> {
+  const title = input.title.trim();
+  if (title === "") return { ok: false, code: "invalid_request", message: "title 不能为空" };
+
+  // Agent 存在性 + 显示名：一次读全量 Agent（R1 房间数小，可接受）。
+  const agents = await listAgents();
+  const unknownAgent = input.agentIds.find((id) => !agents.some((agent) => agent.id === id));
+  if (unknownAgent !== undefined) {
+    return { ok: false, code: "invalid_request", message: `agent 不存在：${unknownAgent}` };
+  }
+  const agentNameOf = (id: string): string => agents.find((agent) => agent.id === id)?.name ?? id;
+  const names = [
+    { name: input.ownerUsername, why: "房主" },
+    ...input.agentIds.map((id) => ({ name: agentNameOf(id), why: `agent ${id}` })),
+  ];
+  for (let i = 0; i < names.length; i += 1) {
+    for (let j = i + 1; j < names.length; j += 1) {
+      const a = names[i];
+      const b = names[j];
+      if (a === undefined || b === undefined) continue;
+      if (a.name === b.name && a.name !== "") {
+        return {
+          ok: false,
+          code: "invalid_request",
+          message: `成员显示名重复（"${a.name}"：${a.why} 与 ${b.why}）—— @ 解析会歧义，拒绝入房`,
+        };
+      }
+    }
+  }
+
+  const id = `room-${randomUUID()}`;
+  const at = nowIso();
+  const db = openGuestDb();
+  tx(db, () => {
+    db.prepare("INSERT INTO rooms(id, title, owner_user_id, speak_mode, created_at) VALUES(?, ?, ?, 'open', ?)").run(
+      id, title, input.ownerUserId, at,
+    );
+    const insert = db.prepare(
+      "INSERT INTO room_members(room_id, principal_type, principal_id, role, joined_at) VALUES(?, ?, ?, ?, ?)",
+    );
+    insert.run(id, "user", input.ownerUserId, "owner", at);
+    for (const agentId of input.agentIds) insert.run(id, "agent", agentId, "member", at);
+  });
+  const room = readRoom(id);
+  if (room === undefined) throw new Error(`房间刚建就读不到：${id}`);
+  return { ok: true, room };
+}
+
+/**
+ * 追加一条消息（房间入口的**唯一写入点**）：
+ * 权限在路由层已过闸 → 这里解析 @ → 事务内分配 seq → 落库 → emit 钩子。
+ * **不触发任何模型**：本文件不 import runTurn/dispatch（B2 才接触发）。
+ */
+export async function appendRoomMessage(input: {
+  roomId: string;
+  authorType: "user" | "agent";
+  authorId: string;
+  text: string;
+  /**
+   * 投影特例（D4）：agent 这轮没说话 → 落 `state="no_text"` 的空文本行（时间线可见，不冒充回复）。
+   * 只有 no_text 允许空文本；其余状态空文本照旧拒绝。
+   */
+  state?: string;
+}): Promise<{ ok: true; message: RoomMessage } | { ok: false; code: string; message: string }> {
+  const state = input.state ?? "logged";
+  const body = input.text.trim();
+  if (body === "" && state !== "no_text") return { ok: false, code: "invalid_request", message: "text 不能为空" };
+  const db = openGuestDb();
+  const room = db.prepare("SELECT id FROM rooms WHERE id = ? AND archived_at IS NULL").get(input.roomId);
+  if (room === undefined) return { ok: false, code: "not_found", message: "房间不存在" };
+
+  // @ 解析的成员表：agent 显示名（agent.json.name）+ user 显示名（username）——与增量注入共用一处解析。
+  const names = await memberDisplayNames(input.roomId);
+  const members: MentionMember[] = readMembers(input.roomId).map((member) => ({
+    principalType: member.principalType,
+    principalId: member.principalId,
+    name: names.get(`${member.principalType}:${member.principalId}`) ?? member.principalId,
+  }));
+
+  const mentions = parseMentions(body, members);
+  const attempt = (): RoomMessage =>
+    tx(db, () => {
+      const maxRow = db.prepare("SELECT MAX(seq) AS max_seq FROM room_messages WHERE room_id = ?").get(input.roomId) as
+        | Record<string, unknown>
+        | undefined;
+      const nextSeq = ((maxRow === undefined ? undefined : num(maxRow, "max_seq")) ?? 0) + 1;
+      const id = `rm-${randomUUID()}`;
+      const at = nowIso();
+      db.prepare(
+        "INSERT INTO room_messages(id, room_id, seq, author_type, author_id, text, mention_json, trigger_seq, state, created_at)"
+        + " VALUES(?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+      ).run(id, input.roomId, nextSeq, input.authorType, input.authorId, body, JSON.stringify(mentions), state, at);
+      return {
+        id, roomId: input.roomId, seq: nextSeq, authorType: input.authorType, authorId: input.authorId,
+        text: body, mentions, state, createdAt: at,
+      };
+    });
+  let message: RoomMessage;
+  try {
+    message = attempt();
+  } catch (error) {
+    // UNIQUE(room_id, seq) 被撞：并发绕过了写锁（不该发生）—— 重试一次（architect 2026-12-12 拍板）。
+    if (!(error instanceof Error && /UNIQUE constraint failed/i.test(error.message))) throw error;
+    void log.warn("rooms", "appendRoomMessage", "seq 唯一索引冲突，重试一次", {
+      details: { roomId: input.roomId },
+    });
+    message = attempt(); // 再撞就抛出去 —— 连续两次是系统性问题，不是竞态
+  }
+  emit(message);
+  return { ok: true, message };
+}
+
+// ---- 回合队列（R1 · B2）：room_turns 的唯一读写实现 ----
+
+const turnRowOf = (row: Record<string, unknown>): RoomTurn => {
+  const notifyAgentId = text(row, "notify_agent_id");
+  const sessionId = text(row, "session_id");
+  const updatedAt = text(row, "updated_at");
+  const finishedAt = text(row, "finished_at");
+  const state = text(row, "state");
+  return {
+    id: String(row.id ?? ""),
+    roomId: String(row.room_id ?? ""),
+    agentId: String(row.agent_id ?? ""),
+    triggerSeq: num(row, "trigger_seq") ?? 0,
+    state: state === "running" || state === "done" || state === "error" ? state : "queued",
+    ...(notifyAgentId !== undefined && notifyAgentId !== "" ? { notifyAgentId } : {}),
+    ...(sessionId !== undefined && sessionId !== "" ? { sessionId } : {}),
+    createdAt: String(row.created_at ?? ""),
+    ...(updatedAt !== undefined ? { updatedAt } : {}),
+    ...(finishedAt !== undefined ? { finishedAt } : {}),
+  };
+};
+
+/**
+ * 排队（合并规则的任务书 §1 / 37 §3.2，一处实现）：同 Agent 已有 queued turn →
+ * `trigger_seq` 取较大（一次回复覆盖多条 @），`notify_agent_id` 保留第一个 agent 触发者
+ * （合并时新触发者若为 agent 且尚无 → 补填；不覆盖已有的，D1 从简 + log 观察）。
+ * 不新建行的意义：验收 6“只跑一次”由此保证。
+ */
+export function upsertQueuedTurn(input: {
+  roomId: string;
+  agentId: string;
+  triggerSeq: number;
+  notifyAgentId?: string;
+}): RoomTurn {
+  const db = openGuestDb();
+  return tx(db, () => {
+    const existing = db
+      .prepare("SELECT * FROM room_turns WHERE room_id = ? AND agent_id = ? AND state = 'queued' ORDER BY created_at LIMIT 1")
+      .get(input.roomId, input.agentId) as Record<string, unknown> | undefined;
+    const at = nowIso();
+    if (existing !== undefined) {
+      const turn = turnRowOf(existing);
+      const mergedSeq = Math.max(turn.triggerSeq, input.triggerSeq);
+      const notify = turn.notifyAgentId ?? input.notifyAgentId;
+      db.prepare("UPDATE room_turns SET trigger_seq = ?, notify_agent_id = ?, updated_at = ? WHERE id = ?").run(
+        mergedSeq, notify ?? null, at, turn.id,
+      );
+      return {
+        ...turn,
+        triggerSeq: mergedSeq,
+        ...(notify !== undefined && notify !== "" ? { notifyAgentId: notify } : {}),
+        updatedAt: at,
+      };
+    }
+    const id = `rt-${randomUUID()}`;
+    db.prepare(
+      "INSERT INTO room_turns(id, room_id, agent_id, trigger_seq, state, notify_agent_id, created_at) VALUES(?, ?, ?, ?, 'queued', ?, ?)",
+    ).run(id, input.roomId, input.agentId, input.triggerSeq, input.notifyAgentId ?? null, at);
+    return {
+      id, roomId: input.roomId, agentId: input.agentId, triggerSeq: input.triggerSeq, state: "queued" as const,
+      ...(input.notifyAgentId !== undefined && input.notifyAgentId !== "" ? { notifyAgentId: input.notifyAgentId } : {}),
+      createdAt: at,
+    };
+  });
+}
+
+/**
+ * 抢占队首（任务书 §1“DB 事务抢占”）：`BEGIN IMMEDIATE` 内取 trigger_seq 最小的 queued，
+ * 翻成 running。partial UNIQUE(room_id) WHERE state='running' 是防御纵深 —— 正常路径
+ * 靠“事务内先查 running”返回 undefined（调用方记 debug log，D1 追加项）；
+ * 撞索引说明分配被并发绕过（不该发生）→ 抛出去当系统性问题（与 seq 撞索引同一处理思路）。
+ */
+export function tryClaimNextTurn(roomId: string): RoomTurn | undefined {
+  const db = openGuestDb();
+  return tx(db, () => {
+    const runningRow = db
+      .prepare("SELECT id FROM room_turns WHERE room_id = ? AND state = 'running' LIMIT 1")
+      .get(roomId);
+    if (runningRow !== undefined) return undefined; // 有人在跑：由收尾的 tryRunNext 链式拉起
+    const next = db
+      .prepare("SELECT * FROM room_turns WHERE room_id = ? AND state = 'queued' ORDER BY trigger_seq, created_at LIMIT 1")
+      .get(roomId) as Record<string, unknown> | undefined;
+    if (next === undefined) return undefined;
+    const turn = turnRowOf(next);
+    const at = nowIso();
+    db.prepare("UPDATE room_turns SET state = 'running', updated_at = ? WHERE id = ? AND state = 'queued'").run(at, turn.id);
+    return { ...turn, state: "running" as const, updatedAt: at };
+  });
+}
+
+/** 回合收尾：翻终态（done/error）。finally 语义的一部分 —— 单条失败不卡队列。 */
+export function finishRoomTurn(turnId: string, state: "done" | "error"): void {
+  const db = openGuestDb();
+  const at = nowIso();
+  db.prepare("UPDATE room_turns SET state = ?, finished_at = ?, updated_at = ? WHERE id = ?").run(state, at, at, turnId);
+}
+
+/** 首跑建会话后回填（D3：agent_session 的登记处，“child 数” = 该房该 Agent 非空 session_id 的去重数）。 */
+export function setRoomTurnSession(turnId: string, sessionId: string): void {
+  const db = openGuestDb();
+  db.prepare("UPDATE room_turns SET session_id = ?, updated_at = ? WHERE id = ? AND session_id IS NULL").run(
+    sessionId, nowIso(), turnId,
+  );
+}
+
+/** 该 Agent 在本房间的既有 agent_session（复用判据：任意一条历史 turn 的非空 session_id）。 */
+export function readAgentRoomSession(roomId: string, agentId: string): string | undefined {
+  const row = openGuestDb()
+    .prepare("SELECT session_id FROM room_turns WHERE room_id = ? AND agent_id = ? AND session_id IS NOT NULL ORDER BY created_at DESC LIMIT 1")
+    .get(roomId, agentId) as { session_id?: unknown } | undefined;
+  const id = row?.session_id;
+  return typeof id === "string" && id !== "" ? id : undefined;
+}
+
+/** 该 Agent 在本房间的已读游标（无行 = 0：首次被 @ 从头注入）。 */
+export function readAgentCursor(roomId: string, agentId: string): number {
+  const row = openGuestDb()
+    .prepare("SELECT read_seq FROM room_cursors WHERE room_id = ? AND consumer_type = 'agent' AND consumer_id = ?")
+    .get(roomId, agentId) as { read_seq?: unknown } | undefined;
+  const seq = row?.read_seq;
+  return typeof seq === "number" ? seq : 0;
+}
+
+/** 注入完成后推进游标（验收 3 的 read_seq 前进）。UPSERT：首次写也成立。 */
+export function setAgentCursor(roomId: string, agentId: string, readSeq: number): void {
+  const db = openGuestDb();
+  db.prepare(
+    "INSERT INTO room_cursors(room_id, consumer_type, consumer_id, read_seq, updated_at) VALUES(?, 'agent', ?, ?, ?)"
+    + " ON CONFLICT(room_id, consumer_type, consumer_id) DO UPDATE SET read_seq = excluded.read_seq, updated_at = excluded.updated_at",
+  ).run(roomId, agentId, readSeq, nowIso());
+}
+
+/**
+ * 最近一条**还没被答过**的 mention（D1 第三行 / architect 2026-12-12 复核修订）：
+ * 用户发言时用它判定“叫他人”——作者是 Agent 就唤醒它（用户答复裁判的闭环）。
+ *
+ * 窗口 = 「(用户上一条发言, 当前这条消息) 之间」的 mention —— 那才是“还没答的”：
+ * 用户答完之后再发言，之前的 mention 已被“越过”，不再重复唤醒
+ * （否则 seq5 @ 他一次，seq50/51/52 每条都白唤醒一次，且唤醒理由是假的）。
+ * 子查询带 `seq < 当前`：本查询发生在当前消息 append **之后**，不排除它窗口就恒空、闭环失效。
+ * 用户首次发言 → 子查询 0 → 窗口是全部历史（正确）。
+ * 多个 Agent 都在窗口内 @ 过他：只唤醒最近一个（R1 接受，todo 登记遗留）。
+ */
+export function latestUnansweredMentionOf(roomId: string, userId: string, currentSeq: number): RoomMessage | undefined {
+  const row = openGuestDb()
+    .prepare(
+      "SELECT * FROM room_messages WHERE room_id = ? AND json_valid(mention_json)"
+      + " AND ? IN (SELECT CAST(j.value AS TEXT) FROM json_each(room_messages.mention_json, '$.users') j)"
+      + " AND seq > COALESCE((SELECT MAX(seq) FROM room_messages"
+      + "   WHERE room_id = ? AND author_type = 'user' AND author_id = ? AND seq < ?), 0)"
+      + " ORDER BY seq DESC LIMIT 1",
+    )
+    .get(roomId, userId, roomId, userId, currentSeq) as Record<string, unknown> | undefined;
+  return row === undefined ? undefined : messageRowOf(row);
+}
+
+/** 读一段增量（seq 升序）：`from < seq <= to`，注入边界（任务书 §3）。 */
+export function readRoomMessagesBetween(roomId: string, from: number, to: number): RoomMessage[] {
+  const rows = openGuestDb()
+    .prepare("SELECT * FROM room_messages WHERE room_id = ? AND seq > ? AND seq <= ? ORDER BY seq")
+    .all(roomId, from, to) as Array<Record<string, unknown>>;
+  return rows.map(messageRowOf);
+}

@@ -95,7 +95,13 @@ export type ToolContext = {
  */
 type DispatchOutcome = { queued: boolean } | { failed: string };
 
-async function dispatchPeerTurn(
+/**
+ * 对某个 Agent 的某条会话投一轮（busy 排队 / idle 占位起跑）。
+ *
+ * R1·B2 起从 `lifeos_send` 的 back 投递复用（D1/D2 拍板：agent 触发 → 完成时投回它的会话），
+ * 故导出；排队/占位/冻结判据仍然只此一处（backend 2.1：发言权只有一处判定）。
+ */
+export async function dispatchPeerTurn(
   agentId: string,
   sessionId: string,
   text: string,
