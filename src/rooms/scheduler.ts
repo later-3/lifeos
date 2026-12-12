@@ -195,12 +195,26 @@ async function executeTurn(room: RoomRecord, turn: RoomTurn): Promise<void> {
     // 2. 增量边界（任务书 §3）：seq > cursor.read_seq AND seq <= trigger_seq。
     const cursor = readAgentCursor(room.id, turn.agentId);
     const incremental = readRoomMessagesBetween(room.id, cursor, turn.triggerSeq);
-    const text = await composeBatch(room, incremental, cursor);
+    const names = await memberDisplayNames(room.id);
+    const text = composeBatch(room, incremental, cursor, names);
 
-    // 3. 跑（origin kind:"batch"，42 §2-B2；HTTP 入参造不出它 —— 只能由调度器写）。
+    // 3. 跑（origin kind:"batch"，D9 统一形状：origins 是基座 = 这批消息作者去重 user/agent 各一条，
+    // roomId/triggerSeq 只是房间增量的可选附加；HTTP 入参造不出它 —— 只能由调度器写）。
+    const origins: TurnOrigin[] = [];
+    for (const message of incremental) {
+      const name = names.get(`${message.authorType}:${message.authorId}`);
+      const candidate: TurnOrigin = message.authorType === "agent"
+        ? { kind: "agent", agentId: message.authorId, ...(name !== undefined && name !== "" ? { name } : {}) }
+        : { kind: "user" };
+      const duplicated = origins.some((existing) =>
+        candidate.kind === "agent" && existing.kind === "agent"
+          ? existing.agentId === candidate.agentId
+          : existing.kind === candidate.kind);
+      if (!duplicated) origins.push(candidate);
+    }
     const result = await executor({
       agentId: turn.agentId, sessionId, text,
-      origin: { kind: "batch", roomId: room.id, triggerSeq: turn.triggerSeq },
+      origin: { kind: "batch", origins, roomId: room.id, triggerSeq: turn.triggerSeq },
     });
 
     // 4. 投影 + 游标（成功路径）。失败路径 turn 标 error，队列由 finally 拉起（单条失败不卡房间）。
@@ -253,8 +267,12 @@ async function executeTurn(room: RoomRecord, turn: RoomTurn): Promise<void> {
 /** 首跑建会话的默认实现见 `defaultSessionCreator`（37 §2 ③：真 Pi 会话 + lifeos_room 标记，登记在 room_turns）。 */
 
 /** 注入文本（37 §3.3）：一条合成 user 消息，编号 + 作者 + 时间 + 正文，**作者必写**。 */
-async function composeBatch(room: RoomRecord, messages: RoomMessage[], cursor: number): Promise<string> {
-  const names = await memberDisplayNames(room.id);
+function composeBatch(
+  room: RoomRecord,
+  messages: RoomMessage[],
+  cursor: number,
+  names: Map<string, string>,
+): string {
   const nameOf = (message: RoomMessage): string =>
     names.get(`${message.authorType}:${message.authorId}`) ?? message.authorId;
   const lines = messages.map((message) => {

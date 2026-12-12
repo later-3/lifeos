@@ -298,3 +298,23 @@ test("batch origin 不能从 HTTP 造（白名单外）", () => {
   const verdict = parseOriginInput({ kind: "batch", roomId, triggerSeq: 1 });
   assert.equal(verdict.ok, false, "HTTP origin 白名单不含 batch");
 });
+
+test("D9 房间批 speaker：不含「用户本人」且列出作者（origins 基座 + roomId 附加）", async () => {
+  // 真实链路跑一轮（作者 = owner 用户 + agentB 上一轮投影），取 executor 收到的 origin 验 speakerSection。
+  replyTexts.set(agentB, `回复-${agentB}`);
+  await say(`@${agentNameB} D9 检查`);
+  await waitForIdle();
+  const last = calls[calls.length - 1];
+  assert.equal(last.origin.kind, "batch");
+  assert.ok(last.origin.roomId !== undefined, "房间批带 roomId");
+  assert.ok(Array.isArray(last.origin.origins), "D9：origins 必填（基座）");
+  const labels = last.origin.origins.map((inner) => inner.kind === "agent" ? inner.name ?? inner.agentId : "用户");
+  assert.ok(labels.includes("用户"), "origins 含用户来源");
+  assert.ok(labels.some((label) => label === agentNameB || label === agentNameA), "origins 含 agent 来源（显示名）");
+  const { speakerSection } = await import("../src/turn-origin.ts");
+  const section = speakerSection(last.origin);
+  assert.match(section, /房间增量/, "speaker 标「房间增量」（roomId 存在）");
+  assert.match(section, new RegExp(String(labels.filter((l) => l !== "用户").at(-1))), "speaker 列出 agent 作者名");
+  assert.doesNotMatch(section, /用户本人/, "speaker 不说「用户本人」（D9）");
+  replyTexts.delete(agentB);
+});

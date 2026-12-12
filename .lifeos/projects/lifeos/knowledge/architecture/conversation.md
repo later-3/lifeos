@@ -418,9 +418,27 @@ Task 0028 的 `knowledge/ws-transport.md`（`agents/coder/projects/lifeos/tasks/
 
   | 上一轮怎么结束 | 判据 | 队列 |
   |---|---|---|
-  | 正常完成 | `aborted === false` 且无 `failedKind` | **自动**发下一条 |
+  | 正常完成 | `aborted === false` 且无 `failedKind` | **一次吃完**：受预算取走全部，拼一轮（2026-12-12 · Task 0019） |
   | 手动打断 | `abortRequested` 命中 | 不发、保留（等用户点「继续发送」） |
   | 异常结束 | 走 catch 分支 / `failedKind` | 不发、保留 + 写通知 |
+
+- **一次吃完（2026-12-12 · Task 0019「R1-B3」，用户提出「忙完一次吃完，不要逐条」）**：
+  `done` 时不再 `shiftQueued` 取一条，而是**按预算取前 k 条拼一轮**：
+  - **预算**：注入的「剩余上下文 token」（agent-host 注入 `setQueueBudget`，取 Pi `getContextUsage()`；
+    tokens 未知/窗口无效 → **不截断**——宁可一大轮也不静默丢条；不自造比例、不自造固定条数）。
+    首条超预算也发（进度保证：卡死比超预算更糟）。每批把 `items/chars/budget` 写进日志，给将来定数字做观测依据。
+  - **拼装**：`#N · 作者 · 时间` + 正文，作者必须写清（否则模型把几个人的话当一个人说）；图随批合并下发。
+  - **合成轮 origin = `kind:"batch"`**（带全部来源）：不能记 user（把「用户本人在说」说错比不说更糟），
+    也不能只记第一条（其余人被当成它）。`speakerSection` 渲染「本轮是队列合并（N 条，来自 A / B / C）」。
+    只由队列下发器在服务端构造，HTTP 入参不收。
+  - **回执扇出**：批内 `from.kind==="agent"` 的项，由**服务端**在真 done 后逐条代发回执
+    （`deliverBatchReceipts`，复用 back 投递路径），文本 = 同一份结论 + 「与另外 N-1 条一并处理」。
+    原因：合成轮 origin 只有一份，模型自调 back 只能对上一个发起方，其余 N-1 个会永远等。
+  - **delegate 派活项不进批**：`via==="lifeos_delegate"` 且带 `callId` 的项要求执行方模型自己 back
+    （逐条核销 + 汇合）；批内含它 → 整批拆开走旧单条路径（log 原因）。汇合通知（无 callId）可进批。
+    反转条件：实现了批内 delegate 核销再放开（todo）。
+  - **k=1 → 旧单条路径逐字保留**（origin=条目 from，模型照旧自己 back；单条场景零变化）。
+  - 失败整批放回队首保持原序 + 一条 `queue_failed` 通知（`takeQueuedBatch` / `restoreBatch`）。
 
 - **下发必须在占位释放之后**：下发 = 起新的一轮 = 要 `reserveTurn`，而这一轮要到 `finally` 才释放。
   所以收尾分支只**记结局**（`queueEnding`），`finally` 之后才真正下发（写在分支里必然拿到 failed，实测）。
