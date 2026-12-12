@@ -347,10 +347,19 @@ export function Row({ selected = false, className = "", children, onClick, testI
                 onBlur={() => onRenameCancel?.()}
                 onClick={(event) => event.stopPropagation()}
                 className="min-w-0 rounded-control bg-surface px-1 text-body text-ink-900 ring-1 ring-accent" />
+            ) : titleLead === undefined ? (
+              /*
+               * 没有图标时**保持原 DOM**（直接子 span）。这不是洁癖：`span.truncate` 作为
+               * flex-col 的直接子项会被 stretch 到整行宽；包进一层 row-flex 后它只剩内容宽，
+               * 行尾槽夹具（`[data-slot-fixture="bare"]`）的「标题右缘 = 行右缘」会当场变红。
+               */
+              <span className={`truncate text-body ${titleFallback ? "font-mono text-nav-muted" : "text-ink-900"}`}
+                data-fallback={titleFallback ? "id" : undefined}
+                title={titleFallback ? "这条会话还没有标题（显示的是会话 id）" : undefined}>{title}</span>
             ) : (
               <span className="flex min-w-0 items-center gap-1.5">
-                {titleLead !== undefined && <span className="shrink-0 text-ink-500" aria-hidden="true">{titleLead}</span>}
-                <span className={`truncate text-body ${titleFallback ? "font-mono text-nav-muted" : "text-ink-900"}`}
+                <span className="shrink-0 text-ink-500" aria-hidden="true">{titleLead}</span>
+                <span className={`min-w-0 flex-1 truncate text-body ${titleFallback ? "font-mono text-nav-muted" : "text-ink-900"}`}
                   data-fallback={titleFallback ? "id" : undefined}
                   title={titleFallback ? "这条会话还没有标题（显示的是会话 id）" : undefined}>{title}</span>
               </span>
