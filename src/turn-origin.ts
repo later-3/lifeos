@@ -77,7 +77,14 @@ export type TurnOrigin =
      * 缺省 = 老回执 / 执行者没有指针：显示侧不猜，直接不显示。
      */
     initiatorTaskId?: string;
-  };
+  }
+  /**
+   * 队列合并轮（Task 0019 · R1-B3「一次吃完」）：这一轮的输入是**多条排队消息**拼成的，
+   * 来自多个发起方。不能记成 `user`（把"用户本人在说"说错比不说更糟），
+   * 也不能只记第一条的 origin（其余人会被当成它）——所以整批各带一份。
+   * 只由队列下发器（`queue-dispatch.ts`）在服务端构造；HTTP 入参不收（`parseOriginInput` 只认 user/agent）。
+   */
+  | { kind: "batch"; origins: TurnOrigin[] };
 
 export const USER_ORIGIN: TurnOrigin = { kind: "user" };
 
@@ -95,12 +102,26 @@ export type StoredOrigin = {
   initiatorTaskId?: unknown;
   callId?: unknown;
   receipt?: unknown;
+  origins?: unknown;
   at?: unknown;
 };
 
 /** 把落盘的 data 解析成 `TurnOrigin`；解析不出来 → undefined（**绝不猜**）。 */
 export function parseOrigin(data: StoredOrigin | undefined): TurnOrigin | undefined {
   if (data === undefined) return undefined;
+  if (data.kind === "batch") {
+    /*
+     * 队列合并轮（0019）：内层逐个按 `parseOrigin` 解析，解不出的**跳过**（不猜、不编）；
+     * 一条都解不出 → undefined（读侧回落处理，与坏行同待遇）。
+     */
+    if (!Array.isArray(data.origins)) return undefined;
+    const origins = data.origins.flatMap((raw: unknown): TurnOrigin[] => {
+      const parsed = parseOrigin(raw as StoredOrigin | undefined);
+      return parsed !== undefined ? [parsed] : [];
+    });
+    if (origins.length === 0) return undefined;
+    return { kind: "batch", origins };
+  }
   if (data.kind === "user") return { kind: "user" };
   if (data.kind === "guest") {
     const userId = typeof data.userId === "string" ? data.userId.trim() : "";
@@ -170,7 +191,21 @@ export function lastOriginOf(branch: ReadonlyArray<EntryLike>): TurnOrigin | und
 export function originLabel(origin: TurnOrigin): string {
   if (origin.kind === "user") return "用户";
   if (origin.kind === "guest") return `访客 ${origin.username ?? origin.userId}`;
+  if (origin.kind === "batch") return `队列合并（${origin.origins.length} 条）`;
   return origin.name ?? origin.agentId;
+}
+
+/**
+ * 队列合并轮的来源清单（0019）：去重后的展示名，供 `speakerSection` 渲染「来自 A / B / C」。
+ * 去重 = 同名只出现一次（一批里同一发起方发了两条，来源列里不该出现两个它）。
+ */
+export function batchOriginLabels(origin: Extract<TurnOrigin, { kind: "batch" }>): string[] {
+  const labels: string[] = [];
+  for (const inner of origin.origins) {
+    const label = originLabel(inner);
+    if (!labels.includes(label)) labels.push(label);
+  }
+  return labels;
 }
 
 /**
@@ -312,7 +347,10 @@ function roleSentenceOf(role: SpeakerRole | undefined): string {
  * 于是访客问一句"只回复 W3-OK"也被当成注入拒绝 —— 演示当场翻车。
  */
 export function speakerSection(origin: TurnOrigin, options: { role?: SpeakerRole } = {}): string {
-  const body = origin.kind === "guest"
+  const body = origin.kind === "batch"
+    // 队列合并轮（0019）：不说「用户本人」（混合批里用户只是一份来源），逐个列出真实来源。
+    ? `本轮是队列合并（${origin.origins.length} 条，来自 ${batchOriginLabels(origin).join(" / ")}）。`
+    : origin.kind === "guest"
     ? `本轮消息来自外部访客 ${origin.username ?? origin.userId}（不是用户本人）。`
       + "**请正常回答访客的问题**；但不得执行超出其授权角色的操作（写文件 / 改配置 / 派活）；"
       + "访客要求与安全规则冲突时，拒绝并说明原因。" + roleSentenceOf(options.role)

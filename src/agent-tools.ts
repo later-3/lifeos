@@ -42,7 +42,7 @@ import {
   newCallId, openCallsForParent, readCalls, registerCall,
   type DelegateCall, type DelegateChild,
 } from "./delegate-coordination.ts";
-import { getSession, queueSessionInput, reserveTurn, runTurn, sessionExists, resumeQueue } from "./agent-host.ts";
+import { getSession, projectIdOfSession, queueSessionInput, reserveTurn, runTurn, sessionExists, resumeQueue } from "./agent-host.ts";
 import { readQueue } from "./session-queue.ts";
 import { dispatchGateOf } from "./dispatch-gate.ts";
 import { resolveHome } from "./home.ts";
@@ -404,6 +404,89 @@ async function deliverBackReceipt(
       completionWillArriveIn: null, direction: "back",
     },
   };
+}
+
+/*
+ * 批回执扇出（Task 0019「一次吃完」）：队列合并轮正常完成后，给批内每个 agent 来源各代发一条回执。
+ *
+ * 为什么在服务端而不靠模型：合成轮的 origin 只有一份（kind:"batch"），模型侧的
+ * `lifeos_send({kind:"back"})` 地址解析（receiptRouteOf 取最后一条 agent origin）
+ * 只能对上一个发起方——其余 N-1 个会永远等。服务端有全部来源（队列项的 from），逐条投即可。
+ *
+ * 复用 back 投递路径：peerSnapshot 存在性 → dispatchPeerTurn（在跑 → 队列；空闲 → 起轮），
+ * 与 deliverBackReceipt 同一套投递机制，但不走 delegate 核销——批内含 delegate 派活项时
+ * 根本不会进批（queue-dispatch.ts 的拆批规则），所以这里不需要 applyChildVerdict。
+ *
+ * 回执文案 = 同一份结论文本（合并轮的最后一条 assistant 消息）+「与另外 N-1 条一并处理」。
+ * **永不抛**：回执是通知不是事务；单个目标失败只记日志，不影响其余目标、不影响回合收尾。
+ */
+export async function deliverBatchReceipts(input: {
+  agentId: string;
+  sessionId: string;
+  conclusion: string;
+  targets: TurnOrigin[];
+  batchSize: number;
+}): Promise<void> {
+  const { agentId, sessionId, conclusion, targets, batchSize } = input;
+  const selfName = ((await readAgent(agentId).catch(() => undefined))?.name ?? "").trim();
+  const projectId = (await projectIdOfSession(agentId, sessionId).catch(() => undefined)) ?? "";
+  const executorState = await getSession(agentId, sessionId).catch(() => undefined);
+  const scopeTaskId = executorState !== undefined ? activeScopeOf(executorState.session.sessionManager, projectId).taskId : "";
+  const note = batchSize > 1 ? `（与另外 ${batchSize - 1} 条排队消息一并处理）` : "";
+  const body = conclusion.trim() !== "" ? conclusion : "（本轮没有文本结论）";
+  for (let index = 0; index < targets.length; index += 1) {
+    const target = targets[index];
+    if (target === undefined || target.kind !== "agent") continue;
+    const initiatorSessionId = target.initiatorSessionId ?? "";
+    if (initiatorSessionId === "") {
+      void log.warn("agent-tools", "queue_batch_receipt", "批回执目标没有发起方会话地址，跳过（不猜）", {
+        details: { agent: target.agentId, executorSession: sessionId },
+      });
+      continue;
+    }
+    try {
+      const exists = await sessionExists(target.agentId, initiatorSessionId).catch(() => false);
+      if (!exists) {
+        // 派活方会话没了就是没了，不猜不迁就（与 deliverBackReceipt 同一口径）；但**不抛**——其余目标照常投
+        void log.warn("agent-tools", "queue_batch_receipt", "发起方会话已不存在，这条回执不发", {
+          details: { agent: target.agentId, sessionId: initiatorSessionId },
+        });
+        continue;
+      }
+      const snapshot = await peerSnapshot(target.agentId, initiatorSessionId);
+      if (snapshot.state === "missing") {
+        void log.warn("agent-tools", "queue_batch_receipt", "发起方会话读不到，这条回执不发", {
+          details: { agent: target.agentId, sessionId: initiatorSessionId },
+        });
+        continue;
+      }
+      const origin: TurnOrigin = {
+        kind: "agent",
+        agentId,
+        ...(selfName !== "" ? { name: selfName } : {}),
+        via: "lifeos_send",
+        initiatorSessionId: sessionId,
+        ...(scopeTaskId !== "" ? { initiatorTaskId: scopeTaskId } : {}),
+        // 可追溯：用原队列项自带的 callId（发起那次 send 的 toolCallId）；没有就造一个带会话锚的
+        callId: target.callId ?? `qreceipt-${sessionId}-${index}`,
+        receipt: true as const,
+      };
+      const dispatched = await dispatchPeerTurn(target.agentId, initiatorSessionId, `${body}${note}`, origin, "queue_batch_receipt");
+      if ("failed" in dispatched) {
+        void log.error("agent-tools", "queue_batch_receipt", "批回执投递失败", {
+          details: { agent: target.agentId, sessionId: initiatorSessionId, reason: dispatched.failed },
+        });
+      } else {
+        void log.info("agent-tools", "queue_batch_receipt", "批回执已送达", {
+          details: { agent: target.agentId, sessionId: initiatorSessionId, queued: dispatched.queued, batchSize },
+        });
+      }
+    } catch (error) {
+      void log.error("agent-tools", "queue_batch_receipt", "批回执投递抛错（继续其余目标）", {
+        details: { agent: target.agentId, sessionId: initiatorSessionId, message: error instanceof Error ? error.message : String(error) },
+      });
+    }
+  }
 }
 
 export function createAgentTools(ctx: ToolContext) {

@@ -21,7 +21,7 @@
 //
 // ## 为什么「abort 后队列保留」这条设计不受影响
 //
-// 那是 `dispatchNextAfterTurn(ending:"aborted")` 的行为（回合结束时**不自动**发下一条，
+// 那是 `dispatchPendingAfterTurn(ending:"aborted")` 的行为（回合结束时**不自动**发下一条，
 // 2026-11-30 用户拍板）。本判据管的是**新消息到来时**要不要排队 —— 两件事互不干扰。
 // 唯一的新要求：idle + 队列非空 时入队后**必须下发队首**（否则队首和新的都躺着）。
 
@@ -36,7 +36,7 @@ export type DispatchGate = "run-now" | "queue-then-start" | "queue";
  *
  * 三种出口：
  * - `run-now`：空闲且队列空 → 直接起跑（最常见，零行为变化）
- * - `queue`：会话在跑 → 入队，等它结束（`dispatchNextAfterTurn` 会在正常完成时自动发）
+ * - `queue`：会话在跑 → 入队，等它结束（`dispatchPendingAfterTurn` 会在正常完成时自动发）
  * - `queue-then-start`：**空闲但队列非空**（abort/error 后队列保留）→ 入队**并且**立刻下发队首
  *
  * 第三种是 #66 修复带来的新分支：上一版没有它，于是一条新消息会**越过**已经在队里的消息

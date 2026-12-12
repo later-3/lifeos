@@ -17,7 +17,7 @@ import { log } from "./logging.ts";
 import { mkdir, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { resolveHome } from "./home.ts";
-import { createAgentTools } from "./agent-tools.ts";
+import { createAgentTools, deliverBatchReceipts } from "./agent-tools.ts";
 import { createLifeOsWriteGuardExtension } from "./write-guard.ts";
 import { ALL_TOOL_NAMES, effectiveToolsOf, LIFEOS_TOOL_NAMES } from "./tool-policy.ts";
 import { readAgent } from "./agents.ts";
@@ -35,7 +35,7 @@ import type { ModelRef } from "./model-follow-types.ts";
 // 不再依赖调用方传 notify，也不再产生 agents → agent-host 的循环 import（2026-10-20）。
 import { broadcast, isOnSession, publish, type AgentEvent } from "./events.ts";
 import { sessionViewsOf, sessionViewsReady, type TurnOutcome } from "./session-views.ts";
-import { dispatchNextAfterTurn, dispatchQueuedItem, setQueueDispatcher } from "./queue-dispatch.ts";
+import { dispatchPendingAfterTurn, dispatchQueuedItem, setQueueBudget, setQueueDispatcher } from "./queue-dispatch.ts";
 import { clearQueued, enqueue, setQueueChangeListener } from "./session-queue.ts";
 import { appendNotice, readNotices, setNoticeChangeListener, unreadCountOf } from "./notices.ts";
 import { titleFromFirstMessage } from "./session-title.ts";
@@ -1150,6 +1150,12 @@ export type RunTurnOptions = {
   origin?: TurnOrigin;
   /** 调用方已经 `reserveTurn()` 成功时传它的结果：`runTurn` 不再自行检查、并用它生成的 turnId。 */
   reserved?: TurnReservation;
+  /**
+   * 队列批（0019「一次吃完」）：这一轮是队列合并轮时的批事实。
+   * `size` = 批内总条数；`receiptTargets` = 批内 agent 来源的回执地址（服务端扇出用）。
+   * 回合**正常完成**（failedKind 与 aborted 都不是）后逐条代发回执；不完成不发（失败不叫醒，与单条路径同口径）。
+   */
+  batch?: { size: number; receiptTargets: TurnOrigin[] };
 };
 
 /** 写一条 `lifeos_turn_origin`：plain custom 条目，立即落盘、不进上下文（见 turn-origin.ts 头注）。 */
@@ -1343,7 +1349,9 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     void log.info("agent-host", "runTurn", "回合完成", { sessionId, turnId, agentId, projectId: projectIdForLog, details: { aborted } });
     // 队列下发的结局先记下来，**真正下发在 finally 之后**（见下方）：下发要占位，
     // 而这一轮的占位还没释放 —— 在这里发会必然拿到 failed。
-    queueEnding = aborted ? "aborted" : "done";
+    // D5（决策 44-r1-b3-taskbook.md）：prompt 没抛但回复本身失败（文件里 stopReason=error）
+    // 同样是「异常结束」——三结局表 2026-11-30 拍板：异常 → 不发、保留（出错后继续跑只会放大错误）。
+    queueEnding = aborted ? "aborted" : failedKind !== undefined ? "error" : "done";
     publish(agentId, { sessionId, projectId: projectIdForLog, type: "turn", turnId, state: "done" });
     // 列表行补丁（任务 0005）：终态立即发、不节流 —— 用户最需要立刻看到"完了"
     rowPatches().pushTerminal(agentId, sessionId, projectIdForLog, {
@@ -1359,6 +1367,24 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
       publish(agentId, { sessionId, projectId: projectIdForLog, type: "error", message: failedDetail ?? "", kind: failedKind, turnId });
     } else {
       publish(agentId, { sessionId, projectId: projectIdForLog, type: "done", turnId, aborted });
+      /*
+       * 批回执扇出（0019）：队列合并轮正常完成 → 给批内每个 agent 来源各代发一条回执。
+       * 挂在**真 done**（failedKind/aborted 都不是）：失败不叫醒发起方，与单条路径同口径。
+       * 投递器永不抛（deliverBatchReceipts 内部逐目标 catch）；await 是为了回执先于下一批下发（回合收尾顺序）。
+       * 直接调 agent-tools 的实现（与 createAgentTools 同一 import 面；环已受控存在）。
+       */
+      if (options.batch !== undefined && options.batch.receiptTargets.length > 0) {
+        await deliverBatchReceipts({
+          agentId, sessionId,
+          conclusion: lastAssistantTextOf(target.session.sessionManager),
+          targets: options.batch.receiptTargets,
+          batchSize: options.batch.size,
+        }).catch((error: unknown) => {
+          void log.error("agent-host", "runTurn", "批回执扇出失败（不影响回合收尾）", {
+            agentId, sessionId, details: { message: error instanceof Error ? error.message : String(error) },
+          });
+        });
+      }
     }
     /*
      * 通知中心（E2）：用户**不在看这个会话**时留一条可查的历史。
@@ -1414,13 +1440,25 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     if (await findSessionFile(agentId, sessionId) !== undefined) state.pending.delete(sessionId);
   }
   /*
-   * 队列下发（E-4）：占位已释放、running 已清、这一轮的事实（账本/未读/事件）都已落定
-   * → 这时候才谈"要不要把队列里的下一条发出去"。
-   * 正常完成自动发；打断/异常保留不发（由 `dispatchNextAfterTurn` 一处判定）。
+   * 队列下发（E-4 / 0019「一次吃完」）：占位已释放、running 已清、这一轮的事实（账本/未读/事件）都已落定
+   * → 这时候才谈"要不要把队列里的消息发出去"。批回执扇出在这**之前**（done 分支里）已完成。
+   * 正常完成一次吃完（受预算约束）；打断/异常（含回复失败 failedKind）保留不发（由 `dispatchPendingAfterTurn` 一处判定）。
    * 它**永不抛**：下发失败不能改变这一轮的结局。
    */
-  if (queueEnding !== undefined) await dispatchNextAfterTurn({ agentId, sessionId, ending: queueEnding });
+  if (queueEnding !== undefined) await dispatchPendingAfterTurn({ agentId, sessionId, ending: queueEnding });
   return { ok: true, turnId };
+}
+
+/** 会话分支里最后一条 assistant 消息的文本（批回执的结论文本）；没有 → 空串（回执降级为通知句，不编）。 */
+function lastAssistantTextOf(manager: ReturnType<typeof SessionManager.open>): string {
+  const entries = manager.getEntries() as ReadonlyArray<{ type?: string; message?: { role?: string; content?: unknown } }>;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
+    const text = textOf(entry.message);
+    if (text.trim() !== "") return text;
+  }
+  return "";
 }
 
 type UsageSnapshot = { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number; totalTokens: number };
@@ -1862,11 +1900,11 @@ export async function queueSessionInput(
   }
 }
 
-/** 手动触发下发（打断之后用）：把队首那条发出去。 */
+/** 手动触发下发（打断之后用）：把队列里积的一次吃完（0019；单条时退化成旧的单条下发）。 */
 export async function resumeQueue(agentId: string, sessionId: string): Promise<{ ok: true; sent: boolean } | { ok: false; code: string; message: string }> {
   if (sessionBusyOf(agentId, sessionId)) return { ok: false, code: "session_running", message: "会话正在跑，等它结束或先打断" };
-  const sent = await dispatchNextAfterTurn({ agentId, sessionId, ending: "done" });
-  return { ok: true, sent: sent === 1 };
+  const sent = await dispatchPendingAfterTurn({ agentId, sessionId, ending: "done" });
+  return { ok: true, sent: sent > 0 };
 }
 
 /**
@@ -2678,7 +2716,7 @@ function textOf(message: unknown): string {
  *   报 failed，由调用方写通知。
  */
 setQueueDispatcher(
-  async ({ agentId, sessionId, text, from, images }) => {
+  async ({ agentId, sessionId, text, from, images, receiptTargets, batchSize }) => {
     /*
      * 先把会话**装载进内存**再占位：`reserveTurn` 只查内存忙标记，
      * 而一条"上次进程建的、本进程还没读过"的会话对它来说永远是空闲的 ——
@@ -2704,6 +2742,11 @@ setQueueDispatcher(
     void runTurn(agentId, sessionId, text, {
       reserved: slot, origin: from,
       ...(outboundImages !== undefined ? { images: outboundImages } : {}),
+      // 批回执扇出清单（0019）：合并轮的 agent 来源地址随批带给 runTurn，
+      // 真正常完成后由注入的投递器逐条代发；单条路径不带，模型照旧自己 back。
+      ...(receiptTargets !== undefined && receiptTargets.length > 0 && batchSize !== undefined
+        ? { batch: { size: batchSize, receiptTargets } }
+        : {}),
     }).catch((error: unknown) => {
       void log.error("agent-host", "queueDispatch", "队列回合启动失败", {
         agentId, sessionId, details: { message: error instanceof Error ? error.message : String(error) },
@@ -2719,6 +2762,20 @@ setQueueDispatcher(
     void log.warn("agent-host", "queueDispatch", "队列下发失败（那条已放回队首）", { agentId, sessionId });
   },
 );
+
+/*
+ * 剩余上下文预算（0019）：注入给 queue-dispatch 的批大小判据。
+ * 判据 = Pi `getContextUsage()` 的剩余 token（tokens 已知且窗口有效才算得出）；
+ * 拿不到（会话读不到 / tokens 未知 / 窗口 ≤ 0）→ undefined = **不截断**——
+ * 宁可一大轮也不静默丢条（architect 2026-12-12 拍板；不自造比例、不自造条数）。
+ */
+setQueueBudget(async ({ agentId, sessionId }) => {
+  const state = stateOf(agentId).sessions.get(sessionId) ?? await getSession(agentId, sessionId).catch(() => undefined);
+  if (state === undefined) return undefined;
+  const usage = state.session.getContextUsage();
+  if (usage === undefined || usage.tokens === null || !(usage.contextWindow > 0)) return undefined;
+  return Math.max(0, usage.contextWindow - usage.tokens);
+});
 
 /*
  * 完成唤醒已删（Task 0051 · 用户 2026-12-04 拍板）：回执改由执行者自己调
