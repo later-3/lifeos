@@ -513,6 +513,21 @@ export async function createSession(
 }
 
 /**
+ * 内存会话的房间归属（lifeos_room custom entry 的 roomId；非房间会话/形状不对 → undefined，不猜）。
+ * 列表合并（pendingSessions）与回合事件下发（runTurn 的 turn/done）共用这一个实现 —— backend 2.7。
+ */
+function roomIdOfSessionState(state: SessionState): string | undefined {
+  for (const entry of state.session.sessionManager.getEntries()) {
+    if (entry.type === "custom" && entry.customType === ROOM_SESSION_ENTRY
+      && typeof (entry.data as { roomId?: unknown } | undefined)?.roomId === "string"
+      && (entry.data as { roomId: string }).roomId !== "") {
+      return (entry.data as { roomId: string }).roomId;
+    }
+  }
+  return undefined;
+}
+
+/**
  * 待落盘会话清单（供列表合并；含展示名，改名在未落盘阶段也不丢）。
  *
  * 任务 0005：**同时给出内存里的消息角色计数**。为什么需要：
@@ -529,16 +544,7 @@ export function pendingSessions(
     const name = session?.session.sessionManager.getSessionName();
     const counts = session === undefined ? undefined : countsOfMessages(session);
     // 房间标记（R1-B4）：从内存会话的 custom entry 读（与落盘文件是同一个 sessionManager 的同一份状态）。
-    // 找不到（非房间会话/形状不对）→ 缺席，不猜。
-    let roomId: string | undefined;
-    for (const entry of session?.session.sessionManager.getEntries() ?? []) {
-      if (entry.type === "custom" && entry.customType === ROOM_SESSION_ENTRY
-        && typeof (entry.data as { roomId?: unknown } | undefined)?.roomId === "string"
-        && (entry.data as { roomId: string }).roomId !== "") {
-        roomId = (entry.data as { roomId: string }).roomId;
-        break;
-      }
-    }
+    const roomId = session !== undefined ? roomIdOfSessionState(session) : undefined;
     return {
       sessionId, ...meta,
       ...(name !== undefined && name !== "" ? { name } : {}),
@@ -1259,6 +1265,10 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     if (acquired === undefined) return { ok: false, reason: "busy" };
     slot = acquired;
   }
+  // 房间会话的回合事件带 roomId（R1·B5）：前端据此抑制“会话已完成”toast（房间会话是隐藏会话，
+  // 点开只会让人误解）。在内存里读 lifeos_room 标记；没有标记 = 普通会话，不带字段。
+  // 同步读内存，不碰磁盘 —— 不影响上面“准入先于 await”的纪律。
+  const roomId = roomIdOfSessionState(target);
   // 发起对话才有分片（协议 §6.1）：本轮的日期分片在这里建；失败不阻断对话。
   await ensureTurnShard(agentId, sessionId).catch((error) => {
     console.error(`[tasks] 当天分片创建失败：${error instanceof Error ? error.message : String(error)}`);
@@ -1269,7 +1279,7 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
   // turnId 用占位时生成的那个（HTTP 的 202 已经把它带给调用方）。缺省（内部直调）才现生成。
   const turnId = options.reserved?.turnId ?? newTurnId();
   startTurn(agentId, sessionId, turnId);
-  publish(agentId, { sessionId, projectId: projectIdForLog, type: "turn", turnId, state: "running" });  void log.info("agent-host", "runTurn", "受理回合", { sessionId, turnId, agentId, projectId: projectIdForLog });
+  publish(agentId, { sessionId, projectId: projectIdForLog, ...(roomId !== undefined ? { roomId } : {}), type: "turn", turnId, state: "running" });  void log.info("agent-host", "runTurn", "受理回合", { sessionId, turnId, agentId, projectId: projectIdForLog });
   const startedAtIso = new Date().toISOString();
   markRunning(agentId, { sessionId, projectId: projectIdForLog, startedAt: startedAtIso });
   // 一开跑就推一条（`phase: "waiting"` = 等模型），让列表立刻显示"在跑 + 计时开始"，
@@ -1365,7 +1375,7 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     // D5（决策 44-r1-b3-taskbook.md）：prompt 没抛但回复本身失败（文件里 stopReason=error）
     // 同样是「异常结束」——三结局表 2026-11-30 拍板：异常 → 不发、保留（出错后继续跑只会放大错误）。
     queueEnding = aborted ? "aborted" : failedKind !== undefined ? "error" : "done";
-    publish(agentId, { sessionId, projectId: projectIdForLog, type: "turn", turnId, state: "done" });
+    publish(agentId, { sessionId, projectId: projectIdForLog, ...(roomId !== undefined ? { roomId } : {}), type: "turn", turnId, state: "done" });
     // 列表行补丁（任务 0005）：终态立即发、不节流 —— 用户最需要立刻看到"完了"
     rowPatches().pushTerminal(agentId, sessionId, projectIdForLog, {
       // 被打断不算完成；或用户就停在这个会话上（已标已读）→ 两者都**不发**未读。
@@ -1379,7 +1389,7 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     if (failedKind !== undefined) {
       publish(agentId, { sessionId, projectId: projectIdForLog, type: "error", message: failedDetail ?? "", kind: failedKind, turnId });
     } else {
-      publish(agentId, { sessionId, projectId: projectIdForLog, type: "done", turnId, aborted });
+      publish(agentId, { sessionId, projectId: projectIdForLog, ...(roomId !== undefined ? { roomId } : {}), type: "done", turnId, aborted });
       /*
        * 批回执扇出（0019）：队列合并轮正常完成 → 给批内每个 agent 来源各代发一条回执。
        * 挂在**真 done**（failedKind/aborted 都不是）：失败不叫醒发起方，与单条路径同口径。
@@ -1429,7 +1439,7 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     void log.error("agent-host", "runTurn", "回合失败", { sessionId, turnId, agentId, projectId: projectIdForLog, details: { message } });
     // 队列下发（E-4）：异常结束 → **不自动发**，队列保留（结局记下来，finally 之后处理）。
     queueEnding = "error";
-    publish(agentId, { sessionId, projectId: projectIdForLog, type: "turn", turnId, state: "error" });
+    publish(agentId, { sessionId, projectId: projectIdForLog, ...(roomId !== undefined ? { roomId } : {}), type: "turn", turnId, state: "error" });
     // 列表行补丁：失败态 + 原文（用户裁决不脱敏）+ 未读
     rowPatches().pushTerminal(agentId, sessionId, projectIdForLog, {
       // 同成功分支：用户停在这个会话上 → 已记已读 → 不发未读

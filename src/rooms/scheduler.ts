@@ -76,6 +76,19 @@ export type RoomNotifier = (input: {
 export type RoomSessionCreator = (room: RoomRecord, turn: RoomTurn) => Promise<string>;
 
 const defaultExecutor: RoomTurnExecutor = async ({ agentId, sessionId, text, origin }) => {
+  // runTurn 的前置是「已装载进内存」（agent-host.ts：装载的责任在调用方）。重启后房间会话
+  // 不在内存 → 必须先 getSession()（它负责从磁盘恢复）；undefined = 磁盘上也没有 → **不新建**：
+  // 新建会话（身份/工程归属/lifeos_room 标记/room_turns 登记）是 defaultSessionCreator 首跑路径
+  // 的职责，执行器静默新建会造出没有房间标记的孤儿会话（投影、隐藏、读侧全部失效）。
+  // 交 executeTurn 的既有失败路径：turn 标 error + 事件 + finally 照常链式拉起（失败不卡房间）。
+  const loaded = await getSession(agentId, sessionId).catch(() => undefined);
+  if (loaded === undefined) {
+    void log.warn("rooms", "execute", "房间会话未装载且磁盘不存在 → 不新建，回合记 session_unloaded", {
+      sessionId,
+      details: { roomId: origin.roomId, agentId, sessionId },
+    });
+    return { ok: false, reason: "session_unloaded" };
+  }
   const options: RunTurnOptions = { origin };
   const result = await runTurn(agentId, sessionId, text, options);
   return result.ok ? { ok: true } : { ok: false, reason: result.reason };

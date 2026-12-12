@@ -14,18 +14,17 @@ import {
   createRoom,
   listRoomMessages,
   listRooms,
+  memberDisplayNames,
   readRoom,
   readRoomState,
   type RoomRecord,
 } from "./store.ts";
 
-/** 当前请求的房主身份：R1 只有 owner 能到处理器（授权闸保证）；返回其 users 表 id + username。 */
-function ownerOf(c: Context): { userId: string; username: string } | undefined {
+/** 当前请求的房主身份：R1 只有 owner 能到处理器（授权闸保证）；返回其 users 表 id。 */
+function ownerOf(c: Context): { userId: string } | undefined {
   const principal = resolvePrincipal(c);
   if (!isOwnerPrincipal(principal)) return undefined;
-  const owner = ensureOwnerUser();
-  const username = principal.kind === "user" && principal.username !== "" ? principal.username : owner.username;
-  return { userId: owner.id, username };
+  return { userId: ensureOwnerUser().id };
 }
 
 /** 房间可见性兜底：404（不存在）与 403（存在但不是你的）分开报，错误 body 带 code + message（backend 2.5）。 */
@@ -54,7 +53,6 @@ export function registerRoomRoutes(app: Hono): void {
       title: body.title,
       agentIds: (body.agentIds as string[] | undefined) ?? [],
       ownerUserId: owner.userId,
-      ownerUsername: owner.username,
     });
     if (!created.ok) return invalid(c, created.message);
     return c.json({ room: created.room }, 201);
@@ -67,10 +65,17 @@ export function registerRoomRoutes(app: Hono): void {
     return c.json({ items: listRooms().filter((room) => canSeeRoom(room, owner.userId)) });
   });
 
-  app.get("/api/rooms/:id", (c) => {
+  // 成员下发显示名（R1·B5）：与 @ 解析同一实现（memberDisplayNames）——
+  // 前端 @补全/成员条/@人消息直接用它，不再拿 username 猜。
+  app.get("/api/rooms/:id", async (c) => {
     const room = roomFor(c, c.req.param("id"));
     if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
-    return c.json({ room });
+    const names = await memberDisplayNames(room.id);
+    const members = room.members.map((member) => ({
+      ...member,
+      displayName: names.get(`${member.principalType}:${member.principalId}`) ?? member.principalId,
+    }));
+    return c.json({ room: { ...room, members } });
   });
 
   // 发消息：解析 @ → append（seq 单调）→ 落库。不触发模型（B1 的硬边界）。
