@@ -57,6 +57,13 @@ export type RoomMessage = {
   createdAt: string;
   triggerSeq?: number;
   state: string;
+  /** B1 的 `mention_json`（后端解析结果；显示芯片以它为准，前端不重扫正文）。 */
+  mentions?: {
+    agents: string[];
+    users: string[];
+    all: boolean;
+    unknown: string[];
+  };
 };
 
 export type RoomCursor = {
@@ -69,6 +76,9 @@ export type RoomCursor = {
 export type RoomState = {
   members: RoomMember[];
   cursors: RoomCursor[];
+  /** B2 起真读 `room_turns`；B1 时代的响应没有这两项（读侧按空数组兼容）。 */
+  running?: Array<{ agentId: string; triggerSeq: number; startedAt?: string }>;
+  pending?: Array<{ agentId: string; triggerSeq: number }>;
 };
 
 /** 列表行需要的一切（room + 两个补充读的结果）。 */

@@ -75,6 +75,9 @@ const PANELS = [
   "views/FileTree.tsx",
   "views/DirectoryPicker.tsx",
   "views/PeerPanel.tsx",
+  // R1 · F1/F2：房间列表与房间视图（视图被列表静态 import，同一 lazy chunk）
+  "views/rooms-panel.tsx",
+  "views/room-view.tsx",
 ];
 const sourceOf = (panel) => resolve(root, "frontend/src", panel);
 
