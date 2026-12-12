@@ -1,6 +1,6 @@
 {
- "generated": "2026-12-09",
- "count": 148,
+ "generated": "2026-12-12",
+ "count": 150,
  "entries": [
   {
    "name": "alphaVar",
@@ -31,6 +31,11 @@
    "name": "applyWashAlphas",
    "kind": "function",
    "file": "src/design/theme.ts"
+  },
+  {
+   "name": "badgeTextOf",
+   "kind": "function",
+   "file": "src/design/ui.tsx"
   },
   {
    "name": "Button",
@@ -671,6 +676,11 @@
    "name": "translateVscodeTheme",
    "kind": "function",
    "file": "src/design/theme-translators.ts"
+  },
+  {
+   "name": "UnreadBadge",
+   "kind": "function",
+   "file": "src/design/ui.tsx"
   },
   {
    "name": "useDialogFocus",

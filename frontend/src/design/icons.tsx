@@ -48,6 +48,7 @@ import {
   IconTool,
   IconTrash,
   IconUpload,
+  IconUsers,
   IconWand,
   IconX,
 } from "@tabler/icons-react";
@@ -97,6 +98,7 @@ export const ICONS = {
   "tool": IconTool,
   "trash": IconTrash,
   "upload": IconUpload,
+  "users": IconUsers,
   "wand": IconWand,
   "x": IconX,
 } as const;

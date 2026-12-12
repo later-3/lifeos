@@ -109,6 +109,7 @@ const LUCIDE_MAP: Record<IconName, string | null> = {
   tool: "Wrench",
   trash: "Trash2",
   upload: "Upload",
+  users: "Users",
   wand: "Wand2",
   x: "X",
 };
@@ -154,6 +155,7 @@ const PHOSPHOR_MAP: Record<IconName, string | null> = {
   tool: "Wrench",
   trash: "Trash",
   upload: "UploadSimple",
+  users: "Users",
   wand: "MagicWand",
   x: "X",
 };

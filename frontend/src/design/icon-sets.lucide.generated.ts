@@ -52,6 +52,7 @@ import {
   Wrench as L_Wrench,
   Trash2 as L_Trash2,
   Upload as L_Upload,
+  Users as L_Users,
   Wand2 as L_Wand2,
   X as L_X,
 } from "lucide-react";
@@ -96,6 +97,7 @@ export const LUCIDE_ICONS: Record<string, IconComponent | null> = {
   "tool": L_Wrench,
   "trash": L_Trash2,
   "upload": L_Upload,
+  "users": L_Users,
   "wand": L_Wand2,
   "x": L_X,
 };
