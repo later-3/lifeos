@@ -1,0 +1,288 @@
+// 房间 R1 · B2 九条验收（任务书 45 §验收 + D1–D4 追加决策）：每条验收一个 test，断言带断言名。
+// 不起服务器、不跑真模型 —— 执行面四依赖（executor / replyReader / notifier / sessionCreator）
+// 全部打桩（testing.md 打桩三杆：挂起/失败/观察），走真实链路 appendRoomMessage → emit →
+// onRoomMessage → scheduleRoomTurns → 抢占 → 注入 → 投影。
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { installHome } from "../src/home.ts";
+import { closeGuestDb, openGuestDb } from "../src/guest/db.ts";
+import { listAgents } from "../src/agents.ts";
+import { ensureOwnerUser } from "../src/identity.ts";
+import { parseOriginInput } from "../src/turn-origin.ts";
+import {
+  appendRoomMessage,
+  createRoom,
+  listRoomMessages,
+  readAgentCursor,
+  readRoomState,
+  setRoomMessageListener,
+  setRoomTurnSession,
+} from "../src/rooms/store.ts";
+import { onRoomMessage, setRoomTurnDependencies } from "../src/rooms/scheduler.ts";
+import { eventVisibleTo } from "../src/event-socket.ts";
+
+let home;
+let roomId;
+let ownerId;
+let ownerName;
+let agentA;   // 被 @ 的 agent（名字动态取，不硬编码）
+let agentB;
+let agentNameA;
+let agentNameB;
+
+// ---- 打桩（观察 + 挂起）----
+let calls = [];        // executor 收到的每轮 {agentId, sessionId, text, origin}
+let notes = [];        // notifier 收到的每条完成通知
+let sessionSeq = 0;
+const fakeSessions = new Set();
+let active = 0;
+let maxActive = 0;
+let replyTexts = new Map();  // agentId → 回复文本（默认 `回复-<agentId>`）
+let holdAgentId = null;      // 置位后：该 agent 的执行挂起，直到 holdRelease() 被调
+let holdPromise = null;
+let holdRelease = null;
+
+before(async () => {
+  home = await mkdtemp(join(tmpdir(), "lifeos-rooms-b2-"));
+  await installHome(process.cwd(), home);
+  const agents = await listAgents();
+  const usable = agents.slice(0, 2);
+  assert.ok(usable.length >= 2, `安装模板里 agent 不足两个（实际 ${agents.length}）`);
+  [agentA, agentB] = usable.map((agent) => agent.id);
+  agentNameA = usable[0].name;
+  agentNameB = usable[1].name;
+
+  setRoomTurnDependencies({
+    executor: async (input) => {
+      calls.push(input);
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      if (holdAgentId === input.agentId && holdPromise !== null) {
+        await holdPromise;
+      }
+      active -= 1;
+      return { ok: true };
+    },
+    replyReader: async (agentId) => replyTexts.has(agentId) ? replyTexts.get(agentId) : `回复-${agentId}`,
+    notifier: async (input) => {
+      notes.push(input);
+      return { ok: true };
+    },
+    sessionCreator: async (_room, turn) => {
+      const sessionId = `fake-session-${++sessionSeq}`;
+      fakeSessions.add(sessionId);
+      setRoomTurnSession(turn.id, sessionId); // 与生产默认实现一致：关系登记在 room_turns（D3）
+      return sessionId;
+    },
+  });
+  // 真实触发链：appendRoomMessage → emit → onRoomMessage（与 server.ts 注入的同一函数）
+  setRoomMessageListener(onRoomMessage);
+
+  ownerId = ensureOwnerUser().id;
+  ownerName = ensureOwnerUser().username;
+  const created = await createRoom({
+    title: "B2 测试房", agentIds: [agentA, agentB], ownerUserId: ownerId, ownerUsername: "owner",
+  });
+  assert.ok(created.ok, `建房失败：${JSON.stringify(created)}`);
+  roomId = created.room.id;
+});
+
+after(() => {
+  setRoomMessageListener(undefined);
+  closeGuestDb();
+});
+
+const say = (text, authorType = "user", authorId = ownerId) =>
+  appendRoomMessage({ roomId, authorType, authorId, text });
+
+/** 轮询直到 predicate 为真（异步收尾 —— 如完成通知在 turn 翻 done 之后才落）。 */
+async function waitFor(predicate, what, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`等待超时：${what}`);
+}
+
+/** 等队列清空（running/pending 都空），超时即失败 —— 不猜"应该跑完了"。 */
+async function waitForIdle(timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const state = readRoomState(roomId);
+    if (state.running.length === 0 && state.pending.length === 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`队列未在 ${timeoutMs}ms 内清空：${JSON.stringify(readRoomState(roomId))}`);
+}
+
+test("验收1 no mention → no turn：3 条无 @ 消息，0 次执行、0 个会话、room_turns 空", async () => {
+  const before0 = calls.length;
+  await say("今天天气不错");
+  await say("中午吃什么");
+  await say("下午开会");
+  await waitForIdle();
+  assert.equal(calls.length, before0, "无 @ 不允许触发任何执行");
+  assert.equal(fakeSessions.size, 0, "无 @ 不允许建 agent_session");
+  const turns = openGuestDb().prepare("SELECT COUNT(*) AS n FROM room_turns WHERE room_id = ?").get(roomId);
+  assert.equal(turns.n, 0, "room_turns 不应有任何行");
+});
+
+test("验收2 mention → inject reply project：@Life Agent 收到增量（含 seq 与作者）、投影一条 agent 消息、游标前进", async () => {
+  await say(`@${agentNameA} 你怎么看`);
+  await waitForIdle();
+  assert.equal(calls.length, 1, "恰好执行一轮");
+  const first = calls[0];
+  assert.equal(first.agentId, agentA);
+  assert.equal(first.origin.kind, "batch", "origin 必须是 batch（42 §2-B2）");
+  assert.match(first.text, new RegExp(`#${first.origin.triggerSeq}`), "注入文本带编号");
+  assert.ok(first.text.includes(`@${agentNameA} 你怎么看`), "注入文本含触发消息正文");
+  assert.ok(first.text.includes(`用户 ${ownerName}`), "作者必写（用户标注）");
+  const messages = listRoomMessages(roomId);
+  const projection = messages.filter((m) => m.authorType === "agent" && m.authorId === agentA);
+  assert.equal(projection.length, 1, "房间恰好多 1 条 agent 投影");
+  assert.equal(projection[0].text, `回复-${agentA}`, "投影的是回复文本");
+  assert.equal(readAgentCursor(roomId, agentA), projection[0].seq - 1, "游标 = 本轮 trigger_seq（投影 seq 比 trigger 大 1）");
+});
+
+test("验收3 second mention reuses session：第二次 @ 不新建会话、read_seq 前进", async () => {
+  const sessionsBefore = fakeSessions.size;
+  const cursorBefore = readAgentCursor(roomId, agentA);
+  await say(`@${agentNameA} 再说说`);
+  await waitForIdle();
+  assert.equal(fakeSessions.size, sessionsBefore, "child 数不变（复用 agent_session）");
+  assert.ok(readAgentCursor(roomId, agentA) > cursorBefore, "read_seq 前进");
+});
+
+test("验收4 chatter included：两次 @ 之间的闲聊出现在第二次注入文本里", async () => {
+  await say("闲聊第一条：今晚吃火锅");
+  await say("闲聊第二条：明早爬山");
+  await say(`@${agentNameA} 总结一下`);
+  await waitForIdle();
+  const last = calls[calls.length - 1];
+  assert.ok(last.text.includes("今晚吃火锅"), "闲聊 1 在注入里");
+  assert.ok(last.text.includes("明早爬山"), "闲聊 2 在注入里");
+  assert.ok(last.text.includes(`@${agentNameA} 总结一下`), "触发消息也在注入里");
+});
+
+test("验收5 two agents run serially：连 @ 两个 Agent，全程并发 ≤1 且按 trigger_seq 顺序", async () => {
+  const mark = calls.length;
+  maxActive = 0;
+  await say(`@${agentNameA} A 的事`);
+  await say(`@${agentNameB} B 的事`);
+  await waitForIdle();
+  const order = calls.slice(mark).map((call) => call.agentId);
+  assert.deepEqual(order, [agentA, agentB], "先 @ 先回（trigger_seq 升序）");
+  assert.equal(maxActive, 1, "第二个 running 之前第一个必须 done（全程并发 ≤1）");
+});
+
+test("验收6 same agent merge：B 在跑时同 Agent 连 @ 两次（未开跑）→ 只跑一次、trigger_seq 取较大", async () => {
+  // 让 B 挂起占住 running —— A 的两条 @ 落进 queued（这正是“未开跑”的真实窗口）。
+  const mark = calls.length;
+  holdAgentId = agentB;
+  holdPromise = new Promise((resolve) => { holdRelease = resolve; });
+  try {
+    await say(`@${agentNameB} B 先跑（挂起）`);
+    // B 已 running（挂起中）
+    const m1 = await say(`@${agentNameA} A 第一次`);
+    const m2 = await say(`@${agentNameA} A 第二次`);
+    const queued = readRoomState(roomId).pending.filter((p) => p.agentId === agentA);
+    assert.equal(queued.length, 1, "同 Agent 的 queued turn 只有一行（合并不新建）");
+    assert.equal(queued[0].triggerSeq, m2.message.seq, "trigger_seq 取较大值");
+    holdRelease();
+    await holdPromise;
+    await waitForIdle();
+    const aCalls = calls.slice(mark).filter((call) => call.agentId === agentA);
+    assert.equal(aCalls.length, 1, "只跑一次");
+    assert.equal(aCalls[0].origin.triggerSeq, m2.message.seq, "执行的 trigger_seq = 合并后的较大值");
+  } finally {
+    // 断言失败也不能泄漏挂起状态（否则后续所有测试的 B 都永远挂起）。
+    holdRelease?.();
+    holdAgentId = null;
+    holdPromise = null;
+    holdRelease = null;
+  }
+});
+
+test("验收7a agent trigger notifies：agent 投影 @ 另一个 agent → 完成时通知触发者（dispatchPeerTurn 桩收到）", async () => {
+  replyTexts.set(agentA, `麻烦 @${agentNameB} 看看这个`);
+  const markNotes = notes.length;
+  await say(`@${agentNameA} 帮我叫 B`);   // A 跑 → 回复里 @B → 触发 B（触发者=A）
+  await waitFor(() => notes.length >= markNotes + 1, "完成通知到达（通知在 turn 翻 done 之后落）");
+  assert.equal(notes.length, markNotes + 1, "恰好一条完成通知");
+  const note = notes[notes.length - 1];
+  assert.equal(note.agentId, agentA, "通知发给触发者 A（它的房间会话）");
+  assert.ok(note.text.includes(agentNameB), "通知文本含回答者名字");
+  assert.ok(note.text.includes("已"), "通知文本为「<Agent> 已回答」形态");
+  assert.equal(note.origin.kind, "agent", "通知 origin 标 agent（via room_notify）");
+  assert.equal(note.origin.via, "room_notify");
+  replyTexts.set(agentA, `回复-${agentA}`);
+});
+
+test("验收7b user reply wakes mentioner：agent @ 用户 → 用户答复 → 唤醒该 agent（裁判闭环）", async () => {
+  const mark = calls.length;
+  replyTexts.set(agentA, `@${ownerName} 你想先做哪个`);
+  await say(`@${agentNameA} 我们规划一下`);   // A 跑，回复里 @ 用户
+  await waitForIdle();
+  await say("先做调度器");                     // 用户答复（无 @ 任何人）
+  await waitForIdle();
+  const wake = calls.slice(mark).filter((call) => call.agentId === agentA);
+  assert.ok(wake.length >= 2, "用户答复后 A 被再次唤醒（规划轮 + 答复轮）");
+  const lastCall = wake[wake.length - 1];
+  assert.ok(lastCall.text.includes("先做调度器"), "唤醒轮的注入含用户答复正文");
+});
+
+test("验收7c user trigger silent：用户 @ 完成后零通知（只有投影）", async () => {
+  // 用新房间：7b 留下的 @owner 投影会让 D1 的 b 场景（答复叫他人）在老房间里唤醒 A —— 那是设计内行为，
+  // 不是零通知的例外；本验收只看“用户触发 → 零通知”，用干净房间隔离。
+  const created = await createRoom({
+    title: "7c 隔离房", agentIds: [agentA, agentB], ownerUserId: ownerId, ownerUsername: ownerName,
+  });
+  assert.ok(created.ok);
+  const quietRoomId = created.room.id;
+  const markNotes = notes.length;
+  const appended = await appendRoomMessage({ roomId: quietRoomId, authorType: "user", authorId: ownerId, text: `@${agentNameB} 直接回答` });
+  assert.ok(appended.ok);
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    const st = readRoomState(quietRoomId);
+    if (st.running.length === 0 && st.pending.length === 0) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const messages = listRoomMessages(quietRoomId);
+  assert.equal(notes.length, markNotes, "零通知（D2：用户触发不发回执）");
+  assert.equal(messages.length, 2, "只有投影（触发消息 + 回复）");
+  const projection = messages.filter((m) => m.authorType === "agent");
+  assert.equal(projection.length, 1, "恰一条 agent 投影");
+});
+
+test("验收8 room events filtered by canSee：owner 可见、非 owner 连接不可见（eventVisibleTo 一处判）", () => {
+  const ownerPrincipal = { kind: "user", userId: "owner", isOwner: true };
+  const guestPrincipal = { kind: "guest", userId: "g1", isOwner: false };
+  const event = { type: "room_message", roomId };
+  assert.equal(eventVisibleTo(ownerPrincipal, event), true, "owner 收到 room_message");
+  assert.equal(eventVisibleTo(guestPrincipal, event), false, "非 owner（访客）收不到 room_message");
+  const turnEvent = { type: "room_turn", roomId };
+  assert.equal(eventVisibleTo(ownerPrincipal, turnEvent), true);
+  assert.equal(eventVisibleTo(guestPrincipal, turnEvent), false, "非 owner 收不到 room_turn");
+  assert.equal(eventVisibleTo(guestPrincipal, { type: "room_message", roomId: "room-不存在" }), false, "房间不存在 = 不可见");
+});
+
+test("D4 no text → no_text：执行者只回工具不出文本时，投影 state=no_text 且不冒充回复", async () => {
+  replyTexts.set(agentB, undefined);
+  await say(`@${agentNameB} 只调工具别说话`);
+  await waitForIdle();
+  const projection = listRoomMessages(roomId).filter((m) => m.authorType === "agent" && m.authorId === agentB);
+  const last = projection[projection.length - 1];
+  assert.equal(last.state, "no_text", "投影行 state=no_text");
+  assert.equal(last.text, "", "投影行文本为空（不把工具输出当回复）");
+  replyTexts.delete(agentB);
+});
+
+test("batch origin 不能从 HTTP 造（白名单外）", () => {
+  const verdict = parseOriginInput({ kind: "batch", roomId, triggerSeq: 1 });
+  assert.equal(verdict.ok, false, "HTTP origin 白名单不含 batch");
+});

@@ -12,6 +12,7 @@
 // 为什么单独成模块：写操作要在共用实现里广播（工具与 HTTP 两条入口自动闭环），且不能反向 import agent-host（循环）。
 import type { StreamEvent } from "./stream-events.ts";
 import type { FailureKind } from "./failure.ts";
+import type { RoomMessage } from "./rooms/store.ts";
 
 export type AgentEventPayload =
   | ({ sessionId: string } & StreamEvent)
@@ -58,7 +59,19 @@ export type AgentEventPayload =
    * 轮询会让"三小时前那条失败"在最坏情况下也要等一个轮询周期才出现。
    * 与 `queue_changed` 同级（回合级）：用户可能在另一个 Agent 的页面里。
    */
-  | { type: "notices_changed"; agentId?: string; items: NoticePayload[]; unread: number };
+  | { type: "notices_changed"; agentId?: string; items: NoticePayload[]; unread: number }
+  /**
+   * 房间时间线变了（R1·B2）：整体带消息行（前端直接渲染）。
+   *
+   * 为什么是回合级而不是细节级：房间消息与具体会话无关（用户可能开着任何页面），
+   * 可见性由订阅方的 `visible()` 按 `canSeeRoom` 过滤（event-socket 一处判）。
+   */
+  | { type: "room_message"; roomId: string; message: RoomMessage }
+  /** 房间回合状态变了（R1·B2）：排队/在跑/结束（前端“排队 N 条/呼吸点”的数据源）。 */
+  | { type: "room_turn"; roomId: string; turn: RoomTurnSnapshot };
+
+/** 房间回合在事件里的快照形状（只带投递所需的字段，不搬整行）。 */
+export type RoomTurnSnapshot = { id: string; agentId: string; triggerSeq: number; state: string };
 
 /** 通知在事件里的形状（与 `state/notices/*.json` 的 `items[]` 同一形状）。 */
 export type NoticePayload = {
@@ -113,7 +126,7 @@ export type RowPatch = {
 export type AgentEvent = AgentEventPayload & { seq: number; agentId?: string };
 
 /** 回合级事件类型：发给所有连接，不做焦点过滤。 */
-const TURN_LEVEL = new Set(["turn", "done", "error", "agents_changed", "row", "review_open", "queue_changed", "notices_changed"]);
+const TURN_LEVEL = new Set(["turn", "done", "error", "agents_changed", "row", "review_open", "queue_changed", "notices_changed", "room_message", "room_turn"]);
 export const isDetailEvent = (type: string): boolean => !TURN_LEVEL.has(type);
 
 /**

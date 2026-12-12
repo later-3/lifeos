@@ -1,0 +1,319 @@
+// 房间调度器（R1 · B2，任务书 45 §1–§5 + architect D1–D4 追加决策）：
+// 被 @ 才跑的唯一触发/执行入口 —— 排队（合并）、抢占（DB 事务）、增量注入、投影、完成通知。
+//
+// ## 触发唯一入口（backend 2.1：一处写入）
+//
+// B1 的 `setRoomMessageListener` 是**单槽**变更钩子；server.ts 启动时注入 `onRoomMessage`
+// （先广播 room_message 事件，再 `scheduleRoomTurns`）。用户消息与 agent 投影都经
+// `appendRoomMessage` → emit → 这一个入口 —— 没有第二条触发路径，也没有内存锁。
+//
+// ## 串行（任务书 §1 / 37 §3.2）
+//
+// 房间级：同一 room 同时最多 1 条 running。载体是 `room_turns` 的
+// partial UNIQUE(room_id) WHERE state='running'（DB 层防御纵深）+ `tryClaimNextTurn`
+// 的 BEGIN IMMEDIATE 事务；收尾 `finally` 里再 `runNext` 链式拉起下一条。
+// Agent 全局不锁（37 §3.2 的"房间级"语义；会话级占位仍由 runTurn 自己的 reserveTurn 保证）。
+//
+// ## 完成通知（D1/D2，2026-12-12 拍板）
+//
+// 按**触发者**分流：agent 触发 → 跑完 `dispatchPeerTurn` 投回它的会话（字面复用 back 投递）；
+// 用户触发 → 零通知（投影 + 事件已经够了）；用户答复"叫他人" → 唤醒最近 @ 他的那条消息的
+// agent 作者。每次自动唤醒都写 info log（details: roomId/from/to/triggerSeq）——
+// D1 的已知风险"Agent 来回客套"要用真实数据判断，反转条件是日志里同一对连续唤醒。
+import { runTurn, createSession, getSession, displayMessagesOf, type RunTurnOptions } from "../agent-host.ts";
+import { dispatchPeerTurn } from "../agent-tools.ts";
+import { publish } from "../events.ts";
+import { readAgent } from "../agents.ts";
+import { log } from "../logging.ts";
+import { resolveHome } from "../home.ts";
+import {
+  appendRoomMessage,
+  finishRoomTurn,
+  latestMessageMentioningUser,
+  memberDisplayNames,
+  readAgentCursor,
+  readAgentRoomSession,
+  readRoom,
+  readRoomMessagesBetween,
+  readRoomState,
+  setAgentCursor,
+  setRoomTurnSession,
+  tryClaimNextTurn,
+  upsertQueuedTurn,
+  type RoomMessage,
+  type RoomRecord,
+  type RoomTurn,
+} from "./store.ts";
+import type { TurnOrigin } from "../turn-origin.ts";
+
+/** 会话里标"这条 agent_session 属于哪个房间"的 custom entry 类型（读侧 R4 再消费）。 */
+export const ROOM_SESSION_ENTRY = "lifeos_room";
+
+/** 房间 @ 注入这轮的 origin（42 §2-B2 / D1 授权本件先加的变体）。 */
+export type RoomBatchOrigin = Extract<TurnOrigin, { kind: "batch" }>;
+
+/** 执行面：跑一轮（返回 ok 即视为回合成功）。生产默认 `runTurn`；测试注入假执行器（不依赖真模型）。 */
+export type RoomTurnExecutor = (input: {
+  agentId: string;
+  sessionId: string;
+  text: string;
+  origin: RoomBatchOrigin;
+}) => Promise<{ ok: true } | { ok: false; reason: string }>;
+
+/** 投影取文本：读该会话的回复文本；拿不到（只调工具没说话）返回 undefined → no_text（D4）。 */
+export type RoomReplyReader = (agentId: string, sessionId: string) => Promise<string | undefined>;
+
+/** 完成通知：投给触发者的会话（D1：dispatchPeerTurn 同一函数）。 */
+export type RoomNotifier = (input: {
+  agentId: string;
+  sessionId: string;
+  text: string;
+  origin: TurnOrigin;
+}) => Promise<{ ok: true } | { ok: false; reason: string }>;
+
+/** 首跑建会话：返回该 Agent 在本房间的 session id（生产走 createSession；测试离线桩）。 */
+export type RoomSessionCreator = (room: RoomRecord, turn: RoomTurn) => Promise<string>;
+
+const defaultExecutor: RoomTurnExecutor = async ({ agentId, sessionId, text, origin }) => {
+  const options: RunTurnOptions = { origin };
+  const result = await runTurn(agentId, sessionId, text, options);
+  return result.ok ? { ok: true } : { ok: false, reason: result.reason };
+};
+
+const defaultReplyReader: RoomReplyReader = async (agentId, sessionId) => {
+  const state = await getSession(agentId, sessionId).catch(() => undefined);
+  if (state === undefined) return undefined;
+  const messages = displayMessagesOf(state);
+  // 从后往前找最后一条 assistant：工具回合的结尾可能是 toolResult，不能拿它冒充回复（D4）。
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (message !== undefined && message.role === "assistant") return message.text;
+  }
+  return undefined;
+};
+
+const defaultNotifier: RoomNotifier = async ({ agentId, sessionId, text, origin }) => {
+  const result = await dispatchPeerTurn(agentId, sessionId, text, origin, "room_notify");
+  return "failed" in result ? { ok: false, reason: result.failed } : { ok: true };
+};
+
+const defaultSessionCreator: RoomSessionCreator = async (room, turn) => {
+  const agent = await readAgent(turn.agentId);
+  const sessionId = await createSession(turn.agentId, resolveHome(), agent?.defaultProjectId ?? "workspace");
+  const state = await getSession(turn.agentId, sessionId);
+  if (state === undefined) throw new Error(`刚建的房间会话读不到：${turn.agentId}/${sessionId}`);
+  state.session.sessionManager.appendCustomEntry(ROOM_SESSION_ENTRY, { roomId: room.id });
+  setRoomTurnSession(turn.id, sessionId);
+  void log.info("rooms", "roomSession", "首次被 @ → 建 agent_session", {
+    sessionId,
+    details: { roomId: room.id, agentId: turn.agentId, sessionId },
+  });
+  return sessionId;
+};
+
+let executor: RoomTurnExecutor = defaultExecutor;
+let replyReader: RoomReplyReader = defaultReplyReader;
+let notifier: RoomNotifier = defaultNotifier;
+let sessionCreator: RoomSessionCreator = defaultSessionCreator;
+
+/** 测试注入口（生产不调 —— server.ts 用默认实现）。四个依赖一起换，避免“半真半假”的组合。 */
+export function setRoomTurnDependencies(dependencies: {
+  executor?: RoomTurnExecutor;
+  replyReader?: RoomReplyReader;
+  notifier?: RoomNotifier;
+  sessionCreator?: RoomSessionCreator;
+}): void {
+  executor = dependencies.executor ?? defaultExecutor;
+  replyReader = dependencies.replyReader ?? defaultReplyReader;
+  notifier = dependencies.notifier ?? defaultNotifier;
+  sessionCreator = dependencies.sessionCreator ?? defaultSessionCreator;
+}
+
+// ---- 触发（schedule）----
+
+/**
+ * 消息入队：对每个被 @ 的 agent upsert 一条 queued turn（合并规则在 store 一处实现）。
+ * D1 第三行：用户消息另查"最近 mention 该 user 的消息"，作者是 agent → 唤醒它（裁判闭环）。
+ */
+export function scheduleRoomTurns(message: RoomMessage): void {
+  const room = readRoom(message.roomId);
+  if (room === undefined) return;
+  const triggers = new Map<string, string | undefined>();
+  for (const agentId of message.mentions.agents) {
+    // D1 第一/二行：触发者是 agent → 跑完通知它；触发者是用户 → 零通知（D2）。
+    triggers.set(agentId, message.authorType === "agent" ? message.authorId : undefined);
+  }
+  if (message.authorType === "user" && message.mentions.all === false) {
+    const last = latestMessageMentioningUser(message.roomId, message.authorId);
+    if (last !== undefined && last.authorType === "agent" && !triggers.has(last.authorId)) {
+      triggers.set(last.authorId, undefined); // 被唤醒者跑完不需要再通知谁（触发链是用户）
+      void log.info("rooms", "schedule", "用户答复了 @ 他的人 → 唤醒该 agent", {
+        details: { roomId: message.roomId, from: message.authorId, to: last.authorId, triggerSeq: message.seq },
+      });
+    }
+  }
+  if (triggers.size === 0) return;
+  for (const [agentId, notifyAgentId] of triggers) {
+    const turn = upsertQueuedTurn({
+      roomId: message.roomId, agentId, triggerSeq: message.seq,
+      ...(notifyAgentId !== undefined ? { notifyAgentId } : {}),
+    });
+    void log.info("rooms", "schedule", "回合入队", {
+      details: { roomId: message.roomId, agentId, triggerSeq: turn.triggerSeq, state: turn.state },
+    });
+  }
+  void runNext(message.roomId);
+}
+
+// ---- 抢占与执行 ----
+
+/** 取下一条：抢到就异步执行；没抢到且队列非空 → 记一次 debug（D1 追加项："为什么没跑"可查）。 */
+function runNext(roomId: string): void {
+  const room = readRoom(roomId);
+  if (room === undefined) return;
+  const turn = tryClaimNextTurn(roomId);
+  if (turn !== undefined) {
+    void executeTurn(room, turn);
+    return;
+  }
+  const state = readRoomState(roomId);
+  if (state.pending.length > 0) {
+    void log.debug("rooms", "runNext", "抢占未命中（已有 running，收尾会链式拉起）", {
+      details: { roomId, pending: state.pending.length },
+    });
+  }
+}
+
+/** 单回合全链（任务书 §2–§4）：建会话 → 增量 → 注入 → 投影 → 游标 → 通知 → 收尾 → 链式拉起。 */
+async function executeTurn(room: RoomRecord, turn: RoomTurn): Promise<void> {
+  publishRoomTurn(room.id, turn.id, turn.agentId, turn.triggerSeq, "running");
+  try {
+    // 1. 会话：复用该 Agent 在本房间的 agent_session；首跑才建（验收 3：child 数不增长）。
+    const sessionId = turn.sessionId ?? readAgentRoomSession(room.id, turn.agentId)
+      ?? await sessionCreator(room, turn);
+
+    // 2. 增量边界（任务书 §3）：seq > cursor.read_seq AND seq <= trigger_seq。
+    const cursor = readAgentCursor(room.id, turn.agentId);
+    const incremental = readRoomMessagesBetween(room.id, cursor, turn.triggerSeq);
+    const text = await composeBatch(room, incremental, cursor);
+
+    // 3. 跑（origin kind:"batch"，42 §2-B2；HTTP 入参造不出它 —— 只能由调度器写）。
+    const result = await executor({
+      agentId: turn.agentId, sessionId, text,
+      origin: { kind: "batch", roomId: room.id, triggerSeq: turn.triggerSeq },
+    });
+
+    // 4. 投影 + 游标（成功路径）。失败路径 turn 标 error，队列由 finally 拉起（单条失败不卡房间）。
+    if (result.ok) {
+      const reply = (await replyReader(turn.agentId, sessionId))?.trim() ?? "";
+      if (reply !== "") {
+        const projected = await appendRoomMessage({
+          roomId: room.id, authorType: "agent", authorId: turn.agentId, text: reply,
+        });
+        if (!projected.ok) {
+          void log.warn("rooms", "project", "投影被拒", {
+            details: { roomId: room.id, agentId: turn.agentId, message: projected.message },
+          });
+        }
+      } else {
+        // D4：取不到文本（只调工具没说话）→ 落一条 state="no_text" 的空行，**不把工具输出当回复**。
+        await appendRoomMessage({ roomId: room.id, authorType: "agent", authorId: turn.agentId, text: "", state: "no_text" });
+        void log.warn("rooms", "project", "回合无文本回复 → 投影 no_text", {
+          details: { roomId: room.id, agentId: turn.agentId, triggerSeq: turn.triggerSeq },
+        });
+      }
+      setAgentCursor(room.id, turn.agentId, turn.triggerSeq);
+    } else {
+      void log.warn("rooms", "execute", "回合未受理", {
+        details: { roomId: room.id, agentId: turn.agentId, reason: result.reason },
+      });
+    }
+    finishRoomTurn(turn.id, result.ok ? "done" : "error");
+    publishRoomTurn(room.id, turn.id, turn.agentId, turn.triggerSeq, result.ok ? "done" : "error");
+
+    // 5. 完成通知（D1/D2）：agent 触发者 → 投回它的会话；用户触发/无触发者 → 零通知。
+    if (result.ok && turn.notifyAgentId !== undefined) {
+      await notifyTrigger(room, turn);
+    }
+  } catch (error) {
+    finishRoomTurn(turn.id, "error");
+    publishRoomTurn(room.id, turn.id, turn.agentId, turn.triggerSeq, "error");
+    void log.error("rooms", "execute", "回合异常", {
+      ...(turn.sessionId !== undefined ? { sessionId: turn.sessionId } : {}),
+      details: {
+        roomId: room.id, agentId: turn.agentId,
+        message: error instanceof Error ? error.message : String(error),
+      },
+    });
+  } finally {
+    void runNext(room.id);
+  }
+}
+
+/** 首跑建会话的默认实现见 `defaultSessionCreator`（37 §2 ③：真 Pi 会话 + lifeos_room 标记，登记在 room_turns）。 */
+
+/** 注入文本（37 §3.3）：一条合成 user 消息，编号 + 作者 + 时间 + 正文，**作者必写**。 */
+async function composeBatch(room: RoomRecord, messages: RoomMessage[], cursor: number): Promise<string> {
+  const names = await memberDisplayNames(room.id);
+  const nameOf = (message: RoomMessage): string =>
+    names.get(`${message.authorType}:${message.authorId}`) ?? message.authorId;
+  const lines = messages.map((message) => {
+    const who = message.authorType === "agent" ? `Agent ${nameOf(message)}` : `用户 ${nameOf(message)}`;
+    const when = message.createdAt.slice(5, 16).replace("T", " ");
+    const body = message.state === "no_text" ? "（这轮没有文本回复，只调了工具）" : message.text;
+    return `#${message.seq} [${who}] ${when} — ${body}`;
+  });
+  const to = messages.length > 0 ? messages[messages.length - 1]?.seq ?? cursor : cursor;
+  return messages.length === 0
+    ? `（房间「${room.title}」在 seq=${cursor} 之后没有新消息，但仍 @ 到了你）`
+    : `以下是房间「${room.title}」自你上次阅读（seq=${cursor}）后的 ${messages.length} 条新消息（最新 #${to}）：\n${lines.join("\n")}`;
+}
+
+/** 完成通知（D2）：投回触发 agent 自己的房间会话；找不到会话就跳过（不硬造落点）。 */
+async function notifyTrigger(room: RoomRecord, turn: RoomTurn): Promise<void> {
+  const notifyAgentId = turn.notifyAgentId;
+  if (notifyAgentId === undefined) return;
+  const sessionId = readAgentRoomSession(room.id, notifyAgentId);
+  if (sessionId === undefined) {
+    void log.warn("rooms", "notify", "触发者在本房间没有会话，跳过完成通知", {
+      details: { roomId: room.id, from: turn.agentId, to: notifyAgentId, triggerSeq: turn.triggerSeq },
+    });
+    return;
+  }
+  const answerer = await readAgent(turn.agentId);
+  const answererName = answerer?.name ?? turn.agentId;
+  const text = `${answererName} 已在房间「${room.title}」回答（seq=${turn.triggerSeq}）`;
+  // D1：每次自动唤醒都写 log —— 将来用真实数据判断"来回客套"要不要加载止。
+  void log.info("rooms", "notify", "自动唤醒触发者", {
+    sessionId,
+    details: { roomId: room.id, from: turn.agentId, to: notifyAgentId, triggerSeq: turn.triggerSeq },
+  });
+  const result = await notifier({
+    agentId: notifyAgentId, sessionId, text,
+    origin: {
+      kind: "agent", agentId: turn.agentId,
+      ...(answererName !== "" ? { name: answererName } : {}),
+      via: "room_notify",
+    },
+  });
+  if (!result.ok) {
+    void log.warn("rooms", "notify", "完成通知投递失败（消息可能已排队）", {
+      details: { roomId: room.id, to: notifyAgentId, reason: result.reason },
+    });
+  }
+}
+
+// ---- 事件 ----
+
+function publishRoomTurn(roomId: string, turnId: string, agentId: string, triggerSeq: number, state: string): void {
+  publish("lifeosagent", { type: "room_turn", roomId, turn: { id: turnId, agentId, triggerSeq, state } });
+}
+
+/**
+ * B1 单槽监听器的注入体（server.ts 启动时调）：先广播 room_message（前端时间线实时更新），
+ * 再触发调度。**这是房间唯一的触发入口** —— 想加第二触发源先读 38 §5 的 inbox 模型，不要在这里加分叉。
+ */
+export function onRoomMessage(message: RoomMessage): void {
+  publish("lifeosagent", { type: "room_message", roomId: message.roomId, message });
+  scheduleRoomTurns(message);
+}

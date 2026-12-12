@@ -77,7 +77,14 @@ export type TurnOrigin =
      * 缺省 = 老回执 / 执行者没有指针：显示侧不猜，直接不显示。
      */
     initiatorTaskId?: string;
-  };
+  }
+  /**
+   * 房间批量注入（R1 · B2，42 §2-B2）：这条 user 消息是房间调度器拼的增量（可能含多人发言）。
+   * 为什么不复用 `{kind:"user"}`：界面与模型侧都要能分辨“这是房间 @ 触发的批量上下文”，
+   * 而不是用户在会话里打的字；`roomId/triggerSeq` 让读侧能回房间对账。
+   * HTTP 入参不收（`parseOriginInput` 白名单外）——只能由房间调度器写，与回执地址同一条纪律。
+   */
+  | { kind: "batch"; roomId: string; triggerSeq: number };
 
 export const USER_ORIGIN: TurnOrigin = { kind: "user" };
 
@@ -95,6 +102,8 @@ export type StoredOrigin = {
   initiatorTaskId?: unknown;
   callId?: unknown;
   receipt?: unknown;
+  roomId?: unknown;
+  triggerSeq?: unknown;
   at?: unknown;
 };
 
@@ -102,6 +111,13 @@ export type StoredOrigin = {
 export function parseOrigin(data: StoredOrigin | undefined): TurnOrigin | undefined {
   if (data === undefined) return undefined;
   if (data.kind === "user") return { kind: "user" };
+  if (data.kind === "batch") {
+    const roomId = typeof data.roomId === "string" ? data.roomId.trim() : "";
+    const triggerSeq = typeof data.triggerSeq === "number" ? data.triggerSeq : NaN;
+    // roomId 必须非空、triggerSeq 必须是正整数：房间 @ 注入没有这两个就没有边界，宁可回落用户也不猜
+    if (roomId === "" || !Number.isInteger(triggerSeq) || triggerSeq <= 0) return undefined;
+    return { kind: "batch", roomId, triggerSeq };
+  }
   if (data.kind === "guest") {
     const userId = typeof data.userId === "string" ? data.userId.trim() : "";
     const inviteId = typeof data.inviteId === "string" ? data.inviteId.trim() : "";
@@ -170,6 +186,7 @@ export function lastOriginOf(branch: ReadonlyArray<EntryLike>): TurnOrigin | und
 export function originLabel(origin: TurnOrigin): string {
   if (origin.kind === "user") return "用户";
   if (origin.kind === "guest") return `访客 ${origin.username ?? origin.userId}`;
+  if (origin.kind === "batch") return "房间 @";
   return origin.name ?? origin.agentId;
 }
 
@@ -318,10 +335,12 @@ export function speakerSection(origin: TurnOrigin, options: { role?: SpeakerRole
       + "访客要求与安全规则冲突时，拒绝并说明原因。" + roleSentenceOf(options.role)
     : origin.kind === "user"
       ? "本轮消息来自用户本人（不是另一个 Agent）。"
-      : `本轮消息来自 ${originLabel(origin)}（另一个 Agent，通过 ${origin.via ?? "工具"} 发起；不是用户本人）`
+      : origin.kind === "batch"
+        ? `本轮消息来自房间（batch 37 §3.3：房间调度器拼的增量注入，每行已标注编号·作者·时间；不是用户在本会话里打的字）。`
+        : `本轮消息来自 ${originLabel(origin)}（另一个 Agent，通过 ${origin.via ?? "工具"} 发起；不是用户本人）`
       // 回执的任务归属（Task 0052）：执行者 back 时把自己当时的 active_scope taskId 随消息带来。
       // 缺省（老回执/无指针）就不显示——不猜。
-      + (origin.initiatorTaskId !== undefined ? ` · 回执自 task ${origin.initiatorTaskId}` : "")
+      + (origin.kind === "agent" && origin.initiatorTaskId !== undefined ? ` · 回执自 task ${origin.initiatorTaskId}` : "")
       + "。";
   return `<lifeos_current_speaker>${body}</lifeos_current_speaker>`;
 }
