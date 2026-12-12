@@ -20,6 +20,8 @@ const STATE_NOTE = `# state/（运行数据）
 
 - \`guest.db\`：访客域（邀请码 / 访客用户 / token / 一次性登录码 / 审计），SQLite，0600。
   由 \`src/guest/db.ts\` 创建与维护；token 与登录码只存 sha256。
+  同库还有身份地基（users / user_sessions / grants）与房间（rooms / room_members /
+  room_messages / room_cursors，R1·B1）；各自模块负责自己的表。
 - 其他文件（如 \`session-views.json\`）各自在模块头注写明用途。
 
 什么时候读：排查访客登录/邀请码问题时，用 \`sqlite3 state/guest.db\` 只读取证。
@@ -79,6 +81,40 @@ CREATE INDEX IF NOT EXISTS guest_users_invite ON guest_users(invite_id);
 CREATE INDEX IF NOT EXISTS guest_login_codes_user ON guest_login_codes(user_id, created_at);
 CREATE INDEX IF NOT EXISTS guest_audit_created ON guest_audit(created_at);
 CREATE INDEX IF NOT EXISTS guest_sessions_user ON guest_sessions(user_id);
+-- 房间（R1 · B1，任务书 43 / 设计 42 §1）：人与多个 Agent 的公共日志。
+-- seq 是服务端单调整数（38 §9 AG2：时间戳是粗时钟会重复），UNIQUE(room_id, seq) 是
+-- 并发分配的防御纵深 —— 正常路径在事务里 MAX+1，撞索引说明分配被并发绕过，重试一次。
+CREATE TABLE IF NOT EXISTS rooms(
+  id TEXT PRIMARY KEY, title TEXT NOT NULL,
+  owner_user_id TEXT NOT NULL,
+  speak_mode TEXT NOT NULL DEFAULT 'open',
+  created_at TEXT NOT NULL, archived_at TEXT);
+CREATE TABLE IF NOT EXISTS room_members(
+  room_id TEXT NOT NULL REFERENCES rooms(id),
+  principal_type TEXT NOT NULL,               -- user | agent
+  principal_id TEXT NOT NULL,
+  role TEXT NOT NULL,                         -- owner | member
+  joined_at TEXT NOT NULL,
+  PRIMARY KEY(room_id, principal_type, principal_id));
+CREATE TABLE IF NOT EXISTS room_messages(
+  id TEXT PRIMARY KEY,
+  room_id TEXT NOT NULL REFERENCES rooms(id),
+  seq INTEGER NOT NULL,
+  author_type TEXT NOT NULL,                  -- user | agent
+  author_id TEXT NOT NULL,
+  text TEXT NOT NULL,
+  mention_json TEXT,                          -- parseMentions 的解析结果（B1 写，读侧原样返回）
+  trigger_seq INTEGER,                        -- 这轮触发基于哪个 seq（B2 用，B1 恒 NULL）
+  state TEXT NOT NULL DEFAULT 'logged',       -- 消费状态语义由 B2 定义；B1 只写默认值
+  created_at TEXT NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS room_messages_seq ON room_messages(room_id, seq);
+CREATE TABLE IF NOT EXISTS room_cursors(
+  room_id TEXT NOT NULL REFERENCES rooms(id),
+  consumer_type TEXT NOT NULL,                -- agent | user
+  consumer_id TEXT NOT NULL,
+  read_seq INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT,
+  PRIMARY KEY(room_id, consumer_type, consumer_id));
 `;
 
 let opened: { path: string; db: DatabaseSync } | undefined;
