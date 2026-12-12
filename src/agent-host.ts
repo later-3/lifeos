@@ -1349,7 +1349,9 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     void log.info("agent-host", "runTurn", "回合完成", { sessionId, turnId, agentId, projectId: projectIdForLog, details: { aborted } });
     // 队列下发的结局先记下来，**真正下发在 finally 之后**（见下方）：下发要占位，
     // 而这一轮的占位还没释放 —— 在这里发会必然拿到 failed。
-    queueEnding = aborted ? "aborted" : "done";
+    // D5（决策 44-r1-b3-taskbook.md）：prompt 没抛但回复本身失败（文件里 stopReason=error）
+    // 同样是「异常结束」——三结局表 2026-11-30 拍板：异常 → 不发、保留（出错后继续跑只会放大错误）。
+    queueEnding = aborted ? "aborted" : failedKind !== undefined ? "error" : "done";
     publish(agentId, { sessionId, projectId: projectIdForLog, type: "turn", turnId, state: "done" });
     // 列表行补丁（任务 0005）：终态立即发、不节流 —— 用户最需要立刻看到"完了"
     rowPatches().pushTerminal(agentId, sessionId, projectIdForLog, {
@@ -1440,7 +1442,7 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
   /*
    * 队列下发（E-4 / 0019「一次吃完」）：占位已释放、running 已清、这一轮的事实（账本/未读/事件）都已落定
    * → 这时候才谈"要不要把队列里的消息发出去"。批回执扇出在这**之前**（done 分支里）已完成。
-   * 正常完成一次吃完（受预算约束）；打断/异常保留不发（由 `dispatchPendingAfterTurn` 一处判定）。
+   * 正常完成一次吃完（受预算约束）；打断/异常（含回复失败 failedKind）保留不发（由 `dispatchPendingAfterTurn` 一处判定）。
    * 它**永不抛**：下发失败不能改变这一轮的结局。
    */
   if (queueEnding !== undefined) await dispatchPendingAfterTurn({ agentId, sessionId, ending: queueEnding });

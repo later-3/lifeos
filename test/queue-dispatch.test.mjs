@@ -37,12 +37,22 @@ async function setup() {
   let releases = [];
   /** 失败杆：设为 true 时，**当前挂起的这一轮**在 release 之后抛错（模拟模型/网关失败）。 */
   let throwOnRelease = false;
+  /** D5 失败杆：设为 true 时，release 之后 prompt **正常返回**，但往会话文件写一条 stopReason="error"
+   *  的 assistant 消息（模拟 Pi 不抛异常、把失败写进文件的真实现场，2026-11-04 实测）。 */
+  let errorResultOnRelease = false;
   state.session.prompt = async (text) => {
     prompts.push(text);
     state.session.sessionManager.appendMessage({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
     // 挂起杆：这一轮不结束，直到用例显式 release
     await new Promise((resolve) => releases.push(resolve));
     if (throwOnRelease) { throwOnRelease = false; throw new Error("model exploded"); }
+    if (errorResultOnRelease) {
+      errorResultOnRelease = false;
+      // appendMessage 走 _persist 同步写盘（session-manager.js），outcomeOfSessionFile 一定读得到
+      state.session.sessionManager.appendMessage({
+        role: "assistant", content: [{ type: "text", text: "" }], stopReason: "error", errorMessage: "401 Unauthorized", timestamp: Date.now(),
+      });
+    }
   };
   Object.defineProperty(state.session, "model", { value: undefined, configurable: true });
 
@@ -53,6 +63,8 @@ async function setup() {
     release: () => { const list = releases; releases = []; for (const resolve of list) resolve(); },
     /** 下一次 release 让这一轮以抛错结束（E-9 的失败杆）。 */
     failNextRelease: () => { throwOnRelease = true; },
+    /** 下一次 release 让这一轮正常返回、但回复本身失败（文件里 stopReason=error；D5 的失败杆）。 */
+    failResultNextRelease: () => { errorResultOnRelease = true; },
     pending: () => releases.length,
   };
 }
@@ -810,6 +822,23 @@ test("B3-5 回合异常结束 → 整批保留不自动发（3 条原地不动�
     assert.deepEqual(left.map((item) => item.text), ["异常后不该动的一条", "两条", "三条"], "整批保留且顺序不变");
     assert.equal(env.prompts.length, 1, "没有起新轮");
     env.release();
+  } finally { env.server.close(); }
+});
+
+test("D5 回复失败（prompt 正常返回、文件里 stopReason=error）→ 不自动发，队列保留", async () => {
+  const env = await setup();
+  try {
+    await post(env.base, env.agentId, env.sid, { text: "失败但不抛的一轮" });
+    await waitFor(async () => env.prompts.length === 1, "开跑");
+    await enqueue(env.agentId, env.sid, "回复失败后不该动的一条");
+
+    env.failResultNextRelease();
+    env.release();
+    await sleep(500);
+
+    const left = await queueOf(env.agentId, env.sid);
+    assert.deepEqual(left.map((item) => item.text), ["回复失败后不该动的一条"], "队列保留（三结局表：异常 → 不发）");
+    assert.equal(env.prompts.length, 1, "没有起新轮（failedKind 回合同样不叫醒队列）");
   } finally { env.server.close(); }
 });
 
