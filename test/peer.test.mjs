@@ -10,7 +10,7 @@ import { effectiveToolsOf } from "../src/tool-policy.ts";
 import { createAgent } from "../src/agents.ts";
 import { LIFEOS_TOOL_NAMES } from "../src/agent-tools.ts";
 import { PEER_ENTRY, peerConversation, resolvePeer } from "../src/peer.ts";
-import { activeScopeOf } from "../src/session-scope.ts";
+import { activeScopeOf, activeTaskIdOf } from "../src/session-scope.ts";
 
 const setupHome = async () => {
   const home = await mkdtemp(join(tmpdir(), "lifeos-peer-"));
@@ -84,7 +84,10 @@ test("目标会话是完整 Life OS 会话：出现在它自己的项目里、�
     // Task 0072：期望从策略表派生（目标 Agent 不是管理员 → admin 档工具不在 active set 里）
     const expected = effectiveToolsOf({ id: target }).sort();
     assert.deepEqual(tools, expected, "目标会话的工具集 = 策略表给它的有效集");
-    assert.ok(activeScopeOf(state.session.sessionManager, "workspace").taskId !== undefined, "应当带当前 Task 指针（与普通会话一致；T0 起内存腿已删，读指针）");
+    // T0 复核修正（2026-12-12）：原写法 `activeScopeOf(...).taskId !== undefined` 恒绿——
+    // fallback 返回 taskId:""（session-scope.ts），`"" !== undefined` 恒真，等于没测。
+    // 改用 activeTaskIdOf（空串归一为 undefined）：它 !== undefined 才是"指针里有真 Task"。
+    assert.ok(activeTaskIdOf(state.session.sessionManager, "workspace") !== undefined, "应当带当前 Task 指针（与普通会话一致；T0 起内存腿已删，读指针）");
   } finally { await rm(home, { recursive: true, force: true }); }
 });
 
