@@ -172,7 +172,7 @@ function snapshotFor(principal: Principal): ReturnType<typeof globalSnapshot> {
  *
  * 访客/外部用户的"能看见"由 `guest_sessions.owner_principal` 决定（`canSee(session, read)`）。
  */
-export function eventVisibleTo(principal: Principal, event: { type: string; sessionId?: string; agentId?: string; roomId?: string }): boolean {
+export function eventVisibleTo(principal: Principal, event: { type: string; sessionId?: string; agentId?: string; roomId?: string | undefined }): boolean {
   // 房间事件先判（一处判：canSeeRoom 是唯一可见性实现，R2 外部成员进来时只改那个函数）。
   // 放在 owner 快速通道之前：非 owner 连接也会带类型路由到这里，不能借“无 sessionId”的全局事件分支泄漏。
   if (event.type === "room_message" || event.type === "room_turn") {

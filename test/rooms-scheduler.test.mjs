@@ -9,8 +9,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installHome } from "../src/home.ts";
 import { closeGuestDb, openGuestDb } from "../src/guest/db.ts";
-import { listAgents } from "../src/agents.ts";
+import { createAgent, listAgents } from "../src/agents.ts";
 import { ensureOwnerUser } from "../src/identity.ts";
+import { writeProfile } from "../src/profile.ts";
 import { parseOriginInput } from "../src/turn-origin.ts";
 import {
   appendRoomMessage,
@@ -47,13 +48,24 @@ let holdRelease = null;
 
 before(async () => {
   home = await mkdtemp(join(tmpdir(), "lifeos-rooms-b2-"));
+  // 测试隔离（testing 2.1）：**必须**写临时家目录。此前漏设 LIFEOS_HOME，本文件一直在写真库
+  // ~/.lifeos/state/guest.db（B5 实测：真库躺着几十个“B2 测试房”），agent 清单也偷读了真家的。
+  process.env.LIFEOS_HOME = home;
   await installHome(process.cwd(), home);
+  // 模板只有 1 个 agent（lifeosagent）：在临时家目录里造第二个，不再读真家清单。
+  // createAgent 的 id 从 name 派生（input.id 不参与）：ASCII name → 可预期的 slug id。
+  const peer = await createAgent({ name: "rooms-peer" });
+  assert.ok("id" in peer, `createAgent 失败：${JSON.stringify(peer)}`);
   const agents = await listAgents();
   const usable = agents.slice(0, 2);
-  assert.ok(usable.length >= 2, `安装模板里 agent 不足两个（实际 ${agents.length}）`);
+  assert.ok(usable.length >= 2, `临时家目录里 agent 不足两个（实际 ${agents.length}）`);
   [agentA, agentB] = usable.map((agent) => agent.id);
   agentNameA = usable[0].name;
   agentNameB = usable[1].name;
+
+  // owner 显示名显式设 profile（B5：owner 的 @ 名 = profile 名）：
+  // 不设的话回落 defaultProfileName()（id -F 全名，机器相关），断言不可复现。
+  await writeProfile(home, { name: "Test Owner" });
 
   setRoomTurnDependencies({
     executor: async (input) => {
@@ -82,9 +94,9 @@ before(async () => {
   setRoomMessageListener(onRoomMessage);
 
   ownerId = ensureOwnerUser().id;
-  ownerName = ensureOwnerUser().username;
+  ownerName = "Test Owner"; // = memberDisplayNames 的 owner 显示名（@ 解析与注入署名同一来源）
   const created = await createRoom({
-    title: "B2 测试房", agentIds: [agentA, agentB], ownerUserId: ownerId, ownerUsername: "owner",
+    title: "B2 测试房", agentIds: [agentA, agentB], ownerUserId: ownerId,
   });
   assert.ok(created.ok, `建房失败：${JSON.stringify(created)}`);
   roomId = created.room.id;
@@ -251,7 +263,7 @@ test("验收7c user trigger silent：用户 @ 完成后零通知（只有投影�
   // 用新房间：7b 留下的 @owner 投影会让 D1 的 b 场景（答复叫他人）在老房间里唤醒 A —— 那是设计内行为，
   // 不是零通知的例外；本验收只看“用户触发 → 零通知”，用干净房间隔离。
   const created = await createRoom({
-    title: "7c 隔离房", agentIds: [agentA, agentB], ownerUserId: ownerId, ownerUsername: ownerName,
+    title: "7c 隔离房", agentIds: [agentA, agentB], ownerUserId: ownerId,
   });
   assert.ok(created.ok);
   const quietRoomId = created.room.id;

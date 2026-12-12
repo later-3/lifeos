@@ -149,6 +149,49 @@ test("验收 3：@Life Agent → agents=[lifeosagent]；@张三 非成员 → un
   assert.deepEqual(miss.body.message.mentions.unknown, ["张三"]);
 });
 
+test("B5 displayName：detail 下发（owner=profile 名 / agent=agent 名 / 外部 user=username）；@按显示名命中；@owner 进 unknown", async () => {
+  // owner 的 @ 名 = profile 名（与 memberDisplayNames 同一实现）：显式写，不依赖机器相关的默认名
+  const { writeProfile } = await import("../src/profile.ts");
+  await writeProfile(home, { name: "Xu Later" });
+
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "显示名房", agentIds: [AGENT] }) });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const roomId = created.body.room.id;
+
+  const detail = await api(`/api/rooms/${roomId}`);
+  assert.equal(detail.status, 200);
+  const owner = detail.body.room.members.find((m) => m.role === "owner");
+  const agent = detail.body.room.members.find((m) => m.principalType === "agent");
+  assert.equal(owner?.displayName, "Xu Later", "owner 成员下发 displayName=profile 名");
+  assert.equal(agent?.displayName, agentName, "agent 成员下发 displayName=agent.json.name");
+
+  // 外部 user 成员（kind=external）：displayName=username（访客/外部不再认 profile）
+  const db = openGuestDb();
+  const at = new Date().toISOString();
+  db.prepare(
+    "INSERT OR IGNORE INTO users(id, kind, username, email, status, created_at, last_seen_at) VALUES('u-ext-b5', 'external', '乙', NULL, 'active', ?, NULL)",
+  ).run(at);
+  db.prepare(
+    "INSERT INTO room_members(room_id, principal_type, principal_id, role, joined_at) VALUES(?, 'user', 'u-ext-b5', 'member', ?)",
+  ).run(roomId, at);
+  const detail2 = await api(`/api/rooms/${roomId}`);
+  const ext = detail2.body.room.members.find((m) => m.principalId === "u-ext-b5");
+  assert.equal(ext?.displayName, "乙", "外部 user 成员的 displayName=username");
+
+  // @ 按显示名命中；旧 username（owner）不再命中，进 unknown 且不报错
+  const hit = await api(`/api/rooms/${roomId}/messages`, {
+    method: "POST", body: JSON.stringify({ text: "@Xu Later 在吗" }),
+  });
+  assert.equal(hit.status, 201);
+  assert.deepEqual(hit.body.message.mentions.users, [owner?.principalId], "@<profile 名> 命中 owner");
+  const old = await api(`/api/rooms/${roomId}/messages`, {
+    method: "POST", body: JSON.stringify({ text: "@owner 你在吗" }),
+  });
+  assert.equal(old.status, 201, "@owner 不报错，消息照发");
+  assert.deepEqual(old.body.message.mentions.users, [], "旧 username 不再命中");
+  assert.deepEqual(old.body.message.mentions.unknown, ["owner"], "旧 username 进 unknown");
+});
+
 test("验收 4：分页 limit=2&before=<seq> → 更早的 2 条，seq 升序", async () => {
   const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "分页房", agentIds: [] }) });
   const roomId = created.body.room.id;

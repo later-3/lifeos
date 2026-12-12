@@ -14,6 +14,8 @@
 // 监听方注入。理由：一处写入、一处广播 —— 让 append 的各调用点自己发事件必然漏（backend 2.1）。
 import { randomUUID } from "node:crypto";
 import { listAgents } from "../agents.ts";
+import { resolveHome } from "../home.ts";
+import { readProfile } from "../profile.ts";
 import { log } from "../logging.ts";
 import { nowIso, num, openGuestDb, text, tx } from "../guest/db.ts";
 import { parseMentions, type MentionMember, type MentionResult } from "./mentions.ts";
@@ -136,23 +138,40 @@ function readMembers(roomId: string): RoomMember[] {
 }
 
 /**
- * 房间成员显示名（B2）：agent 名来自 `agent.json.name`，user 名来自 users 表 username。
- * @ 解析（appendRoomMessage）与增量注入署名（scheduler）共用这一个实现 ——
- * backend 2.7：同一件事只有一处实现，两处各写一份迟早漂移。
+ * user 成员的显示名（R1·B5）：owner → profile 的 name（界面显示的就是它，@ 也必须认它 ——
+ * F2 实测 `@Xu Later` 落 unknown，因为这里原来只认 username，而 owner 的 username 固定 "owner"）；
+ * 其余（外部/访客）→ username。profile 读不到或名字为空 → 回落 username（不空手）；
+ * 读不到 user 行 → undefined（调用方回落 principalId）。
+ * 唯一实现：@ 解析（appendRoomMessage）、注入署名（composeBatch）、GET /api/rooms/:id 下发、
+ * createRoom 同名拒绝全部经这里 —— backend 2.7 / api 2.7：同一件事只有一处实现。
+ */
+async function userDisplayNameOf(userId: string): Promise<string | undefined> {
+  const row = openGuestDb().prepare("SELECT kind, username FROM users WHERE id = ?").get(userId) as
+    | { kind?: unknown; username?: unknown }
+    | undefined;
+  const username = typeof row?.username === "string" && row.username !== "" ? row.username : undefined;
+  if (row === undefined || username === undefined) return undefined;
+  if (row.kind === "owner") {
+    const profile = await readProfile(resolveHome()).catch(() => undefined);
+    const name = profile?.name?.trim();
+    if (name !== undefined && name !== "") return name;
+  }
+  return username;
+}
+
+/**
+ * 房间成员显示名（B2 建立为唯一实现；B5 起 user 分支认 profile 名）：
+ * agent 名来自 `agent.json.name`，user 名来自 `userDisplayNameOf`。
+ * @ 解析（appendRoomMessage）、增量注入署名（scheduler）、GET /api/rooms/:id 下发共用这一个实现。
  */
 export async function memberDisplayNames(roomId: string): Promise<Map<string, string>> {
-  const db = openGuestDb();
   const agents = await listAgents();
   const map = new Map<string, string>();
   for (const member of readMembers(roomId)) {
     const name =
       member.principalType === "agent"
         ? agents.find((agent) => agent.id === member.principalId)?.name ?? member.principalId
-        : String(
-            (db.prepare("SELECT username FROM users WHERE id = ?").get(member.principalId) as
-              | { username?: unknown }
-              | undefined)?.username ?? member.principalId,
-          );
+        : (await userDisplayNameOf(member.principalId)) ?? member.principalId;
     map.set(`${member.principalType}:${member.principalId}`, name);
   }
   return map;
@@ -241,15 +260,14 @@ export function readRoomState(roomId: string): RoomState {
 /**
  * 建房（每次调用都是新房间 —— 房间没有自然键，"同名建房"是合法动作）。
  *
- * 同名拒绝（任务书 §2"歧义不进解析层"）：`agentIds` 里任意两个 Agent 显示名相同，
- * 或与房内已有成员显示名（含房主 username）相同 → 报错，**建房前**就挡，
+ * 同名拒绝（任务书 §2"歧义不进解析层"，B5 起基准=显示名）：`agentIds` 里任意两个 Agent 显示名相同，
+ * 或与房主**显示名**（profile 名，与 @ 解析同一来源）相同 → 报错，**建房前**就挡，
  * 不让 @ 解析层面对"一个名字两个人"。
  */
 export async function createRoom(input: {
   title: string;
   agentIds: string[];
   ownerUserId: string;
-  ownerUsername: string;
 }): Promise<{ ok: true; room: RoomRecord } | { ok: false; code: string; message: string }> {
   const title = input.title.trim();
   if (title === "") return { ok: false, code: "invalid_request", message: "title 不能为空" };
@@ -261,8 +279,10 @@ export async function createRoom(input: {
     return { ok: false, code: "invalid_request", message: `agent 不存在：${unknownAgent}` };
   }
   const agentNameOf = (id: string): string => agents.find((agent) => agent.id === id)?.name ?? id;
+  // 房主的 @ 名 = 显示名（与 memberDisplayNames 同一实现；读不到 user 行时回落 principalId）
+  const ownerDisplayName = (await userDisplayNameOf(input.ownerUserId)) ?? input.ownerUserId;
   const names = [
-    { name: input.ownerUsername, why: "房主" },
+    { name: ownerDisplayName, why: "房主" },
     ...input.agentIds.map((id) => ({ name: agentNameOf(id), why: `agent ${id}` })),
   ];
   for (let i = 0; i < names.length; i += 1) {
@@ -321,7 +341,8 @@ export async function appendRoomMessage(input: {
   const room = db.prepare("SELECT id FROM rooms WHERE id = ? AND archived_at IS NULL").get(input.roomId);
   if (room === undefined) return { ok: false, code: "not_found", message: "房间不存在" };
 
-  // @ 解析的成员表：agent 显示名（agent.json.name）+ user 显示名（username）——与增量注入共用一处解析。
+  // @ 解析的成员表：agent 显示名（agent.json.name）+ user 显示名（owner=profile 名，其余=username）
+  // ——与注入署名、GET 下发共用一处解析（B5 起 owner 认 profile 名）。
   const names = await memberDisplayNames(input.roomId);
   const members: MentionMember[] = readMembers(input.roomId).map((member) => ({
     principalType: member.principalType,
