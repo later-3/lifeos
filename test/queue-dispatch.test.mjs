@@ -84,7 +84,29 @@ async function post(base, agentId, sid, body) {
   });
 }
 
-test("E-7 正常完成 → 自动发下一条（队列被消费，新的一轮真跑起来）", async () => {
+/** 把 dispatcher 还原成**真注入**（reserveTurn + runTurn）：测试换了杆之后必须还原，否则后续用例下发全断。 */
+async function rebindRealDispatcher() {
+  const host = await import("../src/agent-host.ts");
+  const { setQueueDispatcher: rebind } = await import("../src/queue-dispatch.ts");
+  rebind(
+    async (input) => {
+      const slot = host.reserveTurn(input.agentId, input.sessionId);
+      if (slot === undefined) return "failed";
+      void host.runTurn(input.agentId, input.sessionId, input.text, {
+        reserved: slot, origin: input.from,
+        ...(input.images !== undefined && input.images.length > 0 ? { images: input.images.map((image) => ({ type: "image", data: image.data, mimeType: image.mimeType })) } : {}),
+        // 批字段随行（0019）：不转发的话 B3-2 的回执扇出在全量跑时静默失效（单跑过、全量挂 —— 就是它）
+        ...(input.receiptTargets !== undefined && input.receiptTargets.length > 0 && input.batchSize !== undefined
+          ? { batch: { size: input.batchSize, receiptTargets: input.receiptTargets } }
+          : {}),
+      }).catch(() => undefined);
+      return "sent";
+    },
+    () => undefined,
+  );
+}
+
+test("E-7/B3-1 正常完成 → 一次吃完：3 条排队拼一轮（各自带编号+作者），只起 1 轮", async () => {
   const env = await setup();
   try {
     await post(env.base, env.agentId, env.sid, { text: "第一轮" });
@@ -92,22 +114,32 @@ test("E-7 正常完成 → 自动发下一条（队列被消费，新的一轮�
 
     await enqueue(env.agentId, env.sid, "排队的第一条");
     await enqueue(env.agentId, env.sid, "排队的第二条");
-    assert.equal((await queueOf(env.agentId, env.sid)).length, 2, "前置：队列里有两条");
+    await enqueue(env.agentId, env.sid, "排队的第三条");
+    assert.equal((await queueOf(env.agentId, env.sid)).length, 3, "前置：队列里有三条");
 
-    env.release(); // 第一轮正常结束
-    await waitFor(async () => env.prompts.length === 2, "自动发出下一条");
-    assert.deepEqual(env.prompts, ["第一轮", "排队的第一条"], "发出的是队首那条");
-    await waitFor(async () => (await queueOf(env.agentId, env.sid)).length === 1, "队首被消费（E-11）");
-    assert.equal((await queueOf(env.agentId, env.sid))[0].text, "排队的第二条", "剩下的是第二条");
+    env.release(); // 第一轮正常结束 → 一次吃完
+    await waitFor(async () => env.prompts.length === 2, "合并轮起跑（不是三条链式三轮）");
+    const composed = env.prompts[1];
+    assert.match(composed, /【队列合并】/, "有合并头");
+    assert.match(composed, /#1 · 用户/, "第一条带编号+作者");
+    assert.match(composed, /#2 · 用户/, "第二条带编号+作者");
+    assert.match(composed, /#3 · 用户/, "第三条带编号+作者");
+    assert.match(composed, /排队的第一条[\s\S]*排队的第二条[\s\S]*排队的第三条/, "顺序 = 队列顺序");
+    assert.doesNotMatch(composed, /用户本人/, "Q1：合并轮不说「用户本人」");
+    assert.deepEqual(await queueOf(env.agentId, env.sid), [], "队列已空（一次吃完）");
 
-    env.release(); // 第二批（自动跑起来的那轮）结束 → 应该再发一条
-    await waitFor(async () => env.prompts.length === 3, "链式：第二条也发出去");
-    assert.deepEqual(env.prompts, ["第一轮", "排队的第一条", "排队的第二条"]);
-    assert.deepEqual(await queueOf(env.agentId, env.sid), [], "队列已空");
+    // Q1：合并轮的 origin = kind:batch，带全部来源；speakerSection 列出来源、不说「用户本人」
+    const { originsOf, speakerSection } = await import("../src/turn-origin.ts");
+    const last = originsOf(env.state.session.sessionManager.getBranch()).at(-1);
+    assert.equal(last?.kind, "batch", "合并轮 origin = batch");
+    assert.equal(last?.origins?.length, 3, "batch 带全部来源");
+    const section = speakerSection(last);
+    assert.match(section, /队列合并（3 条，来自 用户）/, "speaker 列出条数与来源");
+    assert.doesNotMatch(section, /用户本人/, "speaker 不说「用户本人」");
 
     env.release();
-    await sleep(200);
-    assert.equal(env.prompts.length, 3, "队列空了不再起新轮");
+    await sleep(300);
+    assert.equal(env.prompts.length, 2, "队列空了不再起新轮：3 条排队只起 1 轮");
   } finally { env.server.close(); }
 });
 
@@ -269,7 +301,7 @@ test("下发失败（装载不到会话 / 起不来）→ 那一条**放回队�
    * 因为**唯一能造出"起不来"的确定手法**就是让下发实现失败 ——
    * 通过 HTTP 造很脆（会话在内存里就总能起来，删文件也不影响内存那份）。
    */
-  const { setQueueDispatcher, dispatchNextAfterTurn } = await import("../src/queue-dispatch.ts");
+  const { setQueueDispatcher, dispatchPendingAfterTurn } = await import("../src/queue-dispatch.ts");
   const { enqueue, readQueue, clearQueued } = await import("../src/session-queue.ts");
   const agentId = "agentFail";
   const sessionId = "sessFail";
@@ -278,7 +310,7 @@ test("下发失败（装载不到会话 / 起不来）→ 那一条**放回队�
     await enqueue(agentId, sessionId, { text: "第二条", from: { kind: "user" } });
 
     setQueueDispatcher(async () => "failed", () => undefined);
-    const sent = await dispatchNextAfterTurn({ agentId, sessionId, ending: "done" });
+    const sent = await dispatchPendingAfterTurn({ agentId, sessionId, ending: "done" });
     assert.equal(sent, 0, "没发出去 → 0（不谎报）");
 
     const after = await readQueue(agentId, sessionId);
@@ -297,31 +329,17 @@ test("下发失败（装载不到会话 / 起不来）→ 那一条**放回队�
     assert.equal(notices.items[0]?.sessionId, sessionId, "带 sessionId（可跳转）");
     assert.match(notices.items[0]?.text ?? "", /第一条/, "正文里说清是哪一条");
 
-    // 活性：把 restoreHead 摘掉，上面的"一条都不丢"必须失败
+    // 活性：把 restoreBatch 摘掉，上面的"一条都不丢"必须失败
     setQueueDispatcher(async () => "sent", () => undefined);
-    const sent2 = await dispatchNextAfterTurn({ agentId, sessionId, ending: "done" });
-    assert.equal(sent2, 1, "成功时正常消费");
-    assert.equal((await readQueue(agentId, sessionId)).items.length, 1);
+    const sent2 = await dispatchPendingAfterTurn({ agentId, sessionId, ending: "done" });
+    assert.equal(sent2, 2, "成功时整批消费（2 条）");
+    assert.equal((await readQueue(agentId, sessionId)).items.length, 0);
   } finally {
     /*
      * 恢复**真**注入（不是清成 undefined）：dispatcher 是 agent-host 模块级单例，
      * 清掉后这个进程里所有后续用例的下发都失灵（IMG-* 全量跑挂、单跑过 —— 就是它）。
-     * 真实现 = reserveTurn + runTurn，与 agent-host 模块加载时的注入同一份。
      */
-    const host = await import("../src/agent-host.ts");
-    const { setQueueDispatcher: rebind } = await import("../src/queue-dispatch.ts");
-    rebind(
-      async (input) => {
-        const slot = host.reserveTurn(input.agentId, input.sessionId);
-        if (slot === undefined) return "failed";
-        void host.runTurn(input.agentId, input.sessionId, input.text, {
-          reserved: slot, origin: input.from,
-          ...(input.images !== undefined && input.images.length > 0 ? { images: input.images.map((image) => ({ type: "image", data: image.data, mimeType: image.mimeType })) } : {}),
-        }).catch(() => undefined);
-        return "sent";
-      },
-      () => undefined,
-    );
+    await rebindRealDispatcher();
     await clearQueued(agentId, sessionId);
   }
 });
@@ -639,9 +657,215 @@ test("T0029 单条发送失败 → 放回**原位置**（纯层：stub 失败杆
     assert.equal(items.length, 3, "失败后三条都在（不静默消失）");
     assert.deepEqual(items.map((entry) => entry.id), [first.id, second.id, third.id],
       "失败的回到**原位置**（第 2 位）—— 不是队首（那是 shift 路径的语义）也不是队尾");
-    setQueueDispatcher(undefined, undefined);  // 还原注入（测试隔离）
+    // 还原**真**注入（测试隔离）：清成 undefined 会让本进程后续用例下发全断（0019 的 B3-* 就挂在这）
+    await rebindRealDispatcher();
   } finally {
     const { rmSync } = await import("node:fs");
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+/*
+ * ===================== 0019「一次吃完」（R1-B3）新增 =====================
+ * 对应任务书 44-r1-b3-taskbook.md 的七条验收（B3-7 = 全量门禁，不在单测里）。
+ */
+
+/** 给一个会话换上可控 prompt 杆（挂起式，附 user/assistant 落盘）。 */
+function stubSuspendable(state, prompts, releases, assistantText) {
+  state.session.prompt = async (text) => {
+    prompts.push(text);
+    state.session.sessionManager.appendMessage({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+    if (assistantText !== undefined) {
+      state.session.sessionManager.appendMessage({ role: "assistant", content: [{ type: "text", text: assistantText }], timestamp: Date.now() });
+    }
+    await new Promise((resolve) => releases.push(resolve));
+  };
+  Object.defineProperty(state.session, "model", { value: undefined, configurable: true });
+}
+
+test("B3-2 回执扇出：批内 2 条来自 send → 两个发起方各收到一条回执（同一份结论 + 一并处理注）", async () => {
+  const env = await setup();
+  try {
+    // 两个真实发起方（回执走 dispatchPeerTurn 全链路，不是打桩投递）
+    const { createAgent } = await import("../src/agents.ts");
+    const agentB = await createAgent({ name: "Queue Peer B" });
+    const agentC = await createAgent({ name: "Queue Peer C" });
+    const sidB = (await (await fetch(`${env.base}/api/agents/${agentB.id}/projects/workspace/sessions`, { method: "POST" })).json()).sessionId;
+    const sidC = (await (await fetch(`${env.base}/api/agents/${agentC.id}/projects/workspace/sessions`, { method: "POST" })).json()).sessionId;
+    const { getSession } = await import("../src/agent-host.ts");
+    const stateB = await getSession(agentB.id, sidB, env.home);
+    const stateC = await getSession(agentC.id, sidC, env.home);
+    const promptsB = [];
+    const promptsC = [];
+    const releasesB = [];
+    const releasesC = [];
+    stubSuspendable(stateB, promptsB, releasesB);
+    stubSuspendable(stateC, promptsC, releasesC);
+
+    // 执行者：第一轮用 setup 的杆挂起；合并轮换成立即完成 + 写结论（回执的结论文本来源）
+    await post(env.base, env.agentId, env.sid, { text: "占住执行者" });
+    await waitFor(async () => env.prompts.length === 1, "执行者第一轮开跑");
+    const releasesExecutor = [];
+    stubSuspendable(env.state, env.prompts, releasesExecutor, "合并结论 R1-OK");
+
+    // 排队 3 条：1 用户 + 2 Agent 来源（带完整回执地址）
+    await enqueue(env.agentId, env.sid, "给执行者的活", { kind: "agent", agentId: agentB.id, name: "Queue Peer B", via: "lifeos_send", initiatorSessionId: sidB, callId: "call-b1" });
+    await enqueue(env.agentId, env.sid, "用户也插了一条");
+    await enqueue(env.agentId, env.sid, "给执行者的活二", { kind: "agent", agentId: agentC.id, name: "Queue Peer C", via: "lifeos_send", initiatorSessionId: sidC, callId: "call-c1" });
+
+    env.release(); // 第一轮结束 → 批下发 → 合并轮起跑（挂起）
+    await waitFor(async () => env.prompts.length === 2, "合并轮起跑");
+    assert.match(env.prompts[1], /#1 · Queue Peer B/, "作者写清楚（Agent 名）");
+    assert.match(env.prompts[1], /#3 · Queue Peer C/, "作者写清楚（Agent 名）");
+
+    // 放行合并轮 → 正常完成 → done 分支扇出回执
+    releasesExecutor.forEach((resolve) => resolve());
+    await waitFor(async () => promptsB.length === 1, "B 收到回执", 500);
+    await waitFor(async () => promptsC.length === 1, "C 收到回执", 500);
+    assert.match(promptsB[0], /合并结论 R1-OK/, "同一份结论文本");
+    assert.match(promptsB[0], /与另外 2 条.*一并处理/, "注明与另外 N-1 条一并处理");
+    assert.match(promptsC[0], /与另外 2 条.*一并处理/, "每个发起方各一条");
+
+    // 到达形状：B 会话的最后一轮 origin = receipt:true + 地址回执行者
+    const { originsOf } = await import("../src/turn-origin.ts");
+    const lastB = originsOf(stateB.session.sessionManager.getBranch()).at(-1);
+    assert.equal(lastB?.kind, "agent");
+    assert.equal(lastB?.receipt, true, "到达的是回执不是新派活");
+    assert.equal(lastB?.initiatorSessionId, env.sid, "地址 = 执行者会话");
+    assert.equal(lastB?.callId, "call-b1", "可追溯回原 send 的 callId");
+
+    releasesB.forEach((resolve) => resolve());
+    releasesC.forEach((resolve) => resolve());
+  } finally { env.server.close(); }
+});
+
+test("B3-3 批里有带图项 → 图随批进入上下文（引用行 + 附件落盘）", async () => {
+  const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const env = await setup();
+  try {
+    await post(env.base, env.agentId, env.sid, { text: "先跑起来" });
+    await waitFor(async () => env.prompts.length === 1, "开跑");
+
+    const { enqueue: push } = await import("../src/session-queue.ts");
+    await push(env.agentId, env.sid, { text: "带图的那条", from: { kind: "user" }, images: [{ data: PNG, mimeType: "image/png" }] });
+    await push(env.agentId, env.sid, { text: "纯文本的那条", from: { kind: "user" } });
+
+    env.release();
+    await waitFor(async () => env.prompts.length === 2, "合并轮起跑");
+    const composed = env.prompts[1];
+    assert.match(composed, /带图的那条/, "带图原文在");
+    assert.match(composed, /纯文本的那条/, "纯文本原文也在同一轮");
+    const refMatch = /图片 (\/[^\s]+\/attachments\/[0-9a-f]{2}\/[0-9a-f]{32}\.[a-z0-9]+)/.exec(composed)
+      ?? /(attachments\/[0-9a-f]{2}\/[0-9a-f]{32}\.[a-z0-9]+)/.exec(composed);
+    assert.ok(refMatch !== null, "带引用行（图随批落盘）：实际 text=" + composed.slice(0, 160));
+    const { readFile } = await import("node:fs/promises");
+    const { resolveHome } = await import("../src/home.ts");
+    const rawPath = refMatch[1].startsWith("/") ? refMatch[1] : join(resolveHome(), ...refMatch[1].split("/"));
+    const stored = await readFile(rawPath);
+    assert.equal(stored.length, Buffer.from(PNG, "base64").length, "附件字节 = 排队项 base64 解码字节");
+    env.release();
+  } finally { env.server.close(); }
+});
+
+test("B3-4 手动单条立即发送语义不变：只发那一条原文（不合并），其余顺序不变", async () => {
+  const env = await setup();
+  try {
+    await post(env.base, env.agentId, env.sid, { text: "先跑起来" });
+    await waitFor(async () => env.prompts.length === 1, "开跑");
+    // 打断（T0029 同款前置）：手动发送要求会话空闲；打断后队列保留
+    await fetch(`${env.base}/api/agents/${env.agentId}/sessions/${env.sid}/abort`, { method: "POST" });
+    env.release();
+    await sleep(300);
+
+    await enqueue(env.agentId, env.sid, "排队的第一条");
+    const target = await enqueue(env.agentId, env.sid, "被点名的第二条");
+    await enqueue(env.agentId, env.sid, "排队的第三条");
+
+    const sent = await fetch(`${env.base}/api/agents/${env.agentId}/sessions/${env.sid}/queue/${target.id}/send`, { method: "POST" });
+    assert.equal(sent.status, 202, "手动那条被受理（路由成功返回 202）");
+    await waitFor(async () => env.prompts.length === 2, "手动那条发出");
+    assert.equal(env.prompts[1], "被点名的第二条", "发的是原文（无合并头、不带其他条）");
+
+    const left = await queueOf(env.agentId, env.sid);
+    assert.equal(left.length, 2, "其余两条保留");
+    assert.deepEqual(left.map((item) => item.text), ["排队的第一条", "排队的第三条"], "顺序不变");
+    await sleep(200);
+  } finally { env.server.close(); }
+});
+
+test("B3-5 回合异常结束 → 整批保留不自动发（3 条原地不动）", async () => {
+  const env = await setup();
+  try {
+    await post(env.base, env.agentId, env.sid, { text: "会失败的一轮" });
+    await waitFor(async () => env.prompts.length === 1, "开跑");
+    await enqueue(env.agentId, env.sid, "异常后不该动的一条");
+    await enqueue(env.agentId, env.sid, "两条");
+    await enqueue(env.agentId, env.sid, "三条");
+
+    env.failNextRelease();
+    env.release();
+    await sleep(500);
+
+    const left = await queueOf(env.agentId, env.sid);
+    assert.deepEqual(left.map((item) => item.text), ["异常后不该动的一条", "两条", "三条"], "整批保留且顺序不变");
+    assert.equal(env.prompts.length, 1, "没有起新轮");
+    env.release();
+  } finally { env.server.close(); }
+});
+
+test("B3-6 超预算 → 按条顺延：发前 N 条，剩余仍在队列（预算拿不到就不截断）", async () => {
+  const env = await setup();
+  try {
+    await post(env.base, env.agentId, env.sid, { text: "先跑起来" });
+    await waitFor(async () => env.prompts.length === 1, "开跑");
+    const long = "字".repeat(60);
+    await enqueue(env.agentId, env.sid, long + "一");
+    await enqueue(env.agentId, env.sid, long + "二");
+    await enqueue(env.agentId, env.sid, long + "三");
+
+    // 注入小预算（itemCost ≈ text + 40 头行；60+40=100/条 → 预算 150 只装得下第一条）
+    const { setQueueBudget } = await import("../src/queue-dispatch.ts");
+    setQueueBudget(async () => 150);
+
+    env.release();
+    await waitFor(async () => env.prompts.length === 2, "合并轮起跑（只有一条装得下）");
+    assert.ok(env.prompts[1].endsWith("一"), "发的是第一条");
+    assert.doesNotMatch(env.prompts[1], /二/, "第二条没进这轮");
+    const left = await queueOf(env.agentId, env.sid);
+    assert.equal(left.length, 2, "剩余仍在队列");
+    assert.deepEqual(left.map((item) => item.text.slice(-1)), ["二", "三"], "顺序不变");
+
+    // 预算拿不到 → 不截断（宁可一大轮也不静默丢条）
+    setQueueBudget(async () => undefined);
+    env.release();
+    await waitFor(async () => env.prompts.length === 3, "下一轮一次吃完剩余两条");
+    assert.match(env.prompts[2], /二/);
+    assert.match(env.prompts[2], /三/);
+    assert.deepEqual(await queueOf(env.agentId, env.sid), [], "队列空");
+
+    env.release();
+    setQueueBudget(undefined); // 恢复无预算语义（真实注入在无模型环境同样拿不到）
+  } finally { env.server.close(); }
+});
+
+test("B3-Q2 批内含 delegate 派活项 → 拆开逐条：先发 delegate 那条（旧路径原文），其余下轮合并", async () => {
+  const env = await setup();
+  try {
+    await post(env.base, env.agentId, env.sid, { text: "先跑起来" });
+    await waitFor(async () => env.prompts.length === 1, "开跑");
+    await enqueue(env.agentId, env.sid, "delegate任务", { kind: "agent", agentId: "arch", name: "Architect", via: "lifeos_delegate", initiatorSessionId: "s-parent", callId: "dc-x1" });
+    await enqueue(env.agentId, env.sid, "用户条目");
+    await enqueue(env.agentId, env.sid, "用户条目二");
+
+    env.release();
+    await waitFor(async () => env.prompts.length === 2, "delegate 那条先发");
+    assert.equal(env.prompts[1], "delegate任务", "逐条原文（无合并头：核销要求执行方自己 back）");
+    assert.equal((await queueOf(env.agentId, env.sid)).length, 2, "其余保留");
+
+    env.release();
+    await waitFor(async () => env.prompts.length === 3, "delegate 消费完后剩余合并");
+    assert.match(env.prompts[2], /【队列合并】/, "剩余两条一次吃完");
+    assert.match(env.prompts[2], /用户条目[\s\S]*用户条目二/, "顺序不变");
+    env.release();
+  } finally { env.server.close(); }
 });
