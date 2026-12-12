@@ -28,6 +28,7 @@ import { DEFAULT_FEATURE_ID, createFeatureTitleReader } from "./feature.ts";
 import { ACTIVE_SCOPE_ENTRY } from "./session-scope.ts";
 import { TURN_ORIGIN_ENTRY, parseOrigin, type StoredOrigin, type TurnOrigin } from "./turn-origin.ts";
 import { childLinksOf, type ChildLink } from "./child-link.ts";
+import { ROOM_SESSION_ENTRY } from "./rooms/session-entry.ts";
 
 export type { RowActivity, RowPhase } from "./row-activity.ts";
 
@@ -110,7 +111,7 @@ export type SessionRow = {
 type RawEntry = {
   type?: string; id?: string; name?: string; timestamp?: string; customType?: string;
   message?: { role?: string; content?: unknown; stopReason?: string; errorMessage?: string };
-  data?: { taskId?: unknown; peerAgentId?: unknown; featureId?: unknown; projectId?: unknown; kind?: unknown; receipt?: unknown; initiatorSessionId?: unknown };
+  data?: { taskId?: unknown; peerAgentId?: unknown; featureId?: unknown; projectId?: unknown; kind?: unknown; receipt?: unknown; initiatorSessionId?: unknown; roomId?: unknown };
 };
 
 export type ScannedSession = {
@@ -129,6 +130,13 @@ export type ScannedSession = {
   /** 这个会话**登记过的**子会话边（`lifeos_child_link` + 旧 `lifeos_peer_call` 两代合并）。 */
   childLinks?: ChildLink[];
   peerAgentId?: string;
+  /**
+   * 房间内的 agent_session（R1-B4）：会话文件里带 `lifeos_room` custom entry（写侧是
+   * `rooms/scheduler.ts` 首跑建会话时写入）。它是**事实**不是展示决定——
+   * 列表取数处用它隐藏（`ordinarySessionsOf`），数据保留（按 id 精确取仍可达，R4 房间视图消费）。
+   * 缺省 = 不是房间会话（与老扫描结果/内存草稿兼容）。
+   */
+  roomId?: string;
   failure?: { kind: FailureKind; detail: string; at?: string };
   /**
    * 这个会话里**用户发过消息**的本地日期（`/api/days` 的归日依据；契约 §3）。
@@ -251,6 +259,7 @@ async function scanSessionFile(path: string): Promise<ScannedSession | undefined
    * （护栏一/三）。缓存按指纹失效，派活写入新边后文件大小变化 → 自然重扫。
    */
   const childLinkEntries: Array<{ type?: unknown; customType?: unknown; data?: unknown }> = [];
+  let roomSessionOf: string | undefined;
 
   for (const line of lines) {
     let entry: RawEntry;
@@ -286,6 +295,10 @@ async function scanSessionFile(path: string): Promise<ScannedSession | undefined
         if (parsed !== undefined) firstTurnOrigin = parsed;
       }
       if (entry.customType === PEER_ENTRY && typeof entry.data?.peerAgentId === "string") peerAgentId = entry.data.peerAgentId;
+      // 房间内的 agent_session（R1-B4）：扫到就记 roomId。形状不对不猜（与 active_scope 同一纪律）。
+      if (entry.customType === ROOM_SESSION_ENTRY && typeof entry.data?.roomId === "string" && entry.data.roomId !== "") {
+        roomSessionOf = entry.data.roomId;
+      }
       continue;
     }
     if (entry.type !== "message") continue;
@@ -363,6 +376,7 @@ async function scanSessionFile(path: string): Promise<ScannedSession | undefined
       ? { childLinks: childLinksOf(childLinkEntries, { ...(parentSessionId !== undefined ? { ownParentSessionId: parentSessionId } : {}) }) }
       : {}),
     ...(peerAgentId !== undefined ? { peerAgentId } : {}),
+    ...(roomSessionOf !== undefined ? { roomId: roomSessionOf } : {}),
     ...(failing !== undefined ? { failure: failing } : {}),
   };
   // 写缓存：指纹用**读之前**那次 stat（读的过程中文件被追加的话，下次 stat 会不匹配，自然重扫）
@@ -513,6 +527,9 @@ function pendingScanOf(pending: ReturnType<typeof pendingSessions>[number]): Sca
     fileModifiedAt: pending.at,
     // 未落盘会话没有可读的 entry（也不在磁盘上）：`userDays` 恒空 —— 不编它的日期。
     userDays: [],
+    // 房间标记（R1-B4）：内存会话的 custom entry 由 pendingSessions 从同一个 sessionManager 读出——
+    // 与落盘文件是同一份状态，不分叉。
+    ...(pending.roomId !== undefined ? { roomId: pending.roomId } : {}),
     ...(pending.taskId !== undefined ? { activeTaskId: pending.taskId } : {}),
   };
 }
@@ -573,6 +590,19 @@ async function assemblyOf(agentId: string, projectId: string, now: number): Prom
 }
 
 /**
+ * 「普通会话」列表的取数口径（R1-B4）：带 `lifeos_room` 标记的 agent_session 不进。
+ *
+ * 为什么在这里：房间首跑建的会话首条 user 消息是注入的批量文本——不滤，它会以普通对话的
+ * 面貌出现在列表/日历里（用户会以为这是自己的一条对话）。**隐藏 ≠ 删除**：会话文件保留，
+ * 按 id 精确取（`sessionRowsOf(..., { ids })`）仍可达 —— R4 的房间视图走那条路。
+ * 这是过滤的**唯一实现**：列表（`loadProjectRows`）与日历（`dayIndex`）共用；
+ * 渲染层（SessionRow/前端）没有 roomId 字段，写不了第二份。
+ */
+export function ordinarySessionsOf(scanned: readonly ScannedSession[]): ScannedSession[] {
+  return scanned.filter((item) => item.roomId === undefined);
+}
+
+/**
  * **一次装载**（项目 + 扫描 + 行）。
  *
  * 为什么要返回扫描结果：`sessionRowsWithChildren()` 要在本列表之外再读各会话登记的边 ——
@@ -588,7 +618,7 @@ async function loadProjectRows(
   if (assembly === undefined) return undefined;
   const scanned = options.ids !== undefined
     ? await scanSessionsByIds(agentId, options.ids)
-    : await scanProject(agentId, projectId);
+    : ordinarySessionsOf(await scanProject(agentId, projectId));
   return { scanned, rows: await rowsOfScanned(agentId, assembly, scanned, options) };
 }
 

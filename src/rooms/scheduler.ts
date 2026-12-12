@@ -45,9 +45,10 @@ import {
   type RoomTurn,
 } from "./store.ts";
 import type { TurnOrigin } from "../turn-origin.ts";
+import { ROOM_SESSION_ENTRY } from "./session-entry.ts";
 
-/** 会话里标"这条 agent_session 属于哪个房间"的 custom entry 类型（读侧 R4 再消费）。 */
-export const ROOM_SESSION_ENTRY = "lifeos_room";
+/** 会话里标"这条 agent_session 属于哪个房间"的 custom entry 类型（常量在 `./session-entry.ts`；读侧 session-rows / agent-host 共用同一常量）。 */
+export { ROOM_SESSION_ENTRY };
 
 /** 房间 @ 注入这轮的 origin（42 §2-B2 / D1 授权本件先加的变体）。 */
 export type RoomBatchOrigin = Extract<TurnOrigin, { kind: "batch" }>;

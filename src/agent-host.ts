@@ -24,6 +24,7 @@ import { readAgent } from "./agents.ts";
 import { createLifeOsToolLoadoutExtension } from "./tool-loadout.ts";
 import { peerSessionIdOf, toolResultImages, toStreamEvent, type StreamEvent } from "./stream-events.ts";
 import { peerCallsOf } from "./peer-call.ts";
+import { ROOM_SESSION_ENTRY } from "./rooms/session-entry.ts";
 import { phaseOfStreamEvent, rowPatches } from "./row-patch.ts";
 import { displayTitleOf } from "./row-activity.ts";
 import { classifyFailure, type FailureKind } from "./failure.ts";
@@ -521,16 +522,28 @@ export async function createSession(
  */
 export function pendingSessions(
   agentId: string,
-): Array<{ sessionId: string; projectId: string; at: string; taskId?: string; name?: string; counts?: { user: number; assistant: number; toolResult: number; system: number } }> {
+): Array<{ sessionId: string; projectId: string; at: string; taskId?: string; name?: string; counts?: { user: number; assistant: number; toolResult: number; system: number }; roomId?: string }> {
   const state = stateOf(agentId);
   return [...state.pending.entries()].map(([sessionId, meta]) => {
     const session = state.sessions.get(sessionId);
     const name = session?.session.sessionManager.getSessionName();
     const counts = session === undefined ? undefined : countsOfMessages(session);
+    // 房间标记（R1-B4）：从内存会话的 custom entry 读（与落盘文件是同一个 sessionManager 的同一份状态）。
+    // 找不到（非房间会话/形状不对）→ 缺席，不猜。
+    let roomId: string | undefined;
+    for (const entry of session?.session.sessionManager.getEntries() ?? []) {
+      if (entry.type === "custom" && entry.customType === ROOM_SESSION_ENTRY
+        && typeof (entry.data as { roomId?: unknown } | undefined)?.roomId === "string"
+        && (entry.data as { roomId: string }).roomId !== "") {
+        roomId = (entry.data as { roomId: string }).roomId;
+        break;
+      }
+    }
     return {
       sessionId, ...meta,
       ...(name !== undefined && name !== "" ? { name } : {}),
       ...(counts !== undefined ? { counts } : {}),
+      ...(roomId !== undefined ? { roomId } : {}),
     };
   });
 }
