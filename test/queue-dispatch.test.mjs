@@ -107,9 +107,15 @@ async function rebindRealDispatcher() {
       void host.runTurn(input.agentId, input.sessionId, input.text, {
         reserved: slot, origin: input.from,
         ...(input.images !== undefined && input.images.length > 0 ? { images: input.images.map((image) => ({ type: "image", data: image.data, mimeType: image.mimeType })) } : {}),
-        // 批字段随行（0019）：不转发的话 B3-2 的回执扇出在全量跑时静默失效（单跑过、全量挂 —— 就是它）
-        ...(input.receiptTargets !== undefined && input.receiptTargets.length > 0 && input.batchSize !== undefined
-          ? { batch: { size: input.batchSize, receiptTargets: input.receiptTargets } }
+        // 批字段随行（0019 + B9）：不转发的话回执扇出与 delegate 核销在全量跑时静默失效（单跑过、全量挂 —— 就是它）
+        ...(input.batchSize !== undefined && ((input.receiptTargets?.length ?? 0) > 0 || (input.delegateTargets?.length ?? 0) > 0)
+          ? {
+            batch: {
+              size: input.batchSize,
+              receiptTargets: input.receiptTargets ?? [],
+              ...(input.delegateTargets !== undefined && input.delegateTargets.length > 0 ? { delegateTargets: input.delegateTargets } : {}),
+            },
+          }
           : {}),
       }).catch(() => undefined);
       return "sent";
@@ -877,24 +883,132 @@ test("B3-6 超预算 → 按条顺延：发前 N 条，剩余仍在队列（预�
   } finally { env.server.close(); }
 });
 
-test("B3-Q2 批内含 delegate 派活项 → 拆开逐条：先发 delegate 那条（旧路径原文），其余下轮合并", async () => {
+test("B9-Q1 批内含 delegate 派活项 → 一次吃完；回合 done 后核销该 child，parent 恰收一条汇合（#107）", async () => {
   const env = await setup();
   try {
-    await post(env.base, env.agentId, env.sid, { text: "先跑起来" });
-    await waitFor(async () => env.prompts.length === 1, "开跑");
-    await enqueue(env.agentId, env.sid, "delegate任务", { kind: "agent", agentId: "arch", name: "Architect", via: "lifeos_delegate", initiatorSessionId: "s-parent", callId: "dc-x1" });
+    // 真实 parent（核销 + 汇合走 dispatchPeerTurn 全链路，不打桩投递）
+    const { createAgent } = await import("../src/agents.ts");
+    const agentB = await createAgent({ name: "Queue Parent B" });
+    const sidB = (await (await fetch(`${env.base}/api/agents/${agentB.id}/projects/workspace/sessions`, { method: "POST" })).json()).sessionId;
+    const { getSession } = await import("../src/agent-host.ts");
+    const stateB = await getSession(agentB.id, sidB, env.home);
+    const promptsB = [];
+    const releasesB = [];
+    stubSuspendable(stateB, promptsB, releasesB);
+
+    // 真账本：parent 对执行方（本会话）派了一条 delegate（一个 child，open）
+    const { registerCall, readCalls } = await import("../src/delegate-coordination.ts");
+    const callId = `dc-b9q1`;
+    const childCallId = `${callId}#0`;
+    await registerCall("workspace", {
+      id: callId,
+      parentAgentId: agentB.id,
+      parentSessionId: sidB,
+      projectId: "workspace",
+      children: [{
+        callId: childCallId,
+        childAgentId: env.agentId,
+        childSessionId: env.sid,
+        projectId: "workspace",
+        featureId: "",
+        taskId: "",
+        status: "open",
+      }],
+      createdAt: new Date().toISOString(),
+    });
+
+    // 执行者：第一轮用 setup 的杆挂起；合并轮换成立即完成 + 写结论（核销 receiptText 的来源）
+    await post(env.base, env.agentId, env.sid, { text: "占住执行者" });
+    await waitFor(async () => env.prompts.length === 1, "执行者第一轮开跑");
+    const releasesExecutor = [];
+    stubSuspendable(env.state, env.prompts, releasesExecutor, "批结论 B9-OK");
+
+    // 排队 2 条：delegate 派活项 + 用户条目（旧行为：拆批只发 delegate 那条；新行为：一次吃完）
+    await enqueue(env.agentId, env.sid, "delegate任务", { kind: "agent", agentId: agentB.id, name: "Queue Parent B", via: "lifeos_delegate", initiatorSessionId: sidB, callId: childCallId });
     await enqueue(env.agentId, env.sid, "用户条目");
-    await enqueue(env.agentId, env.sid, "用户条目二");
 
-    env.release();
-    await waitFor(async () => env.prompts.length === 2, "delegate 那条先发");
-    assert.equal(env.prompts[1], "delegate任务", "逐条原文（无合并头：核销要求执行方自己 back）");
-    assert.equal((await queueOf(env.agentId, env.sid)).length, 2, "其余保留");
+    env.release(); // 第一轮结束 → 批下发 → 合并轮起跑（挂起）
+    await waitFor(async () => env.prompts.length === 2, "合并轮起跑（delegate 项不再拆条）");
+    assert.match(env.prompts[1], /【队列合并】/, "整批一次吃完（不再拆开逐条）");
+    assert.match(env.prompts[1], /delegate任务/, "delegate 派活项在批里");
+    assert.equal((await queueOf(env.agentId, env.sid)).length, 0, "队列空（含 delegate 项在内全部消费）");
 
-    env.release();
-    await waitFor(async () => env.prompts.length === 3, "delegate 消费完后剩余合并");
-    assert.match(env.prompts[2], /【队列合并】/, "剩余两条一次吃完");
-    assert.match(env.prompts[2], /用户条目[\s\S]*用户条目二/, "顺序不变");
-    env.release();
+    // 放行合并轮 → 正常完成 → done 分支核销 + 汇合
+    releasesExecutor.forEach((resolve) => resolve());
+    await waitFor(async () => promptsB.length === 1, "parent 收到汇合");
+    const convergence = promptsB[0];
+    assert.match(convergence, /delegate 汇合/, "到达的是汇合通知（convergenceTextOf）");
+    assert.match(convergence, /批结论 B9-OK/, "汇合含 child 回执摘要");
+
+    // 账本：child 被核销（done + note），call settledAt 落了（汇合已受理）
+    const file = await readCalls("workspace");
+    const call = file.calls.find((c) => c.id === callId);
+    assert.ok(call, "账本里找得到这条 call");
+    assert.equal(call?.children[0]?.status, "done", "child 被核销");
+    assert.match(call?.children[0]?.summary ?? "", /批结论 B9-OK/, "回执文本 = 本批答复");
+    assert.match(call?.children[0]?.summary ?? "", /与另外 1 条.*一并处理/, "注明与另外 N-1 条一并处理");
+    assert.ok(call?.settledAt, "汇合受理时刻已落（settledAt）");
+
+    // 到达形状：parent 最后一轮 origin = via:lifeos_delegate 无 callId 无 receipt（汇合，不是普通回执）
+    const { originsOf } = await import("../src/turn-origin.ts");
+    const lastB = originsOf(stateB.session.sessionManager.getBranch()).at(-1);
+    assert.equal(lastB?.kind, "agent");
+    assert.equal(lastB?.via, "lifeos_delegate", "汇合 origin");
+    assert.equal(lastB?.callId, undefined, "汇合不带 callId（不是派活）");
+    assert.notEqual(lastB?.receipt, true, "不是普通回执扇出（delegate 项已从 receiptTargets 排除）");
+
+    releasesB.forEach((resolve) => resolve());
+    await sleep(300);
+    assert.equal(promptsB.length, 1, "恰一条：普通回执没有重复投给 parent");
+  } finally { env.server.close(); }
+});
+
+test("B9-Q2 回合异常结束 → 不核销：整批保留、账本 child 仍 open、parent 收不到任何东西（#107）", async () => {
+  const env = await setup();
+  try {
+    const { createAgent } = await import("../src/agents.ts");
+    const agentB = await createAgent({ name: "Queue Parent C" });
+    const sidB = (await (await fetch(`${env.base}/api/agents/${agentB.id}/projects/workspace/sessions`, { method: "POST" })).json()).sessionId;
+    const { getSession } = await import("../src/agent-host.ts");
+    const stateB = await getSession(agentB.id, sidB, env.home);
+    const promptsB = [];
+    const releasesB = [];
+    stubSuspendable(stateB, promptsB, releasesB);
+
+    const { registerCall, readCalls } = await import("../src/delegate-coordination.ts");
+    const callId = `dc-b9q2`;
+    const childCallId = `${callId}#0`;
+    await registerCall("workspace", {
+      id: callId,
+      parentAgentId: agentB.id,
+      parentSessionId: sidB,
+      projectId: "workspace",
+      children: [{
+        callId: childCallId,
+        childAgentId: env.agentId,
+        childSessionId: env.sid,
+        projectId: "workspace",
+        featureId: "",
+        taskId: "",
+        status: "open",
+      }],
+      createdAt: new Date().toISOString(),
+    });
+
+    await post(env.base, env.agentId, env.sid, { text: "会失败的一轮" });
+    await waitFor(async () => env.prompts.length === 1, "第一轮开跑");
+    await enqueue(env.agentId, env.sid, "delegate任务", { kind: "agent", agentId: agentB.id, name: "Queue Parent C", via: "lifeos_delegate", initiatorSessionId: sidB, callId: childCallId });
+    await enqueue(env.agentId, env.sid, "用户条目");
+
+    env.failNextRelease();
+    env.release(); // 第一轮抛错 → 异常结束 → 整批保留不自动发 → 不核销
+    await sleep(500);
+
+    const left = await queueOf(env.agentId, env.sid);
+    assert.equal(left.length, 2, "整批保留（三结局表：异常 → 不发）");
+    const file = await readCalls("workspace");
+    assert.equal(file.calls.find((c) => c.id === callId)?.children[0]?.status, "open", "异常轮不核销：活没干就不能标完成");
+    assert.equal(promptsB.length, 0, "parent 什么都没收到（无核销、无汇合、无普通回执）");
+    releasesB.forEach((resolve) => resolve());
   } finally { env.server.close(); }
 });

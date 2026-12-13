@@ -39,11 +39,15 @@
   0 行返回 undefined + debug log（防御纵深，BEGIN IMMEDIATE 下当前不可达，不返回假 running）；
   `partial UNIQUE(room_id) WHERE state='running'`（`db.ts:131-132`）是 DB 层防御纵深——同一房间最多一条 running，
   正常路径到不了那条索引。
-- **启动复位陈旧 running（B7 · 0024 · Critical）**：`resetStaleRunningTurns()`（`store.ts:502-516`）
-  在 server.ts 启动序列调一次（`server.ts:2331`）：`running` 全部翻 error、log 条数与房间 id；幂等。
-  依据：进程刚起内存里不可能有真跑的回合，残留必是上次进程中途退出留下的——不复位则 tryClaim 让路到天荒地老，
-  该房间永久静默死（B5 只修了重启后 done 的投影，没修 running）。**不在 claim 里做**：
-  运行中的内存态与残留只在"进程刚起"能区分。用例 `test/rooms-restart.test.mjs`（先红：不复位 claim 取不到 queued）。
+- **启动复位陈旧 running + 逐房拉起（B7 · 0024 · Critical；拉起为 B9 · 0026 增补）**：
+  `resumeStaleRoomTurns()`（`scheduler.ts`）= `resetStaleRunningTurns()`（`store.ts:502-516`，`running` 全翻 error、幂等）
+  + 对受影响的每个房间各调一次 `runNext`（复用既有调度入口，不新写调度；`server.ts` 启动序列调一次）。
+  依据：进程刚起内存里不可能有真跑的回合，残留必是上次进程中途退出留下的——不复位则 tryClaim 让路到天荒地老；
+  **只复位不拉起**则复位后房间仍要等下一条消息才动，排队中的 queued 白等（kill 前刚入队的那条）。
+  **不在 claim 里做**：运行中的内存态与残留只在“进程刚起”能区分。
+  用例 `test/rooms-restart.test.mjs`（复位前 claim 取不到；B9 用例：真实重启形状 A running + B queued →
+  复位后 B 自动跑完投影，不投新消息——注意 `upsertQueuedTurn` 对同一 agent 的第二条是 merge 不产生第二行，
+  造两行现场要用两个 agent）。
 - **串行收尾**：回合的 `finally` 里 `runNext(room.id)` 链式拉起下一条（`scheduler.ts:276-278`）——
   房间级串行不靠内存锁；Agent 全局不锁（会话级占位由 runTurn 自己的 reserveTurn 保证）。
 - **抢占未命中要 debug**（`scheduler.ts:185-196`）：没抢到且队列非空时记

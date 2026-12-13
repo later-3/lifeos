@@ -17,7 +17,7 @@ import { log } from "./logging.ts";
 import { mkdir, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { resolveHome } from "./home.ts";
-import { createAgentTools, deliverBatchReceipts } from "./agent-tools.ts";
+import { createAgentTools, deliverBatchReceipts, settleBatchDelegateChildren } from "./agent-tools.ts";
 import { createLifeOsWriteGuardExtension } from "./write-guard.ts";
 import { ALL_TOOL_NAMES, effectiveToolsOf, LIFEOS_TOOL_NAMES } from "./tool-policy.ts";
 import { readAgent } from "./agents.ts";
@@ -50,7 +50,7 @@ export { broadcast } from "./events.ts";
 export type { AgentEvent } from "./events.ts";
 export type { RunSnapshot } from "./session-runtime.ts";
 
-import { activeScopeOf, setSessionScope, type SessionScope } from "./session-scope.ts";
+import { activeScopeOf, activeTaskIdOf, setSessionScope, type SessionScope } from "./session-scope.ts";
 import { readInvite as readGuestInvite } from "./guest/invites.ts";
 import { DEFAULT_FEATURE_ID, readFeatureTitle } from "./feature.ts";
 
@@ -75,7 +75,15 @@ const ACTIVE_TASK_ENTRY = "lifeos_active_task";
 
 type HostedSession = Awaited<ReturnType<typeof createAgentSession>>["session"];
 type ModelRuntimeInstance = Awaited<ReturnType<typeof ModelRuntime.create>>;
-type SessionState = { session: HostedSession; modelRuntime: ModelRuntimeInstance; taskId?: string };
+/**
+ * 内存中的会话态。
+ *
+ * T0（2026-12-11）：曾有的 `taskId` 内存腿已删除——它与持久指针 `lifeos_active_scope`
+ * 是「同一个事实两个写者」：跨 Agent 派活只写指针，内存腿只在 createSession/恢复/setSessionTask
+ * 三条路径写，两边分叉且分叉无报错（reviewer 实测：指针 0003、守卫 0001）。
+ * 现在「会话当前 Task」只有一个事实源（指针），读点统一走 `activeTaskIdOf()`。
+ */
+type SessionState = { session: HostedSession; modelRuntime: ModelRuntimeInstance };
 type AgentState = {
   sessions: Map<string, SessionState>;
   /** 已创建但尚未落盘的会话（Pi 对无消息会话延迟写文件）——列表必须包含它们，否则“新建会话”隐身。 */
@@ -304,6 +312,7 @@ async function createHostedSession(
   // 身份同理（Task 0014 · D8′）：每轮从最新的 `lifeos_turn_origin` 重算，不把上一轮的身份漏到这一轮。
   const getParts = async (): Promise<Awaited<ReturnType<typeof buildPromptParts>>> => {
     const scope = activeScopeOf(sessionManager, projectId);
+    // T0：装配读点唯一来源 = 会话指针（`activeScopeOf`）。内存腿已删——指针是唯一事实源。
     const currentTaskId = scope.taskId !== "" ? scope.taskId : activeTaskOf(sessionManager) ?? taskId;
     const base = await buildPromptParts(agentId, projectId, currentTaskId, scope.featureId);
     const origin = currentOriginOf(sessionManager);
@@ -321,10 +330,10 @@ async function createHostedSession(
   const resourceLoader = await createHostedResourceLoader({
     cwd, configDir, settingsManager, parts, getParts, agentId,
     // 当前 Task 必须**实时读**：会话可以中途切 Task；创建时取一次会永久滞后（与 customTools 同一口径）。
+    // T0：读点唯一来源 = 会话指针（与 getFeatureId 同一手法）。跨 Agent 派活只写指针也能立刻生效。
     writeGuard: {
       agentId, projectId,
-      getTaskId: () => stateOf(agentId).sessions.get(sessionManager.getSessionId())?.taskId
-        ?? activeTaskOf(sessionManager),
+      getTaskId: () => activeTaskIdOf(sessionManager, projectId) ?? activeTaskOf(sessionManager),
       // 同号 Task 消歧（Task 0066）：守卫要按**会话自己的 feature** 解析“本 Task”，否则取错文档根。
       getFeatureId: () => activeScopeOf(sessionManager, projectId).featureId,
     },
@@ -364,9 +373,9 @@ async function createHostedSession(
       sessionId: sessionManager.getSessionId(),
       // 当前 Task 必须**实时读**：会话可以中途切 Task（/task、lifeos_task_enter），
       // 在创建时取一次会永久滞后。用 getter 每次调用现读（Task 0015 · T1 的 lane 维度）。
+      // T0：读点唯一来源 = 会话指针（`activeTaskIdOf`），内存腿已删。
       get taskId(): string | undefined {
-        return stateOf(agentId).sessions.get(sessionManager.getSessionId())?.taskId
-          ?? activeTaskOf(sessionManager);
+        return activeTaskIdOf(sessionManager, projectId) ?? activeTaskOf(sessionManager);
       },
       // 本会话的条目写入器（Task 0034 · P1 · P0-1）：ask/send 要用它落 `lifeos_peer_call`，
       // 否则刷新/切回后运行中的那条 ask 读不到句柄。
@@ -507,7 +516,8 @@ export async function createSession(
     projectId, featureId: DEFAULT_FEATURE_ID, taskId: task.id,
   }, agentId);
   if (modelLabel !== undefined) console.log(`[assembly] 新建会话 ${sessionId} · 模型 ${modelLabel} · Task ${task.id}`);
-  stateOf(agentId).sessions.set(sessionId, { session, modelRuntime, taskId: task.id });
+  // T0：内存腿已删。createSession 之前已写指针（上面 setSessionScope），读点从指针现读。
+  stateOf(agentId).sessions.set(sessionId, { session, modelRuntime });
   stateOf(agentId).pending.set(sessionId, { projectId, at: new Date().toISOString(), taskId: task.id });
   return sessionId;
 }
@@ -871,7 +881,9 @@ export async function getSession(agentId: string, sessionId: string, cwd?: strin
   const { session, modelRuntime } = await createHostedSession(
     agentId, manager, "restored", taskId, allowedToolsOf(manager),
   );
-  const restored: SessionState = { session, modelRuntime, ...(taskId !== undefined ? { taskId } : {}) };
+  // T0：内存腿已删。恢复时 taskId 只作为装配初值传给 createHostedSession；
+  // 每个读点都从会话指针现读，这里不再在 SessionState 里存一份副本。
+  const restored: SessionState = { session, modelRuntime };
   state.sessions.set(sessionId, restored);
   state.pending.delete(sessionId);
   return restored;
@@ -1171,10 +1183,12 @@ export type RunTurnOptions = {
   reserved?: TurnReservation;
   /**
    * 队列批（0019「一次吃完」）：这一轮是队列合并轮时的批事实。
-   * `size` = 批内总条数；`receiptTargets` = 批内 agent 来源的回执地址（服务端扇出用）。
-   * 回合**正常完成**（failedKind 与 aborted 都不是）后逐条代发回执；不完成不发（失败不叫醒，与单条路径同口径）。
+   * `size` = 批内总条数；`receiptTargets` = 批内 agent 来源的回执地址（服务端扇出用）；
+   * `delegateTargets` = 批内 delegate 派活项（B9 · #107，服务端核销用，与 receiptTargets 互斥）。
+   * 回合**正常完成**（failedKind 与 aborted 都不是）后逐条代发回执/逐条核销；
+   * 不完成不发（失败不叫醒，与单条路径同口径）。
    */
-  batch?: { size: number; receiptTargets: TurnOrigin[] };
+  batch?: { size: number; receiptTargets: TurnOrigin[]; delegateTargets?: TurnOrigin[] };
 };
 
 /** 写一条 `lifeos_turn_origin`：plain custom 条目，立即落盘、不进上下文（见 turn-origin.ts 头注）。 */
@@ -1391,22 +1405,39 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     } else {
       publish(agentId, { sessionId, projectId: projectIdForLog, ...(roomId !== undefined ? { roomId } : {}), type: "done", turnId, aborted });
       /*
-       * 批回执扇出（0019）：队列合并轮正常完成 → 给批内每个 agent 来源各代发一条回执。
-       * 挂在**真 done**（failedKind/aborted 都不是）：失败不叫醒发起方，与单条路径同口径。
-       * 投递器永不抛（deliverBatchReceipts 内部逐目标 catch）；await 是为了回执先于下一批下发（回合收尾顺序）。
+       * 批回执扇出（0019）+ 批内 delegate 核销（B9 · #107）：队列合并轮正常完成 →
+       * 给批内每个 agent 来源各代发一条回执；delegate 派活项另逐条核销（全部终态时恰一次汇合）。
+       * 都挂在**真 done**（failedKind/aborted 都不是）：失败不叫醒发起方，与单条路径同口径。
+       * 投递器/核销器永不抛（内部逐目标 catch）；await 是为了它们先于下一批下发（回合收尾顺序）。
        * 直接调 agent-tools 的实现（与 createAgentTools 同一 import 面；环已受控存在）。
        */
-      if (options.batch !== undefined && options.batch.receiptTargets.length > 0) {
-        await deliverBatchReceipts({
-          agentId, sessionId,
-          conclusion: lastAssistantTextOf(target.session.sessionManager),
-          targets: options.batch.receiptTargets,
-          batchSize: options.batch.size,
-        }).catch((error: unknown) => {
-          void log.error("agent-host", "runTurn", "批回执扇出失败（不影响回合收尾）", {
-            agentId, sessionId, details: { message: error instanceof Error ? error.message : String(error) },
+      if (options.batch !== undefined && (options.batch.receiptTargets.length > 0 || (options.batch.delegateTargets?.length ?? 0) > 0)) {
+        const conclusion = lastAssistantTextOf(target.session.sessionManager);
+        if (options.batch.receiptTargets.length > 0) {
+          await deliverBatchReceipts({
+            agentId, sessionId,
+            conclusion,
+            targets: options.batch.receiptTargets,
+            batchSize: options.batch.size,
+          }).catch((error: unknown) => {
+            void log.error("agent-host", "runTurn", "批回执扇出失败（不影响回合收尾）", {
+              agentId, sessionId, details: { message: error instanceof Error ? error.message : String(error) },
+            });
           });
-        });
+        }
+        const delegateTargets = options.batch.delegateTargets ?? [];
+        if (delegateTargets.length > 0) {
+          await settleBatchDelegateChildren({
+            agentId, sessionId,
+            conclusion,
+            targets: delegateTargets,
+            batchSize: options.batch.size,
+          }).catch((error: unknown) => {
+            void log.error("agent-host", "runTurn", "批内 delegate 核销失败（不影响回合收尾）", {
+              agentId, sessionId, details: { message: error instanceof Error ? error.message : String(error) },
+            });
+          });
+        }
       }
     }
     /*
@@ -1528,12 +1559,14 @@ export function sessionMeta(agentId: string, state: SessionState): {
 } {
   const model = state.session.model;
   const context = state.session.getContextUsage();
+  // T0：读点唯一来源 = 会话指针（与会话列表 `session-rows.ts` 同源同值）。内存腿已删。
+  const activeTaskId = activeTaskIdOf(state.session.sessionManager, projectOfSessionDir(state.session.sessionManager.getSessionDir()));
   return {
     model: model === undefined ? null : { provider: model.provider, id: model.id },
     thinkingLevel: state.session.thinkingLevel,
     running: isRunning(agentId, state.session.sessionManager.getSessionId()),
     modelOverridden: hasModelOverride(state.session),
-    activeTaskId: state.taskId ?? null,
+    activeTaskId: activeTaskId ?? null,
     usage: sessionUsage(state),
     context: context === undefined ? null : { percent: context.percent, window: context.contextWindow },
   };
@@ -1990,7 +2023,7 @@ export async function setSessionTask(agentId: string, sessionId: string, taskId:
   await setSessionScope(state.session.sessionManager, {
     projectId, featureId: target.featureId, taskId,
   }, agentId);
-  state.taskId = taskId;
+  // T0：不再写 state.taskId——指针（上一行）是唯一事实源，四个读点都从它现读。
   /*
    * 切 Task → 推一行补丁（同理不 broadcast 让所有人重取整个列表）。
    * **必须带 `featureTitle`**（Task 0009）：补丁里的 `task` 是整块替换，漏一个字段 =
@@ -2739,7 +2772,7 @@ function textOf(message: unknown): string {
  *   报 failed，由调用方写通知。
  */
 setQueueDispatcher(
-  async ({ agentId, sessionId, text, from, images, receiptTargets, batchSize }) => {
+  async ({ agentId, sessionId, text, from, images, receiptTargets, delegateTargets, batchSize }) => {
     /*
      * 先把会话**装载进内存**再占位：`reserveTurn` 只查内存忙标记，
      * 而一条"上次进程建的、本进程还没读过"的会话对它来说永远是空闲的 ——
@@ -2765,10 +2798,16 @@ setQueueDispatcher(
     void runTurn(agentId, sessionId, text, {
       reserved: slot, origin: from,
       ...(outboundImages !== undefined ? { images: outboundImages } : {}),
-      // 批回执扇出清单（0019）：合并轮的 agent 来源地址随批带给 runTurn，
-      // 真正常完成后由注入的投递器逐条代发；单条路径不带，模型照旧自己 back。
-      ...(receiptTargets !== undefined && receiptTargets.length > 0 && batchSize !== undefined
-        ? { batch: { size: batchSize, receiptTargets } }
+      // 批回执扇出清单（0019）+ delegate 派活项核销清单（B9 · #107）：合并轮的批事实随行带给 runTurn，
+      // 真正常完成后由 done 分支逐条代发回执/逐条核销；单条路径不带，模型照旧自己 back。
+      ...(batchSize !== undefined && ((receiptTargets?.length ?? 0) > 0 || (delegateTargets?.length ?? 0) > 0)
+        ? {
+          batch: {
+            size: batchSize,
+            receiptTargets: receiptTargets ?? [],
+            ...(delegateTargets !== undefined && delegateTargets.length > 0 ? { delegateTargets } : {}),
+          },
+        }
         : {}),
     }).catch((error: unknown) => {
       void log.error("agent-host", "queueDispatch", "队列回合启动失败", {

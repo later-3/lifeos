@@ -343,8 +343,14 @@ test("R-18d 活性（接线）：settleDelegateReceiptIfMatched 必须用「本�
     source.indexOf("async function ", source.indexOf("async function settleDelegateReceiptIfMatched") + 10));
   assert.match(fn, /isDeliveryTurnOf\(/, "核销必须调用 isDeliveryTurnOf（本轮 origin 判据）");
   assert.match(fn, /origins\.at\(-1\)/, "判据必须读**本轮** origin（最后一条），不能往后扫");
-  const callSite = fn.slice(fn.indexOf("const applied = await applyChildVerdict("));
-  const call = callSite.slice(0, callSite.indexOf(");") + 2);
-  assert.equal(call.includes("ownSessionId"), false, "ownSessionId 判据已废弃（真实链路里恒真）");
-  assert.match(call, /childCallId/, `核销必须用本轮 origin 的 callId：实际 ${call.replace(/\s+/g, " ")}`);
+  // B9：核销抽成 settleDelegateChild（back 与批路径共用一处实现）——接线断言跟着换锚点，
+  // 守的东西没变：本轮 origin 的 callId 必须真的传进核销入口，不能“函数写好了、生产路径没用上”。
+  const callSite = fn.slice(fn.indexOf("await settleDelegateChild({"));
+  const call = callSite.slice(0, callSite.indexOf("})") + 2);
+  assert.match(call, /callId: childCallId/, `核销必须用本轮 origin 的 callId：实际 ${call.replace(/\s+/g, " ")}`);
+  assert.equal(call.includes("ownSessionId"), false, "back 路径不传 ownSessionId（判据已废弃，真实链路里恒真）");
+  // 接线换了入口，还要验底层没断：settleDelegateChild 内部必须真的走 applyChildVerdict（账本串行落盘）。
+  const settleFn = source.slice(source.indexOf("export async function settleDelegateChild"),
+    source.indexOf("export async function ", source.indexOf("export async function settleDelegateChild") + 10));
+  assert.match(settleFn, /await applyChildVerdict\(/, "settleDelegateChild 必须调 applyChildVerdict（核销落账本）");
 });

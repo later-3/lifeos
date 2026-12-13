@@ -192,12 +192,75 @@ type OriginEntryLike = { type?: string; customType?: string; data?: unknown };
  *（按 origin.callId 精确配对——子 id `<delegateToolCallId>#<n>` 不会与普通 send 的裸 toolCallId 相撞），
  * back 回执**不再投递**给 parent：只核销账本；全部 children 终态时向 parent 恰一次汇合通知（附全部摘要）。
  *
- * 为什么挂在回执而不是回合终态："完成"以回执为准（0051 拍板：删自动唤醒，改工具回执）。
+ * 为什么挂在回执而不是回合终态：“完成”以回执为准（0051 拍板：删自动唤醒，改工具回执）。
  * child 不回执 → call 永远 open —— 超时/budget 仲裁是明确的 todo（task-brief D5），
- * 不在这里发明第二种"完成"判定（一个事实一套规则）。
+ * 不在这里发明第二种“完成”判定（一个事实一套规则）。
  *
  * 未命中（普通 send 的 back）→ undefined，走原投递路径，零行为变化。
  */
+
+/**
+ * 按 callId 核销一个 delegate child；该 parent 名下全部终态时向派活方恰一次投汇合。
+ *
+ * B9（#107）抽出：back 工具路径与队列合并轮的服务端核销（settleBatchDelegateChildren）
+ * 原来各自写一份“applyChildVerdict → 算剩余 → 汇合 → markCallSettled”——批轮 origin 是
+ * kind:"batch"，不满足 back 的判据（“本轮 origin 必须是 kind:"agent” 且带 callId”），
+ * 派活项被合并下发后 child 永远 open。现在两处共用这一个函数，一处实现。
+ *
+ * - `ownSessionId`：传了就校验“这条 child 属不属于本会话”（批路径传，防核销别人的账）；
+ *   back 路径不传（判据一已经把“答复”挡在外面，行为零变化）。
+ * - `executorAgentId`：核销者身份——汇合 origin 的 agentId（back 取 ctx.agentId，批取注入的 agentId）。
+ * - 全终态判定与 back 原口径一致：`openCallsForParent`（该 parent+parentSession 名下所有 call
+ *   无 open children），不是单看本 call —— 派活方等的是它名下全部子任务。
+ */
+export type SettleDelegateChildResult =
+  | { ok: true; allSettled: boolean; call: DelegateCall; /** 该 parent 名下仍未终态的 child 总数（文案用）。 */ openCount: number }
+  | { ok: false; reason: "call_not_found" | "unknown_child" | "already_terminal" | "not_this_child" };
+
+export async function settleDelegateChild(input: {
+  projectId: string;
+  executorAgentId: string;
+  parentAgentId: string;
+  parentSessionId: string;
+  callId: string;
+  verdict: { status: "done"; receiptText: string } | { status: "failed"; reason: string };
+  ownSessionId?: string;
+}): Promise<SettleDelegateChildResult> {
+  const applied = await applyChildVerdict(
+    input.projectId, input.parentAgentId, input.parentSessionId, input.callId, input.verdict, input.ownSessionId,
+  );
+  if (!applied.ok) return { ok: false, reason: applied.reason };
+  const remaining = openCallsForParent(applied.file.calls, applied.call.parentAgentId, applied.call.parentSessionId);
+  const openCount = remaining.reduce((sum, r) => sum + r.children.length, 0);
+  if (remaining.length === 0) {
+    /*
+     * 全部终态 → 恰一次汇合。origin 用核销者身份 + via=lifeos_delegate，
+     * **不带 initiatorSessionId 与 callId**：这轮不是派活，也不是“派给某人”。
+     *
+     * 多跳链行为（架构师裁决保留）：**能投** —— 无地址的 origin 只是“继续往前找”，
+     * 多跳链里 parent 若曾被别人派活过，back 会解析到那条更早的派活并投出去
+     *（风险封在核销侧，判据是本轮 origin，见 settleDelegateReceiptIfMatched 头注的表）。
+     */
+    const selfName = ((await readAgent(input.executorAgentId))?.name ?? "").trim();
+    const origin: TurnOrigin = {
+      kind: "agent",
+      agentId: input.executorAgentId,
+      ...(selfName !== "" ? { name: selfName } : {}),
+      via: "lifeos_delegate",
+    };
+    const dispatched = await dispatchPeerTurn(applied.call.parentAgentId, applied.call.parentSessionId, convergenceTextOf(applied.call), origin, "lifeos_delegate");
+    if ("failed" in dispatched) {
+      // 失败必须可见（backend 2.9）：settledAt 不写（账本保持“未通知”事实），第一版不重试（todo）
+      void log.error("agent-tools", "lifeos_delegate", `汇合通知投递失败（call ${applied.call.id}）`, {
+        details: { agent: applied.call.parentAgentId, sessionId: applied.call.parentSessionId, message: dispatched.failed },
+      });
+    } else {
+      await markCallSettled(input.projectId, applied.call.id, new Date().toISOString());
+    }
+  }
+  return { ok: true, allSettled: remaining.length === 0, call: applied.call, openCount };
+}
+
 export async function settleDelegateReceiptIfMatched(
   ctx: ToolContext,
   origins: TurnOrigin[],
@@ -233,11 +296,20 @@ export async function settleDelegateReceiptIfMatched(
   const { agentId: parentAgentId, callId: childCallId } = currentTurn;
   const parentSessionId = currentTurn.initiatorSessionId ?? "";
   if (childCallId === undefined || childCallId === "" || parentSessionId === "") return undefined;
-  const applied = await applyChildVerdict(ctx.projectId, parentAgentId, parentSessionId, childCallId, {
-    status: "done", receiptText,
+  /*
+   * 核销 + 汇合：B9 抽出的 `settleDelegateChild`（与队列合并轮的服务端核销同一处实现）。
+   * 不传 `ownSessionId` —— 行为零变化（判据一已经把“答复”挡在外面，见上）。
+   */
+  const settled = await settleDelegateChild({
+    projectId: ctx.projectId,
+    executorAgentId: ctx.agentId,
+    parentAgentId,
+    parentSessionId,
+    callId: childCallId,
+    verdict: { status: "done", receiptText },
   });
-  if (!applied.ok) {
-    if (applied.reason === "already_terminal") {
+  if (!settled.ok) {
+    if (settled.reason === "already_terminal") {
       // 重复回执：幂等，不报错也不二次投递（第一次摘要已入库，第二次不比它更真）
       return {
         content: [{ type: "text", text: `这个子任务（${childCallId}）已经核销过了；本次回执没有重复入账，也没有再次通知派活方。` }],
@@ -260,58 +332,13 @@ export async function settleDelegateReceiptIfMatched(
      */
     return undefined;
   }
-  const call = applied.call;
-  const remaining = openCallsForParent(applied.file.calls, call.parentAgentId, call.parentSessionId);
-  const settledNote = remaining.length === 0 ? undefined : `还剩 ${remaining.reduce((n, r) => n + r.children.length, 0)} 个子任务未完成`;
-  if (remaining.length === 0) {
-    /*
-     * 全部终态 → 恰一次汇合。origin 用最后核销 child 的身份 + via=lifeos_delegate，
-     * **不带 initiatorSessionId 与 callId**：这轮不是派活，也不是"派给某人"。
-     *
-     * 修前这里写着「parent 对汇合通知调 back 会得到 no_initiator_session」——
-     * 那句话在 Task 0031 · P1-3 之后**已经不成立**（reviewer P2-② 实测）：
-     * 无地址的 origin 现在只是"继续往前找"，于是多跳链里 parent 若曾被别人派活过，
-     * back 会解析到**那条更早的派活**并投出去。
-     *
-     * 现行为（架构师裁决保留）：**能投** —— 这点是对的，旧语义下多跳链的中层
-     * （architect → arch → coder 里的 arch）收到汇合通知后**根本没法向上回执**，
-     * architect 的 call 永远 open。
-     *
-     * 风险封在核销侧，判据是**本轮 origin**（reviewer 第三轮 P1 修正后的口径）：
-     *
-     * | 本轮 origin | back 的去向 | 核销吗 |
-     * |---|---|---|
-     * | ① `{agent, initiatorSessionId, callId}`（派活给我，无 receipt） | 投给派活方 | **核销** |
-     * | ② `{agent, via:"lifeos_delegate"}`（**汇合通知**，无 callId） | 单跳报 no_initiator_session / 多跳投给更早派活方 | 不核销 |
-     * | ③ `{..., callId, receipt:true}`（收到别人的回执） | 投给派活方 | 不核销 |
-     * | ④ `{kind:"user"}`（用户发起） | 投给派活方 | 不核销 |
-     *
-     * 上一轮用 `childSessionId === ctx.sessionId` 兜，但两者在真实链路里恒等（childSessionId
-     * 就是子 Agent 调 back 时所在的会话），所以它永不触发 —— ②的确认语照样被核销成交付。
-     * 现在判据合并成**一处**：`isDeliveryTurnOf(本轮 origin)`，三种形态各有可辨字段。
-     */
-    const selfName = ((await readAgent(ctx.agentId))?.name ?? "").trim();
-    const origin: TurnOrigin = {
-      kind: "agent",
-      agentId: ctx.agentId,
-      ...(selfName !== "" ? { name: selfName } : {}),
-      via: "lifeos_delegate",
-    };
-    const dispatched = await dispatchPeerTurn(call.parentAgentId, call.parentSessionId, convergenceTextOf(call), origin, "lifeos_delegate");
-    if ("failed" in dispatched) {
-      // 失败必须可见（backend 2.9）：settledAt 不写（账本保持"未通知"事实），第一版不重试（todo）
-      void log.error("agent-tools", "lifeos_delegate", `汇合通知投递失败（call ${call.id}）`, {
-        details: { agent: call.parentAgentId, sessionId: call.parentSessionId, message: dispatched.failed },
-      });
-    } else {
-      await markCallSettled(ctx.projectId, call.id, new Date().toISOString());
-    }
-  }
-  const text = remaining.length === 0
+  const call = settled.call;
+  const settledNote = settled.allSettled ? undefined : `还剩 ${settled.openCount} 个子任务未完成`;
+  const text = settled.allSettled
     ? `已核销（call ${call.id}）：全部子任务已终态。汇合通知（含全部回执摘要）已送达派活方 ${call.parentAgentId}（会话 ${call.parentSessionId}）——你的回执文本已入账，无需再发。`
     : `已核销（call ${call.id}，${settledNote}）：回执已入账，**不要**再向派活方单独发回执——全部子任务完成后系统会发一次汇合通知（含全部摘要）。`;
   onUpdate?.({
-    content: [{ type: "text", text: remaining.length === 0 ? `delegate 汇合（call ${call.id}）已送达 ${call.parentAgentId}` : `delegate child 已核销（call ${call.id}）` }],
+    content: [{ type: "text", text: settled.allSettled ? `delegate 汇合（call ${call.id}）已送达 ${call.parentAgentId}` : `delegate child 已核销（call ${call.id}）` }],
     details: { agent: call.parentAgentId, sessionId: call.parentSessionId, conversationCreated: false, queued: false, completionWillArriveIn: null, direction: "back" },
   });
   return {
@@ -420,8 +447,9 @@ async function deliverBackReceipt(
  * 只能对上一个发起方——其余 N-1 个会永远等。服务端有全部来源（队列项的 from），逐条投即可。
  *
  * 复用 back 投递路径：peerSnapshot 存在性 → dispatchPeerTurn（在跑 → 队列；空闲 → 起轮），
- * 与 deliverBackReceipt 同一套投递机制，但不走 delegate 核销——批内含 delegate 派活项时
- * 根本不会进批（queue-dispatch.ts 的拆批规则），所以这里不需要 applyChildVerdict。
+ * 与 deliverBackReceipt 同一套投递机制，但不走 delegate 核销——批内的 delegate 派活项
+ * 不进这里的 targets（queue-dispatch 的 batchReceiptTargetsOf 已排除），它们由
+ * settleBatchDelegateChildren（下方）核销：普通回执与核销是两条互斥的回执通道。
  *
  * 回执文案 = 同一份结论文本（合并轮的最后一条 assistant 消息）+「与另外 N-1 条一并处理」。
  * **永不抛**：回执是通知不是事务；单个目标失败只记日志，不影响其余目标、不影响回合收尾。
@@ -490,6 +518,68 @@ export async function deliverBatchReceipts(input: {
     } catch (error) {
       void log.error("agent-tools", "queue_batch_receipt", "批回执投递抛错（继续其余目标）", {
         details: { agent: target.agentId, sessionId: initiatorSessionId, message: error instanceof Error ? error.message : String(error) },
+      });
+    }
+  }
+}
+
+/**
+ * 批内 delegate 派活项的服务端核销（B9 · #107）：队列合并轮正常完成后，对批内每条
+ * `via=lifeos_delegate 且带 callId` 的项逐条核销账本；该 parent 名下全部终态时投一条汇合
+ *（settleDelegateChild 内部处理，back 路径同一处实现）。
+ *
+ * 为什么在服务端：合成轮的 origin 是 kind:"batch"，back 工具的核销判据（本轮 origin 必须是
+ * kind:"agent" 且带 callId）对它永不命中——派活项合并下发后，靠模型自己 back 永远等不到核销。
+ *
+ * receiptText = 本批答复 +「与另外 N-1 条一并处理」（与回执扇出同族文案）。
+ * **永不抛**：核销失败逐条 log（already_terminal 幂等 / call_not_found 账本无此账 /
+ * not_this_child 归属不对禁止核销），不影响其余目标、不影响回合收尾。
+ * 只挂在 runTurn 的 done 分支（与回执扇出同口径）：异常/打断 → 整批放回队列，child 保持 open。
+ */
+export async function settleBatchDelegateChildren(input: {
+  agentId: string;
+  sessionId: string;
+  conclusion: string;
+  targets: TurnOrigin[];
+  batchSize: number;
+}): Promise<void> {
+  const { agentId, sessionId, conclusion, targets, batchSize } = input;
+  const projectId = (await projectIdOfSession(agentId, sessionId).catch(() => undefined)) ?? "";
+  const note = batchSize > 1 ? `（与另外 ${batchSize - 1} 条一并处理）` : "";
+  const body = conclusion.trim() !== "" ? conclusion : "（本轮没有文本结论）";
+  for (const target of targets) {
+    if (target.kind !== "agent") continue;
+    const parentSessionId = target.initiatorSessionId ?? "";
+    const callId = typeof target.callId === "string" ? target.callId : "";
+    if (parentSessionId === "" || callId === "") {
+      void log.warn("agent-tools", "queue_batch_delegate", "批内 delegate 派活项缺回执地址或 callId，无法核销（不猜）", {
+        details: { agent: target.agentId, executorSession: sessionId },
+      });
+      continue;
+    }
+    try {
+      const result = await settleDelegateChild({
+        projectId,
+        executorAgentId: agentId,
+        parentAgentId: target.agentId,
+        parentSessionId,
+        callId,
+        verdict: { status: "done", receiptText: `${body}${note}` },
+        // 归属校验：这条 child 必须属于本会话（队列项到达的会话 = 派活时指定的子会话）
+        ownSessionId: sessionId,
+      });
+      if (!result.ok) {
+        void log.warn("agent-tools", "queue_batch_delegate", `批内 delegate 项核销未落（${result.reason}）`, {
+          details: { agent: target.agentId, sessionId: parentSessionId, callId },
+        });
+      } else if (result.allSettled) {
+        void log.info("agent-tools", "queue_batch_delegate", `批内 delegate 项核销完成：该 parent 名下全部终态，汇合已投（call ${result.call.id}）`, {
+          details: { agent: target.agentId, sessionId: parentSessionId, callId },
+        });
+      }
+    } catch (error) {
+      void log.error("agent-tools", "queue_batch_delegate", "批内 delegate 核销抛错（继续其余目标）", {
+        details: { agent: target.agentId, sessionId: parentSessionId, callId, message: error instanceof Error ? error.message : String(error) },
       });
     }
   }

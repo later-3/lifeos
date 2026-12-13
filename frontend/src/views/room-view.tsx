@@ -27,6 +27,13 @@
  * 订阅 App 已有的那一条事件通道（`liveEvents`，不新开轮询/连接）：
  * - `room_message` → 按 id 去重合并（POST 回包与事件常常同时到达）；
  * - `room_turn`   → 排队/在跑/失败的行内状态；终态后再读一次 `state` 校准排队位次。
+ *
+ * ## 已读（R1 · F4）
+ *
+ * 人在这间房里 = 看到的消息就该标已读：进房（装载完成）、窗口重新聚焦（`focus` /
+ * `visibilitychange→visible`）、在房里收到 `room_message` 时调 `POST /api/rooms/:id/read {seq}`，
+ * `seq` 取当前已知最大消息 seq。成功后把**服务端返回的实际游标**回传宿主，就地更新房间行；
+ * 失败静默（未读不是关键路径，不弹 toast、不打断时间线）。
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -38,6 +45,7 @@ import {
   presenceOf, sendFailureTextOf, sendRoomMessage, type RoomPresence,
 } from "../api/room-view";
 import type { RoomMember, RoomMessage, RoomRecord } from "../api/rooms";
+import { markRoomRead } from "../api/rooms";
 import { Button, EmptyState, IconButton } from "../design/ui";
 import { MessageSkeleton } from "../design/skeleton";
 import { AppIcon } from "../design/icons";
@@ -59,6 +67,8 @@ export type RoomViewProps = {
   agents: RoomViewAgent[];
   profile?: UserProfile;
   liveEvents: RoomLiveEvents;
+  /** 已读推进成功：宿主（房间列表）用服务端返回的实际游标就地更新那一行（F4）。 */
+  onRead?: (roomId: string, readSeq: number) => void;
   /** 返回房间列表（清掉选中；列表还在同一列里，不销毁）。 */
   onClose: () => void;
 };
@@ -90,7 +100,7 @@ export function RoomViewPortal(props: RoomViewProps) {
   return createPortal(<RoomView {...props} />, host);
 }
 
-export function RoomView({ roomId, agents, profile, liveEvents, onClose }: RoomViewProps) {
+export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose }: RoomViewProps) {
   const [room, setRoom] = useState<RoomRecord | undefined>();
   const [messages, setMessages] = useState<RoomMessage[]>([]);
   const [presence, setPresence] = useState<RoomPresence>({ pending: [], errors: {} });
@@ -106,6 +116,36 @@ export function RoomView({ roomId, agents, profile, liveEvents, onClose }: RoomV
   const followTail = useRef(true);
   const sending = useRef(false);
   const isMobile = useIsMobile();
+
+  /*
+   * 已读推进（F4）：`max` 是当前已知最大消息 seq（装载/事件更新），
+   * 请求在飞时不叠发，最多把“请求期间又来了新消息”补一次（读到哪送到哪）。
+   * `onRead` 用 ref 保留最新引用：宿主每次渲染都是新箭头，不能进依赖。
+   */
+  const readRef = useRef({ max: 0, inFlight: false });
+  const onReadRef = useRef(onRead);
+  onReadRef.current = onRead;
+  const advanceRead = useCallback((seq?: number) => {
+    const state = readRef.current;
+    if (seq !== undefined) state.max = Math.max(state.max, seq);
+    const send = () => {
+      if (state.inFlight) return;
+      const target = state.max;
+      state.inFlight = true;
+      void markRoomRead(roomId, target).then((result) => {
+        state.inFlight = false;
+        if (!result.ok) {
+          // 失败静默：未读不是关键路径，不弹 toast；只留一条日志。
+          logger.warn("read", "房间已读推进失败", { kind: result.failure.kind, status: result.failure.status });
+          return;
+        }
+        onReadRef.current?.(roomId, result.value.readSeq);
+        // 请求期间又有新消息（或服务端夹到了更大的实际值）→ 再推一次。
+        if (state.max > result.value.readSeq) send();
+      });
+    };
+    send();
+  }, [roomId]);
 
   /** 把房间事实读进来（首屏 / 失败重试）。三条并发读，失败只报一次。 */
   useEffect(() => {
@@ -126,9 +166,27 @@ export function RoomView({ roomId, agents, profile, liveEvents, onClose }: RoomV
       setMessages(result.value.messages);
       setPresence(presenceOf(result.value.state));
       setHasMore(result.value.hasMore);
+      // 进房即已读：装载到的最大 seq（没有消息 = 0，服务端夹值后照样落游标）。
+      advanceRead(result.value.messages.reduce((max, message) => Math.max(max, message.seq), 0));
     });
     return () => { cancelled = true; };
-  }, [roomId, retry]);
+  }, [roomId, retry, advanceRead]);
+
+  /*
+   * 窗口重新聚焦且人还在这间房（组件没卸载 = 仍是当前房间）：再推一次。
+   * 两个事件都接：`focus` 管切回窗口；`visibilitychange` 管标签页从前台切回
+   * （部分浏览器切标签不发 window focus）。
+   */
+  useEffect(() => {
+    const onFocus = () => advanceRead();
+    const onVisibility = () => { if (document.visibilityState === "visible") advanceRead(); };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [advanceRead]);
 
   /**
    * 只刷状态（不重取消息）：发送后 / `room_turn` 终态时。失败**不打断**时间线
@@ -151,6 +209,8 @@ export function RoomView({ roomId, agents, profile, liveEvents, onClose }: RoomV
     if (event.type === "room_message" && event.message !== undefined) {
       const message = event.message;
       setMessages((previous) => mergeRoomMessages(previous, [message]));
+      // 人就在这间房：读到就标读，不留假未读（F4）。
+      advanceRead(message.seq);
       return;
     }
     if (event.type === "room_turn" && event.turn !== undefined) {
@@ -158,7 +218,7 @@ export function RoomView({ roomId, agents, profile, liveEvents, onClose }: RoomV
       setPresence((previous) => applyRoomTurn(previous, turn));
       if (turn.state === "done" || turn.state === "error") refreshState();
     }
-  }), [liveEvents, roomId, refreshState]);
+  }), [liveEvents, roomId, refreshState, advanceRead]);
 
   // 贴底跟随（与访客/主人同一套）：往上翻过就不再抢滚动。
   useLayoutEffect(() => {

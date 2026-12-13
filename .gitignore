@@ -24,4 +24,6 @@ frontend/dist/
 # Playwright / 截图调试产物
 .ui-shots/
 .playwright-mcp/
+# e2e 运行产物（room-r1.mjs 默认 OUT_DIR：tmp/room-r1-e2e）
+tmp/
 .commitmsg-*
