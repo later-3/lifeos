@@ -172,9 +172,10 @@ test("P4-5 `lifeos_turn_origin` 的说话人配对仍然正确（跨压缩边界
   const first = display.find((m) => m.id === "u1");
   assert.equal(first?.speaker?.kind, "agent", "第一条 user 的说话人必须还是 reviewer（不适明成用户）");
   assert.equal(first?.speaker?.agentId, "reviewer");
-  // 没有 origin 的下一条：回落为用户，不吃上一条的 origin
+  // 没有 origin 的下一条：**不带 speaker**（D12a），也不吃上一条的 origin ——
+  // 回落成用户是读侧（前端 author 缺省→当前用户）的事，投影层不猜（说错作者比不说更糟）。
   const second = display.find((m) => m.id === "u2");
-  assert.equal(second?.speaker?.kind, "user");
+  assert.equal(second?.speaker, undefined);
 });
 
 test("P4-6 现场回放：12 轮问答 + 一次压缩 → 12 条 user 全部可见", async () => {
