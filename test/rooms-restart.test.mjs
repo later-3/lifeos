@@ -41,6 +41,7 @@ const REPLY = "重启后也回复";
 
 let home;
 let agentId;
+let agentId2;
 let roomId;
 let ownerId;
 let restorePrompt;
@@ -62,8 +63,11 @@ before(async () => {
   const createdAgent = await createAgent({ name: "rooms-runner" });
   assert.ok("id" in createdAgent, `createAgent 失败：${JSON.stringify(createdAgent)}`);
   agentId = createdAgent.id;
+  const createdAgent2 = await createAgent({ name: "rooms-runner-two" });
+  assert.ok("id" in createdAgent2, `createAgent2 失败：${JSON.stringify(createdAgent2)}`);
+  agentId2 = createdAgent2.id;
   ownerId = ensureOwnerUser().id;
-  const created = await createRoom({ title: "重启房", agentIds: [agentId], ownerUserId: ownerId });
+  const created = await createRoom({ title: "重启房", agentIds: [agentId, agentId2], ownerUserId: ownerId });
   assert.ok(created.ok, `建房失败：${JSON.stringify(created)}`);
   roomId = created.room.id;
 
@@ -168,4 +172,37 @@ test("复位幂等：再跑一次 changed=0、状态不变", () => {
   const second = resetStaleRunningTurns();
   assert.equal(second.changed, 0, `第二次复位应 0 行，实际 ${second.changed}`);
   assert.deepEqual(read(), before, "重复复位不改变任何行");
+});
+
+// ---- B9 · #112（复位后拉起 queued）----
+// 根因：resetStaleRunningTurns 只把残留 running 翻 error，不拉起排队中的 queued ——
+// 复位后房间仍要等下一条消息才动，排队的活明明在却白等。
+// 拉起复用既有调度入口 runNext（不新写调度）：tryClaimNextTurn 抢到 queued → executeTurn 全链跑完。
+// 现场是真实重启形状：A 在跑（残留 running）、B 排队（queued）——upsertQueuedTurn 对同一 agent
+// 的第二条是 merge（不产生第二行），所以用两个真实 agent 造两行。
+test("B9 复位后拉起 queued：queued 那条自动开跑（不等下一条消息）", async () => {
+  // 造现场：两条真消息（临时摘 listener，不触发调度）+ A 残留 running + B 排队
+  setRoomMessageListener(undefined);
+  const sent1 = await appendRoomMessage({ roomId, authorType: "user", authorId: ownerId, text: "@rooms-runner 复位拉起一" });
+  const sent2 = await appendRoomMessage({ roomId, authorType: "user", authorId: ownerId, text: "@rooms-runner-two 复位拉起二" });
+  setRoomMessageListener(onRoomMessage);
+  assert.ok(sent1.ok && sent2.ok, "造现场消息落盘");
+  const m1 = sent1.message;
+  const m2 = sent2.message;
+  const stale = upsertQueuedTurn({ roomId, agentId, triggerSeq: m1.seq });
+  const queued = upsertQueuedTurn({ roomId, agentId: agentId2, triggerSeq: m2.seq });
+  assert.notEqual(stale.id, queued.id, "现场是两行（A running + B queued）");
+  openGuestDb().prepare("UPDATE room_turns SET state='running', updated_at=? WHERE id=?").run(nowIso(), stale.id);
+
+  const { resumeStaleRoomTurns } = await import("../src/rooms/scheduler.ts");
+  const resumed = resumeStaleRoomTurns();
+  assert.ok(resumed.roomIds.includes(roomId), `复位报出本房，实际 ${JSON.stringify(resumed.roomIds)}`);
+  assert.equal(openGuestDb().prepare("SELECT state FROM room_turns WHERE id = ?").get(stale.id)?.state, "error", "残留 running 翻 error");
+
+  // queued 那条自动开跑并跑完全链（不投任何新消息）——这就是「拉起」的证明
+  await waitFor(() => openGuestDb().prepare("SELECT state FROM room_turns WHERE id = ?").get(queued.id)?.state === "done", "queued 回合自动跑完", 600);
+  const replies = listRoomMessages(roomId).filter((message) => message.authorType === "agent" && message.authorId === agentId2);
+  assert.ok(replies.length >= 1, `拉起那轮的投影落地（B 共 ${replies.length} 条）`);
+  assert.equal(replies.at(-1)?.text, REPLY, "投影 = 桩回复");
+  assert.ok(readAgentCursor(roomId, agentId2) >= m2.seq, "B 的游标推进到拉起那轮的 triggerSeq");
 });
