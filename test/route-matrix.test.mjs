@@ -97,8 +97,10 @@ test("C2 路由矩阵：reviewer 点名的几类都算 owner-only", () => {
     ["GET", "/api/review/comments"], ["POST", "/api/review/diff"], ["GET", "/api/review/blob"],
     ["GET", "/api/runtime"], ["POST", "/api/runtime/freeze"], ["POST", "/api/runtime/drain"],
     // 房间（R1 · B1）：六条全默认拒绝 —— 建房/列表/详情/发消息/分页/状态读（房间是主人的数据面）。
+    // B7 加第七条：POST /:id/read 未读推进，同一套默认拒绝。
     ["POST", "/api/rooms"], ["GET", "/api/rooms"], ["GET", "/api/rooms/:id"],
     ["POST", "/api/rooms/:id/messages"], ["GET", "/api/rooms/:id/messages"], ["GET", "/api/rooms/:id/state"],
+    ["POST", "/api/rooms/:id/read"],
   ];
   for (const [method, path] of mustBeOwner) {
     assert.equal(apiAccessOf(method, path), "owner", `${method} ${path} 应为 owner-only`);

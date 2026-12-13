@@ -256,3 +256,64 @@ test("state 读：members/cursors 是真数据形状，running/pending 空数组
   assert.deepEqual(state.running, []);
   assert.deepEqual(state.pending, []);
 });
+
+// ---- B7 · Fix 2（房间未读推进 · Major）----
+// 事实：user 游标没有任何写入口（store 只有 setAgentCursor）→ 前端按 read_seq=0 算 → 徽标永远假未读。
+// 语义 = 显式「我看到这里了」（architect 拍板）：POST /api/rooms/:id/read {seq}，不用 GET 带副作用。
+test("B7 read：推进 user 游标 → state.cursors 里 user readSeq 变大；访客仍 403", async () => {
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "未读房", agentIds: [AGENT] }) });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const roomId = created.body.room.id;
+  for (const text of ["一", "二", "三"]) {
+    await api(`/api/rooms/${roomId}/messages`, { method: "POST", body: JSON.stringify({ text }) });
+  }
+  const before = await api(`/api/rooms/${roomId}/state`);
+  assert.equal(
+    before.body.state.cursors.some((cursor) => cursor.consumerType === "user" && cursor.readSeq > 0), false,
+    "前置：user 游标未推进",
+  );
+
+  // 修好前：路由不存在 → 404 → 这里红
+  const marked = await api(`/api/rooms/${roomId}/read`, { method: "POST", body: JSON.stringify({ seq: 2 }) });
+  assert.equal(marked.status, 200, JSON.stringify(marked.body));
+  assert.equal(marked.body.cursor?.consumerType, "user");
+  assert.equal(marked.body.cursor?.readSeq, 2, "返回夹过之后的实际值");
+
+  const after = await api(`/api/rooms/${roomId}/state`);
+  const userCursor = after.body.state.cursors.find((cursor) => cursor.consumerType === "user");
+  assert.ok(userCursor !== undefined, "state.cursors 应有 user 行");
+  assert.equal(userCursor?.readSeq, 2, "user readSeq 推进到 2");
+
+  const guestHit = await fetch(`${base}/api/rooms/${roomId}/read`, {
+    method: "POST", headers: { "content-type": "application/json", cookie: guestCookie },
+    body: JSON.stringify({ seq: 1 }),
+  });
+  assert.equal(guestHit.status, 403, "访客打 read 应被授权闸 403");
+});
+
+test("B7 read：seq 超过最大消息 seq → 夹到最大，不造未来值", async () => {
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "夹值房", agentIds: [AGENT] }) });
+  const roomId = created.body.room.id;
+  await api(`/api/rooms/${roomId}/messages`, { method: "POST", body: JSON.stringify({ text: "唯一一条" }) });
+  const marked = await api(`/api/rooms/${roomId}/read`, { method: "POST", body: JSON.stringify({ seq: 99 }) });
+  assert.equal(marked.status, 200, JSON.stringify(marked.body));
+  assert.equal(marked.body.cursor?.readSeq, 1, "99 夹到最大 seq=1");
+  const state = await api(`/api/rooms/${roomId}/state`);
+  assert.equal(state.body.state.cursors.find((cursor) => cursor.consumerType === "user")?.readSeq, 1);
+});
+
+test("B7 read 失败路径：房间不存在 404、seq 非法/缺失 400（backend 2.5 / testing 2.2）", async () => {
+  const noRoom = await api("/api/rooms/room-nope/read", { method: "POST", body: JSON.stringify({ seq: 1 }) });
+  assert.equal(noRoom.status, 404);
+  assert.equal(noRoom.body.error?.code, "not_found");
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "非法 seq 房", agentIds: [] }) });
+  assert.equal(created.status, 201);
+  const roomId = created.body.room.id;
+  for (const seq of [-1, 1.5, "x", null]) {
+    const res = await api(`/api/rooms/${roomId}/read`, { method: "POST", body: JSON.stringify({ seq }) });
+    assert.equal(res.status, 400, `seq=${JSON.stringify(seq)} 应 400`);
+    assert.equal(res.body.error?.code, "invalid_request", `seq=${JSON.stringify(seq)} 错误应带 code`);
+  }
+  const missing = await api(`/api/rooms/${roomId}/read`, { method: "POST", body: "{}" });
+  assert.equal(missing.status, 400, "缺 seq 也 400");
+});

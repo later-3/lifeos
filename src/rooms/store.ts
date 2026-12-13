@@ -537,6 +537,27 @@ export function setAgentCursor(roomId: string, agentId: string, readSeq: number)
 }
 
 /**
+ * user 已读游标推进（B7 · Fix 2，architect 2026-12-13 拍板）：语义 = 房主显式「我看到 seq=N 了」，
+ * 唯一写入口 POST /api/rooms/:id/read —— 不用 GET 带副作用。agent 游标由调度器注入后自动写，
+ * user 游标是显式动作：两个函数分开，谁在什么时候写不混。返回**夹过之后**的实际值。
+ *
+ * seq 夹到当前最大消息 seq（空房间夹到 0）：不造未来值 —— 游标不能指向不存在的消息。
+ * 不设单调下限（协议 §3.13：无参考/实测依据不自创约束；R1 无「标未读」需求，回退是显式行为）。
+ */
+export function setUserCursor(roomId: string, userId: string, seq: number): number {
+  const db = openGuestDb();
+  const maxRow = db.prepare("SELECT MAX(seq) AS max_seq FROM room_messages WHERE room_id = ?").get(roomId) as
+    | Record<string, unknown>
+    | undefined;
+  const capped = Math.min(seq, (maxRow === undefined ? undefined : num(maxRow, "max_seq")) ?? 0);
+  db.prepare(
+    "INSERT INTO room_cursors(room_id, consumer_type, consumer_id, read_seq, updated_at) VALUES(?, 'user', ?, ?, ?)"
+    + " ON CONFLICT(room_id, consumer_type, consumer_id) DO UPDATE SET read_seq = excluded.read_seq, updated_at = excluded.updated_at",
+  ).run(roomId, userId, capped, nowIso());
+  return capped;
+}
+
+/**
  * 最近一条**还没被答过**的 mention（D1 第三行 / architect 2026-12-12 复核修订）：
  * 用户发言时用它判定“叫他人”——作者是 Agent 就唤醒它（用户答复裁判的闭环）。
  *
