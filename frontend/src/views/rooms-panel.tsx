@@ -21,8 +21,9 @@
  * - 时间用 `api/relative-time.ts` 的 `timeAgo`（会话行同一份），未读数字用 `UnreadBadge`；
  * - 空/加载/失败三态走 `listSurfaceOf`（与两列列表同一套判定，不发明"加载中"的第二种说法）。
  */
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { loadRoomList, type RoomItem, type RoomMember } from "../api/rooms";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { loadRoomList, type RoomItem, type RoomMember, type RoomMessage } from "../api/rooms";
+import { applyReadCursor, applyRoomMessage } from "../api/room-unread";
 import { listSurfaceOf } from "../api/boot-state";
 import { failureTextOf, type LoadFailure } from "../api/fetch-timeout";
 import { timeAgo } from "../api/relative-time";
@@ -175,16 +176,49 @@ export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, a
         });
         setFailure(result.failure);
         setReady(true);
-        summaryRef.current({ ready: true, count: 0, unread: 0, failed: true });
         return;
       }
       setItems(result.value);
       setReady(true);
-      const unread = result.value.reduce((sum, item) => sum + (item.unreadKnown ? item.unread : 0), 0);
-      summaryRef.current({ ready: true, count: result.value.length, unread, failed: false });
     });
     return () => { cancelled = true; };
   }, [reloadToken, retry]);
+
+  /*
+   * 左栏只吃这几个数字（入口绿点 / 列头计数）：**行变了就重算一次**。
+   * 未读推进（F4）与别的房间来新消息都只改 `items`，不重拉列表 —— 汇总跟在这里，
+   * 不在各个更新点手算（一处实现）。
+   */
+  useEffect(() => {
+    if (!ready) return;
+    if (failure !== undefined || items === undefined) {
+      summaryRef.current({ ready: true, count: 0, unread: 0, failed: failure !== undefined });
+      return;
+    }
+    const unread = items.reduce((sum, item) => sum + (item.unreadKnown ? item.unread : 0), 0);
+    summaryRef.current({ ready: true, count: items.length, unread, failed: false });
+  }, [items, ready, failure]);
+
+  /**
+   * F4：房间视图推进已读成功后，**就地**更新那一行（服务端返回的实际游标）。
+   * 不重新 `loadRoomList()` —— 一次已读推进不值得全列表 2N 条读请求。
+   */
+  const onRead = useCallback((roomId: string, readSeq: number) => {
+    setItems((previous) => previous === undefined ? previous : applyReadCursor(previous, roomId, readSeq));
+  }, []);
+
+  /*
+   * 别的房间来了新消息：那行未读 +1（末条 seq 前移 − 游标）。
+   * **当前打开的这间**不在这里加：RoomView 会调 `POST /read`，读到就标读（F4）。
+   * 同一事件通道，不新开连接。
+   */
+  useEffect(() => liveEvents.subscribe((raw) => {
+    const event = raw as { type?: string; message?: RoomMessage };
+    if (event.type !== "room_message" || event.message === undefined) return;
+    const message = event.message;
+    if (message.roomId === selectedRoomId) return;
+    setItems((previous) => previous === undefined ? previous : applyRoomMessage(previous, message.roomId, message));
+  }), [liveEvents, selectedRoomId]);
 
   const list = items ?? [];
   const surface = listSurfaceOf({ ready, count: list.length, failed: failure !== undefined });
@@ -216,8 +250,8 @@ export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, a
       </div>
         {/* 房间视图整块在 lazy chunk 里（本文件被 lazy import）；portal 进聊天列，覆盖 header/main/footer。 */}
         {selectedRoomId !== undefined && (
-          <RoomViewPortal roomId={selectedRoomId} agents={agents}
-            {...(profile !== undefined ? { profile } : {})} liveEvents={liveEvents} onClose={() => onSelect(undefined)} />
+          <RoomViewPortal key={selectedRoomId} roomId={selectedRoomId} agents={agents}
+            {...(profile !== undefined ? { profile } : {})} liveEvents={liveEvents} onRead={onRead} onClose={() => onSelect(undefined)} />
         )}
     </>
   );
