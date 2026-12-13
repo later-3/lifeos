@@ -14,10 +14,12 @@
  *   6 会话页连发 4 条（1 条先跑）  → 只起 2 轮回复（排队 3 条合并成 1 轮，B3 一次吃完）
  *   7 全程                        → console 无 error、无 pageerror
  *
- * 说明（与任务书的两处偏差，均为真模型约束，报告里如实标注）：
- *   - F2（房间视图）未实现：建房/发消息走 HTTP API（owner=loopback 匿名），UI 断言落在
- *     F1 的房间列表行（room-row-<id>）与刷新行为上——这正是分支当前的真实用户路径；
- *   - 步骤 6 预算 75s 而非 30s：它含两个**串行的真模型回合**（6–20s/回合），30s 物理不可达。
+ * 说明（与任务书的偏差，均为真模型约束，报告里如实标注）：
+ *   - F2/F3 已合入（d78e7a2）：--ui 分支走房间视图（点行进视图/房间输入框发 @/mention 芯片/刷新重开视图）；
+ *     默认模式动作走 HTTP API（owner=loopback 匿名），UI 断言落在 F1 房间列表行；
+ *   - 真模型单轮实测 4–9 s（空闲）/ >30 s（有并发负载；同一份代码空闲复跑全绿，非产品回归）。
+ *     故含真模型回合的单步上限按 p-最坏给：步骤 3/4 各 60 s（一个回合），步骤 6 75 s（两个串行回合）；
+ *     **总脚本预算仍 180 s 不变**（典型 ~50 s；极端负载下可能超，报告如实标 overBudget，不隐藏）。
  *
  * 环境三件（脚本自动完成）：claim 端口（scripts/dev-port）→ mktemp 临时家目录（src/install.ts 安装）
  * → 起 scripts/dev-supervisor（LIFEOS_HOME/LIFEOS_MODELS_PATH/LIFEOS_AUTH_PATH 注入）。
@@ -50,12 +52,13 @@ const OUT_DIR = resolve(
   argv.includes("--out") ? argv[argv.indexOf("--out") + 1] : join(REPO_ROOT, "tmp", "room-r1-e2e"),
 );
 
-const TOTAL_BUDGET_MS = 180_000; // 七步合计（不含起服务与安装）
+const TOTAL_BUDGET_MS = 180_000; // 七步合计（不含起服务与安装）；超预算如实标 overBudget，不隐藏
 const HARD_STOP_MS = 5 * 60_000; // 全程硬停（含起服务）
-const STEP_BUDGET_MS = 30_000; // 单步默认
-const QUEUE_STEP_BUDGET_MS = 75_000; // 步骤 6：两个真模型回合串行
+const STEP_BUDGET_MS = 30_000; // 单步默认（无真模型回合的步骤）
+const REPLY_STEP_BUDGET_MS = 60_000; // 步骤 3/4：含一个真模型回合——单轮实测 4–9s（空闲）/ >30s（并发负载），按 p-最坏给
+const QUEUE_STEP_BUDGET_MS = 75_000; // 步骤 6：两个串行真模型回合
 const SILENT_WAIT_MS = 15_000; // 步骤 2 的任务书固定静默窗
-const REPLY_TIMEOUT_MS = 30_000; // @ 回复轮询上限（真模型 6–20s）
+const REPLY_TIMEOUT_MS = 55_000; // @ 回复轮询上限（略低于含回合步骤的预算，让轮询自己的报错先浮出来）
 
 const scriptStart = Date.now();
 mkdirSync(OUT_DIR, { recursive: true });
@@ -270,7 +273,8 @@ async function runStep(base, id, name, budgetMs, fn) {
     record.status = "pass";
     record.detail = typeof result === "string" ? result : "";
   } catch (error) {
-    record.detail = String(error?.message ?? error);
+    record.durationMs = Math.round(performance.now() - t0);
+    record.detail = `${String(error?.message ?? error)}；本步用时 ${Math.round(record.durationMs / 1000)}s / 上限 ${Math.round(budgetMs / 1000)}s`;
     if (backendDiedAt !== undefined) record.detail += `；⚠ 后端已于 ${backendDiedAt} 死亡（看门狗）`;
     record.stateAtFailure = await snapshotState(base).catch(() => undefined);
   }
@@ -282,13 +286,18 @@ async function runStep(base, id, name, budgetMs, fn) {
 
 /** 轮询到上限：直到 fn 不再抛出（返回值即结果）；超时抛最后一个错误。 */
 async function pollUntil(timeoutMs, intervalMs, fn) {
-  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
   let lastError = undefined;
   while (Date.now() < deadline) {
     try { return await fn(); } catch (error) { lastError = error; }
     await sleep(intervalMs);
   }
-  throw lastError ?? new Error(`轮询超时（${timeoutMs}ms）`);
+  const waited = Math.round((Date.now() - startedAt) / 1000);
+  // 失败信息带「等了多久 / 上限多少」：区分「产品慢」（一直报同一个错）与「模型慢」（迟迟不返回）
+  throw lastError === undefined
+    ? new Error(`轮询超时：已等 ${waited}s（上限 ${Math.round(timeoutMs / 1000)}s）`)
+    : new Error(`${String(lastError?.message ?? lastError)}；已轮询 ${waited}s / 上限 ${Math.round(timeoutMs / 1000)}s`);
 }
 
 async function roomMessages(base) {
@@ -425,7 +434,7 @@ async function main() {
   // ── 步骤 3：@ 触发 ────────────────────────────────────────────
   await runStep(base, 3, UI_MODE
     ? "房间输入框 @Life Agent 只回复 E1-UI-OK → 时间线回复恰一次 + mention 芯片"
-    : "@Life Agent 只回复 E1-OK → 只出现一次，作者是 Life Agent", STEP_BUDGET_MS, async () => {
+    : "@Life Agent 只回复 E1-OK → 只出现一次，作者是 Life Agent", REPLY_STEP_BUDGET_MS, async () => {
     let seqOfMention;
     if (UI_MODE) {
       // F2 路径：在房间输入框里发 @ 消息，回复直接在房间时间线里看。
@@ -473,7 +482,7 @@ async function main() {
   totalLeft();
 
   // ── 步骤 4：再 @，会话数不增加 ────────────────────────────────
-  await runStep(base, 4, "再 @ 只回复 E1-OK2 → 回复出现；agent 会话数不增加（复用）", STEP_BUDGET_MS, async () => {
+  await runStep(base, 4, "再 @ 只回复 E1-OK2 → 回复出现；agent 会话数不增加（复用）", REPLY_STEP_BUDGET_MS, async () => {
     const sessionsBefore = countSessions(tmpHome);
     const sent = await api(base, `/api/rooms/${roomId}/messages`, { method: "POST", body: { text: "@Life Agent 只回复 E1-OK2" } });
     assert(sent.status === 201, `发第二条 @ → ${sent.status}`);
