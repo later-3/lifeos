@@ -39,6 +39,10 @@ export type GuestScope = {
 /** 邀请码角色（后端口径）：决定注册时落到 grant 的角色，从而决定可用工具集。 */
 export type GuestInviteRole = "viewer" | "runner" | "editor";
 
+/** 邀请码有效期快捷档（非系统限制，后端接受任意 ISO）：表单快捷入口；
+ * guest-admin 邀请码表单与房间分享卡片（0018）共用这一份，不写第二份。 */
+export const EXPIRY_CHOICES = [7, 30, 90] as const;
+
 /** 角色 → 人读名与工具集说明（工具集照 `src/authorize/tool.ts` 的 viewer/runner/editor）。 */
 export const INVITE_ROLE_INFO: Record<GuestInviteRole, { label: string; tools: string }> = {
   viewer: { label: "只读", tools: "read / grep / find / ls" },

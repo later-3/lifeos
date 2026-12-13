@@ -135,15 +135,11 @@ function RoomRow({ item, selected, onSelect, agents, profile }: {
 }) {
   const { room } = item;
   /*
-   * 时间：末条 → `timeAgo`（与会话行同一份）。
-   * 没有末条时**分开说**：读取失败写「时间取不到」，真的没有消息才写「还没有消息」
-   *（frontend 2.32：失败不是空态）。
+   * 时间：末条 → `timeAgo`（与会话行同一份）；没有末条 = 空房，写「还没有消息」。
+   * 旧 2N 路径的「时间取不到」（行级读取失败）已随补充读删除（110b）：单请求后
+   * 读不到就是整列失败，走列表顶部的失败横幅，行上不再有第三种说法（frontend 2.32）。
    */
-  const time = item.lastMessage !== undefined
-    ? timeAgo(item.lastMessage.createdAt)
-    : item.lastReadFailed
-      ? "时间取不到"
-      : "还没有消息";
+  const time = item.lastMessage !== undefined ? timeAgo(item.lastMessage.createdAt) : "还没有消息";
   return (
     <Row
       variant="two-line"
@@ -154,6 +150,8 @@ function RoomRow({ item, selected, onSelect, agents, profile }: {
       titleLead={<AppIcon name="users" size={14} />}
       participants={<RoomMembersToken members={room.members} agents={agents} profile={profile} />}
       meta={<>{room.members.length} 位成员 · {time}</>}
+      /* 未读徽标：`unreadKnown === false`（未知）不显示数字 —— 未知 ≠ 0。
+       * #110a 起后端恒 true，这是将来后端可能回 false 留的出口（不是活分支）。 */
       status={item.unreadKnown && item.unread > 0
         ? <UnreadBadge count={item.unread} label={`${room.title}：${item.unread} 条未读`} />
         : undefined} />
@@ -328,7 +326,7 @@ export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, a
    * 对账走 `retry` 同一条 effect（旧请求会被 `cancelled` 守卫丢弃），内容优先下用户看不到闪烁。
    */
   const onCreated = useCallback((room: RoomRecord) => {
-    const item: RoomItem = { room, lastReadFailed: false, readSeq: 0, unread: 0, unreadKnown: true };
+    const item: RoomItem = { room, readSeq: 0, unread: 0, unreadKnown: true };
     setItems((previous) => [item, ...(previous ?? []).filter((existing) => existing.room.id !== room.id)]);
     setCreateOpen(false);
     onSelect(room.id);

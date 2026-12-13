@@ -23,7 +23,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { copyText } from "../api/clipboard";
 import {
-  INVITE_ROLE_INFO, guestApi, guestErrorText, guestModeNow, groupCode, inviteLink, isLoopbackOrigin,
+  EXPIRY_CHOICES, INVITE_ROLE_INFO, guestApi, guestErrorText, guestModeNow, groupCode, inviteLink, isLoopbackOrigin,
   loadScopeAgents, loadScopeProjects, loadScopeTasks,
   type CreateInviteInput, type GuestInvite, type GuestInviteRole, type GuestScope, type GuestUser,
   type LoginCode, type ScopeOptionProject, type ScopeOptionTask,
@@ -114,8 +114,6 @@ type Draft = {
 
 let scopeSeq = 0;
 const newScope = (agentId = "", projectId = ""): ScopeDraft => ({ key: `s${++scopeSeq}`, agentId, projectId, taskId: "", featureId: "" });
-
-const EXPIRY_CHOICES = [7, 30, 90] as const;
 
 function draftOf(invite?: GuestInvite): Draft {
   if (invite === undefined) {

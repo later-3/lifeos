@@ -13,7 +13,7 @@
   `room_turns`（state: queued|running|done|error|skipped / notify_agent_id / session_id）B2 建（`db.ts:122-131`；skipped 为 0034 增补终态）。
 - **seq 分配**（`store.ts:7`）：`BEGIN IMMEDIATE` 事务内 `MAX(seq)+1`（写锁独占，正常无并发冲突）；
   `UNIQUE(room_id, seq)`（`db.ts:84-86` 索引 `room_messages_seq`）是防御纵深——撞索引说明分配被并发绕过，重试一次。
-- **七条 HTTP 路由**（`routes.ts`，全 owner-only，B7 加第七条）：POST/GET `/api/rooms`、GET `/api/rooms/:id`（B5 起成员带 `displayName`）、
+- **七条 HTTP 路由**（`routes.ts`，全 owner-only，B7 加第七条）：POST/GET `/api/rooms`、GET `/api/rooms/:id`（B5 起成员带 `displayName`，R2·0017 起再带 `joinedAt`——memberRowOf 一处读，列表/详情同源）、
   POST/GET `/api/rooms/:id/messages`（append 唯一写入点 / 分页）、GET `/api/rooms/:id/state`、
   POST `/api/rooms/:id/read`（B7 · 0024 未读推进）。
   **矩阵枚举跟着注册点走**（B7 · 0024）：路由段在各自模块（`guest/routes.ts` / `rooms/routes.ts`），
@@ -154,7 +154,8 @@
   = **5 条固定 SQL**，不随房间数增长（prepare 计数器实测 3 房 = 6 房 = 6 条，含 ownerOf 的 user 查询）；
   逐房 `listRooms()`（自身也是 2 条/房）删除。
 - **契约冻结**（architect，前端任务按此消费）：item = 老字段 + `members[].displayName`（判定核心
-  userDisplayNameOfRow，与 /:id、@ 解析同一处）+ `lastMessage?{seq,authorType,authorId,text,createdAt}`
+  userDisplayNameOfRow，与 /:id、@ 解析同一处）+ `members[].joinedAt`（R2·0017，memberRowOf 读 `joined_at`，
+  与排序同源）+ `lastMessage?{seq,authorType,authorId,text,createdAt}`
   （空房不带）+ `unread`（maxSeq − user 游标，clamp ≥ 0，缺失按 0）+ `unreadKnown:true`。
 - **用例**：`test/rooms-list-aggregate.test.mjs`（聚合形状 / 游标推进未读变小 / SQL 计数恒定 / 访客 403）。
 - **前端过渡期**：`frontend/src/api/rooms.ts` 的 2N 补充读与头注（「列表响应没有末条与未读数」）是旧事实，
@@ -226,3 +227,25 @@ Hono 同名参数取值不按段，实测四个用例同红一个根因）。用
   「最后一句话」从可忽略变成需解释的事实）；② removeMember 与调度器本来就要共享事务边界
   （调度器重构后耦合代价降为零，顺手收窗）；③ 用户可感知的成员标记（头像/名字条）与最后一句话的时序
   会在 UI 上被并排展示成矛盾状态（0019 做 UI 时若遇到，先回看本条再决定）。
+- **前端过渡期（已结束，110b · 2026-12-14）**：`frontend/src/api/rooms.ts` 已改单请求消费
+  `listRoomItems` 的聚合字段；2N 补充读、`lastReadFailed`、头注「列表响应没有末条与未读数」均已删除；
+  后端不下发游标，前端用 `derivedReadSeq`（`seq − unread` 反推，不变式被 `frontend/test/rooms.test.mjs` 锁住），
+  将来后端下发 `readSeq` 时字段优先、反推作废。
+
+## 11 分享链接的前端消费（R2·W3 · 0018 · 2026-12-14）
+
+- **入口**：`room-view.tsx` 顶栏成员条后 `MicroButton「分享」`（`data-testid="room-share-entry"`）；
+  owner 可见是**结构性事实**（RoomsPanel/RoomView 只在主人壳渲染，`/g/<码>` 走访客壳），入口处一行注释说明，
+  **不写恒真谓词**（architect 2026-12-14 拍板：永远返回 true 的判断是假代码，C-425 家族）；R2 引入房内成员视图后在入口处加判据
+  （注意 `profile.id` 与 `room_members.principalId` 是两套命名空间，不可直接比）。
+- **卡片**：`views/room-share-card.tsx`（Modal；随 rooms-panel lazy chunk，不二次 lazy）；纯函数在
+  `api/room-share-lib.ts`（**零运行时 import** 纪律同 room-view-lib.ts:6，node strip-types 直接加载）。
+- **三态**（frontend 2.32）：`loading`/`empty`/`ready` 结构互斥，唯一派生 `shareModeOf(phase, share)`；
+  打开即 GET，**每次变更后 GET 回读**（不猜状态）。
+- **链路**：生成 = POST（缺省字段不下发——后端同设置复用判定依赖）→ GET；撤销 = ConfirmDialog danger → DELETE → GET；
+  **轮换 = DELETE → POST(原设置) → GET**（后端同设置 POST=复用，想换一条必须先撤）；轮换中途失败 →
+  `rotateNotice` 警示条「链接已撤销，未生成新的——请重新点生成」，不静默空态。
+- **表单语义**：有效期快捷档 `EXPIRY_CHOICES=[7,30,90]`（api/guest.ts，与邀请码表单同一份）；
+  **「永久」不是合法语义**——expiresAt 缺省 = 后端默认 TTL 30 天（0033 invites.ts:17）；人数上限空 = 不限（后端 ≥1 整数）。
+- **测试档位**：纯函数+调用面落**根 `test/room-share-card.test.mjs`**（pnpm test 自动跑；frontend/test/*.test.mjs 无 script 挂点，
+  见 0018 案例 C439）；`rooms.ts` 的 import 链带 `.ts` 后缀所以可进 node 测试。

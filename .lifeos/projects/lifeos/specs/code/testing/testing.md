@@ -292,3 +292,11 @@
   - **必须不** 用「两边都在」当作冲突已解决的证据；判据是内容读得通 + 结构归位 + 门禁绿。
 - 为什么：2026-12-09 一次冲突解决把三个标记行随自动存档（`git add -A`）提交进 main，三条待办既没删也不可读，两天后专门开 Task 修复（案例 C168）。
 - 机器检查：`test/doc-markers.test.mjs`（MK-1 夹具先红 / MK-2 正常 markdown 不误报 / MK-3 项目仓全扫 / MK-4 家目录真实入口）；`pnpm home:check` 输出 `冲突标记：<路径>:<行号>（<原行>）`。
+
+### 2.18 前端单测的合法落点 = 被 script 引用的目录（必须）
+
+- **必须** 新写的前端单测只能放在**被某个 script 引用**的位置：根 `test/*.test.mjs`（`pnpm test`）或 `frontend/test/*.test.mjs`（`pnpm test:unit-frontend`，已串进 `verify`）。
+- **必须** 新增单测目录/文件名模式时，先确认对应 script 的 glob 能选中它：拿一条必然存在的文件跑一遍验证展开，不靠“应该能匹配”。
+- **必须不** 把测试放在没有 script 引用的位置“先写着”——没人跑的测试是死代码：被测模块搬家后 import 断掉，红着也没人知道，断言随时间静默腐坏（案例 C440：`frontend/test/` 四个 `.test.mjs` 曾不被任何 script 引用，两个因被测文件搬到 `frontend/src/api/` 而红死）。
+- 为什么：测试的价值在“被跑”；`package.json` 的 script 是测试与门禁之间唯一的接线，没接线等于没写。
+- 机器检查：`pnpm test:unit-frontend` 0 fail；`grep 'test:unit-frontend' package.json` 能在 `verify` 链里找到；`pnpm test` 行为不变（仍只跑根 `test/`）。
