@@ -61,6 +61,8 @@ export type GuestInvite = {
   uses: number;
   /** 角色（后端默认 viewer；存量码没有这个字段 → 按 viewer）。 */
   role?: GuestInviteRole;
+  /** 0033 房间邀请：该码绑定的房间 id（普通码没有 → 前端探测后不进房间视图）。 */
+  roomId?: string;
   rotatedAt?: string;
   revokedAt?: string;
   createdAt: string;
@@ -369,7 +371,12 @@ type RawResponse = { status: number; body: unknown };
  * `credentials: "same-origin"` 是**必备项**：访客身份是 httpOnly cookie（契约 §2），
  * 不带它跨站点部署时 cookie 不会被发送。
  */
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+/**
+ * 访客段的唯一请求出口（错误信封 / GuestFailure / mock 分流都在这里）。
+ * 0020 起导出给 `api/guest-rooms.ts` 复用：rooms 端点不在访客段下，但错误语义与 mock 分流必须同一套
+ * （api.md 2.7：一个形状一处实现）。调用方传**全路径**（如 `/api/rooms/:id/messages`），本层不加前缀。
+ */
+export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const chosen = await resolveMode();
   const method = (init.method ?? "GET").toUpperCase();
   const body = init.body === undefined ? undefined : JSON.parse(String(init.body)) as unknown;
@@ -613,6 +620,15 @@ export type GuestInvitePublic = {
   note?: string;
   expiresAt?: string;
   requireApproval?: boolean;
+  /**
+   * 0033 房间邀请：带 cookie 探测时，已是本房成员 → true。
+   * 公开探测（无 cookie）不返回；是否成员**只由后端判**，前端不自己推。
+   */
+  alreadyMember?: boolean;
+  /** 0033：房间邀请 → 该房 id（null/缺省 = 普通码或房已不在）。前端据此决定要不要进房间视图。 */
+  roomId?: string | null;
+  /** 0033：房间名展示用（房被归档时 null；那时前端按 roomTitle ?? "房间" 处理）。 */
+  roomTitle?: string | null;
 };
 
 export const guestAuth = {

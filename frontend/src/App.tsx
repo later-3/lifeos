@@ -51,6 +51,8 @@ import { fetchMe, type Capabilities } from "./api/me";
 import { setUiPrefsRemoteEnabled } from "./api/ui-prefs-client";
 /** B3：对话区只在访客身份下用（首屏预算只剩 ~2 KB，按需加载；主人首屏不背它）。 */
 const GuestConversation = lazy(() => import("./views/guest-conversation").then((module) => ({ default: module.GuestConversation })));
+/** 0020：访客房间视图，同样 lazy（主 chunk 只许多这一个 lazy 引用 + 消息区一处分派，architect 拍板）。 */
+const GuestRoom = lazy(() => import("./views/guest-room").then((module) => ({ default: module.GuestRoom })));
 import { processOpenOf } from "./api/response-fold";
 import { SessionBar, type SessionBarTurn } from "./views/session-bar";
 import { MessageRail, type RailTickView } from "./views/message-rail";
@@ -3482,6 +3484,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   const guestGroupsRef = useRef<Record<string, Group[]>>({});
   /** 访客对话区的重拉键（W9：回前台/上网对账时 +1，GuestConversation 据此重拉自己的消息）。 */
   const [guestRefreshKey, setGuestRefreshKey] = useState(0);
+  /*
+   * 0020 客侧房间视图：坐标（探测 invite 得来）与当前视图开关分开存 ——
+   * 探测结果对账可反复同步；视图开关尊重用户的离开（dismissed 只活在本页生命周期，刷新即重置，
+   * 所以刷新后仍默认回房间——恢复靠 cookie + invite 探测，不靠 localStorage 存 roomId）。
+   */
+  const [guestRoomDetected, setGuestRoomDetected] = useState<{ id: string; title: string }>();
+  const [guestRoomActive, setGuestRoomActive] = useState(false);
+  const guestRoomDismissed = useRef(false);
   /**
    * 访客对账一次左栏（W9）：只走 guest 端点，主人端点（`/groups` 等）对访客是 403。
    * 与首屏那段同一套应用逻辑：更新助手/分组，保留当前选中的助手与会话。
@@ -3595,6 +3605,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       if (!alive) return;
       guestGroupsRef.current = workspace.groupsByAgent;
       setAgents(workspace.agents);
+      // 0020：房间坐标跟着 workspace 走（探测在 loadGuestWorkspace 内，有缓存）；
+      // 默认进房，用户主动离开后（dismissed）不再自动拉回 —— 刷新后 ref 重置，又回到默认进房。
+      setGuestRoomDetected(workspace.room ?? undefined);
+      if (workspace.room !== null && !guestRoomDismissed.current) setGuestRoomActive(true);
       const first = workspace.agents[0];
       if (first !== undefined) {
         setAgent(first);
@@ -6352,8 +6366,18 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       {/* 主区 · 聊天（历史作为右侧并列列，不覆盖） */}
       {/* `data-chat-column` + `relative`：房间视图（F2）的 portal 挂点（覆盖 header/main/footer）。 */}
       <div className="relative flex h-full min-w-0 flex-1 flex-col bg-surface" data-chat-column>
+        {/* 0020：访客在房间 → 房间视图（lazy，主 chunk 只多一个 lazy 引用 + 本处分派）。 */}
+        {guestTransport && guestRoomActive && guestRoomDetected !== undefined && (
+          <LazyPanel loading={<div className="flex h-full items-center justify-center"><Spinner size={16} /></div>}>
+            <GuestRoom
+              room={guestRoomDetected}
+              principal={principal}
+              live={guestLive}
+              onBackToSessions={() => { guestRoomDismissed.current = true; setGuestRoomActive(false); }} />
+          </LazyPanel>
+        )}
         {/* B3：访客用同一个对话区组件（MessageView + 同一套流式状态机），不是第二套界面。 */}
-        {guestTransport && sessionId !== undefined && (
+        {guestTransport && !(guestRoomActive && guestRoomDetected !== undefined) && sessionId !== undefined && (
           <LazyPanel loading={<div className="flex h-full items-center justify-center"><Spinner size={16} /></div>}>
             <GuestConversation
               principal={principal}
@@ -6365,10 +6389,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               agentName={agent?.name ?? "助手"}
               filesOpen={panelOpen}
               canWrite={caps.canWrite}
-              onToggleFiles={() => setPanelOpen(!panelOpen)} />
+              onToggleFiles={() => setPanelOpen(!panelOpen)}
+              room={guestRoomDetected ?? null}
+              onOpenRoom={() => { guestRoomDismissed.current = false; setGuestRoomActive(true); }} />
           </LazyPanel>
         )}
-        {guestTransport && sessionId === undefined && (
+        {guestTransport && !(guestRoomActive && guestRoomDetected !== undefined) && sessionId === undefined && (
           <>
             <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-4">
               <span data-testid="guest-identity" className="flex min-w-0 items-center gap-1 truncate text-micro text-ink-700">
