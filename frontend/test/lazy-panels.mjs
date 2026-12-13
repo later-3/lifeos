@@ -78,6 +78,8 @@ const PANELS = [
   // R1 · F1/F2：房间列表与房间视图（视图被列表静态 import，同一 lazy chunk）
   "views/rooms-panel.tsx",
   "views/room-view.tsx",
+  // Task 0013 首屏下沉-1：图片灯箱只在点击后挂载，不进首屏（触发器仍在首屏）
+  "design/image-viewer-lightbox.tsx",
 ];
 const sourceOf = (panel) => resolve(root, "frontend/src", panel);
 
