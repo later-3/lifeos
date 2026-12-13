@@ -144,8 +144,9 @@ function readMembers(roomId: string): RoomMember[] {
  * 读不到 user 行 → undefined（调用方回落 principalId）。
  * 唯一实现：@ 解析（appendRoomMessage）、注入署名（composeBatch）、GET /api/rooms/:id 下发、
  * createRoom 同名拒绝全部经这里 —— backend 2.7 / api 2.7：同一件事只有一处实现。
+ * D12a（Task 0028）：另供 `src/message-author.ts` 作 guest 作者名的表兜底（origin 快照缺 username 时）。
  */
-async function userDisplayNameOf(userId: string): Promise<string | undefined> {
+export async function userDisplayNameOf(userId: string): Promise<string | undefined> {
   const row = openGuestDb().prepare("SELECT kind, username FROM users WHERE id = ?").get(userId) as
     | { kind?: unknown; username?: unknown }
     | undefined;

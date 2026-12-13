@@ -2583,8 +2583,11 @@ function buildMessages(
       out.push({
         role: "user", text, blocks, id,
         ...(at !== undefined ? { at } : {}),
-        // 老会话（本任务之前产生）没有 origin：回落成用户，不猜（Task 0014 · 完成标准 11）
-        speaker: speaker ?? USER_ORIGIN,
+        // 没有 origin 就**不带** speaker（D12a · Task 0028）："回落成用户"是读侧的事——
+        // 会话详情投影 author 缺省、前端回落当前用户（可见行为不变）；投影层不猜（说错作者比不说更糟）。
+        // 读方兼容性（已逐个核过）：guest 自看过滤把 undefined 与 kind:"user" 同样跳过（guest/messages.ts）；
+        // 前端 speaker?.kind 是可选链，undefined 与 kind:"user" 同走回落分支（App.tsx）。
+        ...(speaker !== undefined ? { speaker } : {}),
       });
     } else if (message.role === "assistant") {
       const blocks: MessageBlock[] = [];

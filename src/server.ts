@@ -25,6 +25,7 @@ import {
   setSessionModel, setSessionThinking, globalSnapshot, startingAll, THINKING_LEVELS, markSessionViewed, projectIdOfSession,
 } from "./agent-host.ts";
 import { browse, listTree, readContent, readRoots, registerRoot } from "./fs.ts";
+import { withMessageAuthors } from "./message-author.ts";
 import { cacheControlForAttachmentPath, ifNoneMatchMatches, loadAttachmentForServe, needsReferencedSet, thumbnailForRequest } from "./attachment-serve.ts";
 import { referencedImagePaths, referencedImagePathsOfFiles } from "./attachment-references.ts";
 import { railTicksOf } from "./rail-ticks.ts";
@@ -155,7 +156,7 @@ import { parseOriginInput } from "./turn-origin.ts";
 import { registerGuestRoutes } from "./guest/routes.ts";
 import { registerRoomRoutes } from "./rooms/routes.ts";
 import { onRoomMessage, resumeStaleRoomTurns } from "./rooms/scheduler.ts";
-import { finishRoomTurn, setRoomMessageListener } from "./rooms/store.ts";
+import { finishRoomTurn, setRoomMessageListener, userDisplayNameOf } from "./rooms/store.ts";
 import { identityGate, readIdentityUser, resolvePrincipal } from "./identity.ts";
 import { apiAccessOf, routeAllows } from "./authorize/routes.ts";
 import { readUser as readGuestUser } from "./guest/users.ts";
@@ -750,9 +751,19 @@ app.use(async (c, next) => {
       const error = problem("cursor_not_found", "这个游标不在当前会话里（可能刚发生过压缩）", 409);
       return c.json(error.body, error.status);
     }
+    /*
+     * 每条 user 消息的作者（D12a · Task 0028）：speaker（TurnOrigin）投成对外形状
+     * `author?: { kind, id, name }` —— 裁掉内部字段；无 origin / batch 不带（前端回落，不猜）。
+     * 名字同源：user → readProfile；guest 兜底 → rooms/store 的 userDisplayNameOf（唯一实现）。
+     * 只挂**这一个端点**：rail 只要 text、peer 是 Agent 读侧、访客自看列表不需要。
+     */
+    const messages = await withMessageAuthors(slice.messages, {
+      profile: () => readProfile(resolveHome()),
+      guestName: (userId) => userDisplayNameOf(userId),
+    });
     return c.json({
       sessionId: c.req.param("sessionId"),
-      messages: slice.messages,
+      messages,
       // 分页元信息：`total` = 全会话条数，`tailStart` = 这次返回的**首条正文**在全会话里的下标
       //（补回队首的压缩标记不算正文，否则缓存键里的下标会跟着标记数量漂）
       total: all.length,

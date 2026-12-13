@@ -184,18 +184,19 @@ test("T39 一条 origin 只用一次：连续两条 user 时第二条回落 user
     const detail = await (await fetch(`${base}/api/agents/${agentId}/sessions/${sid}`)).json();
     const users = detail.messages.filter((m) => m.role === "user");
     assert.equal(users[0].speaker?.kind, "agent");
-    assert.deepEqual(users[1].speaker, { kind: "user" }, "第二条没有自己的 origin → 回落用户，绝不复制上一条");
+    assert.deepEqual(users[1].speaker, undefined, "第二条没有自己的 origin → 不带 speaker（D12a），绝不复制上一条；回落用户是读侧的事");
   } finally { server.close(); }
 });
 
-test("T40 老会话（无 origin）：speaker 回落 user，与今天行为一致", async () => {
+test("T40 老会话（无 origin）：不带 speaker（D12a），读侧回落用户与今天行为一致", async () => {
   const { server, base, agentId, sid, state } = await setup();
   try {
     const mgr = state.session.sessionManager;
     mgr.appendMessage({ role: "user", content: [{ type: "text", text: "老数据" }], timestamp: Date.now() });
     const detail = await (await fetch(`${base}/api/agents/${agentId}/sessions/${sid}`)).json();
     const users = detail.messages.filter((m) => m.role === "user");
-    assert.deepEqual(users[0].speaker, { kind: "user" });
+    assert.equal(users[0].speaker, undefined, "无 origin：投影不猜；前端 author 缺省 → 当前用户，可见行为不变");
+    assert.equal("author" in users[0], false, "无 origin：也不带 author（D12a）");
   } finally { server.close(); }
 });
 
