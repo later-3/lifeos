@@ -46,12 +46,13 @@ import {
 } from "../api/room-view";
 import type { RoomMember, RoomMessage, RoomRecord } from "../api/rooms";
 import { markRoomRead } from "../api/rooms";
-import { Button, EmptyState, IconButton } from "../design/ui";
+import { Button, EmptyState, IconButton, MicroButton } from "../design/ui";
 import { MessageSkeleton } from "../design/skeleton";
 import { AppIcon } from "../design/icons";
 import { LAYER_CLASS } from "../design/surface";
 import { MessageView } from "./Message";
 import { RoomMembersDrawer } from "./room-members-drawer";
+import { RoomShareCard } from "./room-share-card";
 import { AgentAvatar, type AgentAvatarSpec } from "./agent-avatar";
 import { UserAvatar, type UserProfile } from "./user-avatar";
 import { Composer, type ComposerCommand, type ComposerHandle } from "./Composer";
@@ -114,6 +115,7 @@ export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose 
   const [retry, setRetry] = useState(0);
   /** 成员面板开关（R2·0017 只读）：点成员条展开，Esc/点遮罩关（Modal 内建）。 */
   const [membersOpen, setMembersOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
   const composerRef = useRef<ComposerHandle>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
@@ -350,6 +352,9 @@ export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose 
           );
         })}
       </button>
+      {/* 分享入口（0018）：成员条之后，唯一的房间分享入口。 */}
+      <MicroButton tone="accent" className="shrink-0" data-testid="room-share-entry"
+        aria-label="分享链接" onClick={() => setShareOpen(true)}>分享</MicroButton>
     </header>
   );
 
@@ -456,6 +461,17 @@ export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose 
       {membersOpen && room !== undefined && (
         <RoomMembersDrawer members={members} nameOfMember={nameOfMember} avatarOf={avatarOf}
           onClose={() => setMembersOpen(false)} />
+      )}
+      {/*
+       * 分享链接（R2 · W3 · 0018）：入口只在顶栏摆一份，卡片打开才拉 GET。
+       * **非 owner 不显示是结构性的，不是这里判断的**（architect 2026-12-14 放行时拍板，
+       * 不加恒真谓词——那是有起来在判断、实际没判断的假代码）：
+       * RoomsPanel/RoomView 只在主人壳渲染（`/g/<码>` 路径走访客壳 GuestPortal/GuestConversation，
+       * App.tsx 的身份判定），打开本视图的恒为 owner；R2 引入房内成员视图后如需区分，
+       * 在此处加判据（`profile.id` 与 `room_members.principalId` 是两套命名空间，不可直接比）。
+       */}
+      {shareOpen && room !== undefined && (
+        <RoomShareCard roomId={roomId} roomTitle={room.title} onClose={() => setShareOpen(false)} />
       )}
     </section>
   );

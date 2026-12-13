@@ -162,3 +162,21 @@
   `listRoomItems` 的聚合字段；2N 补充读、`lastReadFailed`、头注「列表响应没有末条与未读数」均已删除；
   后端不下发游标，前端用 `derivedReadSeq`（`seq − unread` 反推，不变式被 `frontend/test/rooms.test.mjs` 锁住），
   将来后端下发 `readSeq` 时字段优先、反推作废。
+
+## 11 分享链接的前端消费（R2·W3 · 0018 · 2026-12-14）
+
+- **入口**：`room-view.tsx` 顶栏成员条后 `MicroButton「分享」`（`data-testid="room-share-entry"`）；
+  owner 可见是**结构性事实**（RoomsPanel/RoomView 只在主人壳渲染，`/g/<码>` 走访客壳），入口处一行注释说明，
+  **不写恒真谓词**（architect 2026-12-14 拍板：永远返回 true 的判断是假代码，C-425 家族）；R2 引入房内成员视图后在入口处加判据
+  （注意 `profile.id` 与 `room_members.principalId` 是两套命名空间，不可直接比）。
+- **卡片**：`views/room-share-card.tsx`（Modal；随 rooms-panel lazy chunk，不二次 lazy）；纯函数在
+  `api/room-share-lib.ts`（**零运行时 import** 纪律同 room-view-lib.ts:6，node strip-types 直接加载）。
+- **三态**（frontend 2.32）：`loading`/`empty`/`ready` 结构互斥，唯一派生 `shareModeOf(phase, share)`；
+  打开即 GET，**每次变更后 GET 回读**（不猜状态）。
+- **链路**：生成 = POST（缺省字段不下发——后端同设置复用判定依赖）→ GET；撤销 = ConfirmDialog danger → DELETE → GET；
+  **轮换 = DELETE → POST(原设置) → GET**（后端同设置 POST=复用，想换一条必须先撤）；轮换中途失败 →
+  `rotateNotice` 警示条「链接已撤销，未生成新的——请重新点生成」，不静默空态。
+- **表单语义**：有效期快捷档 `EXPIRY_CHOICES=[7,30,90]`（api/guest.ts，与邀请码表单同一份）；
+  **「永久」不是合法语义**——expiresAt 缺省 = 后端默认 TTL 30 天（0033 invites.ts:17）；人数上限空 = 不限（后端 ≥1 整数）。
+- **测试档位**：纯函数+调用面落**根 `test/room-share-card.test.mjs`**（pnpm test 自动跑；frontend/test/*.test.mjs 无 script 挂点，
+  见 0018 案例 C439）；`rooms.ts` 的 import 链带 `.ts` 后缀所以可进 node 测试。

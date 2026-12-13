@@ -189,6 +189,112 @@ export function activityAtOf(item: RoomItem): number {
 }
 
 /**
+ * 房间分享链接（R2·W3 · 0018）的房主视角摘要。
+ *
+ * 契约冻结（0033 `src/rooms/share.ts` 的 `shareOf`，architect 2026-12-14 放行时重申）:
+ * 就这五个字段，**别加字段、别猜名**。`url` 是落地页路径（`/g/<code>`），
+ * 完整链接由前端拼 `location.origin`（后端不知道部署地址）。
+ */
+export type RoomShare = {
+  code: string;
+  url: string;
+  expiresAt: string;
+  maxUses?: number;
+  uses: number;
+};
+
+/**
+ * 当前有效链接（R2·W3 · 0018）：`GET /api/rooms/:id/share`。
+ * 无链接/已撤销/过期/用尽 → `{ share: null }`（0033 语义）；前端据此显示“未开放”，
+ * 刷新后的回显也走这条（这就是 GET 存在的理由）。
+ */
+export async function fetchRoomShare(roomId: string): Promise<LoadResult<RoomShare | null>> {
+  const path = `/api/rooms/${encodeURIComponent(roomId)}/share`;
+  const listed = await fetchJsonWithTimeout<{ share?: RoomShare | null }>(path, ROOMS_LOAD_TIMEOUT_MS, "room-share");
+  if (!listed.ok) return listed;
+  const share = listed.value.share;
+  if (share === null || share === undefined) return { ok: true, value: null };
+  if (typeof share.code !== "string" || typeof share.url !== "string" || typeof share.expiresAt !== "string") {
+    return { ok: false, failure: { kind: "http", status: 200, label: "room-share", ms: 0, detail: "响应缺少 share 字段" } };
+  }
+  return { ok: true, value: { ...share, uses: typeof share.uses === "number" ? share.uses : 0 } };
+}
+
+/**
+ * 生成或轮换（R2·W3 · 0018）：`POST /api/rooms/:id/share { expiresAt?, maxUses? }`。
+ * 后端语义：同设置复用现链接、异设置轮换（撤旧+建新）；两边都回 `{ share }`。
+ * 「轮换只换 code 不改设置」走 `deleteRoomShare` → 本函数（原设置原样 POST）。
+ */
+export async function upsertRoomShare(
+  roomId: string, input: { expiresAt?: string; maxUses?: number },
+): Promise<LoadResult<RoomShare>> {
+  const path = `/api/rooms/${encodeURIComponent(roomId)}/share`;
+  const started = Date.now();
+  const result = await withTimeout(
+    (signal) => fetch(path, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+        ...(input.maxUses !== undefined ? { maxUses: input.maxUses } : {}),
+      }), signal,
+    }),
+    ROOMS_LOAD_TIMEOUT_MS, "room-share-post",
+  );
+  if (!result.ok) return result;
+  const response = result.value;
+  const ms = Date.now() - started;
+  if (!response.ok) {
+    let message: string | undefined;
+    try {
+      const body = await response.clone().json() as { error?: { message?: unknown } };
+      if (typeof body.error?.message === "string") message = body.error.message;
+    } catch { /* 无信封：只报状态码 */ }
+    return { ok: false, failure: {
+      kind: "http", status: response.status, label: "room-share-post", ms,
+      ...(message !== undefined ? { message } : {}),
+    } };
+  }
+  try {
+    const body = await response.json() as { share?: RoomShare };
+    const share = body.share;
+    if (share === undefined || typeof share.code !== "string" || typeof share.url !== "string") {
+      return { ok: false, failure: { kind: "http", status: response.status, label: "room-share-post", ms, detail: "响应缺少 share" } };
+    }
+    return { ok: true, value: share };
+  } catch {
+    return { ok: false, failure: { kind: "http", status: response.status, label: "room-share-post", ms, detail: "非 JSON 响应" } };
+  }
+}
+
+/**
+ * 撤销（R2·W3 · 0018）：`DELETE /api/rooms/:id/share`，幂等（重复 DELETE 也 ok）。
+ * 已入房成员不受影响（0033 P0-2 只拦新注册/凭码登录）。
+ */
+export async function deleteRoomShare(roomId: string): Promise<LoadResult<{ ok: true }>> {
+  const path = `/api/rooms/${encodeURIComponent(roomId)}/share`;
+  const started = Date.now();
+  const result = await withTimeout(
+    (signal) => fetch(path, { method: "DELETE", signal }),
+    ROOMS_LOAD_TIMEOUT_MS, "room-share-delete",
+  );
+  if (!result.ok) return result;
+  const response = result.value;
+  const ms = Date.now() - started;
+  if (!response.ok) {
+    let message: string | undefined;
+    try {
+      const body = await response.clone().json() as { error?: { message?: unknown } };
+      if (typeof body.error?.message === "string") message = body.error.message;
+    } catch { /* 无信封：只报状态码 */ }
+    return { ok: false, failure: {
+      kind: "http", status: response.status, label: "room-share-delete", ms,
+      ...(message !== undefined ? { message } : {}),
+    } };
+  }
+  return { ok: true, value: { ok: true } };
+}
+
+/**
  * 推进已读游标（F4 · B7）：`POST /api/rooms/:id/read {seq}`。
  * 服务端把 seq 夹到当前最大消息 seq（不造未来值），返回夹过之后的实际游标。
  * 调用方只在「看到这里了」的时机调（进房/聚焦/在房里收到新消息），不做轮询。
