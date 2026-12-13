@@ -6,7 +6,7 @@
  * **本文件不许有运行时 import**（只有 `import type`）：Node 的 strip-types 测试直接加载它，
  * 前端源码的 extensionless import 在这里解析不了（`room-view.ts` 持有 IO，由 Vite 打包）。
  */
-import type { RoomMessage, RoomState } from "./rooms";
+import type { RoomMember, RoomMessage, RoomState } from "./rooms";
 
 /** B1 `mention_json` 的形状（`src/rooms/mentions.ts`）。 */
 export type MentionSummary = {
@@ -111,4 +111,17 @@ export function sendFailureTextOf(failure: { kind: "timeout" | "network" | "http
   if (failure.status !== undefined && failure.status >= 500) return `发送失败：后端报错（HTTP ${failure.status}）`;
   const reason = failure.message === undefined || failure.message === "" ? "" : ` · ${failure.message}`;
   return `发送被拒绝（HTTP ${failure.status ?? "?"}${reason}）`;
+}
+
+// —— R2·0017 成员面板的纯逻辑（组件在 views/room-members-drawer.tsx，渲染不在这里）——
+
+/** 面板顶部汇总：「N 位成员 · M 个 Agent」。 */
+export function membersSummaryOf(members: readonly RoomMember[]): string {
+  const agents = members.filter((member) => member.principalType === "agent").length;
+  return `${members.length} 位成员 · ${agents} 个 Agent`;
+}
+
+/** 单人房（R2：只有房主自己）→ 空态「只有你」。0 或 1 个成员都算（防御空列表）。 */
+export function isSoloRoomOf(members: readonly RoomMember[]): boolean {
+  return members.length <= 1;
 }

@@ -24,6 +24,8 @@ export type RoomMember = {
   principalType: "user" | "agent";
   principalId: string;
   role: "owner" | "member";
+  /** 加入时间（0017 成员面板）：DB 列本就有（guest/db.ts），readMembers 的排序就在用它 —— 这里只是把既有事实暴露给前端。 */
+  joinedAt: string;
 };
 
 export type RoomRecord = {
@@ -100,6 +102,7 @@ const memberRowOf = (row: Record<string, unknown>): RoomMember => ({
   principalType: text(row, "principal_type") === "agent" ? "agent" : "user",
   principalId: String(row.principal_id ?? ""),
   role: text(row, "role") === "owner" ? "owner" : "member",
+  joinedAt: String(row.joined_at ?? ""),
 });
 
 const messageRowOf = (row: Record<string, unknown>): RoomMessage => {

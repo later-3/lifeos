@@ -35,6 +35,11 @@ export type RoomMember = {
   principalId: string;
   role: "owner" | "member";
   /**
+   * 加入时间（0017 成员面板）：后端 memberRowOf 下发（列表/详情同源）。
+   * 存量响应没有这个字段（0017 之前的快照/测试 fixture）——消费侧用 `relativeTime`，undefined 自然落 "—"。
+   */
+  joinedAt?: string;
+  /**
    * 成员显示名（R1·B5）：`GET /api/rooms/:id` 下发，来自后端 `memberDisplayNames` ——
    * 与 `parseMentions` 是**同一个函数**（owner = profile 名、Agent = agent.json name、
    * 外部用户 = username）。前端 @补全/成员条/正文作者只认它，不再拿 principalId/username 拼。
@@ -109,7 +114,7 @@ export type RoomListItem = {
 /** 列表行需要的一切（room + 后端聚合的末条/未读 + 反推出的游标）。 */
 export type RoomItem = {
   room: RoomRecord;
-  /** 末条摘要（#110a 的 5 字段子集）；`undefined` = 还没有消息。事件通道来的整条消息是它的超集，直接赋值兼容。 */
+  /** 末条摘要（110a 的 5 字段子集）；`undefined` = 还没有消息。事件通道来的整条消息是它的超集，直接赋值兼容。 */
   lastMessage?: RoomListItem["lastMessage"];
   /**
    * 行上用的当前 principal 已读游标。**反推值**（`derivedReadSeq`）：后端只下发 `unread`，

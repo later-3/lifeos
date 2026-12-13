@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  applyRoomTurn, memberDisplayNameOf, mentionChipsOf, mergeRoomMessages, presenceOf, sendFailureTextOf,
+  applyRoomTurn, isSoloRoomOf, memberDisplayNameOf, membersSummaryOf, mentionChipsOf, mergeRoomMessages, presenceOf, sendFailureTextOf,
 } from "../src/api/room-view-lib.ts";
 
 const message = (id, seq, extra = {}) => ({
@@ -100,4 +100,21 @@ test("成员显示名：displayName 优先（人/Agent 同一处），空或缺�
   assert.equal(memberDisplayNameOf({ displayName: "Life Agent" }, "Life Agent"), "Life Agent");
   assert.equal(memberDisplayNameOf({}, "Life Agent"), "Life Agent");
   assert.equal(memberDisplayNameOf({ displayName: "" }, "u-42"), "u-42");
+});
+
+// —— R2·0017：成员面板的纯逻辑（汇总文案 / 单人房判定）——
+test("成员面板汇总：「N 位成员 · M 个 Agent」按 principalType 数 Agent", () => {
+  assert.equal(membersSummaryOf([
+    { principalType: "user", principalId: "u1", role: "owner", joinedAt: "2026-12-14T00:00:00Z" },
+    { principalType: "agent", principalId: "a1", role: "member", joinedAt: "2026-12-14T00:00:00Z" },
+    { principalType: "agent", principalId: "a2", role: "member", joinedAt: "2026-12-14T00:00:00Z" },
+  ]), "3 位成员 · 2 个 Agent");
+  assert.equal(membersSummaryOf([]), "0 位成员 · 0 个 Agent");
+});
+
+test("成员面板单人房：0 或 1 个成员都算「只有你」；两个成员起显示列表", () => {
+  const owner = { principalType: "user", principalId: "u1", role: "owner", joinedAt: "2026-12-14T00:00:00Z" };
+  assert.equal(isSoloRoomOf([owner]), true);
+  assert.equal(isSoloRoomOf([]), true);
+  assert.equal(isSoloRoomOf([owner, { principalType: "agent", principalId: "a1", role: "member", joinedAt: "2026-12-14T00:00:00Z" }]), false);
 });

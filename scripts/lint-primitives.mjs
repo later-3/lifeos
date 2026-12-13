@@ -41,6 +41,8 @@ const ALLOW = new Map([
   ["views/workbench.tsx", "stories 头像环：avatar 套 ring + 名字的复合筛选器（aria-pressed），ToggleChip 的 border 模型装不下头像环"],
   ["views/workbench-calendar.tsx", "月历格是数据格（热力四档底色 + 当日高亮 + aria-pressed），不是任何控件样式档"],
   ["views/workbench-feed.tsx", "卡片动作行是四等分（flex-1）行内动作，Button/MicroButton 的尺寸与内距档装不下等分形态"],
+  // ── Task R2·0017 房间成员条（首次出现且无既有 primitive 能承接）───
+  ["views/room-view.tsx", "成员条是 header 右侧的内容自适应宽度滚动容器（一排头像 chip 复合锚点，需 ml-auto + shrink + overflow-x + min-w-0），ClickableRow 的 w-full 行模型与 MicroButton 的 shrink-0 固定尺寸档都装不下"],
 ]);
 
 /* 只查 <button：input/select 在本项目里统一用 `controlClass`（design/ui 导出的类），

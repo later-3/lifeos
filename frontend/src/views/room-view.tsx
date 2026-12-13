@@ -51,6 +51,7 @@ import { MessageSkeleton } from "../design/skeleton";
 import { AppIcon } from "../design/icons";
 import { LAYER_CLASS } from "../design/surface";
 import { MessageView } from "./Message";
+import { RoomMembersDrawer } from "./room-members-drawer";
 import { AgentAvatar, type AgentAvatarSpec } from "./agent-avatar";
 import { UserAvatar, type UserProfile } from "./user-avatar";
 import { Composer, type ComposerCommand, type ComposerHandle } from "./Composer";
@@ -111,6 +112,8 @@ export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose 
   const [earlierError, setEarlierError] = useState<string | undefined>();
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [retry, setRetry] = useState(0);
+  /** 成员面板开关（R2·0017 只读）：点成员条展开，Esc/点遮罩关（Modal 内建）。 */
+  const [membersOpen, setMembersOpen] = useState(false);
   const composerRef = useRef<ComposerHandle>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
@@ -329,7 +332,10 @@ export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose 
         <h2 className="truncate text-body font-semibold text-ink-900" data-testid="room-title">{room?.title ?? "房间"}</h2>
         <p className="truncate text-micro text-ink-500">房间 · {members.length} 位成员</p>
       </div>
-      <div className="ml-auto flex min-w-0 items-center gap-3 overflow-x-auto" data-testid="room-members">
+      {/* 成员条（0017）：真 button —— 键盘 Enter/Space 免费，可访问名由内部文本提供。 */}
+      <button type="button" data-testid="room-members" onClick={() => setMembersOpen(true)}
+        aria-label={`房间成员（${members.length} 位），点开查看`}
+        className="ml-auto flex min-w-0 cursor-pointer items-center gap-3 overflow-x-auto bg-transparent text-left">
         {members.map((member) => {
           const name = nameOfMember(member);
           return (
@@ -343,7 +349,7 @@ export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose 
             </span>
           );
         })}
-      </div>
+      </button>
     </header>
   );
 
@@ -447,6 +453,10 @@ export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose 
           />
         </div>
       </footer>
+      {membersOpen && room !== undefined && (
+        <RoomMembersDrawer members={members} nameOfMember={nameOfMember} avatarOf={avatarOf}
+          onClose={() => setMembersOpen(false)} />
+      )}
     </section>
   );
 }

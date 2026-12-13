@@ -95,6 +95,27 @@ test("验收 1：建房 → 列表有这条，成员含房主(owner) + 传入 Ag
   assert.equal(agent.role, "member");
 });
 
+test("0017 joinedAt：详情与列表的 members 都下发加入时间（memberRowOf 一处实现，口径一致）", async () => {
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "加入时间房", agentIds: [AGENT] }) });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const roomId = created.body.room.id;
+
+  const detail = await api(`/api/rooms/${roomId}`);
+  assert.equal(detail.status, 200);
+  for (const member of detail.body.room.members) {
+    assert.equal(typeof member.joinedAt, "string", `member ${member.principalId} 应下发 joinedAt`);
+    assert.ok(!Number.isNaN(new Date(member.joinedAt).getTime()), `joinedAt 应可解析：${member.joinedAt}`);
+  }
+
+  const list = await api("/api/rooms");
+  const row = list.body.items.find((room) => room.id === roomId);
+  assert.ok(row !== undefined, "列表应包含新建房");
+  for (const member of row.members) {
+    assert.equal(typeof member.joinedAt, "string", `列表 member ${member.principalId} 应下发 joinedAt（与详情同源）`);
+    assert.ok(!Number.isNaN(new Date(member.joinedAt).getTime()), `列表 joinedAt 应可解析：${member.joinedAt}`);
+  }
+});
+
 test("验收 2：连发 3 条无 @ → 3 行、seq 1/2/3、零会话产生（runTurn=0 的证据）", async () => {
   const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "无 @ 房", agentIds: [AGENT] }) });
   const roomId = created.body.room.id;
