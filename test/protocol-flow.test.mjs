@@ -10,6 +10,8 @@ import { installHome } from "../src/home.ts";
 import { checkHome } from "../src/home-check.ts";
 import { buildPromptParts } from "../src/assembly.ts";
 import { createSession, getSession, setSessionTask, deleteSession, ensureTurnShard } from "../src/agent-host.ts";
+import { activeScopeOf } from "../src/session-scope.ts";
+const currentTaskOf = (state) => activeScopeOf(state.session.sessionManager, "workspace").taskId;
 import { createTask, ensureDefaultTask, listTasks } from "../src/tasks.ts";
 import { createAgent } from "../src/agents.ts";
 import { createAgentTools } from "../src/agent-tools.ts";
@@ -43,7 +45,7 @@ test("协议全流程模拟：日常 → 开发 Task → 切回日常 → 跨天
   // 第 1 天：用户随便聊，会话指向默认 Task（0001）
   const sessionId = await createSession("lifeosagent", home, "workspace");
   let state = await getSession("lifeosagent", sessionId, home);
-  assert.equal(state?.taskId, "0001", "新会话指向默认 Task");
+  assert.equal(currentTaskOf(state), "0001", "新会话指向默认 Task（T0：读指针，不读内存腿）");
   const defaultTask = await ensureDefaultTask(ctx);
   const beforeAnyTurn = (await readdir(join(defaultTask.path, "daily"))).filter((name) => name !== "AGENTS.md");
   assert.deepEqual(beforeAnyTurn, [], "只是建会话、还没有交互：不建分片（没有交互的日子没有文件）");
@@ -63,7 +65,7 @@ test("协议全流程模拟：日常 → 开发 Task → 切回日常 → 跨天
 
   assert.equal((await setSessionTask("lifeosagent", sessionId, "0002")).ok, true);
   state = await getSession("lifeosagent", sessionId, home);
-  assert.equal(state?.taskId, "0002", "指针切到开发 Task");
+  assert.equal(currentTaskOf(state), "0002", "指针切到开发 Task");
   let parts = await buildPromptParts("lifeosagent", "workspace", "0002");
   assert.match(parts.harnessSection, /当前 Task · 0002-流程探针任务\/AGENTS\.md/, "当前 Task 的说明进 prompt");
   assert.match(parts.harnessSection, /当前 Task · 0002-流程探针任务\/task\.md/, "当前 Task 的状态进 prompt");
@@ -94,7 +96,7 @@ test("协议全流程模拟：日常 → 开发 Task → 切回日常 → 跨天
   // 中间没有会话的那几天（day1 与 day2 之间）不会凭空出现分片：分片只跟交互走
   assert.equal(shards.length, 2);
   state = await getSession("lifeosagent", sessionId, home);
-  assert.equal(state?.taskId, "0001", "会话指针不因跨天改变");
+  assert.equal(currentTaskOf(state), "0001", "会话指针不因跨天改变");
   await expectValid(home, "跨天之后");
 
   // 用户："整理一下资料" → 普通 Task（general，无 log.md，有共同结构）

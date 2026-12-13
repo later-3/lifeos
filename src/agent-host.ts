@@ -49,7 +49,7 @@ export { broadcast } from "./events.ts";
 export type { AgentEvent } from "./events.ts";
 export type { RunSnapshot } from "./session-runtime.ts";
 
-import { activeScopeOf, setSessionScope, type SessionScope } from "./session-scope.ts";
+import { activeScopeOf, activeTaskIdOf, setSessionScope, type SessionScope } from "./session-scope.ts";
 import { readInvite as readGuestInvite } from "./guest/invites.ts";
 import { DEFAULT_FEATURE_ID, readFeatureTitle } from "./feature.ts";
 
@@ -74,7 +74,15 @@ const ACTIVE_TASK_ENTRY = "lifeos_active_task";
 
 type HostedSession = Awaited<ReturnType<typeof createAgentSession>>["session"];
 type ModelRuntimeInstance = Awaited<ReturnType<typeof ModelRuntime.create>>;
-type SessionState = { session: HostedSession; modelRuntime: ModelRuntimeInstance; taskId?: string };
+/**
+ * 内存中的会话态。
+ *
+ * T0（2026-12-11）：曾有的 `taskId` 内存腿已删除——它与持久指针 `lifeos_active_scope`
+ * 是「同一个事实两个写者」：跨 Agent 派活只写指针，内存腿只在 createSession/恢复/setSessionTask
+ * 三条路径写，两边分叉且分叉无报错（reviewer 实测：指针 0003、守卫 0001）。
+ * 现在「会话当前 Task」只有一个事实源（指针），读点统一走 `activeTaskIdOf()`。
+ */
+type SessionState = { session: HostedSession; modelRuntime: ModelRuntimeInstance };
 type AgentState = {
   sessions: Map<string, SessionState>;
   /** 已创建但尚未落盘的会话（Pi 对无消息会话延迟写文件）——列表必须包含它们，否则“新建会话”隐身。 */
@@ -303,6 +311,7 @@ async function createHostedSession(
   // 身份同理（Task 0014 · D8′）：每轮从最新的 `lifeos_turn_origin` 重算，不把上一轮的身份漏到这一轮。
   const getParts = async (): Promise<Awaited<ReturnType<typeof buildPromptParts>>> => {
     const scope = activeScopeOf(sessionManager, projectId);
+    // T0：装配读点唯一来源 = 会话指针（`activeScopeOf`）。内存腿已删——指针是唯一事实源。
     const currentTaskId = scope.taskId !== "" ? scope.taskId : activeTaskOf(sessionManager) ?? taskId;
     const base = await buildPromptParts(agentId, projectId, currentTaskId, scope.featureId);
     const origin = currentOriginOf(sessionManager);
@@ -320,10 +329,10 @@ async function createHostedSession(
   const resourceLoader = await createHostedResourceLoader({
     cwd, configDir, settingsManager, parts, getParts, agentId,
     // 当前 Task 必须**实时读**：会话可以中途切 Task；创建时取一次会永久滞后（与 customTools 同一口径）。
+    // T0：读点唯一来源 = 会话指针（与 getFeatureId 同一手法）。跨 Agent 派活只写指针也能立刻生效。
     writeGuard: {
       agentId, projectId,
-      getTaskId: () => stateOf(agentId).sessions.get(sessionManager.getSessionId())?.taskId
-        ?? activeTaskOf(sessionManager),
+      getTaskId: () => activeTaskIdOf(sessionManager, projectId) ?? activeTaskOf(sessionManager),
       // 同号 Task 消歧（Task 0066）：守卫要按**会话自己的 feature** 解析“本 Task”，否则取错文档根。
       getFeatureId: () => activeScopeOf(sessionManager, projectId).featureId,
     },
@@ -363,9 +372,9 @@ async function createHostedSession(
       sessionId: sessionManager.getSessionId(),
       // 当前 Task 必须**实时读**：会话可以中途切 Task（/task、lifeos_task_enter），
       // 在创建时取一次会永久滞后。用 getter 每次调用现读（Task 0015 · T1 的 lane 维度）。
+      // T0：读点唯一来源 = 会话指针（`activeTaskIdOf`），内存腿已删。
       get taskId(): string | undefined {
-        return stateOf(agentId).sessions.get(sessionManager.getSessionId())?.taskId
-          ?? activeTaskOf(sessionManager);
+        return activeTaskIdOf(sessionManager, projectId) ?? activeTaskOf(sessionManager);
       },
       // 本会话的条目写入器（Task 0034 · P1 · P0-1）：ask/send 要用它落 `lifeos_peer_call`，
       // 否则刷新/切回后运行中的那条 ask 读不到句柄。
@@ -506,7 +515,8 @@ export async function createSession(
     projectId, featureId: DEFAULT_FEATURE_ID, taskId: task.id,
   }, agentId);
   if (modelLabel !== undefined) console.log(`[assembly] 新建会话 ${sessionId} · 模型 ${modelLabel} · Task ${task.id}`);
-  stateOf(agentId).sessions.set(sessionId, { session, modelRuntime, taskId: task.id });
+  // T0：内存腿已删。createSession 之前已写指针（上面 setSessionScope），读点从指针现读。
+  stateOf(agentId).sessions.set(sessionId, { session, modelRuntime });
   stateOf(agentId).pending.set(sessionId, { projectId, at: new Date().toISOString(), taskId: task.id });
   return sessionId;
 }
@@ -852,7 +862,9 @@ export async function getSession(agentId: string, sessionId: string, cwd?: strin
   const { session, modelRuntime } = await createHostedSession(
     agentId, manager, "restored", taskId, allowedToolsOf(manager),
   );
-  const restored: SessionState = { session, modelRuntime, ...(taskId !== undefined ? { taskId } : {}) };
+  // T0：内存腿已删。恢复时 taskId 只作为装配初值传给 createHostedSession；
+  // 每个读点都从会话指针现读，这里不再在 SessionState 里存一份副本。
+  const restored: SessionState = { session, modelRuntime };
   state.sessions.set(sessionId, restored);
   state.pending.delete(sessionId);
   return restored;
@@ -1467,12 +1479,14 @@ export function sessionMeta(agentId: string, state: SessionState): {
 } {
   const model = state.session.model;
   const context = state.session.getContextUsage();
+  // T0：读点唯一来源 = 会话指针（与会话列表 `session-rows.ts` 同源同值）。内存腿已删。
+  const activeTaskId = activeTaskIdOf(state.session.sessionManager, projectOfSessionDir(state.session.sessionManager.getSessionDir()));
   return {
     model: model === undefined ? null : { provider: model.provider, id: model.id },
     thinkingLevel: state.session.thinkingLevel,
     running: isRunning(agentId, state.session.sessionManager.getSessionId()),
     modelOverridden: hasModelOverride(state.session),
-    activeTaskId: state.taskId ?? null,
+    activeTaskId: activeTaskId ?? null,
     usage: sessionUsage(state),
     context: context === undefined ? null : { percent: context.percent, window: context.contextWindow },
   };
@@ -1929,7 +1943,7 @@ export async function setSessionTask(agentId: string, sessionId: string, taskId:
   await setSessionScope(state.session.sessionManager, {
     projectId, featureId: target.featureId, taskId,
   }, agentId);
-  state.taskId = taskId;
+  // T0：不再写 state.taskId——指针（上一行）是唯一事实源，四个读点都从它现读。
   /*
    * 切 Task → 推一行补丁（同理不 broadcast 让所有人重取整个列表）。
    * **必须带 `featureTitle`**（Task 0009）：补丁里的 `task` 是整块替换，漏一个字段 =

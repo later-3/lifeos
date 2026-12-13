@@ -86,3 +86,19 @@ export function activeScopeOf(manager: ReturnType<typeof SessionManager.open>, p
   }
   return { projectId, featureId: DEFAULT_FEATURE_ID, taskId: "", source: "fallback" };
 }
+
+/**
+ * 会话当前 Task 的**唯一读法**（T0 · 2026-12-11）：`activeScopeOf` 的空串归一。
+ *
+ * 为什么要有这一层：会话「当前 Task」曾经有两条腿——持久指针 `lifeos_active_scope` 与进程内
+ * `state.taskId`。跨 Agent 派活只写指针（`agent-tools.ts` 的 `setSessionScope`），内存腿不写，
+ * 于是守卫/装配/界面各拿一个值，**分叉时没有任何报错**（reviewer 2026-12-11 实测：指针 0003、守卫 0001）。
+ * 现在四个读点（装配、写守卫、工具上下文、界面 meta）全部调这里，内存腿已删。
+ *
+ * 不要在这里加缓存或第二种来源：`activeScopeOf` 读的是会话自己的 branch（内存对象，不读 IO），
+ * 实测 1000 条 entry ≈1µs、20000 条 ≈21µs（含 getBranch 重建 ≈455µs）——比一次写盘小三个数量级。
+ */
+export function activeTaskIdOf(manager: ReturnType<typeof SessionManager.open>, projectId: string): string | undefined {
+  const { taskId } = activeScopeOf(manager, projectId);
+  return taskId === "" ? undefined : taskId;
+}
