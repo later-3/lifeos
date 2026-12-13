@@ -3722,6 +3722,98 @@ check("门禁自检：所有检查项都在（防静默删除）", missing.lengt
   await page.unroute(/\/api\/agents\/[^/]+\/projects\/[^/]+\/sessions$/);
 }
 
+// ─── Task 0012 · D12b：每条消息按自己的作者渲染（route mock，零持久副作用）───
+{
+  const SID = "fixture-0012-7000-8000-000000000012";
+  const agentId = new URL(page.url()).searchParams.get("agent") ?? "lifeosagent";
+  // 主人自己的名字从真实档案取——断言的是“普通会话仍显示我”，不能用夹具自说自话。
+  const profile = await page.evaluate(async () => {
+    const res = await fetch("/api/profile");
+    return res.ok ? res.json() : undefined;
+  });
+  const ownerName = typeof profile?.name === "string" && profile.name !== "" ? profile.name : "xu";
+  const ownerId = typeof profile?.id === "string" && profile.id !== "" ? profile.id : "xu-later";
+  const row = {
+    sessionId: SID,
+    title: { raw: "与访客的对话", display: "与访客的对话" },
+    project: { id: "workspace", name: "workspace" },
+    task: null, peer: null,
+    counts: { user: 3, assistant: 2, toolResult: 0, system: 0, total: 5 },
+    time: { createdAt: "2026-12-13T08:00:00.000Z", firstMessageAt: "2026-12-13T08:00:00.000Z",
+      lastMessageAt: "2026-12-13T08:05:00.000Z", lastActivityAt: "2026-12-13T08:05:00.000Z", fileModifiedAt: "2026-12-13T08:05:00.000Z" },
+    activity: { state: "idle" },
+    isDefault: false,
+  };
+  /*
+   * 三种 user 身份各一条（顺序即界面上的时间顺序）：
+   * 1. D12a 新契约：author=guest（同时带老 speaker，验证 author 优先）；
+   * 2. 主人自己：author=user（普通会话的回归重点）；
+   * 3. 老数据：只有 speaker=guest，没有 author（D12a 落地前的真实会话）。
+   */
+  const detail = {
+    sessionId: SID,
+    messages: [
+      { role: "user", text: "访客说 hi", blocks: [{ type: "text", text: "访客说 hi" }], id: "fx-d12b-guest", at: Date.parse("2026-12-13T08:01:00.000Z"),
+        author: { kind: "guest", id: "gu-d12b", name: "laterzxhp@gmail.com" },
+        speaker: { kind: "guest", userId: "gu-d12b", username: "laterzxhp@gmail.com" } },
+      { role: "assistant", text: "你好，有什么可以帮你？", blocks: [{ type: "text", text: "你好，有什么可以帮你？" }], id: "fx-d12b-a1", stopReason: "stop" },
+      { role: "user", text: "主人自己说一句", blocks: [{ type: "text", text: "主人自己说一句" }], id: "fx-d12b-owner", at: Date.parse("2026-12-13T08:02:00.000Z"),
+        author: { kind: "user", id: ownerId, name: ownerName } },
+      { role: "assistant", text: "收到", blocks: [{ type: "text", text: "收到" }], id: "fx-d12b-a2", stopReason: "stop" },
+      { role: "user", text: "老数据访客说一句", blocks: [{ type: "text", text: "老数据访客说一句" }], id: "fx-d12b-legacy", at: Date.parse("2026-12-13T08:03:00.000Z"),
+        speaker: { kind: "guest", userId: "gu-old", username: "老数据访客" } },
+    ],
+    meta: { thinkingLevel: "off", running: false, context: null },
+  };
+  await page.route(/\/api\/agents\/[^/]+\/groups$/, async (route) => {
+    const res = await route.fetch();
+    const body = await res.json().catch(() => ({ items: [] }));
+    const groups = Array.isArray(body.items) ? body.items : [];
+    for (const group of groups) {
+      const items = group.sessions ?? [];
+      if (!items.some((item) => item.sessionId === SID)) items.push(row);
+      group.sessions = items;
+    }
+    await route.fulfill({ response: res, body: JSON.stringify({ ...body, items: groups }) });
+  });
+  await page.route(/\/api\/agents\/[^/]+\/projects\/[^/]+\/sessions$/, async (route) => {
+    try {
+      const res = await route.fetch();
+      const body = await res.json();
+      const items = body.items ?? [];
+      if (!items.some((item) => item.sessionId === SID)) items.push(row);
+      await route.fulfill({ response: res, body: JSON.stringify({ ...body, items }) });
+    } catch { /* 已被处理 */ }
+  });
+  await page.route(/\/api\/agents\/[^/]+\/sessions\/[^/]+$/, (route) => {
+    const sid = new URL(route.request().url()).pathname.split("/").pop();
+    if (sid === SID) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(detail) });
+    return route.fallback();
+  });
+
+  await page.goto(`${APP_URL}/?agent=${agentId}&project=workspace&session=${SID}`, { waitUntil: "networkidle" });
+  await page.waitForSelector('[data-message-id="fx-d12b-guest"] [data-testid="message-header"]', { timeout: 15000 }).catch(() => undefined);
+  await page.waitForTimeout(200);
+
+  const headerOf = async (messageId) => (await page.locator(`[data-message-id="${messageId}"] [data-testid="message-header"]`).innerText().catch(() => "")).replace(/\s+/g, " ").trim();
+  const guestHead = await headerOf("fx-d12b-guest");
+  const ownerHead = await headerOf("fx-d12b-owner");
+  const legacyHead = await headerOf("fx-d12b-legacy");
+  check("D12b：访客消息显示访客用户名（不是主人）",
+    guestHead.includes("laterzxhp@gmail.com") && !guestHead.includes(ownerName), `header=${guestHead}`);
+  check("D12b：访客头像走首字母（无档案头像）",
+    (await page.locator('[data-message-id="fx-d12b-guest"] [aria-label="laterzxhp@gmail.com"]').count()) === 1,
+    `count=${await page.locator('[data-message-id="fx-d12b-guest"] [aria-label="laterzxhp@gmail.com"]').count()}`);
+  check("D12b：主人自己的消息仍显示自己的名字（普通会话不回归）",
+    ownerHead.includes(ownerName), `header=${ownerHead}`);
+  check("D12b：老数据（只有 speaker=guest）也显示访客名",
+    legacyHead.includes("老数据访客") && !legacyHead.includes(ownerName), `header=${legacyHead}`);
+
+  await page.unroute(/\/api\/agents\/[^/]+\/sessions\/[^/]+$/);
+  await page.unroute(/\/api\/agents\/[^/]+\/projects\/[^/]+\/sessions$/);
+  await page.unroute(/\/api\/agents\/[^/]+\/groups$/);
+}
+
 // ─── Task 0030：轮次序号（route mock，不建真会话、零持久副作用）───
 {
   const TURN_SID = "fixture-0030-7000-8000-000000000030";

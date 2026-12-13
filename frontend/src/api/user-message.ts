@@ -27,7 +27,7 @@ export type UserMessageLite<B = { type: "text"; text: string }> = {
   text: string;
   blocks: B[];
   streaming?: boolean;
-  speaker?: { kind: "user" } | { kind: "agent"; agentId: string; name?: string; via?: string };
+  speaker?: MessageSpeaker;
   at?: number;
 };
 
@@ -35,7 +35,7 @@ export type UserMessageLite<B = { type: "text"; text: string }> = {
 export type UserMessageEventLite = {
   sessionId?: string;
   text: string;
-  speaker?: { kind: "user" } | { kind: "agent"; agentId: string; name?: string; via?: string };
+  speaker?: MessageSpeaker;
 };
 
 /** 发送方记录："我在这个会话乐观插入过一条 user 消息"。 */
@@ -73,4 +73,46 @@ export function applyUserMessageEvent<B>(
     }],
     consumedSelfSent: false,
   };
+}
+
+/**
+ * 消息作者（Task 0012 · D12b）：每条 user 消息自己的身份。
+ *
+ * 与 `user_message` 事件同属「一条 user 消息是谁说的」；与 `MessageSpeaker` 放在同一模块，
+ * 不新增首屏模块（首屏预算按字节判定）。
+ *
+ * 与后端 D12a 契约同形。
+ */
+export type MessageAuthor = { kind: "user" | "guest" | "agent"; id: string; name: string };
+
+/**
+ * 旧的"这一轮谁发起"字段（Task 0014 · D8′）。
+ *
+ * 只保留前端真正消费的三支：`user`（主人本人）、`guest`（访客）、`agent`（另一个 Agent 发起）。
+ */
+export type MessageSpeaker =
+  | { kind: "user" }
+  | { kind: "guest"; userId: string; username?: string }
+  | { kind: "agent"; agentId: string; name?: string; via?: string };
+
+/** 当前查看者（主人或当前助手）：只取回落需要的两个字段。 */
+export type ViewerIdentity = { id: string; name: string };
+
+/**
+ * 这条消息的显示身份。没有可用身份时返回 `undefined`（调用方不画头像/名字，与老行为一致）。
+ *
+ * 空 `id` / 空 `name` 的 `author` 视为不可用，继续往下回落——宁可用老字段，
+ * 也不要在消息头上画一个没有名字的空头像。
+ */
+export function authorOfMessage(
+  author: MessageAuthor | undefined,
+  speaker: MessageSpeaker | undefined,
+  viewer: ViewerIdentity | undefined,
+  /** 只有 user 消息消费 speaker；assistant 的说话人就是当前助手。 */
+  isUser: boolean,
+): MessageAuthor | undefined {
+  if (author?.id && author.name) return author;
+  if (speaker?.kind === "agent") return { kind: "agent", id: speaker.agentId, name: speaker.name ?? speaker.agentId };
+  if (speaker?.kind === "guest") return { kind: "guest", id: speaker.userId, name: speaker.username ?? speaker.userId };
+  return viewer === undefined ? undefined : { kind: isUser ? "user" : "agent", id: viewer.id, name: viewer.name };
 }
