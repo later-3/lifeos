@@ -468,7 +468,18 @@ export function tryClaimNextTurn(roomId: string): RoomTurn | undefined {
     if (next === undefined) return undefined;
     const turn = turnRowOf(next);
     const at = nowIso();
-    db.prepare("UPDATE room_turns SET state = 'running', updated_at = ? WHERE id = ? AND state = 'queued'").run(at, turn.id);
+    // B7 · Fix 4：检查 UPDATE 结果 —— 0 行说明那条已不是 queued（防御纵深；
+    // BEGIN IMMEDIATE 下 SELECT 与 UPDATE 同事务，当前不可达，但“假定一定命中”是下一个
+    // 静默错的温床：返回假 running 会让执行器去跑一条不属于它的回合。
+    const update = db
+      .prepare("UPDATE room_turns SET state = 'running', updated_at = ? WHERE id = ? AND state = 'queued'")
+      .run(at, turn.id);
+    if (Number(update.changes) === 0) {
+      void log.debug("rooms", "tryClaim", "抢占 UPDATE 未命中（行状态已变），返回 undefined", {
+        details: { roomId, turnId: turn.id },
+      });
+      return undefined;
+    }
     return { ...turn, state: "running" as const, updatedAt: at };
   });
 }
