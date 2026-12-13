@@ -138,6 +138,21 @@ function readMembers(roomId: string): RoomMember[] {
 }
 
 /**
+ * user 行 → 显示名的**判定核心**（username 空 / 行缺失 → undefined；owner → profile 名优先，
+ * 名空回落 username）。userDisplayNameOf（单查）与 memberDisplayNamesOf（批查）共用 ——
+ * api 2.7：同一件事只有一处实现。
+ */
+function userDisplayNameOfRow(
+  row: { kind?: unknown; username?: unknown } | undefined,
+  ownerProfileName: string | undefined,
+): string | undefined {
+  const username = typeof row?.username === "string" && row.username !== "" ? row.username : undefined;
+  if (row === undefined || username === undefined) return undefined;
+  if (row.kind === "owner") return ownerProfileName ?? username;
+  return username;
+}
+
+/**
  * user 成员的显示名（R1·B5）：owner → profile 的 name（界面显示的就是它，@ 也必须认它 ——
  * F2 实测 `@Xu Later` 落 unknown，因为这里原来只认 username，而 owner 的 username 固定 "owner"）；
  * 其余（外部/访客）→ username。profile 读不到或名字为空 → 回落 username（不空手）；
@@ -149,32 +164,60 @@ async function userDisplayNameOf(userId: string): Promise<string | undefined> {
   const row = openGuestDb().prepare("SELECT kind, username FROM users WHERE id = ?").get(userId) as
     | { kind?: unknown; username?: unknown }
     | undefined;
-  const username = typeof row?.username === "string" && row.username !== "" ? row.username : undefined;
-  if (row === undefined || username === undefined) return undefined;
-  if (row.kind === "owner") {
+  let ownerProfileName: string | undefined;
+  if (row?.kind === "owner") {
     const profile = await readProfile(resolveHome()).catch(() => undefined);
     const name = profile?.name?.trim();
-    if (name !== undefined && name !== "") return name;
+    ownerProfileName = name !== undefined && name !== "" ? name : undefined;
   }
-  return username;
+  return userDisplayNameOfRow(row, ownerProfileName);
 }
 
 /**
- * 房间成员显示名（B2 建立为唯一实现；B5 起 user 分支认 profile 名）：
- * agent 名来自 `agent.json.name`，user 名来自 `userDisplayNameOf`。
+ * 成员显示名的**批查核心**（#110a）：判定与 userDisplayNameOfRow 同一处，但 agent 清单一次、
+ * user 行一条 IN 查询、profile 至多读一次 —— 供跨房列表聚合用（SQL 条数不随房数/成员数增长）。
+ * GET /api/rooms 列表聚合与 memberDisplayNames 共用这一个实现。
+ */
+async function memberDisplayNamesOf(members: RoomMember[]): Promise<Map<string, string>> {
+  const agents = await listAgents();
+  const map = new Map<string, string>();
+  const userIds = [...new Set(members.filter((member) => member.principalType === "user").map((member) => member.principalId))];
+  const userRows = new Map<string, { kind?: unknown; username?: unknown }>();
+  if (userIds.length > 0) {
+    for (const row of openGuestDb()
+      .prepare(`SELECT id, kind, username FROM users WHERE id IN (${userIds.map(() => "?").join(", ")})`)
+      .all(...userIds) as Array<Record<string, unknown>>) {
+      userRows.set(String(row.id), { kind: row.kind, username: row.username });
+    }
+  }
+  let ownerProfileName: string | undefined;
+  let profileRead = false;
+  for (const member of members) {
+    let resolved: string | undefined;
+    if (member.principalType === "agent") {
+      resolved = agents.find((agent) => agent.id === member.principalId)?.name ?? member.principalId;
+    } else {
+      const row = userRows.get(member.principalId);
+      if (row?.kind === "owner" && !profileRead) {
+        profileRead = true;
+        const profile = await readProfile(resolveHome()).catch(() => undefined);
+        const name = profile?.name?.trim();
+        ownerProfileName = name !== undefined && name !== "" ? name : undefined;
+      }
+      resolved = userDisplayNameOfRow(row, ownerProfileName);
+    }
+    map.set(`${member.principalType}:${member.principalId}`, resolved ?? member.principalId);
+  }
+  return map;
+}
+
+/**
+ * 房间成员显示名（B2 建立为唯一实现；B5 起 user 分支认 profile 名；#110a 起判定核心为 userDisplayNameOfRow、
+ * 批量路径为 memberDisplayNamesOf）：agent 名来自 `agent.json.name`，user 名来自 user 行判定。
  * @ 解析（appendRoomMessage）、增量注入署名（scheduler）、GET /api/rooms/:id 下发共用这一个实现。
  */
 export async function memberDisplayNames(roomId: string): Promise<Map<string, string>> {
-  const agents = await listAgents();
-  const map = new Map<string, string>();
-  for (const member of readMembers(roomId)) {
-    const name =
-      member.principalType === "agent"
-        ? agents.find((agent) => agent.id === member.principalId)?.name ?? member.principalId
-        : (await userDisplayNameOf(member.principalId)) ?? member.principalId;
-    map.set(`${member.principalType}:${member.principalId}`, name);
-  }
-  return map;
+  return memberDisplayNamesOf(readMembers(roomId));
 }
 
 export function readRoom(roomId: string): RoomRecord | undefined {
@@ -194,11 +237,119 @@ export function readRoom(roomId: string): RoomRecord | undefined {
   };
 }
 
-export function listRooms(): RoomRecord[] {
-  const rows = openGuestDb()
-    .prepare("SELECT id FROM rooms WHERE archived_at IS NULL ORDER BY created_at, id")
-    .all() as Array<Record<string, unknown>>;
-  return rows.map((row) => readRoom(String(row.id))).filter((room) => room !== undefined);
+/**
+ * GET /api/rooms 列表项（#110a）：RoomRecord 的老字段 + 成员显示名 + 聚合末条/未读。
+ * 契约冻结（architect 2026-12-13，前端任务按此消费）：lastMessage 5 字段、空房不带；
+ * unread = maxSeq − user 游标（clamp ≥ 0）；unreadKnown 恒 true（真数，不再是 2N 补充读）。
+ */
+export type RoomListItem = {
+  id: string;
+  title: string;
+  ownerUserId: string;
+  speakMode: string;
+  createdAt: string;
+  members: Array<RoomMember & { displayName: string }>;
+  lastMessage?: Pick<RoomMessage, "seq" | "authorType" | "authorId" | "text" | "createdAt">;
+  unread: number;
+  unreadKnown: true;
+};
+
+/**
+ * 房间列表聚合（#110a）：一次请求给出每房的末条 + 未读 + 成员显示名，消灭前端 2N 补充读。
+ * SQL 条数**不随房间数增长**：rooms 1 + members 1 + 末条（join 子查询取每房 MAX(seq) 行）1 +
+ * 房主游标 1 + users（IN 批查）1 = 5 条固定语句（0 房时直接返回）。
+ * 可见性仍走 canSeeRoom（R1 = 房主本人；R2 改成员可见性只动那一处）；
+ * 末条/游标与 GET /:id/messages、/state 同表同源（同一事实一套规则）。
+ */
+export async function listRoomItems(ownerUserId: string): Promise<RoomListItem[]> {
+  const db = openGuestDb();
+  const rooms = (
+    db.prepare("SELECT * FROM rooms WHERE archived_at IS NULL ORDER BY created_at, id").all() as Array<
+      Record<string, unknown>
+    >
+  ).map((row) => {
+    const archivedAt = text(row, "archived_at");
+    return {
+      id: String(row.id),
+      title: String(row.title),
+      ownerUserId: String(row.owner_user_id),
+      speakMode: text(row, "speak_mode") ?? "open",
+      createdAt: String(row.created_at),
+      ...(archivedAt !== undefined ? { archivedAt } : {}),
+    };
+  });
+  if (rooms.length === 0) return [];
+  const ids = rooms.map((room) => room.id);
+  const placeholders = ids.map(() => "?").join(", ");
+
+  // 成员批查：每房内序与 readMembers 一致（ORDER BY joined_at, principal_id；分组保序）。
+  const membersByRoom = new Map<string, RoomMember[]>();
+  for (const row of db
+    .prepare(`SELECT * FROM room_members WHERE room_id IN (${placeholders}) ORDER BY joined_at, principal_id`)
+    .all(...ids) as Array<Record<string, unknown>>) {
+    const roomId = String(row.room_id);
+    const list = membersByRoom.get(roomId) ?? [];
+    list.push(memberRowOf(row));
+    membersByRoom.set(roomId, list);
+  }
+
+  // 末条批查：每房 MAX(seq) 那行（UNIQUE(room_id, seq) 保证不重）；解析复用 messageRowOf（一处实现）。
+  const lastByRoom = new Map<string, RoomMessage>();
+  for (const row of db
+    .prepare(
+      `SELECT m.* FROM room_messages m
+       JOIN (SELECT room_id, MAX(seq) AS max_seq FROM room_messages WHERE room_id IN (${placeholders}) GROUP BY room_id) t
+         ON m.room_id = t.room_id AND m.seq = t.max_seq`,
+    )
+    .all(...ids) as Array<Record<string, unknown>>) {
+    const message = messageRowOf(row);
+    lastByRoom.set(message.roomId, message);
+  }
+
+  // 房主游标批查：unread = maxSeq − read_seq（缺失按 0），clamp ≥ 0（与前端 unreadOf 同口径）。
+  const readSeqByRoom = new Map<string, number>();
+  for (const row of db
+    .prepare(
+      `SELECT room_id, read_seq FROM room_cursors WHERE consumer_type = 'user' AND consumer_id = ? AND room_id IN (${placeholders})`,
+    )
+    .all(ownerUserId, ...ids) as Array<Record<string, unknown>>) {
+    readSeqByRoom.set(String(row.room_id), num(row, "read_seq") ?? 0);
+  }
+
+  // 显示名批查：memberDisplayNames 同一判定（userDisplayNameOfRow），跨房一批。
+  const names = await memberDisplayNamesOf(rooms.flatMap((room) => membersByRoom.get(room.id) ?? []));
+
+  return rooms
+    .map((room) => {
+      const members = (membersByRoom.get(room.id) ?? []).map((member) => ({
+        ...member,
+        displayName: names.get(`${member.principalType}:${member.principalId}`) ?? member.principalId,
+      }));
+      const last = lastByRoom.get(room.id);
+      return {
+        id: room.id,
+        title: room.title,
+        ownerUserId: room.ownerUserId,
+        speakMode: room.speakMode,
+        createdAt: room.createdAt,
+        ...(room.archivedAt !== undefined ? { archivedAt: room.archivedAt } : {}),
+        members,
+        ...(last !== undefined
+          ? {
+              lastMessage: {
+                seq: last.seq,
+                authorType: last.authorType,
+                authorId: last.authorId,
+                text: last.text,
+                createdAt: last.createdAt,
+              },
+            }
+          : {}),
+        unread: Math.max(0, (last?.seq ?? 0) - (readSeqByRoom.get(room.id) ?? 0)),
+        unreadKnown: true as const,
+      };
+    })
+    .filter((item) => canSeeRoom(item, ownerUserId));
 }
 
 /**
