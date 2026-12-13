@@ -77,6 +77,20 @@ export type TurnOrigin =
      * 缺省 = 老回执 / 执行者没有指针：显示侧不猜，直接不显示。
      */
     initiatorTaskId?: string;
+    /**
+     * 发起方对**本轮派活**的回执要求（工具-120 · Task 0031）：`lifeos_send` / `lifeos_delegate`
+     * 的必填参数 `receipt: "required" | "none"` 原值随 origin 走，`speakerSection` 据此注入
+     * 「要求回执 / 不要求回执（OR 判定）」——把「要不要回执」从文本约定升级成系统必然转达。
+     *
+     * **与上面 `receipt` 的区别（命名纪律，别撞）**：`receipt: true` 说的是**这一轮本身**
+     * 是一条到达的回执（`isDeliveryTurnOf` 用它判定，delegate 核销依赖）；`expectsReceipt`
+     * 说的是发起方**对这轮派活**的期望——两个维度，互不替代。`receipt === true` 的轮
+     * （回执到达）不渲染 expectsReceipt（回执轮再谈「要不要回执」是循环语义）。
+     *
+     * 缺省 = 老数据 / 非派活入口（HTTP、汇合通知）：`speakerSection` 按 `"none"` 渲染，
+     * 但**仍写「不要求回执」**——不写的话接收方分不清「没要求」和「没说」（OR 判定的另一半）。
+     */
+    expectsReceipt?: "required" | "none";
   }
   /**
   /*
@@ -107,6 +121,7 @@ export type StoredOrigin = {
   initiatorTaskId?: unknown;
   callId?: unknown;
   receipt?: unknown;
+  expectsReceipt?: unknown;
   origins?: unknown;
   roomId?: unknown;
   triggerSeq?: unknown;
@@ -166,6 +181,10 @@ export function parseOrigin(data: StoredOrigin | undefined): TurnOrigin | undefi
     ...(typeof data.callId === "string" && data.callId.trim() !== "" ? { callId: data.callId.trim() } : {}),
     // 只有显式 true 才带（老数据没有这个字段 → 对象上不出现 → 读侧不猜，Task 0057）
     ...(data.receipt === true ? { receipt: true as const } : {}),
+    // 工具-120：只有合法枚举才带；坏值（"yes" 等）丢字段，不猜成 required 也不猜成 none
+    ...(data.expectsReceipt === "required" || data.expectsReceipt === "none"
+      ? { expectsReceipt: data.expectsReceipt as "required" | "none" }
+      : {}),
   };
 }
 
@@ -380,6 +399,22 @@ export function speakerSection(origin: TurnOrigin, options: { role?: SpeakerRole
       // 回执的任务归属（Task 0052）：执行者 back 时把自己当时的 active_scope taskId 随消息带来。
       // 缺省（老回执/无指针）就不显示——不猜。
       + (origin.kind === "agent" && origin.initiatorTaskId !== undefined ? ` · 回执自 task ${origin.initiatorTaskId}` : "")
+      // 派活的回执要求（工具-120 · Task 0031）：**两种情况都写**——只写「要求」那一半，
+      // 接收方分不清「没要求」和「没说」。回执轮（receipt:true）不写：回执到达轮再谈
+      // 「要不要回执」是循环语义（它不是派活）。老 origin 无字段按 "none" 渲染。
+      + (origin.kind === "agent" && origin.receipt !== true ? receiptSentenceOf(origin.expectsReceipt) : "")
       + "。";
   return `<lifeos_current_speaker>${body}</lifeos_current_speaker>`;
+}
+
+/**
+ * 派活的回执要求句（工具-120 · Task 0031）。语义是 **OR 判定**：
+ * - `"required"` → 完成后必须 back；
+ * - `"none"`（或老数据缺省）→ 不要求，但**正文另行要求回执时仍以正文为准**；
+ * - 两处都没提 → 不回不算违规。
+ */
+function receiptSentenceOf(expectsReceipt: "required" | "none" | undefined): string {
+  return expectsReceipt === "required"
+    ? "。本条派活：要求回执（receipt=\"required\"）→ 完成后必须 lifeos_send({session:{kind:\"back\"}})"
+    : "。本条派活：不要求回执（receipt=\"none\"）→ 若消息正文另行要求回执，仍以正文为准（OR 判定）";
 }

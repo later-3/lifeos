@@ -114,6 +114,7 @@ const sendArgs = (targetSessionId) => ({
   projectId: "workspace",
   featureId: "f-default",
   task: { kind: "one", taskId: "0001" },
+  receipt: "required",
 });
 
 // ─────────────────────────────────────────────────────────────

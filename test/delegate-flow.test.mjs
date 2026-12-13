@@ -98,7 +98,7 @@ test("D-1 两个 child：一回执不唤醒，全回执恰一次汇合（含两�
       children: [
         { agent: "coder", message: "任务一：查接口" },
         { agent: "reviewer", message: "任务二：检视文档" },
-      ],
+      ], receipt: "required",
     });
     const d = result.details;
     assert.ok(typeof d.callId === "string" && d.callId.startsWith("dc-"), "返回 callId");
@@ -177,7 +177,7 @@ test("D-2 一 child 校验失败（feature 不存在）→ failed 如实；另�
       children: [
         { agent: "coder", message: "任务一", featureId: "f-nope", taskId: "0001" },
         { agent: "reviewer", message: "任务二" },
-      ],
+      ], receipt: "required",
     });
     const coderEntry = result.details.children.find((c) => c.agent === "coder");
     const reviewerEntry = result.details.children.find((c) => c.agent === "reviewer");
@@ -218,7 +218,7 @@ test("D-3 循环依赖（1 层）：reviewer 名下有派给 arch 的 open call 
     const archSid = await createSession("arch", process.cwd(), "workspace");
     const delegate = createAgentTools({ agentId: "arch", projectId: "workspace", sessionId: archSid })
       .find((t) => t.name === "lifeos_delegate");
-    const result = await delegate.execute("d3-call", { children: [{ agent: "reviewer", message: "再派回去" }] });
+    const result = await delegate.execute("d3-call", { children: [{ agent: "reviewer", message: "再派回去" }], receipt: "required" });
     const entry = result.details.children[0];
     assert.equal(entry.status, "failed", "环被拒");
     assert.match(entry.reason, /循环依赖/, "拒绝理由可读（报错给人，D4）");
@@ -240,7 +240,7 @@ test("D-4 重复回执幂等：不覆盖首次摘要、不二次汇合", async (
     const archState = await getSession("arch", archSid);
     const delegate = createAgentTools({ agentId: "arch", projectId: "workspace", sessionId: archSid })
       .find((t) => t.name === "lifeos_delegate");
-    const result = await delegate.execute("d4-call", { children: [{ agent: "coder", message: "单任务" }] });
+    const result = await delegate.execute("d4-call", { children: [{ agent: "coder", message: "单任务" }], receipt: "required" });
     const coderSid = result.details.children[0].sessionId;
     const coderState = await getSession("coder", coderSid);
     await waitForIt(async () => prompts.some((p) => p.session === coderState.session), "child 派活回合开跑");

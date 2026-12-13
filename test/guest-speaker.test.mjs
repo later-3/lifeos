@@ -30,10 +30,13 @@ test("W6：editor / runner 如实描述能力（不写「只读」）", () => {
   assert.doesNotMatch(runner, /可以写文件/, "runner 不能写文件");
 });
 
-test("W6 回归：主人轮与 Agent 轮文本不变", () => {
+test("W6 回归：主人轮与用户轮文本不变；Agent 轮（老 origin）按工具-120 补回执段", () => {
   assert.equal(speakerSection({ kind: "user" }),
     "<lifeos_current_speaker>本轮消息来自用户本人（不是另一个 Agent）。</lifeos_current_speaker>");
   const agent = speakerSection({ kind: "agent", agentId: "architect", via: "lifeos_send" });
+  // 工具-120（Task 0031）：老 origin 无 expectsReceipt → 按 "none" 渲染，但仍写「不要求回执」
+  //（不写的话接收方分不清「没要求」和「没说」）。用户/访客轮不受影响。
   assert.equal(agent,
-    "<lifeos_current_speaker>本轮消息来自 architect（另一个 Agent，通过 lifeos_send 发起；不是用户本人）。</lifeos_current_speaker>");
+    "<lifeos_current_speaker>本轮消息来自 architect（另一个 Agent，通过 lifeos_send 发起；不是用户本人）"
+    + "。本条派活：不要求回执（receipt=\"none\"）→ 若消息正文另行要求回执，仍以正文为准（OR 判定）。</lifeos_current_speaker>");
 });
