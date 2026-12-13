@@ -315,21 +315,26 @@ test("batch origin 不能从 HTTP 造（白名单外）", () => {
 });
 
 test("D9 房间批 speaker：不含「用户本人」且列出作者（origins 基座 + roomId 附加）", async () => {
-  // 真实链路跑一轮（作者 = owner 用户 + agentB 上一轮投影），取 executor 收到的 origin 验 speakerSection。
+  // 真实链路跑两轮：先让 A 回合产生投影，再 @ B —— B 的增量含 **A 的投影**（作者 = owner 用户 + agent A）。
+  // B8 修订：旧夹具靠「B 回读自己上一轮投影」制造 agent 作者，该行为已被 B8 消灭（自己投影不回读）；
+  // D9 的测试意图（origins 列 agent 作者 + speakerSection 渲染）不变，夹具改用他人投影（产品真实场景）。
   replyTexts.set(agentB, `回复-${agentB}`);
+  await say(`@${agentNameA} D9 前置：说一句`);
+  await waitForIdle();
   await say(`@${agentNameB} D9 检查`);
   await waitForIdle();
   const last = calls[calls.length - 1];
+  assert.equal(last.agentId, agentB);
   assert.equal(last.origin.kind, "batch");
   assert.ok(last.origin.roomId !== undefined, "房间批带 roomId");
   assert.ok(Array.isArray(last.origin.origins), "D9：origins 必填（基座）");
   const labels = last.origin.origins.map((inner) => inner.kind === "agent" ? inner.name ?? inner.agentId : "用户");
   assert.ok(labels.includes("用户"), "origins 含用户来源");
-  assert.ok(labels.some((label) => label === agentNameB || label === agentNameA), "origins 含 agent 来源（显示名）");
+  assert.ok(labels.includes(agentNameA), "origins 含 agent 来源（他人投影的作者显示名）");
   const { speakerSection } = await import("../src/turn-origin.ts");
   const section = speakerSection(last.origin);
   assert.match(section, /房间增量/, "speaker 标「房间增量」（roomId 存在）");
-  assert.match(section, new RegExp(String(labels.filter((l) => l !== "用户").at(-1))), "speaker 列出 agent 作者名");
+  assert.match(section, new RegExp(agentNameA), "speaker 列出 agent 作者名");
   assert.doesNotMatch(section, /用户本人/, "speaker 不说「用户本人」（D9）");
   replyTexts.delete(agentB);
 });
@@ -401,4 +406,48 @@ test("B7 Fix4：双 claim 恰好一个成功，另一个 undefined（不返回�
   openGuestDb()
     .prepare("UPDATE room_turns SET state='done', finished_at=? WHERE id IN (?, ?)")
     .run(new Date().toISOString(), a.id, b.id);
+});
+
+// ---- B8：增量排除本 Agent 自己的投影（architect 2026-12-13 真跑抓到）----
+// 机理：投影写在游标推进之前（appendRoomMessage 先于 setAgentCursor），seq = 全局 MAX+1 ≥ trigger_seq+1 > cursor
+// → 下一轮增量窗口 (T, T'] 必含自己上一轮的投影：Agent 每次被 @ 都把自己的旧回复当「新消息」读一遍。
+// 修法：readRoomMessagesBetween 查询侧排除 author_type='agent' AND author_id=turn.agentId（一处实现，存储不动）。
+// 只排自己：别人的投影（A 的回复）对 B 仍是新消息，照读——两条用例分别锁这两面。
+test("B8 排除只排自己：A 再被 @，注入不含 A 自己上一轮的投影", async () => {
+  const mark = calls.length;
+  await say(`@${agentNameA} 第一问`);
+  await waitForIdle();
+  const projections = listRoomMessages(roomId)
+    .filter((m) => m.authorType === "agent" && m.authorId === agentA);
+  const selfProjectSeq = projections[projections.length - 1]?.seq;
+  assert.ok(selfProjectSeq !== undefined, "前置：A 第一问已产生投影");
+  await say(`@${agentNameA} 第二问`);
+  await waitForIdle();
+  const rounds = calls.slice(mark);
+  assert.equal(rounds.length, 2, "两轮各执行一次");
+  const second = rounds[1];
+  assert.equal(second.agentId, agentA);
+  const selfLines = second.text.split("\n").filter((line) =>
+    line.startsWith(`#${selfProjectSeq} `) || line.includes(`回复-${agentA}`));
+  assert.deepEqual(selfLines, [], `A 第二轮注入不得含自己上轮投影，实际 ${JSON.stringify(selfLines)}`);
+  assert.ok(second.text.includes(`@${agentNameA} 第二问`), "触发消息仍在注入里");
+  assert.ok(
+    !second.origin.origins.some((o) => o.kind === "agent" && o.agentId === agentA),
+    "origins 不得含自己（排除落在数据源，下游自动对）",
+  );
+});
+
+test("B8 排除不误伤：B 被 @，注入含 A 的回复投影", async () => {
+  const mark = calls.length;
+  await say(`@${agentNameA} 给大家留个话`);
+  await waitForIdle();
+  await say(`@${agentNameB} 看看 A 说了什么`);
+  await waitForIdle();
+  const rounds = calls.slice(mark);
+  assert.equal(rounds.length, 2, "两轮各执行一次");
+  const bRound = rounds[1];
+  assert.equal(bRound.agentId, agentB);
+  const aLine = bRound.text.split("\n").find((line) => line.includes(`回复-${agentA}`));
+  assert.ok(aLine !== undefined, "B 的注入必须含 A 的回复投影行");
+  assert.ok(aLine.includes(`Agent ${agentNameA}`), `该行署名是 Agent <A 显示名>，实际 ${aLine}`);
 });
