@@ -243,4 +243,12 @@ export const CHANNEL_EVENT_NAMES = [
   "queue_changed",
   /** 通知中心变化（E2）：整体快照 + 未读数。与 `queue_changed` 同一条纪律。 */
   "notices_changed",
+  /**
+   * 房间时间线 / 回合状态（R1·B2）：整体带消息行。
+   *
+   * 与 `queue_changed` 同一条纪律 —— 漏在这张表里，SSE 兼容路径上收不到；
+   * 可见性由服务端 `visible()` 按 canSeeRoom 过滤（event-socket 一处判），前端不需要再判。
+   */
+  "room_message",
+  "room_turn",
 ] as const;

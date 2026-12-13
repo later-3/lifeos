@@ -17,7 +17,7 @@ import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
 import { scanProjectDirs } from "./projects.ts";
 import { readGlobalProject } from "./project-registry.ts";
-import { scanProject } from "./session-rows.ts";
+import { scanProject, ordinarySessionsOf } from "./session-rows.ts";
 import { displayTitleOf } from "./row-activity.ts";
 import { listTasks, localDate, type TaskSummary } from "./tasks.ts";
 import { normalizeTaskState, type TaskState } from "./task-state.ts";
@@ -254,7 +254,9 @@ export async function dayIndex(from: string, to: string): Promise<Day[]> {
   };
 
   for (const { agentId, projectId } of await eachScope()) {
-    for (const session of await scanProject(agentId, projectId)) {
+    // 只数**普通会话**的用户消息（R1-B4）：房间 agent_session 的首条 user 是注入的批量文本，
+    // 不滤就会当成「那天有对话」。与列表同一份过滤实现（ordinarySessionsOf，单一源头）。
+    for (const session of ordinarySessionsOf(await scanProject(agentId, projectId))) {
       for (const { date, at } of session.userDays) {
         push(date, {
           kind: "session", agentId, projectId, sessionId: session.sessionId,

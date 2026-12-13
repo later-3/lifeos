@@ -68,10 +68,10 @@ export type SessionQueue = {
 
 const STATE_NOTE = `# state/queued/
 
-待发送消息队列（Task 0034 · E 阶段）。
+待发送消息队列（Task 0034 · E 阶段；0019 起「一次吃完」）。
 
 - 一条队列 = 一条会话：\`queued/<agentId>/<sessionId>.json\`；
-- 只有**会话正在跑**时才可能有队列；回合正常结束后自动下一条（手动打断/异常结束不自动发）；
+- 只有**会话正在跑**时才可能有队列；回合正常结束后一次吃完（受上下文预算合并下发；手动打断/异常结束不自动发）；
 - 运行数据，不进版本控制，不手工编辑（程序写）。
 `;
 
@@ -303,6 +303,48 @@ export async function shiftQueued(agentId: string, sessionId: string): Promise<Q
     await writeQueue(next);
     emit(next);
     return head;
+  });
+}
+
+/**
+ * 取**队首前 count 条**并移除（批下发用，Task 0019「一次吃完」）。
+ *
+ * 为什么带 count 而不是总取全部：预算不够时要**按条顺延**——取多少是下发器的决策，
+ * 这里只负责「原子地取走前 k 条」（同一个 serial 锁内读-删-写，不会取到中途被用户改过的形状）。
+ * 返回实际取到的条目（队列比 count 短时就全取）；顺序 = 原队列顺序（拼装与失败放回都靠它）。
+ */
+export async function takeQueuedBatch(agentId: string, sessionId: string, count: number): Promise<QueueItem[]> {
+  const take = Math.max(0, Math.floor(count));
+  if (take === 0) return [];
+  return await serial(agentId, sessionId, async () => {
+    const queue = await readQueue(agentId, sessionId);
+    if (queue.items.length === 0) return [];
+    const taken = queue.items.slice(0, take);
+    const next = { ...queue, items: queue.items.slice(taken.length) };
+    await writeQueue(next);
+    emit(next);
+    return taken;
+  });
+}
+
+/**
+ * 把**一批**放回队首并保持原顺序（批下发失败时用，0019）。
+ *
+ * 与 `restoreHead`（单条）同一条纪律：没发出去就该还原位置——一批失败是**整批**没发出去，
+ * 还原也必须整批按原顺序回队首（用户看到的排队顺序不能因一次失败而改变）。
+ * 已在队列里的条目跳过不重复插（与 `restoreAt` 同一防重）；期间用户新入队的条目排在整批之后。
+ */
+export async function restoreBatch(agentId: string, sessionId: string, items: QueueItem[]): Promise<QueueItem[]> {
+  if (items.length === 0) return await readQueue(agentId, sessionId).then((queue) => queue.items);
+  return await serial(agentId, sessionId, async () => {
+    const queue = await readQueue(agentId, sessionId);
+    // 只还原真的不在队列里的（防重复插）；顺序保持传入顺序（= 原队列顺序）
+    const missing = items.filter((item) => !queue.items.some((existing) => existing.id === item.id));
+    if (missing.length === 0) return queue.items;
+    const nextItems = [...missing, ...queue.items];
+    await writeQueue({ ...queue, items: nextItems });
+    emit({ ...queue, items: nextItems });
+    return nextItems;
   });
 }
 
