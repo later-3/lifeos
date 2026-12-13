@@ -6404,6 +6404,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               <Button size="sm" className="ml-auto" data-testid="guest-files-toggle" aria-pressed={panelOpen} onClick={() => setPanelOpen(!panelOpen)}>
                 <AppIcon name="layout-sidebar-right" size={14} />文件
               </Button>
+              {/* 0020：离开房间后未选会话（空态）也能回房——否则只能刷新才能回去。 */}
+              {guestRoomDetected !== undefined && (
+                <Button size="sm" data-testid="guest-open-room" onClick={() => { guestRoomDismissed.current = false; setGuestRoomActive(true); }}>
+                  <AppIcon name="users" size={14} />{guestRoomDetected.title}
+                </Button>
+              )}
               <Button size="sm" data-testid="guest-logout" onClick={() => {
                 void guestAuth.logout().finally(() => { window.location.href = `/g/${principal.inviteCode}`; });
               }}>登出</Button>
