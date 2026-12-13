@@ -1,4 +1,5 @@
 import type { Block } from "../views/Message.tsx";
+import type { MessageSpeaker } from "./user-message";
 import { nonEmptyId } from "./peer-handle.ts";
 
 /**
@@ -32,7 +33,7 @@ export type StreamEvent =
    * 回执/排队下发写入的那条 user 消息到达。**App 在流状态机之前拦截它**（`api/user-message.ts`）——
    * 它不是 assistant 段，不进块归并（frontend/code.md 2.7 的段模型边界）。
    */
-  | { type: "user_message"; text: string; speaker?: { kind: "user" } | { kind: "agent"; agentId: string; name?: string; via?: string } }
+  | { type: "user_message"; text: string; speaker?: MessageSpeaker }
   | { type: "retrying"; attempt: number; maxAttempts: number; delayMs: number; message: string }
   | { type: "retry_end"; success: boolean; attempt?: number; finalError?: string }
   /**
