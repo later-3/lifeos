@@ -258,5 +258,59 @@ test("owner-only：三条 share 路由对访客 cookie → 403（route-matrix �
   assert.equal(get403.status, 403, "访客 GET share → 403");
   const del403 = await api(`/api/rooms/${room.id}/share`, { method: "DELETE", headers: { cookie } });
   assert.equal(del403.status, 403, "访客 DELETE share → 403");
-  // 撤销后未入房成员仍能借道？——不：本测试只锁 403，借道语义在验收 4。
+});
+
+// —— architect 复核（2026-12-14）新增两用例 ——
+
+test("验收 4c：名额用尽（exhausted）后，已入房成员仍能借道登录；新用户注册被挡（uses>=maxUses 边界）", async () => {
+  const room = await makeRoom("额度房");
+  const post = await api(`/api/rooms/${room.id}/share`, { method: "POST", body: JSON.stringify({ maxUses: 1 }) });
+  const { code } = post.body.share;
+  const reg = await api("/api/guest/register", {
+    method: "POST", body: JSON.stringify({ code, username: "额内人", email: "ed1@example.com" }),
+  });
+  assert.equal(reg.status, 200, "第一次注册占掉唯一名额");
+  // 名额已用尽：新用户注册 401（exhausted 的 message 与撤销/过期可区分——这里验证的就是它）
+  const late = await api("/api/guest/register", {
+    method: "POST", body: JSON.stringify({ code, username: "额外人", email: "ed2@example.com" }),
+  });
+  assert.equal(late.status, 401);
+  assert.equal(late.body.error.message, "邀请码可用次数已用完");
+  // 成员登出 → 登录（码已用尽）→ 借道放行（inviteProblem 三种问题都归 invite_invalid，都能命中借道）
+  await api("/api/guest/logout", { method: "POST", headers: { cookie: cookieOf(reg) } });
+  const login = await api("/api/guest/login", {
+    method: "POST",
+    body: JSON.stringify({ code, username: "额内人", email: "ed1@example.com", oneTimeCode: "x" }),
+  });
+  assert.equal(login.status, 200, `名额用尽后成员应借道登录：${JSON.stringify(login.body)}`);
+  const me = await api("/api/guest/me", { headers: { cookie: cookieOf(login) } });
+  assert.equal(me.status, 200, "借道 token 可用");
+});
+
+test("验收 2c：撤销 → unrevoke → GET share 仍读回同一条（单一事实源：无指针列可失同步）", async () => {
+  const room = await makeRoom("复活房");
+  const post = await api(`/api/rooms/${room.id}/share`, { method: "POST", body: "{}" });
+  const code = post.body.share.code;
+  await api(`/api/rooms/${room.id}/share`, { method: "DELETE" });
+  const afterDel = await api(`/api/rooms/${room.id}/share`);
+  assert.equal(afterDel.body.share, null, "撤销后 GET 为 null");
+  // 主人段 unrevoke（PATCH revoked:false）——曾是指针失同步的入口，现在唯一事实源在 guest_invites，
+  // 复活即回读。
+  const row = openGuestDb().prepare("SELECT id FROM guest_invites WHERE code = ?").get(code);
+  const patch = await api(`/api/guest/invites/${row.id}`, { method: "PATCH", body: JSON.stringify({ revoked: false }) });
+  assert.equal(patch.status, 200, `unrevoke 应成功：${JSON.stringify(patch.body)}`);
+  const back = await api(`/api/rooms/${room.id}/share`);
+  assert.equal(back.body.share.code, code, "unrevoke 后 GET share 读回同一条链接");
+  // 且这条链接真的能用
+  const reg = await api("/api/guest/register", {
+    method: "POST", body: JSON.stringify({ code, username: "复活后来人", email: "rev@example.com" }),
+  });
+  assert.equal(reg.status, 200, "复活后的链接可注册");
+  // 轮换会全撤未撤销房码：复活码也被换掉（不变量：一房一条未撤销房码）
+  const rotated = await api(`/api/rooms/${room.id}/share`, { method: "POST", body: JSON.stringify({ maxUses: 9 }) });
+  assert.notEqual(rotated.body.share.code, code);
+  const staleReg = await api("/api/guest/register", {
+    method: "POST", body: JSON.stringify({ code, username: "复活码再来", email: "rev2@example.com" }),
+  });
+  assert.equal(staleReg.status, 401, "轮换后旧（复活）码失效");
 });

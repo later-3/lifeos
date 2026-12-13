@@ -280,11 +280,11 @@ test("房间码：unrevoke 保留 roomId（行映射一致）", () => {
   assert.equal(revived.roomId, "room-z", "恢复后 roomId 不能丢");
 });
 
-test("迁移：存量库打开后 room_id/join_code_id 列与索引补齐，且幂等不重复", async () => {
+test("迁移：存量库打开后 room_id 列与索引补齐且幂等；rooms 不设指针列（单一事实源）", async () => {
   const db = openGuestDb();
   const columnsOf = (table) => db.prepare(`PRAGMA table_info(${table})`).all().map((row) => row.name);
   assert.ok(columnsOf("guest_invites").includes("room_id"), "guest_invites.room_id 应在");
-  assert.ok(columnsOf("rooms").includes("join_code_id"), "rooms.join_code_id 应在");
+  assert.ok(!columnsOf("rooms").includes("join_code_id"), "rooms 不应设指针列（「当前有效链接」由 room_id+revoked_at 派生，architect 2026-12-14 拍板）");
   const indexes = db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all().map((row) => row.name);
   assert.ok(indexes.includes("idx_guest_invites_room"), "guest_invites(room_id) 索引应在");
   // 幂等：关了再开，列不重复

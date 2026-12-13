@@ -160,28 +160,36 @@
 - **前端过渡期**：`frontend/src/api/rooms.ts` 的 2N 补充读与头注（「列表响应没有末条与未读数」）是旧事实，
   待前端任务删除；后端新增字段向后兼容，不破坏现网行为。
 
-## 10 分享链接与入房（0033 · R2-2，2026-12-14）
+## 10 分享链接与入房（0033 · R2-2，2026-12-14；同日 architect 复核修订）
 
 - **数据**：`guest_invites.room_id`（非空 = 房间码，此时 `allowed_json` 恒 `"[]"`，**互斥**：创建时校验，
-  主人段 invites 带 roomId 显式 400，房间码唯一 HTTP 入口是 share 接口）+ `rooms.join_code_id`
-  （"当前有效链接"的**单一指针**，一房同时只有一条有效链接）。加列走 `applyColumnMigrations`
-  （ensureColumn），索引在其后建（SCHEMA 的 CREATE INDEX 对存量库会因列缺失失败）。
+  主人段 invites 带 roomId 显式 400，房间码唯一 HTTP 入口是 share 接口）。
+  **不设 rooms 指针列**（architect 复核拍板）：曾设计指针列，但它与 `room_id + revoked_at` 描述
+  同一件事，两份状态会在 unrevoke 这类旁路漏同步（双事实源缺陷）——「当前有效链接」由
+  `latestRoomInvite()` 派生（`WHERE room_id=? AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 1`，
+  invites.ts），有效期/名额判定仍走 `inviteProblem`。加列走 `applyColumnMigrations`（ensureColumn），
+  索引在其后建（SCHEMA 的 CREATE INDEX 对存量库会因列缺失失败）。
+- **不变量**：一房同时只有**一条未撤销**房码——POST 轮换时 `revokeAllRoomInvites` 全撤再建新，
+  即使 unrevoke 复活过旧码也不并存（主人手动 unrevoke 复活旧码是显式旁路，回读取最新一条）。
 - **share 三接口**（rooms/share.ts 业务动作，routes.ts 外壳；owner-only=默认拒绝，不加白名单）：
-  POST 复用判据 = 指针指向的码有效 **且显式给出的设置相同**（expiresAt/maxUses；未给的字段不参与比较，
-  缺省重复点"生成"恒复用，不因缺省值滚动误轮换）；给了且不同 → **轮换**。
-- **轮换语义（知识卡口径）**：轮换 = **撤销旧码（revoked_at）+ 建新码 + 指针更新**，不是改旧码的 code
-  —— 旧 code 必须立刻查不到/注册不了；与普通码的 rotateInvite（原地换 code）是两条路径，不复用。
+  POST 复用判据 = 当前链接**有效** 且**显式给出的设置相同**（expiresAt/maxUses；未给的字段不参与比较，
+  缺省重复点“生成”恒复用，不因缺省值滚动误轮换）；给了且不同 → **轮换**。
+- **轮换语义（知识卡口径）**：轮换 = **撤销旧码（revoked_at）+ 建新码**，不是改旧码的 code——
+  旧 code 必须立刻查不到/注册不了；与普通码的 rotateInvite（原地换 code）是两条路径，不复用。
+  **unrevoke 语义**：撤销是可逆状态位；房码被撤后 unrevoke 即回读同一条链接（单一事实源，无指针可失同步）。
 - **入房**：注册 + 入房同一事务（`registerGuestUser` 事务内 `upsertMember(role="member")`）；
   **成员写入全仓唯一入口 `upsertMember`**（`ON CONFLICT DO NOTHING`，createRoom 的 owner/agents 也走它，
   0034 复用）——同一件事不允许第二处 INSERT。
 - **幂等形态**：已登录客人再点链接 → `GET /api/guest/invite/:code` 带 cookie 且已是成员 →
-  `alreadyMember:true`（+ roomId/roomTitle），前端**不调注册**直接进房——幂等靠"不再注册"实现，
+  `alreadyMember:true`（+ roomId/roomTitle），前端**不调注册**直接进房——幂等靠“不再注册”实现，
   不靠注册幂等：访客没有密码，同名无法验证身份，再 register 必须 409（文案指去登录码）。
-- **P0-2 借道登录**：码失效（撤销/过期/用尽）但 `findRoomMemberForRelogin` 命中（码指向房间 +
+- **P0-2 借道登录**：码失效（撤销/**过期**/**名额用尽**——`inviteProblem` 三种问题都归 `invite_invalid`，
+  借道都能命中；名额属注册侧，不挡已成员重登）但 `findRoomMemberForRelogin` 命中（码指向房间 +
   username/email 双匹配 + room_members 命中）→ 放行登录。**status 闸**：active 才放行；
-  disabled/pending 命中但回 **403 可行动文案**（user_disabled/user_pending）——不是"邀请码已撤销"，
+  disabled/pending 命中但回 **403 可行动文案**（user_disabled/user_pending）——不是“邀请码已撤销”，
   否则被禁人反复试码（与 verifyToken 对被吊销 token 的处理同一理由）。**借道 token 显式 override
-  30 天**：tokenExpiry 取 min(30d, 码到期)，码已过期时会签出"即期作废"的假放行。撤销不延长码本身：
+  30 天**：tokenExpiry 取 min(30d, 码到期)，码已过期时会签出“即期作废”的假放行。撤销不延长码本身：
   新注册/他人凭码照旧拒绝。
-- **用例**：`test/room-share.test.mjs`（验收 1-5 + owner-only 403）、`guest-unit.test.mjs` 房间码七用例、
-  `route-matrix.test.mjs` owner-only 显式断言。
+- **用例**：`test/room-share.test.mjs` 十用例（验收 1-5 + 4c exhausted 借道 + 2c unrevoke 回读 + owner-only 403）、
+  `guest-unit.test.mjs` 房间码七用例、`route-matrix.test.mjs` owner-only 显式断言。
+  判据：`grep -rn join_code_id src/` = 0。

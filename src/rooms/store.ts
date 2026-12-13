@@ -388,22 +388,6 @@ export function upsertMember(input: {
     .run(input.roomId, input.principalType, input.principalId, input.role, input.joinedAt ?? nowIso());
 }
 
-/** 房间链接指针读（0033）：share 接口与借道登录判据共用；无指针给 undefined。 */
-export function readRoomJoinCode(roomId: string): string | undefined {
-  const row = openGuestDb().prepare("SELECT join_code_id FROM rooms WHERE id = ?").get(roomId) as
-    | Record<string, unknown>
-    | undefined;
-  return row === undefined ? undefined : text(row, "join_code_id");
-}
-
-/**
- * 房间链接指针写（0033）：`rooms.join_code_id` 是"当前有效链接"的单一指针，
- * 只由 share 接口（rooms/share.ts）维护：POST 复用/轮换时指向新码，DELETE 清 NULL。
- */
-export function setRoomJoinCode(roomId: string, inviteId: string | null): void {
-  openGuestDb().prepare("UPDATE rooms SET join_code_id = ? WHERE id = ?").run(inviteId, roomId);
-}
-
 /**
  * 成员存在性（R2-1）：`room_members` 表唯一读写处在 store，authorize/room.ts 的 canSeeRoom 消费它。
  * 单向依赖：store 不 import authorize（架构师 2026-12-14 拍板）。

@@ -317,6 +317,34 @@ export function countUsersOfInvite(inviteId: string): number {
   return num(row ?? {}, "n") ?? 0;
 }
 
+/**
+ * 某房间当前未撤销的最新一条房码 ——「当前有效链接」的**唯一事实源**（0033，architect 2026-12-14 拍板：
+ * 不设 rooms 表指针列（architect 2026-12-14 拍板：指针列是第二份状态，
+ * unrevoke 这类旁路会漏同步）。
+ * 有效期/名额判定不在本函数（调用方走 inviteProblem）。
+ */
+export function latestRoomInvite(roomId: string): Invite | undefined {
+  const rows = openGuestDb()
+    .prepare("SELECT * FROM guest_invites WHERE room_id = ? AND revoked_at IS NULL ORDER BY created_at DESC, id DESC LIMIT 1")
+    .all(roomId);
+  for (const row of rows) {
+    const invite = inviteFromRow(row);
+    if (invite !== undefined) return invite;
+  }
+  return undefined;
+}
+
+/**
+ * 撤销某房间的**全部**未撤销房码（share 轮换/撤销用）。不变量：一房同时只有一条未撤销房码——
+ * 轮换时全撤再建新，即使 unrevoke 复活过旧码也不会并存。返回撤销的行数（幂等：无未撤销码 → 0）。
+ */
+export function revokeAllRoomInvites(roomId: string, at: string = nowIso()): number {
+  const result = openGuestDb()
+    .prepare("UPDATE guest_invites SET revoked_at = ? WHERE room_id = ? AND revoked_at IS NULL")
+    .run(at, roomId);
+  return Number(result.changes);
+}
+
 function isUniqueViolation(error: unknown): boolean {
   return error instanceof Error && /UNIQUE constraint failed/i.test(error.message);
 }
