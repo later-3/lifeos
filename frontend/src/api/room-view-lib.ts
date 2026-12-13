@@ -74,10 +74,12 @@ export function presenceOf(state: RoomState): RoomPresence {
 }
 
 /**
- * `room_turn` 事件 → 新状态。事件只有 `queued | running | done | error` 四种（B2）：
+ * `room_turn` 事件 → 新状态。事件状态：`queued | running | done | error | skipped`（B2 四种；
+ * 0034 增 skipped = 成员被移出时 removeMember 结算）：
  * - running：该 Agent 从排队里拿走，进 running；清掉它上一轮的错误；
  * - done/error：running 结束；error 记一条行内错误（事件里**没有**原因文本，UI 只说"失败了"）；
- * - queued：入队（B2 目前不发这个事件，保留分支：收到时不把正在跑的挤掉）。
+ * - queued：入队（B2 目前不发这个事件，保留分支：收到时不把正在跑的挤掉）；
+ * - skipped：落到与 done/error 同一段（清 running/pending、不记错误）—— 移出成员后状态归零、不报错。
  */
 export function applyRoomTurn(
   presence: RoomPresence,

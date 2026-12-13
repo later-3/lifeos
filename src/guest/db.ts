@@ -124,7 +124,7 @@ CREATE TABLE IF NOT EXISTS room_turns(
   room_id TEXT NOT NULL REFERENCES rooms(id),
   agent_id TEXT NOT NULL,
   trigger_seq INTEGER NOT NULL,               -- 合并后取较大值
-  state TEXT NOT NULL DEFAULT 'queued',       -- queued | running | done | error
+  state TEXT NOT NULL DEFAULT 'queued',       -- queued | running | done | error | skipped（0034：移出成员时结算）
   notify_agent_id TEXT,                       -- 跑完要唤醒的触发者（D1：agent 触发才填；NULL = 不通知）
   session_id TEXT,                            -- 该 Agent 在本房间的 agent_session（首跑回填，D3）
   created_at TEXT NOT NULL, updated_at TEXT, finished_at TEXT);
