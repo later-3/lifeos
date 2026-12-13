@@ -27,7 +27,7 @@
  * 旧 2N 路径的行级降级（`lastReadFailed` /「时间取不到」）随补充读一起删除：单请求后
  * 「读不到末条」与「真的没有消息」不再可分，响应不给 `lastMessage` 就是空房，行上说真话。
  */
-import { fetchJsonWithTimeout, withTimeout, type LoadFailure, type LoadResult } from "./fetch-timeout";
+import { fetchJsonWithTimeout, withTimeout, type LoadFailure, type LoadResult } from "./fetch-timeout.ts";
 
 /** 房间成员（R1 只有 owner + agent）。 */
 export type RoomMember = {
