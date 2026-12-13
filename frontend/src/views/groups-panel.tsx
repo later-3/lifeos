@@ -267,6 +267,8 @@ export function AddProjectButton({ onClick }: { onClick: () => void }) {
  *
  * `label` 默认「会话」；房间模式传「房间」——**同一个列头组件**，不是第二份。
  * `onRefresh` 只在没有事件通道的列表上给（房间 B1 还没有 `/api/events`；会话列靠 SSE 自己动）。
+ * `data-rooms-header` 是房间「＋」的挂点（R1 · F5）：按钮由 `rooms-panel` 的 lazy chunk portal 进来，
+ * 主 chunk 只留一个空 span——与 F2 的 `data-chat-column` 同一手法（首屏预算 ≤230000 B）。
  */
 export function GroupsColumnHeader({ label = "会话", count, onHide, onRefresh }: {
   label?: string; count?: number; onHide: () => void; onRefresh?: () => void;
@@ -281,6 +283,7 @@ export function GroupsColumnHeader({ label = "会话", count, onHide, onRefresh 
           className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-wash-chip px-1.5 text-micro font-medium tabular-nums text-nav-muted">{count}</span>
       )}
       <span className="ml-auto" />
+      <span data-rooms-header className="contents" />
       {onRefresh !== undefined && (
         <IconButton size="sm" label={`刷新${label}`} onClick={onRefresh}>
           <AppIcon name="refresh" size={14} />
