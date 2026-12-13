@@ -61,6 +61,7 @@
     "test:visual:update": "node scripts/visual-matrix.mjs --update",
     "media:seed": "node --experimental-strip-types scripts/media-seed.mjs",
     "worktree:identity": "node --experimental-strip-types scripts/worktree-identity.mjs",
+    "worktree:devhome": "node scripts/worktree-devhome.mjs",
     "worktree:identity:fix": "node --experimental-strip-types scripts/worktree-identity.mjs --fix",
     "instance:drift": "node scripts/instance-drift.mjs",
     "vitals:report": "node scripts/vitals-report.mjs",

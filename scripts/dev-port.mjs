@@ -50,10 +50,10 @@ if (command === "claim") {
   const rows = await listInstances({ home, probe: portFree });
   if (rows.length === 0) console.log("没有登记的开发实例。");
   else {
-    console.log(["Task", "Agent", "项目", "Feature", "后端", "前端", "活动", "Worktree"].join("\t"));
+    console.log(["Task", "Agent", "项目", "Feature", "后端", "前端", "活动", "Worktree", "家目录"].join("\t"));
     for (const row of rows) {
       const alive = row.backendAlive && row.webAlive ? "运行中" : row.backendAlive || row.webAlive ? "部分" : "已停";
-      console.log([row.taskId, row.agentId, row.projectId, row.featureId, row.backend, row.web, alive, row.worktree].join("\t"));
+      console.log([row.taskId, row.agentId, row.projectId, row.featureId, row.backend, row.web, alive, row.worktree, row.devHome].join("\t"));
     }
   }
 } else if (command === "release") {

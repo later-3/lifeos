@@ -257,7 +257,7 @@ export function resolveRef({ key, agentId, projectId, featureId, taskId, worktre
  * 分配一组端口。已有登记且仍空闲 → 复用（同一 Task 重启用同一组号，便于记地址）。
  * 已被别的实例登记或实际占用 → 跳过。保留号永不分配。
  */
-export async function claimPorts({ home, key, agentId, projectId, featureId, taskId, worktree = "", now = new Date().toISOString(), probe = isPortFree }) {
+export async function claimPorts({ home, key, agentId, projectId, featureId, taskId, worktree = "", devHome, now = new Date().toISOString(), probe = isPortFree }) {
   const ref = resolveRef({ key, agentId, projectId, featureId, taskId, worktree });
   if (ref.featureId === undefined) {
     throw new Error(
@@ -279,14 +279,18 @@ export async function claimPorts({ home, key, agentId, projectId, featureId, tas
       if (isReserved(kind, port) || mine.has(port)) continue;
       if (await probe(port)) return port;
     }
-    throw new Error(`${kind} 号段 ${lo}-${hi} 已无空闲端口`);
+    throw new Error(`${kind} 号段 ${lo}-${hi} 已无空闲端口（端口池满）`);
   };
 
   const backend = await pick("backend");
   const web = await pick("web");
-  registry.instances[target] = { ...ref, backend, web, worktree, updatedAt: now };
+  registry.instances[target] = {
+    ...ref, backend, web, worktree, updatedAt: now,
+    // 隔离家目录路径（优化 #117）：`worktree:devhome` 把 seed 家目录登记进来，`list` 能看全四件套。
+    ...(devHome !== undefined && devHome !== "" ? { devHome } : {}),
+  };
   await writeRegistry(home, registry);
-  return { key: target, ...ref, backend, web, worktree };
+  return { key: target, ...ref, backend, web, worktree, ...(devHome !== undefined && devHome !== "" ? { devHome } : {}) };
 }
 
 /** 只释放登记，不杀进程（杀进程用 `pnpm stop --port=`）。
@@ -363,6 +367,7 @@ export async function listInstances({ home, probe = isPortFree }) {
       projectId: ref.projectId ?? "—",
       featureId: ref.featureId ?? "—",
       worktree: entry.worktree || "—",
+      devHome: entry.devHome ?? "—",
       backend: entry.backend,
       web: entry.web,
       backendAlive: !(await probe(entry.backend)),

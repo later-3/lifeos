@@ -10,6 +10,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdtempSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFile } from "node:child_process";
@@ -103,6 +105,101 @@ test("T4 项目有 path 且是 git 仓：同时建出 repo/", async () => {
   assert.equal(await exists(join(task.path, "repo", "README.md")), true, "repo/ 应是项目检出");
   assert.equal(await exists(join(task.path, "home", "projects", "demo")), true, "新绑定的 project 应出现在裁剪结果里");
   assert.equal((await git(home, ["status", "--porcelain"])).trim(), "", "主区仍应干净");
+});
+
+// ── 优化 #117（Task 0030）：依赖预热 ────────────────────────────────────────
+// 每个 worktree 从零 pnpm install 白花 10+ 分钟（0013 实测）：建仓时主区有 node_modules 就软链。
+
+import { linkNodeModules } from "../src/task-worktree.ts";
+import { lstatSync, mkdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+
+const isSymlinkTo = (link, target) => lstatSync(link).isSymbolicLink() && readlinkSync(link) === target;
+
+/** 造一个假依赖目录（带一个包目录，证明链接可用）。 */
+const withNodeModules = (root) => {
+  for (const relative of ["node_modules", "frontend/node_modules"]) {
+    mkdirSync(join(root, relative, "some-pkg"), { recursive: true });
+    writeFileSync(join(root, relative, "some-pkg", "index.js"), "export {};");
+  }
+};
+
+test("T6a 软链：主区有依赖 → repo/node_modules 与 frontend/node_modules 都是符号链接；重复调用幂等", () => {
+  const base = mkdtempSync(join(tmpdir(), "lifeos-link-"));
+  try {
+    const projectPath = join(base, "proj");
+    const worktreePath = join(base, "wt");
+    mkdirSync(projectPath, { recursive: true });
+    mkdirSync(worktreePath, { recursive: true });
+    withNodeModules(projectPath);
+
+    const first = linkNodeModules(projectPath, worktreePath);
+    assert.deepEqual(first.linked.sort(), ["frontend/node_modules", "node_modules"], "两处都应建链");
+    assert.deepEqual(first.notes, [], "没有该报告的情况");
+    assert.equal(isSymlinkTo(join(worktreePath, "node_modules"), join(projectPath, "node_modules")), true, "根 node_modules 是符号链接");
+    assert.equal(isSymlinkTo(join(worktreePath, "frontend", "node_modules"), join(projectPath, "frontend", "node_modules")), true, "frontend 也是符号链接");
+
+    // 幂等：第二次跑不重复建、不报情况。
+    const second = linkNodeModules(projectPath, worktreePath);
+    assert.deepEqual(second.linked, [], "第二次不应重复建链");
+    assert.deepEqual(second.notes, [], "已链到同目标不算异常");
+  } finally { rmSync(base, { recursive: true, force: true }); }
+});
+
+test("T6b 软链边界：主区没有依赖 → 不建链且明说；worktree 已有真实目录 → 不覆盖", () => {
+  const base = mkdtempSync(join(tmpdir(), "lifeos-link-"));
+  try {
+    // 主区没有 node_modules：不猜、不下载，notes 里说明。
+    const bare = join(base, "bare");
+    const bareWt = join(base, "bare-wt");
+    mkdirSync(bare, { recursive: true });
+    mkdirSync(bareWt, { recursive: true });
+    const missing = linkNodeModules(bare, bareWt);
+    assert.equal(missing.linked.length, 0, "不该建任何链");
+    assert.equal(missing.notes.length, 2, "两个候选都应说明原因");
+    assert.match(missing.notes[0], /未装依赖/, "说明里应写明主区没装");
+
+    // worktree 已有真实 node_modules（用户自己装的）：不覆盖，原样保留。
+    const projectPath = join(base, "proj");
+    const worktreePath = join(base, "wt");
+    mkdirSync(projectPath, { recursive: true });
+    mkdirSync(worktreePath, { recursive: true });
+    withNodeModules(projectPath);
+    mkdirSync(join(worktreePath, "node_modules", "local-pkg"), { recursive: true });
+    writeFileSync(join(worktreePath, "node_modules", "local-pkg", "index.js"), "local");
+    const result = linkNodeModules(projectPath, worktreePath);
+    assert.deepEqual(result.linked, ["frontend/node_modules"], "只链没冲突的那一处");
+    assert.equal(result.notes.length, 1, "冲突的那一处要说明");
+    assert.match(result.notes[0], /真实目录/, "说明里应写明不动既有目录");
+    assert.equal(existsSync(join(worktreePath, "node_modules", "local-pkg", "index.js")), true, "既有目录原样保留");
+  } finally { rmSync(base, { recursive: true, force: true }); }
+});
+
+test("T6c 集成：createTask 建仓即软链（repo/node_modules 是符号链接）", async () => {
+  const { base, home } = await installedGitHome();
+  process.env.LIFEOS_HOME = home;
+
+  const projectPath = join(base, "proj");
+  await mkdir(projectPath, { recursive: true });
+  await writeFile(join(projectPath, "README.md"), "# proj\n");
+  await git(projectPath, ["init", "-q", "-b", "main"]);
+  await git(projectPath, ["add", "-A"]);
+  await git(projectPath, ["commit", "-q", "-m", "init"]);
+  // 主区装好依赖（真实目录，不进 git —— 不需要第二次 commit）。
+  mkdirSync(join(projectPath, "node_modules", "some-pkg"), { recursive: true });
+  writeFileSync(join(projectPath, "node_modules", "some-pkg", "index.js"), "export {};");
+
+  const projectDir = join(home, "projects", "demo");
+  await mkdir(projectDir, { recursive: true });
+  await writeFile(join(projectDir, "project.json"), JSON.stringify({ id: "demo", name: "demo", path: projectPath }));
+  await mkdir(join(home, "agents", "lifeosagent", "projects", "demo"), { recursive: true });
+
+  const created = await createTask({ agentId: "lifeosagent", projectId: "demo" }, { title: "预热", category: "G", type: "general" });
+  assert.ok(!("code" in created), `createTask 失败：${JSON.stringify(created)}`);
+  const task = created.task;
+  assert.equal(
+    isSymlinkTo(join(task.path, "repo", "node_modules"), join(projectPath, "node_modules")), true,
+    "建 Task 后 repo/node_modules 应是符号链接（无需手动 install）",
+  );
 });
 
 // ── P2（Task 0004）：真 git 上验证收窄 ──────────────────────────────────────────

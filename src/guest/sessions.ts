@@ -85,7 +85,8 @@ export function listGuestSessionLinks(filter: GuestSessionFilter = {}): GuestSes
   });
 }
 
-function insertLink(link: GuestSessionLink): void {
+/** 唯一写入口（`createGuestSession` 与 devhome 访客种子共用；模块外可 import，不要另写 INSERT）。 */
+export function insertLink(link: GuestSessionLink): void {
   openGuestDb().prepare(
     `INSERT INTO guest_sessions(session_id, user_id, invite_id, agent_id, project_id, feature_id, task_id, created_at, last_active_at, owner_principal)
      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
