@@ -157,5 +157,7 @@
   userDisplayNameOfRow，与 /:id、@ 解析同一处）+ `lastMessage?{seq,authorType,authorId,text,createdAt}`
   （空房不带）+ `unread`（maxSeq − user 游标，clamp ≥ 0，缺失按 0）+ `unreadKnown:true`。
 - **用例**：`test/rooms-list-aggregate.test.mjs`（聚合形状 / 游标推进未读变小 / SQL 计数恒定 / 访客 403）。
-- **前端过渡期**：`frontend/src/api/rooms.ts` 的 2N 补充读与头注（「列表响应没有末条与未读数」）是旧事实，
-  待前端任务删除；后端新增字段向后兼容，不破坏现网行为。
+- **前端过渡期（已结束，110b · 2026-12-14）**：`frontend/src/api/rooms.ts` 已改单请求消费
+  `listRoomItems` 的聚合字段；2N 补充读、`lastReadFailed`、头注「列表响应没有末条与未读数」均已删除；
+  后端不下发游标，前端用 `derivedReadSeq`（`seq − unread` 反推，不变式被 `frontend/test/rooms.test.mjs` 锁住），
+  将来后端下发 `readSeq` 时字段优先、反推作废。
