@@ -267,3 +267,25 @@
   Task 0060（六工具共用 `resolveReviewTask`，恒用 `ctx.agentId` → reviewer 看不到 coder 的 Task，architect 的 P7 只能改用只读 git）。
 - 机器检查：`test/review-cross-agent.test.mjs`（RA-1…RA-7：跨 Agent 成功 / 缺省不变 / 同号消歧 / 报错点名目标 /
   权限不放宽 / 六工具同一形状）。
+
+### 2.26 判据复用为批量过滤时必须用谓词工厂，SQL 条数不得随集合大小增长（必须）
+
+- 场景：一个**单资源判据**（每次调用要查库，如 `canSeeRoom` → `isMember` + `ensureOwnerUser`）要被列表/批量路径复用（列表过滤、批量授权）。
+- 规则：
+  1. 批量形态**必须**用谓词工厂：`filter = makeFilter(principal)`，把"每次都要解析的坐标"（owner id、principalKey 等身份解析）在工厂里**算一次**（闭包捕获），逐项判定只用调用方**已批查**的关联数据（如列表聚合里已查的 `item.members`）；
+  2. 同一判据的两形态（单资源 DB 形态 / 批量内存形态）**必须**放在同一个文件、注释互指、共用底层判定内部函数 —— "一处实现"指判据语义一处，不拒绝形态两种；
+  3. 列表端点的 prepare 条数**必须不**随集合大小增长，**必须**用 prepare 计数器断言锁住（"N 项与 M 项取等 + 固定上界"两断言，先例 `test/rooms-list-aggregate.test.mjs` 验收 2）。
+- 为什么：0032（案例 C433）把 `canSeeRoom` 逐项搬进 GET /api/rooms 的过滤，3 房 9 条 prepare（逐房 `isMember` + 每次解析 owner 的 `ensureOwnerUser`），撞上既有门禁上界 8；若无该门禁，#110a 建立的「SQL 条数不随房间数增长」性能预算被**静默**破坏。
+- 先例：`src/authorize/room.ts` 的 `canSeeRoom`（单资源）+ `roomVisibleFilter`（列表）。
+- 检查方式：临时把 `db.prepare` 包一层计数器打出 SQL 明细（定位每条语句归属）；列表测试里保留"条数取等 + 上界"断言。
+
+### 2.27 判据按 id 查表前，必须先核主体全集（每种 principal 存在哪张表）（必须）
+
+- 场景：身份相关的判据、显示名/作者名解析按 id 查"user 行"。
+- 规则：
+  1. 写查表语句前**必须**先列主体全集：owner/external user 在 `users`、guest 在 `guest_users`（id `gu-*`，见 `src/guest/users.ts`）、agent 在 `agent.json`、本机主人是 `anonymous-local`（无行，走 owner 判定）；
+  2. 按 id 查 user 信息的语句**必须**覆盖它可能收到的全部 id 种类 —— 主表查不到的 id **必须**对候选表补一次批查（SQL 条数不随数量增长，2.26 同款纪律），**必须不**逐 id 循环查；
+  3. 全部解析不到时**必须**回落裸 id 并可追溯（调用方已有的回落约定），**必须不**编造默认值。
+- 为什么：0032（案例 C434）之前 `memberDisplayNamesOf` 只查 `users`，guest 成员的显示名/@ 解析回落 `gu-...` 裸 id；R1 成员表只有 owner+agent 时缺口不可见，R2-1 手工插 guest 成员行后才暴露 —— **不报错、静默降级**，直到用户看见乱码才知。
+- 先例：`src/rooms/store.ts` 的 `memberDisplayNamesOf`（users 查不到 → 批查 `guest_users` 补进同一判定核心 `userDisplayNameOfRow`，判定一处）。
+- 检查方式：测试给每种主体各插一行并断言解析结果（先例 route-matrix「R2-1 可见性」断言 guest 成员 `displayName === "甲"`）。
