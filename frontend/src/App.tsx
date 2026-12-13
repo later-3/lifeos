@@ -370,7 +370,7 @@ type Message = {
 type Group = import("./hooks/types").Group;
 // 流事件（思考/文本/工具）与运行边界（done/error）都在一条 SSE 上；事件名 = 事件类型。
 type TurnEventSegment = { type: "turn"; turnId: string; state: "running" | "done" | "error" };
-type AgentEvent = { seq: number; agentId?: string; sessionId?: string } & (StreamEvent | { type: "done" } | { type: "error"; message?: string } | { type: "agents_changed" } | TurnEventSegment);
+type AgentEvent = { seq: number; agentId?: string; sessionId?: string; roomId?: string } & (StreamEvent | { type: "done" } | { type: "error"; message?: string } | { type: "agents_changed" } | TurnEventSegment);
 
 const LAST_AGENT = "lifeos.lastAgent";
 /**
@@ -5675,7 +5675,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 <LazyPanel loading={<ListSkeleton rows={4} />}>
                   <RoomsPanel reloadToken={roomsReloadToken} onSummary={setRoomsSummary}
                     selectedRoomId={selectedRoomId} onSelect={setSelectedRoomId}
-                    agents={agents} profile={profile} />
+                    agents={agents} profile={profile} liveEvents={liveEvents} />
                 </LazyPanel>
               </div>
             ) : (
@@ -6353,7 +6353,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       )}
 
       {/* 主区 · 聊天（历史作为右侧并列列，不覆盖） */}
-      <div className="flex h-full min-w-0 flex-1 flex-col bg-surface">
+      {/* `data-chat-column` + `relative`：房间视图（F2）的 portal 挂点（覆盖 header/main/footer）。 */}
+      <div className="relative flex h-full min-w-0 flex-1 flex-col bg-surface" data-chat-column>
         {/* B3：访客用同一个对话区组件（MessageView + 同一套流式状态机），不是第二套界面。 */}
         {guestTransport && sessionId !== undefined && (
           <LazyPanel loading={<div className="flex h-full items-center justify-center"><Spinner size={16} /></div>}>

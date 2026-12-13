@@ -33,6 +33,13 @@ export type RoomMember = {
   principalType: "user" | "agent";
   principalId: string;
   role: "owner" | "member";
+  /**
+   * 成员显示名（R1·B5）：`GET /api/rooms/:id` 下发，来自后端 `memberDisplayNames` ——
+   * 与 `parseMentions` 是**同一个函数**（owner = profile 名、Agent = agent.json name、
+   * 外部用户 = username）。前端 @补全/成员条/正文作者只认它，不再拿 principalId/username 拼。
+   * `GET /api/rooms` 列表响应没有这个字段（只用于行摘要）。
+   */
+  displayName?: string;
 };
 
 /** `GET /api/rooms` 的列表项（`src/rooms/store.ts` 的 `RoomRecord`）。 */
@@ -57,6 +64,13 @@ export type RoomMessage = {
   createdAt: string;
   triggerSeq?: number;
   state: string;
+  /** B1 的 `mention_json`（后端解析结果；显示芯片以它为准，前端不重扫正文）。 */
+  mentions?: {
+    agents: string[];
+    users: string[];
+    all: boolean;
+    unknown: string[];
+  };
 };
 
 export type RoomCursor = {
@@ -69,6 +83,9 @@ export type RoomCursor = {
 export type RoomState = {
   members: RoomMember[];
   cursors: RoomCursor[];
+  /** B2 起真读 `room_turns`；B1 时代的响应没有这两项（读侧按空数组兼容）。 */
+  running?: Array<{ agentId: string; triggerSeq: number; startedAt?: string }>;
+  pending?: Array<{ agentId: string; triggerSeq: number }>;
 };
 
 /** 列表行需要的一切（room + 两个补充读的结果）。 */

@@ -4,7 +4,8 @@
  * ## 它是谁的一层
  *
  * 只做**列表**：标题 + 成员头像堆叠 + 未读数 + 最后一条时间（任务书 46）。
- * 点行 = 选中（高亮）；房间视图（时间线/输入）在 F2 接上 —— 所以这里不画"假时间线"。
+ * 点行 = 选中；F2 的房间视图由本文件底部的 portal 挂进聊天列（见 `room-view.tsx` 头注：
+ * 首屏只剩 ~109 B，视图整块必须待在 lazy chunk 里，主 chunk 只留挂点）。
  *
  * ## 为什么连"取数"也在这一块
  *
@@ -33,6 +34,7 @@ import { AppIcon } from "../design/icons";
 import { AgentAvatar, type AgentAvatarSpec } from "./agent-avatar";
 import { UserAvatar, type UserProfile } from "./user-avatar";
 import { PanelEmpty } from "./groups-panel";
+import { RoomViewPortal, type RoomLiveEvents } from "./room-view";
 
 /** 画成员头像需要的最小 Agent 形状（App 的 `agents` 列表直接满足）。 */
 export type RoomAgent = { id: string; name: string; avatar?: AgentAvatarSpec };
@@ -45,9 +47,11 @@ export type RoomsPanelProps = {
   reloadToken: number;
   onSummary: (summary: RoomsSummary) => void;
   selectedRoomId?: string;
-  onSelect: (roomId: string) => void;
+  onSelect: (roomId: string | undefined) => void;
   agents: RoomAgent[];
   profile?: UserProfile;
+  /** App 的那一条事件通道（房间视图订阅 room_message / room_turn；不新开连接）。 */
+  liveEvents: RoomLiveEvents;
 };
 
 /**
@@ -76,7 +80,7 @@ export function RoomMembersToken({ members, agents, profile, size = 16, max = 3 
     }
     const agent = agents.find((item) => item.id === member.principalId);
     return (
-      <AgentAvatar id={member.principalId} name={agent?.name ?? member.principalId}
+      <AgentAvatar id={member.principalId} name={agent?.name ?? member.displayName ?? member.principalId}
         {...(agent?.avatar !== undefined ? { avatar: agent.avatar } : {})} size={size} />
     );
   };
@@ -144,7 +148,7 @@ function RoomRow({ item, selected, onSelect, agents, profile }: {
   );
 }
 
-export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, agents, profile }: RoomsPanelProps) {
+export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, agents, profile, liveEvents }: RoomsPanelProps) {
   /** `undefined` = 还没加载过（不是"没有房间"）。 */
   const [items, setItems] = useState<RoomItem[] | undefined>(undefined);
   const [ready, setReady] = useState(false);
@@ -185,29 +189,36 @@ export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, a
   const list = items ?? [];
   const surface = listSurfaceOf({ ready, count: list.length, failed: failure !== undefined });
   return (
-    <div className="space-y-0.5" data-testid="rooms-list" data-surface={surface}>
-      {surface === "loading" && <ListSkeleton rows={4} />}
-      {/*
-        失败：与两列列表同一形态（role=alert + 原因 + 重试）。
-        有内容时它只是提示（内容优先）；没内容时它就是这一列的唯一线索。
-      */}
-      {failure !== undefined && surface !== "loading" && (
-        <div data-testid="rooms-load-error" role="alert"
-          className="mx-2 mb-1 flex items-start gap-2 rounded-panel bg-danger-soft px-2 py-1.5 text-micro text-danger">
-          <AppIcon name="info" size={12} className="mt-0.5 shrink-0" aria-hidden="true" />
-          <span className="min-w-0 flex-1">{failureTextOf(failure)}</span>
-          <IconButton label="重新加载房间" size="sm" onClick={() => setRetry((value) => value + 1)} className="text-danger">
-            <AppIcon name="refresh" size={12} />
-          </IconButton>
-        </div>
-      )}
-      {surface === "empty" && (
-        <PanelEmpty title="还没有房间" hint="房间会把人和多个 Agent 聚在同一个话题里。" />
-      )}
-      {surface === "ready" && list.map((item) => (
-        <RoomRow key={item.room.id} item={item} selected={item.room.id === selectedRoomId}
-          onSelect={() => onSelect(item.room.id)} agents={agents} profile={profile} />
-      ))}
-    </div>
+    <>
+      <div className="space-y-0.5" data-testid="rooms-list" data-surface={surface}>
+        {surface === "loading" && <ListSkeleton rows={4} />}
+        {/*
+          失败：与两列列表同一形态（role=alert + 原因 + 重试）。
+          有内容时它只是提示（内容优先）；没内容时它就是这一列的唯一线索。
+        */}
+        {failure !== undefined && surface !== "loading" && (
+          <div data-testid="rooms-load-error" role="alert"
+            className="mx-2 mb-1 flex items-start gap-2 rounded-panel bg-danger-soft px-2 py-1.5 text-micro text-danger">
+            <AppIcon name="info" size={12} className="mt-0.5 shrink-0" aria-hidden="true" />
+            <span className="min-w-0 flex-1">{failureTextOf(failure)}</span>
+            <IconButton label="重新加载房间" size="sm" onClick={() => setRetry((value) => value + 1)} className="text-danger">
+              <AppIcon name="refresh" size={12} />
+            </IconButton>
+          </div>
+        )}
+        {surface === "empty" && (
+          <PanelEmpty title="还没有房间" hint="房间会把人和多个 Agent 聚在同一个话题里。" />
+        )}
+        {surface === "ready" && list.map((item) => (
+          <RoomRow key={item.room.id} item={item} selected={item.room.id === selectedRoomId}
+            onSelect={() => onSelect(item.room.id)} agents={agents} profile={profile} />
+        ))}
+      </div>
+        {/* 房间视图整块在 lazy chunk 里（本文件被 lazy import）；portal 进聊天列，覆盖 header/main/footer。 */}
+        {selectedRoomId !== undefined && (
+          <RoomViewPortal roomId={selectedRoomId} agents={agents}
+            {...(profile !== undefined ? { profile } : {})} liveEvents={liveEvents} onClose={() => onSelect(undefined)} />
+        )}
+    </>
   );
 }
