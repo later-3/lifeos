@@ -17,7 +17,7 @@
 <!-- design-manifest:auto BEGIN -->
 ## 组件清单（自动生成，pnpm design:list）
 
-共 148 项：
+共 150 项：
 
 - **alphaVar**（const）— `src/design/wash.ts`
 - **AppIcon**（function）— `src/design/icons.tsx`
@@ -25,6 +25,7 @@
 - **applyTheme**（function）— `src/design/theme.ts`
 - **applyThemePack**（function）— `src/design/theme-package.ts`
 - **applyWashAlphas**（function）— `src/design/theme.ts`
+- **badgeTextOf**（function）— `src/design/ui.tsx`
 - **Button**（function）— `src/design/ui.tsx`
 - **calculatePalette**（function）— `src/design/theme.ts`
 - **clampPan**（function）— `src/design/image-zoom.ts`
@@ -153,6 +154,7 @@
 - **TRACKING**（const）— `src/design/theme.ts`
 - **translateObsidianTheme**（function）— `src/design/theme-translators.ts`
 - **translateVscodeTheme**（function）— `src/design/theme-translators.ts`
+- **UnreadBadge**（function）— `src/design/ui.tsx`
 - **useDialogFocus**（function）— `src/design/overlay.tsx`
 - **useFold**（function）— `src/design/fold.ts`
 - **useIconSet**（function）— `src/design/icon-context.tsx`

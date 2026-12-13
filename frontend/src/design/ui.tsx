@@ -212,7 +212,7 @@ export const controlClass =
  * 底色来自 `colorFillSecondary` / `colorFillTertiary`）。
  * 不用阴影（D18），也不加第二通道（左色条）—— 选中的底色差已经比旧实现强 2.9 倍。
  */
-export function Row({ selected = false, className = "", children, onClick, testId, actions, status, leading, actionsAlwaysVisible = false, variant = "single", title, titleFallback = false, participants, meta, renaming = false, renameValue = "", onRenameChange, onRenameCommit, onRenameCancel }: {
+export function Row({ selected = false, className = "", children, onClick, testId, actions, status, leading, actionsAlwaysVisible = false, variant = "single", title, titleFallback = false, titleLead, participants, meta, renaming = false, renameValue = "", onRenameChange, onRenameCommit, onRenameCancel }: {
   selected?: boolean; className?: string; children?: ReactNode; onClick?: () => void; testId?: string;
   /**
    * 行内动作（hover 出现的图标按钮）。
@@ -279,6 +279,11 @@ export function Row({ selected = false, className = "", children, onClick, testI
   title?: string;
   /** 标题是回落的 id（用等宽 + nav-muted 显示，并给 title 提示）。 */
   titleFallback?: boolean;
+  /**
+   * 标题前的固定小图标（房间行用它区分「这是房间」）。
+   * 不进标题字符串：图标是结构，不是可读名 —— 读屏念到的标题必须仍是人类可读的那几个字。
+   */
+  titleLead?: ReactNode;
   /** two-line 的第二行开头（参与者头像）。 */
   participants?: ReactNode;
   /** two-line 的第二行正文（对端 · Task · 状态）。 */
@@ -342,10 +347,22 @@ export function Row({ selected = false, className = "", children, onClick, testI
                 onBlur={() => onRenameCancel?.()}
                 onClick={(event) => event.stopPropagation()}
                 className="min-w-0 rounded-control bg-surface px-1 text-body text-ink-900 ring-1 ring-accent" />
-            ) : (
+            ) : titleLead === undefined ? (
+              /*
+               * 没有图标时**保持原 DOM**（直接子 span）。这不是洁癖：`span.truncate` 作为
+               * flex-col 的直接子项会被 stretch 到整行宽；包进一层 row-flex 后它只剩内容宽，
+               * 行尾槽夹具（`[data-slot-fixture="bare"]`）的「标题右缘 = 行右缘」会当场变红。
+               */
               <span className={`truncate text-body ${titleFallback ? "font-mono text-nav-muted" : "text-ink-900"}`}
                 data-fallback={titleFallback ? "id" : undefined}
                 title={titleFallback ? "这条会话还没有标题（显示的是会话 id）" : undefined}>{title}</span>
+            ) : (
+              <span className="flex min-w-0 items-center gap-1.5">
+                <span className="shrink-0 text-ink-500" aria-hidden="true">{titleLead}</span>
+                <span className={`min-w-0 flex-1 truncate text-body ${titleFallback ? "font-mono text-nav-muted" : "text-ink-900"}`}
+                  data-fallback={titleFallback ? "id" : undefined}
+                  title={titleFallback ? "这条会话还没有标题（显示的是会话 id）" : undefined}>{title}</span>
+              </span>
             )}
             {/* 副行用 nav-muted 而不是 ink-500：ink-500 在 wash-hover / wash-selected 的合成底上
                 只有 4.10 / 4.03（浅色），低于 AA 4.5；nav-muted 达标（见 tokens.css 的头注）。 */}
@@ -419,6 +436,33 @@ export function Row({ selected = false, className = "", children, onClick, testI
         )}
       </span>
     </div>
+  );
+}
+
+/**
+ * 计数徽标的文本（`design-language.md` §5.2：超过 99 写 `99+`）。
+ *
+ * **一处实现**：导航轨角标、状态计数药丸、房间未读三种用法共用；
+ * 以前 App 的 `CountBadge` 与 `NavRail` 各写了一遍三元式。
+ */
+export function badgeTextOf(count: number): string {
+  return count > 99 ? "99+" : String(count);
+}
+
+/**
+ * 未读数字徽标（房间行 / 其它「有 N 条要你看」的位置）。
+ *
+ * 样式照 `design-language.md` §5.2：数字 + `success-soft` 底 + `success` 字 + `micro` + `tabular-nums`。
+ * 与状态点**同槽互斥**——调用方在同一格只放其中一种（那里就一个含义）。
+ */
+export function UnreadBadge({ count, label }: { count: number; label?: string }) {
+  if (count <= 0) return null;
+  const text = `${count} 条未读`;
+  return (
+    <span role="status" aria-label={label ?? text} title={label ?? text}
+      className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-success-soft px-1 text-micro font-medium leading-none tabular-nums text-success">
+      {badgeTextOf(count)}
+    </span>
   );
 }
 

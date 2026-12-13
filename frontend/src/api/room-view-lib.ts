@@ -1,0 +1,114 @@
+/**
+ * 房间视图的纯函数（R1 · F2）：合并 / mention 芯片 / 状态转移 / 发送失败文案。
+ *
+ * 为什么单独一个文件：这些规则由"两种到达路径"共同驱动（POST 回包 + 事件），
+ * 界面上偶发重复一条、排队位次不消失都很难复现。放成无 IO 的纯函数才能穷举测试。
+ * **本文件不许有运行时 import**（只有 `import type`）：Node 的 strip-types 测试直接加载它，
+ * 前端源码的 extensionless import 在这里解析不了（`room-view.ts` 持有 IO，由 Vite 打包）。
+ */
+import type { RoomMessage, RoomState } from "./rooms";
+
+/** B1 `mention_json` 的形状（`src/rooms/mentions.ts`）。 */
+export type MentionSummary = {
+  agents: string[];
+  users: string[];
+  all: boolean;
+  unknown: string[];
+};
+
+/**
+ * 合并消息（历史 + POST 回包 + `room_message` 事件都走这一条）：
+ * **按 id 去重**（事件与回包常常同时到达），**按 seq 升序**（服务端单调，不用时间戳排）。
+ * 同一 seq 不同 id 视为两条（不该发生；保留事实，不猜哪条对）。
+ */
+export function mergeRoomMessages(existing: readonly RoomMessage[], incoming: readonly RoomMessage[]): RoomMessage[] {
+  const byId = new Map<string, RoomMessage>();
+  for (const message of [...existing, ...incoming]) byId.set(message.id, message);
+  return [...byId.values()].sort((a, b) => a.seq - b.seq);
+}
+
+export type MentionChip = { kind: "agent" | "user" | "all" | "unknown"; id?: string; name: string };
+
+/**
+ * 成员显示名（R1·B5）：**只认后端下发的 `displayName`** —— 它与 `parseMentions` 是同一个函数
+ * （owner = profile 名、Agent = agent.json name、外部用户 = username），所以补全显示的名字
+ * 就是正文里要插入、后端能解析的名字。没有 `displayName`（旧后端/列表响应）才用宿主回落。
+ */
+export function memberDisplayNameOf(member: { displayName?: string | undefined }, fallback: string): string {
+  return member.displayName !== undefined && member.displayName !== "" ? member.displayName : fallback;
+}
+
+/**
+ * mention → 芯片（**以后端解析结果为准**，前端不重新扫正文）：
+ * 芯片按 agents → users → all → unknown 排列，同一类内按后端给的顺序（= 正文出现顺序）。
+ * `nameOf` 由宿主提供（agent 名来自 agents 清单，用户来自 profile），解析层不碰显示名。
+ */
+export function mentionChipsOf(
+  mentions: MentionSummary | undefined,
+  nameOf: (kind: "agent" | "user", id: string) => string,
+): MentionChip[] {
+  if (mentions === undefined) return [];
+  const chips: MentionChip[] = [];
+  for (const id of mentions.agents) chips.push({ kind: "agent", id, name: nameOf("agent", id) });
+  for (const id of mentions.users) chips.push({ kind: "user", id, name: nameOf("user", id) });
+  if (mentions.all) chips.push({ kind: "all", name: "全体成员" });
+  for (const word of mentions.unknown) chips.push({ kind: "unknown", name: word });
+  return chips;
+}
+
+/** 房间的即时状态：谁在跑、谁在排队（位置按 trigger_seq）、谁上一轮失败了。 */
+export type RoomPresence = {
+  running?: { agentId: string; triggerSeq: number };
+  pending: Array<{ agentId: string; triggerSeq: number }>;
+  /** agentId → 失败的 triggerSeq（下一条消息/下一轮开始时清掉）。 */
+  errors: Record<string, number>;
+};
+
+export function presenceOf(state: RoomState): RoomPresence {
+  const running = state.running?.[0];
+  return {
+    ...(running !== undefined ? { running: { agentId: running.agentId, triggerSeq: running.triggerSeq } } : {}),
+    pending: (state.pending ?? []).map((turn) => ({ agentId: turn.agentId, triggerSeq: turn.triggerSeq })),
+    errors: {},
+  };
+}
+
+/**
+ * `room_turn` 事件 → 新状态。事件只有 `queued | running | done | error` 四种（B2）：
+ * - running：该 Agent 从排队里拿走，进 running；清掉它上一轮的错误；
+ * - done/error：running 结束；error 记一条行内错误（事件里**没有**原因文本，UI 只说"失败了"）；
+ * - queued：入队（B2 目前不发这个事件，保留分支：收到时不把正在跑的挤掉）。
+ */
+export function applyRoomTurn(
+  presence: RoomPresence,
+  turn: { agentId: string; triggerSeq: number; state: string },
+): RoomPresence {
+  const withoutPending = presence.pending.filter((item) => item.agentId !== turn.agentId);
+  if (turn.state === "queued") {
+    const already = presence.pending.some((item) => item.agentId === turn.agentId);
+    return { ...presence, pending: already ? withoutPending : [...withoutPending, { agentId: turn.agentId, triggerSeq: turn.triggerSeq }] };
+  }
+  if (turn.state === "running") {
+    const errors = { ...presence.errors };
+    delete errors[turn.agentId];
+    return { running: { agentId: turn.agentId, triggerSeq: turn.triggerSeq }, pending: withoutPending, errors };
+  }
+  // done | error
+  const errors = { ...presence.errors };
+  if (turn.state === "error") errors[turn.agentId] = turn.triggerSeq;
+  const running = presence.running !== undefined
+    && presence.running.agentId === turn.agentId
+    && presence.running.triggerSeq === turn.triggerSeq
+    ? undefined
+    : presence.running;
+  return { ...(running !== undefined ? { running } : {}), pending: withoutPending, errors };
+}
+
+/** 发送失败的一句话（与读路径的 `failureTextOf` 分开：发送时用户已知自己在干什么，文案要说下一步）。 */
+export function sendFailureTextOf(failure: { kind: "timeout" | "network" | "http"; status?: number; message?: string }): string {
+  if (failure.kind === "timeout") return "发送超时：消息可能没发出去，重试一次";
+  if (failure.kind === "network") return "发送失败：连不上后端（网络中断或服务未运行）";
+  if (failure.status !== undefined && failure.status >= 500) return `发送失败：后端报错（HTTP ${failure.status}）`;
+  const reason = failure.message === undefined || failure.message === "" ? "" : ` · ${failure.message}`;
+  return `发送被拒绝（HTTP ${failure.status ?? "?"}${reason}）`;
+}

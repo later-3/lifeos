@@ -27,6 +27,22 @@ test("T49 焦点会话且页面可见时完成 → 不弹提示（用户正在�
   assert.equal(actions.some((a) => a.kind === "message"), true, "焦点会话的终态进消息管道");
 });
 
+// —— T76：房间会话的终态不弹完成提示（R1·B5）——
+// 房间会话被 B4 从普通会话列表隐藏，弹「已完成 · 查看」只会打开一个用户看不见的会话。
+// 只认事件里的 roomId 字段，不按 sessionId 前缀/标题猜。
+test("T76 done 带 roomId → 不弹完成提示（普通会话照旧弹）", async () => {
+  const roomDone = { ...done("B", "s9"), roomId: "r-1" };
+  const actions = routeEvent(roomDone, focusA, 0);
+  assert.equal(actions.some((a) => a.kind === "completion"), false, "房间会话不弹完成提示");
+  assert.equal(actions.some((a) => a.kind === "refresh-groups"), true, "列表刷新照旧");
+  // 对照：同一事件去掉 roomId（普通会话）仍然要弹
+  const ordinary = routeEvent(done("B", "s9"), focusA, 0);
+  assert.equal(ordinary.some((a) => a.kind === "completion"), true, "普通会话的完成提示不能一并抹掉");
+  // 空字符串不算房间（后端只会带非空 roomId；防御性用例）
+  const blank = routeEvent({ ...done("B", "s9"), roomId: "" }, focusA, 0);
+  assert.equal(blank.some((a) => a.kind === "completion"), true, "空 roomId 不当房间");
+});
+
 test("T50 基线之前的事件（快照之前的重放）一律丢弃", async () => {
   assert.deepEqual(routeEvent(done("B", "s9", 5), focusA, 5).map((a) => a.kind), ["drop"]);
 });

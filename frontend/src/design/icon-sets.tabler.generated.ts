@@ -53,6 +53,7 @@ import {
   IconTool as T_IconTool,
   IconTrash as T_IconTrash,
   IconUpload as T_IconUpload,
+  IconUsers as T_IconUsers,
   IconWand as T_IconWand,
   IconX as T_IconX,
 } from "@tabler/icons-react";
@@ -100,6 +101,7 @@ export const TABLER_ICONS: Record<string, IconComponent | null> = {
   "tool": T_IconTool,
   "trash": T_IconTrash,
   "upload": T_IconUpload,
+  "users": T_IconUsers,
   "wand": T_IconWand,
   "x": T_IconX,
 };

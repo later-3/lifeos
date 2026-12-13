@@ -53,6 +53,7 @@ import {
   Wrench as P_Wrench,
   Trash as P_Trash,
   UploadSimple as P_UploadSimple,
+  Users as P_Users,
   MagicWand as P_MagicWand,
   X as P_X,
 } from "@phosphor-icons/react";
@@ -97,6 +98,7 @@ export const PHOSPHOR_ICONS: Record<string, IconComponent | null> = {
   "tool": P_Wrench,
   "trash": P_Trash,
   "upload": P_UploadSimple,
+  "users": P_Users,
   "wand": P_MagicWand,
   "x": P_X,
 };

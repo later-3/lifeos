@@ -23,6 +23,11 @@ export type RouteEvent = {
   message?: string | undefined;
   /** `type === "row"` 时的局部补丁（任务 0005）。 */
   patch?: unknown;
+  /**
+   * 房间会话归属（R1·B5）：`turn` / `done` 事件带它时说明这条会话是房间内的隐藏会话
+   * （B4 从普通会话列表滤掉）。只认这个字段，**不按 sessionId 前缀/标题猜**。
+   */
+  roomId?: string | undefined;
 };
 
 export type RouteAction =
@@ -118,11 +123,16 @@ export function routeEvent(event: RouteEvent, focus: RouteFocus, baseline: numbe
     const actions: RouteAction[] = [{ kind: "refresh-groups", agentId }];
     if (matchesFocus) actions.push({ kind: "message", event });
     const watching = matchesFocus && focus.visible;
+    /*
+     * 房间会话不弹完成提示（R1·B5）：它被 B4 从普通会话列表隐藏，点「查看」只会打开
+     * 一个用户看不见的会话。**只认事件里的 `roomId` 字段** —— 不按 sessionId 前缀/标题猜。
+     */
+    const hiddenRoom = event.roomId !== undefined && event.roomId !== "";
     // 用户主动打断的回合不算"完成"，不弹提示（与服务端 aborted 的未读规则一致）
-    if (!watching && event.type === "done" && event.aborted !== true) {
+    if (!watching && event.type === "done" && event.aborted !== true && !hiddenRoom) {
       actions.push({ kind: "completion", agentId, sessionId, outcome: "done" });
     }
-    if (!watching && event.type === "error") {
+    if (!watching && event.type === "error" && !hiddenRoom) {
       actions.push({ kind: "completion", agentId, sessionId, outcome: "error" });
     }
     return actions;

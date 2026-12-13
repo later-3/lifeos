@@ -98,9 +98,11 @@ import { applyUserMessageEvent, type SelfSent } from "./api/user-message";
 import { turnNumbersOf } from "./api/turn-numbering";
 import { originsOf, type ThinkingOrigin } from "./api/thinking-origin";
 import { fetchJsonWithTimeout, failureLogOf, failureTextOf, withTimeout, type LoadFailure, type LoadResult } from "./api/fetch-timeout";
+import { timeAgo } from "./api/relative-time";
 import { createEventChannel } from "./api/event-channel";
 import { withThinkingSlot } from "./api/thinking-queue";
 import { PendingMessage, QueueBar, type PendingActions } from "./views/queue-panel";
+import type { RoomsSummary } from "./views/rooms-panel";
 import { NoticesPanel } from "./views/notices-panel";
 import { applyNotices, emptyNoticeState, markAllRead as markAllNoticesRead, markOneRead, unreadOf, type Notice, type NoticeState } from "./api/notice-state";
 import { loadToolPayload } from "./api/tool-payload";
@@ -109,7 +111,7 @@ import type { PeerTarget } from "./views/PeerPanel";
 import { NavRail } from "./design/rail";
 import { DragHandle, ResizeColumn } from "./design/resize-column";
 import { ConfirmDialog } from "./design/overlay";
-import { Button, ComposerButton, EmptyState, IconButton, Label, Row, SessionRow, Skeleton, ClickableRow, Spinner } from "./design/ui";
+import { badgeTextOf, Button, ComposerButton, EmptyState, IconButton, Label, Row, SessionRow, Skeleton, ClickableRow, Spinner } from "./design/ui";
 import { SessionTreeToggle } from "./views/session-tree-toggle";
 import { buildHeaderSegments, findSessionRow, headerTaskOf, headerTitleOf, joinHeaderSegments, taskTitleKey } from "./api/header-strip";
 import { reviewPathFromCache, reviewSourcesPath, withReviewPath } from "./api/review-sources-url";
@@ -144,6 +146,11 @@ const FilePanel = lazy(() => import("./views/FilePanel").then((m) => ({ default:
 const FileTree = lazy(() => import("./views/FileTree").then((m) => ({ default: m.FileTree })));
 const DirectoryPicker = lazy(() => import("./views/DirectoryPicker").then((m) => ({ default: m.DirectoryPicker })));
 const PeerPanel = lazy(() => import("./views/PeerPanel").then((m) => ({ default: m.PeerPanel })));
+/*
+ * 房间列表（R1 · F1）：只有点了左栏「房间」才需要 —— 独立 chunk，不进首屏（≤230000 B）。
+ * 与上面几个面板同一套 `LazyPanel` 边界（加载态 + 失败重试），不另写 Suspense。
+ */
+const RoomsPanel = lazy(() => import("./views/rooms-panel").then((m) => ({ default: m.RoomsPanel })));
 
 // 三级级联菜单：第1列 Agent → 第2列 其 Projects → 第3列 该项目的所有事情 → 主区聊天。
 // 折叠态统一走 44px 单轨（design/rail.tsx），成本不随层数增长；宽度全部由 design/layout.ts 计算。
@@ -215,7 +222,7 @@ type UsageSummary = { input: number; output: number; cacheRead: number; cacheWri
  */
 function CountBadge({ count, kind, unit }: { count: number; kind: "running" | "unreadDone" | "unreadError"; unit: "会话" }) {
   if (count <= 0) return null;
-  const text = count > 99 ? "99+" : String(count);
+  const text = badgeTextOf(count);
   const label = kind === "running"
     ? `${count} 个${unit}正在工作`
     : kind === "unreadDone"
@@ -363,7 +370,7 @@ type Message = {
 type Group = import("./hooks/types").Group;
 // 流事件（思考/文本/工具）与运行边界（done/error）都在一条 SSE 上；事件名 = 事件类型。
 type TurnEventSegment = { type: "turn"; turnId: string; state: "running" | "done" | "error" };
-type AgentEvent = { seq: number; agentId?: string; sessionId?: string } & (StreamEvent | { type: "done" } | { type: "error"; message?: string } | { type: "agents_changed" } | TurnEventSegment);
+type AgentEvent = { seq: number; agentId?: string; sessionId?: string; roomId?: string } & (StreamEvent | { type: "done" } | { type: "error"; message?: string } | { type: "agents_changed" } | TurnEventSegment);
 
 const LAST_AGENT = "lifeos.lastAgent";
 /**
@@ -410,18 +417,6 @@ function formatElapsed(ms: number, tick: number): string {
   if (minutes < 60) return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
   const hours = Math.floor(minutes / 60);
   return `${hours}h ${String(minutes % 60).padStart(2, "0")}m`;
-}
-
-function timeAgo(iso: string): string {
-  const diff = Date.now() - new Date(iso).getTime();
-  const min = Math.floor(diff / 60000);
-  if (min < 1) return "刚刚";
-  if (min < 60) return `${min}分钟前`;
-  const hours = Math.floor(min / 60);
-  if (hours < 24) return `${hours}小时前`;
-  if (hours < 48) return "昨天";
-  const date = new Date(iso);
-  return `${date.getMonth() + 1}月${date.getDate()}日`;
 }
 
 /** 列头：40px，11px 小标签 + 收起钮（唯一收起入口）。列头只写"这一列是什么"，徽标留给行内数据。 */
@@ -1003,6 +998,18 @@ function OwnerApp({ principal }: { principal: Principal }) {
   const [loadFailure, setLoadFailure] = useState<LoadFailure | undefined>();
   /** 会话列表（`/groups`）失败：有缓存时只是提示，无缓存时列表出错误态。 */
   const [groupsFailure, setGroupsFailure] = useState<LoadFailure | undefined>();
+  /**
+   * 房间（R1 · F1）：左栏最上方的独立入口 + 第 2 列的房间列表。
+   *
+   * **懒加载**：列表的取数、三态与行内容全在 `views/rooms-panel.tsx`（独立 chunk，
+   * 只有点「房间」才下载）。主 chunk 只留两个数字（入口绿点 / 列头计数，见 `roomsSummary`）
+   * 与一个"重新取"的计数器 —— 首屏 ≤230000 B 的任务书约束。
+   */
+  const [roomsMode, setRoomsMode] = useState(false);
+  const [roomsSummary, setRoomsSummary] = useState<RoomsSummary | undefined>();
+  /** 每次 +1 = 让房间列表重取一次（进入模式 / 列头刷新）。 */
+  const [roomsReloadToken, setRoomsReloadToken] = useState(0);
+  const [selectedRoomId, setSelectedRoomId] = useState<string | undefined>();
   /**
    * 会话树异常的**去重登记**（Task 0006 · reviewer P1）：孤儿是常态，每次列表重建都会重新算出同一批，
    * 不设闸就是刷屏。只放 sessionId，不做业务判断；`anomalyLogEntriesOf` 是纯函数，这里只持有 Set。
@@ -3007,6 +3014,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   }
 
   async function openSession(a: Agent, sid: string, scope?: ProjectScope) {
+    // 打开任何会话 = 离开房间列表（第 2 列切回会话视图）；房间模式的入口不会被"自动"留在身后。
+    setRoomsMode(false);
     if (!isOwner) {
       /*
        * B2：访客**不能**走访主的会话详情端点（`GET /api/agents/.../sessions/:id`）。
@@ -3102,6 +3111,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   }
 
   async function selectAgent(a: Agent) {
+    // 切助手 = 离开房间模式（助手行与房间入口是同一列里的两个选择，选中态互斥）。
+    setRoomsMode(false);
     if (!isOwner) {
       // B2：访客的"切助手"不走 `/groups`（主人端点），直接用已取到的 guest 分组。
       setAgent(a);
@@ -3391,6 +3402,13 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     syncSlotsFromRows(id, applied);
     setGroupsFailure(fetched.failure);
     return applied;
+  }
+
+  /** 进入房间模式：展开第 2 列并让列表取一次（重复点 = 刷新）。 */
+  function openRooms() {
+    setRoomsMode(true);
+    setShowGroups(true);
+    setRoomsReloadToken((token) => token + 1);
   }
 
   /** 记下列表里每个会话属于哪个 Agent（Agent 级注意点用）。 */
@@ -5542,6 +5560,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 页面不写条件组合——写在这就只剩"按结论画"，不会再有人加出"骨架 + 真实行同框"那种组合。
    */
   const sessionRowCount = groups.reduce((sum, group) => sum + group.sessions.length, 0);
+  /** 房间总未读（助手列入口的绿点）：列表未取回/读失败时不给（未知不当 0）。 */
+  const roomsUnread = roomsSummary?.unread ?? 0;
   const agentSurface = listSurfaceOf({ ready: agentsReady, count: agents.length, mode: surfaceMode });
   const sessionSurface = listSurfaceOf({ ready: groupsReady, count: groups.length, mode: surfaceMode, failed: groupsFailure !== undefined });
   /** 日期分桶的 now：每次渲染取一次（跨天后的首次重渲染自动迁移桶，拍板 D2）。 */
@@ -5555,6 +5575,30 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           <ResizeColumn resizeKey="c1" width={box.c1} ariaLabel="助手列" onStart={(event) => beginDrag("c1", event)}
             className="flex-col border-r border-nav-line bg-nav-bg">
             <ColumnHeader label="助手" count={columnCountOf({ ready: agentsReady, count: agents.length })} onHide={() => setShowNav(false)} />
+            {/*
+              房间入口（R1 · F1）：助手列最上方，与助手行同一套 Row / 选中语言。
+
+              **必须在 `agent-rows` 滚动容器之外**：
+              `[data-shot-mask="agent-rows"] [role="button"]` 是既有测试抓「第一个助手行」的锚点
+              （ui-contract / boot-frames / layer-paint / session-tree 都这么用）。
+              把房间行塞进去，它们会把房间当成助手点。
+
+              仅主人可见：B1 的 `/api/rooms` 全 owner-only（访客 403），对访客画入口 = 假控件。
+              未读绿点与助手行的状态点同一语言；加载前不画（未知不是 0）。
+            */}
+            {isOwner && (
+              <div className="shrink-0 px-2 pb-1">
+                <Row testId="rooms-entry" selected={roomsMode} onClick={openRooms}
+                  status={roomsUnread > 0
+                    ? <span className="h-1.5 w-1.5 rounded-full bg-success" data-state-dot="room-unread" title={`${roomsUnread} 条房间未读`} />
+                    : undefined}>
+                  <span className="flex h-5.5 w-5.5 shrink-0 items-center justify-center rounded-full bg-wash-chip text-ink-500">
+                    <AppIcon name="users" size={14} />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate">房间</span>
+                </Row>
+              </div>
+            )}
             {/* 助手行是用户数据（名字、增减助手都会变）：截图基线只比骨架（规范 2.9） */}
             <div ref={agentListRef} onScroll={onAgentListScroll} className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-2 pb-2" data-shot-mask="agent-rows">
               {/*
@@ -5613,7 +5657,29 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         <>
           <ResizeColumn resizeKey="c2" width={box.c2} ariaLabel="会话列" onStart={(event) => beginDrag("c2", event)}
             testId="groups-panel" className="flex-col border-r border-nav-line bg-nav-bg">
-            <GroupsColumnHeader count={columnCountOf({ ready: groupsReady, count: sessionRowCount, failed: groupsFailure !== undefined })} onHide={() => setShowGroups(false)} />
+            {/*
+              同一列，两种内容（R1 · F1）：`roomsMode` 时它是房间列表，否则是项目→会话。
+              **列头是同一个组件**（label 换掉），不是第二份列；刷新钮只在房间模式给 ——
+              房间 B1 还没有 `/api/events`，列表不会自己动；会话列靠 SSE，不需要它。
+            */}
+            <GroupsColumnHeader
+              {...(roomsMode ? { label: "房间" } : {})}
+              count={roomsMode
+                ? columnCountOf({ ready: roomsSummary?.ready ?? false, count: roomsSummary?.count ?? 0, failed: roomsSummary?.failed })
+                : columnCountOf({ ready: groupsReady, count: sessionRowCount, failed: groupsFailure !== undefined })}
+              onHide={() => setShowGroups(false)}
+              {...(roomsMode ? { onRefresh: () => setRoomsReloadToken((token) => token + 1) } : {})} />
+            {roomsMode ? (
+              /* 房间列表：独立 chunk（RoomsPanel 是 lazy）。用户数据（标题/成员/时间）→ 遮罩。 */
+              <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2" data-shot-mask="room-rows">
+                <LazyPanel loading={<ListSkeleton rows={4} />}>
+                  <RoomsPanel reloadToken={roomsReloadToken} onSummary={setRoomsSummary}
+                    selectedRoomId={selectedRoomId} onSelect={setSelectedRoomId}
+                    agents={agents} profile={profile} liveEvents={liveEvents} />
+                </LazyPanel>
+              </div>
+            ) : (
+            <>
             {/* 行内容=用户数据（名称/计数会变）：截图基线只比骨架，不把数据纳入契约 */}
             <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2" data-shot-mask="session-rows">
               {/* 同助手列：骨架 / 真空态 / 内容三选一，互斥（Task 0019）。
@@ -5879,6 +5945,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               <PanelFooter>
                 <AddProjectButton onClick={() => setAddingProject(true)} />
               </PanelFooter>
+            )}
+            </>
             )}
           </ResizeColumn>
         </>
@@ -6285,7 +6353,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       )}
 
       {/* 主区 · 聊天（历史作为右侧并列列，不覆盖） */}
-      <div className="flex h-full min-w-0 flex-1 flex-col bg-surface">
+      {/* `data-chat-column` + `relative`：房间视图（F2）的 portal 挂点（覆盖 header/main/footer）。 */}
+      <div className="relative flex h-full min-w-0 flex-1 flex-col bg-surface" data-chat-column>
         {/* B3：访客用同一个对话区组件（MessageView + 同一套流式状态机），不是第二套界面。 */}
         {guestTransport && sessionId !== undefined && (
           <LazyPanel loading={<div className="flex h-full items-center justify-center"><Spinner size={16} /></div>}>

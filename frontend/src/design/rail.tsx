@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { badgeTextOf } from "./ui";
 
 /**
  * 左侧图标轨（Task 0009 · 布局模型 L1，2026-11-09 用户二次裁决后定稿）。
@@ -87,7 +88,7 @@ export function NavRail({ groups, bottom }: {
         <span className="relative">{tab.icon}</span>
         {tab.badge !== undefined && tab.badge > 0 && (
           <span className="pointer-events-none absolute -right-0.5 -top-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full border border-nav-edge bg-surface px-1 text-micro font-semibold tabular-nums text-ink-900">
-            {tab.badge > 99 ? "99+" : tab.badge}
+            {badgeTextOf(tab.badge)}
           </span>
         )}
       </button>

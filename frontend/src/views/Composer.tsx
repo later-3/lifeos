@@ -119,8 +119,9 @@ type Props = {
   /**
    * 房间模式（Task 0001 · D6）：有值时输入 `@` 弹成员选择器。
    * 选中的 agentId 由 handle 的 getMention 交给 App；正文只保留人读的 `@名字`。
+   * `kind` 只是选择器右侧的角色提示（人 / Agent），不参与正文与匹配。
    */
-  mentionMembers?: readonly { agentId: string; name: string }[];
+  mentionMembers?: readonly { agentId: string; name: string; kind?: string }[];
   busy: boolean;
   isMobile: boolean;
   /** 桌面上图片入口在 SessionBar 里；空会话时 SessionBar 不渲染，入口回落到输入框（既有行为）。 */
@@ -438,7 +439,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer({
                 className={`gap-2 px-2 py-1.5 text-meta ${index === mentionQuery.index ? "bg-hover text-ink-900" : "text-ink-700"}`}>
                 <span className="shrink-0">@</span>
                 <span className="min-w-0 truncate">{member.name}</span>
-                <span className="ml-auto min-w-0 truncate text-micro text-ink-500">{member.agentId}</span>
+                <span className="ml-auto min-w-0 truncate text-micro text-ink-500">{member.kind ?? member.agentId}</span>
               </ClickableRow>
             ))}
           </div>
