@@ -878,6 +878,13 @@ function OwnerApp({ principal }: { principal: Principal }) {
   /** busy 属于哪个会话：切会话/切 Agent 后旧 busy 不得拿去对账新会话（C120）。 */
   const busySessionRef = useRef<string | undefined>(undefined);
   const submittingRef = useRef(false);    // 防快速连按 Enter 重复提交
+  /*
+   * 在途提交的**共享落定 promise**（0016）：建会话/新回合提交在途时，后来的 sendText
+   * 不再静默丢弃，而是 await 同一份 promise 落定后带最新事实重走（busy→入队 / idle→新回合）。
+   * ref 挂 promise、不做数组：不造第二套前端队列，窗口期每条各自 POST，服务端队列一次吃完。
+   */
+  const createSessionWaiterRef = useRef<Promise<string> | undefined>(undefined);
+  const submitSettleRef = useRef<Promise<void> | undefined>(undefined);
   const lastEventAtRef = useRef(0);       // 心跳：最近一次流事件时间（判断"跑丢了"）
   const lostCheckRef = useRef(false);    // 判丢检查互斥（异步查 running 时不要重入）
   /**
@@ -1547,6 +1554,14 @@ function OwnerApp({ principal }: { principal: Principal }) {
    */
   const clearInput = useCallback(() => { composerRef.current?.clear(); }, []);
   const fillInput = useCallback((text: string) => { composerRef.current?.setText(text); }, []);
+  /**
+   * 判空回填（0016）：失败回填前先看输入框——用户在等落定期间可能又打了字，
+   * 直接 setText 会冲掉刚写的。非空 → 不动输入框，只保留调用方的 toast。
+   */
+  const fillInputGuarded = useCallback((text: string) => {
+    if ((composerRef.current?.getText() ?? "").trim() !== "") return;
+    composerRef.current?.setText(text);
+  }, []);
 
   /**
    * 本会话的输入历史（最近一条在前）—— Task 0012。
@@ -4661,102 +4676,151 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     let sid = sessionId;
     let createdJustNow = false;      // 本次发送才建的会话（失败补偿要删掉它，见下）
     if (sid === undefined) {
-      if (selectedProjectId === undefined || submittingRef.current || busyRef.current) return;
-      submittingRef.current = true;
-      clearInput();
-      try {
-        const created = await fetch(`/api/agents/${agent.id}/projects/${selectedProjectId}/sessions`, { method: "POST" });
-        if (!created.ok) {
-          const body = await created.json().catch(() => ({}) as { error?: { message?: string } });
-          toast(body.error?.message ?? "新建会话失败", "error");
-          fillInput(text);
+      /*
+       * 0016：原来这里三条件合并成一句静默 `return`——建会话窗口（POST /sessions 在途，
+       * 亚秒级）内的连发被无提示、无回填地吃掉。拆开，各自给出路：
+       */
+      if (selectedProjectId === undefined) {
+        // 确实无法提交：可见提示 + 判空回填
+        toast("请先选择一个项目再发送", "error");
+        fillInputGuarded(text);
+        return;
+      }
+      if (busyRef.current) {
+        // 没有 sid 却 busy（异常态）：宁可提示，不可静默
+        toast("上一回合仍在运行，稍候再发送", "error");
+        fillInputGuarded(text);
+        return;
+      }
+      if (submittingRef.current) {
+        /*
+         * 建会话在途：await **同一次**建会话（共享 waiter），不建第二个会话——POST /sessions
+         * 全程恰好 1 次（契约测试断言 =1）。落定后继续往下：首条的续体已同步置 busy →
+         * 本条落进下方入队分支，每条各自 POST，服务端队列一次吃完（不丢、不合并）。
+         */
+        const waiter = createSessionWaiterRef.current;
+        if (waiter === undefined) { toast("发送未完成，请重试", "error"); fillInputGuarded(text); return; }   // 防御：不应发生
+        try {
+          sid = await waiter;
+        } catch {
+          toast("发送未完成：会话创建失败", "error");   // 首条的 catch 已 toast 具体原因；本条判空回填
+          fillInputGuarded(text);
           return;
         }
-        const createdId = ((await created.json()) as { sessionId: string }).sessionId;
-        sid = createdId;
-        createdJustNow = true;
-        /*
-         * 乐观插入（T2 · P5）：行是**已经发生的事实**（会话 id 刚由服务端返回、项目就是当前选中的），
-         * 先插进去，用户按发送后列表立刻有反应（≤100 ms），不用等一次 `/groups`（隧道 0.73–0.88 s）。
-         * 服务端行（带真实标题/counts）到达后按 sessionId 覆盖（`api/optimistic-row.ts`）。
-         */
-        const createdProject = groups.find((group) => group.project.id === selectedProjectId)?.project
-          ?? { id: selectedProjectId ?? "", name: selectedProjectId ?? "", isDefault: false };
-        const optimistic = optimisticRowOf({
-          sessionId: createdId,
-          agentId: agent.id,
-          project: { id: createdProject.id, name: createdProject.name },
-          text,
-          at: new Date().toISOString(),
-        });
-        optimisticRows.current.set(createdId, { row: optimistic, expiresAt: Date.now() + OPTIMISTIC_TTL_MS });
-        setGroups((previous) => insertRow(previous, optimistic));
-        setSessionId(createdId);
-        setMessages([]);
-        void reloadGroups();
-      } catch {
-        toast("网络错误：新建会话失败", "error");
-        fillInput(text);
-        return;
-      } finally {
-        submittingRef.current = false;
+      } else {
+        submittingRef.current = true;
+        clearInput();
+        const waiter = (async () => {
+          let created: Response;
+          try {
+            created = await fetch(`/api/agents/${agent.id}/projects/${selectedProjectId}/sessions`, { method: "POST" });
+          } catch {
+            throw new Error("网络错误：新建会话失败");
+          }
+          if (!created.ok) {
+            const body = await created.json().catch(() => ({}) as { error?: { message?: string } });
+            throw new Error(body.error?.message ?? "新建会话失败");
+          }
+          return ((await created.json()) as { sessionId: string }).sessionId;
+        })();
+        createSessionWaiterRef.current = waiter;
+        try {
+          sid = await waiter;
+          createdJustNow = true;
+          /*
+           * 乐观插入（T2 · P5）：行是**已经发生的事实**（会话 id 刚由服务端返回、项目就是当前选中的），
+           * 先插进去，用户按发送后列表立刻有反应（≤100 ms），不用等一次 `/groups`（隧道 0.73–0.88 s）。
+           * 服务端行（带真实标题/counts）到达后按 sessionId 覆盖（`api/optimistic-row.ts`）。
+           */
+          const createdProject = groups.find((group) => group.project.id === selectedProjectId)?.project
+            ?? { id: selectedProjectId ?? "", name: selectedProjectId ?? "", isDefault: false };
+          const optimistic = optimisticRowOf({
+            sessionId: sid,
+            agentId: agent.id,
+            project: { id: createdProject.id, name: createdProject.name },
+            text,
+            at: new Date().toISOString(),
+          });
+          optimisticRows.current.set(sid, { row: optimistic, expiresAt: Date.now() + OPTIMISTIC_TTL_MS });
+          setGroups((previous) => insertRow(previous, optimistic));
+          setSessionId(sid);
+          setMessages([]);
+          void reloadGroups();
+        } catch (cause) {
+          toast(cause instanceof Error ? cause.message : "新建会话失败", "error");
+          fillInputGuarded(text);
+          return;
+        } finally {
+          submittingRef.current = false;
+          createSessionWaiterRef.current = undefined;
+        }
       }
     }
-    if (busyRef.current) {
-      /*
-       * 运行中发消息 → **进排队**（E 阶段：我们自己的队列，不是 Pi 的 steer）。
-       *
-       * 用户的动作只有两个：发消息（运行中就排队）、打断（Esc）。没有"插话"这个概念。
-       * 队列由服务端持有（`state/queued/`），这里只发一条请求，界面等 `queue_changed` 回来才更新 ——
-       * 前端自己往数组里 push 会与服务端那份漂移（刷新就露馅）。
-       *
-       * 空闲时被后端判 409 `session_idle`（时间差，这一轮刚好结束）→ 改发普通新回合，
-       * 不吞掉用户这条输入。
-       */
-      /*
-       * `images` 随消息排队（2026-12-02 缺陷修复）：之前这条请求只带 text ——
-       * 用户附图 + 会话在跑 → 图被静默丢弃（下面还把附件清了，用户以为发出去了）。
-       * 与新回合分支（下方 `toRequestImages(pending)`）同一形状。
-       */
-      const queuedImages = pending.length > 0 ? toRequestImages(pending) : undefined;
-      const response = await fetch(`/api/agents/${agent.id}/sessions/${sid}/messages`, {
+    /*
+     * 忙时入队尝试（B3 服务端队列，E 阶段语义）。0016 提成局部函数：
+     * 「在途提交落定后重查 busy」的路径要**重试同一次入队**——同一件事只有一处实现。
+     * 返回 "idle" = 服务端判空闲（时间差，这一轮刚好结束）→ 调用方落到普通新回合；
+     * 其余结局（入队成功 / 明确拒绝 / 网络错误）都已就地反馈，调用方直接 return。
+     *
+     * 用户的动作只有两个：发消息（运行中就排队）、打断（Esc）。没有"插话"这个概念。
+     * 队列由服务端持有（`state/queued/`），这里只发一条请求，界面等 `queue_changed` 回来才更新 ——
+     * 前端自己往数组里 push 会与服务端那份漂移（刷新就露馅）。
+     * `images` 随消息排队（2026-12-02 缺陷修复）：与新回合分支同一形状。
+     */
+    const attemptEnqueue = async (enqSid: string, enqText: string, enqPending: PendingImage[]): Promise<"queued" | "idle" | "failed" | "network"> => {
+      const queuedImages = enqPending.length > 0 ? toRequestImages(enqPending) : undefined;
+      const response = await fetch(`/api/agents/${agent.id}/sessions/${enqSid}/messages`, {
         method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify(queuedImages !== undefined ? { text, images: queuedImages, behavior: "followUp" } : { text, behavior: "followUp" }),
+        body: JSON.stringify(queuedImages !== undefined ? { text: enqText, images: queuedImages, behavior: "followUp" } : { text: enqText, behavior: "followUp" }),
       }).catch(() => undefined);
       if (response?.status === 409 && (await response.json().catch(() => ({ }) as { error?: { code?: string } })).error?.code === "session_idle") {
-        // 刚好空闲了：落到下方普通发送（不提示"改为新回合"——用户没做错任何事）
+        // 刚好空闲了：落到普通发送（不提示"改为新回合"——用户没做错任何事）
         busyRef.current = false; busySessionRef.current = undefined; setBusy(false);
-      } else if (response?.ok === true) {
+        return "idle";
+      }
+      if (response?.ok === true) {
         /*
-         * 清输入用 main 提取的 `clearInput()`（Task 0043 输入框独立化），
-         * 但**不**设 `busySessionRef` / **不**往 `messages` 塞这条 user 消息 ——
-         * 它还在队列里没发出去（E 阶段的语义，见下方 toast）。
-         * `images` 已随消息入队（2026-12-02 缺陷修复）：附件托盘同清（它们在队列里，不在草稿里）。
+         * 清输入用 `clearInput()`（Task 0043 输入框独立化），但**不**设 `busySessionRef` /
+         * **不**往 `messages` 塞这条 user 消息——它还在队列里没发出去；真发出去时服务端会跑
+         * 一轮并落盘，消息列表按服务端事实渲染（否则用户会看到"我说了两遍"）。
+         * `images` 已随消息入队：附件托盘同清（它们在队列里，不在草稿里）。
          */
         clearInput();
-        if (pending.length > 0) { setAttachments([]); attachmentsRef.current = { key: draftKey, images: [] }; }
+        if (enqPending.length > 0) { setAttachments([]); attachmentsRef.current = { key: draftKey, images: [] }; }
+        toast(enqPending.length > 0 ? `已排队（含 ${enqPending.length} 张图片）：本轮结束后自动发送` : "已排队：本轮结束后自动发送");
+        return "queued";
+      }
+      if (response !== undefined) {
         /*
-         * 不往 messages 里塞这条 user 消息：它还没发出去（在队列里）。
-         * 真发出去时服务端会跑一轮并落盘，消息列表按服务端事实渲染
-         * （否则用户会看到"我说了两遍"：队列里一条 + 消息流里一条）。
-         */
-        toast(pending.length > 0 ? `已排队（含 ${pending.length} 张图片）：本轮结束后自动发送` : "已排队：本轮结束后自动发送");
-        return;
-      } else if (response !== undefined) {
-        /*
-         * 入队被明确拒绝（如 queue_failed）：**给出失败原因并停住**。
-         * 之前没有这个分支 —— 4xx 会静默掉进下方普通发送分支，用户不知道刚才那次入队失败了。
-         * 附件与草稿都不动（用户改一改可以重发）。
+         * 入队被明确拒绝（如 queue_failed）：给出失败原因并停住——4xx 不静默掉进普通发送分支。
+         * 连发窗口里输入框已被首条清空：判空回填，用户改一改可以重发。
          */
         const body = await response.json().catch(() => ({}) as { error?: { message?: string } });
         setTailError(body.error?.message ?? `排队失败（${response.status}）`);
         busyRef.current = false; busySessionRef.current = undefined; setBusy(false);
-        return;
+        fillInputGuarded(enqText);
+        return "failed";
       }
-      // response === undefined（网络错误）：什么都不动 —— 草稿与附件都保留，用户重按 Enter 即可
+      // 网络错误：连发窗口里输入框已被首条清空 → 判空回填；否则不动（用户重按 Enter 即可）
+      fillInputGuarded(enqText);
+      return "network";
+    };
+    if (busyRef.current) {
+      if ((await attemptEnqueue(sid, text, pending)) !== "idle") return;
     }
-    if (submittingRef.current) return;
+    /*
+     * 0016：原来这里 `if (submittingRef.current) return;` ——入队被判 409 session_idle 回落、
+     * 撞上在途的新回合提交时，本条文本静默消失。改为：**等在途落定 → 重查 busy** →
+     * busy 重试入队（上面的 helper，同一处实现），idle 走新回合。
+     */
+    if (submittingRef.current) {
+      const settle = submitSettleRef.current;
+      if (settle !== undefined) await settle.catch(() => undefined);
+      if (busyRef.current && (await attemptEnqueue(sid, text, pending)) !== "idle") return;
+    }
     submittingRef.current = true;
+    let settleSubmit!: () => void;
+    submitSettleRef.current = new Promise<void>((resolve) => { settleSubmit = resolve; });   // 在途者等待点（上方）
     setTailError(undefined);             // 用户发起新动作：清掉上一次的失败残留（tailError 的唯一清理点之一）
     activeTurnIdRef.current = null;      // C119：新回合等 turn(running) 事件来认领 turnId
     clearInput();                       // 事务开始：清该会话草稿（失败会回填）
@@ -4786,7 +4850,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       setTailError(message);
       toast(message, "error");           // 立刻可见，用户马上知道"没发出去"以及为什么
       setMessages((list) => list.slice(0, -1));   // 撤掉乐观插入的那条空 assistant，不伪造一条假回复
-      fillInput(text);                  // 失败回填草稿
+      fillInputGuarded(text);                  // 失败回填草稿（0016 判空：等落定期间用户又打了字则只 toast）
       // 批注也要回填：否则"发送失败"等于把用户刚写的一批批注也弄丢了
       const snapshot = pendingAnnoRestore.current;
       if (snapshot !== undefined) { anno.restore(snapshot); pendingAnnoRestore.current = undefined; }
@@ -4862,6 +4926,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       fail("[出错] 网络错误");
     } finally {
       submittingRef.current = false;
+      submitSettleRef.current = undefined;   // 0016：先撤等待点再结算，新等待者不会拿到已结算的旧 promise
+      settleSubmit();
     }
   }
 
