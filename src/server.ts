@@ -154,8 +154,8 @@ import { isSafeSegment } from "./safe-segment.ts";
 import { parseOriginInput } from "./turn-origin.ts";
 import { registerGuestRoutes } from "./guest/routes.ts";
 import { registerRoomRoutes } from "./rooms/routes.ts";
-import { onRoomMessage } from "./rooms/scheduler.ts";
-import { finishRoomTurn, resetStaleRunningTurns, setRoomMessageListener } from "./rooms/store.ts";
+import { onRoomMessage, resumeStaleRoomTurns } from "./rooms/scheduler.ts";
+import { finishRoomTurn, setRoomMessageListener } from "./rooms/store.ts";
 import { identityGate, readIdentityUser, resolvePrincipal } from "./identity.ts";
 import { apiAccessOf, routeAllows } from "./authorize/routes.ts";
 import { readUser as readGuestUser } from "./guest/users.ts";
@@ -2326,11 +2326,12 @@ app.use(async (c, next) => {
   // 先广播 room_message，再 scheduleRoomTurns（被 @ 才跑）；用户/投影两条写入路径都经这里。
   setRoomMessageListener(onRoomMessage);
 
-  // 启动期一次性复位（B7 · Fix 1）：进程刚起内存里不可能有真跑的回合 ——
-  // 残留 running（上次进程中途退出留下的）全部翻 error，否则该房间永久静默死。
-  const stale = resetStaleRunningTurns();
+  // 启动期一次性复位（B7 · Fix 1）+ 逐房拉起（B9 · #112）：进程刚起内存里不可能有真跑的回合 ——
+  // 残留 running（上次进程中途退出留下的）全部翻 error，否则该房间永久静默死；
+  // 然后对受影响的每个房间各调一次 runNext —— 排队中的 queued 不等下一条消息直接开跑。
+  const stale = resumeStaleRoomTurns();
   if (stale.changed > 0) {
-    void log.info("rooms", "startupReset", "启动复位陈旧 running 回合", {
+    void log.info("rooms", "startupReset", "启动复位陈旧 running 回合并拉起排队回合", {
       details: { changed: stale.changed, roomIds: stale.roomIds },
     });
   }

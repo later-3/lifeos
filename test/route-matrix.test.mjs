@@ -48,8 +48,9 @@ after(async () => {
 
 /** 从源码抓 `/api/*` 路由（method + 路径）。**源码是唯一事实源**：枚举跟着注册点走 ——
  * 路由段拆在各自模块（`registerGuestRoutes` / `registerRoomRoutes` 一行接入 server.ts），
- * 只读 server.ts 会漏掉整段路由（B7 · Fix 5 实测漏 36 条：访客 29 + 房间 7，`:roomId` 替换成了死代码）。
- * 新增 `register*Routes` 模块时把文件加进这个清单；漏登记的表现是抓到的路由数下降、活性下限变红。 */
+ * 只读 server.ts 会漏掉整段路由（B7 · Fix 5 实测漏 36 条：访客 29 + 房间 7；当时的探针还带着
+ * 已不存在的 `:roomId` 替换，B9 已删）。新增 `register*Routes` 模块时把文件加进这个清单；
+ * 漏登记的表现是抓到的路由数下降、活性下限变红。 */
 async function routesFromSource() {
   const files = ["server.ts", "guest/routes.ts", "rooms/routes.ts"];
   const found = new Map();
@@ -62,10 +63,9 @@ async function routesFromSource() {
   return [...found.values()];
 }
 
-/** 把 `:param` 换成具体值（路由存在性不是本用例要验的，403 在处理器之前就返回）。 */
+/** 把 `:param` 换成具体值（路由存在性不是本用例要验的，403 在处理器之前就返回）。 rooms 路由用 `:id`。 */
 const concrete = (path) => path
   .replace(":id", AGENT)
-  .replace(":roomId", "probe-room")
   .replace(":pid", "workspace")
   .replace(":sessionId", "probe-session-0000")
   .replace(":entryId", "probe-entry")

@@ -36,6 +36,7 @@ import {
   readRoom,
   readRoomMessagesBetween,
   readRoomState,
+  resetStaleRunningTurns,
   setAgentCursor,
   setRoomTurnSession,
   tryClaimNextTurn,
@@ -181,8 +182,22 @@ export function scheduleRoomTurns(message: RoomMessage): void {
 
 // ---- 抢占与执行 ----
 
-/** 取下一条：抢到就异步执行；没抢到且队列非空 → 记一次 debug（D1 追加项："为什么没跑"可查）。 */
-function runNext(roomId: string): void {
+/**
+ * 启动复位 + 逐房拉起（B9 · #112）：残留 running 翻 error 之后，对受影响的每个房间
+ * 各调一次 `runNext`。只复位不拉起的话，复位后房间仍要等下一条消息才动——
+ * 排队中的 queued 明明有活却白等（重启场景：kill 前刚入队的那条）。
+ * 调度本体零新写：拉起就是 runNext（tryClaimNextTurn 抢到 → executeTurn，收尾 finally 链式拉起）。
+ * server 启动序列调用；executor 用默认真依赖，回合失败照常翻 error（不把房间挂死）。
+ */
+export function resumeStaleRoomTurns(): { changed: number; roomIds: string[] } {
+  const stale = resetStaleRunningTurns();
+  for (const roomId of stale.roomIds) runNext(roomId);
+  return stale;
+}
+
+/** 取下一条：抢到就异步执行；没抢到且队列非空 → 记一次 debug（D1 追加项：“为什么没跑”可查）。
+ *  B9（#112）：export —— 启动复位后的拉起复用这**一个**入口（resumeStaleRoomTurns），不新写调度。 */
+export function runNext(roomId: string): void {
   const room = readRoom(roomId);
   if (room === undefined) return;
   const turn = tryClaimNextTurn(roomId);

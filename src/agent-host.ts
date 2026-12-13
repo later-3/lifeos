@@ -17,7 +17,7 @@ import { log } from "./logging.ts";
 import { mkdir, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { resolveHome } from "./home.ts";
-import { createAgentTools, deliverBatchReceipts } from "./agent-tools.ts";
+import { createAgentTools, deliverBatchReceipts, settleBatchDelegateChildren } from "./agent-tools.ts";
 import { createLifeOsWriteGuardExtension } from "./write-guard.ts";
 import { ALL_TOOL_NAMES, effectiveToolsOf, LIFEOS_TOOL_NAMES } from "./tool-policy.ts";
 import { readAgent } from "./agents.ts";
@@ -1183,10 +1183,12 @@ export type RunTurnOptions = {
   reserved?: TurnReservation;
   /**
    * 队列批（0019「一次吃完」）：这一轮是队列合并轮时的批事实。
-   * `size` = 批内总条数；`receiptTargets` = 批内 agent 来源的回执地址（服务端扇出用）。
-   * 回合**正常完成**（failedKind 与 aborted 都不是）后逐条代发回执；不完成不发（失败不叫醒，与单条路径同口径）。
+   * `size` = 批内总条数；`receiptTargets` = 批内 agent 来源的回执地址（服务端扇出用）；
+   * `delegateTargets` = 批内 delegate 派活项（B9 · #107，服务端核销用，与 receiptTargets 互斥）。
+   * 回合**正常完成**（failedKind 与 aborted 都不是）后逐条代发回执/逐条核销；
+   * 不完成不发（失败不叫醒，与单条路径同口径）。
    */
-  batch?: { size: number; receiptTargets: TurnOrigin[] };
+  batch?: { size: number; receiptTargets: TurnOrigin[]; delegateTargets?: TurnOrigin[] };
 };
 
 /** 写一条 `lifeos_turn_origin`：plain custom 条目，立即落盘、不进上下文（见 turn-origin.ts 头注）。 */
@@ -1403,22 +1405,39 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     } else {
       publish(agentId, { sessionId, projectId: projectIdForLog, ...(roomId !== undefined ? { roomId } : {}), type: "done", turnId, aborted });
       /*
-       * 批回执扇出（0019）：队列合并轮正常完成 → 给批内每个 agent 来源各代发一条回执。
-       * 挂在**真 done**（failedKind/aborted 都不是）：失败不叫醒发起方，与单条路径同口径。
-       * 投递器永不抛（deliverBatchReceipts 内部逐目标 catch）；await 是为了回执先于下一批下发（回合收尾顺序）。
+       * 批回执扇出（0019）+ 批内 delegate 核销（B9 · #107）：队列合并轮正常完成 →
+       * 给批内每个 agent 来源各代发一条回执；delegate 派活项另逐条核销（全部终态时恰一次汇合）。
+       * 都挂在**真 done**（failedKind/aborted 都不是）：失败不叫醒发起方，与单条路径同口径。
+       * 投递器/核销器永不抛（内部逐目标 catch）；await 是为了它们先于下一批下发（回合收尾顺序）。
        * 直接调 agent-tools 的实现（与 createAgentTools 同一 import 面；环已受控存在）。
        */
-      if (options.batch !== undefined && options.batch.receiptTargets.length > 0) {
-        await deliverBatchReceipts({
-          agentId, sessionId,
-          conclusion: lastAssistantTextOf(target.session.sessionManager),
-          targets: options.batch.receiptTargets,
-          batchSize: options.batch.size,
-        }).catch((error: unknown) => {
-          void log.error("agent-host", "runTurn", "批回执扇出失败（不影响回合收尾）", {
-            agentId, sessionId, details: { message: error instanceof Error ? error.message : String(error) },
+      if (options.batch !== undefined && (options.batch.receiptTargets.length > 0 || (options.batch.delegateTargets?.length ?? 0) > 0)) {
+        const conclusion = lastAssistantTextOf(target.session.sessionManager);
+        if (options.batch.receiptTargets.length > 0) {
+          await deliverBatchReceipts({
+            agentId, sessionId,
+            conclusion,
+            targets: options.batch.receiptTargets,
+            batchSize: options.batch.size,
+          }).catch((error: unknown) => {
+            void log.error("agent-host", "runTurn", "批回执扇出失败（不影响回合收尾）", {
+              agentId, sessionId, details: { message: error instanceof Error ? error.message : String(error) },
+            });
           });
-        });
+        }
+        const delegateTargets = options.batch.delegateTargets ?? [];
+        if (delegateTargets.length > 0) {
+          await settleBatchDelegateChildren({
+            agentId, sessionId,
+            conclusion,
+            targets: delegateTargets,
+            batchSize: options.batch.size,
+          }).catch((error: unknown) => {
+            void log.error("agent-host", "runTurn", "批内 delegate 核销失败（不影响回合收尾）", {
+              agentId, sessionId, details: { message: error instanceof Error ? error.message : String(error) },
+            });
+          });
+        }
       }
     }
     /*
@@ -2753,7 +2772,7 @@ function textOf(message: unknown): string {
  *   报 failed，由调用方写通知。
  */
 setQueueDispatcher(
-  async ({ agentId, sessionId, text, from, images, receiptTargets, batchSize }) => {
+  async ({ agentId, sessionId, text, from, images, receiptTargets, delegateTargets, batchSize }) => {
     /*
      * 先把会话**装载进内存**再占位：`reserveTurn` 只查内存忙标记，
      * 而一条"上次进程建的、本进程还没读过"的会话对它来说永远是空闲的 ——
@@ -2779,10 +2798,16 @@ setQueueDispatcher(
     void runTurn(agentId, sessionId, text, {
       reserved: slot, origin: from,
       ...(outboundImages !== undefined ? { images: outboundImages } : {}),
-      // 批回执扇出清单（0019）：合并轮的 agent 来源地址随批带给 runTurn，
-      // 真正常完成后由注入的投递器逐条代发；单条路径不带，模型照旧自己 back。
-      ...(receiptTargets !== undefined && receiptTargets.length > 0 && batchSize !== undefined
-        ? { batch: { size: batchSize, receiptTargets } }
+      // 批回执扇出清单（0019）+ delegate 派活项核销清单（B9 · #107）：合并轮的批事实随行带给 runTurn，
+      // 真正常完成后由 done 分支逐条代发回执/逐条核销；单条路径不带，模型照旧自己 back。
+      ...(batchSize !== undefined && ((receiptTargets?.length ?? 0) > 0 || (delegateTargets?.length ?? 0) > 0)
+        ? {
+          batch: {
+            size: batchSize,
+            receiptTargets: receiptTargets ?? [],
+            ...(delegateTargets !== undefined && delegateTargets.length > 0 ? { delegateTargets } : {}),
+          },
+        }
         : {}),
     }).catch((error: unknown) => {
       void log.error("agent-host", "queueDispatch", "队列回合启动失败", {
