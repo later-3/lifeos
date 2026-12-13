@@ -21,9 +21,12 @@ import {
   readRoomState,
   setRoomMessageListener,
   setRoomTurnSession,
+  tryClaimNextTurn,
+  upsertQueuedTurn,
 } from "../src/rooms/store.ts";
 import { onRoomMessage, setRoomTurnDependencies } from "../src/rooms/scheduler.ts";
 import { eventVisibleTo } from "../src/event-socket.ts";
+import { subscribeBus } from "../src/events.ts";
 
 let home;
 let roomId;
@@ -329,4 +332,73 @@ test("D9 房间批 speaker：不含「用户本人」且列出作者（origins �
   assert.match(section, new RegExp(String(labels.filter((l) => l !== "用户").at(-1))), "speaker 列出 agent 作者名");
   assert.doesNotMatch(section, /用户本人/, "speaker 不说「用户本人」（D9）");
   replyTexts.delete(agentB);
+});
+
+// ---- B7 · Fix 3（完成通知抛错不翻 done）----
+// 事实：notifyTrigger 在 executeTurn 的 try 内被 await，notifier 抛错 → catch 里
+// finishRoomTurn(turn.id, "error") 把**已落定的 done** 翻成 error、再发一条 error 事件。
+// 通知是回合收尾后的附加动作，不属于回合成败 —— 与 store.ts 的 emit（监听方抛错不影响消息本身）同一手法。
+test("B7 Fix3：完成通知抛错 → 终态仍 done、room_turn 事件无 error、投影在", async () => {
+  // setRoomTurnDependencies 四依赖一起换（契约）：前三根沿用 before 的桩形状，notifier 换抛错桩。
+  setRoomTurnDependencies({
+    executor: async (input) => { calls.push(input); return { ok: true }; },
+    replyReader: async (agentId) => (replyTexts.has(agentId) ? replyTexts.get(agentId) : `回复-${agentId}`),
+    notifier: async () => { throw new Error("boom"); },
+    sessionCreator: async (_room, turn) => {
+      const sessionId = `fake-session-${++sessionSeq}`;
+      fakeSessions.add(sessionId);
+      setRoomTurnSession(turn.id, sessionId);
+      return sessionId;
+    },
+  });
+  const events = [];
+  const handle = subscribeBus({
+    id: "b7-fix3-observer",
+    offer: (event) => { events.push(event); return true; },
+    overflowed() {},
+  });
+  handle.ready();
+  try {
+    // B 的回复 @ A（agent 触发）→ A 的回合 notifyAgentId=B → A 跑完 notifyTrigger → notifier 抛错。
+    replyTexts.set(agentB, `@${agentNameA} 收到`);
+    await say(`@${agentNameB} 一号`);
+    await waitForIdle();
+
+    const turnRow = openGuestDb()
+      .prepare("SELECT state FROM room_turns WHERE room_id = ? AND agent_id = ? ORDER BY created_at DESC LIMIT 1")
+      .get(roomId, agentA);
+    // 修好前：notifier 抛错 → catch → done 被翻成 error → 这里红
+    assert.equal(turnRow?.state, "done", `A 的回合终态应 done，实际 ${JSON.stringify(turnRow)}`);
+    const projected = listRoomMessages(roomId).some(
+      (message) => message.authorType === "agent" && message.authorId === agentA,
+    );
+    assert.ok(projected, "A 的投影仍在");
+    const turnEvents = events
+      .filter((event) => event.type === "room_turn" && event.roomId === roomId && event.turn?.agentId === agentA)
+      .map((event) => event.turn?.state);
+    assert.deepEqual(turnEvents, ["running", "done"], `事件序列应 running→done，实际 ${JSON.stringify(turnEvents)}`);
+  } finally {
+    handle.close();
+    replyTexts.delete(agentB);
+  }
+});
+
+// ---- B7 · Fix 4（claim 的 UPDATE 结果检查）----
+// 事实：tryClaimNextTurn 的 UPDATE … WHERE state='queued' 不检查 changes，0 行时仍返回 state:"running"。
+// BEGIN IMMEDIATE 下 SELECT 与 UPDATE 同事务，外部无法注入 changes=0 —— 该分支是防御纵深；
+// 用例验证调用方可观察的行为：串行化的双 claim 恰好一个成功、另一个 undefined（不返回假 running）。
+test("B7 Fix4：双 claim 恰好一个成功，另一个 undefined（不返回假 running）", () => {
+  const a = upsertQueuedTurn({ roomId, agentId: "claim-agent-a", triggerSeq: 9001 });
+  const b = upsertQueuedTurn({ roomId, agentId: "claim-agent-b", triggerSeq: 9002 });
+  assert.notEqual(a.id, b.id, "前置：两条独立 queued");
+  const first = tryClaimNextTurn(roomId);
+  const second = tryClaimNextTurn(roomId); // 同连接同步 API 顺序执行 = 串行化后的第二个
+  const successes = [first, second].filter((turn) => turn !== undefined);
+  assert.equal(successes.length, 1, `恰好一个 claim 成功，实际 ${successes.length}`);
+  assert.equal(successes[0]?.id, a.id, "成功的是 trigger_seq 最小的那条");
+  assert.equal(successes[0]?.state, "running", "成功的那条返回 running（不是假 running）");
+  // 收尾：翻回 done，不给后续用例留 running
+  openGuestDb()
+    .prepare("UPDATE room_turns SET state='done', finished_at=? WHERE id IN (?, ?)")
+    .run(new Date().toISOString(), a.id, b.id);
 });
