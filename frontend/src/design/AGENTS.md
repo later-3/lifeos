@@ -70,7 +70,7 @@
 - **iconSetCoverage**（function）— `src/design/icon-sets.tsx`
 - **iconSetLoaded**（function）— `src/design/icon-sets.tsx`
 - **ImageTrigger**（function）— `src/design/image-viewer.tsx`
-- **ImageViewer**（function）— `src/design/image-viewer.tsx`
+- **ImageViewer**（function）— `src/design/image-viewer-lightbox.tsx`
 - **isHexColor**（function）— `src/design/theme-package.ts`
 - **Label**（function）— `src/design/ui.tsx`
 - **LAYER**（const）— `src/design/surface.ts`
