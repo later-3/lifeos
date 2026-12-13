@@ -155,7 +155,7 @@ import { parseOriginInput } from "./turn-origin.ts";
 import { registerGuestRoutes } from "./guest/routes.ts";
 import { registerRoomRoutes } from "./rooms/routes.ts";
 import { onRoomMessage } from "./rooms/scheduler.ts";
-import { setRoomMessageListener } from "./rooms/store.ts";
+import { finishRoomTurn, resetStaleRunningTurns, setRoomMessageListener } from "./rooms/store.ts";
 import { identityGate, readIdentityUser, resolvePrincipal } from "./identity.ts";
 import { apiAccessOf, routeAllows } from "./authorize/routes.ts";
 import { readUser as readGuestUser } from "./guest/users.ts";
@@ -2325,6 +2325,15 @@ app.use(async (c, next) => {
   // 房间触发与事件（R1 · B2）：B1 单槽监听器的唯一注入点 ——
   // 先广播 room_message，再 scheduleRoomTurns（被 @ 才跑）；用户/投影两条写入路径都经这里。
   setRoomMessageListener(onRoomMessage);
+
+  // 启动期一次性复位（B7 · Fix 1）：进程刚起内存里不可能有真跑的回合 ——
+  // 残留 running（上次进程中途退出留下的）全部翻 error，否则该房间永久静默死。
+  const stale = resetStaleRunningTurns();
+  if (stale.changed > 0) {
+    void log.info("rooms", "startupReset", "启动复位陈旧 running 回合", {
+      details: { changed: stale.changed, roomIds: stale.roomIds },
+    });
+  }
 
   // 静态产物（Task 0008）：
   // 1) 缓存分级 —— 带 hash 的 `/assets/*` 永久缓存；`index.html` / `sw.js` 一律回源校验。

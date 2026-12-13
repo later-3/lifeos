@@ -480,6 +480,27 @@ export function finishRoomTurn(turnId: string, state: "done" | "error"): void {
   db.prepare("UPDATE room_turns SET state = ?, finished_at = ?, updated_at = ? WHERE id = ?").run(state, at, at, turnId);
 }
 
+/**
+ * 启动期一次性复位（B7 · Fix 1，architect 2026-12-13 拍板）：进程刚起，内存里不可能有真跑的回合 ——
+ * room_turns 里残留的 running 必是上次进程中途退出（kill/崩溃/断电）留下的，语义等价“这轮已失败”。
+ * 不复位它们，tryClaimNextTurn 会让路到天荒地老：该房间所有 @ 只入队不执行、零报错（静默死）。
+ *
+ * 只在 server.ts 启动序列里调一次；幂等（重复执行 0 行）。**不在 claim 里做**：claim 是热路径，
+ * 且运行中的内存态与残留只在“进程刚起”才能区分 —— 那一刻之后本函数再跑就是误杀。
+ */
+export function resetStaleRunningTurns(): { changed: number; roomIds: string[] } {
+  const db = openGuestDb();
+  const roomIds = (db.prepare("SELECT DISTINCT room_id FROM room_turns WHERE state = 'running'").all() as Array<
+    Record<string, unknown>
+  >).map((row) => String(row.room_id ?? ""));
+  if (roomIds.length === 0) return { changed: 0, roomIds: [] };
+  const at = nowIso();
+  const result = db.prepare(
+    "UPDATE room_turns SET state = 'error', updated_at = ?, finished_at = ? WHERE state = 'running'",
+  ).run(at, at);
+  return { changed: Number(result.changes), roomIds };
+}
+
 /** 首跑建会话后回填（D3：agent_session 的登记处，“child 数” = 该房该 Agent 非空 session_id 的去重数）。 */
 export function setRoomTurnSession(turnId: string, sessionId: string): void {
   const db = openGuestDb();
