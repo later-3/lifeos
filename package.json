@@ -22,6 +22,7 @@
     "dev:web": "pnpm --dir frontend dev",
     "build": "node scripts/build.mjs",
     "start": "node dist/server.mjs",
+    "e2e:room": "node scripts/e2e/room-r1.mjs",
     "test": "node --experimental-strip-types --test test/*.test.mjs",
     "dev:all": "concurrently -k -n api,web -c blue,magenta \"pnpm dev\" \"pnpm dev:web\"",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p frontend/tsconfig.json --noEmit",
