@@ -592,10 +592,32 @@ export function latestUnansweredMentionOf(roomId: string, userId: string, curren
   return row === undefined ? undefined : messageRowOf(row);
 }
 
-/** 读一段增量（seq 升序）：`from < seq <= to`，注入边界（任务书 §3）。 */
-export function readRoomMessagesBetween(roomId: string, from: number, to: number): RoomMessage[] {
+/** 排除一个作者（B8）：注入增量不回读本 Agent 自己的投影。 */
+export interface RoomMessageExclusion {
+  authorType: RoomMessage["authorType"];
+  authorId: string;
+}
+
+/**
+ * 读一段增量（seq 升序）：`from < seq <= to`，注入边界（任务书 §3）。
+ * `exclude`（B8，可选）：排除某作者的消息。机理：投影写在游标推进之前，seq ≥ trigger_seq+1 > cursor，
+ * 不排则下一轮必含自己上一轮的投影（Agent 把自己的旧回复当新消息）。只排查询侧、存储不动（投影别人照读）。
+ */
+export function readRoomMessagesBetween(
+  roomId: string,
+  from: number,
+  to: number,
+  exclude?: RoomMessageExclusion,
+): RoomMessage[] {
   const rows = openGuestDb()
-    .prepare("SELECT * FROM room_messages WHERE room_id = ? AND seq > ? AND seq <= ? ORDER BY seq")
-    .all(roomId, from, to) as Array<Record<string, unknown>>;
+    .prepare(
+      "SELECT * FROM room_messages WHERE room_id = ? AND seq > ? AND seq <= ?"
+      + (exclude !== undefined ? " AND NOT (author_type = ? AND author_id = ?)" : "")
+      + " ORDER BY seq",
+    )
+    .all(
+      roomId, from, to,
+      ...(exclude !== undefined ? [exclude.authorType, exclude.authorId] : []),
+    ) as Array<Record<string, unknown>>;
   return rows.map(messageRowOf);
 }

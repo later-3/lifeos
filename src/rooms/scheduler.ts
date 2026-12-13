@@ -207,8 +207,13 @@ async function executeTurn(room: RoomRecord, turn: RoomTurn): Promise<void> {
       ?? await sessionCreator(room, turn);
 
     // 2. 增量边界（任务书 §3）：seq > cursor.read_seq AND seq <= trigger_seq。
+    //    B8：排除本 Agent 自己的投影——投影先写、游标后推（cursor=trigger_seq），而投影 seq=MAX+1 > cursor，
+    //    不排则下轮增量必含自己上一轮的投影；别人的投影照读（排除在查询侧一处，origins/composeBatch 自动对）。
     const cursor = readAgentCursor(room.id, turn.agentId);
-    const incremental = readRoomMessagesBetween(room.id, cursor, turn.triggerSeq);
+    const incremental = readRoomMessagesBetween(
+      room.id, cursor, turn.triggerSeq,
+      { authorType: "agent", authorId: turn.agentId },
+    );
     const names = await memberDisplayNames(room.id);
     const text = composeBatch(room, incremental, cursor, names);
 

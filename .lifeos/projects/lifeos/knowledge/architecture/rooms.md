@@ -52,8 +52,10 @@
 
 ## 3 注入与投影（B2）
 
-- **增量边界**：`seq > cursor.read_seq AND seq <= trigger_seq`（`scheduler.ts:209`；
-  SQL 在 `store.ts:543-548` readRoomMessagesBetween，`seq > ? AND seq <= ?` 升序）。
+- **增量边界**：`seq > cursor.read_seq AND seq <= trigger_seq`（`scheduler.ts:211-216`；
+  SQL 在 `store.ts:606-626` readRoomMessagesBetween，`seq > ? AND seq <= ?` 升序；
+  **B8 起排除本 Agent 自己的投影**：第 4 参 `exclude`，SQL 追加 `AND NOT (author_type=? AND author_id=?)`，
+  不传 = 旧行为（§8）。排除在查询侧一处，composeBatch 与 origins 两个下游自动对）。
   注入文本由 `composeBatch` 拼（「以下是房间「X」自你上次阅读（seq=N）后的 K 条新消息」）。
 - **origin 一个 shape（D9）**（`turn-origin.ts:85-92`）：`{ kind:"batch", origins: TurnOrigin[], roomId?, triggerSeq? }`——
   `origins` 是基座（这批消息作者**去重**，user/agent 各一条，`scheduler.ts:217-231`）；
@@ -63,7 +65,10 @@
   `room_turns.session_id`；首跑才 `createSession` 并 `appendCustomEntry("lifeos_room", { roomId })`（常量在 `session-entry.ts`）。
 - **投影**（D4）：读该会话**最后一条 assistant** 文本（`scheduler.ts:97-103` defaultReplyReader，从后往前找，
   不拿 toolResult 冒充回复）；取不到（只调工具没说话）→ 落一条 `state="no_text"` 的空行（`scheduler.ts:246-250`）。
-- **游标**：成功路径 `setAgentCursor(room.id, agentId, triggerSeq)`（`scheduler.ts:253`）——下次增量从这之后算。
+- **游标**：成功路径 `setAgentCursor(room.id, agentId, triggerSeq)`（`scheduler.ts:258`）——下次增量从这之后算。
+  **投影 seq 恒 > 游标值（B8 实锚，不是推测）**：投影先写（`appendRoomMessage`，seq=全局 MAX+1 ≥ trigger_seq+1，
+  `store.ts:363-365`）、游标后推（=trigger_seq）；既有用例断言 `cursor == projection.seq - 1`（rooms-scheduler.test.mjs 验收 2）。
+  所以投影必然落在下一轮增量窗口 `(T, T']` 里 → 必须查询侧排除（§8），不是靠游标语义躲。
 
 ## 4 完成通知（D1/D2 · 2026-12-12 拍板）
 
@@ -117,3 +122,21 @@
 - **通知边界**：见 §4（notifyTrigger 整体 try/catch，done 不被通知故障改写）。
 - **claim 的 UPDATE 结果检查**：见 §2（changes=0 → undefined + debug log，防御纵深）。
 - **矩阵枚举跟着注册点走**：见 §1 末条（测试事实，影响所有未来 `register*Routes` 模块）。
+
+## 8 B8（0025 · 2026-12-13）：增量不回读本 Agent 自己的投影
+
+- **缺陷**（architect 演示房真跑抓到，seq 4）：Agent 每次 @ 都把自己上一轮回复当「别人刚说的新消息」——
+  增量窗口 `(cursor, trigger_seq]` 含自己投影（成因即 §3 游标条：投影先写、seq=MAX+1 > cursor=trigger_seq）。
+  代价：每轮浪费一段推理去自我识别，还可能被自己的旧话带偏。
+- **修法**：`readRoomMessagesBetween` 加可选第 4 参 `exclude`（`store.ts:606-626`，
+  SQL 追加 `AND NOT (author_type=? AND author_id=?)`，缺省 = 旧行为）；
+  调用侧 `scheduler.ts:211-216` 传 `{authorType:"agent", authorId:turn.agentId}`。
+  **排除在查询侧一处**：composeBatch（注入文本）与 origins 去重两个下游自动对——
+  不在调用侧 filter（那样未来新增消费点会忘滤）。
+- **存储不动**：投影照写 room_messages；别人的投影照读（B 被平时注入含 A 的回复，这是期望行为）。
+- **用例**（`test/rooms-scheduler.test.mjs` 末两条）：
+  ① A 再 @：注入不含自己投影（文本行 + seq 编号行 + origins 三断言）；
+  ② B @：注入含 A 投影（含「Agent <A 显示名>」署名行）。
+- **D9 夹具随修订**：旧夹具靠「B 回读自己投影」制造 agent 作者（被本修复消灭的行为），
+  改为 A 投影 + B 触发（他人投影，产品真实场景）；测试意图（origins 列 agent 作者 + speakerSection 渲染）不变。
+  门禁：typecheck 0 错；test 2951 条 fail 0（skip 9 存量口径）。
