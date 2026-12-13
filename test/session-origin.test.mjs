@@ -287,10 +287,10 @@ test("T41c 归属透传：带 initiatorTaskId 显示回执自 task；缺省不�
   // 带归属：显示
   const withTask = speakerSection({ kind: "agent", agentId: "fd", name: "Frontend", via: "lifeos_send", initiatorTaskId: "0025" });
   assert.match(withTask, /回执自 task 0025/);
-  // 缺省（老回执）：与现状文案逐字一致，不含「回执自」
+  // 缺省（老回执）：与现状文案逐字一致，不含「回执自」；工具-120 起尾部是回执段（老 origin 按 none 渲染）
   const withoutTask = speakerSection({ kind: "agent", agentId: "fd", name: "Frontend", via: "lifeos_send" });
   assert.ok(!withoutTask.includes("回执自"), "老回执不猜归属");
-  assert.match(withoutTask, /不是用户本人）。<\/lifeos_current_speaker>$/, "缺省时与现状文案逐字一致");
+  assert.match(withoutTask, /（OR 判定）。<\/lifeos_current_speaker>$/, "老 origin 尾部 = 不要求回执段（工具-120：两种情况都写）");
   // parseOrigin 归属分支：保留合法值；空白/缺失/非字符串 → 字段缺席
   const stored = { kind: "agent", agentId: "fd", initiatorSessionId: "s1", initiatorTaskId: " 0052 ", callId: "c1" };
   assert.equal(parseOrigin(stored)?.initiatorTaskId, "0052", "trim 后保留");

@@ -1338,6 +1338,17 @@ export function createAgentTools(ctx: ToolContext) {
       taskId: Type.Optional(Type.String({ description: "Four-digit task id when kind='one'." })),
       taskIds: Type.Optional(Type.Array(Type.String(), { description: "Task ids when kind='many'." })),
     }, { description: "Which task(s) of the target agent this work belongs to. Required for kind='new'/'id'; omit for kind='back'. No 'any' and no 'range'." })),
+    /*
+     * 工具-120（Task 0031）：派活必填「要不要回执」。Schema 层 Optional（back 不需要它），
+     * execute 里对 kind='new'/'id' 硬校验——缺了报 invalid_request，不再允许「没说」被当成「没要求」。
+     * 值随 origin.expectsReceipt 落盘并注入接收方身份段（speakerSection，OR 判定）。
+     */
+    receipt: Type.Optional(Type.Union([Type.Literal("required"), Type.Literal("none")], {
+      description: "Whether this dispatch expects a receipt back. Required for kind='new'/'id' (omit for kind='back'). "
+        + "'required' = the receiver MUST call lifeos_send({session:{kind:\"back\"}}) when done; "
+        + "'none' = not required, but if the message body asks for a receipt, the body wins (OR rule). "
+        + "Omitting it is an error — the receiver is told explicitly either way, so 'not said' can never masquerade as 'not required'.",
+    })),
   });
 
   // send 与 ask 同一条纪律（P2-r3）：`TDetails` 显式给出，拼错的 details 字面量编译不过。
@@ -1354,7 +1365,9 @@ export function createAgentTools(ctx: ToolContext) {
       + "Messaging your own agent is allowed (open a new session or pick another existing one) — but you CANNOT target the session you are currently in. "
       + "IMPORTANT: do not pass large content in the message. Write a handoff document, save it to the target agent's task directory, "
       + "then send a short message with the document path. The receiving agent reads it from disk, not from the message body. "
-      + "Receipt text (kind='back') follows the shared-workspace spec「agent-collaboration · 回执格式」：归属 + 结论 + 情况 + 验证（受阻时加一行「问题：需要谁决策什么」）。",
+      + "Receipt text (kind='back') follows the shared-workspace spec「agent-collaboration · 回执格式」：归属 + 结论 + 情况 + 验证（受阻时加一行「问题：需要谁决策什么」）。 "
+      + "receipt is REQUIRED for kind='new'/'id': 'required' tells the receiver a receipt is expected (injected into its context); "
+      + "'none' says not required, but a receipt asked for in the message body still wins (OR rule). Omitting it is an error.",
     promptSnippet: "Hand work to another agent without waiting; send back a receipt with session:{kind:\"back\"} when done",
     promptGuidelines: [
       "After lifeos_send, tell the user what you handed off and to whom — do not claim the work is done.",
@@ -1385,6 +1398,14 @@ export function createAgentTools(ctx: ToolContext) {
       }
       const projectIdParam = params.projectId?.trim() ?? "";
       if (projectIdParam === "") throw new Error("invalid_request: 派活需要 projectId——发回执请用 session.kind='back'");
+      /*
+       * 工具-120：receipt 必填（back 已在上面分叉，走不到这里）。放在形状校验这一段——
+       * 它与 agent/projectId 一样是「不知道就报」的参数，错误要在一切外部读盘之前发生。
+       */
+      if (params.receipt !== "required" && params.receipt !== "none") {
+        throw new Error("invalid_request: 派活必须显式声明要不要回执（receipt: \"required\" | \"none\"）——"
+          + "\"required\" = 对方完成后必须回执；\"none\" = 不要求，但若消息正文写了要回执仍以正文为准（OR 判定）");
+      }
       const featureIdParam = params.featureId?.trim() ?? "";
       if (featureIdParam === "") throw new Error("invalid_request: 派活需要 featureId——发回执请用 session.kind='back'");
       if (params.task === undefined) throw new Error("invalid_request: 派活需要 task（四位编号）——发回执请用 session.kind='back'");
@@ -1518,6 +1539,9 @@ export function createAgentTools(ctx: ToolContext) {
         via: "lifeos_send",
         ...(ctx.sessionId !== undefined ? { initiatorSessionId: ctx.sessionId } : {}),
         callId: toolCallId,
+        // 工具-120：回执要求随 origin 落盘（speakerSection 注入接收方；OR 判定），
+        // 字段名是 expectsReceipt——receipt 已被「这一轮是回执」占用（turn-origin.ts 命名纪律）。
+        expectsReceipt: params.receipt,
       };
       const dispatched = await dispatchPeerTurn(peer.conversation.agentId, sessionId, params.message, origin, "lifeos_send");
       if ("failed" in dispatched) {
@@ -1556,6 +1580,17 @@ export function createAgentTools(ctx: ToolContext) {
       featureId: Type.Optional(Type.String({ description: "Feature this child works on. Must be paired with taskId; omit both to dispatch without a task scope." })),
       taskId: Type.Optional(Type.String({ description: "Four-digit task id. Must be paired with featureId." })),
     }), { minItems: 1, description: "One or more child dispatches (each gets its own fresh session)." }),
+    /*
+     * 工具-120（Task 0031）：delegate 顶层必填 receipt，值广播到每条 child 的 origin
+     * （expectsReceipt）。"none" = 不要求 child 回执（也就可能没有汇合唤醒）——这是派活方自己选的；
+     * "required" = 现有链路（child back → 核销 → 恰一次汇合）。核销/汇合代码不改。
+     */
+    receipt: Type.Optional(Type.Union([Type.Literal("required"), Type.Literal("none")], {
+      description: "Whether these children are expected to send receipts back. Required — omitting it is an error. "
+        + "'required' = each child MUST call lifeos_send({session:{kind:\"back\"}}) when done (normal chain: ledger settles it, you get ONE convergence wake-up); "
+        + "'none' = not required, but if a message body asks for a receipt, the body wins (OR rule) — with 'none' a child that never receipts means no convergence wake-up. "
+        + "The value is broadcast to every child's turn origin and injected into its context.",
+    })),
   });
 
   const delegate = defineTool({
@@ -1570,7 +1605,9 @@ export function createAgentTools(ctx: ToolContext) {
       + "You get back a callId and the per-child dispatch status; a failed child is listed with its reason — retry it with lifeos_send if needed. "
       + "When a child finishes it calls lifeos_send(kind=back) as usual; the ledger settles it silently. "
       + "Do not poll children while waiting — the convergence notice will arrive in this conversation. "
-      + "IMPORTANT: do not pass large content in messages; write handoff documents and send paths.",
+      + "IMPORTANT: do not pass large content in messages; write handoff documents and send paths. "
+      + "receipt is REQUIRED: 'required' = children must receipt back (normal chain, one convergence wake-up); "
+      + "'none' = not required — a child that never receipts means no wake-up; a receipt asked for in the message body still wins (OR rule).",
     promptSnippet: "Dispatch multiple child tasks; you are woken once with all receipts when every child settles",
     promptGuidelines: [
       "Use lifeos_delegate for multi-child work where you want ONE wake-up instead of one per child; use lifeos_send for a single child.",
@@ -1586,6 +1623,11 @@ export function createAgentTools(ctx: ToolContext) {
        */
       if (ctx.sessionId === undefined || ctx.sessionId === "") {
         throw new Error("invalid_request: delegate 需要会话上下文（sessionId 缺失）——汇合通知要投回你的会话；请在你自己的会话里调用");
+      }
+      // 工具-120：receipt 必填，fail-fast 在任何 child 校验/投递之前（部分成功之前先报缺参）。
+      if (params.receipt !== "required" && params.receipt !== "none") {
+        throw new Error("invalid_request: delegate 必须显式声明要不要回执（receipt: \"required\" | \"none\"）——"
+          + "\"required\" = 每条 child 完成后必须回执（核销 + 恰一次汇合）；\"none\" = 不要求（child 不回执就没有汇合唤醒），消息正文写了要仍以正文为准（OR 判定）");
       }
       const selfName = ((await readAgent(ctx.agentId))?.name ?? "").trim();
       const callId = newCallId();
@@ -1659,6 +1701,8 @@ export function createAgentTools(ctx: ToolContext) {
           via: "lifeos_delegate",
           initiatorSessionId: ctx.sessionId,
           callId: childCallId,
+          // 工具-120：调用级 receipt 广播到每条 child（expectsReceipt，turn-origin.ts 命名纪律）。
+          expectsReceipt: params.receipt,
         };
         const dispatched = await dispatchPeerTurn(childAgent, sessionId, spec.message, origin, "lifeos_delegate");
         if ("failed" in dispatched) {
