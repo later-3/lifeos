@@ -459,6 +459,15 @@ export type SessionRowsOptions = {
    * 定位走 `findSessionFile()`（`agent-host.ts`）：它按 mtime 选主文件，同一 id 多文件时不会读到旧那份。
    */
   ids?: readonly string[];
+  /**
+   * 访客拥有的会话 id（D10）：普通列表排除它们（「访客」组才是这些会话的位置）。
+   *
+   * 为什么由调用侧注入：`guest/sessions.ts` import 本模块（行组装），反向 import 会成环；
+   * 集合来自 `guestOwnedSessionIds()`（`guest_sessions` 索引）。
+   * 只作用于**全量扫描分支**——`ids` 精确取不受它影响（点名要就给，与 B4 房间会话同一纪律：
+   * 访客详情、跨 Agent 子行、R4 视图都走那条路）。
+   */
+  guestOwnedSessionIds?: ReadonlySet<string>;
 };
 
 /**
@@ -597,9 +606,13 @@ async function assemblyOf(agentId: string, projectId: string, now: number): Prom
  * 按 id 精确取（`sessionRowsOf(..., { ids })`）仍可达 —— R4 的房间视图走那条路。
  * 这是过滤的**唯一实现**：列表（`loadProjectRows`）与日历（`dayIndex`）共用；
  * 渲染层（SessionRow/前端）没有 roomId 字段，写不了第二份。
+ *
+ * D10 追加：访客会话也从普通列表排除（`guestOwned` 参，可选）——集合由调用侧注入
+ * （`guestOwnedSessionIds()`，见 `guest/sessions.ts` 的依赖方向说明）。
+ * 不传时行为与 B4 完全一致（旧调用方/旧扫描结果零改动）。
  */
-export function ordinarySessionsOf(scanned: readonly ScannedSession[]): ScannedSession[] {
-  return scanned.filter((item) => item.roomId === undefined);
+export function ordinarySessionsOf(scanned: readonly ScannedSession[], guestOwned?: ReadonlySet<string>): ScannedSession[] {
+  return scanned.filter((item) => item.roomId === undefined && guestOwned?.has(item.sessionId) !== true);
 }
 
 /**
@@ -618,7 +631,7 @@ async function loadProjectRows(
   if (assembly === undefined) return undefined;
   const scanned = options.ids !== undefined
     ? await scanSessionsByIds(agentId, options.ids)
-    : ordinarySessionsOf(await scanProject(agentId, projectId));
+    : ordinarySessionsOf(await scanProject(agentId, projectId), options.guestOwnedSessionIds);
   return { scanned, rows: await rowsOfScanned(agentId, assembly, scanned, options) };
 }
 

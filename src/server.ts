@@ -163,7 +163,7 @@ import { canSee, capabilitiesOf, isOwnerPrincipal } from "./authorize/index.ts";
 import { fsScopeFor } from "./authorize/fs.ts";
 import { withinRoots } from "./attachment-serve.ts";
 import { realpath } from "node:fs/promises";
-import { listGuestSessionLinks, readGuestSessionLink } from "./guest/sessions.ts";
+import { guestOwnedSessionIds, listGuestSessionLinks, readGuestSessionLink } from "./guest/sessions.ts";
 import { findSessionFile } from "./agent-host.ts";
 
 
@@ -389,6 +389,9 @@ app.use(async (c, next) => {
   const rowsOf = (agent: { id: string; defaultSessionId?: string | undefined }, projectId: string) =>
     sessionRowsWithChildren(agent.id, projectId, {
       ...(agent.defaultSessionId !== undefined ? { defaultSessionId: agent.defaultSessionId } : {}),
+      // D10：普通列表排除访客会话（它们归「访客」组，`/api/guest/sessions`）；
+      // 集合在 guest 模块查（guest → session-rows 依赖方向，session-rows 不能反向 import）。
+      guestOwnedSessionIds: guestOwnedSessionIds(),
     });
 
   // 会话列表（默认项目）：与 `/projects/:pid/sessions` **同一个实现**（`sessionRowsOf`），

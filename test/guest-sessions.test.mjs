@@ -237,8 +237,13 @@ test("访客会话是普通 session（主人用现有 /api 能打开）+ guest_s
 
   const master = await api(`/api/agents/${AGENT}/sessions/${sessionId}`);
   assert.equal(master.status, 200, "主人侧用同一条普通会话接口就能打开");
+  /*
+   * D10（Task 0027）起：普通列表排除访客会话（「访客」组才是它的位置）。
+   * "不是第二套模型"仍然成立——详情/按 id 精确取走的就是普通会话行组装（ids 点名可达，
+   * 见 guest-sessions-ordinary-list.test.mjs T2），只是不再进全量列表。
+   */
   const row = await api(`/api/agents/${AGENT}/projects/workspace/rows`);
-  assert.ok(row.body.items.some((item) => item.sessionId === sessionId), "它出现在该项目的普通会话行里，不是第二套模型");
+  assert.equal(row.body.items.some((item) => item.sessionId === sessionId), false, "D10：不在全量列表（访客组才是它的位置）");
 
   const link = openGuestDb().prepare("SELECT * FROM guest_sessions WHERE session_id = ?").get(sessionId);
   assert.equal(link.user_id, a.user.id);
