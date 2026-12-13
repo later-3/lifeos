@@ -11,6 +11,7 @@ import { canSeeRoom, roomVisibleFilter } from "../authorize/room.ts";
 import { ensureOwnerUser, resolvePrincipal, type Principal } from "../identity.ts";
 import { problem } from "../problem.ts";
 import {
+  addRoomMember,
   appendRoomMessage,
   createRoom,
   listRoomMessages,
@@ -18,10 +19,13 @@ import {
   memberDisplayNames,
   readRoom,
   readRoomState,
+  removeMember,
+  setRoomMemberRole,
   setUserCursor,
   type RoomRecord,
 } from "./store.ts";
 import { readActiveRoomShare, revokeRoomShare, upsertRoomShare } from "./share.ts";
+import { publish } from "../events.ts";
 
 /**
  * 当前请求的查看者（R2-1）：登录用户/访客取 `principalKey` 的 userId，本机主人（anonymous-local）
@@ -95,6 +99,88 @@ export function registerRoomRoutes(app: Hono): void {
       displayName: names.get(`${member.principalType}:${member.principalId}`) ?? member.principalId,
     }));
     return c.json({ room: { ...room, members } });
+  });
+
+  // ---- 成员管理（R2-3 · 0034）：owner-only。三接口**不进** PRINCIPAL_SCOPED（默认 owner 闸），
+  // 处理器内 ownerOf + 房主比对再收一次；非成员房 404（防探测，与现有默认拒绝一致）。 ----
+  // 加成员：{principalType, principalId, role?}。业务校验（principal 存在、同名拒绝、幂等）在
+  // addRoomMember（唯一入口，与建房共用同名校验与 upsertMember 写入口）。
+  app.post("/api/rooms/:id/members", async (c) => {
+    const owner = ownerOf(c);
+    if (owner === undefined) return c.json(problem("forbidden", "只有主人能管理成员", 403).body, 403);
+    const room = readRoom(c.req.param("id"));
+    if (room === undefined || room.ownerUserId !== owner.userId) {
+      return c.json(problem("not_found", "房间不存在", 404).body, 404);
+    }
+    const body = (await c.req.json().catch(() => undefined)) as
+      | { principalType?: unknown; principalId?: unknown; role?: unknown }
+      | undefined;
+    if (body === undefined || typeof body.principalId !== "string" || body.principalId === "") {
+      return invalid(c, "需要 principalId 字段（非空字符串）");
+    }
+    if (body.principalType !== "user" && body.principalType !== "agent") {
+      return invalid(c, "principalType 需要是 user 或 agent");
+    }
+    if (body.role !== undefined && body.role !== "member") {
+      return invalid(c, "role 只能是 member（owner 只有房主本人，建房时写入，不可授予）");
+    }
+    const added = await addRoomMember({
+      roomId: room.id, principalType: body.principalType, principalId: body.principalId,
+    });
+    if (!added.ok) {
+      const status = added.code === "not_found" ? 404 : 400;
+      return c.json(problem(added.code, added.message, status).body, status);
+    }
+    return c.json({ ok: true }, 201);
+  });
+
+  // 移出：删行 + 清该 Agent 的 queued/running（翻 skipped，收尾守卫防覆盖）+ 清 session_id 关联。
+  // 唯一删除入口 removeMember（含队列清理）；被结算的 turns 由路由层广播（store 不 import events）。
+  // 路径参数名：房间段 :id、成员段 :pid —— 同名参数在 Hono 里会遮蔽（取值不按段），必须唯一。
+  app.delete("/api/rooms/:id/members/:type/:pid", (c) => {
+    const owner = ownerOf(c);
+    if (owner === undefined) return c.json(problem("forbidden", "只有主人能管理成员", 403).body, 403);
+    const room = readRoom(c.req.param("id"));
+    if (room === undefined || room.ownerUserId !== owner.userId) {
+      return c.json(problem("not_found", "房间不存在", 404).body, 404);
+    }
+    const type = c.req.param("type");
+    if (type !== "user" && type !== "agent") return invalid(c, "成员类型需要是 user 或 agent");
+    if (type === "user" && c.req.param("pid") === room.ownerUserId) {
+      return invalid(c, "不能移出房主本人");
+    }
+    const settled = removeMember({ roomId: room.id, principalType: type, principalId: c.req.param("pid") });
+    for (const turn of settled) {
+      publish("lifeosagent", {
+        type: "room_turn", roomId: room.id,
+        turn: { id: turn.id, agentId: turn.agentId, triggerSeq: turn.triggerSeq, state: "skipped" },
+      });
+    }
+    return c.json({ ok: true });
+  });
+
+  // 改角色：守门形态 —— role:"owner" 拒绝（owner 只有房主本人）、房主本人不可改、member 档内转移。
+  app.put("/api/rooms/:id/members/:type/:pid", async (c) => {
+    const owner = ownerOf(c);
+    if (owner === undefined) return c.json(problem("forbidden", "只有主人能管理成员", 403).body, 403);
+    const room = readRoom(c.req.param("id"));
+    if (room === undefined || room.ownerUserId !== owner.userId) {
+      return c.json(problem("not_found", "房间不存在", 404).body, 404);
+    }
+    const type = c.req.param("type");
+    if (type !== "user" && type !== "agent") return invalid(c, "成员类型需要是 user 或 agent");
+    const body = (await c.req.json().catch(() => undefined)) as { role?: unknown } | undefined;
+    if (body === undefined || (body.role !== "member" && body.role !== "owner")) {
+      return invalid(c, "需要 role 字段（member 或 owner）");
+    }
+    const set = setRoomMemberRole({
+      roomId: room.id, principalType: type, principalId: c.req.param("pid"), role: body.role,
+    });
+    if (!set.ok) {
+      const status = set.code === "not_found" ? 404 : 400;
+      return c.json(problem(set.code, set.message, status).body, status);
+    }
+    return c.json({ ok: true });
   });
 
   // 发消息：解析 @ → append（seq 单调）→ 落库。不触发模型（B1 的硬边界）。
