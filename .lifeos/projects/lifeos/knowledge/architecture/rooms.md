@@ -13,7 +13,7 @@
   `room_turns`（state: queued|running|done|error / notify_agent_id / session_id）B2 建（`db.ts:122-131`）。
 - **seq 分配**（`store.ts:7`）：`BEGIN IMMEDIATE` 事务内 `MAX(seq)+1`（写锁独占，正常无并发冲突）；
   `UNIQUE(room_id, seq)`（`db.ts:84-86` 索引 `room_messages_seq`）是防御纵深——撞索引说明分配被并发绕过，重试一次。
-- **七条 HTTP 路由**（`routes.ts`，全 owner-only，B7 加第七条）：POST/GET `/api/rooms`、GET `/api/rooms/:id`（B5 起成员带 `displayName`）、
+- **七条 HTTP 路由**（`routes.ts`，全 owner-only，B7 加第七条）：POST/GET `/api/rooms`、GET `/api/rooms/:id`（B5 起成员带 `displayName`，R2·0017 起再带 `joinedAt`——memberRowOf 一处读，列表/详情同源）、
   POST/GET `/api/rooms/:id/messages`（append 唯一写入点 / 分页）、GET `/api/rooms/:id/state`、
   POST `/api/rooms/:id/read`（B7 · 0024 未读推进）。
   **矩阵枚举跟着注册点走**（B7 · 0024）：路由段在各自模块（`guest/routes.ts` / `rooms/routes.ts`），
@@ -154,7 +154,8 @@
   = **5 条固定 SQL**，不随房间数增长（prepare 计数器实测 3 房 = 6 房 = 6 条，含 ownerOf 的 user 查询）；
   逐房 `listRooms()`（自身也是 2 条/房）删除。
 - **契约冻结**（architect，前端任务按此消费）：item = 老字段 + `members[].displayName`（判定核心
-  userDisplayNameOfRow，与 /:id、@ 解析同一处）+ `lastMessage?{seq,authorType,authorId,text,createdAt}`
+  userDisplayNameOfRow，与 /:id、@ 解析同一处）+ `members[].joinedAt`（R2·0017，memberRowOf 读 `joined_at`，
+  与排序同源）+ `lastMessage?{seq,authorType,authorId,text,createdAt}`
   （空房不带）+ `unread`（maxSeq − user 游标，clamp ≥ 0，缺失按 0）+ `unreadKnown:true`。
 - **用例**：`test/rooms-list-aggregate.test.mjs`（聚合形状 / 游标推进未读变小 / SQL 计数恒定 / 访客 403）。
 - **前端过渡期（已结束，110b · 2026-12-14）**：`frontend/src/api/rooms.ts` 已改单请求消费
