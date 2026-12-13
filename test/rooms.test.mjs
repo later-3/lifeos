@@ -213,16 +213,26 @@ test("验收 4：分页 limit=2&before=<seq> → 更早的 2 条，seq 升序", 
   assert.equal(bad.status, 400, "limit 非法 → 400（backend 2.5 失败路径）");
 });
 
-test("验收 5：非房主（访客 cookie）打房间端点 → 全部 403（默认拒绝清单）", async () => {
+test("验收 5（R2-1 语义升级）：非成员访客 → :id 资源 404（防探测，不泄存在性）、列表 200 但不含、建房仍 403", async () => {
   const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "权限房", agentIds: [] }) });
   const roomId = created.body.room.id;
+  // 建房：能力表 §9.5 只 owner，仍默认拒绝。
+  const createHit = await fetch(`${base}/api/rooms`, {
+    method: "POST", headers: { "content-type": "application/json", cookie: guestCookie }, body: "{}",
+  });
+  assert.equal(createHit.status, 403, `建房访客应 403，实际 ${createHit.status}`);
+  // 列表：principal 域 —— 访客拿到 200，但不含主人的房（按成员过滤，不泄存在性）。
+  const listHit = await fetch(`${base}/api/rooms`, { headers: { cookie: guestCookie } });
+  assert.equal(listHit.status, 200, `列表访客应 200，实际 ${listHit.status}`);
+  const listed = await listHit.json();
+  assert.ok(!listed.items.some((room) => room.id === roomId), "访客列表不应含主人的房");
+  // :id 资源：非成员 404（与“房不存在”同一响应，防探测 —— architect 2026-12-14 拍板）。
   const endpoints = [
-    ["POST", "/api/rooms"],
-    ["GET", "/api/rooms"],
     ["GET", `/api/rooms/${roomId}`],
     ["POST", `/api/rooms/${roomId}/messages`],
     ["GET", `/api/rooms/${roomId}/messages`],
     ["GET", `/api/rooms/${roomId}/state`],
+    ["POST", `/api/rooms/${roomId}/read`],
   ];
   for (const [method, path] of endpoints) {
     const response = await fetch(`${base}${path}`, {
@@ -230,7 +240,7 @@ test("验收 5：非房主（访客 cookie）打房间端点 → 全部 403（�
       headers: { "content-type": "application/json", cookie: guestCookie },
       ...(method === "GET" ? {} : { body: "{}" }),
     });
-    assert.equal(response.status, 403, `${method} ${path} 访客应 403，实际 ${response.status}`);
+    assert.equal(response.status, 404, `${method} ${path} 非成员应 404，实际 ${response.status}`);
   }
 });
 
@@ -288,7 +298,7 @@ test("B7 read：推进 user 游标 → state.cursors 里 user readSeq 变大；�
     method: "POST", headers: { "content-type": "application/json", cookie: guestCookie },
     body: JSON.stringify({ seq: 1 }),
   });
-  assert.equal(guestHit.status, 403, "访客打 read 应被授权闸 403");
+  assert.equal(guestHit.status, 404, "非成员访客打 read 应 404（R2-1 防探测语义，非成员与不存在同响应）");
 });
 
 test("B7 read：seq 超过最大消息 seq → 夹到最大，不造未来值", async () => {

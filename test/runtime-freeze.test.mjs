@@ -313,7 +313,7 @@ test("T0-6 冻结期间 lifeos_send（新会话）→ 消息进队列文件、�
     setFrozen(true);
     const sent = await send.execute("t0-6", {
       agent: "coder", message: "冻结期间派活", session: { kind: "new" },
-      projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" },
+      projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" }, receipt: "required",
     });
     assert.equal(sent.details.queued, true, "冻结时 reserveTurn 失败 → 走补偿进队");
 

@@ -17,10 +17,10 @@ import { join } from "node:path";
 import { closeGuestDb, guestDbPath, openGuestDb } from "../src/guest/db.ts";
 import {
   INVITE_CODE_ALPHABET, INVITE_CODE_LENGTH, createInvite, inviteProblem, newInviteCode,
-  readInviteByCode, revokeInvite, rotateInvite, unrevokeInvite,
+  readInviteByCode, revokeInvite, rotateInvite, unrevokeInvite, updateInvite,
 } from "../src/guest/invites.ts";
 import { isScopeAllowed, parseScope, parseScopes } from "../src/guest/scope.ts";
-import { registerGuestUser, setUserStatus, findUserByLogin, updateUserEmail, usernameProblem, emailProblem } from "../src/guest/users.ts";
+import { findRoomMemberForRelogin, registerGuestUser, setUserStatus, findUserByLogin, updateUserEmail, usernameProblem, emailProblem } from "../src/guest/users.ts";
 import { issueToken, revokeToken, tokenExpiry, verifyToken } from "../src/guest/tokens.ts";
 import { issueLoginCode, verifyLoginCode } from "../src/guest/login-codes.ts";
 import { consumeRateLimit, resetRateLimits } from "../src/guest/rate-limit.ts";
@@ -244,4 +244,127 @@ test("库：0600、state/AGENTS.md 存在、表齐全、同路径复用连接", 
   for (const table of ["guest_audit", "guest_invites", "guest_login_codes", "guest_replies", "guest_sessions", "guest_tokens", "guest_users"]) {
     assert.ok(tables.includes(table), `缺表 ${table}（有：${tables.join(",")}）`);
   }
+});
+
+// —— 房间邀请码（R2-2 · 0033）——
+
+test("房间码：互斥（room_id+allowed 同给 → 400）；房间码 allowed=[] 建成功且能读回；普通码空 allowed 仍 400", () => {
+  // 普通码：空 allowed 仍是 400（既有语义不松动）
+  const plainEmpty = createInvite({ allowed: [] });
+  assert.equal(plainEmpty.code, "invalid_request", "普通码空 allowed 仍拒绝");
+  // 互斥：roomId + allowed 同给 → 400
+  const both = createInvite({ allowed: [scope], roomId: "room-x" });
+  assert.equal(both.code, "invalid_request", "房间码带 allowed 必须拒绝");
+  assert.equal(both.status, 400);
+  // 房间码：allowed=[] 合法
+  const roomInvite = createInvite({ allowed: [], roomId: "room-x" });
+  assert.equal(typeof roomInvite.code, "string", `房间码应建成功：${JSON.stringify(roomInvite)}`);
+  assert.equal(roomInvite.roomId, "room-x");
+  assert.deepEqual(roomInvite.allowed, []);
+  const reread = readInviteByCode(roomInvite.code);
+  assert.equal(reread?.roomId, "room-x", "room_id 能从库里读回（唯一映射）");
+});
+
+test("房间码：PATCH 拒改 allowed（互斥不被借道改出第二种形状）", () => {
+  const roomInvite = createInvite({ allowed: [], roomId: "room-y" });
+  const patched = updateInvite(roomInvite.id, { allowed: [scope] });
+  assert.equal(patched.code, "invalid_request", "房间码不允许改 allowed");
+  const patchedEmpty = updateInvite(roomInvite.id, { allowed: [] });
+  assert.equal(patchedEmpty.code, "invalid_request", "房间码一律拒改 allowed（改 allowed 动作本身对房间码无意义）");
+});
+
+test("房间码：unrevoke 保留 roomId（行映射一致）", () => {
+  const roomInvite = createInvite({ allowed: [], roomId: "room-z" });
+  revokeInvite(roomInvite.id);
+  const revived = unrevokeInvite(roomInvite.id);
+  assert.equal(revived.roomId, "room-z", "恢复后 roomId 不能丢");
+});
+
+test("迁移：存量库打开后 room_id 列与索引补齐且幂等；rooms 不设指针列（单一事实源）", async () => {
+  const db = openGuestDb();
+  const columnsOf = (table) => db.prepare(`PRAGMA table_info(${table})`).all().map((row) => row.name);
+  assert.ok(columnsOf("guest_invites").includes("room_id"), "guest_invites.room_id 应在");
+  assert.ok(!columnsOf("rooms").includes("join_code_id"), "rooms 不应设指针列（「当前有效链接」由 room_id+revoked_at 派生，architect 2026-12-14 拍板）");
+  const indexes = db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all().map((row) => row.name);
+  assert.ok(indexes.includes("idx_guest_invites_room"), "guest_invites(room_id) 索引应在");
+  // 幂等：关了再开，列不重复
+  closeGuestDb();
+  const db2 = openGuestDb();
+  const roomCols = db2.prepare("PRAGMA table_info(guest_invites)").all().filter((row) => row.name === "room_id");
+  assert.equal(roomCols.length, 1, "room_id 只出现一次");
+});
+
+test("成员写入唯一入口 upsertMember：重复调用幂等（不报错、不重复行）；createRoom 走同一入口", async () => {
+  const { createRoom, upsertMember, readRoom } = await import("../src/rooms/store.ts");
+  const created = await createRoom({ title: "幂等房", agentIds: [], ownerUserId: "owner-1" });
+  assert.ok(created.ok, `建房应成功：${JSON.stringify(created)}`);
+  const roomId = created.room.id;
+  upsertMember({ roomId, principalType: "user", principalId: "user-9", role: "member" });
+  upsertMember({ roomId, principalType: "user", principalId: "user-9", role: "member" });
+  const db = openGuestDb();
+  const rows = db.prepare("SELECT * FROM room_members WHERE room_id = ? AND principal_type = 'user' AND principal_id = 'user-9'").all(roomId);
+  assert.equal(rows.length, 1, "重复 upsert 不产生第二行");
+  assert.equal(rows[0].role, "member");
+  assert.equal(readRoom(roomId).members.filter((m) => m.principalType === "agent").length, 0, "纯人房无 agent 成员");
+  assert.ok(readRoom(roomId).members.some((m) => m.principalType === "user" && m.principalId === "owner-1" && m.role === "owner"), "owner 仍由 createRoom 写入（同一入口）");
+});
+
+test("房间码注册即入房（同一事务）；同房间码再注册 → 409 新文案；room_members 不重复", async () => {
+  const { createRoom } = await import("../src/rooms/store.ts");
+  const created = await createRoom({ title: "入房测试房", agentIds: [], ownerUserId: "owner-1" });
+  const roomId = created.room.id;
+  const roomInvite = createInvite({ allowed: [], roomId });
+  const first = registerGuestUser(roomInvite, { username: "小明", email: "ming@example.com" });
+  assert.ok(!("code" in first), `首次注册应成功：${JSON.stringify(first)}`);
+  const db = openGuestDb();
+  const member = db.prepare("SELECT * FROM room_members WHERE room_id = ? AND principal_type = 'user' AND principal_id = ?").get(roomId, first.user.id);
+  assert.ok(member !== undefined, "room_members 应有该用户");
+  assert.equal(member.role, "member");
+  const second = registerGuestUser(roomInvite, { username: "小明", email: "ming@example.com" });
+  assert.equal(second.code, "user_exists");
+  assert.equal(second.status, 409);
+  assert.match(second.message, /登录码/, "409 文案要指去登录（不假装成功）");
+  const count = db.prepare("SELECT COUNT(*) AS n FROM room_members WHERE room_id = ? AND principal_id = ?").get(roomId, first.user.id);
+  assert.equal(count.n, 1, "room_members 无重复行");
+});
+
+test("findRoomMemberForRelogin（P0-2 判据）：active 成员放行；disabled/pending 拦下但给可行动文案；非成员/普通码不命中", async () => {
+  const { createRoom } = await import("../src/rooms/store.ts");
+  const created = await createRoom({ title: "借道房", agentIds: [], ownerUserId: "owner-1" });
+  const roomInvite = createInvite({ allowed: [], roomId: created.room.id });
+  const reg = registerGuestUser(roomInvite, { username: "阿黄", email: "huang@example.com" });
+  assert.ok(!("code" in reg), "注册应成功");
+  assert.equal(findRoomMemberForRelogin(roomInvite, "阿黄", "huang@example.com")?.user.id, reg.user.id, "active 成员放行");
+  setUserStatus(reg.user.id, "disabled");
+  const blocked = findRoomMemberForRelogin(roomInvite, "阿黄", "huang@example.com");
+  assert.ok(blocked !== undefined && blocked.allowed === false, "disabled 成员命中但不放行（调用方给 403 文案）");
+  setUserStatus(reg.user.id, "active");
+  openGuestDb().prepare("UPDATE guest_users SET status = 'pending' WHERE id = ?").run(reg.user.id);
+  const pending = findRoomMemberForRelogin(roomInvite, "阿黄", "huang@example.com");
+  assert.ok(pending !== undefined && pending.allowed === false, "pending 成员命中但不放行");
+  openGuestDb().prepare("UPDATE guest_users SET status = 'active' WHERE id = ?").run(reg.user.id);
+  assert.equal(findRoomMemberForRelogin(roomInvite, "路人甲", "other@example.com"), undefined, "非成员不命中");
+  const plain = createInvite({ allowed: [scope] });
+  const plainUser = registerGuestUser(plain, { username: "普通码用户", email: "p@example.com" });
+  assert.ok(!("code" in plainUser));
+  assert.equal(findRoomMemberForRelogin(plain, "普通码用户", "p@example.com"), undefined, "普通码不借道");
+});
+
+test("借道登录的 token：显式 override 30 天（码过期时 tokenExpiry 会签出即过期的假放行）", async () => {
+  const { createRoom } = await import("../src/rooms/store.ts");
+  const { issueToken, verifyToken } = await import("../src/guest/tokens.ts");
+  const created = await createRoom({ title: "借道 token 房", agentIds: [], ownerUserId: "owner-1" });
+  const roomInvite = createInvite({ allowed: [], roomId: created.room.id });
+  const reg = registerGuestUser(roomInvite, { username: "借道人", email: "jd@example.com" });
+  assert.ok(!("code" in reg), "注册应成功");
+  // 把码的到期改到过去（模拟过期；注册已经完成，不再受码可用性约束）
+  openGuestDb().prepare("UPDATE guest_invites SET expires_at = ? WHERE id = ?")
+    .run(new Date(Date.now() - 60 * 1000).toISOString(), roomInvite.id);
+  const expired = readInviteByCode(roomInvite.code);
+  assert.ok(expired !== undefined);
+  const override = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+  const issued = issueToken(reg.user, expired, new Date(), override);
+  assert.equal(issued.expiresAt, override, "override 生效（不取已过期的码到期）");
+  const verdict = verifyToken(issued.token);
+  assert.ok(!("code" in verdict), `借道签出的 token 必须真的可用：${JSON.stringify(verdict)}`);
 });

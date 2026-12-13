@@ -34,10 +34,15 @@ export function tokenExpiry(now: Date, invite: Invite): string {
 
 export type IssuedToken = { token: string; expiresAt: string };
 
-/** 签发：返回明文给 HTTP 层写 cookie，库里只落 hash。 */
-export function issueToken(user: GuestUser, invite: Invite, now: Date = new Date()): IssuedToken {
+/**
+ * 签发：返回明文给 HTTP 层写 cookie，库里只落 hash。
+ * `expiresAtOverride`（P0-2 · 0033）：借道登录（码已撤销/过期但用户已是成员）时，
+ * `tokenExpiry` 会取到过去的邀请码到期 → 签出即过期的 token（假放行）。
+ * 调用方显式给 30 天，码本身的有效期不变（不延长码，只保证这次登录的 token 可用）。
+ */
+export function issueToken(user: GuestUser, invite: Invite, now: Date = new Date(), expiresAtOverride?: string): IssuedToken {
   const token = newGuestToken();
-  const expiresAt = tokenExpiry(now, invite);
+  const expiresAt = expiresAtOverride ?? tokenExpiry(now, invite);
   openGuestDb().prepare(
     `INSERT INTO guest_tokens(id, user_id, token_hash, created_at, expires_at, revoked_at, last_seen_at)
      VALUES(?, ?, ?, ?, ?, NULL, ?)`,

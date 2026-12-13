@@ -10,7 +10,7 @@
   `rooms`（owner_user_id / speak_mode）· `room_members`（principal_type: user|agent，role: owner|member）·
   `room_messages`（seq / author_type / mention_json / trigger_seq / state）·
   `room_cursors`（consumer 按 (room_id, type, id) 记 `read_seq`）——这四张 B1 建（`db.ts:87-130`）；
-  `room_turns`（state: queued|running|done|error / notify_agent_id / session_id）B2 建（`db.ts:122-131`）。
+  `room_turns`（state: queued|running|done|error|skipped / notify_agent_id / session_id）B2 建（`db.ts:122-131`；skipped 为 0034 增补终态）。
 - **seq 分配**（`store.ts:7`）：`BEGIN IMMEDIATE` 事务内 `MAX(seq)+1`（写锁独占，正常无并发冲突）；
   `UNIQUE(room_id, seq)`（`db.ts:84-86` 索引 `room_messages_seq`）是防御纵深——撞索引说明分配被并发绕过，重试一次。
 - **七条 HTTP 路由**（`routes.ts`，全 owner-only，B7 加第七条）：POST/GET `/api/rooms`、GET `/api/rooms/:id`（B5 起成员带 `displayName`）、
@@ -159,3 +159,70 @@
 - **用例**：`test/rooms-list-aggregate.test.mjs`（聚合形状 / 游标推进未读变小 / SQL 计数恒定 / 访客 403）。
 - **前端过渡期**：`frontend/src/api/rooms.ts` 的 2N 补充读与头注（「列表响应没有末条与未读数」）是旧事实，
   待前端任务删除；后端新增字段向后兼容，不破坏现网行为。
+
+## 10 分享链接与入房（0033 · R2-2，2026-12-14；同日 architect 复核修订）
+
+- **数据**：`guest_invites.room_id`（非空 = 房间码，此时 `allowed_json` 恒 `"[]"`，**互斥**：创建时校验，
+  主人段 invites 带 roomId 显式 400，房间码唯一 HTTP 入口是 share 接口）。
+  **不设 rooms 指针列**（architect 复核拍板）：曾设计指针列，但它与 `room_id + revoked_at` 描述
+  同一件事，两份状态会在 unrevoke 这类旁路漏同步（双事实源缺陷）——「当前有效链接」由
+  `latestRoomInvite()` 派生（`WHERE room_id=? AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 1`，
+  invites.ts），有效期/名额判定仍走 `inviteProblem`。加列走 `applyColumnMigrations`（ensureColumn），
+  索引在其后建（SCHEMA 的 CREATE INDEX 对存量库会因列缺失失败）。
+- **不变量**：一房同时只有**一条未撤销**房码——POST 轮换时 `revokeAllRoomInvites` 全撤再建新，
+  即使 unrevoke 复活过旧码也不并存（主人手动 unrevoke 复活旧码是显式旁路，回读取最新一条）。
+- **share 三接口**（rooms/share.ts 业务动作，routes.ts 外壳；owner-only=默认拒绝，不加白名单）：
+  POST 复用判据 = 当前链接**有效** 且**显式给出的设置相同**（expiresAt/maxUses；未给的字段不参与比较，
+  缺省重复点“生成”恒复用，不因缺省值滚动误轮换）；给了且不同 → **轮换**。
+- **轮换语义（知识卡口径）**：轮换 = **撤销旧码（revoked_at）+ 建新码**，不是改旧码的 code——
+  旧 code 必须立刻查不到/注册不了；与普通码的 rotateInvite（原地换 code）是两条路径，不复用。
+  **unrevoke 语义**：撤销是可逆状态位；房码被撤后 unrevoke 即回读同一条链接（单一事实源，无指针可失同步）。
+- **入房**：注册 + 入房同一事务（`registerGuestUser` 事务内 `upsertMember(role="member")`）；
+  **成员写入全仓唯一入口 `upsertMember`**（`ON CONFLICT DO NOTHING`，createRoom 的 owner/agents 也走它，
+  0034 复用）——同一件事不允许第二处 INSERT。
+- **幂等形态**：已登录客人再点链接 → `GET /api/guest/invite/:code` 带 cookie 且已是成员 →
+  `alreadyMember:true`（+ roomId/roomTitle），前端**不调注册**直接进房——幂等靠“不再注册”实现，
+  不靠注册幂等：访客没有密码，同名无法验证身份，再 register 必须 409（文案指去登录码）。
+- **P0-2 借道登录**：码失效（撤销/**过期**/**名额用尽**——`inviteProblem` 三种问题都归 `invite_invalid`，
+  借道都能命中；名额属注册侧，不挡已成员重登）但 `findRoomMemberForRelogin` 命中（码指向房间 +
+  username/email 双匹配 + room_members 命中）→ 放行登录。**status 闸**：active 才放行；
+  disabled/pending 命中但回 **403 可行动文案**（user_disabled/user_pending）——不是“邀请码已撤销”，
+  否则被禁人反复试码（与 verifyToken 对被吊销 token 的处理同一理由）。**借道 token 显式 override
+  30 天**：tokenExpiry 取 min(30d, 码到期)，码已过期时会签出“即期作废”的假放行。撤销不延长码本身：
+  新注册/他人凭码照旧拒绝。
+- **用例**：`test/room-share.test.mjs` 十用例（验收 1-5 + 4c exhausted 借道 + 2c unrevoke 回读 + owner-only 403）、
+  `guest-unit.test.mjs` 房间码七用例、`route-matrix.test.mjs` owner-only 显式断言。
+  判据：`grep -rn join_code_id src/` = 0。
+
+## 11 成员管理（0034 · R2-3，2026-12-14）
+
+三接口全 **owner-only**（不进 `PRINCIPAL_SCOPED`，默认 owner 闸 + 处理器内 `ownerOf` + 房主比对；
+路径 `/api/rooms/:id/members` 与 `/:type/:pid` —— 成员段参数名必须叫 `:pid`，**不能与房间段同名**：
+Hono 同名参数取值不按段，实测四个用例同红一个根因）。用例：`test/room-members.test.mjs` 九条
+（含「A 挂起占 running 槽 + B 排队中移除」稳定抓 queued 态）。
+
+- **加成员**：唯一入口 `addRoomMember`（`store.ts`）—— principal 存在性（人 → users/guest_users，
+  agent → `readAgent`）→ 同名拒绝（`assertNoDuplicateName`，**从 createRoom 抽出的唯一比较实现**，
+  名字来源必须走 `userDisplayNameOf` 系 / `agent.name`）→ `upsertMember`（0033 唯一写入口）。
+  role 恒 member：owner 只有房主本人，建房时写入，不可授予。
+- **改角色**：守门形态 `setRoomMemberRole` —— role:"owner" 一律拒绝；房主本人不可改；只放 member 档转移。
+- **移出**：唯一删除入口 `removeMember`（tx：删行 + `queued/running → skipped` + 清 `session_id` 关联，
+  会话文件与房间历史保留）。**running 也翻 skipped**（architect 2026-12-14 拍板，防 R2-16
+  「被移出后还回一句」）；被结算 turns 由路由层广播 `room_turn`（store 不 import events，单向依赖）。
+- **skipped 终态的四处**（少一处即静默错）：① 枚举（`store.ts` RoomTurn）② `turnRowOf` 归一化
+  （未知 state 归回 queued 会**再跑一次**）③ schema 注释（`db.ts`）④ **收尾守卫** ——
+  `finishRoomTurn` 只翻 `WHERE state='running'` 并返回 `changes>0`；0 行 = 已被外部结算，
+  executeTurn 跳过广播与通知（否则把 skipped 覆盖回 done）。启动复位翻 error 走另一入口（不动）。
+- **投影丢弃**（R2-16 第二半）：`executeTurn` 投影前查 `isMember(room, "agent", turn.agentId)`
+  （与 canSeeRoom 同一判据源 room_members）—— run 返回后成员已被移出 → 丢弃投影与游标 +
+  log `reason:"member_removed"`，skipped 保持。前端 `applyRoomTurn` 对 skipped 落到 done/error 同段
+  （清 running/pending、不记错误），行为正确（`room-view-lib.ts` 注释已补）。
+- **边界**：移出后该用户仍可用有效链接再入（用户拍板，54 §9.2）；Agent 再入时 sessionCreator 重建首跑会话。
+- **已知竞态窗（architect 2026-12-14 定性认可，不加机制）**：removeMember 恰发生在「投影已落库、
+  finishRoomTurn 未到」的毫秒级窗口时，被移出 Agent 的最后一句话已在时间线上、但终态仍是 skipped ——
+  **定性 = 等效“说完这句才移除”**：用户对“删一个正在说话的成员”感知不到 1ms 差别，
+  为此加锁会把 removeMember 与调度器耦合（代价不值）。
+  **反转条件**（任一成立就回头加锁或收窄窗口）：① 投影内容会被跨房引用 / 导出 / 审计（句子出处敏感，
+  「最后一句话」从可忽略变成需解释的事实）；② removeMember 与调度器本来就要共享事务边界
+  （调度器重构后耦合代价降为零，顺手收窗）；③ 用户可感知的成员标记（头像/名字条）与最后一句话的时序
+  会在 UI 上被并排展示成矛盾状态（0019 做 UI 时若遇到，先回看本条再决定）。

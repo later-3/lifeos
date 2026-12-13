@@ -112,7 +112,7 @@ test("场景一 E2E：用户问 architect → 派活 coder → 排队 → coder 
         const result = await send.execute("call-send-e2e", {
           agent: coderId, message: "内容实体的接口现在能用了吗？帮我看一下",
           session: { kind: "id", sessionId: coderSid },
-          projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" },
+          projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" }, receipt: "required",
         });
         turn.sendReceipt = result.details;
       } else {
@@ -306,7 +306,7 @@ test("场景一 E2E（异常路径）：coder 失败 → 不叫醒 architect；�
     await send.execute("call-err-1", {
       agent: coderId, message: "跑一个会失败的任务",
       session: { kind: "id", sessionId: coderSid },
-      projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" },
+      projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" }, receipt: "required",
     });
     await waitFor(async () => coderRelease.length === 1, "coder 开跑");
 

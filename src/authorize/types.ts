@@ -17,7 +17,8 @@ export type Resource =
   | { type: "agent"; agentId: string }
   | { type: "session"; sessionId: string; agentId?: string; ownerPrincipal?: string }
   | { type: "project"; projectId: string; agentId?: string }
-  | { type: "tool"; name: string };
+  | { type: "tool"; name: string }
+  | { type: "room"; roomId: string };
 
 /** 主体在 grants 表里的坐标：访客与普通用户都写 `user` + 用户 id。 */
 export function principalKey(principal: Principal): { principalType: "user"; principalId: string } | undefined {

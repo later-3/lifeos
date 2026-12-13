@@ -173,9 +173,12 @@ test("验收 2：SQL 次数不随房间数增长——prepare 计数器 3 房与
   }
 });
 
-test("验收 3：权限不回退——访客 cookie 打 GET /api/rooms 仍 403（默认拒绝）", async () => {
+test("验收 3（R2-1 语义升级）：访客列表不被挡在闸外，但内容按成员过滤 —— 不回退的含义从「403」变成「不泄主人房」", async () => {
   const guest = await fetch(`${base}/api/rooms`, { headers: { cookie: guestCookie } });
-  assert.equal(guest.status, 403, `访客应 403，实际 ${guest.status}`);
+  assert.equal(guest.status, 200, `访客列表应 200，实际 ${guest.status}`);
   const body = await guest.json();
-  assert.equal(body.error?.code, "forbidden", "403 body 带 code（backend 2.5）");
+  // 该访客未加入任何房：列表为空（也不含主人的房）。owner 侧列表不受影响（下方对账）。
+  assert.deepEqual(body.items, [], "未加入任何房的访客列表应为空");
+  const ownerList = (await api("/api/rooms")).body;
+  assert.ok(ownerList.items.length > 0, "owner 列表行为零变化（R2-1 纯重构约束）");
 });

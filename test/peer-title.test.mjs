@@ -87,7 +87,7 @@ test("PT-1 复用会话：peer-b 名下标题 = 派活那条 Task 的标题（00
   const result = await send.execute("call-t1", {
     agent: "peer-b", message: "派个活",
     session: { kind: "id", sessionId: firstConversation.sessionId },
-    projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" },
+    projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" }, receipt: "required",
   }).catch((error) => { throw new Error(`send 失败：${error.message}`); });
   const sid = result?.details?.sessionId;
   assert.ok(typeof sid === "string" && sid !== "", "send 的 details 必须带 sessionId");
@@ -105,12 +105,12 @@ test("PT-2 新建会话（kind=new）：同 lane 第二条带序号（<Task 名>
   await send.execute("call-t2a", {
     agent: "peer-b", message: "第一件",
     session: { kind: "id", sessionId: firstConversation.sessionId },
-    projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" },
+    projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" }, receipt: "required",
   }).catch(() => {});
   const result = await send.execute("call-t2b", {
     agent: "peer-b", message: "第二件",
     session: { kind: "new" },
-    projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" },
+    projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" }, receipt: "required",
   }).catch((error) => { throw new Error(`send 失败：${error.message}`); });
   const sid = result?.details?.sessionId;
   assert.ok(typeof sid === "string" && sid !== "" && sid !== firstConversation.sessionId, "kind=new 应新建会话");
@@ -127,7 +127,7 @@ test("PT-3 查不到任务名：回落「与 Peer A 的对话」（方向 = 发�
   const result = await send.execute("call-t3", {
     agent: "peer-b", message: "派个活",
     session: { kind: "id", sessionId: firstConversation.sessionId },
-    projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0099" },
+    projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0099" }, receipt: "required",
   }).catch((error) => { throw new Error(`send 失败：${error.message}`); });
   const sid = result?.details?.sessionId;
   assert.ok(typeof sid === "string" && sid !== "", "send 的 details 必须带 sessionId");
@@ -175,7 +175,7 @@ test("PT-4 跨 Agent 同号：标题取【目标 Agent】名下那条的题目�
   const result = await send.execute("call-t4", {
     agent: "peer-b", message: "派个活",
     session: { kind: "id", sessionId: firstConversation.sessionId },
-    projectId: "workspace", featureId: "f-cross", task: { kind: "one", taskId: "0001" },
+    projectId: "workspace", featureId: "f-cross", task: { kind: "one", taskId: "0001" }, receipt: "required",
   }).catch((error) => { throw new Error(`send 失败：${error.message}`); });
   const sid = result?.details?.sessionId;
   assert.ok(typeof sid === "string" && sid !== "", "send 的 details 必须带 sessionId");
@@ -194,7 +194,7 @@ test("PT-5 发起方有、目标没有：仍回落「与 Peer A 的对话」，�
   const result = await send.execute("call-t5", {
     agent: "peer-b", message: "派个活",
     session: { kind: "id", sessionId: firstConversation.sessionId },
-    projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0099" },
+    projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0099" }, receipt: "required",
   }).catch((error) => { throw new Error(`send 失败：${error.message}`); });
   const sid = result?.details?.sessionId;
   assert.ok(typeof sid === "string" && sid !== "", "send 的 details 必须带 sessionId");
@@ -215,7 +215,7 @@ test("PT-6 同 Agent 派活：标题行为不变（owner 在发起方 = 目标�
   assert.ok(send !== undefined);
   const result = await send.execute("call-t6", {
     agent: "peer-a", message: "派给自己", session: { kind: "new" },
-    projectId: "workspace", featureId: "f-cross", task: { kind: "one", taskId: "0001" },
+    projectId: "workspace", featureId: "f-cross", task: { kind: "one", taskId: "0001" }, receipt: "required",
   }).catch((error) => { throw new Error(`send 失败：${error.message}`); });
   const sid = result?.details?.sessionId;
   assert.ok(typeof sid === "string" && sid !== "", "send 的 details 必须带 sessionId");

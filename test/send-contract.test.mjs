@@ -51,7 +51,7 @@ test("C-3b 目标 session 是当前会话 → invalid_request（self 限制在 s
   const send = tools.find((t) => t.name === "lifeos_send");
   assert.ok(send !== undefined, "前置：send 要存在");
   await assert.rejects(
-    send.execute("c3b", { agent: "arch", message: "x", session: { kind: "id", sessionId: "arch-sess" }, projectId: "lifeos", featureId: "f-ok", task: { kind: "one", taskId: "0038" } }),
+    send.execute("c3b", { agent: "arch", message: "x", session: { kind: "id", sessionId: "arch-sess" }, projectId: "lifeos", featureId: "f-ok", task: { kind: "one", taskId: "0038" }, receipt: "required" }),
     /invalid_request/,
     "同 agent + 同 session（当前会话）必须拒",
   );
@@ -64,7 +64,7 @@ test("C-3b-反例 发给自己的其他 session → 不被挡（走到后面的�
   const send = tools.find((t) => t.name === "lifeos_send");
   // 给自己指定另一条 session：不报 self/当前会话错误；因 session 不存在，报 session_not_found（说明已通过 ①b 这道闸）
   await assert.rejects(
-    send.execute("c3b-x", { agent: "arch", message: "x", session: { kind: "id", sessionId: "arch-sess-other" }, projectId: "lifeos", featureId: "f-ok", task: { kind: "one", taskId: "0039" } }),
+    send.execute("c3b-x", { agent: "arch", message: "x", session: { kind: "id", sessionId: "arch-sess-other" }, projectId: "lifeos", featureId: "f-ok", task: { kind: "one", taskId: "0039" }, receipt: "required" }),
     /session_not_found/,
     "同 agent 但不同 session → 合法，闸放行（后续因 session 不存在报 session_not_found）",
   );
@@ -77,7 +77,7 @@ test("C-3 session.kind='id' 但没给 sessionId → invalid_request", async () =
   const send = tools.find((t) => t.name === "lifeos_send");
   assert.ok(send !== undefined, "前置：send 要存在");
   await assert.rejects(
-    send.execute("c1", { agent: "coder", message: "x", session: { kind: "id" }, projectId: "lifeos", featureId: "f-ok", task: { kind: "one", taskId: "0038" } }),
+    send.execute("c1", { agent: "coder", message: "x", session: { kind: "id" }, projectId: "lifeos", featureId: "f-ok", task: { kind: "one", taskId: "0038" }, receipt: "required" }),
     /invalid_request/,
   );
 });
@@ -88,7 +88,7 @@ test("C-2 task 不属于该 feature → task_not_in_feature（不静默降级）
   const tools = createAgentTools({ agentId: "arch", projectId: "lifeos", sessionId: "arch-sess" });
   const send = tools.find((t) => t.name === "lifeos_send");
   await assert.rejects(
-    send.execute("c2", { agent: "coder", message: "x", session: { kind: "new" }, projectId: "lifeos", featureId: "f-ok", task: { kind: "one", taskId: "0099" } }),
+    send.execute("c2", { agent: "coder", message: "x", session: { kind: "new" }, projectId: "lifeos", featureId: "f-ok", task: { kind: "one", taskId: "0099" }, receipt: "required" }),
     /task_not_in_feature/,
   );
 });
@@ -99,7 +99,7 @@ test("C-1 task 编号不是四位 → invalid_request", async () => {
   const tools = createAgentTools({ agentId: "arch", projectId: "lifeos", sessionId: "arch-sess" });
   const send = tools.find((t) => t.name === "lifeos_send");
   await assert.rejects(
-    send.execute("c3", { agent: "coder", message: "x", session: { kind: "new" }, projectId: "lifeos", featureId: "f-ok", task: { kind: "one", taskId: "38" } }),
+    send.execute("c3", { agent: "coder", message: "x", session: { kind: "new" }, projectId: "lifeos", featureId: "f-ok", task: { kind: "one", taskId: "38" }, receipt: "required" }),
     /invalid_request/,
   );
 });
@@ -202,7 +202,7 @@ test("B-2 back 全链路（排队路径）：路由到派活方会话、不新�
 
   const receipt = await archSend.execute("b2-dispatch", {
     agent: "coder", message: "帮我看看接口", session: { kind: "id", sessionId: coderSid },
-    projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" },
+    projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" }, receipt: "required",
   });
   assert.equal(receipt.details.sessionId, coderSid);
   await waitForIt(async () => coderPrompts.length === 1, "coder 派活回合开跑");
@@ -344,7 +344,7 @@ test("B-3 back 不走派活校验：task/featureId 缺省、甚至带坏 task �
 
   await archSend.execute("b3-dispatch", {
     agent: "coder", message: "x", session: { kind: "id", sessionId: coderSid },
-    projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" },
+    projectId: "workspace", featureId: "f-default", task: { kind: "one", taskId: "0001" }, receipt: "required",
   });
   await waitForIt(async () => coderReleases.length === 1, "coder 开跑");
 
@@ -377,7 +377,7 @@ test("B-4 派活缺 agent → invalid_request 且文案指路 back（Optional �
     "缺 agent 的派活要报错并指路 back",
   );
   await assert.rejects(
-    send.execute("b4b", { message: "x", session: { kind: "new" }, agent: "coder", projectId: "workspace", featureId: "f-default" }),
+    send.execute("b4b", { message: "x", session: { kind: "new" }, agent: "coder", projectId: "workspace", featureId: "f-default", receipt: "required" }),
     /invalid_request[\s\S]*task/,
     "缺 task 同样报错",
   );

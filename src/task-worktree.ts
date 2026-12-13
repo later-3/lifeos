@@ -23,7 +23,8 @@
 // 失败必须可回滚：先建 home 再建 repo，任何一步失败就把已建的摘掉，不留半个 Task。
 import { execFile } from "node:child_process";
 import { mkdir, readdir, realpath, stat, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { lstatSync, mkdirSync, readlinkSync, symlinkSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { resolveHome } from "./home.ts";
 import { featureDirNameOf } from "./feature.ts";
@@ -453,12 +454,59 @@ export async function createProjectWorktree(input: {
         kind: "project", taskId: input.taskId, projectId: input.projectId, agentId: input.agentId,
         baseBranch: base, branch, createdAt: new Date().toISOString(),
       });
-      return { path, ...await identitySkipOf(path, input.agentId) };
+      // 依赖预热（优化 #117）：主区有 node_modules 就软链，开工不用再 pnpm install。
+      // 失败不炸建 Task（软链是优化不是前提），原因写进 skipped，建 Task 回执里可见。
+      const linked = linkNodeModules(input.projectPath, path);
+      return {
+        path,
+        ...(linked.notes.length > 0 ? { skipped: linked.notes.join("；") } : {}),
+        ...await identitySkipOf(path, input.agentId),
+      };
     } catch (error) {
       await removeWorktree(input.projectPath, path).catch(() => undefined);
       throw error;
     }
   });
+}
+
+/**
+ * 依赖预热（优化 #117 · Task 0030）：把主区的依赖目录软链进项目仓工作区。
+ *
+ * 为什么是软链而不是 `pnpm install`：worktree 检出不带 node_modules（git 不存它），
+ * 每个任务开工先装 10+ 分钟（0013 实测）；主区的依赖同一台机器直接可用，软链零成本。
+ *
+ * 边界（任务书拍板）：
+ * - 主区该路径**不是真实目录**（没有 / 是文件 / 是符号链接）→ 不建链，原因进 notes（不猜、不下载）；
+ * - worktree 里已有**指向同一目标**的符号链接 → 跳过（幂等：重复调用不重复建）；
+ * - worktree 里已有**别的目标**的符号链接或**真实目录** → 不动（那是用户/Agent 自己装的，覆盖会毁掉它），原因进 notes。
+ */
+export function linkNodeModules(projectPath: string, worktreePath: string): { linked: string[]; notes: string[] } {
+  const linked: string[] = [];
+  const notes: string[] = [];
+  // 根 + frontend（pnpm workspace：frontend 有自己的 node_modules，只链根时 vite 跑不了）。
+  const candidates = ["node_modules", join("frontend", "node_modules")];
+  for (const relative of candidates) {
+    const target = join(projectPath, relative);
+    const targetStat = lstatSync(target, { throwIfNoEntry: false });
+    // 主区没有真实目录（不存在，或本身就是符号链接）→ 不建链。
+    if (targetStat?.isDirectory() !== true) {
+      notes.push(`主区没有 ${relative}（未装依赖），未建链——需要时在主区跑 pnpm install`);
+      continue;
+    }
+    const link = join(worktreePath, relative);
+    const existing = lstatSync(link, { throwIfNoEntry: false });
+    if (existing !== undefined) {
+      if (existing.isSymbolicLink() && readlinkSync(link) === target) {
+        continue; // 幂等：已链到同一目标。
+      }
+      notes.push(`工作区已有 ${relative}（${existing.isSymbolicLink() ? "符号链接指向别处" : "真实目录"}），不覆盖`);
+      continue;
+    }
+    mkdirSync(dirname(link), { recursive: true });
+    symlinkSync(target, link);
+    linked.push(relative);
+  }
+  return { linked, notes };
 }
 
 /**
