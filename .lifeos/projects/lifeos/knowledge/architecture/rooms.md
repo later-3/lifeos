@@ -10,7 +10,7 @@
   `rooms`（owner_user_id / speak_mode）· `room_members`（principal_type: user|agent，role: owner|member）·
   `room_messages`（seq / author_type / mention_json / trigger_seq / state）·
   `room_cursors`（consumer 按 (room_id, type, id) 记 `read_seq`）——这四张 B1 建（`db.ts:87-130`）；
-  `room_turns`（state: queued|running|done|error / notify_agent_id / session_id）B2 建（`db.ts:122-131`）。
+  `room_turns`（state: queued|running|done|error|skipped / notify_agent_id / session_id）B2 建（`db.ts:122-131`；skipped 为 0034 增补终态）。
 - **seq 分配**（`store.ts:7`）：`BEGIN IMMEDIATE` 事务内 `MAX(seq)+1`（写锁独占，正常无并发冲突）；
   `UNIQUE(room_id, seq)`（`db.ts:84-86` 索引 `room_messages_seq`）是防御纵深——撞索引说明分配被并发绕过，重试一次。
 - **七条 HTTP 路由**（`routes.ts`，全 owner-only，B7 加第七条）：POST/GET `/api/rooms`、GET `/api/rooms/:id`（B5 起成员带 `displayName`）、
@@ -193,3 +193,28 @@
 - **用例**：`test/room-share.test.mjs` 十用例（验收 1-5 + 4c exhausted 借道 + 2c unrevoke 回读 + owner-only 403）、
   `guest-unit.test.mjs` 房间码七用例、`route-matrix.test.mjs` owner-only 显式断言。
   判据：`grep -rn join_code_id src/` = 0。
+
+## 11 成员管理（0034 · R2-3，2026-12-14）
+
+三接口全 **owner-only**（不进 `PRINCIPAL_SCOPED`，默认 owner 闸 + 处理器内 `ownerOf` + 房主比对；
+路径 `/api/rooms/:id/members` 与 `/:type/:pid` —— 成员段参数名必须叫 `:pid`，**不能与房间段同名**：
+Hono 同名参数取值不按段，实测四个用例同红一个根因）。用例：`test/room-members.test.mjs` 九条
+（含「A 挂起占 running 槽 + B 排队中移除」稳定抓 queued 态）。
+
+- **加成员**：唯一入口 `addRoomMember`（`store.ts`）—— principal 存在性（人 → users/guest_users，
+  agent → `readAgent`）→ 同名拒绝（`assertNoDuplicateName`，**从 createRoom 抽出的唯一比较实现**，
+  名字来源必须走 `userDisplayNameOf` 系 / `agent.name`）→ `upsertMember`（0033 唯一写入口）。
+  role 恒 member：owner 只有房主本人，建房时写入，不可授予。
+- **改角色**：守门形态 `setRoomMemberRole` —— role:"owner" 一律拒绝；房主本人不可改；只放 member 档转移。
+- **移出**：唯一删除入口 `removeMember`（tx：删行 + `queued/running → skipped` + 清 `session_id` 关联，
+  会话文件与房间历史保留）。**running 也翻 skipped**（architect 2026-12-14 拍板，防 R2-16
+  「被移出后还回一句」）；被结算 turns 由路由层广播 `room_turn`（store 不 import events，单向依赖）。
+- **skipped 终态的四处**（少一处即静默错）：① 枚举（`store.ts` RoomTurn）② `turnRowOf` 归一化
+  （未知 state 归回 queued 会**再跑一次**）③ schema 注释（`db.ts`）④ **收尾守卫** ——
+  `finishRoomTurn` 只翻 `WHERE state='running'` 并返回 `changes>0`；0 行 = 已被外部结算，
+  executeTurn 跳过广播与通知（否则把 skipped 覆盖回 done）。启动复位翻 error 走另一入口（不动）。
+- **投影丢弃**（R2-16 第二半）：`executeTurn` 投影前查 `isMember(room, "agent", turn.agentId)`
+  （与 canSeeRoom 同一判据源 room_members）—— run 返回后成员已被移出 → 丢弃投影与游标 +
+  log `reason:"member_removed"`，skipped 保持。前端 `applyRoomTurn` 对 skipped 落到 done/error 同段
+  （清 running/pending、不记错误），行为正确（`room-view-lib.ts` 注释已补）。
+- **边界**：移出后该用户仍可用有效链接再入（用户拍板，54 §9.2）；Agent 再入时 sessionCreator 重建首跑会话。
