@@ -80,7 +80,7 @@ export function RoomMembersToken({ members, agents, profile, size = 16, max = 3 
     }
     const agent = agents.find((item) => item.id === member.principalId);
     return (
-      <AgentAvatar id={member.principalId} name={agent?.name ?? member.principalId}
+      <AgentAvatar id={member.principalId} name={agent?.name ?? member.displayName ?? member.principalId}
         {...(agent?.avatar !== undefined ? { avatar: agent.avatar } : {})} size={size} />
     );
   };

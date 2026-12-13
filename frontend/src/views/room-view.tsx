@@ -34,7 +34,7 @@ import { failureTextOf, type LoadFailure } from "../api/fetch-timeout";
 import { logger } from "../api/logger";
 import { relativeTime } from "../api/relative-time";
 import {
-  applyRoomTurn, loadEarlierMessages, loadRoomState, loadRoomThread, mentionChipsOf, mergeRoomMessages,
+  applyRoomTurn, loadEarlierMessages, loadRoomState, loadRoomThread, memberDisplayNameOf, mentionChipsOf, mergeRoomMessages,
   presenceOf, sendFailureTextOf, sendRoomMessage, type RoomPresence,
 } from "../api/room-view";
 import type { RoomMember, RoomMessage, RoomRecord } from "../api/rooms";
@@ -169,17 +169,19 @@ export function RoomView({ roomId, agents, profile, liveEvents, onClose }: RoomV
 
   const agentOf = useCallback((id: string): RoomViewAgent | undefined => agents.find((agent) => agent.id === id), [agents]);
 
-  /** 成员/作者的显示名：**不猜**——查不到就用 id（名称是数据，不是推断）。 */
-  const nameOfMember = useCallback((member: RoomMember): string => {
-    if (member.principalType === "user") return profile?.name ?? member.principalId;
-    return agentOf(member.principalId)?.name ?? member.principalId;
-  }, [agentOf, profile]);
-
-  const nameOfMention = useCallback((kind: "agent" | "user", id: string): string => {
-    if (kind === "agent") return agentOf(id)?.name ?? id;
-    if (profile !== undefined && room?.ownerUserId === id) return profile.name;
-    return id;
+  /**
+   * 名字的唯一入口（成员条 / @补全 / 正文作者 / mention 芯片共用）：后端 `displayName` 优先
+   * （R1·B5，与 @解析同一函数）；没下发才用宿主回落，查不到就用 id（名称是数据，不推断）。
+   */
+  const nameOfPrincipal = useCallback((kind: "user" | "agent", id: string): string => {
+    const fallback = kind === "agent"
+      ? (agentOf(id)?.name ?? id)
+      : (room !== undefined && room.ownerUserId === id ? (profile?.name ?? id) : id);
+    const member = room?.members.find((item) => item.principalType === kind && item.principalId === id);
+    return member === undefined ? fallback : memberDisplayNameOf(member, fallback);
   }, [agentOf, profile, room]);
+
+  const nameOfMember = useCallback((member: RoomMember): string => nameOfPrincipal(member.principalType, member.principalId), [nameOfPrincipal]);
 
   /** 头像：用户 = `UserAvatar`（档案未就绪就不画，不拿 Agent 头像冒充用户）。 */
   const avatarOf = useCallback((type: "user" | "agent", id: string, name: string): ReactNode => {
@@ -339,8 +341,8 @@ export function RoomView({ roomId, agents, profile, liveEvents, onClose }: RoomV
               {earlierError !== undefined && <p role="alert" className="text-center text-micro text-danger">{earlierError}</p>}
               {messages.map((message) => (
                 <RoomMessageRow key={message.id} message={message} avatarOf={avatarOf}
-                  name={message.authorType === "agent" ? (agentOf(message.authorId)?.name ?? message.authorId) : (profile?.name ?? message.authorId)}
-                  nameOfMention={nameOfMention} />
+                  name={nameOfPrincipal(message.authorType, message.authorId)}
+                  nameOfMention={nameOfPrincipal} />
               ))}
             </>
           )}

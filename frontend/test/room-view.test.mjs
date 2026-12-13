@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  applyRoomTurn, mentionChipsOf, mergeRoomMessages, presenceOf, sendFailureTextOf,
+  applyRoomTurn, memberDisplayNameOf, mentionChipsOf, mergeRoomMessages, presenceOf, sendFailureTextOf,
 } from "../src/api/room-view-lib.ts";
 
 const message = (id, seq, extra = {}) => ({
@@ -92,4 +92,12 @@ test("发送失败文案：超时/网络/5xx/4xx 各说各的，不把 5xx 说�
   assert.match(sendFailureTextOf({ kind: "network" }), /连不上/);
   assert.match(sendFailureTextOf({ kind: "http", status: 500 }), /后端报错/);
   assert.match(sendFailureTextOf({ kind: "http", status: 403, message: "只有主人能发言" }), /被拒绝.*只有主人能发言/);
+});
+
+// —— R1·B5：成员显示名只认后端 displayName（与 @解析同一函数），没有才回落 ——
+test("成员显示名：displayName 优先（人/Agent 同一处），空或缺失才用宿主回落", () => {
+  assert.equal(memberDisplayNameOf({ displayName: "Xu Later" }, "owner"), "Xu Later");
+  assert.equal(memberDisplayNameOf({ displayName: "Life Agent" }, "Life Agent"), "Life Agent");
+  assert.equal(memberDisplayNameOf({}, "Life Agent"), "Life Agent");
+  assert.equal(memberDisplayNameOf({ displayName: "" }, "u-42"), "u-42");
 });

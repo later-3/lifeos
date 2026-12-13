@@ -370,7 +370,7 @@ type Message = {
 type Group = import("./hooks/types").Group;
 // 流事件（思考/文本/工具）与运行边界（done/error）都在一条 SSE 上；事件名 = 事件类型。
 type TurnEventSegment = { type: "turn"; turnId: string; state: "running" | "done" | "error" };
-type AgentEvent = { seq: number; agentId?: string; sessionId?: string } & (StreamEvent | { type: "done" } | { type: "error"; message?: string } | { type: "agents_changed" } | TurnEventSegment);
+type AgentEvent = { seq: number; agentId?: string; sessionId?: string; roomId?: string } & (StreamEvent | { type: "done" } | { type: "error"; message?: string } | { type: "agents_changed" } | TurnEventSegment);
 
 const LAST_AGENT = "lifeos.lastAgent";
 /**

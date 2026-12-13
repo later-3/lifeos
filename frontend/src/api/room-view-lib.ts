@@ -30,6 +30,15 @@ export function mergeRoomMessages(existing: readonly RoomMessage[], incoming: re
 export type MentionChip = { kind: "agent" | "user" | "all" | "unknown"; id?: string; name: string };
 
 /**
+ * 成员显示名（R1·B5）：**只认后端下发的 `displayName`** —— 它与 `parseMentions` 是同一个函数
+ * （owner = profile 名、Agent = agent.json name、外部用户 = username），所以补全显示的名字
+ * 就是正文里要插入、后端能解析的名字。没有 `displayName`（旧后端/列表响应）才用宿主回落。
+ */
+export function memberDisplayNameOf(member: { displayName?: string | undefined }, fallback: string): string {
+  return member.displayName !== undefined && member.displayName !== "" ? member.displayName : fallback;
+}
+
+/**
  * mention → 芯片（**以后端解析结果为准**，前端不重新扫正文）：
  * 芯片按 agents → users → all → unknown 排列，同一类内按后端给的顺序（= 正文出现顺序）。
  * `nameOf` 由宿主提供（agent 名来自 agents 清单，用户来自 profile），解析层不碰显示名。

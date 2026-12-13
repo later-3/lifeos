@@ -33,6 +33,13 @@ export type RoomMember = {
   principalType: "user" | "agent";
   principalId: string;
   role: "owner" | "member";
+  /**
+   * 成员显示名（R1·B5）：`GET /api/rooms/:id` 下发，来自后端 `memberDisplayNames` ——
+   * 与 `parseMentions` 是**同一个函数**（owner = profile 名、Agent = agent.json name、
+   * 外部用户 = username）。前端 @补全/成员条/正文作者只认它，不再拿 principalId/username 拼。
+   * `GET /api/rooms` 列表响应没有这个字段（只用于行摘要）。
+   */
+  displayName?: string;
 };
 
 /** `GET /api/rooms` 的列表项（`src/rooms/store.ts` 的 `RoomRecord`）。 */
