@@ -67,7 +67,28 @@ Hono 按注册顺序匹配：晚于路由注册的 `use`，对已经返回响应
 - **局域网/远程**：从这一天起，**没有有效 cookie 的 `/api/*` 一律 401**（G6 想关闭的暴露面）。
   访客带 `lifeos_guest` cookie 仍可用；`/g/*` 页面与白名单端点不受影响。
 
-## 7 怎么验
+## 7 两套 id 空间，禁止跨空间比较（0019 · 2026-12-14）
+
+前端/后端各自拿到的「用户 id」分属**两个存储、两个生成规则**，比了恒 false，而且**没有任何报错**：
+
+| | 生成 | 存储 | 谁在用 |
+|---|---|---|---|
+| **档案 id**（`profile.id`） | 名字派生（`entityId(name)`，`src/profile.ts:113-119`） | 家目录 `users/<id>/user.json` 文件 | `/api/profile`、头像/显示名 |
+| **identity 用户 id** | `u-<randomUUID>`（`ensureOwnerUser()`，`src/identity.ts:167-187`） | guest.db `users` 表 | 房间 `ownerUserId`、会话属主、登录会话 |
+
+**实测**（案例 C453，Task 0019）：前端拿 `profile.id === room.ownerUserId` 判房主——本机匿名形态下
+恒 false，管理控件永不渲染，unit 全绿（stub 层形状自洽），UI 契约（真实渲染）才抓到。
+
+**条文**：
+
+- **前端权限判断一律读 `caps`**（`/api/me` capabilities，`src/api/me.ts`），不比 id；
+  R2 语义：`canAdmin` = 本机主人/登录 owner（principal 级，`src/authorize/index.ts:55-63`）。
+- **后端权限判断一律走 `canSee()` / `ownerOf()`**（identity 空间内部比较），不下放到前端。
+- **必须** 拿两个 id 做比较前，追到**两侧的生成行**（上表）确认同空间；不同存储 = 停手。
+- 反转条件：R3+ 多用户/多房主后，`canAdmin` 变粗（owner 对所有房 true），届时换房间级判据
+  （房间响应带 viewer 视角，或 room-scoped capability），不是回退到比 id。
+
+## 8 怎么验
 
 ```bash
 pnpm typecheck && pnpm test                     # 0 fail

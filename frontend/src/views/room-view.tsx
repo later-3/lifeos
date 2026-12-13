@@ -68,6 +68,20 @@ export type RoomViewProps = {
   roomId: string;
   agents: RoomViewAgent[];
   profile?: UserProfile;
+  /**
+   * 成员管理判据（R2·W4 · 0019 方案 D）：/api/me capabilities 的 canAdmin，App → RoomsPanel 原样下传。
+   *
+   * 判据来源 = `capabilitiesOf`（src/authorize/index.ts:55-63）：anonymous-local / 登录 owner → true，
+   * guest / 非 owner 用户 → false；/api/me 对 anonymous-local 也下发 capabilities（src/server.ts:328-334）。
+   * **不比 id**：`profile.id`（家目录档案，名字派生，src/profile.ts:113-119）与 `ownerUserId`
+   * （identity 用户 `u-*`，src/identity.ts:167-187）是两套 id 空间，比了恒 false（案例 C453）。
+   *
+   * **反转条件（architect 2026-12-14 拍板，别让它变成第二个「结构性恒真」）**：canAdmin 是
+   * **principal 级**，不是房间级——R2 里房间只有 owner 能建，所以「canAdmin = 本房主人」成立；
+   * R3+ 多用户/多房主一到，owner 对所有房都 true 就变粗，必须换成房间级判据
+   * （房间响应带 viewer 视角字段，或 room-scoped capability）。
+   */
+  canAdmin: boolean;
   liveEvents: RoomLiveEvents;
   /** 已读推进成功：宿主（房间列表）用服务端返回的实际游标就地更新那一行（F4）。 */
   onRead?: (roomId: string, readSeq: number) => void;
@@ -102,7 +116,7 @@ export function RoomViewPortal(props: RoomViewProps) {
   return createPortal(<RoomView {...props} />, host);
 }
 
-export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose }: RoomViewProps) {
+export function RoomView({ roomId, agents, profile, canAdmin, liveEvents, onRead, onClose }: RoomViewProps) {
   const [room, setRoom] = useState<RoomRecord | undefined>();
   const [messages, setMessages] = useState<RoomMessage[]>([]);
   const [presence, setPresence] = useState<RoomPresence>({ pending: [], errors: {} });
@@ -281,18 +295,6 @@ export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose 
     const agent = agentOf(id);
     return <AgentAvatar id={id} name={name} {...(agent?.avatar !== undefined ? { avatar: agent.avatar } : {})} size={AVATAR_SIZE} />;
   }, [agentOf, profile]);
-
-  /**
-   * 管理判据（R2·W4 · 0019）：owner 才渲染成员管理控件。
-   *
-   * 0018 那句「打开本视图的恒为 owner」在 R2 已失效：成员用户走同一 RoomView
-   * （App 房间 tab 不分 owner/成员，rooms-panel.tsx:382；后端列表已放行成员，src/rooms/routes.ts:91），
-   * 所以这是**真判据**，不是恒真谓词。比较合法：两边都是 users.id —— ownerUserId =
-   * 建房时的 viewer.userId（src/rooms/routes.ts:75），profile.id 来自 /api/me = principal.userId
-   * （src/server.ts:341-349，architect 2026-12-14 放行时核对）；访客（gu-*，guest_users 命名空间）
-   * 走 GuestPortal 不进此路径。不要拿它去比 room_members.principalId（user/guest/agent 三套命名空间混着）。
-   */
-  const isOwner = room !== undefined && profile?.id === room.ownerUserId;
 
   /** 成员条：房主在前，其余按后端给的顺序（稳定，不按名字重排）。 */
   const members = useMemo(() => {
@@ -500,7 +502,7 @@ export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose 
       {membersOpen && room !== undefined && (
         <RoomMembersDrawer members={members} nameOfMember={nameOfMember} avatarOf={avatarOf}
           onClose={() => setMembersOpen(false)}
-          {...(isOwner ? {
+          {...(canAdmin ? {
             agentOptions: agents.map((agent) => ({ id: agent.id, name: agent.name })),
             onAddAgents: addAgents,
             onRemove: removeMemberOf,
@@ -508,10 +510,11 @@ export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose 
       )}
       {/*
        * 分享链接（R2 · W3 · 0018）：入口只在顶栏摆一份，卡片打开才拉 GET。
-       * 分享入口与成员管理一样只在 owner 壳出现——但 R2 起成员用户也走本视图
-       * （见 isOwner 注释），0018 「结构性非 owner 不显示」的说法已由 0019 的
-       * 真判据（`profile?.id === room.ownerUserId`）接管；分享卡在 W3 时
-       * 只由顶栏入口打开，入口本身在 shareOpen 状态后面，成员视角不触发（0019 无改）。
+       * 0018 的「非 owner 不显示是结构性的（打开本视图的恒为 owner）」已失效：R2 起成员用户走同一
+       * RoomView（App 房间 tab 不分 owner/成员，rooms-panel.tsx:387；后端列表已放行成员，
+       * src/rooms/routes.ts:91 roomVisibleFilter）。0019 已给成员面板加了真判据（canAdmin，
+       * 见 RoomViewProps 注释）；分享入口 0019 未动（它仍在顶栏、成员视角不触发）——
+       * 若后续要把分享入口也对成员隐藏/开放，用同一个 canAdmin 判据，不要再造 id 比较。
        */}
       {shareOpen && room !== undefined && (
         <RoomShareCard roomId={roomId} roomTitle={room.title} onClose={() => setShareOpen(false)} />

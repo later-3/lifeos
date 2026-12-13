@@ -62,6 +62,11 @@ export type RoomsPanelProps = {
   onSelect: (roomId: string | undefined) => void;
   agents: RoomAgent[];
   profile?: UserProfile;
+  /**
+   * 管理能力位（R2·W4 · 0019 方案 D）：App 从 /api/me capabilities 原样下传，房间面板不自算。
+   * R2 语义 = 「本机主人/登录 owner」（principal 级）；房间级粒度待 R3+（见 room-view canAdmin 注释）。
+   */
+  canAdmin: boolean;
   /** App 的那一条事件通道（房间视图订阅 room_message / room_turn；不新开连接）。 */
   liveEvents: RoomLiveEvents;
 };
@@ -256,7 +261,7 @@ function RoomCreatePanel({ agents, onClose, onCreated }: {
   );
 }
 
-export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, agents, profile, liveEvents }: RoomsPanelProps) {
+export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, agents, profile, canAdmin, liveEvents }: RoomsPanelProps) {
   /** `undefined` = 还没加载过（不是"没有房间"）。 */
   const [items, setItems] = useState<RoomItem[] | undefined>(undefined);
   const [ready, setReady] = useState(false);
@@ -380,7 +385,7 @@ export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, a
         {/* 房间视图整块在 lazy chunk 里（本文件被 lazy import）；portal 进聊天列，覆盖 header/main/footer。 */}
         {selectedRoomId !== undefined && (
           <RoomViewPortal key={selectedRoomId} roomId={selectedRoomId} agents={agents}
-            {...(profile !== undefined ? { profile } : {})} liveEvents={liveEvents} onRead={onRead} onClose={() => onSelect(undefined)} />
+            {...(profile !== undefined ? { profile } : {})} canAdmin={canAdmin} liveEvents={liveEvents} onRead={onRead} onClose={() => onSelect(undefined)} />
         )}
         {/* 建房面板（F5）：入口在列头（本组件 portal 进去）与空态，实现只此一份。 */}
         {createOpen && (

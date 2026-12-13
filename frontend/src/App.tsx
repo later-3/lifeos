@@ -5752,7 +5752,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 <LazyPanel loading={<ListSkeleton rows={4} />}>
                   <RoomsPanel reloadToken={roomsReloadToken} onSummary={setRoomsSummary}
                     selectedRoomId={selectedRoomId} onSelect={setSelectedRoomId}
-                    agents={agents} profile={profile} liveEvents={liveEvents} />
+                    agents={agents} profile={profile} canAdmin={caps.canAdmin} liveEvents={liveEvents} />
                 </LazyPanel>
               </div>
             ) : (
