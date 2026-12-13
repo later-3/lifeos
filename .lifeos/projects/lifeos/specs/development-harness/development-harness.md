@@ -294,3 +294,24 @@ Agent 工具清单 → `review-mode.md` §7。
 - 合并后、`git add` 之前，两个仓各自的门禁必须绿。
 
 **依据**：2026-12-10 · Task 0013（本节即该 Task 的产物）；实测输出在该 Task 的 `log.md` 与 `evidence/`。
+
+## 7.10 vite / dev 实例的锁卫生（必须，2026-12-14）
+
+**场景**：worktree 的 `node_modules` 软链主区 → `frontend/node_modules/.vite/`（dep 优化缓存）是**共享资源**；
+多个 Agent 并行起 vite（test:ui、dev 实例、手动调试）时互相竞争，一个僵死全体排队。
+
+**条文**
+
+- **必须** 起 vite 前后出现「60s 未就绪且**输出为空**」时，第一步查进程表：
+  `pgrep -af "vite.*--host 127.0.0.1"`（isolated-instance 的签名）与 `ls frontend/node_modules/.vite/deps_temp_*`
+  —— 僵死遗留先清，**只杀自己 Task 的**（`--host 127.0.0.1` + freePort 是自己起的；别人登记的端口不动）。
+- **必须** 脚本/手动调起 vite 用**按路径**方式 `node node_modules/vite/bin/vite.js`（与 `scripts/build.mjs` 同模式）：
+  `.bin/vite` wrapper 硬编码 `NODE_PATH` 指向主区 `.pnpm`，带它 CLI 会卡死不退出（2026-12-14 实测主区与工作区都卡）。
+- **必须不** 把「同一命令时绿时红」当成参数问题排查——那是共享资源（锁/端口/进程）在变；
+  先隔离变量（清进程/换端口对照），再下结论。
+- **应该** 同一实例反复 claim 的端口起不来时用 `--port=0` 对照（本 Task 实测 43130 卡死、0 端口秒起）；
+  实际端口与登记不一致时在交付回执里写明。
+- **不应该** 在全量测试（`pnpm test`）运行期间并行跑 build / vite 实例 / e2e——
+  `build-staging` 的 120s 构建门禁会在资源争抢下假红（实测 2026-12-14：并行红、单独重跑 13/13 绿）。
+
+**依据**：2026-12-14 · Task 0020 · 案例 C452（`.lifeos/projects/lifeos/cases/2026-12-14.md`）。

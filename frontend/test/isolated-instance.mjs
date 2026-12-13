@@ -31,7 +31,7 @@ import { prepareSeedHome } from "./seed-home.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));        // frontend/test
 const ROOT = join(HERE, "..", "..");                          // 仓库根
-const VITE_BIN = join(ROOT, "frontend", "node_modules", ".bin", "vite");
+const VITE_BIN = join(ROOT, "frontend", "node_modules", "vite", "bin", "vite.js");
 
 const BACKEND_READY = /Life OS 后端已启动: http:\/\/127\.0\.0\.1:(\d+)/;
 const VITE_READY = /Local:\s+https?:\/\/[^\s/]+:(\d+)\//;
@@ -142,7 +142,9 @@ export async function launchIsolated({ seed = false, backend = false } = {}) {
 
     // --host 127.0.0.1：vite 默认绑 localhost（macOS 解析到 ::1，IPv6），wrapper/浏览器都走 127.0.0.1，
     // 不显式指定就是 ERR_CONNECTION_REFUSED（实测 2026-12-13）。
-    const vite = spawn(VITE_BIN, ["--host", "127.0.0.1", "--port", String(await freePort()), "--strictPort"], {
+    // 按**路径**调起 vite.js（与 scripts/build.mjs 同一模式）：.bin 的 sh wrapper 会硬编码 NODE_PATH
+    // 指向主区 .pnpm（2026-12-14 实测：主区与工作区都卡死不退出；wrapper 是宿主 pnpm 产物，不能改）。
+    const vite = spawn(process.execPath, [VITE_BIN, "--host", "127.0.0.1", "--port", String(await freePort()), "--strictPort"], {
       cwd: join(ROOT, "frontend"),
       env: {
         ...process.env,

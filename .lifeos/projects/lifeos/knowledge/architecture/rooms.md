@@ -232,7 +232,7 @@ Hono 同名参数取值不按段，实测四个用例同红一个根因）。用
   后端不下发游标，前端用 `derivedReadSeq`（`seq − unread` 反推，不变式被 `frontend/test/rooms.test.mjs` 锁住），
   将来后端下发 `readSeq` 时字段优先、反推作废。
 
-## 11 分享链接的前端消费（R2·W3 · 0018 · 2026-12-14）
+## 12 分享链接的前端消费（R2·W3 · 0018 · 2026-12-14）
 
 - **入口**：`room-view.tsx` 顶栏成员条后 `MicroButton「分享」`（`data-testid="room-share-entry"`）；
   owner 可见是**结构性事实**（RoomsPanel/RoomView 只在主人壳渲染，`/g/<码>` 走访客壳），入口处一行注释说明，
@@ -249,3 +249,28 @@ Hono 同名参数取值不按段，实测四个用例同红一个根因）。用
   **「永久」不是合法语义**——expiresAt 缺省 = 后端默认 TTL 30 天（0033 invites.ts:17）；人数上限空 = 不限（后端 ≥1 整数）。
 - **测试档位**：纯函数+调用面落**根 `test/room-share-card.test.mjs`**（pnpm test 自动跑；frontend/test/*.test.mjs 无 script 挂点，
   见 0018 案例 C439）；`rooms.ts` 的 import 链带 `.ts` 后缀所以可进 node 测试。
+## 13 客侧房间视图（0020 · R2-W3.5，2026-12-14）
+
+访客界面消费房间的前端事实（§10 是后端；本节是客侧链路，改客侧房间先读这里）：
+
+- **进房坐标**：`loadGuestWorkspace()` 内并行探测 `GET /api/guest/invite/:code`（`api/guest-workspace.ts`，
+  模块级缓存一次；探测失败不拖垮左栏）。`roomId` 存在 = 已是成员（§10 的注册/借道即入房），
+  `workspace.room = {id, title}` 下发给壳；**已登录上下文不判 alreadyMember**（那是入口页用的）。
+- **视图分派**：`App.tsx` 访客分支——有探测房且激活 → `GuestRoom`（lazy chunk `guest-room-*.js`），
+  否则原 GuestConversation / 空态。恢复靠 **cookie + 探测**（刷新即回房）；用户主动离开用
+  `guestRoomDismissed` ref 挡住对账回拉（内存态，刷新即重置）。**不用 localStorage 存 roomId**。
+- **实时**：后端 `room_message`/`room_turn` 经 event-socket 按 canSeeRoom 过滤后推给成员（含访客）；
+  客侧 `api/guest-live.ts` 的 `isRoomFrame` 放行 room 帧（不进 1:1 流状态），**第二重保护**在
+  `guest-room.tsx` 订阅回调判 `frame.roomId === 当前房`。store 层只放行、不解释。
+- **调用面**：`api/guest-rooms.ts` 是访客房间的唯一出口（历史 limit=50 / 发言 / 已读 / 成员名），
+  走 `guest.ts` 的 `request()`（同一错误信封 + mock 分流），路径写全 `/api/rooms/...` 不经 transportOf
+  （那层加 `/api/guest` 前缀）。类型 import type 自 `api/rooms.ts`；合并/芯片纯函数复用 `room-view-lib.ts`。
+- **渲染同构**：时间线行 = `room-view.tsx` RoomMessageRow 同构（MessageView + relativeTime +
+  AgentAvatar/UserAvatar；user 作者统一 `UserAvatar{avatar:null}` 首字母回落，与 guest-conversation 同档
+  22px）。输入框 = 主人 Composer（guest-conversation 同款 props）。发送乐观上屏（单独 state，不造假
+  seq），POST 回包按 seq 权威落位后撤乐观条目。
+- **主人侧遗留**：房主分享卡片/成员管理 UI 是 0018（R2-W3）交付面；访客侧零管理入口（头部只有
+  返回/会话/登出）。发送逻辑主人/访客各一份（room-view.tsx 组件内 vs guest-room.tsx 组件内）——
+  文件面隔离下的已知债，0018 合并后统一提炼（todo 登记）。
+- **用例**：`test/guest-room-frame.test.mjs`（帧放行三用例）、`frontend/test/guest-shell.mjs` R1-R9
+  （mock 双浏览器契约）、e2e 真链路 11 用例（Task 0020 evidence）。

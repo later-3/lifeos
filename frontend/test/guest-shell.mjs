@@ -53,6 +53,36 @@ async function mockApi(page, calls, options = {}) {
       return route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ error: { code: "forbidden", message: "访客无权访问这个接口" } }) });
     }
     if (path === "/api/guest/invite/__probe__") return json(route, { valid: true, reason: null });
+    // 0020：真实码探测——options.room 提供房间场景（默认无房间，现有用例不破）。
+    if (path.startsWith("/api/guest/invite/") && options.room !== undefined) {
+      return json(route, { valid: true, reason: null, alreadyMember: true, roomId: options.room.id, roomTitle: options.room.title });
+    }
+    // 0020：房间四端点（访客成员视角）；POST messages 推进消息数组，模拟服务端 seq。
+    if (options.room !== undefined && path.startsWith("/api/rooms/")) {
+      const parts = path.split("/");
+      const roomId = decodeURIComponent(parts[3] ?? "");
+      if (roomId === options.room.id) {
+        if (parts[4] === "messages" && route.request().method() === "GET") return json(route, { items: options.room.messages });
+        if (parts[4] === "messages" && route.request().method() === "POST") {
+          const input = JSON.parse(route.request().postData() ?? "{}");
+          const fulfill = () => {
+            const message = {
+              id: `rm_${options.room.messages.length + 1}`, roomId, seq: options.room.messages.length + 1,
+              authorType: "user", authorId: "gu-1", text: typeof input.text === "string" ? input.text : "",
+              createdAt: new Date().toISOString(), state: "logged", mentions: { agents: [], users: [], all: false, unknown: [] },
+            };
+            options.room.messages.push(message);
+            return route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ message }) });
+          };
+          // 延迟回包：给乐观条目一个稳定可断言的窗口（本机 mock 1ms 回包会闪现即撤）。
+          if ((options.roomDelayMs ?? 0) > 0) setTimeout(fulfill, options.roomDelayMs);
+          else fulfill();
+          return;
+        }
+        if (parts[4] === "read" && route.request().method() === "POST") return json(route, { cursor: { consumerType: "user", consumerId: "gu-1", readSeq: options.room.messages.length } });
+        if (parts.length === 4 && route.request().method() === "GET") return json(route, { room: options.room });
+      }
+    }
     if (path === "/api/guest/me") return json(route, { user: USER, invite: { id: "gi-1", note: "邀请", expiresAt: NOW } });
     if (path === "/api/guest/scopes") return json(route, {
       items: [
@@ -594,6 +624,71 @@ async function ownerPageWithCaps(canAdmin, canWrite) {
   });
   check("T34 访客能打开主人同一套文件树（按需加载后出现 README.md）", tree.readme, JSON.stringify(tree));
   check("T35 canWrite=false 时选目录（写入口）禁用而不是隐藏", tree.switcherDisabled === true, tree.treeTitle);
+  await context.close();
+}
+
+/* 5 访客房间（0020 · W3.5）：探测到房间 → 默认进房；历史/发言/互切/刷新恢复 */
+{
+  const context = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
+  const page = await context.newPage();
+  const calls = [];
+  const ROOM = {
+    id: "room_demo", title: "前端组同步", ownerUserId: "usr_owner", speakMode: "all", createdAt: NOW,
+    members: [
+      { principalType: "user", principalId: "usr_owner", role: "owner", displayName: "房主" },
+      { principalType: "agent", principalId: "lifeosagent", role: "member", displayName: "Life OS Agent" },
+      { principalType: "user", principalId: "gu-1", role: "member", displayName: "小明" },
+    ],
+  };
+  const roomMessages = [
+    { id: "rm_1", roomId: ROOM.id, seq: 1, authorType: "user", authorId: "usr_owner", text: "房主先说的话", createdAt: NOW, state: "logged", mentions: { agents: [], users: [], all: false, unknown: [] } },
+    { id: "rm_2", roomId: ROOM.id, seq: 2, authorType: "agent", authorId: "lifeosagent", text: "agent 的回复", createdAt: NOW, state: "logged", mentions: { agents: [], users: [], all: false, unknown: [] } },
+  ];
+  await mockApi(page, calls, { room: { ...ROOM, messages: roomMessages }, roomDelayMs: 900 });
+  await page.goto(`${APP_URL}/g/K7QM9XPW4TRZ`, { waitUntil: "networkidle" });
+  await page.waitForTimeout(900);
+  check("R1 探测到房间 → 默认进房间视图（不落 1:1 空态）", (await page.locator('[data-testid="guest-room"]').count()) === 1);
+  check("R2 房间名与成员数来自探测/详情", ((await page.locator('[data-testid="guest-room-title"]').innerText().catch(() => "")) === "前端组同步")
+    && ((await page.locator('[data-testid="guest-room-subtitle"]').innerText().catch(() => "")).includes("3")));
+  check("R3 进房先拉历史：房主的话在场（含 agent 作者行）", (await page.locator('[data-testid="guest-room-message"]').count()) === 2
+    && await page.locator('[data-testid="guest-room-message"][data-author-type="user"][data-author-id="usr_owner"]').count() === 1);
+  const headerButtons = await page.evaluate(() => [...document.querySelectorAll('[data-testid="guest-room"] header button')]
+    .map((button) => button.getAttribute("aria-label") ?? button.textContent?.trim() ?? ""));
+  check("R4 无任何管理入口（头部只有 返回/会话/登出）", headerButtons.join("|") === "返回会话列表|会话|登出", headerButtons.join("|"));
+
+  // 发言：Composer 填入 → Enter → 乐观上屏 → POST 回包后权威落位、乐观撤除、输入框清空
+  const composer = page.locator('[data-testid="guest-room"] textarea').first();
+  await composer.fill("访客的一条发言");
+  await composer.press("Enter");
+  await page.waitForSelector('[data-testid="guest-room-optimistic"]', { timeout: 4000 }).catch(() => {});
+  check("R5 发言立即上屏（乐观条目不等刷新）", (await page.locator('[data-testid="guest-room-optimistic"]').count()) === 1);
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid="guest-room-message"]').length === 3
+    && document.querySelector('[data-testid="guest-room-optimistic"]') === null, { timeout: 6000 }).catch(() => {});
+  const afterSend = {
+    messages: await page.locator('[data-testid="guest-room-message"]').count(),
+    optimistic: await page.locator('[data-testid="guest-room-optimistic"]').count(),
+    own: await page.locator('[data-testid="guest-room-message"][data-author-id="gu-1"]').count(),
+    cleared: (await composer.inputValue().catch(() => "x")) === "",
+  };
+  check("R6 权威条目落位、乐观撤除、输入框清空", afterSend.messages === 3 && afterSend.optimistic === 0 && afterSend.own === 1 && afterSend.cleared, JSON.stringify(afterSend));
+
+  // 互切：回 1:1（未选会话 → 空态，但空态也带「回房间」入口，不会掉进回不去的死路）
+  await page.locator('[data-testid="guest-room-sessions"]').click();
+  await page.waitForTimeout(700);
+  check("R7 点「会话」离开房间：空态可回（guest-open-room 在）", (await page.locator('[data-testid="guest-no-session"]').count()) === 1
+    && (await page.locator('[data-testid="guest-open-room"]').count()) === 1);
+  await page.locator('[data-testid="guest-open-room"]').click();
+  await page.waitForTimeout(700);
+  check("R8 点「房间」回到房间视图", (await page.locator('[data-testid="guest-room"]').count()) === 1);
+
+  // 刷新恢复：靠 cookie + invite 探测（不靠 localStorage 存 roomId）
+  await page.reload({ waitUntil: "networkidle" });
+  await page.waitForTimeout(900);
+  const afterReload = {
+    room: await page.locator('[data-testid="guest-room"]').count(),
+    messages: await page.locator('[data-testid="guest-room-message"]').count(),
+  };
+  check("R9 刷新后仍在房间视图、历史完整不重复", afterReload.room === 1 && afterReload.messages === 3, JSON.stringify(afterReload));
   await context.close();
 }
 

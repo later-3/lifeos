@@ -63,7 +63,7 @@ const STREAM_TYPES = new Set([
   "message_start", "message_end", "thinking", "thinking_end", "delta", "tool_call", "tool_start", "tool_update", "tool_result",
 ]);
 
-export function GuestConversation({ principal, sessionId, title, live, agentId, agentName, onToggleFiles, filesOpen = false, canWrite = true, refreshKey = 0 }: {
+export function GuestConversation({ principal, sessionId, title, live, agentId, agentName, onToggleFiles, filesOpen = false, canWrite = true, refreshKey = 0, room, onOpenRoom }: {
   principal: Extract<Principal, { kind: "guest" }>;
   sessionId: string;
   title: string;
@@ -78,6 +78,10 @@ export function GuestConversation({ principal, sessionId, title, live, agentId, 
   canWrite?: boolean;
   /** 外部对账键（W9）：回前台/上网后 App 递增，本组件据此重拉消息（只走 guest 端点）。 */
   refreshKey?: number;
+  /** 0020 房间邀请：访客所在房间的坐标；无房间不渲染入口（props 可选，行为零变化）。 */
+  room?: { id: string; title: string } | null;
+  /** 0020：点「房间」回到房间视图（壳把消息区换回 GuestRoom）。 */
+  onOpenRoom?: () => void;
 }) {
   const toast = useToast();
   const [history, setHistory] = useState<Row[]>();
@@ -229,6 +233,11 @@ export function GuestConversation({ principal, sessionId, title, live, agentId, 
           <p className="truncate text-micro text-ink-500">由主人授权 · 回复直接可见</p>
         </div>
         <span className="ml-auto" />
+        {room !== undefined && room !== null && onOpenRoom !== undefined && (
+          <Button size="sm" data-testid="guest-open-room" onClick={onOpenRoom}>
+            <AppIcon name="users" size={14} />{room.title}
+          </Button>
+        )}
         {onToggleFiles !== undefined && (
           <Button size="sm" data-testid="guest-files-toggle" aria-pressed={filesOpen} onClick={onToggleFiles}>
             <AppIcon name="layout-sidebar-right" size={14} />文件

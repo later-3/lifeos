@@ -18,7 +18,7 @@ import type { RowActivity } from "../../../src/row-activity.ts";
 import type { SessionRow } from "../../../src/session-rows.ts";
 import type { Agent, Group, Project } from "../hooks/types";
 import type { Principal } from "../principal";
-import type { GuestOwnerSessionRow } from "./guest";
+import { guestAuth, type GuestOwnerSessionRow } from "./guest";
 import { transportOf } from "./transport";
 
 /** `/api/guest/scopes` 的一行（真形状）。 */
@@ -33,7 +33,30 @@ export type GuestWorkspace = {
   agents: Agent[];
   /** agentId → 该助手的项目分组（每组带自己的会话行）。 */
   groupsByAgent: Record<string, Group[]>;
+  /**
+   * 0020 房间邀请：该码对应的房间坐标（探测 invite 得来；null = 普通码/未入房/探测失败）。
+   * 探测在**已登录**上下文里发，roomId 存在 = 已是成员（0033 注册/借道登录即入房），
+   * 不另判 alreadyMember —— 那个字段是给未登录的入口页用的。
+   */
+  room: { id: string; title: string } | null;
 };
+
+/**
+ * invite → 房间坐标的进程内缓存：roomId 在会话期不变，对账（revalidateNow）反复调
+ * `loadGuestWorkspace` 时不重复发探测；**失败不缓存**（撤销/网络抖动下次再试）。
+ */
+const inviteRoomCache = new Map<string, { id: string; title: string } | null>();
+
+async function probeInviteRoom(inviteCode: string): Promise<{ id: string; title: string } | null> {
+  const cached = inviteRoomCache.get(inviteCode);
+  if (cached !== undefined) return cached;
+  const invite = await guestAuth.invite(inviteCode);
+  const room = typeof invite.roomId === "string" && invite.roomId !== ""
+    ? { id: invite.roomId, title: invite.roomTitle ?? "房间" }
+    : null;
+  inviteRoomCache.set(inviteCode, room);
+  return room;
+}
 
 /** 真 guest 会话行 → 主人 `SessionRow`（缺的字段给空值，不编内容）。 */
 export function sessionRowOf(row: GuestOwnerSessionRow): SessionRow {
@@ -60,12 +83,15 @@ export function sessionRowOf(row: GuestOwnerSessionRow): SessionRow {
   };
 }
 
-/** 拉一次访客的左栏（助手 + 各自的项目/会话）。 */
+/** 拉一次访客的左栏（助手 + 各自的项目/会话）+ 房间探测（0020）。 */
 export async function loadGuestWorkspace(principal: Principal): Promise<GuestWorkspace> {
   const transport = transportOf(principal);
-  const [scopesBody, sessionsBody] = await Promise.all([
+  const inviteCode = principal.kind === "guest" ? principal.inviteCode : "";
+  const [scopesBody, sessionsBody, room] = await Promise.all([
     transport.fetchJson<{ items?: ScopeRow[] }>("/scopes"),
     transport.fetchJson<{ items?: GuestOwnerSessionRow[] }>("/sessions"),
+    // 探测失败不拖垮左栏：房间是加菜，1:1 是主食（撤销码/网络抖动 → room=null，留在会话视图）。
+    inviteCode === "" ? Promise.resolve(null) : probeInviteRoom(inviteCode).catch(() => null),
   ]);
   const scopes = scopesBody.items ?? [];
   const rows = sessionsBody.items ?? [];
@@ -86,5 +112,5 @@ export async function loadGuestWorkspace(principal: Principal): Promise<GuestWor
       .map(sessionRowOf);
     (groupsByAgent[scope.agentId] ??= []).push({ project, sessions });
   }
-  return { agents, groupsByAgent };
+  return { agents, groupsByAgent, room };
 }
