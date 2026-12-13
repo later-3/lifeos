@@ -13,7 +13,7 @@ import {
   canSeeRoom,
   createRoom,
   listRoomMessages,
-  listRooms,
+  listRoomItems,
   memberDisplayNames,
   readRoom,
   readRoomState,
@@ -59,11 +59,12 @@ export function registerRoomRoutes(app: Hono): void {
     return c.json({ room: created.room }, 201);
   });
 
-  app.get("/api/rooms", (c) => {
+  app.get("/api/rooms", async (c) => {
     const owner = ownerOf(c);
     if (owner === undefined) return c.json(problem("forbidden", "只有主人能看房间", 403).body, 403);
-    // R1：房主可见自己建的全部房间（当前只有一个 owner；R2 按 membership 过滤时改这一行）。
-    return c.json({ items: listRooms().filter((room) => canSeeRoom(room, owner.userId)) });
+    // R1：房主可见自己建的全部房间（可见性过滤在 listRoomItems 内走 canSeeRoom，R2 按 membership 过滤时只改那处）。
+    // #110a：列表就地聚合末条/未读/成员显示名 —— 前端不再发 2N 条补充读。
+    return c.json({ items: await listRoomItems(owner.userId) });
   });
 
   // 成员下发显示名（R1·B5）：与 @ 解析同一实现（memberDisplayNames）——

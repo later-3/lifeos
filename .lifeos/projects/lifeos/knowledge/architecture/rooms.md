@@ -144,3 +144,18 @@
 - **D9 夹具随修订**：旧夹具靠「B 回读自己投影」制造 agent 作者（被本修复消灭的行为），
   改为 A 投影 + B 触发（他人投影，产品真实场景）；测试意图（origins 列 agent 作者 + speakerSection 渲染）不变。
   门禁：typecheck 0 错；test 2951 条 fail 0（skip 9 存量口径）。
+
+## 9 #110a（0029 · 2026-12-13）：GET /api/rooms 就地聚合（末条/未读/成员显示名）
+
+- **为什么**：前端列表原来每房发 2 条补充读（`messages?limit=1` + `/state`）算末条与未读——2N 条请求，
+  R2 房间变多会拖慢列表装载（N+1）。
+- **怎么聚合**（`store.ts` listRoomItems，路由只剩 owner 判定）：rooms 1 + members 1 +
+  末条（join 子查询取每房 `MAX(seq)` 行，解析复用 messageRowOf）1 + 房主游标 1 + users（IN 批查）1
+  = **5 条固定 SQL**，不随房间数增长（prepare 计数器实测 3 房 = 6 房 = 6 条，含 ownerOf 的 user 查询）；
+  逐房 `listRooms()`（自身也是 2 条/房）删除。
+- **契约冻结**（architect，前端任务按此消费）：item = 老字段 + `members[].displayName`（判定核心
+  userDisplayNameOfRow，与 /:id、@ 解析同一处）+ `lastMessage?{seq,authorType,authorId,text,createdAt}`
+  （空房不带）+ `unread`（maxSeq − user 游标，clamp ≥ 0，缺失按 0）+ `unreadKnown:true`。
+- **用例**：`test/rooms-list-aggregate.test.mjs`（聚合形状 / 游标推进未读变小 / SQL 计数恒定 / 访客 403）。
+- **前端过渡期**：`frontend/src/api/rooms.ts` 的 2N 补充读与头注（「列表响应没有末条与未读数」）是旧事实，
+  待前端任务删除；后端新增字段向后兼容，不破坏现网行为。
