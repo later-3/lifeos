@@ -25,12 +25,17 @@ import { subscribeBus } from "../src/events.ts";
 import {
   appendRoomMessage,
   createRoom,
+  finishRoomTurn,
   listRoomMessages,
   readAgentCursor,
   readAgentRoomSession,
+  resetStaleRunningTurns,
   setRoomMessageListener,
+  tryClaimNextTurn,
+  upsertQueuedTurn,
 } from "../src/rooms/store.ts";
 import { onRoomMessage } from "../src/rooms/scheduler.ts";
+import { nowIso } from "../src/guest/db.ts";
 
 const REPLY = "重启后也回复";
 
@@ -128,4 +133,39 @@ test("模拟重启（清内存会话）后再 @：仍能跑出回复，而不是
   assert.equal(agentMessagesOf()[1]?.text, REPLY, "重启后的投影 = 桩回复");
   assert.ok(readAgentCursor(roomId, agentId) > cursorBefore, "游标前进");
   assert.ok(turnStates().every((state) => state === "done"), `无 error 回合，实际 ${JSON.stringify(turnStates())}`);
+});
+
+// ---- B7 · Fix 1（重启残留 running 复位 · Critical）----
+// 根因：tryClaimNextTurn 见 state='running' 就让路（store.ts），而启动路径没有任何复位 ——
+// running 中途 kill/崩溃 → 该房间永久留一条 running → 之后所有 @ 只入队不执行、零报错。
+// 进程刚起时内存里不可能有真跑的回合 → 残留 running 全部翻 error。
+test("重启残留 running：复位前 claim 取不到 queued（bug 行为），复位后取得到且残留行翻 error", () => {
+  // 造现场（= 进程在回合跑到一半被 kill 后的样子）：一条残留 running + 一条还在排队的 queued
+  const stale = upsertQueuedTurn({ roomId, agentId, triggerSeq: 999 });
+  const queued = upsertQueuedTurn({ roomId, agentId: "rooms-runner-b", triggerSeq: 1000 });
+  const db = openGuestDb();
+  db.prepare("UPDATE room_turns SET state='running', updated_at=? WHERE id=?").run(nowIso(), stale.id);
+
+  // 先红：不复位时 queued 取不到 —— 这正是要修的「静默死」
+  assert.equal(tryClaimNextTurn(roomId), undefined, "不复位时 queued 取不到（残留 running 挡死房间）");
+
+  const first = resetStaleRunningTurns();
+  assert.ok(first.changed >= 1, `复位应命中 ≥1 行，实际 ${first.changed}`);
+  assert.ok(first.roomIds.includes(roomId), `复位应报出房间 id，实际 ${JSON.stringify(first.roomIds)}`);
+  const staleRow = openGuestDb().prepare("SELECT state FROM room_turns WHERE id = ?").get(stale.id);
+  assert.equal(staleRow?.state, "error", "残留 running 复位成 error");
+
+  const claimed = tryClaimNextTurn(roomId);
+  assert.ok(claimed !== undefined, "复位后 queued 能被抢占（房间复活）");
+  assert.equal(claimed?.id, queued.id, "抢到的是排队那条，不是被复位的残留");
+  // 收尾：别把 running/queued 残留给下一个用例
+  if (claimed !== undefined) finishRoomTurn(claimed.id, "done");
+});
+
+test("复位幂等：再跑一次 changed=0、状态不变", () => {
+  const read = () => openGuestDb().prepare("SELECT id, state FROM room_turns WHERE room_id = ? ORDER BY id").all(roomId);
+  const before = read();
+  const second = resetStaleRunningTurns();
+  assert.equal(second.changed, 0, `第二次复位应 0 行，实际 ${second.changed}`);
+  assert.deepEqual(read(), before, "重复复位不改变任何行");
 });

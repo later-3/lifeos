@@ -17,6 +17,7 @@ import {
   memberDisplayNames,
   readRoom,
   readRoomState,
+  setUserCursor,
   type RoomRecord,
 } from "./store.ts";
 
@@ -120,5 +121,21 @@ export function registerRoomRoutes(app: Hono): void {
     const room = roomFor(c, c.req.param("id"));
     if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
     return c.json({ state: readRoomState(room.id) });
+  });
+
+  // 未读推进（B7 · Fix 2）：显式「我看到 seq=N 了」（architect 拍板）——不用 GET 带副作用。
+  // 前端由 F4 消费；返回夹过之后的实际值（cursor 形状与 GET /state 的 cursors 元素一致，api 2.7）。
+  app.post("/api/rooms/:id/read", async (c) => {
+    const room = roomFor(c, c.req.param("id"));
+    if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
+    const owner = ownerOf(c);
+    if (owner === undefined) return c.json(problem("forbidden", "只有主人能推进已读", 403).body, 403);
+    const body = (await c.req.json().catch(() => undefined)) as { seq?: unknown } | undefined;
+    const seq = body?.seq;
+    if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 0) {
+      return invalid(c, "seq 需要非负整数");
+    }
+    const readSeq = setUserCursor(room.id, owner.userId, seq);
+    return c.json({ cursor: { consumerType: "user" as const, consumerId: owner.userId, readSeq } });
   });
 }

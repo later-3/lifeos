@@ -1387,7 +1387,7 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
       lastActivityAt: new Date().toISOString(),
     });
     if (failedKind !== undefined) {
-      publish(agentId, { sessionId, projectId: projectIdForLog, type: "error", message: failedDetail ?? "", kind: failedKind, turnId });
+      publish(agentId, { sessionId, projectId: projectIdForLog, ...(roomId !== undefined ? { roomId } : {}), type: "error", message: failedDetail ?? "", kind: failedKind, turnId });
     } else {
       publish(agentId, { sessionId, projectId: projectIdForLog, ...(roomId !== undefined ? { roomId } : {}), type: "done", turnId, aborted });
       /*
@@ -1447,7 +1447,7 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
       failure: { kind, detail: message, at: new Date().toISOString() },
       lastActivityAt: new Date().toISOString(),
     });
-    publish(agentId, { sessionId, projectId: projectIdForLog, type: "error", message, kind, turnId });
+    publish(agentId, { sessionId, projectId: projectIdForLog, ...(roomId !== undefined ? { roomId } : {}), type: "error", message, kind, turnId });
     // 通知中心（E2）：异常一律留痕（哪怕用户正看着 —— 失败原因常常要回头再查一次）
     void appendNotice(agentId, {
       kind: "turn_error", sessionId,

@@ -305,32 +305,44 @@ function composeBatch(
 async function notifyTrigger(room: RoomRecord, turn: RoomTurn): Promise<void> {
   const notifyAgentId = turn.notifyAgentId;
   if (notifyAgentId === undefined) return;
-  const sessionId = readAgentRoomSession(room.id, notifyAgentId);
-  if (sessionId === undefined) {
-    void log.warn("rooms", "notify", "触发者在本房间没有会话，跳过完成通知", {
+  try {
+    const sessionId = readAgentRoomSession(room.id, notifyAgentId);
+    if (sessionId === undefined) {
+      void log.warn("rooms", "notify", "触发者在本房间没有会话，跳过完成通知", {
+        details: { roomId: room.id, from: turn.agentId, to: notifyAgentId, triggerSeq: turn.triggerSeq },
+      });
+      return;
+    }
+    const answerer = await readAgent(turn.agentId);
+    const answererName = answerer?.name ?? turn.agentId;
+    const text = `${answererName} 已在房间「${room.title}」回答（seq=${turn.triggerSeq}）`;
+    // D1：每次自动唤醒都写 log —— 将来用真实数据判断"来回客套"要不要加载止。
+    void log.info("rooms", "notify", "自动唤醒触发者", {
+      sessionId,
       details: { roomId: room.id, from: turn.agentId, to: notifyAgentId, triggerSeq: turn.triggerSeq },
     });
-    return;
-  }
-  const answerer = await readAgent(turn.agentId);
-  const answererName = answerer?.name ?? turn.agentId;
-  const text = `${answererName} 已在房间「${room.title}」回答（seq=${turn.triggerSeq}）`;
-  // D1：每次自动唤醒都写 log —— 将来用真实数据判断"来回客套"要不要加载止。
-  void log.info("rooms", "notify", "自动唤醒触发者", {
-    sessionId,
-    details: { roomId: room.id, from: turn.agentId, to: notifyAgentId, triggerSeq: turn.triggerSeq },
-  });
-  const result = await notifier({
-    agentId: notifyAgentId, sessionId, text,
-    origin: {
-      kind: "agent", agentId: turn.agentId,
-      ...(answererName !== "" ? { name: answererName } : {}),
-      via: "room_notify",
-    },
-  });
-  if (!result.ok) {
-    void log.warn("rooms", "notify", "完成通知投递失败（消息可能已排队）", {
-      details: { roomId: room.id, to: notifyAgentId, reason: result.reason },
+    const result = await notifier({
+      agentId: notifyAgentId, sessionId, text,
+      origin: {
+        kind: "agent", agentId: turn.agentId,
+        ...(answererName !== "" ? { name: answererName } : {}),
+        via: "room_notify",
+      },
+    });
+    if (!result.ok) {
+      void log.warn("rooms", "notify", "完成通知投递失败（消息可能已排队）", {
+        details: { roomId: room.id, to: notifyAgentId, reason: result.reason },
+      });
+    }
+  } catch (error) {
+    // B7 · Fix 3：通知是回合收尾后的**附加动作**，不属于回合成败 —— 抛错绝不外泄。
+    // 不接住的话，executeTurn 的 catch 会把已落定的 done 翻成 error、再发一条 error 事件
+    // （终态事件被一个通知故障改写，前端把成功的回合当失败展示）。与 store.ts 的 emit 同一手法。
+    void log.warn("rooms", "notify", "完成通知抛错（不影响回合终态）", {
+      details: {
+        roomId: room.id, from: turn.agentId, to: notifyAgentId, triggerSeq: turn.triggerSeq,
+        message: error instanceof Error ? error.message : String(error),
+      },
     });
   }
 }

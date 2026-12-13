@@ -468,7 +468,18 @@ export function tryClaimNextTurn(roomId: string): RoomTurn | undefined {
     if (next === undefined) return undefined;
     const turn = turnRowOf(next);
     const at = nowIso();
-    db.prepare("UPDATE room_turns SET state = 'running', updated_at = ? WHERE id = ? AND state = 'queued'").run(at, turn.id);
+    // B7 · Fix 4：检查 UPDATE 结果 —— 0 行说明那条已不是 queued（防御纵深；
+    // BEGIN IMMEDIATE 下 SELECT 与 UPDATE 同事务，当前不可达，但“假定一定命中”是下一个
+    // 静默错的温床：返回假 running 会让执行器去跑一条不属于它的回合。
+    const update = db
+      .prepare("UPDATE room_turns SET state = 'running', updated_at = ? WHERE id = ? AND state = 'queued'")
+      .run(at, turn.id);
+    if (Number(update.changes) === 0) {
+      void log.debug("rooms", "tryClaim", "抢占 UPDATE 未命中（行状态已变），返回 undefined", {
+        details: { roomId, turnId: turn.id },
+      });
+      return undefined;
+    }
     return { ...turn, state: "running" as const, updatedAt: at };
   });
 }
@@ -478,6 +489,27 @@ export function finishRoomTurn(turnId: string, state: "done" | "error"): void {
   const db = openGuestDb();
   const at = nowIso();
   db.prepare("UPDATE room_turns SET state = ?, finished_at = ?, updated_at = ? WHERE id = ?").run(state, at, at, turnId);
+}
+
+/**
+ * 启动期一次性复位（B7 · Fix 1，architect 2026-12-13 拍板）：进程刚起，内存里不可能有真跑的回合 ——
+ * room_turns 里残留的 running 必是上次进程中途退出（kill/崩溃/断电）留下的，语义等价“这轮已失败”。
+ * 不复位它们，tryClaimNextTurn 会让路到天荒地老：该房间所有 @ 只入队不执行、零报错（静默死）。
+ *
+ * 只在 server.ts 启动序列里调一次；幂等（重复执行 0 行）。**不在 claim 里做**：claim 是热路径，
+ * 且运行中的内存态与残留只在“进程刚起”才能区分 —— 那一刻之后本函数再跑就是误杀。
+ */
+export function resetStaleRunningTurns(): { changed: number; roomIds: string[] } {
+  const db = openGuestDb();
+  const roomIds = (db.prepare("SELECT DISTINCT room_id FROM room_turns WHERE state = 'running'").all() as Array<
+    Record<string, unknown>
+  >).map((row) => String(row.room_id ?? ""));
+  if (roomIds.length === 0) return { changed: 0, roomIds: [] };
+  const at = nowIso();
+  const result = db.prepare(
+    "UPDATE room_turns SET state = 'error', updated_at = ?, finished_at = ? WHERE state = 'running'",
+  ).run(at, at);
+  return { changed: Number(result.changes), roomIds };
 }
 
 /** 首跑建会话后回填（D3：agent_session 的登记处，“child 数” = 该房该 Agent 非空 session_id 的去重数）。 */
@@ -513,6 +545,27 @@ export function setAgentCursor(roomId: string, agentId: string, readSeq: number)
     "INSERT INTO room_cursors(room_id, consumer_type, consumer_id, read_seq, updated_at) VALUES(?, 'agent', ?, ?, ?)"
     + " ON CONFLICT(room_id, consumer_type, consumer_id) DO UPDATE SET read_seq = excluded.read_seq, updated_at = excluded.updated_at",
   ).run(roomId, agentId, readSeq, nowIso());
+}
+
+/**
+ * user 已读游标推进（B7 · Fix 2，architect 2026-12-13 拍板）：语义 = 房主显式「我看到 seq=N 了」，
+ * 唯一写入口 POST /api/rooms/:id/read —— 不用 GET 带副作用。agent 游标由调度器注入后自动写，
+ * user 游标是显式动作：两个函数分开，谁在什么时候写不混。返回**夹过之后**的实际值。
+ *
+ * seq 夹到当前最大消息 seq（空房间夹到 0）：不造未来值 —— 游标不能指向不存在的消息。
+ * 不设单调下限（协议 §3.13：无参考/实测依据不自创约束；R1 无「标未读」需求，回退是显式行为）。
+ */
+export function setUserCursor(roomId: string, userId: string, seq: number): number {
+  const db = openGuestDb();
+  const maxRow = db.prepare("SELECT MAX(seq) AS max_seq FROM room_messages WHERE room_id = ?").get(roomId) as
+    | Record<string, unknown>
+    | undefined;
+  const capped = Math.min(seq, (maxRow === undefined ? undefined : num(maxRow, "max_seq")) ?? 0);
+  db.prepare(
+    "INSERT INTO room_cursors(room_id, consumer_type, consumer_id, read_seq, updated_at) VALUES(?, 'user', ?, ?, ?)"
+    + " ON CONFLICT(room_id, consumer_type, consumer_id) DO UPDATE SET read_seq = excluded.read_seq, updated_at = excluded.updated_at",
+  ).run(roomId, userId, capped, nowIso());
+  return capped;
 }
 
 /**

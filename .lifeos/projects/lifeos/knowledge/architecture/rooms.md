@@ -13,8 +13,12 @@
   `room_turns`（state: queued|running|done|error / notify_agent_id / session_id）B2 建（`db.ts:122-131`）。
 - **seq 分配**（`store.ts:7`）：`BEGIN IMMEDIATE` 事务内 `MAX(seq)+1`（写锁独占，正常无并发冲突）；
   `UNIQUE(room_id, seq)`（`db.ts:84-86` 索引 `room_messages_seq`）是防御纵深——撞索引说明分配被并发绕过，重试一次。
-- **六条 HTTP 路由**（`routes.ts:42-119`，全 owner-only）：POST/GET `/api/rooms`、GET `/api/rooms/:id`（B5 起成员带 `displayName`）、
-  POST/GET `/api/rooms/:id/messages`（append 唯一写入点 / 分页）、GET `/api/rooms/:id/state`。
+- **七条 HTTP 路由**（`routes.ts`，全 owner-only，B7 加第七条）：POST/GET `/api/rooms`、GET `/api/rooms/:id`（B5 起成员带 `displayName`）、
+  POST/GET `/api/rooms/:id/messages`（append 唯一写入点 / 分页）、GET `/api/rooms/:id/state`、
+  POST `/api/rooms/:id/read`（B7 · 0024 未读推进）。
+  **矩阵枚举跟着注册点走**（B7 · 0024）：路由段在各自模块（`guest/routes.ts` / `rooms/routes.ts`），
+  `test/route-matrix.test.mjs` 的枚举清单必须含全部注册模块——只读 server.ts 会漏掉整段路由
+  （实测漏 36 条，`:roomId` 替换成死代码）；活性下限 ≥110 变红即枚举漏登记。
 - **@解析是纯函数**（`mentions.ts` parseMentions）：不 import store/routes，@agent 与 @user 在写入时解析成
   `mention_json` 落库（`db.ts:102`（mention_json 列）），读侧原样返回。
 - **变更钩子**（`store.ts` setRoomMessageListener，单槽）：B1 只挂不发；B2 起由 server.ts 注入 `onRoomMessage`
@@ -30,10 +34,16 @@
 - **触发唯一入口**：`onRoomMessage` → `scheduleRoomTurns`（`scheduler.ts:152-184`）。
 - **排队与合并**（`store.ts:414-450` upsertQueuedTurn）：同 Agent 已 queued → **`trigger_seq` 取较大**
   （一次回复覆盖多条 @），`notify_agent_id` 保留第一个 agent 触发者；`room_messages.state` 不参与队列语义（`db.ts:120-121`）。
-- **抢占**（`store.ts:458-481` tryClaimNextTurn）：`BEGIN IMMEDIATE` 事务内取 `trigger_seq` 最小的 queued
-  （`ORDER BY trigger_seq, created_at LIMIT 1`）翻成 running；
+- **抢占**（`store.ts:458-486` tryClaimNextTurn）：`BEGIN IMMEDIATE` 事务内取 `trigger_seq` 最小的 queued
+  （`ORDER BY trigger_seq, created_at LIMIT 1`）翻成 running；UPDATE 检查 `changes`（B7 · 0024），
+  0 行返回 undefined + debug log（防御纵深，BEGIN IMMEDIATE 下当前不可达，不返回假 running）；
   `partial UNIQUE(room_id) WHERE state='running'`（`db.ts:131-132`）是 DB 层防御纵深——同一房间最多一条 running，
   正常路径到不了那条索引。
+- **启动复位陈旧 running（B7 · 0024 · Critical）**：`resetStaleRunningTurns()`（`store.ts:502-516`）
+  在 server.ts 启动序列调一次（`server.ts:2331`）：`running` 全部翻 error、log 条数与房间 id；幂等。
+  依据：进程刚起内存里不可能有真跑的回合，残留必是上次进程中途退出留下的——不复位则 tryClaim 让路到天荒地老，
+  该房间永久静默死（B5 只修了重启后 done 的投影，没修 running）。**不在 claim 里做**：
+  运行中的内存态与残留只在"进程刚起"能区分。用例 `test/rooms-restart.test.mjs`（先红：不复位 claim 取不到 queued）。
 - **串行收尾**：回合的 `finally` 里 `runNext(room.id)` 链式拉起下一条（`scheduler.ts:276-278`）——
   房间级串行不靠内存锁；Agent 全局不锁（会话级占位由 runTurn 自己的 reserveTurn 保证）。
 - **抢占未命中要 debug**（`scheduler.ts:185-196`）：没抢到且队列非空时记
@@ -65,9 +75,13 @@
   且 `seq > 该用户最近一次自己发言的 seq` 的**最近一条**——窗口开在用户上次说话之后，答复即关窗。
 - **每次自动唤醒写 info log**（`scheduler.ts:164-169`）：`roomId/from/to/triggerSeq`；
   **反转条件**：日志里出现同一对（from,to）连续唤醒 → "Agent 来回客套"成立，要回头收窄唤醒规则。
+- **通知抛错不外泄（B7 · 0024）**：`notifyTrigger` 整体 try/catch + warn log（`scheduler.ts`）——通知是
+  收尾后的附加动作，不属于回合成败；不接住则 executeTurn 的 catch 会把已落定的 done 翻成 error、
+  再发一条 error 事件。与 `store.ts` 的 emit（监听方抛错不影响消息本身）同一手法。
+  用例 `test/rooms-scheduler.test.mjs` B7 Fix3（先红：终态 error；后绿：running→done 事件序列）。
 - **被唤醒者不再通知谁**：唤醒产生的回合 `notify_agent_id` 为空（触发链是用户，`scheduler.ts:163-164`）。
 
-## 6 B5（0022 · 2026-12-13）：重启装载 / 显示名 / 事件 roomId
+## 6 B5（0022）+ B6（0023 · 2026-12-13）：重启装载 / 显示名 / 事件 roomId
 
 - **重启装载**：见 §2 首条（Critical：executor 先 `getSession()`，磁盘也没有 → `session_unloaded` 不新建）。
 - **显示名（displayName）一处实现**：owner=user profile 的 name、agent=`agent.json.name`、外部 user=username
@@ -75,10 +89,13 @@
   四个消费方：@ 解析（appendRoomMessage）、注入署名（composeBatch）、GET /api/rooms/:id 下发
   `members[].displayName`（`routes.ts:70-79`）、createRoom 同名拒绝（**基准换成显示名**，签名删掉
   `ownerUsername`，`store.ts:267`）。`@owner`（旧 username）进 unknown 不报错——拍板接受（2026-12-13 派活）。
-- **turn/done 事件带 roomId**：形状加可选 `roomId`（`events.ts`，agent-host.ts `roomIdOfSessionState`
+- **turn/done/error 事件带 roomId**：形状加可选 `roomId`（`events.ts`，agent-host.ts `roomIdOfSessionState`
   与 pendingSessions 同一实现）；`runTurn` 四处 publish（running/done/done/error）在内存会话有
-  `lifeos_room` 标记时带上，普通会话不带；前端据此抑制「会话已完成」toast（房间会话是隐藏会话，
-  点开只会让人误解）。用例 `test/rooms-turn-events.test.mjs`（含重启恢复路径与普通会话反例）。
+  `lifeos_room` 标记时带上，普通会话不带；前端据此抑制「会话已完成/失败」toast（房间会话是隐藏会话，
+  点开只会让人误解）。用例 `test/rooms-turn-events.test.mjs`（含重启恢复路径与普通会话反例）+
+  `test/rooms-error-events.test.mjs`（两条失败路径 × 房间/普通对照）。
+  注：B5 只带了三处（error 那处漏了），B6（0023）补上——前端 F3 对 error 也判 `roomId`，
+  漏了会让房间回合失败仍弹「失败 · 查看」。
 
 ## 5 读侧（B4 · 0021）
 
@@ -87,3 +104,16 @@
   ids 精确取与 child-link-backfill 不滤。详见 `agent.md:114` 会话列表节。
 - **R4 房间视图取数**：按 `roomId` 精确取——`readAgentRoomSession` / `room_turns.session_id` 拿到 sessionId 后
   `sessionRowsOf(..., { ids })`（ids 分支不滤房间标记）；房间日志事实在 `room_messages`/`room_turns`（不受列表过滤影响）。
+
+## 7 B7（0024 · 2026-12-13）：启动复位 / user 已读游标 / 通知边界 / 矩阵枚举
+
+- **启动复位陈旧 running**：见 §2（Critical；`store.ts:502-516` + `server.ts:2331` 唯一调用点）。
+- **user 已读游标（Major）**：`setUserCursor(roomId, userId, seq)`（`store.ts:558-571`，user 游标此前**无任何写入口**，
+  前端按 read_seq=0 算 → 徽标永远假未读）；唯一写入口 `POST /api/rooms/:id/read {seq}`（`routes.ts:128-141`）——
+  语义 = 房主**显式**「我看到这里了」（architect 2026-12-13 拍板），不用 GET 带副作用；返回夹过之后的实际值
+  （cursor 形状与 GET /state 的 cursors 元素一致，api 2.7 一处实现）；seq 夹到当前最大消息 seq（不造未来值）；
+  不设单调下限（协议 §3.13：无参考/实测不自创约束；R1 无「标未读」需求）。前端由 F4 消费（另派）。
+  用例 `test/rooms.test.mjs` B7 三条（推进/夹值/失败路径）+ `test/route-matrix.test.mjs` mustBeOwner 第七条。
+- **通知边界**：见 §4（notifyTrigger 整体 try/catch，done 不被通知故障改写）。
+- **claim 的 UPDATE 结果检查**：见 §2（changes=0 → undefined + debug log，防御纵深）。
+- **矩阵枚举跟着注册点走**：见 §1 末条（测试事实，影响所有未来 `register*Routes` 模块）。
