@@ -7,6 +7,8 @@ import { agentPolicy } from "./agent.ts";
 import { projectPolicy } from "./project.ts";
 import { sessionPolicy } from "./session.ts";
 import { toolPolicy } from "./tool.ts";
+import { canSeeRoom } from "./room.ts";
+import { readRoom } from "../rooms/store.ts";
 import { isOwnerPrincipal, principalKey } from "./types.ts";
 import type { Action, Decision, Resource } from "./types.ts";
 
@@ -22,6 +24,12 @@ export function canSee(principal: Principal, action: Action, resource: Resource)
     case "session": return sessionPolicy(principal, action, resource);
     case "project": return projectPolicy(principal, action, resource);
     case "tool": return toolPolicy(principal, undefined, resource.name);
+    case "room": {
+      // 房间可见性（R2-1）：分发到唯一判据 canSeeRoom，不在分发里另写规则（文件头注）。
+      const room = readRoom(resource.roomId);
+      if (room === undefined) return { allowed: false, reason: "not_found" };
+      return canSeeRoom(room, principal) ? { allowed: true } : { allowed: false, reason: "not_member" };
+    }
   }
 }
 

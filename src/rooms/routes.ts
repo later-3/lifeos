@@ -1,16 +1,17 @@
-// 房间路由（R1 · B1）：HTTP 外壳（backend 2.6）—— 业务动作在 `store.ts`，这里只做
-// 入参校验、owner 身份、`canSeeRoom` 兜底与状态码转译。
+// 房间路由（R1 · B1；R2-1 放成员）：HTTP 外壳（backend 2.6）—— 业务动作在 `store.ts`，这里只做
+// 入参校验、viewer 身份、`canSeeRoom` 兜底与状态码转译。
 //
-// 权限：六条路由都**不**进 `src/authorize/routes.ts` 的任何放行清单 → 默认 owner-only
-// （授权闸把访客/外部挡成 403，route-matrix 测试从源码枚举自动覆盖）；处理器内再过
-// `canSeeRoom`（R1 = 房主本人；R2 外部成员进来时只改这一个函数与成员表）。
+// 权限（R2-1 · W1）：六条读写路由进 `src/authorize/routes.ts` 的 `PRINCIPAL_SCOPED`（闸放行到处理器），
+// 处理器内再过 `canSeeRoom(room, principal)`（authorize/room.ts，唯一判据）收窄：
+// owner 或成员可见；非成员 404（防探测语义，架构师 2026-12-14 拍板）；建房 `POST /api/rooms` 仍 owner-only
+//（能力表 §9.5：建房只 owner）。成员发言署**当前 principal**（R2-7：不写死房主）。
 import type { Context, Hono } from "hono";
-import { isOwnerPrincipal } from "../authorize/index.ts";
-import { ensureOwnerUser, resolvePrincipal } from "../identity.ts";
+import { isOwnerPrincipal, principalKey } from "../authorize/index.ts";
+import { canSeeRoom, roomVisibleFilter } from "../authorize/room.ts";
+import { ensureOwnerUser, resolvePrincipal, type Principal } from "../identity.ts";
 import { problem } from "../problem.ts";
 import {
   appendRoomMessage,
-  canSeeRoom,
   createRoom,
   listRoomMessages,
   listRoomItems,
@@ -21,20 +22,33 @@ import {
   type RoomRecord,
 } from "./store.ts";
 
-/** 当前请求的房主身份：R1 只有 owner 能到处理器（授权闸保证）；返回其 users 表 id。 */
-function ownerOf(c: Context): { userId: string } | undefined {
+/**
+ * 当前请求的查看者（R2-1）：登录用户/访客取 `principalKey` 的 userId，本机主人（anonymous-local）
+ * 取 `ensureOwnerUser().id`；远程匿名 → undefined（处理器回 403）。principal 原样带出，
+ * 可见性判定与游标/署名都要用它。
+ */
+function viewerOf(c: Context): { userId: string; principal: Principal } | undefined {
   const principal = resolvePrincipal(c);
-  if (!isOwnerPrincipal(principal)) return undefined;
-  return { userId: ensureOwnerUser().id };
+  const key = principalKey(principal);
+  if (key !== undefined) return { userId: key.principalId, principal };
+  if (isOwnerPrincipal(principal)) return { userId: ensureOwnerUser().id, principal };
+  return undefined;
 }
 
-/** 房间可见性兜底：404（不存在）与 403（存在但不是你的）分开报，错误 body 带 code + message（backend 2.5）。 */
+/** owner-only 端点（建房）的房主身份：非 owner → undefined（回 403）。 */
+function ownerOf(c: Context): { userId: string } | undefined {
+  const viewer = viewerOf(c);
+  if (viewer === undefined || !isOwnerPrincipal(viewer.principal)) return undefined;
+  return { userId: viewer.userId };
+}
+
+/** 房间可见性兜底：404（不存在）与 404（存在但不是你的）统一 —— 防探测，不泄漏存在性（backend 2.5）。 */
 function roomFor(c: Context, roomId: string): RoomRecord | undefined {
-  const owner = ownerOf(c);
-  if (owner === undefined) return undefined; // 授权闸之下不该发生；兜底按 403 处理
+  const viewer = viewerOf(c);
+  if (viewer === undefined) return undefined; // 授权闸放行了 anonymous；兜底按 404 处理
   const room = readRoom(roomId);
   if (room === undefined) return undefined;
-  if (!canSeeRoom(room, owner.userId)) return undefined;
+  if (!canSeeRoom(room, viewer.principal)) return undefined;
   return room;
 }
 
@@ -60,11 +74,13 @@ export function registerRoomRoutes(app: Hono): void {
   });
 
   app.get("/api/rooms", async (c) => {
-    const owner = ownerOf(c);
-    if (owner === undefined) return c.json(problem("forbidden", "只有主人能看房间", 403).body, 403);
-    // R1：房主可见自己建的全部房间（可见性过滤在 listRoomItems 内走 canSeeRoom，R2 按 membership 过滤时只改那处）。
-    // #110a：列表就地聚合末条/未读/成员显示名 —— 前端不再发 2N 条补充读。
-    return c.json({ items: await listRoomItems(owner.userId) });
+    const viewer = viewerOf(c);
+    if (viewer === undefined) return c.json(problem("forbidden", "只有主人能看房间", 403).body, 403);
+    // R2-1：返回原始列表后按 roomVisibleFilter 过滤（与 canSeeRoom 同文件同判据；ownerId/memberKey
+    // 一次解析、全列表内存命中，SQL 条数不随房数增长）—— 房主看到自己建的全部房间（行为零变化），
+    // 成员看到自己加入的房间。#110a：列表就地聚合末条/未读/成员显示名 —— 前端不再发 2N 条补充读。
+    const items = await listRoomItems(viewer.userId);
+    return c.json({ items: items.filter(roomVisibleFilter(viewer.principal)) });
   });
 
   // 成员下发显示名（R1·B5）：与 @ 解析同一实现（memberDisplayNames）——
@@ -81,15 +97,16 @@ export function registerRoomRoutes(app: Hono): void {
   });
 
   // 发消息：解析 @ → append（seq 单调）→ 落库。不触发模型（B1 的硬边界）。
+  // R2-1（R2-7 修复）：作者署**当前 principal**（成员/访客署自己的 userId，不写死房主）。
   app.post("/api/rooms/:id/messages", async (c) => {
     const room = roomFor(c, c.req.param("id"));
     if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
-    const owner = ownerOf(c);
-    if (owner === undefined) return c.json(problem("forbidden", "只有主人能发言", 403).body, 403);
+    const viewer = viewerOf(c);
+    if (viewer === undefined) return c.json(problem("forbidden", "登录后才能发言", 403).body, 403);
     const body = (await c.req.json().catch(() => undefined)) as { text?: unknown } | undefined;
     if (body === undefined || typeof body.text !== "string") return invalid(c, "需要 text 字段（非空字符串）");
     const appended = await appendRoomMessage({
-      roomId: room.id, authorType: "user", authorId: owner.userId, text: body.text,
+      roomId: room.id, authorType: "user", authorId: viewer.userId, text: body.text,
     });
     if (!appended.ok) {
       const status = appended.code === "not_found" ? 404 : 400;
@@ -126,17 +143,18 @@ export function registerRoomRoutes(app: Hono): void {
 
   // 未读推进（B7 · Fix 2）：显式「我看到 seq=N 了」（architect 拍板）——不用 GET 带副作用。
   // 前端由 F4 消费；返回夹过之后的实际值（cursor 形状与 GET /state 的 cursors 元素一致，api 2.7）。
+  // R2-1：游标按当前 principal 的 userId 推进（不写死房主）。
   app.post("/api/rooms/:id/read", async (c) => {
     const room = roomFor(c, c.req.param("id"));
     if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
-    const owner = ownerOf(c);
-    if (owner === undefined) return c.json(problem("forbidden", "只有主人能推进已读", 403).body, 403);
+    const viewer = viewerOf(c);
+    if (viewer === undefined) return c.json(problem("forbidden", "登录后才能推进已读", 403).body, 403);
     const body = (await c.req.json().catch(() => undefined)) as { seq?: unknown } | undefined;
     const seq = body?.seq;
     if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 0) {
       return invalid(c, "seq 需要非负整数");
     }
-    const readSeq = setUserCursor(room.id, owner.userId, seq);
-    return c.json({ cursor: { consumerType: "user" as const, consumerId: owner.userId, readSeq } });
+    const readSeq = setUserCursor(room.id, viewer.userId, seq);
+    return c.json({ cursor: { consumerType: "user" as const, consumerId: viewer.userId, readSeq } });
   });
 }

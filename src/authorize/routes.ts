@@ -47,8 +47,17 @@ export const PRINCIPAL_SCOPED: ReadonlyArray<{ method: string; pattern: RegExp; 
   { method: "GET", pattern: /^\/api\/profile\/avatar$/, why: "主人／访客自己的头像图（公开资源）" },
   { method: "GET", pattern: /^\/api\/media\/[^/]+$/, why: "素材图片字节（表情/头像素材）" },
   { method: "GET", pattern: /^\/api\/attachment$/, why: "会话图片：**按会话 canSee 校验**（只放行自己会话引用过的图）" },
+  // 房间读写（R2-1 · W1）：从 owner-only 放宽到 principal —— 处理器内 `canSeeRoom(room, principal)` 收窄
+  // （owner 或 room_members 命中；非成员 404，防探测语义不泄房间存在性）。
+  // 建房 `POST /api/rooms` **不在**这里：能力表 §9.5 建房只 owner，保持默认拒绝。
+  { method: "GET", pattern: /^\/api\/rooms$/, why: "列表按 canSeeRoom(room, principal) 过滤（R2-1：成员可见自己加入的房间）" },
+  { method: "GET", pattern: /^\/api\/rooms\/[^/]+$/, why: "canSeeRoom(room, principal)；非成员 404" },
+  { method: "POST", pattern: /^\/api\/rooms\/[^/]+\/messages$/, why: "canSeeRoom 收窄；作者署当前 principal（R2-7）" },
+  { method: "GET", pattern: /^\/api\/rooms\/[^/]+\/messages$/, why: "canSeeRoom(room, principal)；非成员 404" },
+  { method: "GET", pattern: /^\/api\/rooms\/[^/]+\/state$/, why: "canSeeRoom(room, principal)；非成员 404" },
+  { method: "POST", pattern: /^\/api\/rooms\/[^/]+\/read$/, why: "canSeeRoom 收窄；游标按当前 principal 推进" },
   // `/api/events`（SSE 兼容路径）**不在**这里：访客走 WebSocket（`event-socket.ts` 自己有身份闸 + 快照过滤），
-  // SSE 是主人的排障通道，按 owner-only 处理（少一条"要记得过滤"的路径）。
+  // SSE 是主人的排障通道，按 owner-only 处理（少一条“要记得过滤”的路径）。
   { method: "PUT", pattern: /^\/api\/events\/focus$/, why: "焦点/旁看逐项 canSee(session, read)" },
 ];
 

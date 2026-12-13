@@ -104,15 +104,34 @@ test("C2 路由矩阵：reviewer 点名的几类都算 owner-only", () => {
     ["POST", "/api/agents/:id/sessions/:sessionId/messages"], ["POST", "/api/agents/:id/projects/:pid/sessions"],
     ["GET", "/api/review/comments"], ["POST", "/api/review/diff"], ["GET", "/api/review/blob"],
     ["GET", "/api/runtime"], ["POST", "/api/runtime/freeze"], ["POST", "/api/runtime/drain"],
-    // 房间（R1 · B1）：六条全默认拒绝 —— 建房/列表/详情/发消息/分页/状态读（房间是主人的数据面）。
-    // B7 加第七条：POST /:id/read 未读推进，同一套默认拒绝。
-    ["POST", "/api/rooms"], ["GET", "/api/rooms"], ["GET", "/api/rooms/:id"],
-    ["POST", "/api/rooms/:id/messages"], ["GET", "/api/rooms/:id/messages"], ["GET", "/api/rooms/:id/state"],
-    ["POST", "/api/rooms/:id/read"],
+    // 房间（R2-1）：六条读写路由已放宽到 principal（见下一用例），**只剩建房 owner-only**
+    //（能力表 §9.5：建房只 owner；share/members 是 0033/0034 的事）。
+    ["POST", "/api/rooms"],
   ];
   for (const [method, path] of mustBeOwner) {
     assert.equal(apiAccessOf(method, path), "owner", `${method} ${path} 应为 owner-only`);
   }
+});
+
+test("C2 路由矩阵（R2-1）：房间六条读写路由放行到处理器（principal），收窄在 canSeeRoom", () => {
+  // 具体断言（不删除断言）：这六条必须出现在 PRINCIPAL_SCOPED —— 处理器内有肉眼可查的过滤实现
+  // （rooms/routes.ts 的 roomFor / 列表 filter；非成员 404，防探测）。
+  const mustBePrincipal = [
+    ["GET", "/api/rooms"],
+    ["GET", "/api/rooms/room-x"],
+    ["POST", "/api/rooms/room-x/messages"],
+    ["GET", "/api/rooms/room-x/messages"],
+    ["GET", "/api/rooms/room-x/state"],
+    ["POST", "/api/rooms/room-x/read"],
+  ];
+  for (const [method, path] of mustBePrincipal) {
+    assert.equal(apiAccessOf(method, path), "principal", `${method} ${path} 应为 principal（R2-1 放行到处理器收窄）`);
+  }
+  assert.equal(
+    PRINCIPAL_SCOPED.filter((rule) => rule.pattern.source.replaceAll("\\", "").includes("/api/rooms")).length,
+    6,
+    "PRINCIPAL_SCOPED 里房间规则应恰好 6 条",
+  );
 });
 
 test("C2 路由矩阵：principal 端点仍是「按身份过滤」而不是 owner-only（访客不会 403）", async () => {
@@ -149,4 +168,105 @@ test("C2：访客打 /api/agents/:id/sessions 与 POST messages 都是 403（rev
   assert.equal(tasks.status, 403);
   const runtime = await fetch(`${base}/api/runtime`, { headers: { cookie: guestCookie } });
   assert.equal(runtime.status, 403);
+});
+
+// ---- R2-1 · W1 可见性收口（coder/0032）----
+// 语义：房间六条读写路由放行到处理器，`canSeeRoom(room, principal)`（authorize/room.ts，唯一判据）收窄：
+// owner 恒可见自己的房；room_members 命中可见；非成员 404（防探测，不泄存在性 —— architect 2026-12-14 拍板）。
+// 建房仍 owner-only（能力表 §9.5）。成员发言署**当前 principal**（R2-7 修复：不写死房主）。
+test("R2-1 可见性：成员 200 / 非成员 404 / 列表互不可见 / owner 行为零变化", async () => {
+  const api = async (path, init = {}) => {
+    const response = await fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", ...(init.headers ?? {}) } });
+    const text = await response.text();
+    let body;
+    try { body = JSON.parse(text); } catch { body = text; }
+    return { status: response.status, body, headers: response.headers };
+  };
+  // owner（无 cookie = 回环主人）建房
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "R2-1 可见性房", agentIds: [] }) });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const roomId = created.body.room.id;
+
+  // 手工插成员行（0033 之前没有入房接口；先例：rooms.test.mjs 显示名用例同款）。
+  // guest 身在 guest_users（gu-*，不写 users 表）—— principal.userId 就是它（identity pickPrincipal）。
+  const { openGuestDb: openDb } = await import("../src/guest/db.ts");
+  const jia = openDb().prepare("SELECT id FROM guest_users WHERE username = '甲'").get();
+  assert.ok(jia?.id, "前置：访客甲应在 users 表");
+  openDb().prepare(
+    "INSERT INTO room_members(room_id, principal_type, principal_id, role, joined_at) VALUES(?, 'user', ?, 'member', ?)",
+  ).run(roomId, jia.id, new Date().toISOString());
+
+  // 正例：成员（甲）详情/列表/发言/已读 全通
+  const detail = await fetch(`${base}/api/rooms/${roomId}`, { headers: { cookie: guestCookie } });
+  assert.equal(detail.status, 200, `成员 GET /:id 应 200，实际 ${detail.status}`);
+  const jiaList = await (await fetch(`${base}/api/rooms`, { headers: { cookie: guestCookie } })).json();
+  assert.ok(jiaList.items.some((room) => room.id === roomId), "成员列表应含自己加入的房");
+
+  const sent = await fetch(`${base}/api/rooms/${roomId}/messages`, {
+    method: "POST", headers: { "content-type": "application/json", cookie: guestCookie },
+    body: JSON.stringify({ text: "成员甲在吗" }),
+  });
+  assert.equal(sent.status, 201, `成员发消息应 201，实际 ${sent.status}`);
+  const row = openDb().prepare("SELECT author_type, author_id FROM room_messages WHERE room_id = ? ORDER BY seq DESC LIMIT 1").get(roomId);
+  assert.equal(row?.author_type, "user");
+  assert.equal(row?.author_id, jia.id, "R2-7：author_id 必须是发言的访客，不是房主");
+  const displayName = (await (await fetch(`${base}/api/rooms/${roomId}`, { headers: { cookie: guestCookie } })).json())
+    .room.members.find((m) => m.principalId === jia.id)?.displayName;
+  assert.equal(displayName, "甲", "时间线作者显示名应解析为访客甲");
+
+  const read = await fetch(`${base}/api/rooms/${roomId}/read`, {
+    method: "POST", headers: { "content-type": "application/json", cookie: guestCookie },
+    body: JSON.stringify({ seq: 1 }),
+  });
+  assert.equal(read.status, 200, `成员推已读应 200，实际 ${read.status}`);
+  assert.equal((await read.json()).cursor?.consumerId, jia.id, "游标按当前 principal 推进（不写死房主）");
+
+  // 反例：非成员（乙，未插行）→ 404（防探测：与"不存在"同响应），列表不含
+  const invite2 = (await api("/api/guest/invites", { method: "POST", body: JSON.stringify({ allowed: [SCOPE] }) })).body;
+  const reg2 = await api("/api/guest/register", {
+    method: "POST", body: JSON.stringify({ code: invite2.code, username: "乙", email: "b@example.com" }),
+  });
+  assert.equal(reg2.status, 200, JSON.stringify(reg2.body));
+  const guest2Cookie = (reg2.headers.get("set-cookie") ?? "").split(";")[0];
+  const denied = await fetch(`${base}/api/rooms/${roomId}`, { headers: { cookie: guest2Cookie } });
+  assert.equal(denied.status, 404, `非成员 GET /:id 应 404（防探测），实际 ${denied.status}`);
+  const deniedPost = await fetch(`${base}/api/rooms/${roomId}/messages`, {
+    method: "POST", headers: { "content-type": "application/json", cookie: guest2Cookie }, body: "{}",
+  });
+  assert.equal(deniedPost.status, 404, `非成员发消息应 404，实际 ${deniedPost.status}`);
+  const yiList = await (await fetch(`${base}/api/rooms`, { headers: { cookie: guest2Cookie } })).json();
+  assert.ok(!yiList.items.some((room) => room.id === roomId), "非成员列表不应含该房");
+
+  // owner 行为零变化：无 cookie 仍可见自己的房（纯重构约束）
+  assert.equal((await api(`/api/rooms/${roomId}`)).status, 200, "owner GET /:id 行为零变化");
+  const ownerList = (await api("/api/rooms")).body;
+  assert.ok(ownerList.items.some((room) => room.id === roomId), "owner 列表行为零变化");
+});
+
+test("R2-1 事件可见性：room_message/room_turn 只投给 owner 与成员连接（eventVisibleTo 同判据）", async () => {
+  const api = async (path, init = {}) => {
+    const response = await fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", ...(init.headers ?? {}) } });
+    const text = await response.text();
+    let body;
+    try { body = JSON.parse(text); } catch { body = text; }
+    return { status: response.status, body, headers: response.headers };
+  };
+  const { eventVisibleTo } = await import("../src/event-socket.ts");
+  const { openGuestDb: openDb } = await import("../src/guest/db.ts");
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "R2-1 事件房", agentIds: [] }) });
+  const roomId = created.body.room.id;
+  const jia = openDb().prepare("SELECT id FROM guest_users WHERE username = '甲'").get();
+  const yi = openDb().prepare("SELECT id FROM guest_users WHERE username = '乙'").get();
+
+  // 甲已在上一用例被插进另一间房的成员表 —— 这间新房要单独插，才能证明判据按房间走
+  openDb().prepare(
+    "INSERT INTO room_members(room_id, principal_type, principal_id, role, joined_at) VALUES(?, 'user', ?, 'member', ?)",
+  ).run(roomId, jia.id, new Date().toISOString());
+  const roomEvent = { type: "room_message", roomId };
+
+  assert.equal(eventVisibleTo({ kind: "anonymous-local" }, roomEvent), true, "owner（本机主人）可见");
+  assert.equal(eventVisibleTo({ kind: "guest", userId: jia.id, inviteId: "inv-x", username: "甲" }, roomEvent), true, "成员连接可见");
+  assert.equal(eventVisibleTo({ kind: "guest", userId: yi.id, inviteId: "inv-y", username: "乙" }, roomEvent), false, "非成员连接不可见");
+  assert.equal(eventVisibleTo({ kind: "anonymous" }, roomEvent), false, "远程匿名不可见");
+  assert.equal(eventVisibleTo({ kind: "guest", userId: jia.id, inviteId: "inv-x" }, { type: "room_turn", roomId }), true, "room_turn 同判据");
 });

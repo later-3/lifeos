@@ -190,6 +190,16 @@ async function memberDisplayNamesOf(members: RoomMember[]): Promise<Map<string, 
       .all(...userIds) as Array<Record<string, unknown>>) {
       userRows.set(String(row.id), { kind: row.kind, username: row.username });
     }
+    // R2-1：guest 成员在 guest_users（gu-*），不在 users —— 查不到的再批查一次（SQL 条数仍不随成员数增长）。
+    // 判定仍走 userDisplayNameOfRow（非 owner → username），一处实现。
+    const missing = userIds.filter((id) => !userRows.has(id));
+    if (missing.length > 0) {
+      for (const row of openGuestDb()
+        .prepare(`SELECT id, username FROM guest_users WHERE id IN (${missing.map(() => "?").join(", ")})`)
+        .all(...missing) as Array<Record<string, unknown>>) {
+        userRows.set(String(row.id), { kind: "guest", username: row.username });
+      }
+    }
   }
   let ownerProfileName: string | undefined;
   let profileRead = false;
@@ -259,10 +269,11 @@ export type RoomListItem = {
  * 房间列表聚合（#110a）：一次请求给出每房的末条 + 未读 + 成员显示名，消灭前端 2N 补充读。
  * SQL 条数**不随房间数增长**：rooms 1 + members 1 + 末条（join 子查询取每房 MAX(seq) 行）1 +
  * 房主游标 1 + users（IN 批查）1 = 5 条固定语句（0 房时直接返回）。
- * 可见性仍走 canSeeRoom（R1 = 房主本人；R2 改成员可见性只动那一处）；
+ * 可见性**不在这里判**（R2-1 起 authorize/room.ts 的 canSeeRoom 是唯一判据；本函数返回原始列表，
+ * 过滤由唯一 HTTP 入口 rooms/routes.ts 做 —— store 不 import authorize，依赖保持单向）。
  * 末条/游标与 GET /:id/messages、/state 同表同源（同一事实一套规则）。
  */
-export async function listRoomItems(ownerUserId: string): Promise<RoomListItem[]> {
+export async function listRoomItems(viewerUserId: string): Promise<RoomListItem[]> {
   const db = openGuestDb();
   const rooms = (
     db.prepare("SELECT * FROM rooms WHERE archived_at IS NULL ORDER BY created_at, id").all() as Array<
@@ -307,13 +318,14 @@ export async function listRoomItems(ownerUserId: string): Promise<RoomListItem[]
     lastByRoom.set(message.roomId, message);
   }
 
-  // 房主游标批查：unread = maxSeq − read_seq（缺失按 0），clamp ≥ 0（与前端 unreadOf 同口径）。
+  // 查看者游标批查：unread = maxSeq − read_seq（缺失按 0），clamp ≥ 0（与前端 unreadOf 同口径）。
+  // R2-1：按当前 principal 的 userId 查（不是写死房主），成员看自己的未读。
   const readSeqByRoom = new Map<string, number>();
   for (const row of db
     .prepare(
       `SELECT room_id, read_seq FROM room_cursors WHERE consumer_type = 'user' AND consumer_id = ? AND room_id IN (${placeholders})`,
     )
-    .all(ownerUserId, ...ids) as Array<Record<string, unknown>>) {
+    .all(viewerUserId, ...ids) as Array<Record<string, unknown>>) {
     readSeqByRoom.set(String(row.room_id), num(row, "read_seq") ?? 0);
   }
 
@@ -349,15 +361,19 @@ export async function listRoomItems(ownerUserId: string): Promise<RoomListItem[]
         unread: Math.max(0, (last?.seq ?? 0) - (readSeqByRoom.get(room.id) ?? 0)),
         unreadKnown: true as const,
       };
-    })
-    .filter((item) => canSeeRoom(item, ownerUserId));
+    });
 }
 
 /**
- * R1 的可见性：只有房主能进（外部成员 R2 再接）。`ownerUserId` 传当前 owner 用户的 id；
- * 授权闸已把非 owner 挡成 403，这里是数据面的兜底（房主 ≠ 当前人）。
+ * 成员存在性（R2-1）：`room_members` 表唯一读写处在 store，authorize/room.ts 的 canSeeRoom 消费它。
+ * 单向依赖：store 不 import authorize（架构师 2026-12-14 拍板）。
  */
-export const canSeeRoom = (room: RoomRecord, ownerUserId: string): boolean => room.ownerUserId === ownerUserId;
+export function isMember(roomId: string, principalType: string, principalId: string): boolean {
+  const row = openGuestDb()
+    .prepare("SELECT 1 FROM room_members WHERE room_id = ? AND principal_type = ? AND principal_id = ? LIMIT 1")
+    .get(roomId, principalType, principalId);
+  return row !== undefined;
+}
 
 export function listRoomMessages(roomId: string, options: { before?: number; limit?: number } = {}): RoomMessage[] {
   const limit = options.limit ?? 50;
