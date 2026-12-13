@@ -18,6 +18,12 @@
  *   行上的假未读不再有：进过房间后服务端游标就是事实。B2/B3 若把两项聚合进列表，
  *   删掉这两个请求即可（调用点不变）。
  *
+ * ## 建房（R1 · F5）
+ *
+ * `POST /api/rooms {title, agentIds}` → 201 `{room}`（后端 `src/rooms/routes.ts:45`）。
+ * 失败按信封 `{error:{code,message}}` 取原因（400 空标题/未知 Agent、403 非房主），
+ * 面板上要显示"为什么"，不能只说 HTTP 400。
+ *
  * ## 已读推进（R1 · F4）
  *
  * `POST /api/rooms/:id/read {seq}`（B7；`routes.ts` 的 `/read`）返回夹过之后的实际游标
@@ -32,7 +38,7 @@
  * - 单间补充读失败 → `lastReadFailed` / `unreadKnown=false`，行上不显示编出来的时间与未读。
  *   一行补充读失败不影响其它行。
  */
-import { fetchJsonWithTimeout, withTimeout, type LoadResult } from "./fetch-timeout";
+import { fetchJsonWithTimeout, withTimeout, type LoadFailure, type LoadResult } from "./fetch-timeout";
 import { unreadOf } from "./room-unread";
 
 /** 房间成员（R1 只有 owner + agent）。 */
@@ -164,6 +170,52 @@ export function activityAtOf(item: RoomItem): number {
 }
 
 /**
+ * 非 2xx → `LoadFailure`（信封解析**只此一处**：建房与已读推进共用，避免两份"读 error.message"）。
+ */
+async function httpFailureOf(response: Response, label: string, ms: number): Promise<LoadFailure> {
+  let code: string | undefined;
+  let message: string | undefined;
+  try {
+    const body = await response.clone().json() as { error?: { code?: unknown; message?: unknown } };
+    if (typeof body.error?.code === "string") code = body.error.code;
+    if (typeof body.error?.message === "string") message = body.error.message;
+  } catch { /* 无信封：只报状态码 */ }
+  return { kind: "http", status: response.status, label, ms, ...(code !== undefined ? { code } : {}), ...(message !== undefined ? { message } : {}) };
+}
+
+/**
+ * 建房（R1 · F5）：`POST /api/rooms {title, agentIds}` → 201 `{room}`。
+ *
+ * 空标题在前端就拦住（按钮 disabled + submit 守卫，验收 3：不发请求）；
+ * 这里仍保留服务端校验的失败通道——400 的原因（空标题/未知 Agent/成员重名）由面板原样展示。
+ */
+export async function createRoom(input: { title: string; agentIds: string[] }): Promise<LoadResult<RoomRecord>> {
+  const started = Date.now();
+  const result = await withTimeout(
+    (signal) => fetch("/api/rooms", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+      signal,
+    }),
+    ROOMS_LOAD_TIMEOUT_MS, "room-create",
+  );
+  if (!result.ok) return result;
+  const response = result.value;
+  const ms = Date.now() - started;
+  if (!response.ok) return { ok: false, failure: await httpFailureOf(response, "room-create", ms) };
+  try {
+    const body = await response.json() as { room?: RoomRecord };
+    if (body.room === undefined || typeof body.room.id !== "string") {
+      return { ok: false, failure: { kind: "http", status: response.status, label: "room-create", ms, detail: "响应缺少 room" } };
+    }
+    return { ok: true, value: body.room };
+  } catch {
+    return { ok: false, failure: { kind: "http", status: response.status, label: "room-create", ms, detail: "非 JSON 响应" } };
+  }
+}
+
+/**
  * 推进已读游标（F4 · B7）：`POST /api/rooms/:id/read {seq}`。
  * 服务端把 seq 夹到当前最大消息 seq（不造未来值），返回夹过之后的实际游标。
  * 调用方只在「看到这里了」的时机调（进房/聚焦/在房里收到新消息），不做轮询。
@@ -180,19 +232,7 @@ export async function markRoomRead(roomId: string, seq: number): Promise<LoadRes
   if (!result.ok) return result;
   const response = result.value;
   const ms = Date.now() - started;
-  if (!response.ok) {
-    let code: string | undefined;
-    let message: string | undefined;
-    try {
-      const body = await response.clone().json() as { error?: { code?: unknown; message?: unknown } };
-      if (typeof body.error?.code === "string") code = body.error.code;
-      if (typeof body.error?.message === "string") message = body.error.message;
-    } catch { /* 无信封：只报状态码 */ }
-    return { ok: false, failure: {
-      kind: "http", status: response.status, label: "room-read", ms,
-      ...(code !== undefined ? { code } : {}), ...(message !== undefined ? { message } : {}),
-    } };
-  }
+  if (!response.ok) return { ok: false, failure: await httpFailureOf(response, "room-read", ms) };
   try {
     const body = await response.json() as { cursor?: RoomCursor };
     const cursor = body.cursor;
