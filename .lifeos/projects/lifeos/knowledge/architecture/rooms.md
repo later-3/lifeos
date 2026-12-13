@@ -67,7 +67,7 @@
   **反转条件**：日志里出现同一对（from,to）连续唤醒 → "Agent 来回客套"成立，要回头收窄唤醒规则。
 - **被唤醒者不再通知谁**：唤醒产生的回合 `notify_agent_id` 为空（触发链是用户，`scheduler.ts:163-164`）。
 
-## 6 B5（0022 · 2026-12-13）：重启装载 / 显示名 / 事件 roomId
+## 6 B5（0022）+ B6（0023 · 2026-12-13）：重启装载 / 显示名 / 事件 roomId
 
 - **重启装载**：见 §2 首条（Critical：executor 先 `getSession()`，磁盘也没有 → `session_unloaded` 不新建）。
 - **显示名（displayName）一处实现**：owner=user profile 的 name、agent=`agent.json.name`、外部 user=username
@@ -75,10 +75,13 @@
   四个消费方：@ 解析（appendRoomMessage）、注入署名（composeBatch）、GET /api/rooms/:id 下发
   `members[].displayName`（`routes.ts:70-79`）、createRoom 同名拒绝（**基准换成显示名**，签名删掉
   `ownerUsername`，`store.ts:267`）。`@owner`（旧 username）进 unknown 不报错——拍板接受（2026-12-13 派活）。
-- **turn/done 事件带 roomId**：形状加可选 `roomId`（`events.ts`，agent-host.ts `roomIdOfSessionState`
+- **turn/done/error 事件带 roomId**：形状加可选 `roomId`（`events.ts`，agent-host.ts `roomIdOfSessionState`
   与 pendingSessions 同一实现）；`runTurn` 四处 publish（running/done/done/error）在内存会话有
-  `lifeos_room` 标记时带上，普通会话不带；前端据此抑制「会话已完成」toast（房间会话是隐藏会话，
-  点开只会让人误解）。用例 `test/rooms-turn-events.test.mjs`（含重启恢复路径与普通会话反例）。
+  `lifeos_room` 标记时带上，普通会话不带；前端据此抑制「会话已完成/失败」toast（房间会话是隐藏会话，
+  点开只会让人误解）。用例 `test/rooms-turn-events.test.mjs`（含重启恢复路径与普通会话反例）+
+  `test/rooms-error-events.test.mjs`（两条失败路径 × 房间/普通对照）。
+  注：B5 只带了三处（error 那处漏了），B6（0023）补上——前端 F3 对 error 也判 `roomId`，
+  漏了会让房间回合失败仍弹「失败 · 查看」。
 
 ## 5 读侧（B4 · 0021）
 

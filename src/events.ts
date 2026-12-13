@@ -16,11 +16,11 @@ import type { RoomMessage } from "./rooms/store.ts";
 
 export type AgentEventPayload =
   | ({ sessionId: string } & StreamEvent)
-  // 房间会话的终局事件带 roomId（R1·B5）：前端据此抑制“会话已完成”toast —— 房间会话是
+  // 房间会话的终局事件带 roomId（R1·B5/B6）：前端据此抑制“会话已完成/失败”toast —— 房间会话是
   // 隐藏会话（R1-B4），点开它只会让人误解。只认内存里的 lifeos_room 标记，普通会话不带该字段。
   | { sessionId: string; projectId?: string | undefined; roomId?: string | undefined; type: "done"; turnId?: string; aborted?: boolean }
   | { sessionId: string; projectId?: string | undefined; roomId?: string | undefined; type: "turn"; turnId: string; state: "running" | "done" | "error" }
-  | { sessionId: string; projectId?: string | undefined; type: "error"; message: string; kind: FailureKind; turnId?: string }
+  | { sessionId: string; projectId?: string | undefined; roomId?: string | undefined; type: "error"; message: string; kind: FailureKind; turnId?: string }
   // 助手/项目列表变了（写操作在共享实现里广播）：前端收到后重取，无需手动刷新
   | { type: "agents_changed" }
   /**
