@@ -21,8 +21,8 @@
  *     故含真模型回合的单步上限按 p-最坏给：步骤 3/4 各 60 s（一个回合），步骤 6 75 s（两个串行回合）；
  *     **总脚本预算仍 180 s 不变**（典型 ~50 s；极端负载下可能超，报告如实标 overBudget，不隐藏）。
  *
- * 环境三件（脚本自动完成）：claim 端口（scripts/dev-port）→ mktemp 临时家目录（src/install.ts 安装）
- * → 起 scripts/dev-supervisor（LIFEOS_HOME/LIFEOS_MODELS_PATH/LIFEOS_AUTH_PATH 注入）。
+ * 环境三件（2026-12-14 · 0009 抽到 scripts/e2e/lib/room-env.mjs 唯一实现，本脚本只传登记键 0008）：
+ *   claim 端口（scripts/dev-port）→ mktemp 临时家目录（src/install.ts 安装）→ 起 scripts/dev-supervisor。
  * 收尾（除非 --keep）：停进程组、等端口释放、release 登记、删临时家目录。
  *
  * 预算：七步合计 ≤180s（不含起服务）；单步默认 30s；全程硬停 5 分钟。
@@ -33,13 +33,11 @@
  *                          # 刷新后在房间视图里验证仍在且不重复；步骤 2/4 附加时间线实时断言
  */
 
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
-import { claimPorts, isPortBusy, releasePorts } from "../dev-ports-core.mjs";
+import { api, assert, createEnv, loadPlaywright, makeRunner, pollUntil, roomTimelineDom, short, snapshotRoomState } from "./lib/room-env.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..", "..");
 const AGENT_KEY = { agentId: "e2e-tester", projectId: "lifeos", featureId: "f-bhbk56tf7gmx", taskId: "0008" };
@@ -61,47 +59,8 @@ const SILENT_WAIT_MS = 15_000; // 步骤 2 的任务书固定静默窗
 const REPLY_TIMEOUT_MS = 55_000; // @ 回复轮询上限（略低于含回合步骤的预算，让轮询自己的报错先浮出来）
 
 const scriptStart = Date.now();
-mkdirSync(OUT_DIR, { recursive: true });
 
-// ---------------------------------------------------------------------------
-// 小工具
-// ---------------------------------------------------------------------------
-
-const short = (value, max = 300) => {
-  const text = typeof value === "string" ? value : JSON.stringify(value);
-  return text === undefined || text === "" ? "（空）" : text.length > max ? `${text.slice(0, max)}…` : text;
-};
-const assert = (condition, message) => {
-  if (!condition) throw new Error(`断言失败：${message}`);
-};
-
-async function runNode(args, { env = {}, cwd = REPO_ROOT, timeoutMs = 120_000 } = {}) {
-  return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(process.execPath, args, { cwd, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "", stderr = "";
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      rejectPromise(new Error(`命令超时（${timeoutMs}ms）：node ${args.join(" ")}`));
-    }, timeoutMs);
-    child.stdout.on("data", (chunk) => { stdout += String(chunk); });
-    child.stderr.on("data", (chunk) => { stderr += String(chunk); });
-    child.on("error", (error) => { clearTimeout(timer); rejectPromise(error); });
-    child.on("close", (code) => { clearTimeout(timer); resolvePromise({ code, stdout, stderr }); });
-  });
-}
-
-async function api(base, path, { method = "GET", body } = {}) {
-  const response = await fetch(`${base}${path}`, {
-    method,
-    headers: body !== undefined ? { "content-type": "application/json" } : {},
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(30_000),
-  });
-  const text = await response.text();
-  let parsed;
-  try { parsed = text === "" ? undefined : JSON.parse(text); } catch { parsed = text; }
-  return { status: response.status, body: parsed, text };
-}
+const env = createEnv({ agentKey: AGENT_KEY, outDir: OUT_DIR, tmpPrefix: "lifeos-room-r1-", keep: KEEP });
 
 /**
  * 会话数：临时家目录下 agents/<a>/projects/<p>/sessions 里的 *.jsonl，按**会话 uuid**去重计数
@@ -126,217 +85,18 @@ function countSessions(home) {
   return uuids.size;
 }
 
-// Playwright（零安装；候选：环境变量 → 本仓 frontend → Codex 缓存）
-import { existsSync as fileExists } from "node:fs";
-const PLAYWRIGHT_CANDIDATES = [
-  process.env.PLAYWRIGHT_CORE,
-  join(REPO_ROOT, "frontend/node_modules/playwright-core/index.js"),
-  join(homedir(), ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright-core/index.js"),
-].filter(Boolean);
-async function loadPlaywright() {
-  for (const candidate of PLAYWRIGHT_CANDIDATES) {
-    if (!fileExists(candidate)) continue;
-    const module = await import(candidate);
-    return module.default ?? module;
-  }
-  throw new Error(`找不到 playwright-core（试过：${PLAYWRIGHT_CANDIDATES.join("；")}）`);
-}
-
-// ---------------------------------------------------------------------------
-// 环境三件
-// ---------------------------------------------------------------------------
-
-let serverProc = undefined;
-let tmpHome = undefined;
-let port = undefined;
-let envSummary = { port: undefined, home: undefined, cleanup: "未开始" };
-let backendDiedAt = undefined; // 后端存活看门狗：就绪后若端口无监听，记下时刻（区分「服务死了」和「产品缺陷」）
-
-async function boot() {
-  const claimed = await claimPorts({ home: join(homedir(), ".lifeos"), ...AGENT_KEY });
-  port = claimed.backend;
-  tmpHome = mkdtempSync(join(tmpdir(), "lifeos-room-r1-"));
-  envSummary = { port, home: tmpHome, cleanup: KEEP ? "--keep：保留临时家目录" : "停进程组→等端口释放→release 登记→删临时家目录" };
-  console.log(`[env] 端口 ${port}（dev-port 登记 ${AGENT_KEY.agentId}/${AGENT_KEY.projectId}/${AGENT_KEY.featureId}/${AGENT_KEY.taskId}）`);
-  console.log(`[env] 临时家目录 ${tmpHome}`);
-
-  const installEnv = {
-    LIFEOS_HOME: tmpHome,
-    LIFEOS_MODELS_PATH: join(homedir(), ".lifeos", "config", "models.json"),
-    LIFEOS_AUTH_PATH: join(homedir(), ".lifeos", "config", "auth.json"),
-  };
-  const installed = await runNode(["--experimental-strip-types", join("src", "install.ts")], { env: installEnv, timeoutMs: 120_000 });
-  if (installed.code !== 0) throw new Error(`临时家目录安装失败：${short(installed.stderr, 800)}`);
-
-  // supervisor 与后端的输出统一落 server.log（后端 stdio inherit 到 supervisor 的 stdout）
-  const serverLogFd = openSync(join(OUT_DIR, "server.log"), "a");
-
-  serverProc = spawn(process.execPath, ["scripts/dev-supervisor.mjs", `--port=${port}`], {
-    cwd: REPO_ROOT,
-    detached: true, // 独立进程组：收尾整组停掉（supervisor + 它 spawn 的 main.ts）
-    stdio: ["ignore", serverLogFd, serverLogFd], // supervisor 与后端（inherit）的输出都落 server.log
-    env: {
-      ...process.env,
-      ...installEnv,
-      LIFEOS_SUPERVISOR_LOG: join(OUT_DIR, "server.log"),
-    },
-  });
-
-  const base = `http://127.0.0.1:${port}`;
-  const deadline = Date.now() + 90_000;
-  let lastError = "";
-  while (Date.now() < deadline) {
-    try {
-      const rooms = await api(base, "/api/rooms"); // owner-only 路由：200 = 服务起且本机 owner 可用
-      if (rooms.status === 200) {
-        const page = await api(base, "/");
-        if (page.status === 200 && String(page.text).includes("<div id=\"root\">")) {
-          console.log(`[env] 就绪：${base}（等待 ${Math.round((90_000 - (deadline - Date.now())) / 1000)}s）`);
-          setInterval(() => {
-            api(base, "/api/rooms").catch(() => {
-              backendDiedAt ??= new Date().toISOString();
-            });
-          }, 1_000).unref();
-          return base;
-        }
-      }
-      lastError = `GET /api/rooms → ${rooms.status}`;
-    } catch (error) {
-      lastError = String(error?.cause?.code ?? error.message ?? error);
-    }
-    await sleep(1_000);
-  }
-  throw new Error(`服务 90s 内未就绪（最后状态：${lastError}；日志 ${join(OUT_DIR, "server.log")}）`);
-}
-
-async function cleanup() {
-  const steps = [];
-  if (serverProc?.pid) {
-    try { process.kill(-serverProc.pid, "SIGTERM"); steps.push("SIGTERM 进程组"); } catch { /* 已退 */ }
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
-      try { process.kill(-serverProc.pid, 0); } catch { break; }
-      await sleep(500);
-    }
-    try { process.kill(-serverProc.pid, "SIGKILL"); steps.push("SIGKILL 兜底"); } catch { /* 已退 */ }
-  }
-  if (port !== undefined) {
-    const deadline = Date.now() + 10_000;
-    while (Date.now() < deadline && (await isPortBusy(port))) await sleep(500);
-    await releasePorts({ home: join(homedir(), ".lifeos"), ...AGENT_KEY });
-    steps.push(`release 端口 ${port}`);
-  }
-  if (tmpHome !== undefined && !KEEP) {
-    rmSync(tmpHome, { recursive: true, force: true });
-    steps.push("删临时家目录");
-  }
-  envSummary.cleanup = steps.length > 0 ? steps.join("；") : "无事可清";
-  console.log(`[cleanup] ${envSummary.cleanup}`);
-}
-
-// ---------------------------------------------------------------------------
-// 七步
-// ---------------------------------------------------------------------------
-
-const checks = [];
-let roomId = undefined;
-let firstMentionDone = false; // 步骤 3 是否成功发出首条 @（决定步骤 4 会话数断言的预期：复用不变 vs 首建 +1）
-const consoleErrors = [];
-const pageErrors = [];
-const httpErrors = []; // {window, status, url}
-let currentWindow = "boot";
-let budgetStart = 0;
-
-async function snapshotState(base) {
-  const out = {};
-  if (roomId !== undefined) {
-    const messages = await api(base, `/api/rooms/${roomId}/messages`).catch(() => undefined);
-    const state = await api(base, `/api/rooms/${roomId}/state`).catch(() => undefined);
-    out.roomMessages = messages?.body?.items?.length;
-    out.running = state?.body?.state?.running?.length;
-    out.pending = state?.body?.state?.pending?.length;
-  }
-  out.consoleErrors = consoleErrors.length;
-  out.pageErrors = pageErrors.length;
-  return out;
-}
-
-async function runStep(base, id, name, budgetMs, fn) {
-  const t0 = performance.now();
-  const record = { id, name, status: "fail", durationMs: 0, detail: "" };
-  console.log(`\n[step ${id}] ${name}（预算 ${Math.round(budgetMs / 1000)}s）`);
-  try {
-    const result = await Promise.race([
-      fn(),
-      sleep(budgetMs).then(() => { throw new Error(`单步超时（>${Math.round(budgetMs / 1000)}s）`); }),
-    ]);
-    record.status = "pass";
-    record.detail = typeof result === "string" ? result : "";
-  } catch (error) {
-    record.durationMs = Math.round(performance.now() - t0);
-    record.detail = `${String(error?.message ?? error)}；本步用时 ${Math.round(record.durationMs / 1000)}s / 上限 ${Math.round(budgetMs / 1000)}s`;
-    if (backendDiedAt !== undefined) record.detail += `；⚠ 后端已于 ${backendDiedAt} 死亡（看门狗）`;
-    record.stateAtFailure = await snapshotState(base).catch(() => undefined);
-  }
-  record.durationMs = Math.round(performance.now() - t0);
-  checks.push(record);
-  console.log(`[step ${id}] ${record.status.toUpperCase()}（${record.durationMs}ms）${record.detail === "" ? "" : ` — ${short(record.detail, 200)}`}`);
-  return record;
-}
-
-/** 轮询到上限：直到 fn 不再抛出（返回值即结果）；超时抛最后一个错误。 */
-async function pollUntil(timeoutMs, intervalMs, fn) {
-  const startedAt = Date.now();
-  const deadline = startedAt + timeoutMs;
-  let lastError = undefined;
-  while (Date.now() < deadline) {
-    try { return await fn(); } catch (error) { lastError = error; }
-    await sleep(intervalMs);
-  }
-  const waited = Math.round((Date.now() - startedAt) / 1000);
-  // 失败信息带「等了多久 / 上限多少」：区分「产品慢」（一直报同一个错）与「模型慢」（迟迟不返回）
-  throw lastError === undefined
-    ? new Error(`轮询超时：已等 ${waited}s（上限 ${Math.round(timeoutMs / 1000)}s）`)
-    : new Error(`${String(lastError?.message ?? lastError)}；已轮询 ${waited}s / 上限 ${Math.round(timeoutMs / 1000)}s`);
-}
-
-async function roomMessages(base) {
-  const response = await api(base, `/api/rooms/${roomId}/messages`);
-  assert(response.status === 200, `GET /messages → ${response.status}`);
-  return response.body.items;
-}
-async function roomState(base) {
-  const response = await api(base, `/api/rooms/${roomId}/state`);
-  assert(response.status === 200, `GET /state → ${response.status}`);
-  return response.body.state;
-}
-/** 回合收尾：running/pending 都空（回复已落库只是下限，收尾才是稳定态）。 */
-async function waitTurnSettled(base) {
-  return pollUntil(REPLY_TIMEOUT_MS, 1_500, async () => {
-    const messages = await roomMessages(base);
-    const state = await roomState(base);
-    if (state.running.length > 0 || state.pending.length > 0) throw new Error("回合未收尾");
-    return { messages, state };
-  });
-}
-
-/** 房间时间线（UI 模式）：读 DOM 里 room-message 行的 seq/作者/文本。 */
-async function roomTimelineDom(page) {
-  return page.evaluate(() =>
-    [...document.querySelectorAll('[data-testid="room-message"]')].map((row) => ({
-      seq: Number(row.dataset.seq),
-      authorType: row.dataset.authorType ?? "",
-      text: row.querySelector('[data-testid="message-text"]')?.textContent ?? "",
-    })),
-  );
-}
+// 房间时间线 DOM 提取（roomTimelineDom）已抽到 lib/room-env.mjs，r2 共用。
 
 async function main() {
-  const base = await boot();
+  const base = await env.boot();
   const { chromium } = await loadPlaywright();
   const browser = await chromium.launch({ headless: true });
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   const page = await context.newPage();
+  const consoleErrors = [];
+  const pageErrors = [];
+  const httpErrors = []; // {window, status, url}
+  let currentWindow = "boot";
   page.on("console", (message) => {
     if (message.type() === "error") consoleErrors.push({ window: currentWindow, text: short(message.text(), 400) });
   });
@@ -345,14 +105,39 @@ async function main() {
     if (response.status() >= 400) httpErrors.push({ window: currentWindow, status: response.status(), url: response.url() });
   });
 
+  const snapshotState = (base) => snapshotRoomState(base, roomId, { consoleErrors, pageErrors });
+  const runner = makeRunner({ snapshotState, backendDiedAt: () => env.backendDiedAt });
+  const { runStep } = runner;
+
   const totalDeadline = Date.now() + HARD_STOP_MS;
   const totalLeft = () => {
     if (Date.now() > totalDeadline) throw new Error("全程超 5 分钟，硬停");
-    return Math.round((Date.now() - budgetStart) / 1000);
   };
-  budgetStart = performance.now();
+  runner.markBudgetStart();
 
   const roomTitle = `E1-R1-${new Date().toISOString().slice(11, 19)}`;
+  let roomId = undefined;
+  let firstMentionDone = false; // 步骤 3 是否成功发出首条 @（决定步骤 4 会话数断言的预期：复用不变 vs 首建 +1）
+
+  async function roomMessages(base) {
+    const response = await api(base, `/api/rooms/${roomId}/messages`);
+    assert(response.status === 200, `GET /messages → ${response.status}`);
+    return response.body.items;
+  }
+  async function roomState(base) {
+    const response = await api(base, `/api/rooms/${roomId}/state`);
+    assert(response.status === 200, `GET /state → ${response.status}`);
+    return response.body.state;
+  }
+  /** 回合收尾：running/pending 都空（回复已落库只是下限，收尾才是稳定态）。 */
+  async function waitTurnSettled(base) {
+    return pollUntil(REPLY_TIMEOUT_MS, 1_500, async () => {
+      const messages = await roomMessages(base);
+      const state = await roomState(base);
+      if (state.running.length > 0 || state.pending.length > 0) throw new Error("回合未收尾");
+      return { messages, state };
+    });
+  }
 
   // ── 步骤 1：建房 ───────────────────────────────────────────────
   await runStep(base, 1, "建房（拉 1 个 Agent）→ UI 列表出现该房间；成员含 owner+agent", STEP_BUDGET_MS, async () => {
@@ -483,7 +268,7 @@ async function main() {
 
   // ── 步骤 4：再 @，会话数不增加 ────────────────────────────────
   await runStep(base, 4, "再 @ 只回复 E1-OK2 → 回复出现；agent 会话数不增加（复用）", REPLY_STEP_BUDGET_MS, async () => {
-    const sessionsBefore = countSessions(tmpHome);
+    const sessionsBefore = countSessions(env.tmpHome);
     const sent = await api(base, `/api/rooms/${roomId}/messages`, { method: "POST", body: { text: "@Life Agent 只回复 E1-OK2" } });
     assert(sent.status === 201, `发第二条 @ → ${sent.status}`);
 
@@ -491,7 +276,7 @@ async function main() {
     let reuseDetail = ""; // 提前声明：下方条件分支与尾部 UI 实时断言都要拼它
     const e1ok2 = messages.filter((message) => message.authorType === "agent" && /\bE1-OK2\b/.test(message.text));
     assert(e1ok2.length === 1, `E1-OK2 出现 ${e1ok2.length} 次（应恰 1 次）`);
-    const sessionsAfter = countSessions(tmpHome);
+    const sessionsAfter = countSessions(env.tmpHome);
     if (firstMentionDone) {
       assert(sessionsAfter === sessionsBefore, `会话数 ${sessionsBefore} → ${sessionsAfter}（应不变）`);
     } else {
@@ -556,7 +341,12 @@ async function main() {
     if (UI_MODE) {
       assert(agentReplies.length === 2, `agent 回复刷新后 ${agentReplies.length} 条（应 2：E1-UI-OK + E1-OK2）`);
     } else {
-      assert(agentReplies.length === 1, `agent 的 E1-OK 回复刷新后 ${agentReplies.length} 条（应恰 1 条）`);
+      // 0009 修正 stale 断言（基线原有）：API 模式原断言 agentReplies===1，但步骤 4 已断言 E1-OK2 ×1 落库，
+      // 房间必有两条 agent 消息 —— 原断言算术上永不可能通过（首跑实测：6/1/0 恰红在这条）。
+      // 改为逐词元断言（与 UI 分支同强度）：E1-OK ×1 + E1-OK2 ×1。
+      const e1ok5 = after.filter((message) => message.authorType === "agent" && /\bE1-OK\b/.test(message.text));
+      const e1ok2b5 = after.filter((message) => message.authorType === "agent" && /\bE1-OK2\b/.test(message.text));
+      assert(e1ok5.length === 1 && e1ok2b5.length === 1, `agent 回复刷新后 E1-OK ×${e1ok5.length} / E1-OK2 ×${e1ok2b5.length}（应各 1）`);
     }
     const windowErrors = httpErrors.filter((error) => error.window === "reload");
     assert(windowErrors.length === 0, `刷新窗口出现 ${windowErrors.length} 个 4xx/5xx：${short(JSON.stringify(windowErrors), 200)}`);
@@ -652,10 +442,10 @@ async function main() {
 
   await browser.close();
 
-  const totalMs = Math.round(performance.now() - budgetStart);
-  const pass = checks.filter((check) => check.status === "pass").length;
-  const fail = checks.filter((check) => check.status === "fail").length;
-  const skip = checks.length - pass - fail;
+  const totalMs = runner.elapsedMs();
+  const pass = runner.checks.filter((check) => check.status === "pass").length;
+  const fail = runner.checks.filter((check) => check.status === "fail").length;
+  const skip = runner.checks.length - pass - fail;
   const ok = fail === 0 && skip === 0 && totalMs <= TOTAL_BUDGET_MS;
 
   const report = {
@@ -665,10 +455,10 @@ async function main() {
     totalMs,
     budgetMs: TOTAL_BUDGET_MS,
     overBudget: totalMs > TOTAL_BUDGET_MS,
-    env: envSummary,
-    backendDiedAt,
+    env: env.envSummary,
+    backendDiedAt: env.backendDiedAt,
     summary: { pass, fail, skip },
-    checks,
+    checks: runner.checks,
     consoleErrors,
     pageErrors,
     httpErrors,
@@ -683,18 +473,18 @@ async function main() {
     "",
     `- 结论：${ok ? "通过" : "未通过"}（${pass} pass / ${fail} fail / ${skip} skip）`,
     `- 七步墙钟：${totalMs}ms（预算 ≤${TOTAL_BUDGET_MS}ms${report.overBudget ? "，**超预算**" : ""}；不含起服务/安装）`,
-    `- 环境：端口 ${envSummary.port}；家目录 ${envSummary.home}；清理：${envSummary.cleanup}`,
+    `- 环境：端口 ${env.envSummary.port}；家目录 ${env.envSummary.home}；清理：${env.envSummary.cleanup}`,
     `- 房间：${roomTitle}（${roomId ?? "未创建"}）`,
     "",
     "| # | 步骤 | 结果 | 耗时 | 说明 |",
     "|---|---|---|---|---|",
-    ...checks.map((check) => `| ${check.id} | ${check.name} | ${check.status} | ${check.durationMs}ms | ${short(check.detail ?? "", 160).replace(/\|/g, "\\|")} |`),
+    ...runner.checks.map((check) => `| ${check.id} | ${check.name} | ${check.status} | ${check.durationMs}ms | ${short(check.detail ?? "", 160).replace(/\|/g, "\\|")} |`),
   ];
   if (httpErrors.length > 0) lines.push("", `- 全程 4xx/5xx：${short(JSON.stringify(httpErrors), 500)}`);
   writeFileSync(join(OUT_DIR, "report.md"), `${lines.join("\n")}\n`);
 
   console.log(`\n========== R1·E1 汇总 ==========`);
-  for (const check of checks) {
+  for (const check of runner.checks) {
     console.log(`  ${check.status === "pass" ? "✅" : "❌"} 步骤${check.id} ${check.status}（${check.durationMs}ms）${check.detail === "" ? "" : ` — ${short(check.detail, 120)}`}`);
   }
   console.log(`七步合计 ${totalMs}ms（预算 ${TOTAL_BUDGET_MS}ms）→ ${ok ? "PASS" : "FAIL"}（${pass}/${fail}/${skip}）`);
@@ -707,10 +497,7 @@ try {
   exitCode = await main();
 } catch (error) {
   console.error(`\n[硬停/异常] ${short(String(error?.stack ?? error), 1200)}`);
-  if (tmpHome !== undefined && existsSync(join(tmpHome, "runtime"))) {
-    // 起服务阶段失败：把服务端日志尾巴带出来，方便定位是环境还是产品
-  }
 } finally {
-  await cleanup();
+  await env.cleanup();
   process.exit(exitCode);
 }
