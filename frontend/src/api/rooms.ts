@@ -295,6 +295,56 @@ export async function deleteRoomShare(roomId: string): Promise<LoadResult<{ ok: 
 }
 
 /**
+ * 加成员（R2·W4 · 0019）：`POST /api/rooms/:id/members`（owner-only，0034 契约）。
+ *
+ * 形状（src/rooms/routes.ts:108）：body `{principalType:"user"|"agent", principalId, role?}`，
+ * role 恒省略（= member；owner 只有房主本人，接口会拒非 member 值）。成功 201 `{ok:true}`。
+ * R2 UI 只加 Agent（外部用户路没有「username → id」的查询接口，0019 反串讲 architect 拍板选 A
+ * ——本函数按契约保留 user 类型，等用户目录接口落地后复用，不另写第二个添加函数）。
+ * 错误：403 非 owner / 404 房或 principal 不存在 / 400 校验（problem 信封，经 httpFailureOf 取 error.message）。
+ */
+export async function addRoomMember(
+  roomId: string, input: { principalType: "user" | "agent"; principalId: string },
+): Promise<LoadResult<{ ok: true }>> {
+  const started = Date.now();
+  const result = await withTimeout(
+    (signal) => fetch(`/api/rooms/${encodeURIComponent(roomId)}/members`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify(input), signal,
+    }),
+    ROOMS_LOAD_TIMEOUT_MS, "room-member-add",
+  );
+  if (!result.ok) return result;
+  const response = result.value;
+  const ms = Date.now() - started;
+  if (!response.ok) return { ok: false, failure: await httpFailureOf(response, "room-member-add", ms) };
+  return { ok: true, value: { ok: true } };
+}
+
+/**
+ * 移出成员（R2·W4 · 0019）：`DELETE /api/rooms/:id/members/:type/:pid`（owner-only，0034 契约）。
+ *
+ * 移出 = 删行：被移出者仍可用有效链接再进来（54 §9.2 用户拍板），UI 文案不得写"永久移除"。
+ * 不能移出房主本人（后端 400；UI 侧 owner 行根本不渲染按钮，这里是失败通道）。
+ * 该 Agent 的 queued/running 清理（翻 skipped）后端已带，前端无需处理。
+ */
+export async function removeRoomMember(
+  roomId: string, principalType: "user" | "agent", principalId: string,
+): Promise<LoadResult<{ ok: true }>> {
+  const started = Date.now();
+  const path = `/api/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(principalType)}/${encodeURIComponent(principalId)}`;
+  const result = await withTimeout(
+    (signal) => fetch(path, { method: "DELETE", signal }),
+    ROOMS_LOAD_TIMEOUT_MS, "room-member-remove",
+  );
+  if (!result.ok) return result;
+  const response = result.value;
+  const ms = Date.now() - started;
+  if (!response.ok) return { ok: false, failure: await httpFailureOf(response, "room-member-remove", ms) };
+  return { ok: true, value: { ok: true } };
+}
+
+/**
  * 非 2xx → `LoadFailure`（信封解析**只此一处**：建房与已读推进共用，避免两份"读 error.message"）。
  */
 async function httpFailureOf(response: Response, label: string, ms: number): Promise<LoadFailure> {

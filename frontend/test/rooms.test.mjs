@@ -10,7 +10,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { activityAtOf, derivedReadSeq, loadRoomList } from "../src/api/rooms.ts";
+import { activityAtOf, derivedReadSeq, loadRoomList, addRoomMember, removeRoomMember } from "../src/api/rooms.ts";
 import { applyReadCursor } from "../src/api/room-unread.ts";
 
 /** 一次调用记录一条 URL；未登记的请求直接抛错（列表多发了任何请求都会红）。 */
@@ -171,6 +171,77 @@ test("F4 链路：组装后的行可被 applyReadCursor 就地清零（进房返
     const r2 = advanced.find((item) => item.room.id === "r2");
     assert.equal(r2.unread, 2, "只动目标行");
     assert.notEqual(advanced, listed.value, "行变了要换新数组（引用变）");
+  } finally {
+    stub.restore();
+  }
+});
+
+// ---- 成员管理（R2·W4 · 0019）：POST/DELETE /api/rooms/:id/members 的请求形状与失败通道 ----
+// 契约源：src/rooms/routes.ts:108（POST）/ :140（DELETE）；PUT（改角色）本片 UI 不消费，不测。
+
+/** 成员管理用 stub：记录 method+url+body，按精确 url+method 匹配（含状态码，不限于 200）。 */
+function stubMemberFetch(responder) {
+  const calls = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : String(input?.url ?? input);
+    const method = init?.method ?? "GET";
+    calls.push({ method, url, body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined });
+    const response = responder(url, method);
+    if (response === undefined) throw new Error(`stubMemberFetch：未登记的请求 ${method} ${url}`);
+    const json = async () => response.body;
+    return { ok: response.status >= 200 && response.status < 300, status: response.status, json, clone: () => ({ json }) };
+  };
+  return { calls, restore: () => { globalThis.fetch = original; } };
+}
+
+test("addRoomMember 请求形状：POST /api/rooms/:id/members，body 只带 principalType+principalId（role 恒省略 = member）", async () => {
+  const stub = stubMemberFetch(() => ({ status: 201, body: { ok: true } }));
+  try {
+    const result = await addRoomMember("r 1", { principalType: "agent", principalId: "a1" });
+    assert.equal(result.ok, true);
+    assert.deepEqual(stub.calls, [{
+      method: "POST", url: "/api/rooms/r%201/members",
+      body: { principalType: "agent", principalId: "a1" },
+    }], "roomId 进 path 要编码；role 不外发（后端拒非 member 值，前端不赌）");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("addRoomMember 失败通道：400 problem 信封 → status + 服务端 message 原样透传（行内报错用）", async () => {
+  const stub = stubMemberFetch(() => ({ status: 400, body: { error: { code: "duplicate", message: "成员已在房里" } } }));
+  try {
+    const result = await addRoomMember("r1", { principalType: "agent", principalId: "a1" });
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.equal(result.failure.kind, "http");
+    assert.equal(result.failure.status, 400);
+    assert.equal(result.failure.message, "成员已在房里", "面板行内报错直接展示这条");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("removeRoomMember 请求形状：DELETE /api/rooms/:id/members/:type/:pid，段分别编码", async () => {
+  const stub = stubMemberFetch(() => ({ status: 200, body: { ok: true } }));
+  try {
+    const result = await removeRoomMember("r1", "agent", "a#1");
+    assert.equal(result.ok, true);
+    assert.deepEqual(stub.calls, [{ method: "DELETE", url: "/api/rooms/r1/members/agent/a%231", body: undefined }]);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("removeRoomMember 失败通道：403（非 owner）→ message 透传给确认框展示", async () => {
+  const stub = stubMemberFetch(() => ({ status: 403, body: { error: { code: "forbidden", message: "只有主人能管理成员" } } }));
+  try {
+    const result = await removeRoomMember("r1", "user", "u-2");
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.equal(result.failure.status, 403);
+    assert.equal(result.failure.message, "只有主人能管理成员");
   } finally {
     stub.restore();
   }

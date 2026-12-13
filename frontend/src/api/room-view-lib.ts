@@ -115,6 +115,17 @@ export function sendFailureTextOf(failure: { kind: "timeout" | "network" | "http
   return `发送被拒绝（HTTP ${failure.status ?? "?"}${reason}）`;
 }
 
+/**
+ * 成员管理操作（R2·W4 · 0019 添加/移出）的失败文案：写操作语境（同 sendFailureTextOf 的先例，
+ * 与 failureTextOf 的"加载失败"分档）；problem 信封的服务端 message 原样带上（如「只有主人能管理成员」）。
+ */
+export function memberOpFailureTextOf(failure: { kind: "timeout" | "network" | "http"; status?: number; message?: string }): string {
+  if (failure.kind === "timeout") return "操作超时：结果未确认，重试一次";
+  if (failure.kind === "network") return "操作失败：连不上后端（网络中断或服务未运行）";
+  const reason = failure.message === undefined || failure.message === "" ? "" : ` · ${failure.message}`;
+  return `操作被拒绝（HTTP ${failure.status ?? "?"}${reason}）`;
+}
+
 // —— R2·0017 成员面板的纯逻辑（组件在 views/room-members-drawer.tsx，渲染不在这里）——
 
 /** 面板顶部汇总：「N 位成员 · M 个 Agent」。 */

@@ -15,7 +15,7 @@ import { fetchJsonWithTimeout, withTimeout, type LoadResult } from "./fetch-time
 import type { RoomMessage, RoomRecord, RoomState } from "./rooms";
 
 export type { MentionChip, MentionSummary, RoomPresence } from "./room-view-lib";
-export { applyRoomTurn, memberDisplayNameOf, mentionChipsOf, mergeRoomMessages, presenceOf, sendFailureTextOf } from "./room-view-lib";
+export { applyRoomTurn, memberDisplayNameOf, mentionChipsOf, mergeRoomMessages, presenceOf, sendFailureTextOf, memberOpFailureTextOf } from "./room-view-lib";
 
 /** 一次打开房间要的全部事实（三读并发；任一失败按加载失败处理）。 */
 export type RoomThread = {

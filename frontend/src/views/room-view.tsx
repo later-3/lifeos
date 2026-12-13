@@ -41,11 +41,11 @@ import { failureTextOf, type LoadFailure } from "../api/fetch-timeout";
 import { logger } from "../api/logger";
 import { relativeTime } from "../api/relative-time";
 import {
-  applyRoomTurn, loadEarlierMessages, loadRoomState, loadRoomThread, memberDisplayNameOf, mentionChipsOf, mergeRoomMessages,
-  presenceOf, sendFailureTextOf, sendRoomMessage, type RoomPresence,
+  applyRoomTurn, loadEarlierMessages, loadRoomState, loadRoomThread, memberDisplayNameOf, memberOpFailureTextOf, mentionChipsOf,
+  mergeRoomMessages, presenceOf, sendFailureTextOf, sendRoomMessage, type RoomPresence,
 } from "../api/room-view";
 import type { RoomMember, RoomMessage, RoomRecord } from "../api/rooms";
-import { markRoomRead } from "../api/rooms";
+import { addRoomMember, markRoomRead, removeRoomMember } from "../api/rooms";
 import { Button, EmptyState, IconButton, MicroButton } from "../design/ui";
 import { MessageSkeleton } from "../design/skeleton";
 import { AppIcon } from "../design/icons";
@@ -207,6 +207,33 @@ export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose 
     });
   }, [roomId]);
 
+  /** 成员就地刷新（0019）：加/移出成功后把 `state.members` patch 回 room，不重拉消息、不关面板。 */
+  const refreshMembers = useCallback(async () => {
+    const result = await loadRoomState(roomId);
+    if (!result.ok) return;
+    const nextMembers = result.value.members;
+    setRoom((previous) => previous === undefined ? previous : { ...previous, members: nextMembers });
+  }, [roomId]);
+
+  /**
+   * 添加所选 Agent（0019）：串行 POST（接口是单成员一调），任一失败把服务端 message
+   * 抛给面板行内展示；前面已成功的保留（重试时它们已不在可选清单，天然幂等）。
+   */
+  const addAgents = useCallback(async (agentIds: string[]) => {
+    for (const agentId of agentIds) {
+      const result = await addRoomMember(roomId, { principalType: "agent", principalId: agentId });
+      if (!result.ok) throw new Error(memberOpFailureTextOf(result.failure));
+    }
+    await refreshMembers();
+  }, [roomId, refreshMembers]);
+
+  /** 移出一名成员（0019）：成功后刷新 members，行就地消失；失败 message 抛给确认框内展示。 */
+  const removeMemberOf = useCallback(async (member: RoomMember) => {
+    const result = await removeRoomMember(roomId, member.principalType, member.principalId);
+    if (!result.ok) throw new Error(memberOpFailureTextOf(result.failure));
+    await refreshMembers();
+  }, [roomId, refreshMembers]);
+
   /** 实时：同一条事件通道；只认本房间的 `room_message` / `room_turn`。 */
   useEffect(() => liveEvents.subscribe((raw) => {
     const event = raw as RoomEvent;
@@ -254,6 +281,18 @@ export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose 
     const agent = agentOf(id);
     return <AgentAvatar id={id} name={name} {...(agent?.avatar !== undefined ? { avatar: agent.avatar } : {})} size={AVATAR_SIZE} />;
   }, [agentOf, profile]);
+
+  /**
+   * 管理判据（R2·W4 · 0019）：owner 才渲染成员管理控件。
+   *
+   * 0018 那句「打开本视图的恒为 owner」在 R2 已失效：成员用户走同一 RoomView
+   * （App 房间 tab 不分 owner/成员，rooms-panel.tsx:382；后端列表已放行成员，src/rooms/routes.ts:91），
+   * 所以这是**真判据**，不是恒真谓词。比较合法：两边都是 users.id —— ownerUserId =
+   * 建房时的 viewer.userId（src/rooms/routes.ts:75），profile.id 来自 /api/me = principal.userId
+   * （src/server.ts:341-349，architect 2026-12-14 放行时核对）；访客（gu-*，guest_users 命名空间）
+   * 走 GuestPortal 不进此路径。不要拿它去比 room_members.principalId（user/guest/agent 三套命名空间混着）。
+   */
+  const isOwner = room !== undefined && profile?.id === room.ownerUserId;
 
   /** 成员条：房主在前，其余按后端给的顺序（稳定，不按名字重排）。 */
   const members = useMemo(() => {
@@ -460,15 +499,19 @@ export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose 
       </footer>
       {membersOpen && room !== undefined && (
         <RoomMembersDrawer members={members} nameOfMember={nameOfMember} avatarOf={avatarOf}
-          onClose={() => setMembersOpen(false)} />
+          onClose={() => setMembersOpen(false)}
+          {...(isOwner ? {
+            agentOptions: agents.map((agent) => ({ id: agent.id, name: agent.name })),
+            onAddAgents: addAgents,
+            onRemove: removeMemberOf,
+          } : {})} />
       )}
       {/*
        * 分享链接（R2 · W3 · 0018）：入口只在顶栏摆一份，卡片打开才拉 GET。
-       * **非 owner 不显示是结构性的，不是这里判断的**（architect 2026-12-14 放行时拍板，
-       * 不加恒真谓词——那是有起来在判断、实际没判断的假代码）：
-       * RoomsPanel/RoomView 只在主人壳渲染（`/g/<码>` 路径走访客壳 GuestPortal/GuestConversation，
-       * App.tsx 的身份判定），打开本视图的恒为 owner；R2 引入房内成员视图后如需区分，
-       * 在此处加判据（`profile.id` 与 `room_members.principalId` 是两套命名空间，不可直接比）。
+       * 分享入口与成员管理一样只在 owner 壳出现——但 R2 起成员用户也走本视图
+       * （见 isOwner 注释），0018 「结构性非 owner 不显示」的说法已由 0019 的
+       * 真判据（`profile?.id === room.ownerUserId`）接管；分享卡在 W3 时
+       * 只由顶栏入口打开，入口本身在 shareOpen 状态后面，成员视角不触发（0019 无改）。
        */}
       {shareOpen && room !== undefined && (
         <RoomShareCard roomId={roomId} roomTitle={room.title} onClose={() => setShareOpen(false)} />
