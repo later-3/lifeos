@@ -46,12 +46,18 @@ after(async () => {
   closeGuestDb();
 });
 
-/** 从 `src/server.ts` 抓出所有 `/api/*` 路由（method + 路径）。 */
+/** 从源码抓 `/api/*` 路由（method + 路径）。**源码是唯一事实源**：枚举跟着注册点走 ——
+ * 路由段拆在各自模块（`registerGuestRoutes` / `registerRoomRoutes` 一行接入 server.ts），
+ * 只读 server.ts 会漏掉整段路由（B7 · Fix 5 实测漏 36 条：访客 29 + 房间 7，`:roomId` 替换成了死代码）。
+ * 新增 `register*Routes` 模块时把文件加进这个清单；漏登记的表现是抓到的路由数下降、活性下限变红。 */
 async function routesFromSource() {
-  const source = await readFile(join(process.cwd(), "src", "server.ts"), "utf8");
+  const files = ["server.ts", "guest/routes.ts", "rooms/routes.ts"];
   const found = new Map();
-  for (const match of source.matchAll(/app\.(get|post|put|patch|delete)\("(\/api\/[^"]*)"/g)) {
-    found.set(`${match[1].toUpperCase()} ${match[2]}`, { method: match[1].toUpperCase(), path: match[2] });
+  for (const file of files) {
+    const source = await readFile(join(process.cwd(), "src", file), "utf8");
+    for (const match of source.matchAll(/app\.(get|post|put|patch|delete)\("(\/api\/[^"]*)"/g)) {
+      found.set(`${match[1].toUpperCase()} ${match[2]}`, { method: match[1].toUpperCase(), path: match[2] });
+    }
   }
   return [...found.values()];
 }
@@ -59,6 +65,7 @@ async function routesFromSource() {
 /** 把 `:param` 换成具体值（路由存在性不是本用例要验的，403 在处理器之前就返回）。 */
 const concrete = (path) => path
   .replace(":id", AGENT)
+  .replace(":roomId", "probe-room")
   .replace(":pid", "workspace")
   .replace(":sessionId", "probe-session-0000")
   .replace(":entryId", "probe-entry")
@@ -70,7 +77,9 @@ const concrete = (path) => path
 
 test("C2 路由矩阵：每个 owner-only 端点，访客 cookie → 403 forbidden", async () => {
   const routes = await routesFromSource();
-  assert.ok(routes.length > 70, `应抓到 70+ 条 /api 路由，实际 ${routes.length}`);
+  // 活性下限（testing 2.4）：低于它说明枚举漏了注册模块（回归到 B7 · Fix 5 之前只读 server.ts 的状态）。
+  // 实测口径：server 86 + 访客 29 + 房间 7 = 122；门槛 110 留余量，未来新增路由不计入门槛。
+  assert.ok(routes.length >= 110, `应抓到 110+ 条 /api 路由，实际 ${routes.length}`);
 
   const ownerRoutes = routes.filter((route) => apiAccessOf(route.method, route.path) === "owner");
   assert.ok(ownerRoutes.length > 50, `owner-only 应占多数，实际 ${ownerRoutes.length}/${routes.length}`);
@@ -95,6 +104,11 @@ test("C2 路由矩阵：reviewer 点名的几类都算 owner-only", () => {
     ["POST", "/api/agents/:id/sessions/:sessionId/messages"], ["POST", "/api/agents/:id/projects/:pid/sessions"],
     ["GET", "/api/review/comments"], ["POST", "/api/review/diff"], ["GET", "/api/review/blob"],
     ["GET", "/api/runtime"], ["POST", "/api/runtime/freeze"], ["POST", "/api/runtime/drain"],
+    // 房间（R1 · B1）：六条全默认拒绝 —— 建房/列表/详情/发消息/分页/状态读（房间是主人的数据面）。
+    // B7 加第七条：POST /:id/read 未读推进，同一套默认拒绝。
+    ["POST", "/api/rooms"], ["GET", "/api/rooms"], ["GET", "/api/rooms/:id"],
+    ["POST", "/api/rooms/:id/messages"], ["GET", "/api/rooms/:id/messages"], ["GET", "/api/rooms/:id/state"],
+    ["POST", "/api/rooms/:id/read"],
   ];
   for (const [method, path] of mustBeOwner) {
     assert.equal(apiAccessOf(method, path), "owner", `${method} ${path} 应为 owner-only`);

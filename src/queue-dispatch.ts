@@ -1,25 +1,49 @@
-// 队列下发器（E-4）：回合收尾时决定"要不要把队列里的下一条发出去"。
+// 队列下发器（E-4 → 0019「一次吃完」）：回合收尾时决定"队列里积的消息怎么发出去"。
 //
-// ## 三种结局（用户 2026-11-30 拍板）
+// ## 三种结局（用户 2026-11-30 拍板；done 的含义在 0019 升级为"一次吃完"）
 //
 // | 上一轮怎么结束 | 队列怎么办 |
 // |---|---|
-// | 正常完成（未打断、未报错） | **自动**按顺序发下一条 |
+// | 正常完成（未打断、未报错） | **取走全部（受预算限制）**，拼成**一轮**下发（不再逐条） |
 // | 手动打断（aborted） | 不发，保留 |
 // | 异常结束（failedKind / catch） | 不发，保留，并写通知 |
 //
 // 「中断之后如果有队列不立马发送，需要用户再次点击发送」——所以打断/异常都不自动发。
 //
+// ## 0019 为什么从"取一条"改成"取一批"
+//
+// Agent 忙的时候，用户和别的 Agent 会连发好几条；旧逻辑一轮只吃一条，
+// N 条排队 = N 轮模型调用，慢且贵，而且每轮之间会话状态可能漂移。
+// 「一次吃完」（38-inbox-once.md §5，用户 2026-12-12 提出）：done 时把全部未读按队列顺序
+// 拼成**一条带作者 + 时间 + 编号的合成消息**，一轮跑完。三条边界：
+//
+// 1. **批内含 delegate 派活项 → 整批拆开、按旧路径逐条下发**（architect 2026-12-12 拍板）：
+//    delegate 的汇合要求执行方模型自己调 `lifeos_send back` 逐条核销（`agent-tools.ts`
+//    的 `settleDelegateReceiptIfMatched`）；合并轮的服务端扇出回执不做核销，合并会让发起方永远等。
+//    判据：`from.kind==="agent" && via==="lifeos_delegate" && callId` 非空（派发时写死的标记，
+//    `agent-tools.ts:1477-1482`）。汇合通知（via 同、无 callId）不需要核销，可以进批。
+//    反转条件：实现了"批内 delegate 核销"再放开（todo）。
+// 2. **回执扇出**：批内 `from.kind==="agent"` 的项，其 `initiatorSessionId/callId` 是发起方的
+//    回执地址；合成轮的 origin 只有一份（batch），模型侧无法逐条回——所以回合正常结束后
+//    由**服务端**逐条代发回执（经 `agent-host.ts` 注入的投递器，实现复用 agent-tools 的
+//    back 投递路径），每条注明「与另外 N-1 条一并处理」。单条路径不扇出：单条的 origin 就是
+//    那一条的 from，模型照旧自己 back（语义与 0019 之前逐字一致）。
+// 3. **批大小**：不新造固定条数。判据是注入的「剩余上下文预算」（agent-host 注入，
+//    取 `getContextUsage()` 的剩余 token）；拿不到（无模型 / 测试 / tokens 未知）**不截断**——
+//    宁可一大轮也不静默丢条。预算只可能让批变小，不会让消息丢失（剩余仍在队列）。
+//    每次批下发把 `items / chars / budget` 写进日志——将来要定的数字先有观测依据。
+//
 // ## 为什么单独成模块
 //
 // ① 它要被 `runTurn` 的两处收尾（成功分支 / catch 分支）调用，写在里面会重复两份；
-// ② 它要调 `runTurn`（递归下发下一条），而 `runTurn` 在 agent-host 里 —— 直接写在
+// ② 它要调 `runTurn`（下发下一轮），而 `runTurn` 在 agent-host 里 —— 直接写在
 //    agent-host 里会让"下发"这段逻辑与"跑一轮"缠在一起，无法单独测。
-//    所以这里只做**决策 + 调注入的下发器**，agent-host 注入实现（与 peer 的工具层同一手法）。
+//    所以这里只做**决策 + 拼装 + 调注入的下发器**，agent-host 注入实现（与 peer 的工具层同一手法）。
 import { log } from "./logging.ts";
-import { readQueue, restoreHead, shiftQueued, takeQueued, restoreAt } from "./session-queue.ts";
+import { readQueue, restoreBatch, restoreHead, shiftQueued, takeQueued, takeQueuedBatch, restoreAt } from "./session-queue.ts";
 import { appendNotice } from "./notices.ts";
-import type { QueueOrigin } from "./session-queue.ts";
+import { originLabel } from "./turn-origin.ts";
+import type { QueueItem, QueueOrigin } from "./session-queue.ts";
 import type { ImageMimeType } from "./image-input.ts";
 
 /** 一回合怎么结束的。 */
@@ -30,6 +54,10 @@ export type TurnEnding = "done" | "aborted" | "error";
  *
  * `images` 随消息走（2026-12-02 缺陷修复）：之前下发只传 text，
  * 排队项里的图片被静默丢弃。类型上放一处，注入方与通知方都不会漏。
+ *
+ * 0019 批下发新增：`receiptTargets`（批内 agent 来源的回执地址，回合正常结束后由
+ * agent-host 注入的投递器逐条代发回执）与 `batchSize`（批内总条数，回执文案用）。
+ * 单条路径两个字段都不带 —— 单条仍由模型自己 back。
  */
 export type DispatchPayload = {
   agentId: string;
@@ -37,18 +65,32 @@ export type DispatchPayload = {
   text: string;
   from: QueueOrigin;
   images?: Array<{ data: string; mimeType: ImageMimeType }>;
+  receiptTargets?: QueueOrigin[];
+  batchSize?: number;
 };
 
 /**
  * 下发实现（由 agent-host 注入）。
  *
- * 返回 `"sent"` 表示这一条真的开始跑了；`"failed"` 表示下发失败（队列已弹出，不塞回去）。
+ * 返回 `"sent"` 表示这一批/这一条真的开始跑了；`"failed"` 表示下发失败（队列已弹出，不塞回去）。
  */
 export type DispatchImpl = (input: DispatchPayload) => Promise<"sent" | "failed">;
 
 let dispatchImpl: DispatchImpl | undefined;
 /** 失败通知的实现（由 agent-host 注入；缺失时只记日志）。 */
 let notifyImpl: ((input: DispatchPayload) => void) | undefined;
+
+/**
+ * 剩余上下文预算（0019）：返回**还能塞进上下文的量**（单位与比较值同用"字符数"，
+ * 粗但对保守方向足够——字符数只会高估占用，不会超喂）；拿不到 → undefined = 不截断。
+ * 由 agent-host 注入（要读会话的 `getContextUsage()`，queue-dispatch 不 import agent-host）。
+ */
+type QueueBudgetFn = (input: { agentId: string; sessionId: string }) => Promise<number | undefined>;
+let budgetImpl: QueueBudgetFn | undefined;
+
+export function setQueueBudget(fn: QueueBudgetFn | undefined): void {
+  budgetImpl = fn;
+}
 
 export function setQueueDispatcher(fn: DispatchImpl | undefined, notify?: (input: DispatchPayload) => void): void {
   dispatchImpl = fn;
@@ -58,7 +100,7 @@ export function setQueueDispatcher(fn: DispatchImpl | undefined, notify?: (input
 /**
  * 共享的单条下发：dispatch + 失败放回 + 通知（永不抛）。
  *
- * 两个调用方（回合收尾的队首下发 / 手动单条下发）共享同一段
+ * 三个调用方（回合收尾的队首下发〔批退化/单条〕/ 手动单条下发）共享同一段
  * "dispatchImpl → 失败放回 → notify → appendNotice"流程，只差失败后的落点：
  * 队首路径放回队首（它本来就是下一条）；单条路径放回**原位置**
  * （用户点的是第 2 条，失败后它还在第 2 条）。
@@ -77,7 +119,7 @@ async function dispatchWithFallback(input: {
   const { agentId, sessionId, head, restore, reason } = input;
   const payload = () => ({ agentId, sessionId, text: head.text, from: head.from, ...(head.images !== undefined ? { images: head.images } : {}) });
   if (dispatchImpl === undefined) {
-    void log.warn("queue", "dispatchNextAfterTurn", "没有注入下发实现（离线/测试环境）", { agentId, sessionId });
+    void log.warn("queue", "dispatchPendingAfterTurn", "没有注入下发实现（离线/测试环境）", { agentId, sessionId });
     return 0;
   }
   try {
@@ -88,7 +130,7 @@ async function dispatchWithFallback(input: {
        * 不做这一步，这一条就凭空消失了 —— 用户只看到"点了继续发送，什么也没发生"。
        */
       await restore().catch(() => undefined);
-      void log.error("queue", "dispatchNextAfterTurn", "队列消息下发失败，已放回队列", {
+      void log.error("queue", "dispatchPendingAfterTurn", "队列消息下发失败，已放回队列", {
         agentId, sessionId, details: { itemId: head.id, from: head.from, reason },
       });
       notifyImpl?.(payload());
@@ -101,14 +143,14 @@ async function dispatchWithFallback(input: {
       });
       return 0;
     }
-    void log.info("queue", "dispatchNextAfterTurn", "队列消息已下发", {
+    void log.info("queue", "dispatchPendingAfterTurn", "队列消息已下发", {
       agentId, sessionId, details: { itemId: head.id, from: head.from, reason },
     });
     return 1;
   } catch (error) {
     // 抛错同样放回（同一个理由：没发出去就该还原它的位置）
     await restore().catch(() => undefined);
-    void log.error("queue", "dispatchNextAfterTurn", "下发抛错（已放回队列，不影响收尾）", {
+    void log.error("queue", "dispatchPendingAfterTurn", "下发抛错（已放回队列，不影响收尾）", {
       agentId, sessionId, details: { itemId: head.id, reason, message: error instanceof Error ? error.message : String(error) },
     });
     await appendNotice(agentId, {
@@ -118,6 +160,120 @@ async function dispatchWithFallback(input: {
     notifyImpl?.(payload());
     return 0;
   }
+}
+
+/**
+ * 批下发（0019）：整批拼成一条合成消息下发；失败**整批放回**队首（保持原顺序）+ 一条通知。
+ * 结构与 `dispatchWithFallback` 同族（dispatch → 失败放回 → notify → appendNotice），
+ * 不复用它是单条版本：payload 多了 receiptTargets/batchSize，失败落点是整批 `restoreBatch`。
+ *
+ * @returns 真的发出去的条数（批大小；0 = 没发出去）
+ */
+async function dispatchBatchWithFallback(input: {
+  agentId: string;
+  sessionId: string;
+  items: QueueItem[];
+  reason: string;
+}): Promise<number> {
+  const { agentId, sessionId, items, reason } = input;
+  if (dispatchImpl === undefined) {
+    void log.warn("queue", "dispatchPendingAfterTurn", "没有注入下发实现（离线/测试环境）", { agentId, sessionId });
+    return 0;
+  }
+  const composed = composeBatchText(items);
+  const images = items.flatMap((item) => item.images ?? []);
+  const receiptTargets = batchReceiptTargetsOf(items);
+  const payload: DispatchPayload = {
+    agentId, sessionId,
+    text: composed.text,
+    from: { kind: "batch", origins: items.map((item) => item.from) },
+    ...(images.length > 0 ? { images } : {}),
+    ...(receiptTargets.length > 0 ? { receiptTargets } : {}),
+    batchSize: items.length,
+  };
+  try {
+    const outcome = await dispatchImpl(payload);
+    if (outcome === "failed") {
+      /*
+       * 下发失败 → **整批放回队首**（保持原顺序）。批里的每一条都没发出去，
+       * 任何一条不还原都是消息丢失（与单条路径同一条纪律，只是粒度是批）。
+       */
+      await restoreBatch(agentId, sessionId, items).catch(() => undefined);
+      void log.error("queue", "dispatchPendingAfterTurn", "队列批下发失败，已整批放回", {
+        agentId, sessionId, details: { reason, items: items.length, chars: composed.chars },
+      });
+      notifyImpl?.(payload);
+      await appendNotice(agentId, {
+        kind: "queue_failed", sessionId,
+        text: `排队的 ${items.length} 条消息没发出去（已整批放回队列）：${items[0]?.text.slice(0, 60) ?? ""}`,
+      });
+      return 0;
+    }
+    void log.info("queue", "dispatchPendingAfterTurn", "队列批已合并下发（一次吃完）", {
+      agentId, sessionId, details: { reason, items: items.length, chars: composed.chars, authors: receiptTargets.length > 0 ? `含 ${receiptTargets.length} 条 Agent 来源于回执扇出` : "全部用户来源" },
+    });
+    return items.length;
+  } catch (error) {
+    await restoreBatch(agentId, sessionId, items).catch(() => undefined);
+    void log.error("queue", "dispatchPendingAfterTurn", "批下发抛错（已整批放回队列，不影响收尾）", {
+      agentId, sessionId, details: { reason, items: items.length, message: error instanceof Error ? error.message : String(error) },
+    });
+    await appendNotice(agentId, {
+      kind: "queue_failed", sessionId,
+      text: `排队的 ${items.length} 条消息没发出去（已整批放回队列）：${items[0]?.text.slice(0, 60) ?? ""}`,
+    });
+    notifyImpl?.(payload);
+    return 0;
+  }
+}
+
+/**
+ * 批内需要**服务端代发回执**的来源（0019）：
+ * `from.kind==="agent"` 且带 `initiatorSessionId`（回执地址随消息走）的项。
+ * delegate 派活项不在这里——它们根本不进批（见模块头注边界 1）。
+ */
+function batchReceiptTargetsOf(items: QueueItem[]): QueueOrigin[] {
+  return items
+    .filter((item) => item.from.kind === "agent" && typeof item.from.initiatorSessionId === "string" && item.from.initiatorSessionId !== "")
+    .map((item) => item.from);
+}
+
+/** 预算估算（0019）：一条的占用 ≈ 正文 + 图片 base64 + 拼装头行（约 40 字符）。粗估，只求保守。 */
+function itemCostOf(item: QueueItem): number {
+  const images = (item.images ?? []).reduce((sum, image) => sum + image.data.length, 0);
+  return item.text.length + images + 40;
+}
+
+/**
+ * 把一批排队项拼成一条合成消息（0019）。
+ *
+ * 格式（38-inbox-once.md §5）：`#N · 作者 · 时间` + 正文。**作者必须写清楚**——
+ * 否则模型会把三个人的话当成一个人说的。N===1 时不走这里（单条走旧路径零改动）。
+ * 有 Agent 来源时附一句"回执由系统代发"，防止模型对合并轮自调 back
+ * （单 origin 装不下多个发起方，自调会双投/误投）。
+ */
+function composeBatchText(items: QueueItem[]): { text: string; chars: number } {
+  const entries = items.map((item, index) => {
+    const author = originLabel(item.from);
+    // createdAt 由 enqueue 写入（ISO）；老数据可能缺 → 缺就不写时间（不编）
+    const at = item.createdAt !== "" ? ` · ${formatQueueTime(item.createdAt)}` : "";
+    return `#${index + 1} · ${author}${at}\n${item.text}`;
+  });
+  const agentCount = batchReceiptTargetsOf(items).length;
+  const header = `【队列合并】以下是本会话忙时排队的 ${items.length} 条消息，按排队顺序一次投递：`
+    + (agentCount > 0
+      ? `\n（其中来自其他 Agent 的条目，系统会在本轮完成后代发回执；你不需要也不应再对它们调 lifeos_send({session:{kind:"back"}})。）`
+      : "");
+  const text = `${header}\n\n${entries.join("\n\n")}`;
+  return { text, chars: text.length };
+}
+
+/** 队列项时间 → 本地 `MM-DD HH:mm`（拼装文案用；解析不出就原样给 ISO，不编）。 */
+function formatQueueTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 /**
@@ -144,17 +300,25 @@ export async function dispatchQueuedItem(input: {
 }
 
 /**
- * 回合结束后的下发决策。
+ * 回合结束后的下发决策（0019「一次吃完」）。
  *
  * **永不抛**：下发失败不能影响这一轮的收尾（事件、未读、running 清理都在它后面）。
  *
- * @returns 真的发出去了几条（0 或 1）
+ * 决策顺序：
+ * 1. `ending !== "done"` → 整批保留不发（打断是用户主动决定；异常上继续跑只会放大错误）；
+ * 2. 读队列；空 → 0；
+ * 3. 预算定条数 k（拿不到预算 → k = 全部）；
+ * 4. k===1 → **旧的单条路径逐字保留**（含 origin=条目 from、模型自己 back——单条场景零改动）；
+ * 5. k≥2 且批内含 delegate 派活项 → 整批拆开，只发队首一条（旧路径），log 原因；
+ * 6. 否则整批拼一条合成消息下发（batch origin + 服务端回执扇出清单）。
+ *
+ * @returns 真的发出去的条数（单条 0/1；批 0..k）
  */
-export async function dispatchNextAfterTurn(input: {
+export async function dispatchPendingAfterTurn(input: {
   agentId: string;
   sessionId: string;
   ending: TurnEnding;
-}): Promise<0 | 1> {
+}): Promise<number> {
   const { agentId, sessionId, ending } = input;
   if (ending !== "done") {
     /*
@@ -165,20 +329,74 @@ export async function dispatchNextAfterTurn(input: {
      */
     const queue = await readQueue(agentId, sessionId).catch(() => undefined);
     if (queue !== undefined && queue.items.length > 0) {
-      void log.info("queue", "dispatchNextAfterTurn", `回合${ending === "aborted" ? "被打断" : "异常结束"}，队列保留不自动发`, {
+      void log.info("queue", "dispatchPendingAfterTurn", `回合${ending === "aborted" ? "被打断" : "异常结束"}，队列保留不自动发`, {
         agentId, sessionId, details: { remaining: queue.items.length, ending },
       });
     }
     return 0;
   }
 
-  const head = await shiftQueued(agentId, sessionId).catch(() => undefined);
-  if (head === undefined) return 0;
-  // 共享下发流程（dispatch + 失败放回队首 + 通知）：单条手动下发与这里同一段，只差失败落点
-  return await dispatchWithFallback({
-    agentId, sessionId,
-    head: { id: head.id, text: head.text, from: head.from, ...(head.images !== undefined ? { images: head.images } : {}) },
-    restore: () => restoreHead(agentId, sessionId, head),
-    reason: "turn-end",
+  const queue = await readQueue(agentId, sessionId).catch(() => undefined);
+  const pending = queue?.items ?? [];
+  if (pending.length === 0) return 0;
+
+  // 预算 → 条数 k（0019）：拿不到预算不截断；首条超预算也要发（否则队列永远卡死在第一条）。
+  let count = pending.length;
+  let budget: number | undefined;
+  if (budgetImpl !== undefined) {
+    budget = await budgetImpl({ agentId, sessionId }).catch(() => undefined);
+    if (budget !== undefined) {
+      let used = 0;
+      let k = 0;
+      for (const item of pending) {
+        const cost = itemCostOf(item);
+        if (used + cost > budget && k > 0) break;   // k===0 时恒取首条：进度保证，卡死比超预算更糟
+        used += cost;
+        k += 1;
+      }
+      count = k;
+    }
+  }
+
+  // 批内含 delegate 派活项 → 整批拆开、按旧路径逐条（architect 2026-12-12 拍板，见模块头注边界 1）
+  const batch = pending.slice(0, count);
+  const hasDelegateDelivery = batch.some((item) =>
+    item.from.kind === "agent"
+    && item.from.via === "lifeos_delegate"
+    && typeof item.from.callId === "string"
+    && item.from.callId !== "",
+  );
+  if (hasDelegateDelivery) {
+    void log.info("queue", "dispatchPendingAfterTurn", "批内含 delegate 派活项：拆开逐条下发（核销要求逐条，不合并）", {
+      agentId, sessionId, details: { pending: pending.length, reason: "delegate-child-needs-per-item-settlement" },
+    });
+    const head = await shiftQueued(agentId, sessionId).catch(() => undefined);
+    if (head === undefined) return 0;
+    return await dispatchWithFallback({
+      agentId, sessionId,
+      head: { id: head.id, text: head.text, from: head.from, ...(head.images !== undefined ? { images: head.images } : {}) },
+      restore: () => restoreHead(agentId, sessionId, head),
+      reason: "turn-end:delegate-split",
+    });
+  }
+
+  if (count === 1) {
+    // 单条：旧路径逐字保留（origin = 条目 from，模型照旧自己 back；回执语义与 0019 之前一致）
+    const head = await shiftQueued(agentId, sessionId).catch(() => undefined);
+    if (head === undefined) return 0;
+    return await dispatchWithFallback({
+      agentId, sessionId,
+      head: { id: head.id, text: head.text, from: head.from, ...(head.images !== undefined ? { images: head.images } : {}) },
+      restore: () => restoreHead(agentId, sessionId, head),
+      reason: "turn-end",
+    });
+  }
+
+  // 批（k ≥ 2）：原子取走前 k 条 → 拼合成消息 → 批下发（失败整批放回）
+  const taken = await takeQueuedBatch(agentId, sessionId, count).catch(() => undefined);
+  if (taken === undefined || taken.length === 0) return 0;
+  void log.info("queue", "dispatchPendingAfterTurn", "回合结束：一次吃完队列", {
+    agentId, sessionId, details: { items: taken.length, chars: taken.reduce((sum, item) => sum + itemCostOf(item), 0), budget },
   });
+  return await dispatchBatchWithFallback({ agentId, sessionId, items: taken, reason: "turn-end:batch" });
 }

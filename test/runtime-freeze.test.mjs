@@ -347,8 +347,8 @@ test("T0-8 冻结期间回合结束触发队列下发 → 那一条被放回队�
     await enqueue(agentId, sessionId, { text: "排队等冻结过去", from: { kind: "user" } });
 
     setFrozen(true);
-    const { dispatchNextAfterTurn } = await import("../src/queue-dispatch.ts");
-    const sent = await dispatchNextAfterTurn({ agentId, sessionId, ending: "done" });
+    const { dispatchPendingAfterTurn } = await import("../src/queue-dispatch.ts");
+    const sent = await dispatchPendingAfterTurn({ agentId, sessionId, ending: "done" });
     assert.equal(sent, 0, "冻结时下发失败");
 
     const items = (await readQueue(agentId, sessionId)).items;
