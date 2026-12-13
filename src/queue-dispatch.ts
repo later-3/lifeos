@@ -17,12 +17,14 @@
 // 「一次吃完」（38-inbox-once.md §5，用户 2026-12-12 提出）：done 时把全部未读按队列顺序
 // 拼成**一条带作者 + 时间 + 编号的合成消息**，一轮跑完。三条边界：
 //
-// 1. **批内含 delegate 派活项 → 整批拆开、按旧路径逐条下发**（architect 2026-12-12 拍板）：
-//    delegate 的汇合要求执行方模型自己调 `lifeos_send back` 逐条核销（`agent-tools.ts`
-//    的 `settleDelegateReceiptIfMatched`）；合并轮的服务端扇出回执不做核销，合并会让发起方永远等。
-//    判据：`from.kind==="agent" && via==="lifeos_delegate" && callId` 非空（派发时写死的标记，
-//    `agent-tools.ts:1477-1482`）。汇合通知（via 同、无 callId）不需要核销，可以进批。
-//    反转条件：实现了"批内 delegate 核销"再放开（todo）。
+// 1. **批内含 delegate 派活项 → 不再拆批，照常一次吃完**（B9 · #107，2026-12-13 用户拍板：
+//    队列真正统一，删掉拆批例外——原例外是 architect 2026-12-12 拍板的临时边界，
+//    反转条件“实现了批内 delegate 核销再放开”已兑现）：delegate 派活项（`from.kind==="agent"
+//    && via==="lifeos_delegate" && callId` 非空，派发时写死的标记）随批下发后，
+//    由**服务端**在回合正常完成后逐条核销（`agent-tools.ts` 的 `settleBatchDelegateChildren`，
+//    与 back 工具同一处实现 `settleDelegateChild`）；全部终态时恰一次汇合。
+//    回合异常/打断 → 整批放回队列（现状），delegate 项保持 open 等下一轮。
+//    汇合通知（via 同、无 callId）不需要核销，照走普通回执扇出。
 // 2. **回执扇出**：批内 `from.kind==="agent"` 的项，其 `initiatorSessionId/callId` 是发起方的
 //    回执地址；合成轮的 origin 只有一份（batch），模型侧无法逐条回——所以回合正常结束后
 //    由**服务端**逐条代发回执（经 `agent-host.ts` 注入的投递器，实现复用 agent-tools 的
@@ -66,6 +68,11 @@ export type DispatchPayload = {
   from: QueueOrigin;
   images?: Array<{ data: string; mimeType: ImageMimeType }>;
   receiptTargets?: QueueOrigin[];
+  /**
+   * 批内 delegate 派活项（B9 · #107）：回合正常完成后由服务端逐条核销 + 恰一次汇合。
+   * 与 receiptTargets 互斥（派活项不进 receiptTargets）；单条路径不带，模型照旧自己 back。
+   */
+  delegateTargets?: QueueOrigin[];
   batchSize?: number;
 };
 
@@ -183,12 +190,14 @@ async function dispatchBatchWithFallback(input: {
   const composed = composeBatchText(items);
   const images = items.flatMap((item) => item.images ?? []);
   const receiptTargets = batchReceiptTargetsOf(items);
+  const delegateTargets = batchDelegateTargetsOf(items);
   const payload: DispatchPayload = {
     agentId, sessionId,
     text: composed.text,
     from: { kind: "batch", origins: items.map((item) => item.from) },
     ...(images.length > 0 ? { images } : {}),
     ...(receiptTargets.length > 0 ? { receiptTargets } : {}),
+    ...(delegateTargets.length > 0 ? { delegateTargets } : {}),
     batchSize: items.length,
   };
   try {
@@ -228,14 +237,33 @@ async function dispatchBatchWithFallback(input: {
 }
 
 /**
+ * 批内 delegate 派活项判据（B9 · #107）：`from.kind==="agent"` 且 `via==="lifeos_delegate"`
+ * 且带非空 `callId`（派发时写死的标记）。汇合通知（via 同、无 callId）不算——它不需要核销。
+ */
+function isDelegateDeliveryOrigin(from: QueueOrigin): boolean {
+  return from.kind === "agent"
+    && from.via === "lifeos_delegate"
+    && typeof from.callId === "string"
+    && from.callId !== "";
+}
+
+/**
  * 批内需要**服务端代发回执**的来源（0019）：
  * `from.kind==="agent"` 且带 `initiatorSessionId`（回执地址随消息走）的项。
- * delegate 派活项不在这里——它们根本不进批（见模块头注边界 1）。
+ * delegate 派活项不在这里（B9 · #107）：它们走核销 + 汇合（`batchDelegateTargetsOf`），
+ * 普通回执与核销是两条互斥的回执通道——放行会出现“普通回执 + 汇合”双投。
  */
 function batchReceiptTargetsOf(items: QueueItem[]): QueueOrigin[] {
   return items
-    .filter((item) => item.from.kind === "agent" && typeof item.from.initiatorSessionId === "string" && item.from.initiatorSessionId !== "")
+    .filter((item) => item.from.kind === "agent"
+      && typeof item.from.initiatorSessionId === "string" && item.from.initiatorSessionId !== ""
+      && !isDelegateDeliveryOrigin(item.from))
     .map((item) => item.from);
+}
+
+/** 批内 delegate 派活项（B9 · #107）：回合正常完成后由服务端逐条核销。 */
+function batchDelegateTargetsOf(items: QueueItem[]): QueueOrigin[] {
+  return items.filter((item) => isDelegateDeliveryOrigin(item.from)).map((item) => item.from);
 }
 
 /** 预算估算（0019）：一条的占用 ≈ 正文 + 图片 base64 + 拼装头行（约 40 字符）。粗估，只求保守。 */
@@ -259,7 +287,9 @@ function composeBatchText(items: QueueItem[]): { text: string; chars: number } {
     const at = item.createdAt !== "" ? ` · ${formatQueueTime(item.createdAt)}` : "";
     return `#${index + 1} · ${author}${at}\n${item.text}`;
   });
-  const agentCount = batchReceiptTargetsOf(items).length;
+  // B9：含 delegate 派活项在内的**全部 agent 来源**都要这句提醒——派活项的回执同样是服务端代发（核销 + 汇合），
+  // 模型对合并轮自调 back 的 origin 是 batch，既核销不了也可能误投。
+  const agentCount = items.filter((item) => item.from.kind === "agent").length;
   const header = `【队列合并】以下是本会话忙时排队的 ${items.length} 条消息，按排队顺序一次投递：`
     + (agentCount > 0
       ? `\n（其中来自其他 Agent 的条目，系统会在本轮完成后代发回执；你不需要也不应再对它们调 lifeos_send({session:{kind:"back"}})。）`
@@ -309,8 +339,9 @@ export async function dispatchQueuedItem(input: {
  * 2. 读队列；空 → 0；
  * 3. 预算定条数 k（拿不到预算 → k = 全部）；
  * 4. k===1 → **旧的单条路径逐字保留**（含 origin=条目 from、模型自己 back——单条场景零改动）；
- * 5. k≥2 且批内含 delegate 派活项 → 整批拆开，只发队首一条（旧路径），log 原因；
- * 6. 否则整批拼一条合成消息下发（batch origin + 服务端回执扇出清单）。
+ * 5. 否则整批拼一条合成消息下发（batch origin + 服务端回执扇出清单 + delegate 派活项核销清单）。
+ *    旧的第 5 步「批内含 delegate 派活项 → 拆开逐条」已删（B9 · #107：队列真正统一，
+ *    delegate 项随批下发，服务端核销——见模块头注边界 1）。
  *
  * @returns 真的发出去的条数（单条 0/1；批 0..k）
  */
@@ -358,30 +389,10 @@ export async function dispatchPendingAfterTurn(input: {
     }
   }
 
-  // 批内含 delegate 派活项 → 整批拆开、按旧路径逐条（architect 2026-12-12 拍板，见模块头注边界 1）
-  const batch = pending.slice(0, count);
-  const hasDelegateDelivery = batch.some((item) =>
-    item.from.kind === "agent"
-    && item.from.via === "lifeos_delegate"
-    && typeof item.from.callId === "string"
-    && item.from.callId !== "",
-  );
-  if (hasDelegateDelivery) {
-    void log.info("queue", "dispatchPendingAfterTurn", "批内含 delegate 派活项：拆开逐条下发（核销要求逐条，不合并）", {
-      agentId, sessionId, details: { pending: pending.length, reason: "delegate-child-needs-per-item-settlement" },
-    });
-    const head = await shiftQueued(agentId, sessionId).catch(() => undefined);
-    if (head === undefined) return 0;
-    return await dispatchWithFallback({
-      agentId, sessionId,
-      head: { id: head.id, text: head.text, from: head.from, ...(head.images !== undefined ? { images: head.images } : {}) },
-      restore: () => restoreHead(agentId, sessionId, head),
-      reason: "turn-end:delegate-split",
-    });
-  }
-
   if (count === 1) {
-    // 单条：旧路径逐字保留（origin = 条目 from，模型照旧自己 back；回执语义与 0019 之前一致）
+    // 单条：旧路径逐字保留（origin = 条目 from，模型照旧自己 back；回执语义与 0019 之前一致）。
+    // 注意这不是拆批例外：单条没有合成轮，本轮 origin 就是那一条的 from，
+    // delegate 派活项的核销照旧走 back 工具路径（settleDelegateReceiptIfMatched）。
     const head = await shiftQueued(agentId, sessionId).catch(() => undefined);
     if (head === undefined) return 0;
     return await dispatchWithFallback({
@@ -392,7 +403,8 @@ export async function dispatchPendingAfterTurn(input: {
     });
   }
 
-  // 批（k ≥ 2）：原子取走前 k 条 → 拼合成消息 → 批下发（失败整批放回）
+  // 批（k ≥ 2）：原子取走前 k 条 → 拼合成消息 → 批下发（失败整批放回）。
+  // B9：delegate 派活项不再拆批，随批走（核销在 runTurn done 分支，见模块头注边界 1）。
   const taken = await takeQueuedBatch(agentId, sessionId, count).catch(() => undefined);
   if (taken === undefined || taken.length === 0) return 0;
   void log.info("queue", "dispatchPendingAfterTurn", "回合结束：一次吃完队列", {
