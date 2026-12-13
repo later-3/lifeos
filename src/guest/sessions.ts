@@ -69,6 +69,27 @@ export function readGuestSessionLink(sessionId: string): GuestSessionLink | unde
   return row === undefined ? undefined : toLink(row);
 }
 
+/**
+ * 所有访客拥有的会话 id（D10：普通列表排除用）。
+ *
+ * 为什么存在：访客会话是**真实 Pi 会话**，全量扫描天然扫得到；而归属只登记在 `guest_sessions`
+ * 索引里（读侧以它为准）——不排除的话，同一条对话会在普通列表和「访客」组各出现一次。
+ *
+ * 为什么集合由调用侧注入而不是本模块直接滤：行组装在 `session-rows.ts`，它被本模块 import
+ * （依赖方向 guest → session-rows），反向 import 会成环。所以这里只查表，调用方
+ * （`server.ts` 的 `rowsOf`、`workbench.ts` 的 `dayIndex`）把集合递给
+ * `ordinarySessionsOf()` / `SessionRowsOptions.guestOwnedSessionIds`。
+ */
+export function guestOwnedSessionIds(): Set<string> {
+  const rows = openGuestDb().prepare("SELECT session_id FROM guest_sessions").all();
+  const out = new Set<string>();
+  for (const row of rows as Array<Record<string, unknown>>) {
+    const id = text(row, "session_id");
+    if (id !== undefined) out.add(id);
+  }
+  return out;
+}
+
 export type GuestSessionFilter = { userId?: string; inviteId?: string; agentId?: string };
 
 /** 索引行（主人侧过滤也走这里；`limit` 不设 —— 访客会话是"一个人的几十条"级别，先不造分页）。 */
