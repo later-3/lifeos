@@ -94,7 +94,7 @@ import { failureLabel, fixHint, type FailureKind } from "./api/failure-text";
 import { activeFailureIndexOf } from "./api/failure-historical";
 import type { TurnStep } from "./api/working";
 import { applyStreamEvent, blocksOfStream, createStreamState, finalTextOfStream, seedStreamState, textOfBlocks, type Phase, type StreamEvent } from "./api/stream-blocks";
-import { applyUserMessageEvent, type SelfSent } from "./api/user-message";
+import { applyUserMessageEvent, authorOfMessage, type MessageAuthor, type MessageSpeaker, type SelfSent } from "./api/user-message";
 import { turnNumbersOf } from "./api/turn-numbering";
 import { originsOf, type ThinkingOrigin } from "./api/thinking-origin";
 import { fetchJsonWithTimeout, failureLogOf, failureTextOf, withTimeout, type LoadFailure, type LoadResult } from "./api/fetch-timeout";
@@ -343,18 +343,15 @@ type TaskItem = {
   featureId?: string;
 };
 /**
- * 这一条 user 消息是谁说的（Task 0014 · D8′）。
- *
- * 后端 `messagesOf()` 从会话里的 `lifeos_turn_origin` 配对得出；没有记录的老会话回落 `{kind:"user"}`。
- * 为什么需要它：Pi 只有 role 级身份（`pi/packages/ai/src/types.ts:564-568` 的 `UserMessage` 无 author），
- * 所以 Agent↔Agent 会话里那条 user 消息会被界面当成"我说的话"——LobeHub 的注释把同一个错误写得很清楚：
- * 「instead of hard-coding the viewer's own avatar」（`packages/types/src/message/ui/chat.ts:320-331`）。
+ * `MessageSpeaker`（Task 0014 · D8′）与 `MessageAuthor`（Task 0012 · D12b）的解析只有一处，
+ * 在 `api/user-message.ts`——这里不重复声明，也不在渲染里另写一份"谁是谁"的映射。
  */
-type MessageSpeaker = { kind: "user" } | { kind: "agent"; agentId: string; name?: string; via?: string };
 type Message = {
   role: "user" | "assistant"; text: string; blocks: Block[]; streaming?: boolean; at?: number; error?: string; failure?: FailureKind;
-  /** 仅 `role === "user"` 时有值：这一轮是谁发起的（见上面 `MessageSpeaker`）。 */
+  /** 仅 `role === "user"` 时有值：这一轮是谁发起的（老字段；新契约用下面的 `author`）。 */
   speaker?: MessageSpeaker;
+  /** 后端 D12a：每条 user 消息自己的作者（`user` / `guest` / `agent`）。 */
+  author?: MessageAuthor;
   /** ★ 消息身份（Task 0003 · P1）：后端 messagesOf 透出的 session entry id。
    *  历史消息必有；客户端刚推送的流式消息还没有（下一轮 loadMessages 才补上）。 */
   id?: string;
@@ -6847,24 +6844,22 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                       // failure-only 的宿主是尾条，就地 add 依赖渲染顺序，收不掉前面的）。
                     }
                   }
-                  // 头像与名字（Task 0014 · D8′）：user 消息看后端给的 `speaker`——
-                  // 用户本人 → 你的档案头像；"某个 Agent 发起的" → 那个 Agent 的头像与名字。
-                  // 助手侧一律是当前 Agent。左右对齐不变（D10：保持现状，只换头像名字）。
+                  // 头像与名字（Task 0012 · D12b）：每条消息按**它自己的作者**渲染——
+                  // 主人看访客会话时，访客的话显示访客的名字与首字母头像，不再显示成主人自己。
+                  // 普通会话（只有主人自己说话）仍显示「我」：没有 `author` 的老数据回落当前查看者。
+                  // 左右对齐不变（D10：保持现状，只换头像名字）。
                   // 头像尺寸随字号缩放（用户 2026-11-02：字号变大而头像不变会畸形）
                   const avatarSize = avatarSizeOf(22, prefs.font.scale);
-                  // 先取出 agent 分支的 speaker（TS 窄化：`speaker?.kind === "agent"` 在闭包里会丢，所以提前落到局部常量）
-                  const agentSpeaker = isUser && message.speaker?.kind === "agent" ? message.speaker : undefined;
-                  const speakerAgent = agentSpeaker === undefined ? undefined : (() => {
-                    const known = agents.find((item) => item.id === agentSpeaker.agentId);
-                    // 发起方可能已被归档/删除：有 id 就够画头像（AgentAvatar 由 id 推导色阶 + 首字母）
-                    return { id: agentSpeaker.agentId, name: known?.name ?? agentSpeaker.name ?? agentSpeaker.agentId, avatar: known?.avatar };
-                  })();
-                  const avatarNode = speakerAgent !== undefined
-                    ? <AgentAvatar id={speakerAgent.id} name={speakerAgent.name} {...(speakerAgent.avatar !== undefined ? { avatar: speakerAgent.avatar } : {})} size={avatarSize} />
-                    : isUser
-                      ? (profile === undefined ? undefined : <UserAvatar profile={profile} size={avatarSize} />)
-                      : (agent === undefined ? undefined : <AgentAvatar id={agent.id} name={agent.name} avatar={agent.avatar} size={avatarSize} />);
-                  const authorName = speakerAgent !== undefined ? speakerAgent.name : (isUser ? profile?.name : agent?.name);
+                  // 身份只从 `api/user-message.ts` 的 `authorOfMessage` 来（author → 老 speaker → 当前查看者），
+                  // 这里只把身份映射成两个既有头像组件，不另写一份「谁是谁」的映射。
+                  const identity = authorOfMessage(message.author, isUser ? message.speaker : undefined, isUser ? profile : agent, isUser);
+                  const avatarNode = identity === undefined
+                    ? undefined
+                    : identity.kind === "agent"
+                      ? <AgentAvatar id={identity.id} name={identity.name} avatar={agents.find((item) => item.id === identity.id)?.avatar} size={avatarSize} />
+                      // user（主人）仍用档案头像（含真实图片）；访客没有档案，走「无头像 → 首字母」
+                      : <UserAvatar profile={identity.kind === "user" && profile !== undefined ? profile : { id: identity.id, name: identity.name, avatar: null }} size={avatarSize} />;
+                  const authorName = identity?.name;
 
                   // 折叠时 blocks 用合并后的全轮块；不折叠时就是本条消息的块
                   const renderBlocks = mergedBlocks ?? message.blocks;
