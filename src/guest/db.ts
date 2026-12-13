@@ -222,6 +222,13 @@ export function applyColumnMigrations(db: DatabaseSync): void {
   ensureColumn(db, "guest_invites", "role", "TEXT DEFAULT 'viewer'");
   ensureColumn(db, "guest_sessions", "owner_principal", "TEXT");
   ensureColumn(db, "guest_audit", "detail", "TEXT");
+  // 房间链接（R2-2 · 0033）：`guest_invites.room_id` 非空 = 房间码（互斥：此时 allowed_json 恒 "[]"）；
+  // `rooms.join_code_id` 是该房当前有效链接的单一指针（一房同时只有一条有效链接，share 接口维护）。
+  ensureColumn(db, "guest_invites", "room_id", "TEXT");
+  ensureColumn(db, "rooms", "join_code_id", "TEXT");
+  // 索引在 ensureColumn **之后**建：SCHEMA 的 CREATE INDEX IF NOT EXISTS 对存量库会因列缺失而失败
+  // （CREATE TABLE IF NOT EXISTS 对已存在的表什么都不做，列只能靠上面的 ALTER 补）。
+  db.exec("CREATE INDEX IF NOT EXISTS idx_guest_invites_room ON guest_invites(room_id)");
 }
 
 /**

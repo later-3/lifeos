@@ -365,6 +365,46 @@ export async function listRoomItems(viewerUserId: string): Promise<RoomListItem[
 }
 
 /**
+ * 成员写入的**唯一入口**（0033 硬约束，0034 复用）：已存在时幂等跳过（`ON CONFLICT DO NOTHING`，
+ * 不报错、不重复行）。createRoom（owner+agents）与注册入房（member）都走它——
+ * 同一件事不允许第二处 INSERT（规范：同一样东西只有一个源头；第二处是下一个缺陷的来源）。
+ *
+ * 调用方持有事务时（如 registerGuestUser）安全：openGuestDb 按路径缓存，返回同一连接，
+ * 写入落在调用方的 `BEGIN IMMEDIATE` 里。
+ */
+export function upsertMember(input: {
+  roomId: string;
+  principalType: "user" | "agent";
+  principalId: string;
+  role: "owner" | "member";
+  joinedAt?: string;
+}): void {
+  openGuestDb()
+    .prepare(
+      `INSERT INTO room_members(room_id, principal_type, principal_id, role, joined_at)
+       VALUES(?, ?, ?, ?, ?)
+       ON CONFLICT(room_id, principal_type, principal_id) DO NOTHING`,
+    )
+    .run(input.roomId, input.principalType, input.principalId, input.role, input.joinedAt ?? nowIso());
+}
+
+/** 房间链接指针读（0033）：share 接口与借道登录判据共用；无指针给 undefined。 */
+export function readRoomJoinCode(roomId: string): string | undefined {
+  const row = openGuestDb().prepare("SELECT join_code_id FROM rooms WHERE id = ?").get(roomId) as
+    | Record<string, unknown>
+    | undefined;
+  return row === undefined ? undefined : text(row, "join_code_id");
+}
+
+/**
+ * 房间链接指针写（0033）：`rooms.join_code_id` 是"当前有效链接"的单一指针，
+ * 只由 share 接口（rooms/share.ts）维护：POST 复用/轮换时指向新码，DELETE 清 NULL。
+ */
+export function setRoomJoinCode(roomId: string, inviteId: string | null): void {
+  openGuestDb().prepare("UPDATE rooms SET join_code_id = ? WHERE id = ?").run(inviteId, roomId);
+}
+
+/**
  * 成员存在性（R2-1）：`room_members` 表唯一读写处在 store，authorize/room.ts 的 canSeeRoom 消费它。
  * 单向依赖：store 不 import authorize（架构师 2026-12-14 拍板）。
  */
@@ -475,11 +515,11 @@ export async function createRoom(input: {
     db.prepare("INSERT INTO rooms(id, title, owner_user_id, speak_mode, created_at) VALUES(?, ?, ?, 'open', ?)").run(
       id, title, input.ownerUserId, at,
     );
-    const insert = db.prepare(
-      "INSERT INTO room_members(room_id, principal_type, principal_id, role, joined_at) VALUES(?, ?, ?, ?, ?)",
-    );
-    insert.run(id, "user", input.ownerUserId, "owner", at);
-    for (const agentId of input.agentIds) insert.run(id, "agent", agentId, "member", at);
+    // 成员写入走唯一入口（0033）：upsertMember 用 DO NOTHING，新建房不可能撞主键，语义不变。
+    upsertMember({ roomId: id, principalType: "user", principalId: input.ownerUserId, role: "owner", joinedAt: at });
+    for (const agentId of input.agentIds) {
+      upsertMember({ roomId: id, principalType: "agent", principalId: agentId, role: "member", joinedAt: at });
+    }
   });
   const room = readRoom(id);
   if (room === undefined) throw new Error(`房间刚建就读不到：${id}`);

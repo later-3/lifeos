@@ -21,6 +21,7 @@ import {
   setUserCursor,
   type RoomRecord,
 } from "./store.ts";
+import { readActiveRoomShare, revokeRoomShare, upsertRoomShare } from "./share.ts";
 
 /**
  * 当前请求的查看者（R2-1）：登录用户/访客取 `principalKey` 的 userId，本机主人（anonymous-local）
@@ -156,5 +157,53 @@ export function registerRoomRoutes(app: Hono): void {
     }
     const readSeq = setUserCursor(room.id, viewer.userId, seq);
     return c.json({ cursor: { consumerType: "user" as const, consumerId: viewer.userId, readSeq } });
+  });
+
+  // —— 分享链接（0033 · owner-only）——
+  // 三条都**不进** PRINCIPAL_SCOPED：默认拒绝即 owner-only，route-matrix 从源码枚举自动给访客 403 反例。
+  // 业务动作（复用/轮换/撤销）在 share.ts，这里只做入参校验与存在性。
+
+  // 生成：有同设置有效链接则复用；给了 expiresAt/maxUses 且不同 → 轮换（撤旧+建新）。
+  // 未给的字段不参与比较（缺省点“生成”恒复用，不因缺省值滚动误轮换）。
+  app.post("/api/rooms/:id/share", async (c) => {
+    const owner = ownerOf(c);
+    if (owner === undefined) return c.json(problem("forbidden", "只有主人能管理房间链接", 403).body, 403);
+    const room = readRoom(c.req.param("id"));
+    if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
+    const body = (await c.req.json().catch(() => undefined)) as { expiresAt?: unknown; maxUses?: unknown } | undefined;
+    let expiresAt: string | undefined;
+    if (body?.expiresAt !== undefined && body.expiresAt !== null) {
+      if (typeof body.expiresAt !== "string" || Number.isNaN(Date.parse(body.expiresAt))) {
+        return invalid(c, "expiresAt 需要 ISO 时间（如 2026-01-31T00:00:00.000Z）");
+      }
+      expiresAt = body.expiresAt;
+    }
+    let maxUses: number | undefined;
+    if (body?.maxUses !== undefined && body.maxUses !== null) {
+      if (typeof body.maxUses !== "number" || !Number.isInteger(body.maxUses) || body.maxUses < 1) {
+        return invalid(c, "maxUses 需为 >=1 的整数（不给 = 不限）");
+      }
+      maxUses = body.maxUses;
+    }
+    return c.json({ share: upsertRoomShare(room.id, { ...(expiresAt !== undefined ? { expiresAt } : {}), ...(maxUses !== undefined ? { maxUses } : {}) }) });
+  });
+
+  // 当前有效链接摘要；无/撤销/过期 → null（前端据此显示“未开放”；刷新回显走这条）。
+  app.get("/api/rooms/:id/share", (c) => {
+    const owner = ownerOf(c);
+    if (owner === undefined) return c.json(problem("forbidden", "只有主人能管理房间链接", 403).body, 403);
+    const room = readRoom(c.req.param("id"));
+    if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
+    return c.json({ share: readActiveRoomShare(room.id) ?? null });
+  });
+
+  // 撤销：撤码 + 清指针；幂等（重复 DELETE 也 ok）。已入房成员不受影响（P0-2 只放登录，不延长码）。
+  app.delete("/api/rooms/:id/share", (c) => {
+    const owner = ownerOf(c);
+    if (owner === undefined) return c.json(problem("forbidden", "只有主人能管理房间链接", 403).body, 403);
+    const room = readRoom(c.req.param("id"));
+    if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
+    revokeRoomShare(room.id);
+    return c.json({ ok: true });
   });
 }

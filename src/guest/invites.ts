@@ -38,6 +38,11 @@ export type Invite = {
    * 注册时落成一条 `grant(agent, user, role)`；工具集由角色算（`toolNamesForRole`），不再有"临时全开"。
    */
   role: Role;
+  /**
+   * 房间邀请（R2-2 · 0033）：非空 = 房间码，此时 `allowed` 恒为 `[]`（互斥，创建时校验）——
+   * 访客入房资格由 `room_members` 决定（注册即入房），不走 grants。普通码此字段不存在。
+   */
+  roomId?: string;
   autoReply: boolean;
   requireApproval: boolean;
   expiresAt: string;
@@ -74,6 +79,7 @@ export function inviteFromRow(row: Record<string, unknown>): Invite | undefined 
   }
   const note = text(row, "note");
   const maxUses = num(row, "max_uses");
+  const roomId = text(row, "room_id");
   const rotatedAt = text(row, "rotated_at");
   const revokedAt = text(row, "revoked_at");
   return {
@@ -83,6 +89,7 @@ export function inviteFromRow(row: Record<string, unknown>): Invite | undefined 
     allowed,
     readOnly: true,
     role: roleOf(text(row, "role")),
+    ...(roomId !== undefined ? { roomId } : {}),
     autoReply: boolOf(num(row, "auto_reply")),
     requireApproval: boolOf(num(row, "require_approval")),
     expiresAt,
@@ -107,6 +114,11 @@ export type CreateInviteInput = {
   expiresAt?: string;
   maxUses?: number;
   allowed: InviteScope[];
+  /**
+   * 房间邀请（0033）：给了就要求 `allowed` 为空（互斥）。房间存在性由调用方负责
+   * （share 接口先 readRoom；本模块不反向依赖 rooms/store，避免依赖环）。
+   */
+  roomId?: string;
   autoReply?: boolean;
   requireApproval?: boolean;
   /** 码的角色（D2）：`viewer`（默认）或 `editor`。 */
@@ -124,7 +136,13 @@ export function createInvite(input: CreateInviteInput): Invite | GuestError {
   if (input.maxUses !== undefined && (!Number.isInteger(input.maxUses) || input.maxUses < 1)) {
     return guestError("invalid_request", "maxUses 需为 >=1 的整数（不给 = 不限）", 400);
   }
-  if (input.allowed.length === 0) return guestError("invalid_request", "allowed 至少要有一条", 400);
+  // 房间码与普通码互斥（0033）：room_id 非空 ⇒ allowed 必须为空（入房资格走 room_members，不走 grants）；
+  // 普通码仍要求 allowed 至少一条。两个分支分开报错，信息可行动。
+  if (input.roomId !== undefined) {
+    if (input.allowed.length > 0) return guestError("invalid_request", "房间邀请码不允许带 allowed（两者互斥）", 400);
+  } else if (input.allowed.length === 0) {
+    return guestError("invalid_request", "allowed 至少要有一条", 400);
+  }
 
   const db = openGuestDb();
   // code 唯一：碰撞概率极低，但撞上时不能把 500 抛给用户 —— 重试几次再报错。
@@ -136,6 +154,7 @@ export function createInvite(input: CreateInviteInput): Invite | GuestError {
       allowed: input.allowed,
       readOnly: true,
       role: input.role ?? "viewer",
+      ...(input.roomId !== undefined ? { roomId: input.roomId } : {}),
       autoReply: input.autoReply === true,
       requireApproval: input.requireApproval === true,
       expiresAt,
@@ -146,12 +165,12 @@ export function createInvite(input: CreateInviteInput): Invite | GuestError {
     try {
       db.prepare(
         `INSERT INTO guest_invites(id, code, note, allowed_json, read_only, auto_reply, require_approval,
-           expires_at, max_uses, uses, rotated_at, revoked_at, created_at, role)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+           expires_at, max_uses, uses, rotated_at, revoked_at, created_at, role, room_id)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)`,
       ).run(
         invite.id, invite.code, invite.note ?? null, JSON.stringify(invite.allowed), 1,
         invite.autoReply ? 1 : 0, invite.requireApproval ? 1 : 0, invite.expiresAt,
-        invite.maxUses ?? null, invite.uses, invite.createdAt, invite.role,
+        invite.maxUses ?? null, invite.uses, invite.createdAt, invite.role, invite.roomId ?? null,
       );
       return invite;
     } catch (error) {
@@ -211,6 +230,8 @@ export function updateInvite(id: string, patch: UpdateInviteInput): Invite | Gue
     else next.maxUses = patch.maxUses;
   }
   if (patch.allowed !== undefined) {
+    // 房间码的 allowed 恒为 []（互斥，0033）：不允许借 PATCH 改出第二种形状。
+    if (current.roomId !== undefined) return guestError("invalid_request", "房间邀请码不允许改 allowed（两者互斥）", 400);
     if (patch.allowed.length === 0) return guestError("invalid_request", "allowed 至少要有一条", 400);
     next.allowed = patch.allowed;
   }
@@ -268,6 +289,7 @@ export function unrevokeInvite(id: string): Invite | GuestError {
     allowed: current.allowed,
     readOnly: true,
     role: current.role,
+    ...(current.roomId !== undefined ? { roomId: current.roomId } : {}),
     autoReply: current.autoReply,
     requireApproval: current.requireApproval,
     expiresAt: current.expiresAt,

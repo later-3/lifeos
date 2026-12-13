@@ -23,7 +23,7 @@ import {
   AUTH_RATE_LIMIT, LOGIN_CODE_RATE_LIMIT, MESSAGE_RATE_LIMIT, consumeRateLimit, refundRateLimit,
 } from "./rate-limit.ts";
 import { describeScopes, parseScope, parseScopes, validateScopes, type InviteScope } from "./scope.ts";
-import { TOKEN_COOKIE, issueToken, revokeToken } from "./tokens.ts";
+import { TOKEN_COOKIE, TOKEN_TTL_DAYS, issueToken, revokeToken } from "./tokens.ts";
 import {
   assertGuestCanAccess, createGuestSession, listGuestSessionLinks, readGuestSessionLink, rowsOfLinks,
   type GuestSessionLink,
@@ -35,14 +35,17 @@ import { resolvePrincipal, type Principal } from "../identity.ts";
 import { canSee, isOwnerPrincipal } from "../authorize/index.ts";
 import { grantsOf } from "../grants.ts";
 import {
-  approveUser, findUserByLogin, listGuestUsers, listUsersOfInvite, readUser, registerGuestUser,
+  approveUser, findRoomMemberForRelogin, findUserByLogin, listGuestUsers, listUsersOfInvite, readUser, registerGuestUser,
   setUserStatus, updateUserEmail, type GuestUser,
 } from "./users.ts";
+import { isMember, readRoom } from "../rooms/store.ts";
 
 const json = (error: GuestError) => ({ body: { error: { code: error.code, message: error.message } }, status: error.status });
 
 /** 访客可见的邀请码信息（**不含 id 与 code**：id 会通向无鉴权的主人段，code 就是口令本身）。 */
 function publicInvite(invite: Invite) {
+  // 房间邀请（0033）：前端按 roomId 分派落地页/进房；roomTitle 供展示（房被归档时 null）。
+  const room = invite.roomId !== undefined ? readRoom(invite.roomId) : undefined;
   return {
     note: invite.note ?? null,
     expiresAt: invite.expiresAt,
@@ -50,6 +53,8 @@ function publicInvite(invite: Invite) {
     autoReply: invite.autoReply,
     requireApproval: invite.requireApproval,
     revoked: invite.revokedAt !== undefined,
+    roomId: invite.roomId ?? null,
+    roomTitle: room?.title ?? null,
   };
 }
 
@@ -122,7 +127,16 @@ export function registerGuestRoutes(app: Hono): void {
     if (invite === undefined) return c.json({ valid: false, reason: "invalid" as const });
     const problemOfInvite = inviteProblem(invite);
     if (problemOfInvite !== undefined) return c.json({ valid: false, reason: problemOfInvite });
-    return c.json({ valid: true, reason: null, ...publicInvite(invite) });
+    /*
+     * 已登录客人再点链接（0033）：已是本房成员 → alreadyMember:true，前端直接进房、不再调注册——
+     * 幂等的实现就在这里（重复注册无法验证身份：访客没有密码）。只对**有效码**回答；
+     * 非房间码恒 false（形状稳定，前端不需要分支判字段存在）。
+     */
+    const session = resolveSession(c);
+    const alreadyMember = !isGuestError(session)
+      && invite.roomId !== undefined
+      && isMember(invite.roomId, "user", session.user.id);
+    return c.json({ valid: true, reason: null, alreadyMember, ...publicInvite(invite) });
   });
 
   app.post("/api/guest/register", async (c) => {
@@ -164,7 +178,43 @@ export function registerGuestRoutes(app: Hono): void {
     }
 
     const gate = gateByCode(c, code, "login");
-    if ("error" in gate) { const error = json(gate.error); return c.json(error.body, error.status); }
+    if ("error" in gate) {
+      /*
+       * P0-2（0033）：码已失效（撤销/过期）但该用户已是本房成员 → 仍放行登录。
+       * 判据只有 findActiveRoomMember 一处（active + 成员命中 + 码指向房间）；
+       * 不满足则维持原错误。429（限流）不借道：借道不能绕过限流。
+       * token 有效期显式给 30 天（tokenExpiry 会取到已过期的码到期 → 签出即过期）。
+       */
+      const reloginInvite = gate.error.code === "invite_invalid" ? readInviteByCode(code) : undefined;
+      const member = reloginInvite !== undefined && inviteProblem(reloginInvite) !== undefined
+        ? findRoomMemberForRelogin(reloginInvite, username, email)
+        : undefined;
+      if (member === undefined || reloginInvite === undefined) {
+        const error = json(gate.error);
+        return c.json(error.body, error.status);
+      }
+      if (!member.allowed) {
+        // disabled/pending 成员：可行动文案，不是「邀请码已撤销」（否则被禁人只会反复试码）。
+        recordAudit({ action: "user_login_failed", userId: member.user.id, inviteId: reloginInvite.id });
+        const error = json(guestError(
+          member.user.status === "disabled" ? "user_disabled" : "user_pending",
+          member.user.status === "disabled" ? "账号已被禁用，请联系主人" : "等待主人批准后即可使用",
+          403,
+        ));
+        return c.json(error.body, error.status);
+      }
+      const issued = issueToken(
+        member.user, reloginInvite, new Date(),
+        new Date(Date.now() + TOKEN_TTL_DAYS * 24 * 60 * 60 * 1000).toISOString(),
+      );
+      setGuestCookie(c, issued.token, issued.expiresAt);
+      recordAudit({ action: "user_login", userId: member.user.id, inviteId: reloginInvite.id });
+      return c.json({
+        user: publicUser(member.user),
+        invite: publicInvite(reloginInvite),
+        scopes: await describeScopes(reloginInvite.allowed),
+      });
+    }
 
     const user = findUserByLogin(gate.invite.id, username, email);
     if (user === undefined) {
@@ -395,6 +445,12 @@ export function registerGuestRoutes(app: Hono): void {
     if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
     const body = await readJsonBody(c);
     if (body === undefined) { const error = json(guestError("invalid_request", "请求体无效", 400)); return c.json(error.body, error.status); }
+    // 房间码的 HTTP 唯一入口是 /api/rooms/:id/share（0033）：roomId 出现在这里必须显式拒绝，
+    // 不能静默忽略（忽略会让房主以为建了房间码实际建了普通码——错误可见，backend 2.9）。
+    if (body.roomId !== undefined) {
+      const error = json(guestError("invalid_request", "房间邀请码请用 POST /api/rooms/:id/share（两者互斥）", 400));
+      return c.json(error.body, error.status);
+    }
     const scopes: InviteScope[] | undefined = parseScopes(body.allowed);
     if (scopes === undefined) {
       const error = json(guestError("invalid_request", "allowed 需为 [{agentId, projectId, featureId?, taskId?}]", 400));

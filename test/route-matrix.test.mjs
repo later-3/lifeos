@@ -104,9 +104,10 @@ test("C2 路由矩阵：reviewer 点名的几类都算 owner-only", () => {
     ["POST", "/api/agents/:id/sessions/:sessionId/messages"], ["POST", "/api/agents/:id/projects/:pid/sessions"],
     ["GET", "/api/review/comments"], ["POST", "/api/review/diff"], ["GET", "/api/review/blob"],
     ["GET", "/api/runtime"], ["POST", "/api/runtime/freeze"], ["POST", "/api/runtime/drain"],
-    // 房间（R2-1）：六条读写路由已放宽到 principal（见下一用例），**只剩建房 owner-only**
-    //（能力表 §9.5：建房只 owner；share/members 是 0033/0034 的事）。
+    // 房间（R2-1）：六条读写路由已放宽到 principal（见下一用例）；
+    // share 三条（0033）与建房保持 owner-only（members 是 0034 的事）。
     ["POST", "/api/rooms"],
+    ["POST", "/api/rooms/room-x/share"], ["GET", "/api/rooms/room-x/share"], ["DELETE", "/api/rooms/room-x/share"],
   ];
   for (const [method, path] of mustBeOwner) {
     assert.equal(apiAccessOf(method, path), "owner", `${method} ${path} 应为 owner-only`);
