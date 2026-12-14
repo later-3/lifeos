@@ -315,3 +315,19 @@ Agent 工具清单 → `review-mode.md` §7。
   `build-staging` 的 120s 构建门禁会在资源争抢下假红（实测 2026-12-14：并行红、单独重跑 13/13 绿）。
 
 **依据**：2026-12-14 · Task 0020 · 案例 C452（`.lifeos/projects/lifeos/cases/2026-12-14.md`）。
+## 7.11 Task 目录名含特殊字符（`#`）时构建工具会断（必须，2026-12-14）
+
+**现象**：Task 目录名含 `#`（如 `0040-#138：…`）时，worktree 内 `pnpm build` 报
+`Failed to resolve /src/main.tsx from …/frontend/index.html`——vite/rollup 把路径里的 `#` 当 URL fragment，
+`#` 后整段被截断。同代码复制到无 `#` 路径一次构建通过（0040 实测）。
+
+**条文**：
+
+- **必须**：worktree/Task 路径含 `#`（或其它 URL 保留字符）时，构建与产物测量改在
+  **gitignored 的探针目录**做：把工作区内容复制过去（排除 `.git`/`node_modules`/`dist`），
+  symlink 主仓 `node_modules` 与 `frontend/node_modules`，在探针里 build。
+  项目仓 `tmp/` 与家目录 `tmp/` 都在 .gitignore（不脏 status）。
+- **必须**：实验完成后探针源码与工作区逐文件 diff 一致才清理（还原干净可核对）。
+- **必须不**：为绕开它去改 index.html 的 src 形态或 vite 配置——那是交付物，探针是测量手段。
+
+**依据**：2026-12-14 · Task 0040（`agents/coder/…/tasks/0040-#138…/cases/2026-12-14.md` 附带发现）。
