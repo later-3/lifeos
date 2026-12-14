@@ -53,9 +53,14 @@ async function mockApi(page, calls, options = {}) {
       return route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ error: { code: "forbidden", message: "访客无权访问这个接口" } }) });
     }
     if (path === "/api/guest/invite/__probe__") return json(route, { valid: true, reason: null });
-    // 0020：真实码探测——options.room 提供房间场景（默认无房间，现有用例不破）。
+    // 0020：真实码探测——现在只服务**入口页**（guest-portal 的未登录探测）；workspace 的房间坐标
+    // R2-125 起改按成员判（下方裸列表），不再读这里的 roomId/alreadyMember。
     if (path.startsWith("/api/guest/invite/") && options.room !== undefined) {
       return json(route, { valid: true, reason: null, alreadyMember: true, roomId: options.room.id, roomTitle: options.room.title });
+    }
+    // R2-125：workspace 房间坐标走 `GET /api/rooms` 裸列表（成员判，0032 过滤）；有 room 场景即返回这一间。
+    if (options.room !== undefined && path === "/api/rooms") {
+      return json(route, { items: [{ id: options.room.id, title: options.room.title, createdAt: options.room.createdAt ?? NOW }] });
     }
     // 0020：房间四端点（访客成员视角）；POST messages 推进消息数组，模拟服务端 seq。
     if (options.room !== undefined && path.startsWith("/api/rooms/")) {

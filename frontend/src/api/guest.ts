@@ -24,7 +24,7 @@
  * - 页面组件不许自己 `fetch("/api/guest/...")`（一个形状一处实现，api.md 2.7）；
  * - mock 只照契约实现，不补契约里没有的字段语义（`userCount/sessionCount` 例外，见类型注）。
  */
-import { rememberGuestNames } from "./guest-names";
+import { rememberGuestNames } from "./guest-names.ts";
 
 /* ── 类型（契约 §1/§2/§7）────────────────────────────────────────────── */
 

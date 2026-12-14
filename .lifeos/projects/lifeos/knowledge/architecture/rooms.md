@@ -253,11 +253,14 @@ Hono 同名参数取值不按段，实测四个用例同红一个根因）。用
 
 访客界面消费房间的前端事实（§10 是后端；本节是客侧链路，改客侧房间先读这里）：
 
-- **进房坐标**：`loadGuestWorkspace()` 内并行探测 `GET /api/guest/invite/:code`（`api/guest-workspace.ts`，
-  模块级缓存一次；探测失败不拖垮左栏）。`roomId` 存在 = 已是成员（§10 的注册/借道即入房），
-  `workspace.room = {id, title}` 下发给壳；**已登录上下文不判 alreadyMember**（那是入口页用的）。
-- **视图分派**：`App.tsx` 访客分支——有探测房且激活 → `GuestRoom`（lazy chunk `guest-room-*.js`），
-  否则原 GuestConversation / 空态。恢复靠 **cookie + 探测**（刷新即回房）；用户主动离开用
+- **进房坐标（R2-125 改按成员判，2026-12-14）**：`loadGuestWorkspace()` 内并行取 `GET /api/rooms` 裸列表
+  （0032 起按成员过滤，判据唯一源 `authorize/room.ts`；`api/guest-rooms.ts` 的 `listGuestRooms`），
+  多间时前端按 `createdAt` **降序**取最新（后端 SQL `ORDER BY created_at, id` 升序，`store.ts:282`，
+  items[0] 是最老——`latestRoomOf`），`workspace.room = {id, title}` 下发给壳。
+  **不再探测 invite 码**：「码还有效吗」≠「我是不是成员」，撤码后已入房成员重登必须仍能进房
+  （探测端点保留给入口页的未登录探测）；取数失败降级 `room=null` + `logger.warn`，不拖垮 scopes/sessions。
+- **视图分派**：`App.tsx` 访客分支——有房且激活 → `GuestRoom`（lazy chunk `guest-room-*.js`），
+  否则原 GuestConversation / 空态。恢复靠 **cookie + 成员判**（刷新即回房）；用户主动离开用
   `guestRoomDismissed` ref 挡住对账回拉（内存态，刷新即重置）。**不用 localStorage 存 roomId**。
 - **实时**：后端 `room_message`/`room_turn` 经 event-socket 按 canSeeRoom 过滤后推给成员（含访客）；
   客侧 `api/guest-live.ts` 的 `isRoomFrame` 放行 room 帧（不进 1:1 流状态），**第二重保护**在

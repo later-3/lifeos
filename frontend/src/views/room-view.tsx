@@ -376,7 +376,11 @@ export function RoomView({ roomId, agents, profile, canAdmin, liveEvents, onRead
         <p className="truncate text-micro text-ink-500">房间 · {members.length} 位成员</p>
       </div>
       {/* 成员条（0017）：真 button —— 键盘 Enter/Space 免费，可访问名由内部文本提供。 */}
-      <button type="button" data-testid="room-members" onClick={() => setMembersOpen(true)}
+      <button type="button" data-testid="room-members"
+        // 开抽屉即刷新（R2-125 缺陷 2 / C-0010-1）：视图装载的成员快照会 stale（B 后入房），
+        // 抽屉是「看成员」的地方，打开就取最新。与 0019 的动作后刷新同一条路径（refreshMembers，
+        // 全量替换 members，无增量拼接；真并发也只是最后写入胜出 + 一次多余 GET）。
+        onClick={() => { setMembersOpen(true); void refreshMembers(); }}
         aria-label={`房间成员（${members.length} 位），点开查看`}
         className="ml-auto flex min-w-0 cursor-pointer items-center gap-3 overflow-x-auto bg-transparent text-left">
         {members.map((member) => {

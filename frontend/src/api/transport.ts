@@ -8,7 +8,7 @@
  * **B1 只搭骨架**：App 里既有的取数调用暂时保持原样（B2 再逐个换成 `transportOf(principal).fetchJson`）。
  * 这一层的价值是把"哪个前缀"收敛到一个函数，B2/B3 只需替换调用点，不散落 `if guest`。
  */
-import { GUEST_ERROR_COPY, GuestFailure } from "./guest";
+import { GUEST_ERROR_COPY, GuestFailure } from "./guest.ts";
 import type { Principal } from "../principal";
 
 export type Transport = {
