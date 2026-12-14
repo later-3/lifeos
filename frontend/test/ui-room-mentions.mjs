@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 房间 mention 展示与失败横幅契约（R2.1-132 · 0024）。
+ * 房间 mention 展示与失败横幅契约（R2.1-132 · 0024；0027 收窄）。
  *
  * 修的两处误报（用户在 43120 实机截图指出）：
  *   A  Agent 正文里引用式 @（如「@了我」）被当成未知成员 → 红芯片 + 红字「没有叫 … 的成员」。
@@ -9,14 +9,22 @@
  *   B  回合失败后、下一轮成功，失败横幅不消失：`applyRoomTurn` 的 done/skipped 现在与 running
  *      同一个 delete（纯函数层 B1/B2 已钉）；这里钉 UI 层「横幅出现 → done 后消失」。
  *
+ * 0027 再收窄（未知 @ 只提「像打错」）：unknown 词只有**是某成员名的前缀**才提示——
+ *   - A3 正对照改用 `@life`（Life OS Agent 的前缀，顺带验大小写不敏感）；原「@不存在」在新判据下
+ *     会被静默，不再是正对照（判据变了，fixture 跟着变）；
+ *   - 新增 A3b 负对照：`@了你`（非前缀）→ 无红字无红芯片，**与 A3 同页成对**——
+ *     静默断言是「元素不存在」，必须靠同页活体正对照证明渲染机制活着（testing 2.15 防假绿）；
+ *   - 新增 A3c 回归：`@Life OS Agent` 全名 → 后端命中，agent 芯片在、无红字（验收 #6）。
+ *
  * 走法与防假绿（testing 2.15/2.20/2.25）：
  *   - owner 段走隔离实例（真后端 parseMentions）+ `EVENT_CHANNEL_STUB` 控事件流；
- *   - **A3 先立正对照**：真实 composer 发「@不存在 …」→ 红字出现（证明链路通、夹具形状对），
- *     然后才允许 A1 做「Agent 消息同词无红字」的否定断言；
+ *   - **A3 先立正对照**：真实 composer 发「@life …」→ 红字出现（证明链路通、夹具形状对），
+ *     然后才允许 A1/A3b 做「无红字」的否定断言；
  *   - B3 断言到布局盒（offsetWidth），done 后复查两次（含 refreshState 回来后），防「闪现即清」假绿。
  *
  * guest 段（全打桩，同 guest-shell 模式）：成员视角同一缺陷的渲染点（guest-room.tsx 同调
- * mentionDisplayOf）——Agent 消息无红字无红芯片；用户消息红字仍在（正对照）。
+ * mentionDisplayOf）——Agent 消息无红字无红芯片；用户消息前缀词红字仍在（正对照，GA3）、
+ * 非前缀词静默（GA4，与 GA3 同页成对）；GA0 顺带钉访客顶栏头像条（0027 验收 #1）。
  *
  * 用法（只跑这一条契约，不全跑）：
  *   node frontend/test/run-isolated.mjs --seed frontend/test/ui-room-mentions.mjs
@@ -94,8 +102,8 @@ async function ownerSection(browser) {
   await page.getByTestId("room-view").waitFor({ state: "visible" });
   await page.waitForTimeout(600); // Composer 受控值/草稿恢复异步就绪（evidence/debug-send 实测：立刻 fill 会丢）
 
-  // —— A3（正对照，先立）：用户消息 @不存在的词 → 红芯片 + 红字，一条不少 ——
-  // 「不存在」不匹配任何成员名 → mention 调色板 Enter 不拦截（filtered 空）。
+  // —— A3（正对照，先立）：用户消息 @前缀词 → 红芯片 + 红字，一条不少 ——
+  // 「life」是 Life OS Agent 的前缀（0027 判据：像打错/打一半），且是小写——顺带验大小写不敏感。
   // 定位收窄到房间视图内：主会话 composer 也在 DOM（后台渲染），room-view 外层有第二个。
   const composer = page.getByTestId("room-view").locator("textarea");
   // 等 POST 回包而非固定 sleep：POST 没发生 = Enter 没触发发送（可诊断）。
@@ -103,19 +111,55 @@ async function ownerSection(browser) {
     (r) => r.url().includes(`/api/rooms/${roomId}/messages`) && r.request().method() === "POST",
     { timeout: 6000 },
   ).catch(() => null);
-  await composer.fill("@不存在 你好");
+  await composer.fill("@life 你好");
   await composer.press("Enter");
   const post = await posted;
   check("A3 发送：POST /messages 201（Enter 真的发出去了）", post !== null && post.status() === 201,
     post === null ? "POST 未发生（Enter 未触发发送）" : `status=${post.status()}`);
-  const a3row = page.locator('[data-testid="room-message"][data-author-type="user"]').last();
+  // 三条用户消息（A3/A3b/A3c = 新房间前三条，seq 1/2/3）全部用 data-seq 锚定——
+  // 不用 .last()：发送后 .last() 会重指向最新行，同页正对照的锚定就失效（2026-12-14 实测 3 红）。
+  const a3row = page.locator('[data-testid="room-message"][data-seq="1"]');
   await a3row.waitFor({ state: "visible" });
   const a3hint = a3row.locator('[data-testid="room-unknown-mention"]');
   await a3hint.waitFor({ state: "visible" });
   const a3hintText = await a3hint.innerText();
-  check("A3 用户消息 @不存在的词 → 红字出现（回归保护：打错名字仍提示）", a3hintText.includes("不存在"), a3hintText);
+  check("A3 用户消息 @life（成员名前缀，小写）→ 红字出现（回归保护：打一半仍提示）", a3hintText.includes("life"), a3hintText);
   check("A3 用户消息 → 红色 unknown 芯片在",
     await a3row.locator('[data-mention-kind="unknown"]').count() === 1);
+
+  // —— A3b（负对照，与 A3 同页成对）：用户消息 @非前缀词 → 静默（0027 收窄主场景） ——
+  const postedB = page.waitForResponse(
+    (r) => r.url().includes(`/api/rooms/${roomId}/messages`) && r.request().method() === "POST",
+    { timeout: 6000 },
+  ).catch(() => null);
+  await composer.fill("@了你 你好");
+  await composer.press("Enter");
+  check("A3b 发送：POST 201", await postedB !== null);
+  const a3brow = page.locator('[data-testid="room-message"][data-seq="2"]');
+  await a3brow.waitFor({ state: "visible" });
+  await page.waitForTimeout(300); // 打桩事件不会来（真后端回包已落位），稍稳再断言
+  check("A3b 用户消息 @了你（非前缀）→ 无红字（0027 静默；A3 同页红字仍在 = 渲染机制活着）",
+    await a3brow.locator('[data-testid="room-unknown-mention"]').count() === 0
+    && await a3hint.count() === 1);
+  check("A3b → 无红色 unknown 芯片（同页 A3 红芯片仍在）",
+    await a3brow.locator('[data-mention-kind="unknown"]').count() === 0
+    && (await a3row.locator('[data-mention-kind="unknown"]').count()) === 1);
+
+  // —— A3c（回归）：用户消息 @全名 → 后端命中，agent 芯片在、无红字（验收 #6） ——
+  const postedC = page.waitForResponse(
+    (r) => r.url().includes(`/api/rooms/${roomId}/messages`) && r.request().method() === "POST",
+    { timeout: 6000 },
+  ).catch(() => null);
+  await composer.fill("@Life Agent 你好"); // 种子真名（隔离实例 .lifeos/agents/lifeosagent/agent.json name="Life Agent"）
+  await composer.press("Enter");
+  check("A3c 发送：POST 201", await postedC !== null);
+  const a3crow = page.locator('[data-testid="room-message"][data-seq="3"]');
+  await a3crow.waitFor({ state: "visible" });
+  await a3crow.locator('[data-mention-kind="agent"]').waitFor({ state: "visible" }); // 等回包 mention_json 落位再断言
+  check("A3c @全名 → 后端命中：agent 芯片在且无红字无 unknown 芯片",
+    await a3crow.locator('[data-mention-kind="agent"]').count() === 1
+    && await a3crow.locator('[data-testid="room-unknown-mention"]').count() === 0
+    && await a3crow.locator('[data-mention-kind="unknown"]').count() === 0);
 
   // —— A1（否定断言，正对照已立）：Agent 消息引用式 @ → 无红字、无红芯片 ——
   await push(page, {
@@ -173,10 +217,12 @@ async function guestSection(browser) {
     ],
   };
   const roomMessages = [
-    // 用户消息带 unknown：guest 视角的正对照（红字必须渲染——链路活着）
-    { id: "rm_1", roomId: ROOM.id, seq: 1, authorType: "user", authorId: "usr_owner", text: "@不存在 谁在", createdAt: NOW, state: "logged", mentions: { agents: [], users: [], all: false, unknown: ["不存在"] } },
+    // 用户消息带 unknown 前缀词：guest 视角的正对照（红字必须渲染——链路活着；0027 起用「小」=小明前缀）
+    { id: "rm_1", roomId: ROOM.id, seq: 1, authorType: "user", authorId: "usr_owner", text: "@小 谁在", createdAt: NOW, state: "logged", mentions: { agents: [], users: [], all: false, unknown: ["小"] } },
     // Agent 消息引用式 @：同一缺陷在成员视角的第二个渲染点
     { id: "rm_2", roomId: ROOM.id, seq: 2, authorType: "agent", authorId: "lifeosagent", text: "（就是现在这条，@了我）", createdAt: NOW, state: "logged", mentions: { agents: [], users: [], all: false, unknown: ["了我"] } },
+    // 用户消息非前缀词：GA4 静默负对照（与 GA3 同页成对，防「页面没渲染」假绿）
+    { id: "rm_3", roomId: ROOM.id, seq: 3, authorType: "user", authorId: "usr_owner", text: "@了你 你好", createdAt: NOW, state: "logged", mentions: { agents: [], users: [], all: false, unknown: ["了你"] } },
   ];
   const json = (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
   await page.route((url) => new URL(url).pathname.startsWith("/api/"), async (route) => {
@@ -205,10 +251,24 @@ async function guestSection(browser) {
 
   const gUserRow = page.locator('[data-testid="guest-room-message"][data-seq="1"]');
   const gAgentRow = page.locator('[data-testid="guest-room-message"][data-seq="2"]');
+  const gTypoRow = page.locator('[data-testid="guest-room-message"][data-seq="3"]');
   const rows = await page.locator('[data-testid="guest-room-message"]').count();
-  check("G-fixture 两条消息上屏（用户 + Agent）", rows === 2, `rows=${rows}`);
-  check("GA3 用户消息 @不存在的词 → 红字仍在（guest 视角正对照）",
-    rows === 2 && await gUserRow.locator('[data-testid="guest-room-unknown-mention"]').count() === 1);
+  check("G-fixture 三条消息上屏（用户×2 + Agent）", rows === 3, `rows=${rows}`);
+  // GA0（0027 验收 #1）：访客顶栏是头像条——至少 2 个成员项（头像+名字），不再是「N 位成员」纯文字。
+  const memberStack = page.locator('[data-testid="guest-room-members"]');
+  const stackItems = await memberStack.locator('[data-testid^="room-member-"]').count();
+  const stackText = stackItems > 0 ? await memberStack.innerText() : "";
+  check("GA0 访客顶栏头像条：3 个成员项且含名字（不再是纯文字）",
+    stackItems === 3 && stackText.includes("房主") && stackText.includes("Life OS Agent"),
+    `items=${stackItems} text=${JSON.stringify(stackText.slice(0, 60))}`);
+  check("GA3 用户消息 @小（小明前缀）→ 红字仍在（guest 视角正对照）",
+    rows === 3 && await gUserRow.locator('[data-testid="guest-room-unknown-mention"]').count() === 1);
+  check("GA4 用户消息 @了你（非前缀）→ 无红字（0027 静默；GA3 同页红字仍在 = 不是页面没渲染）",
+    await gTypoRow.locator('[data-testid="guest-room-unknown-mention"]').count() === 0
+    && await gUserRow.locator('[data-testid="guest-room-unknown-mention"]').count() === 1);
+  check("GA4 → 无红色 unknown 芯片（GA3 红芯片同页仍在）",
+    await gTypoRow.locator('[data-mention-kind="unknown"]').count() === 0
+    && (await gUserRow.locator('[data-mention-kind="unknown"]').count()) === 1);
   check("GA1 Agent 消息引用 @了我 → 无红字", await gAgentRow.locator('[data-testid="guest-room-unknown-mention"]').count() === 0);
   check("GA1 Agent 消息 → 无红色 unknown 芯片", await gAgentRow.locator('[data-mention-kind="unknown"]').count() === 0);
 

@@ -52,6 +52,7 @@ import { AppIcon } from "../design/icons";
 import { LAYER_CLASS } from "../design/surface";
 import { MessageView } from "./Message";
 import { RoomMembersDrawer } from "./room-members-drawer";
+import { RoomMembersStack } from "./room-members-stack";
 import { RoomShareCard } from "./room-share-card";
 import { AgentAvatar, type AgentAvatarSpec } from "./agent-avatar";
 import { UserAvatar, type UserProfile } from "./user-avatar";
@@ -309,6 +310,9 @@ export function RoomView({ roomId, agents, profile, canAdmin, liveEvents, onRead
     kind: member.principalType === "agent" ? "Agent" : "人",
   })), [members, nameOfMember]);
 
+  /** unknown @ 提示的前缀判据数据（0027）：与 parseMentions 同一份名字（displayName 优先）。 */
+  const memberNames = useMemo(() => members.map(nameOfMember), [members, nameOfMember]);
+
   /** 输入历史 = 本房间 user 发过的文本（最近一条在前）。 */
   const history = useMemo(() => messages.filter((message) => message.authorType === "user").map((message) => message.text).reverse(), [messages]);
 
@@ -375,28 +379,14 @@ export function RoomView({ roomId, agents, profile, canAdmin, liveEvents, onRead
         <h2 className="truncate text-body font-semibold text-ink-900" data-testid="room-title">{room?.title ?? "房间"}</h2>
         <p className="truncate text-micro text-ink-500">房间 · {members.length} 位成员</p>
       </div>
-      {/* 成员条（0017）：真 button —— 键盘 Enter/Space 免费，可访问名由内部文本提供。 */}
-      <button type="button" data-testid="room-members"
-        // 开抽屉即刷新（R2-125 缺陷 2 / C-0010-1）：视图装载的成员快照会 stale（B 后入房），
-        // 抽屉是「看成员」的地方，打开就取最新。与 0019 的动作后刷新同一条路径（refreshMembers，
-        // 全量替换 members，无增量拼接；真并发也只是最后写入胜出 + 一次多余 GET）。
-        onClick={() => { setMembersOpen(true); void refreshMembers(); }}
-        aria-label={`房间成员（${members.length} 位），点开查看`}
-        className="ml-auto flex min-w-0 cursor-pointer items-center gap-3 overflow-x-auto bg-transparent text-left">
-        {members.map((member) => {
-          const name = nameOfMember(member);
-          return (
-            <span key={`${member.principalType}:${member.principalId}`} data-testid={`room-member-${member.principalId}`}
-              className="flex shrink-0 items-center gap-1.5" title={name}>
-              {avatarOf(member.principalType, member.principalId, name)}
-              <span className="max-w-28 truncate text-micro text-ink-700">{name}</span>
-              <span className="rounded-inner bg-wash-chip px-1 py-0.5 text-micro text-ink-500">
-                {member.principalType === "agent" ? "Agent" : member.role === "owner" ? "房主" : "成员"}
-              </span>
-            </span>
-          );
-        })}
-      </button>
+      {/* 成员条（0017 → 0027 抽共享组件 room-members-stack，访客同款同形）：
+          真 button —— 键盘 Enter/Space 免费，可访问名由组件内 aria-label 提供。
+          开抽屉即刷新（R2-125 缺陷 2 / C-0010-1）：视图装载的成员快照会 stale（B 后入房），
+          抽屉是「看成员」的地方，打开就取最新。与 0019 的动作后刷新同一条路径（refreshMembers，
+          全量替换 members，无增量拼接；真并发也只是最后写入胜出 + 一次多余 GET）。 */}
+      <RoomMembersStack members={members} nameOfMember={nameOfMember} avatarOf={avatarOf}
+        testId="room-members"
+        onOpen={() => { setMembersOpen(true); void refreshMembers(); }} />
       {/* 分享入口（0018）：成员条之后，唯一的房间分享入口。 */}
       <MicroButton tone="accent" className="shrink-0" data-testid="room-share-entry"
         aria-label="分享链接" onClick={() => setShareOpen(true)}>分享</MicroButton>
@@ -458,7 +448,7 @@ export function RoomView({ roomId, agents, profile, canAdmin, liveEvents, onRead
               {messages.map((message) => (
                 <RoomMessageRow key={message.id} message={message} avatarOf={avatarOf}
                   name={nameOfPrincipal(message.authorType, message.authorId)}
-                  nameOfMention={nameOfPrincipal} />
+                  nameOfMention={nameOfPrincipal} memberNames={memberNames} />
               ))}
             </>
           )}
@@ -528,18 +518,22 @@ export function RoomView({ roomId, agents, profile, canAdmin, liveEvents, onRead
 }
 
 /** 一条房间消息：正文走 `MessageView`（唯一渲染），mention 芯片与其下的 unknown 提示是房间层的元信息。 */
-function RoomMessageRow({ message, avatarOf, name, nameOfMention }: {
+function RoomMessageRow({ message, avatarOf, name, nameOfMention, memberNames }: {
   message: RoomMessage;
   avatarOf: (type: "user" | "agent", id: string, name: string) => ReactNode;
   name: string;
   nameOfMention: (kind: "agent" | "user", id: string) => string;
+  /** unknown @ 前缀判据的数据（0027）：成员显示名集合，宿主 useMemo 一次，逐行传入。 */
+  memberNames: readonly string[];
 }) {
-  // unknown 提示只对用户消息展示（判据在 mentionDisplayOf，一处实现）：Agent 正文里的 @ 不派活，
-  // 引用别人原话（如「@了我」）不算找这个人；已解析的真实成员芯片两种消息都保留。
+  // unknown 提示只对用户消息展示且只提「像打错」的词（判据在 mentionDisplayOf，一处实现）：
+  // Agent 正文里的 @ 不派活，引用别人原话（如「@了我」）不算找这个人；
+  // 「@了你」这类不是成员名前缀的词静默（0027）；已解析的真实成员芯片两种消息都保留。
   const { chips, unknown } = mentionDisplayOf(
     message,
     mentionChipsOf(message.mentions, nameOfMention),
     message.mentions?.unknown ?? [],
+    memberNames,
   );
   const at = Date.parse(message.createdAt);
   const avatar = avatarOf(message.authorType, message.authorId, name);

@@ -36,6 +36,7 @@ import { Button, EmptyState, IconButton, Skeleton, Spinner } from "../design/ui"
 import { useToast } from "../design/toast";
 import { Composer, type ComposerHandle } from "./Composer";
 import { RoomMembersDrawer } from "./room-members-drawer";
+import { RoomMembersStack } from "./room-members-stack";
 import { MessageView } from "./Message";
 import { AgentAvatar } from "./agent-avatar";
 import { UserAvatar } from "./user-avatar";
@@ -62,7 +63,6 @@ export function GuestRoom({ room, principal, live, onBackToSessions }: {
   const [members, setMembers] = useState<RoomMember[]>([]);
   const [membersOpen, setMembersOpen] = useState(false);
   const [memberNames, setMemberNames] = useState<Map<string, string>>(new Map());
-  const [memberCount, setMemberCount] = useState<number>();
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string>();
   /** 乐观条目单独存（不进 messages：POST 回包的权威 seq 才能落位，不留假 seq）。 */
@@ -94,8 +94,7 @@ export function GuestRoom({ room, principal, live, onBackToSessions }: {
       setMessages(mergeRoomMessages([], items));
       if (detail !== undefined) {
         setMemberNames(memberNameMapOf(detail));
-        setMemberCount(detail.members.length);
-        setMembers(detail.members); // 0026：补全候选与只读面板同源（不新增请求）
+        setMembers(detail.members); // 0026：补全/只读面板/顶栏成员条同源（不新增请求）
       }
       const lastSeq = items.at(-1)?.seq ?? 0;
       if (lastSeq > 0) pushRead(lastSeq);
@@ -110,7 +109,6 @@ export function GuestRoom({ room, principal, live, onBackToSessions }: {
     setMessages(undefined);
     setMembers([]);
     setMemberNames(new Map());
-    setMemberCount(undefined);
     lastReadSeq.current = 0;
     void load();
   }, [load, retry]);
@@ -158,6 +156,9 @@ export function GuestRoom({ room, principal, live, onBackToSessions }: {
 
   /** 成员面板行名：与作者名同一份 nameOf（displayName 优先、id 诚实降级）——名字只此一处来源。 */
   const nameOfMember = useCallback((member: RoomMember) => nameOf(member.principalType, member.principalId), [nameOf]);
+
+  /** unknown @ 提示的前缀判据数据（0027）：与 parseMentions 同一份名字；降级态为空 = 全静默。 */
+  const memberNameList = useMemo(() => members.map(nameOfMember), [members, nameOfMember]);
 
   /**
    * @ 补全候选（0026）：形状与主人 room-view 同一份；名字走 nameOfMember ——
@@ -214,18 +215,21 @@ export function GuestRoom({ room, principal, live, onBackToSessions }: {
         </IconButton>
         <div className="min-w-0">
           <h2 className="truncate text-body font-semibold text-ink-900" data-testid="guest-room-title">{room.title}</h2>
-          {memberCount !== undefined ? (
-            <button type="button" data-testid="guest-room-members" title="查看房间成员"
-              onClick={() => setMembersOpen(true)} aria-label={`房间成员（${memberCount} 位），点开查看`}
-              className="cursor-pointer truncate bg-transparent text-left text-micro text-ink-500 hover:text-ink-700">
-              房间 · {memberCount} 位成员
-            </button>
+          {members.length > 0 ? (
+            <p className="truncate text-micro text-ink-500" data-testid="guest-room-subtitle">房间 · {members.length} 位成员</p>
           ) : (
-            // 详情没拉到（降级）：没有成员数据就不开面板，维持纯文本。
+            // 详情没拉到（降级）：没有成员数据就不渲染成员条（0027：与 unknown 全静默一致——
+            // 不一边静默一边显示空条），维持纯文本。
             <p className="truncate text-micro text-ink-500" data-testid="guest-room-subtitle">房间</p>
           )}
         </div>
-        <Button size="sm" className="ml-auto" data-testid="guest-room-sessions" onClick={onBackToSessions}>
+        {/* 成员头像条（0027）：与主人 room-view 同款共享组件 room-members-stack；
+            点击只开只读抽屉（管理入口结构性不在），降级态不渲染。 */}
+        {members.length > 0 && (
+          <RoomMembersStack members={members} nameOfMember={nameOfMember} avatarOf={avatarOfPrincipal}
+            testId="guest-room-members" onOpen={() => setMembersOpen(true)} />
+        )}
+        <Button size="sm" data-testid="guest-room-sessions" onClick={onBackToSessions}>
           <AppIcon name="message-circle" size={14} />会话
         </Button>
         <Button size="sm" data-testid="guest-room-logout" onClick={logout}>登出</Button>
@@ -252,7 +256,8 @@ export function GuestRoom({ room, principal, live, onBackToSessions }: {
             <>
               {messages.map((message) => (
                 <RoomMessageRow key={message.id} message={message} avatarOf={avatarOf}
-                  name={nameOf(message.authorType, message.authorId)} nameOfMention={nameOfMention} />
+                  name={nameOf(message.authorType, message.authorId)} nameOfMention={nameOfMention}
+                  memberNames={memberNameList} />
               ))}
               {optimistic !== undefined && (
                 <div data-testid="guest-room-optimistic" data-pending="true">
@@ -323,17 +328,21 @@ export function GuestRoom({ room, principal, live, onBackToSessions }: {
 }
 
 /** 一条房间消息：与主人 room-view 的 RoomMessageRow 同构（正文 MessageView、芯片 mentionChipsOf、时间 relativeTime）。 */
-function RoomMessageRow({ message, avatarOf, name, nameOfMention }: {
+function RoomMessageRow({ message, avatarOf, name, nameOfMention, memberNames }: {
   message: RoomMessage;
   avatarOf: (message: RoomMessage) => ReactNode;
   name: string;
   nameOfMention: (kind: "agent" | "user", id: string) => string;
+  /** unknown @ 前缀判据的数据（0027）：成员显示名集合，宿主 useMemo 一次，逐行传入。 */
+  memberNames: readonly string[];
 }) {
-  // unknown 提示只对用户消息展示（与主人 room-view 同调 mentionDisplayOf，判据一处实现）。
+  // unknown 提示只对用户消息展示且只提「像打错」的词（与主人 room-view 同调 mentionDisplayOf，
+  // 判据一处实现）；「@了你」这类非前缀词静默（0027）。
   const { chips, unknown } = mentionDisplayOf(
     message,
     mentionChipsOf(message.mentions, nameOfMention),
     message.mentions?.unknown ?? [],
+    memberNames,
   );
   const at = Date.parse(message.createdAt);
   const blocks = message.text === "" ? [] : [{ type: "text" as const, text: message.text }];

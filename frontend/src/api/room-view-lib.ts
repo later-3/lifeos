@@ -57,23 +57,44 @@ export function mentionChipsOf(
 }
 
 /**
- * 展示层面：只有用户消息的 @ 才需要「未知成员」提示（R2.1-132）。
+ * 展示层面：只有用户消息的 @ 才需要「未知成员」提示（R2.1-132），
+ * 且只提示「像打错」的词（0027 收窄）。
  *
- * 判据是 `authorType === "user"` 这个结构化字段，不是文本启发式：后端只对用户消息派活
+ * 判据一：`authorType === "user"` 这个结构化字段，不是文本启发式：后端只对用户消息派活
  * （`src/rooms/scheduler.ts` 只认 `authorType === "user"`），Agent 正文里的 @ 无论怎么写
  * （引用别人原话、括号、直引）都不会产生「找这个人」的副作用，对它报「没有叫 … 的成员」
  * 从一开始就无的放矢。已解析的真实成员芯片（agent/user/all）两种消息都保留——那是信息量。
  *
+ * 判据二（0027）：用户消息的 unknown 词只有**是某个成员名的前缀**时才提示——
+ * 后端 parseMentions 只对「全名 + 词边界」命中，打到一半就发送的词（`@cod`、`@小`）
+ * 恰好落 unknown；而「@了你」「@全体」不是任何成员名的前缀，静默，消息照发。
+ * `memberNames` 传渲染点的成员显示名集合（displayName 优先，与 parseMentions 同源）；
+ * **空集合 = 全静默**（访客详情降级态：没有数据就无法断定「像打错」，宁可不提示）。
+ *
+ * 后端 `parseMentions` 大小写**敏感**（`@COD` 不命中 coder）；这里**故意不敏感**——
+ * 我们是「你可能打错了」的提示，不是匹配。**两者不同源是有意的**，不要对齐。
+ *
  * 两个渲染点（主人 `room-view.tsx` / 成员 `guest-room.tsx`）都调这一个函数——
  * 过滤逻辑只许有一处实现，改判据不会只改半边。
  */
-export function mentionDisplayOf<T extends { kind: string }>(
+const isPrefixOfMember = (word: string, names: readonly string[]): boolean =>
+  names.some((name) => name !== "" && name.toLowerCase().startsWith(word.toLowerCase()));
+
+export function mentionDisplayOf<T extends { kind: string; name: string }>(
   message: { authorType: "user" | "agent" },
   chips: T[],
-  unknown: string[],
+  unknown: readonly string[],
+  memberNames: readonly string[],
 ): { chips: T[]; unknown: string[] } {
-  if (message.authorType === "user") return { chips, unknown };
-  return { chips: chips.filter((chip) => chip.kind !== "unknown"), unknown: [] };
+  if (message.authorType !== "user") {
+    return { chips: chips.filter((chip) => chip.kind !== "unknown"), unknown: [] };
+  }
+  const kept = unknown.filter((word) => isPrefixOfMember(word, memberNames));
+  const keptSet = new Set(kept);
+  return {
+    chips: chips.filter((chip) => chip.kind !== "unknown" || keptSet.has(chip.name)),
+    unknown: kept,
+  };
 }
 
 /** 房间的即时状态：谁在跑、谁在排队（位置按 trigger_seq）、谁上一轮失败了。 */

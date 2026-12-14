@@ -43,19 +43,42 @@ test("mention 芯片：以后端解析结果为准，顺序 agents → users →
   assert.deepEqual(mentionChipsOf(undefined, () => ""), []);
 });
 
-test("mention 展示（R2.1-132）：用户消息保留 unknown 提示；Agent 消息滤掉红芯片与红字输入，真实芯片不误伤", () => {
+test("mention 展示（R2.1-132 + 0027 收窄）：用户消息只提示「像打错」的词；Agent 消息全滤，真实芯片不误伤", () => {
   const chips = mentionChipsOf(
     { agents: ["a1"], users: [], all: false, unknown: ["了我"] },
     (kind, id) => (kind === "agent" ? `Agent ${id}` : id),
   );
-  // 用户消息：原样（unknown 红芯片 + 红字输入都在——回归保护：打错名字仍要提示）
-  assert.deepEqual(mentionDisplayOf({ authorType: "user" }, chips, ["了我"]), { chips, unknown: ["了我"] });
+  const names = ["coder", "小明"];
+  // 用户消息 + 非前缀词（@了你）：静默——unknown 与红芯片一起消失（0027 收窄的主场景）
+  const typoSilent = mentionDisplayOf({ authorType: "user" }, chips, ["了我"], names);
+  assert.deepEqual(typoSilent.chips.map((chip) => chip.kind), ["agent"]);
+  assert.deepEqual(typoSilent.unknown, []);
+  // 用户消息 + 前缀词（cod → coder）：保留红芯片 + 红字（真打错的特征）
+  const chipsCod = mentionChipsOf({ agents: [], users: [], all: false, unknown: ["cod"] }, () => "");
+  const typoKept = mentionDisplayOf({ authorType: "user" }, chipsCod, ["cod"], names);
+  assert.deepEqual(typoKept.chips.map((chip) => chip.kind), ["unknown"]);
+  assert.deepEqual(typoKept.unknown, ["cod"]);
+  // 大小写故意不敏感（@COD → coder）：提示层比解析层宽，是有意的，见 mentionDisplayOf 注释
+  const chipsUpper = mentionChipsOf({ agents: [], users: [], all: false, unknown: ["COD"] }, () => "");
+  const upperKept = mentionDisplayOf({ authorType: "user" }, chipsUpper, ["COD"], names);
+  assert.deepEqual(upperKept.unknown, ["COD"]);
+  // 成员名集合为空（访客降级态）：全静默且不崩——宁可不提示，也不报「没有叫…的成员」噪音
+  const empty = mentionDisplayOf({ authorType: "user" }, chipsCod, ["cod"], []);
+  assert.deepEqual(empty, { chips: [], unknown: [] });
   // Agent 消息：unknown 芯片滤掉、unknown 归零（红字块失去输入）；已解析的真实芯片保留
-  const agentShown = mentionDisplayOf({ authorType: "agent" }, chips, ["了我"]);
+  const agentShown = mentionDisplayOf({ authorType: "agent" }, chips, ["了我"], names);
   assert.deepEqual(agentShown.chips.map((chip) => chip.kind), ["agent"]);
   assert.deepEqual(agentShown.unknown, []);
   // mentions 缺失（旧消息）时两分支都安全
-  assert.deepEqual(mentionDisplayOf({ authorType: "agent" }, [], []), { chips: [], unknown: [] });
+  assert.deepEqual(mentionDisplayOf({ authorType: "agent" }, [], [], names), { chips: [], unknown: [] });
+  // 同批混合：前缀词与非前缀词共存，只留前缀词
+  const mixed = mentionDisplayOf(
+    { authorType: "user" },
+    mentionChipsOf({ agents: [], users: [], all: false, unknown: ["cod", "了你"] }, () => ""),
+    ["cod", "了你"],
+    names,
+  );
+  assert.deepEqual(mixed.unknown, ["cod"]);
 });
 
 test("状态：state 读 → presence（running 第一个、pending 保序）", () => {
