@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  applyRoomTurn, isSoloRoomOf, memberDisplayNameOf, membersSummaryOf, mentionChipsOf, mergeRoomMessages, presenceOf, sendFailureTextOf,
+  applyRoomTurn, isSoloRoomOf, memberDisplayNameOf, membersSummaryOf, mentionChipsOf, mentionDisplayOf, mergeRoomMessages, presenceOf, sendFailureTextOf,
 } from "../src/api/room-view-lib.ts";
 
 const message = (id, seq, extra = {}) => ({
@@ -43,6 +43,21 @@ test("mention 芯片：以后端解析结果为准，顺序 agents → users →
   assert.deepEqual(mentionChipsOf(undefined, () => ""), []);
 });
 
+test("mention 展示（R2.1-132）：用户消息保留 unknown 提示；Agent 消息滤掉红芯片与红字输入，真实芯片不误伤", () => {
+  const chips = mentionChipsOf(
+    { agents: ["a1"], users: [], all: false, unknown: ["了我"] },
+    (kind, id) => (kind === "agent" ? `Agent ${id}` : id),
+  );
+  // 用户消息：原样（unknown 红芯片 + 红字输入都在——回归保护：打错名字仍要提示）
+  assert.deepEqual(mentionDisplayOf({ authorType: "user" }, chips, ["了我"]), { chips, unknown: ["了我"] });
+  // Agent 消息：unknown 芯片滤掉、unknown 归零（红字块失去输入）；已解析的真实芯片保留
+  const agentShown = mentionDisplayOf({ authorType: "agent" }, chips, ["了我"]);
+  assert.deepEqual(agentShown.chips.map((chip) => chip.kind), ["agent"]);
+  assert.deepEqual(agentShown.unknown, []);
+  // mentions 缺失（旧消息）时两分支都安全
+  assert.deepEqual(mentionDisplayOf({ authorType: "agent" }, [], []), { chips: [], unknown: [] });
+});
+
 test("状态：state 读 → presence（running 第一个、pending 保序）", () => {
   const presence = presenceOf({
     members: [], cursors: [],
@@ -71,7 +86,7 @@ test("状态：queued → running → done，另一 agent 的排队不被挤掉"
   assert.deepEqual(presence.errors, {});
 });
 
-test("状态：error 记行内错误；下一条 running 清掉它；旧 triggerSeq 的终态不误清新的 running", () => {
+test("状态：error 记行内错误；下一条 running 清掉它（B2）；旧 triggerSeq 的终态不误清新的 running", () => {
   let presence = presenceOf({ members: [], cursors: [], running: [{ agentId: "a1", triggerSeq: 9 }] });
   presence = applyRoomTurn(presence, { agentId: "a1", triggerSeq: 9, state: "error" });
   assert.deepEqual(presence.errors, { a1: 9 });
@@ -85,6 +100,24 @@ test("状态：error 记行内错误；下一条 running 清掉它；旧 trigger
 
   presence = applyRoomTurn(presence, { agentId: "a2", triggerSeq: 12, state: "error" });
   assert.deepEqual(presence.errors, { a2: 12 });
+});
+
+test("状态（R2.1-132 · B1）：error 后该 agent 的 done 清掉错误（横幅不再永久挂着）；skipped 同；别的 agent 的终态不误清", () => {
+  // B1 主场景：一轮失败（横幅挂着）→ 事件丢失后只收到 done → 错误被清，横幅消失
+  let presence = presenceOf({ members: [], cursors: [] });
+  presence = applyRoomTurn(presence, { agentId: "a1", triggerSeq: 9, state: "error" });
+  assert.deepEqual(presence.errors, { a1: 9 });
+  presence = applyRoomTurn(presence, { agentId: "a1", triggerSeq: 9, state: "done" });
+  assert.deepEqual(presence.errors, {});
+  // skipped（成员被移出结算）同样落终态：错误一并清
+  presence = applyRoomTurn(presence, { agentId: "a1", triggerSeq: 10, state: "error" });
+  assert.deepEqual(presence.errors, { a1: 10 });
+  presence = applyRoomTurn(presence, { agentId: "a1", triggerSeq: 10, state: "skipped" });
+  assert.deepEqual(presence.errors, {});
+  // 边界：a2 的 done 只清 a2 自己的 key，不碰 a1 的错误
+  presence = applyRoomTurn(presence, { agentId: "a1", triggerSeq: 11, state: "error" });
+  presence = applyRoomTurn(presence, { agentId: "a2", triggerSeq: 12, state: "done" });
+  assert.deepEqual(presence.errors, { a1: 11 });
 });
 
 test("发送失败文案：超时/网络/5xx/4xx 各说各的，不把 5xx 说成不存在", () => {

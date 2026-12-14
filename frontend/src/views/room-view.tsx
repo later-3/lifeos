@@ -41,7 +41,7 @@ import { failureTextOf, type LoadFailure } from "../api/fetch-timeout";
 import { logger } from "../api/logger";
 import { relativeTime } from "../api/relative-time";
 import {
-  applyRoomTurn, loadEarlierMessages, loadRoomState, loadRoomThread, memberDisplayNameOf, memberOpFailureTextOf, mentionChipsOf,
+  applyRoomTurn, loadEarlierMessages, loadRoomState, loadRoomThread, memberDisplayNameOf, memberOpFailureTextOf, mentionChipsOf, mentionDisplayOf,
   mergeRoomMessages, presenceOf, sendFailureTextOf, sendRoomMessage, type RoomPresence,
 } from "../api/room-view";
 import type { RoomMember, RoomMessage, RoomRecord } from "../api/rooms";
@@ -534,8 +534,13 @@ function RoomMessageRow({ message, avatarOf, name, nameOfMention }: {
   name: string;
   nameOfMention: (kind: "agent" | "user", id: string) => string;
 }) {
-  const chips = mentionChipsOf(message.mentions, nameOfMention);
-  const unknown = message.mentions?.unknown ?? [];
+  // unknown 提示只对用户消息展示（判据在 mentionDisplayOf，一处实现）：Agent 正文里的 @ 不派活，
+  // 引用别人原话（如「@了我」）不算找这个人；已解析的真实成员芯片两种消息都保留。
+  const { chips, unknown } = mentionDisplayOf(
+    message,
+    mentionChipsOf(message.mentions, nameOfMention),
+    message.mentions?.unknown ?? [],
+  );
   const at = Date.parse(message.createdAt);
   const avatar = avatarOf(message.authorType, message.authorId, name);
   const blocks = message.text === "" ? [] : [{ type: "text" as const, text: message.text }];

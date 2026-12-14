@@ -56,11 +56,31 @@ export function mentionChipsOf(
   return chips;
 }
 
+/**
+ * 展示层面：只有用户消息的 @ 才需要「未知成员」提示（R2.1-132）。
+ *
+ * 判据是 `authorType === "user"` 这个结构化字段，不是文本启发式：后端只对用户消息派活
+ * （`src/rooms/scheduler.ts` 只认 `authorType === "user"`），Agent 正文里的 @ 无论怎么写
+ * （引用别人原话、括号、直引）都不会产生「找这个人」的副作用，对它报「没有叫 … 的成员」
+ * 从一开始就无的放矢。已解析的真实成员芯片（agent/user/all）两种消息都保留——那是信息量。
+ *
+ * 两个渲染点（主人 `room-view.tsx` / 成员 `guest-room.tsx`）都调这一个函数——
+ * 过滤逻辑只许有一处实现，改判据不会只改半边。
+ */
+export function mentionDisplayOf<T extends { kind: string }>(
+  message: { authorType: "user" | "agent" },
+  chips: T[],
+  unknown: string[],
+): { chips: T[]; unknown: string[] } {
+  if (message.authorType === "user") return { chips, unknown };
+  return { chips: chips.filter((chip) => chip.kind !== "unknown"), unknown: [] };
+}
+
 /** 房间的即时状态：谁在跑、谁在排队（位置按 trigger_seq）、谁上一轮失败了。 */
 export type RoomPresence = {
   running?: { agentId: string; triggerSeq: number };
   pending: Array<{ agentId: string; triggerSeq: number }>;
-  /** agentId → 失败的 triggerSeq（下一条消息/下一轮开始时清掉）。 */
+  /** agentId → 失败的 triggerSeq（新一轮开始 running 或该轮到达终态 done/skipped 时清掉）。 */
   errors: Record<string, number>;
 };
 
@@ -77,7 +97,9 @@ export function presenceOf(state: RoomState): RoomPresence {
  * `room_turn` 事件 → 新状态。事件状态：`queued | running | done | error | skipped`（B2 四种；
  * 0034 增 skipped = 成员被移出时 removeMember 结算）：
  * - running：该 Agent 从排队里拿走，进 running；清掉它上一轮的错误；
- * - done/error：running 结束；error 记一条行内错误（事件里**没有**原因文本，UI 只说"失败了"）；
+ * - done/error/skipped：running 结束；error 记一条行内错误（事件里**没有**原因文本，UI 只说"失败了"）；
+ *   done/skipped 同样清掉该 Agent 的错误（R2.1-132：终态到达 = 之前的失败不再是当前状态，
+ *   否则事件丢失/重连后横幅永久挂着——与 running 同一个 delete，不存在第二份清理实现）；
  * - queued：入队（B2 目前不发这个事件，保留分支：收到时不把正在跑的挤掉）；
  * - skipped：落到与 done/error 同一段（清 running/pending、不记错误）—— 移出成员后状态归零、不报错。
  */
@@ -95,9 +117,10 @@ export function applyRoomTurn(
     delete errors[turn.agentId];
     return { running: { agentId: turn.agentId, triggerSeq: turn.triggerSeq }, pending: withoutPending, errors };
   }
-  // done | error
+  // done | error | skipped
   const errors = { ...presence.errors };
   if (turn.state === "error") errors[turn.agentId] = turn.triggerSeq;
+  else delete errors[turn.agentId]; // done|skipped：终态到达，与 running 同一个 delete（R2.1-132）
   const running = presence.running !== undefined
     && presence.running.agentId === turn.agentId
     && presence.running.triggerSeq === turn.triggerSeq
