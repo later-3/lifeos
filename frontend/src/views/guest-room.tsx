@@ -11,10 +11,17 @@
  *
  * ## 刻意不做（owner 专属 / R3 边界）
  *
- * 无成员管理、无分享卡片、无 @补全 UI、无"加载更早"分页（首屏窗口 50 条，够访客上下文；
+ * 无成员管理、无分享卡片、无"加载更早"分页（首屏窗口 50 条，够访客上下文；
  * 主人侧的分页留给主人视图）。
+ *
+ * ## 成员可见性（0026 · R2.1-134）
+ *
+ * 0020 的「无 @补全 UI」取舍撤销（R2 承诺是 member 能看能说**能 @ Agent**）：@ 补全候选与
+ * 只读成员面板的数据都来自已拉到的 `detail.members`（不新增请求）；补全逻辑仍只有 `Composer`
+ * 一份（这里只喂数据，主人 room-view 同参同形）；成员面板走 `RoomMembersDrawer` 只读形态——
+ * 不传 agentOptions/onAddAgents/onRemove，管理控件结构性不存在（不传 props = 不渲染，非 disabled 冒充）。
  */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { guestAuth, guestErrorText } from "../api/guest";
 import {
   loadGuestRoomDetail, loadGuestRoomMessages, markGuestRoomRead, memberNameMapOf, sendGuestRoomMessage,
@@ -22,12 +29,13 @@ import {
 import { isRoomFrame, type GuestFrame, type GuestLiveStore } from "../api/guest-live";
 import { mergeRoomMessages, mentionChipsOf, mentionDisplayOf } from "../api/room-view-lib";
 import { relativeTime } from "../api/relative-time";
-import type { RoomMessage } from "../api/rooms";
+import type { RoomMember, RoomMessage } from "../api/rooms";
 import type { Principal } from "../principal";
 import { AppIcon } from "../design/icons";
 import { Button, EmptyState, IconButton, Skeleton, Spinner } from "../design/ui";
 import { useToast } from "../design/toast";
 import { Composer, type ComposerHandle } from "./Composer";
+import { RoomMembersDrawer } from "./room-members-drawer";
 import { MessageView } from "./Message";
 import { AgentAvatar } from "./agent-avatar";
 import { UserAvatar } from "./user-avatar";
@@ -51,6 +59,8 @@ export function GuestRoom({ room, principal, live, onBackToSessions }: {
   const alive = useRef(true);
   const [messages, setMessages] = useState<RoomMessage[]>();
   const [failure, setFailure] = useState<string>();
+  const [members, setMembers] = useState<RoomMember[]>([]);
+  const [membersOpen, setMembersOpen] = useState(false);
   const [memberNames, setMemberNames] = useState<Map<string, string>>(new Map());
   const [memberCount, setMemberCount] = useState<number>();
   const [sending, setSending] = useState(false);
@@ -85,6 +95,7 @@ export function GuestRoom({ room, principal, live, onBackToSessions }: {
       if (detail !== undefined) {
         setMemberNames(memberNameMapOf(detail));
         setMemberCount(detail.members.length);
+        setMembers(detail.members); // 0026：补全候选与只读面板同源（不新增请求）
       }
       const lastSeq = items.at(-1)?.seq ?? 0;
       if (lastSeq > 0) pushRead(lastSeq);
@@ -97,6 +108,7 @@ export function GuestRoom({ room, principal, live, onBackToSessions }: {
 
   useEffect(() => {
     setMessages(undefined);
+    setMembers([]);
     setMemberNames(new Map());
     setMemberCount(undefined);
     lastReadSeq.current = 0;
@@ -134,11 +146,29 @@ export function GuestRoom({ room, principal, live, onBackToSessions }: {
     return authorId; // 详情失败时的诚实降级：显示 id，不编名字
   }, [memberNames, principal.user.id, principal.user.username]);
 
-  const avatarOf = useCallback((message: RoomMessage): ReactNode => {
-    const name = nameOf(message.authorType, message.authorId);
-    if (message.authorType === "agent") return <AgentAvatar id={message.authorId} name={name} size={AVATAR_SIZE} />;
-    return <UserAvatar profile={{ id: message.authorId, name, avatar: null }} size={AVATAR_SIZE} />;
-  }, [nameOf]);
+  /** 头像唯一实现（时间线与成员面板共用，0026 抽出）：Agent=AgentAvatar、用户=UserAvatar。 */
+  const avatarOfPrincipal = useCallback((type: "user" | "agent", id: string, name: string): ReactNode => {
+    if (type === "agent") return <AgentAvatar id={id} name={name} size={AVATAR_SIZE} />;
+    return <UserAvatar profile={{ id, name, avatar: null }} size={AVATAR_SIZE} />;
+  }, []);
+
+  const avatarOf = useCallback((message: RoomMessage): ReactNode =>
+    avatarOfPrincipal(message.authorType, message.authorId, nameOf(message.authorType, message.authorId)),
+  [avatarOfPrincipal, nameOf]);
+
+  /** 成员面板行名：与作者名同一份 nameOf（displayName 优先、id 诚实降级）——名字只此一处来源。 */
+  const nameOfMember = useCallback((member: RoomMember) => nameOf(member.principalType, member.principalId), [nameOf]);
+
+  /**
+   * @ 补全候选（0026）：形状与主人 room-view 同一份；名字走 nameOfMember ——
+   * 取后端 `displayName`，与插入正文的名字**同一份**（后端 parseMentions 才解析得到）。
+   * 详情失败时为空数组：Composer 的补全整块自然关闭（判据 length > 0），placeholder 也不宣传 @。
+   */
+  const mentionMembers = useMemo(() => members.map((member) => ({
+    agentId: member.principalId,
+    name: nameOfMember(member),
+    kind: member.principalType === "agent" ? "Agent" : "人",
+  })), [members, nameOfMember]);
 
   const send = useCallback(async (raw: string) => {
     const text = raw.trim();
@@ -151,6 +181,7 @@ export function GuestRoom({ room, principal, live, onBackToSessions }: {
       const message = await sendGuestRoomMessage(room.id, text);
       if (!alive.current) return;
       composerRef.current?.clear();
+      composerRef.current?.clearMention(); // 与主人 send 对称：结构化选中不跨条目留悬
       setMessages((current) => mergeRoomMessages(current ?? [], [message]));
       setOptimistic(undefined); // 权威条目落位
       if (typeof message.seq === "number") pushRead(message.seq);
@@ -175,16 +206,24 @@ export function GuestRoom({ room, principal, live, onBackToSessions }: {
   return (
     <section data-testid="guest-room" data-room-id={room.id} className="flex h-full min-w-0 flex-1 flex-col bg-surface"
       aria-label={`房间 ${room.title}`}>
-      {/* 顶部：房间名 + 回会话 + 登出。没有任何管理入口（分享/成员管理是 owner 的）。 */}
+      {/* 顶部：房间名 + 只读成员入口 + 回会话 + 登出。成员条是真 button（键盘 Enter/Space 免费，
+          aria-label 提供可访问名，主人成员条同款）；分享/成员管理仍是 owner 专属，访客只读。 */}
       <header className="flex min-h-11 shrink-0 items-center gap-2 border-b border-line px-4 max-sm:pt-safe">
         <IconButton label="返回会话列表" onClick={onBackToSessions} data-testid="guest-room-back">
           <AppIcon name="arrow-left" size={18} />
         </IconButton>
         <div className="min-w-0">
           <h2 className="truncate text-body font-semibold text-ink-900" data-testid="guest-room-title">{room.title}</h2>
-          <p className="truncate text-micro text-ink-500" data-testid="guest-room-subtitle">
-            房间{memberCount !== undefined ? ` · ${memberCount} 位成员` : ""}
-          </p>
+          {memberCount !== undefined ? (
+            <button type="button" data-testid="guest-room-members" title="查看房间成员"
+              onClick={() => setMembersOpen(true)} aria-label={`房间成员（${memberCount} 位），点开查看`}
+              className="cursor-pointer truncate bg-transparent text-left text-micro text-ink-500 hover:text-ink-700">
+              房间 · {memberCount} 位成员
+            </button>
+          ) : (
+            // 详情没拉到（降级）：没有成员数据就不开面板，维持纯文本。
+            <p className="truncate text-micro text-ink-500" data-testid="guest-room-subtitle">房间</p>
+          )}
         </div>
         <Button size="sm" className="ml-auto" data-testid="guest-room-sessions" onClick={onBackToSessions}>
           <AppIcon name="message-circle" size={14} />会话
@@ -259,6 +298,7 @@ export function GuestRoom({ room, principal, live, onBackToSessions }: {
             onRemoveAttachment={() => { /* 没有附件可移除 */ }}
             commentRefs={[]}
             onRemoveCommentRef={() => { /* 访客没有检视评论 */ }}
+            mentionMembers={mentionMembers}
             busy={sending}
             isMobile={isMobile}
             showAttachButton={true}
@@ -266,11 +306,18 @@ export function GuestRoom({ room, principal, live, onBackToSessions }: {
             draftMode={false}
             canSendWithoutText={false}
             projectSelected={true}
-            placeholder="发消息 · Enter 发送 · Shift+Enter 换行"
+            placeholder={members.length > 0 ? "发消息 · @ 提到成员" : "发消息 · Enter 发送 · Shift+Enter 换行"}
             onComposingChange={() => { /* 全局 Esc 打断对访客无意义 */ }}
           />
         </div>
       </footer>
+
+      {/* 只读成员面板（0026）：只传四个只读 props —— 不传 agentOptions/onAddAgents/onRemove，
+          面板内「添加成员」区块与「移出」按钮结构性不渲染（room-members-drawer canManage 判据）。 */}
+      {membersOpen && (
+        <RoomMembersDrawer members={members} nameOfMember={nameOfMember} avatarOf={avatarOfPrincipal}
+          onClose={() => setMembersOpen(false)} />
+      )}
     </section>
   );
 }

@@ -654,12 +654,14 @@ async function ownerPageWithCaps(canAdmin, canWrite) {
   await page.waitForTimeout(900);
   check("R1 探测到房间 → 默认进房间视图（不落 1:1 空态）", (await page.locator('[data-testid="guest-room"]').count()) === 1);
   check("R2 房间名与成员数来自探测/详情", ((await page.locator('[data-testid="guest-room-title"]').innerText().catch(() => "")) === "前端组同步")
-    && ((await page.locator('[data-testid="guest-room-subtitle"]').innerText().catch(() => "")).includes("3")));
+    && ((await page.locator('[data-testid="guest-room-members"]').innerText().catch(() => "")).includes("3")));
   check("R3 进房先拉历史：房主的话在场（含 agent 作者行）", (await page.locator('[data-testid="guest-room-message"]').count()) === 2
     && await page.locator('[data-testid="guest-room-message"][data-author-type="user"][data-author-id="usr_owner"]').count() === 1);
   const headerButtons = await page.evaluate(() => [...document.querySelectorAll('[data-testid="guest-room"] header button')]
     .map((button) => button.getAttribute("aria-label") ?? button.textContent?.trim() ?? ""));
-  check("R4 无任何管理入口（头部只有 返回/会话/登出）", headerButtons.join("|") === "返回会话列表|会话|登出", headerButtons.join("|"));
+  // 0026：头部多了一个只读成员入口（「点开查看」，无管理语义）；管理入口仍然一个不许有。
+  check("R4 无任何管理入口（头部只有 返回/成员查看(只读)/会话/登出）",
+    headerButtons.join("|") === "返回会话列表|房间成员（3 位），点开查看|会话|登出", headerButtons.join("|"));
 
   // 发言：Composer 填入 → Enter → 乐观上屏 → POST 回包后权威落位、乐观撤除、输入框清空
   const composer = page.locator('[data-testid="guest-room"] textarea').first();
@@ -694,6 +696,52 @@ async function ownerPageWithCaps(canAdmin, canWrite) {
     messages: await page.locator('[data-testid="guest-room-message"]').count(),
   };
   check("R9 刷新后仍在房间视图、历史完整不重复", afterReload.room === 1 && afterReload.messages === 3, JSON.stringify(afterReload));
+
+  // —— 0026（R2.1-134）：@ 补全 + 只读成员面板 ——
+  // R10：打 @ 出候选。fixture 上 displayName 与 principalId 不同字串（Life OS Agent vs lifeosagent），
+  // 取错字段必红；候选数据来自已拉的详情（calls 里不应出现新的 /api/rooms/:id 之外的成员请求）。
+  const callsBeforeMention = calls.length;
+  const composerM = page.locator('[data-testid="guest-room"] textarea').first();
+  await composerM.click();
+  await composerM.fill("@");
+  await page.waitForSelector('[data-testid="mention-palette"]', { timeout: 4000 });
+  const palette = await page.evaluate(() => ({
+    rows: document.querySelectorAll('[data-testid="mention-palette"] [data-testid^="mention-member-"]').length,
+    agentRow: document.querySelector('[data-testid="mention-member-lifeosagent"]')?.textContent ?? "",
+  }));
+  check("R10 打 @ → 补全候选列出全部成员（含 Agent 行与角色徽章）",
+    palette.rows === 3 && palette.agentRow.includes("Life OS Agent") && palette.agentRow.includes("Agent"), JSON.stringify(palette));
+  check("R10b 候选零新增请求（数据来自已拉的 detail.members）", calls.length === callsBeforeMention, JSON.stringify(calls.slice(callsBeforeMention)));
+  // R11：选候选 → 插入正文的名字 = displayName（与后端解析同一份；插入含尾随空格，主人 pickMention 同款）。
+  await page.locator('[data-testid="mention-member-lifeosagent"]').click();
+  const inserted = await composerM.inputValue();
+  check("R11 选候选 → 插入「@Life OS Agent 」（displayName，非 id/username）", inserted === "@Life OS Agent ", JSON.stringify(inserted));
+  // R12：发送原文 = 插入文本（send trim 后）。mock 只回显不解析（不 reimplement parseMentions）；
+  // 真后端对 @displayName 的解析由 ui-room-mentions owner 段隔离实例证明（guest 与 owner 同端点同正文形状）。
+  const postedM = page.waitForResponse((r) => r.url().includes("/api/rooms/room_demo/messages") && r.request().method() === "POST", { timeout: 6000 }).catch(() => null);
+  await composerM.press("Enter");
+  const postM = await postedM;
+  const sentText = postM !== null ? ((JSON.parse(postM.request()?.postData() ?? "{}").text) ?? null) : null;
+  check("R12 POST 原文 = 插入的 @名字（前端不转换）", postM !== null && sentText === "@Life OS Agent", JSON.stringify(sentText));
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid="guest-room-message"]').length === 4, { timeout: 6000 }).catch(() => {});
+  check("R12b 发送后该行无 unknown 红字", await page.locator('[data-testid="guest-room-message"]').last().locator('[data-testid="guest-room-unknown-mention"]').count() === 0);
+  // R13：顶栏成员条可点 → 只读面板列出成员（头像+名字+角色由宿主下发）。
+  await page.locator('[data-testid="guest-room-members"]').click();
+  await page.waitForSelector('[data-testid="room-members-list"]', { timeout: 4000 });
+  const drawerRows = await page.evaluate(() => [...document.querySelectorAll('[data-testid="room-members-list"] li')].map((li) => li.textContent ?? ""));
+  check("R13 面板列出 3 位成员（房主/Life OS Agent/小明）",
+    drawerRows.length === 3 && drawerRows.join("|").includes("房主") && drawerRows.join("|").includes("Life OS Agent") && drawerRows.join("|").includes("小明"), JSON.stringify(drawerRows));
+  // R14：结构性只读 —— 管理控件根本不在 DOM（不传 props = 不渲染），不是 disabled 冒充。
+  const readonly = await page.evaluate(() => ({
+    add: document.querySelectorAll('[data-testid="room-members-add"]').length,
+    removes: document.querySelectorAll('[data-testid^="room-member-remove-"]').length,
+    addSubmit: document.querySelectorAll('[data-testid="room-add-submit"]').length,
+  }));
+  check("R14 无任何管理入口（添加区块/移出按钮都不在 DOM）", readonly.add === 0 && readonly.removes === 0 && readonly.addSubmit === 0, JSON.stringify(readonly));
+  await page.keyboard.press("Escape");
+  await page.waitForSelector('[data-testid="room-members-list"]', { state: "detached", timeout: 4000 }).catch(() => {});
+  check("R14b Esc 关面板（Modal 栈顶处理复用）", (await page.locator('[data-testid="room-members-list"]').count()) === 0);
+
   await context.close();
 }
 
