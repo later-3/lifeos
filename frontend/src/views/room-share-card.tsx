@@ -3,6 +3,8 @@
  *
  * - **三态结构互斥**（frontend 2.32）：`loading`（GET 未回）/ `empty`（share=null，确实无链接）
  *   / `ready`（有链接）三选一分支，不用 `undefined` 兼作"未拿到"；
+ * - **失败也到达 loaded**（R2-fix-128 · D3）：GET 失败 → phase 置 loaded + 错误条（`failureTextOf`，
+ *   api.md 2.3 的一处实现）+ 重试。不造 `timeout` 态——spinner 永转的根因就是失败不落 loaded；
  * - **回显不猜状态**（任务书硬约束）：打开即 GET；生成/撤销/轮换的**每次变更后**再 GET 回读；
  * - **轮换 = DELETE → POST（原设置）→ GET**：后端「同设置 POST=复用」，想换一条必须先撤；
  *   中途失败（旧码已撤、新码没建成）不静默变空态——警示条明说「链接已撤销，请重新生成」
@@ -19,6 +21,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { copyText } from "../api/clipboard";
 import { deleteRoomShare, fetchRoomShare, upsertRoomShare, type RoomShare } from "../api/rooms";
+import { failureTextOf } from "../api/fetch-timeout";
 import { expiryParamOf, maxUsesParamOf, shareModeOf } from "../api/room-share-lib";
 import { relativeTime } from "../api/relative-time";
 import { ConfirmDialog, Modal } from "../design/overlay";
@@ -45,7 +48,10 @@ export function RoomShareCard({ roomId, roomTitle, onClose }: RoomShareCardProps
   const reload = useCallback(async () => {
     const result = await fetchRoomShare(roomId);
     if (!result.ok) {
-      setLoadFailure(`读不到分享链接：${result.failure.message ?? result.failure.kind}`);
+      // 失败也置 loaded（D3）：phase 停在 loading = spinner 永转，错误条与重试永远走不到。
+      // 文案用 failureTextOf（一处实现），不手拼 kind 字符串给用户看裸 "http"。
+      setLoadFailure(failureTextOf(result.failure));
+      setPhase("loaded");
       return;
     }
     setLoadFailure(undefined);
@@ -131,7 +137,8 @@ export function RoomShareCard({ roomId, roomTitle, onClose }: RoomShareCardProps
           {loadFailure !== undefined && (
             <div className="flex items-center justify-between gap-2 rounded-inner bg-danger-soft px-2.5 py-2 text-micro text-danger">
               <span>{loadFailure}</span>
-              <MicroButton tone="accent" onClick={() => void reload()}>重试</MicroButton>
+              {/* 重试回到 loading（反馈：看得见在重试），结果无论成败都落 loaded —— D3。 */}
+              <MicroButton tone="accent" onClick={() => { setPhase("loading"); void reload(); }}>重试</MicroButton>
             </div>
           )}
           {mode === "empty" ? (
@@ -141,7 +148,10 @@ export function RoomShareCard({ roomId, roomTitle, onClose }: RoomShareCardProps
                   链接已撤销，未生成新的——请重新点「生成链接」。
                 </p>
               )}
-              <p className="text-body text-ink-700">还没有分享链接。生成后把链接发给要进房的人。</p>
+              {/* 读不到时不该断言「还没有」：失败期间这句确定性文案隐藏，由错误条说话（D3）。 */}
+              {loadFailure === undefined && (
+                <p className="text-body text-ink-700">还没有分享链接。生成后把链接发给要进房的人。</p>
+              )}
               <div className="flex flex-col gap-3 sm:flex-row">
                 <div className="min-w-0 flex-1">
                   <Field label="有效期" hint="默认 30 天（后端 INVITE_TTL_DAYS）；到期后注册和凭码登录不再被接受。">
