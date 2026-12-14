@@ -653,8 +653,9 @@ async function ownerPageWithCaps(canAdmin, canWrite) {
   await page.goto(`${APP_URL}/g/K7QM9XPW4TRZ`, { waitUntil: "networkidle" });
   await page.waitForTimeout(900);
   check("R1 探测到房间 → 默认进房间视图（不落 1:1 空态）", (await page.locator('[data-testid="guest-room"]').count()) === 1);
-  check("R2 房间名与成员数来自探测/详情", ((await page.locator('[data-testid="guest-room-title"]').innerText().catch(() => "")) === "前端组同步")
-    && ((await page.locator('[data-testid="guest-room-members"]').innerText().catch(() => "")).includes("3")));
+  check("R2 房间名与成员数来自探测/详情（0027：成员条改头像条，数在 aria-label）", ((await page.locator('[data-testid="guest-room-title"]').innerText().catch(() => "")) === "前端组同步")
+    && ((await page.locator('[data-testid="guest-room-members"]').getAttribute("aria-label").catch(() => "")).includes("3 位"))
+    && ((await page.locator('[data-testid="guest-room-members"] [data-testid^="room-member-"]').count()) === 3));
   check("R3 进房先拉历史：房主的话在场（含 agent 作者行）", (await page.locator('[data-testid="guest-room-message"]').count()) === 2
     && await page.locator('[data-testid="guest-room-message"][data-author-type="user"][data-author-id="usr_owner"]').count() === 1);
   const headerButtons = await page.evaluate(() => [...document.querySelectorAll('[data-testid="guest-room"] header button')]

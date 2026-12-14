@@ -77,8 +77,16 @@ async function main() {
   await page.getByTestId("room-view").waitFor({ state: "visible" });
 
   // 开成员面板：solo 态（只有房主 → EmptyState 分支）+ 添加区块 + 可选 Agent。
+  // 0027 硬要求：打开抽屉即刷新（0022 行为，refreshMembers 走 GET /state）——
+  // 成员条搬进共享组件后，刷新必须仍在调用点闭包里；断言方式 = 计数「点击后新出现的 state GET」。
+  let stateGetsAfterOpen = 0;
+  page.on("request", (r) => {
+    if (r.url().includes(`/api/rooms/${created.id}/state`) && r.method() === "GET") stateGetsAfterOpen += 1;
+  });
   await page.getByTestId("room-members").click();
   await page.getByTestId("room-members-solo").waitFor({ state: "visible" });
+  await page.waitForResponse((r) => r.url().includes(`/api/rooms/${created.id}/state`) && r.method() === "GET", { timeout: 4000 }).catch(() => null);
+  check("打开抽屉即刷新：点成员条又发了一次 state GET（0022 行为保留，0027 共享组件不碰业务）", stateGetsAfterOpen >= 1, `gets=${stateGetsAfterOpen}`);
   check("面板打开：solo 态（只有你）", true);
   check("面板打开：有「添加成员」区块（owner）", await page.getByTestId("room-members-add").isVisible());
   check("可选 Agent 列出 lifeosagent", await page.getByTestId("room-add-agent-lifeosagent").isVisible());
