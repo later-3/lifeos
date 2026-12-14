@@ -67,6 +67,7 @@ export const TOOL_POLICY: readonly ToolPolicy[] = [
   // ── 多 Agent 协作 ───────────────────────────────────────────────────────
   all("lifeos_send"),
   all("lifeos_delegate"),
+  all("lifeos_receipts", "只读：查自己欠的回执与在等的 delegate 子任务（R1-126）"),
   all("lifeos_agent_list"),
   all("lifeos_ask_list"),
   // ── 检视 ────────────────────────────────────────────────────────────────

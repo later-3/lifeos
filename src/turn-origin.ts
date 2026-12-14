@@ -408,13 +408,17 @@ export function speakerSection(origin: TurnOrigin, options: { role?: SpeakerRole
 }
 
 /**
- * 派活的回执要求句（工具-120 · Task 0031）。语义是 **OR 判定**：
+ * 派活的回执要求句（工具-120 · Task 0031；R1-126 补第三层）。语义是 **OR 判定 + 三层保证**：
  * - `"required"` → 完成后必须 back；
  * - `"none"`（或老数据缺省）→ 不要求，但**正文另行要求回执时仍以正文为准**；
  * - 两处都没提 → 不回不算违规。
+ *
+ * R1-126：required 时补一句三层保证的第三层——你主动发的是详细结论；不发则系统代发一条只有结论的兑底
+ * （设计 §10-1）。写进来是为了让执行者在收到派活那一刻就知道兑底存在：主动回执能带上过程与验证，
+ * 兑底只有一句话结论——不是替代品。
  */
 function receiptSentenceOf(expectsReceipt: "required" | "none" | undefined): string {
   return expectsReceipt === "required"
-    ? "。本条派活：要求回执（receipt=\"required\"）→ 完成后必须 lifeos_send({session:{kind:\"back\"}})"
+    ? "。本条派活：要求回执（receipt=\"required\"）→ 完成后必须 lifeos_send({session:{kind:\"back\"}})；你主动发的是详细结论，不发则系统在本轮收尾时代发一条只有结论的兑底回执（兑底不是替代品，丢了过程与验证）"
     : "。本条派活：不要求回执（receipt=\"none\"）→ 若消息正文另行要求回执，仍以正文为准（OR 判定）";
 }
