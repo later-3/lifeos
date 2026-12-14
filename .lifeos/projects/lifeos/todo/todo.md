@@ -200,3 +200,7 @@
   3. **回执兜底叠加**：R1-126 的兜底回执 + 主动回执是否各发一次（同一 callId 未去重）。
   **判据**：同一 `callId` 在目标会话里**出现次数 = 1**（现在实测 >1）。查 `src/queue-dispatch.ts` + `src/agent-tools.ts` 的 dispatch 路径。
   **顺带的口径改进（立刻可用）**：**确认类 / 放行类消息一律 `receipt: "none"`**——只在需要结论时才要回执。
+  **已排除一处**（2026-12-15 我核过）：`takeQueuedBatch`（`src/session-queue.ts:316-329`）在 `serial` 锁内**读-删-写**，
+  取走的条目会从队列里移除——**不是"队列没删导致重投"**。
+  剩余可疑：① 投递成功率判据（`dispatchPeerTurn` 在目标忙时反复入队？）；② 上层重试；③ 回执与原文各算一条。
+  **追加判据**：在目标会话的 `state/queued/<agent>/<session>.json` 里，同一 `text` 的条目数应为 1。
