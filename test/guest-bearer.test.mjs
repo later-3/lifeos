@@ -155,7 +155,7 @@ test("负例1b：非 Bearer scheme（Basic）+ cookie 有效 → 401（同样不
   assert.equal(response.status, 401, `非 Bearer scheme 不得回落 cookie：${JSON.stringify(response.body)}`);
 });
 
-test("负例2：撤销后的 Bearer → guest API 401；rooms 同 token 发言作者不再是该访客（loopback 回落 owner 是既有身份语义）", async () => {
+test("负例2：撤销后的 Bearer → guest API 401；rooms 侧 token 已失效（loopback 例外：回落 owner 是既有身份语义，远程无凭据由 identityGate 拒 401）", async () => {
   const guest = await registerGuest("bearer-revoke");
   const out = await api("/api/guest/logout", { ...bearer(guest.token), method: "POST" });
   assert.equal(out.status, 200, `Bearer logout 应 200：${JSON.stringify(out.body)}`);
@@ -163,9 +163,11 @@ test("负例2：撤销后的 Bearer → guest API 401；rooms 同 token 发言�
   const me = await api("/api/guest/me", bearer(guest.token));
   assert.equal(me.status, 401, "登出后 /me 应 401（登出对无头客户端不是假动作）");
   assert.equal(me.body.error?.code, "invalid_credentials");
-  // rooms 侧：token 已撤销，guest 解析失败 → 本机回环按既有语义回落 owner（requireLogin=false）；
-  // 断言“作者 ≠ 该访客”即捕捉了 Bearer 已失效（若仍生效，作者会是访客）。
-  // 远程场景的 401 由 identityGate 拒 anonymous ——既有闸门，不属本任务验收（requireLogin=true 后 loopback 同拒）。
+  // rooms 侧：token 已撤销，guest 解析失败 → 本机回环按既有身份语义回落 owner（requireLogin=false 时本机=主人，
+  // identity.ts 的 anonymous-local 设计，不是本次引入的洞）；断言“作者 ≠ 该访客”即捕捉了 Bearer 已失效
+  // （若仍生效，作者会是访客）。
+  // 远程场景的拒绝由 identityGate 担（anonymous → 401 identity_required，既有闸门）；
+  // requireLogin=true 后本机同拒。现有测试无远程模拟手法，远程用例属 identity 层另立任务。
   const owner = ensureOwnerUser();
   const speak = await api(`/api/rooms/${guest.room.id}/messages`, {
     ...bearer(guest.token),

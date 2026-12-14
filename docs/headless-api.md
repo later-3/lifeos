@@ -73,7 +73,11 @@ curl -s -X POST http://localhost:43120/api/rooms/<roomId>/messages \
 | 403 | `user_disabled` / `user_pending` | 账号被禁用 / 还没被批准 |
 | 404 | `not_found` | 房间不存在，或你不是成员（不区分，防探测） |
 
-## 边界
+## 限制
 
-- WebSocket 连接暂不支持 Bearer（只认 cookie）；无头场景请用上面的 REST 接口。
+- WebSocket 连接暂不支持 Bearer（只认 cookie）：**无头客户端拿不到实时事件（消息推送）**，
+  只能轮询 REST 接口（如 `GET /api/rooms/<roomId>/messages?limit=20`）；
+  要实时流，请在浏览器里开页面（cookie 自动带）。
 - 能调哪些接口由**房间成员关系**决定（和浏览器访客完全同一套权限）——token 只回答"你是谁"，不改变"你能干什么"。
+- 本机回环（localhost）请求在没有有效凭据时会按主人身份处理（`requireLogin=false` 的既有设计）；
+  无头客户端请始终带 Bearer，不要依赖这个回落。
