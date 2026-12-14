@@ -138,43 +138,64 @@ async function main() {
       const items = await roomMessagesApi(base, roomId);
       return items.filter((message) => message.authorType === "agent").length;
     };
-    const baseline = await agentCount();
 
-    // 阶段一：queued 期合并。A1 用长任务把回合拉到 10s+（R1 验证过的杠杆），给 B1/A2 留出宽窗口；
-    // 否则模型快回合几秒内收尾，B 的 @ 落地时窗口已关（竞态实测：pending 恒 0）。
-    winA.current = "条3";
-    await sendRoomMessageViaUi(pageA, "@Life Agent 请写一段约一百字的关于秋天的短文，写完就好（R2Q3-A1）");
-    await pollUntil(20_000, 500, async () => {
-      const counts = await roomStateCounts(base, roomId);
-      if (counts.running !== 1) throw new Error(`running 应恰 1，实际 ${counts.running}（等回合被抢占）`);
-      return counts;
-    });
-    winB.current = "条3";
-    await sendGuestMessageViaUi(pageB, "@Life Agent 请在上文短文末尾加一句关于雨的描写（R2Q3-B1）");
-    await pollUntil(15_000, 500, async () => {
-      const counts = await roomStateCounts(base, roomId);
-      if (counts.pending !== 1) throw new Error(`B @ 后 pending 应 1，实际 ${counts.pending}（B 的回合应排队在 A 回合后）`);
-      return counts;
-    });
-    // queued 期（turn1 running、B1 已 queued）A 再 @ → 必须合并：pending 仍 1（store.ts:414-450）
-    winA.current = "条3-合并";
-    await sendRoomMessageViaUi(pageA, "@Life Agent 请再把短文改成第一人称（R2Q3-A2）");
-    await pollUntil(10_000, 400, async () => {
-      const counts = await roomStateCounts(base, roomId);
-      if (counts.pending !== 1) throw new Error(`A2 @ 后 pending 应仍 1（合并），实际 ${counts.pending}——queued 合并未生效`);
-      return counts;
-    });
-    // 等两回合全部收尾：agent 增量 === 2（turn1 + 合并 turn2），不是 3
-    await pollUntil(100_000, 1_500, async () => {
-      const counts = await roomStateCounts(base, roomId);
-      if (counts.running + counts.pending > 0) throw new Error("回合未收尾");
-      const delta = (await agentCount()) - baseline;
-      if (delta < 2) throw new Error(`agent 增量 ${delta}（等 turn1+turn2 落库）`);
-      assert(delta === 2, `queued 期合并失败：agent 增量 ${delta}（应恰 2 = turn1 + 合并 turn2；3 = 没合并）`);
-      return delta;
-    });
+    // 阶段一：queued 期合并（有界重试 3 轮）。
+    // 为什么重试：pending===1 的可见性押在「A 的回合还没收尾」上——那是模型速度（architect 实测两台机两种结果），
+    // 不是系统保证。确认 running===1 后立刻发 B，3s 内见 pending===1 即窗口开着；没见＝A 先收尾（B 被即时抢占），
+    // 记一轮时序、等收尾、重试；3 轮不成才算失败（时序可判「系统没排队」还是「脚本没赶上」）。
+    // 合并断言（A2 后 pending 仍 1 + 增量 2 非 3）在窗口确认后才执行，不受速度影响。
+    const roundLog = [];
+    let phase1Done = false;
+    let mergeResult = "";
+    for (let round = 1; round <= 3 && !phase1Done; round++) {
+      const roundBaseline = await agentCount();
+      winA.current = `条3-r${round}`;
+      await sendRoomMessageViaUi(pageA, "@Life Agent 请写一段约一百字的关于秋天的短文，写完就好（R2Q3-A1）");
+      await pollUntil(20_000, 300, async () => {
+        const counts = await roomStateCounts(base, roomId);
+        if (counts.running !== 1) throw new Error(`running 应恰 1，实际 ${counts.running}（等回合被抢占）`);
+        return counts;
+      });
+      winB.current = `条3-r${round}`;
+      await sendGuestMessageViaUi(pageB, "@Life Agent 请在上文短文末尾加一句关于雨的描写（R2Q3-B1）");
+      const sawPending = await pollUntil(3_000, 200, async () => {
+        const counts = await roomStateCounts(base, roomId);
+        if (counts.pending !== 1) throw new Error(`pending=${counts.pending}（B 未排队＝窗口已关）`);
+        return counts;
+      }).then(() => true).catch(() => false);
+      if (!sawPending) {
+        roundLog.push(`r${round}: running 确认后 B@ 3s 内未见 pending（A 先收尾，B 被即时抢占）`);
+        await pollUntil(60_000, 1_000, async () => {
+          const counts = await roomStateCounts(base, roomId);
+          if (counts.running + counts.pending > 0) throw new Error("等上一轮收尾");
+          return "settled";
+        });
+        continue;
+      }
+      // 窗口开着：A2 立刻并入 B1 的 queued，断言 pending 仍 1（合并状态级证明，store.ts:414-450）
+      winA.current = `条3-r${round}-合并`;
+      await sendRoomMessageViaUi(pageA, "@Life Agent 请再把短文改成第一人称（R2Q3-A2）");
+      await pollUntil(5_000, 300, async () => {
+        const counts = await roomStateCounts(base, roomId);
+        if (counts.pending !== 1) throw new Error(`A2 @ 后 pending 应仍 1（合并），实际 ${counts.pending}——queued 合并未生效`);
+        return counts;
+      });
+      const delta = await pollUntil(90_000, 1_500, async () => {
+        const counts = await roomStateCounts(base, roomId);
+        if (counts.running + counts.pending > 0) throw new Error("回合未收尾");
+        const d = (await agentCount()) - roundBaseline;
+        if (d < 2) throw new Error("合并回合未落库");
+        assert(d === 2, `queued 期合并失败：agent 增量 ${d}（应恰 2 = turn1 + 合并 turn2；3 = 没合并）`);
+        return d;
+      });
+      roundLog.push(`r${round}: pending 1→1（A2 并入 B1 的 queued），agent 增量 ${delta} 非 3`);
+      mergeResult = `第${round}轮成功：pending 1→1（A2 并入），agent 增量 ${delta} 非 3`;
+      phase1Done = true;
+    }
+    assert(phase1Done, `三轮都没等到 queued 窗口（时序：${roundLog.join(" | ")}）——若时序显示 B@ 后恒 pending=0 且 running 仍在，则是系统未排队（产品缺陷）；若 running 已归零，则是窗口竞态未赶上`);
 
-    // 阶段二：running 期再 @ → 独立回合（增量再 +1；不丢、不吞、不并进运行中回合）
+    // 阶段二：running 期再 @ → 独立回合。结果断言 delta===2（A3 + B2 各一回合）；
+    // pending 的见证只记日志不做硬断言——同理它押模型速度，不是系统保证（注释留档防后人误读）。
     const midBaseline = await agentCount();
     winA.current = "条3-running";
     await sendRoomMessageViaUi(pageA, "@Life Agent 请写一段约一百字的关于冬天的短文，写完就好（R2Q3-A3）");
@@ -185,22 +206,22 @@ async function main() {
     });
     winB.current = "条3-running";
     await sendGuestMessageViaUi(pageB, "@Life Agent 请在上文短文开头加一句关于雪的描写（R2Q3-B2）");
-    await pollUntil(15_000, 500, async () => {
+    const b2PendingSeen = await pollUntil(3_000, 200, async () => {
       const counts = await roomStateCounts(base, roomId);
-      if (counts.pending !== 1) throw new Error(`B2 @ 后 pending 应 1，实际 ${counts.pending}`);
+      if (counts.pending !== 1) throw new Error(`pending=${counts.pending}`);
       return counts;
-    });
-    await pollUntil(100_000, 1_500, async () => {
+    }).then(() => "1（排队见证）").catch(() => "未见（窗口竞态，B2 已被即时抢占——结果断言不受影响）");
+    const finalDelta = await pollUntil(90_000, 1_500, async () => {
       const counts = await roomStateCounts(base, roomId);
       if (counts.running + counts.pending > 0) throw new Error("回合未收尾");
-      const delta = (await agentCount()) - midBaseline;
-      if (delta < 2) throw new Error("A3/B2 的独立回合还没落库");
+      const d = (await agentCount()) - midBaseline;
+      if (d < 2) throw new Error("A3/B2 的独立回合还没落库");
       // midBaseline 不含 A3 自己的回合：A3 一回合 + B2 一回合 = 2。若被并进运行中回合或被丢，则 < 2——那就是边界破了。
-      assert(delta === 2, `running 期 @ 应独立回合（A3 + B2 各一回合，增量 2），实际 ${delta}`);
-      return delta;
+      assert(d === 2, `running 期 @ 应独立回合（A3 + B2 各一回合，增量 2），实际 ${d}`);
+      return d;
     });
     await pageA.screenshot({ path: join(OUT_DIR, "02-item3-merge.png") });
-    return `合并：pending 1→1（A2 并入 B1 的 queued），agent 增量 2 非 3；running 期 B2 独立回合（A3+B2 增量 2，未合并未丢失）；全程模型回合 4 个`;
+    return `${mergeResult}；running 期：B2 排队见证 ${b2PendingSeen}，A3+B2 独立回合增量 ${finalDelta}（未合并未丢失）；全程模型回合 4 个；轮次：${roundLog.join(" | ")}`;
   });
   totalLeft();
 
