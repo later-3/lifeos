@@ -21,6 +21,8 @@
  * - **文案不跨语义**：HTTP 5xx 不能说成"找不到"（`specs/code/api/api.md` 2.3）。
  */
 
+import { markOwnerForbidden } from "./owner-forbidden.ts";
+
 /** 一次加载失败的三种形态（成功不算 failure）。 */
 export type LoadFailureKind = "timeout" | "network" | "http";
 
@@ -91,6 +93,13 @@ export async function withTimeout<T>(
  * `timeoutMs` 与 `LoadFailure.ms`（真实耗时）是两个不同的量 —— 曾经用同一个变量名，
  * 于是"500 立即返回"被记成 `ms: 15000`（看起来像超时）。分开命名 + 各自测量。
  */
+/**
+ * R2.1-133 兜底信号的判据文案：403 且信封 message 含这段 → 调 owner-forbidden 的 markOwnerForbidden()
+ * （App 亮「回到主人」横幅；主判定是 /api/me 的 kind，两处取先到）。
+ * 镜像 `src/server.ts:255` 的闸门文案，**改文案两边同步**。
+ */
+const OWNER_ONLY_HINT = "只允许主人使用";
+
 export async function fetchJsonWithTimeout<T>(
   input: string,
   timeoutMs: number,
@@ -110,6 +119,9 @@ export async function fetchJsonWithTimeout<T>(
       if (typeof body.error?.code === "string") code = body.error.code;
       if (typeof body.error?.message === "string") message = body.error.message;
     } catch { /* 无信封（代理页/空体）：保持 undefined */ }
+    if (response.status === 403 && message !== undefined && message.includes(OWNER_ONLY_HINT)) {
+      markOwnerForbidden();
+    }
     return { ok: false, failure: { kind: "http", status: response.status, label, ms, ...(code !== undefined ? { code } : {}), ...(message !== undefined ? { message } : {}) } };
   }
   try {
