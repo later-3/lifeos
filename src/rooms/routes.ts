@@ -251,11 +251,16 @@ export function registerRoomRoutes(app: Hono): void {
 
   // 生成：有同设置有效链接则复用；给了 expiresAt/maxUses 且不同 → 轮换（撤旧+建新）。
   // 未给的字段不参与比较（缺省点“生成”恒复用，不因缺省值滚动误轮换）。
+  // 房主比对（0037 · Q2）：ownerOf 只认 owner principal，不认“是不是这间房的房主”——
+  // 写接口不只靠前置判据（members 三接口同款第二刀；验收钉 403：认证了但非此房房主）。
   app.post("/api/rooms/:id/share", async (c) => {
     const owner = ownerOf(c);
     if (owner === undefined) return c.json(problem("forbidden", "只有主人能管理房间链接", 403).body, 403);
     const room = readRoom(c.req.param("id"));
     if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
+    if (room.ownerUserId !== owner.userId) {
+      return c.json(problem("forbidden", "只有房主能管理这个房间的链接", 403).body, 403);
+    }
     const body = (await c.req.json().catch(() => undefined)) as { expiresAt?: unknown; maxUses?: unknown } | undefined;
     let expiresAt: string | undefined;
     if (body?.expiresAt !== undefined && body.expiresAt !== null) {
@@ -280,6 +285,9 @@ export function registerRoomRoutes(app: Hono): void {
     if (owner === undefined) return c.json(problem("forbidden", "只有主人能管理房间链接", 403).body, 403);
     const room = readRoom(c.req.param("id"));
     if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
+    if (room.ownerUserId !== owner.userId) {
+      return c.json(problem("forbidden", "只有房主能管理这个房间的链接", 403).body, 403);
+    }
     return c.json({ share: readActiveRoomShare(room.id) ?? null });
   });
 
@@ -289,6 +297,9 @@ export function registerRoomRoutes(app: Hono): void {
     if (owner === undefined) return c.json(problem("forbidden", "只有主人能管理房间链接", 403).body, 403);
     const room = readRoom(c.req.param("id"));
     if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
+    if (room.ownerUserId !== owner.userId) {
+      return c.json(problem("forbidden", "只有房主能管理这个房间的链接", 403).body, 403);
+    }
     revokeRoomShare(room.id);
     return c.json({ ok: true });
   });

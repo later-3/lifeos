@@ -172,15 +172,21 @@
   索引在其后建（SCHEMA 的 CREATE INDEX 对存量库会因列缺失失败）。
 - **不变量**：一房同时只有**一条未撤销**房码——POST 轮换时 `revokeAllRoomInvites` 全撤再建新，
   即使 unrevoke 复活过旧码也不并存（主人手动 unrevoke 复活旧码是显式旁路，回读取最新一条）。
-- **share 三接口**（rooms/share.ts 业务动作，routes.ts 外壳；owner-only=默认拒绝，不加白名单）：
+- **share 三接口**（rooms/share.ts 业务动作，routes.ts 外壳；owner-only=默认拒绝，不加白名单；
+  **0037 补房主比对第二刀**：`ownerOf` 只认 owner principal 不认“是不是这间房的房主”，
+  `room.ownerUserId !== owner.userId → 403`——写接口不只靠前置判据，验收用「owner principal + 他人房」
+  测新刀，非房主成员的 403 是 ownerOf 给的，测不到新刀）：
   POST 复用判据 = 当前链接**有效** 且**显式给出的设置相同**（expiresAt/maxUses；未给的字段不参与比较，
   缺省重复点“生成”恒复用，不因缺省值滚动误轮换）；给了且不同 → **轮换**。
 - **轮换语义（知识卡口径）**：轮换 = **撤销旧码（revoked_at）+ 建新码**，不是改旧码的 code——
   旧 code 必须立刻查不到/注册不了；与普通码的 rotateInvite（原地换 code）是两条路径，不复用。
   **unrevoke 语义**：撤销是可逆状态位；房码被撤后 unrevoke 即回读同一条链接（单一事实源，无指针可失同步）。
 - **入房**：注册 + 入房同一事务（`registerGuestUser` 事务内 `upsertMember(role="member")`）；
-  **成员写入全仓唯一入口 `upsertMember`**（`ON CONFLICT DO NOTHING`，createRoom 的 owner/agents 也走它，
-  0034 复用）——同一件事不允许第二处 INSERT。
+  **0037 同名禁入下沉**：注册在**开事务前**过唯一可入房闸 `assertRoomNameAvailable`（`store.ts`）——
+  `tx()` 只收同步回调且对返回错误值是 **COMMIT 不是 ROLLBACK**，检查放 INSERT 后返回错误 = 半个用户落库；
+  拒绝时 guest_users / room_members / grants / 名额四样全未动。`registerGuestUser` 因此是 async（全仓 13 个
+  调用点已 await）。**成员写入全仓唯一入口 `upsertMember`**（`ON CONFLICT DO NOTHING`，createRoom 的
+  owner/agents 也走它，0034 复用）——同一件事不允许第二处 INSERT。
 - **幂等形态**：已登录客人再点链接 → `GET /api/guest/invite/:code` 带 cookie 且已是成员 →
   `alreadyMember:true`（+ roomId/roomTitle），前端**不调注册**直接进房——幂等靠“不再注册”实现，
   不靠注册幂等：访客没有密码，同名无法验证身份，再 register 必须 409（文案指去登录码）。
@@ -203,9 +209,9 @@ Hono 同名参数取值不按段，实测四个用例同红一个根因）。用
 （含「A 挂起占 running 槽 + B 排队中移除」稳定抓 queued 态）。
 
 - **加成员**：唯一入口 `addRoomMember`（`store.ts`）—— principal 存在性（人 → users/guest_users，
-  agent → `readAgent`）→ 同名拒绝（`assertNoDuplicateName`，**从 createRoom 抽出的唯一比较实现**，
-  名字来源必须走 `userDisplayNameOf` 系 / `agent.name`）→ `upsertMember`（0033 唯一写入口）。
-  role 恒 member：owner 只有房主本人，建房时写入，不可授予。
+  agent → `readAgent`）→ 同名拒绝（**0037 起走唯一可入房闸 `assertRoomNameAvailable`**；比较核心仍是
+  `assertNoDuplicateName`，名字来源必须走 `userDisplayNameOf` 系 / `agent.name`；注册路径同闸）→
+  `upsertMember`（0033 唯一写入口）。role 恒 member：owner 只有房主本人，建房时写入，不可授予。
 - **改角色**：守门形态 `setRoomMemberRole` —— role:"owner" 一律拒绝；房主本人不可改；只放 member 档转移。
 - **移出**：唯一删除入口 `removeMember`（tx：删行 + `queued/running → skipped` + 清 `session_id` 关联，
   会话文件与房间历史保留）。**running 也翻 skipped**（architect 2026-12-14 拍板，防 R2-16

@@ -428,8 +428,38 @@ export function assertNoDuplicateName(
 }
 
 /**
- * 加成员（R2-3 · 0034 的唯一入口）：principal 存在性 → 同名拒绝（assertNoDuplicateName，
- * 与建房同一实现）→ upsertMember（唯一写入口，0033）。role 恒 member —— owner 只有房主本人，
+ * 可入房闸（0037）：候选显示名 vs 现有成员显示名的唯一判定入口。「同名禁入」是房间不变量，
+ * 三个写入口必须同一判据：createRoom（房未建，候选两两比，同走 assertNoDuplicateName 比较核心）、
+ * addRoomMember、房码注册（users.registerGuestUser）——过去只有前两个过闸，注册漏了
+ * （reviewer 真 HTTP 探针：用房主名注册 200，@房主名 静默命中）。mentions.ts:9 的前提
+ * （"入房时同名成员已被 store 拒绝"）由这道闸保证。
+ *
+ * 异步（名字事实源要读 agent.json / profile），因此调用方必须在**写之前**过闸：
+ * registerGuestUser 在开事务前调用（tx 只收同步回调，guest/db.ts:196；tx 对返回错误值是 COMMIT
+ * ——检查放 INSERT 之后返回错误 = 半个用户落库）。
+ *
+ * 残余竞态（如实留档）：最后一次事实读（guest_users/room_members 的 sync 查询）与调用方落库之间，
+ * 若房内有 owner 成员还有一次 readProfile 的 fs 读可被并发同名写入插队——毫秒级窗口、需要
+ * 两个不同邀请码同房同名同 tick 竞争；同邀请码并发已由 guest_users UNIQUE(invite_id, username_norm)
+ * 兜底。低于当前威胁模型，不加锁（协议 §3.13：无参考实现、无实测必要性，不自创约束）。
+ */
+export async function assertRoomNameAvailable(
+  roomId: string,
+  candidate: { name: string; why: string },
+): Promise<{ ok: true } | { ok: false; code: string; message: string }> {
+  const existing = await memberDisplayNames(roomId);
+  const names = readMembers(roomId).map((member) => ({
+    name: existing.get(`${member.principalType}:${member.principalId}`) ?? member.principalId,
+    why: `${member.principalType} ${member.principalId}`,
+  }));
+  names.push(candidate);
+  const duplicate = assertNoDuplicateName(names);
+  return duplicate.ok ? { ok: true } : { ok: false, code: "invalid_request", message: duplicate.message };
+}
+
+/**
+ * 加成员（R2-3 · 0034 的唯一入口）：principal 存在性 → 同名拒绝（assertRoomNameAvailable，
+ * 0037 起与建房/注册同一道闸）→ upsertMember（唯一写入口，0033）。role 恒 member —— owner 只有房主本人，
  * 建房时写入，不可授予（02-design §接口）。幂等：已在房 → ok（upsertMember DO NOTHING）。
  */
 export async function addRoomMember(input: {
@@ -464,15 +494,12 @@ export async function addRoomMember(input: {
     candidateName = (await userDisplayNameOf(input.principalId)) ?? username ?? input.principalId;
   }
 
-  // 同名拒绝：现有成员显示名（memberDisplayNames 批查）+ 候选名，走唯一比较实现
-  const existing = await memberDisplayNames(input.roomId);
-  const names = room.members.map((member) => ({
-    name: existing.get(`${member.principalType}:${member.principalId}`) ?? member.principalId,
-    why: `${member.principalType} ${member.principalId}`,
-  }));
-  names.push({ name: candidateName, why: `${input.principalType} ${input.principalId}` });
-  const duplicate = assertNoDuplicateName(names);
-  if (!duplicate.ok) return { ok: false, code: "invalid_request", message: duplicate.message };
+  // 同名拒绝：走唯一可入房闸（0037，注册路径同判据；候选名已按事实源解析）
+  const duplicate = await assertRoomNameAvailable(input.roomId, {
+    name: candidateName,
+    why: `${input.principalType} ${input.principalId}`,
+  });
+  if (!duplicate.ok) return duplicate;
 
   upsertMember({ roomId: input.roomId, principalType: input.principalType, principalId: input.principalId, role: "member" });
   return { ok: true };
