@@ -519,7 +519,9 @@ export async function deliverBatchReceipts(input: {
   const note = batchSize > 1 ? `（与另外 ${batchSize - 1} 条排队消息一并处理）` : "";
   // 前置条件：conclusion 永非空——唯一生产调用方（agent-host runTurn 批轮收尾）用 boundedReceiptText
   // 兜底（空则「本轮已结束」）。原「（本轮没有文本结论）」空句分支生产/测试均不可达，0045 删
-  //（architect 2026-12-15 拍板：不留没人走的分支；新调用方若要传空，先自己兜底）。
+  //（architect 2026-12-15 拍板：不留没人走的分支）。
+  // **本函数不挡空串**：传入空串会照常投递（空正文回执/空文本轮）——「空串应当不发」
+  // 未实现（0046 architect 提醒）。新调用方传入前必须自己兜底，或先在这里加挡 + 测试。
   const body = conclusion;
   const results: BatchFanoutResult[] = [];
   for (let index = 0; index < targets.length; index += 1) {
