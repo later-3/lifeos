@@ -23,10 +23,10 @@ import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
 import { nowIso, openGuestDb, text } from "./guest/db.ts";
 import { isGuestError } from "./guest/errors.ts";
-import { verifyToken as verifyGuestTokenRaw } from "./guest/tokens.ts";
+import { readGuestToken } from "./guest/auth.ts";
+import { TOKEN_COOKIE, verifyToken as verifyGuestTokenRaw } from "./guest/tokens.ts";
 
 export const SESSION_COOKIE = "lifeos_session";
-export const GUEST_COOKIE = "lifeos_guest";
 
 export type Principal =
   /** `isOwner` = 这个登录用户是不是这个 Life OS 的主人（`users.kind === "owner"`）。 */
@@ -260,7 +260,7 @@ export function principalFromCookieHeader(cookieHeader: string | undefined, remo
     if (value !== "") cookies.set(key, decodeURIComponent(value));
   }
   const sessionToken = cookies.get(SESSION_COOKIE);
-  const guestToken = cookies.get(GUEST_COOKIE);
+  const guestToken = cookies.get(TOKEN_COOKIE);
   const user = sessionToken === undefined ? undefined : verifyUserSession(sessionToken);
   const guest = guestToken === undefined ? undefined : verifyGuestToken(guestToken);
   return pickPrincipal({
@@ -282,9 +282,9 @@ export function isLoopbackAddress(raw: string): boolean {
 /** 解析这个请求的 principal（不抛错：解析不出来就是更弱的身份）。 */
 export function resolvePrincipal(c: Context): Principal {
   const sessionToken = cookieValue(c, SESSION_COOKIE);
-  const guestToken = cookieValue(c, GUEST_COOKIE);
+  const guestCred = readGuestToken(c);
   const user = sessionToken === undefined ? undefined : verifyUserSession(sessionToken);
-  const guest = guestToken === undefined ? undefined : verifyGuestToken(guestToken);
+  const guest = guestCred === undefined ? undefined : verifyGuestToken(guestCred.token);
   return pickPrincipal({
     hasUser: user !== undefined,
     hasGuest: guest !== undefined,

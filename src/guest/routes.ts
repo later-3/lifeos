@@ -161,6 +161,9 @@ export function registerGuestRoutes(app: Hono): void {
       user: publicUser(result.user),
       invite: publicInvite(result.invite),
       scopes: await describeScopes(result.invite.allowed),
+      // 明文 token 只在这里回这一次（无头客户端拿它走 Bearer；浏览器继续用 cookie，R1-124）。
+      token: issued.token,
+      expiresAt: issued.expiresAt,
     });
   });
 
@@ -213,6 +216,8 @@ export function registerGuestRoutes(app: Hono): void {
         user: publicUser(member.user),
         invite: publicInvite(reloginInvite),
         scopes: await describeScopes(reloginInvite.allowed),
+        token: issued.token,
+        expiresAt: issued.expiresAt,
       });
     }
 
@@ -252,6 +257,9 @@ export function registerGuestRoutes(app: Hono): void {
       user: publicUser(user),
       invite: publicInvite(gate.invite),
       scopes: await describeScopes(gate.invite.allowed),
+      // 明文 token 只在这里回这一次（无头客户端拿它走 Bearer；浏览器继续用 cookie，R1-124）。
+      token: issued.token,
+      expiresAt: issued.expiresAt,
     });
   });
 
