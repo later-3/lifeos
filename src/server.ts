@@ -164,7 +164,8 @@ import { canSee, capabilitiesOf, isOwnerPrincipal } from "./authorize/index.ts";
 import { fsScopeFor } from "./authorize/fs.ts";
 import { withinRoots } from "./attachment-serve.ts";
 import { realpath } from "node:fs/promises";
-import { guestOwnedSessionIds, listGuestSessionLinks, readGuestSessionLink } from "./guest/sessions.ts";
+import { listGuestSessionLinks, readGuestSessionLink } from "./guest/sessions.ts";
+import { guestOwnedSessionIds } from "./guest/session-ids.ts";
 import { findSessionFile } from "./agent-host.ts";
 
 

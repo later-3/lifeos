@@ -18,7 +18,7 @@ import { log } from "./logging.ts";
 import { scanProjectDirs } from "./projects.ts";
 import { readGlobalProject } from "./project-registry.ts";
 import { scanProject, ordinarySessionsOf } from "./session-rows.ts";
-import { guestOwnedSessionIds } from "./guest/sessions.ts";
+import { guestOwnedSessionIds } from "./guest/session-ids.ts";
 import { displayTitleOf } from "./row-activity.ts";
 import { listTasks, localDate, type TaskSummary } from "./tasks.ts";
 import { normalizeTaskState, type TaskState } from "./task-state.ts";
