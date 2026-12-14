@@ -143,15 +143,13 @@ test("F 全链路：send 立即返回 → 目标跑完 → 发起方被真的唤
   await waitFor(async () => target.prompts.length === 1, "目标回合开跑");
   assert.equal(target.prompts[0], "内容实体的接口现在能用了吗？");
 
-  // ③ 目标跑完 → **不再自动叫醒发起方**（Task 0051 拍板）：给一个足够长的窗口（原唤醒
-  // 在 release 后几十 ms 内就会发生），窗口内发起方无新 prompt = 唤醒已删干净
+  // ③ 目标跑完 → R1-126 新契约：required 派活执行者没发 back → 系统代发一条兜底给发起方
+  //（「完成不叫醒发起方」不再成立——至少一次回执；【系统代回执】前缀能分辨是代发不是主动）
   target.release();
-  await waitFor(async () => {
-    const { isRunning } = await import("../src/session-runtime.ts");
-    return !isRunning("coder", targetSessionId);
-  }, "目标回合收尾（running 清理）");
-  await sleep(800);
-  assert.equal(initiator.prompts.length, 0, "完成不叫醒发起方（自动唤醒已删，回执改由执行者自己发）");
+  await waitFor(async () => initiator.prompts.length >= 1, "发起方收到兜底回合");
+  assert.equal(initiator.prompts.length, 1, "恰 1 条（系统代发，不是主动回执）");
+  assert.match(initiator.prompts[0], /【系统代回执】[Cc]oder 本轮已结束，未主动回执。结果见会话/, "兜底文案可辨（前缀 + 执行者名）");
+  assert.doesNotMatch(initiator.prompts[0], /内容实体的接口/, "兜底不含派活原文（只有结论）");
 
   // ④ 兜底还在：通知中心有用户提醒（peer_done），不含正文
   const { readNotices } = await import("../src/notices.ts");
@@ -177,7 +175,7 @@ test("F 全链路：send 立即返回 → 目标跑完 → 发起方被真的唤
   await sleep(100);
 });
 
-test("F-4b 目标失败也不叫醒（通知中心带失败原因，让用户知道该不该重试）", async () => {
+test("F-4b 目标失败 → 系统代回执说清失败（通知中心带失败原因，让用户知道该不该重试）", async () => {
   const { initiatorSessionId, targetSessionId, initiatorState, targetState } = await setup();
   const target = hang(targetState);
   const initiator = hang(initiatorState);
@@ -193,8 +191,9 @@ test("F-4b 目标失败也不叫醒（通知中心带失败原因，让用户知
     const { isRunning } = await import("../src/session-runtime.ts");
     return !isRunning("coder", targetSessionId);
   }, "失败回合收尾");
-  await sleep(800);
-  assert.equal(initiator.prompts.length, 0, "失败也不叫醒发起方（0051）");
+  await waitFor(async () => initiator.prompts.length >= 1, "失败也有兜底回合（R1-126：error 结局同样补发）");
+  assert.equal(initiator.prompts.length, 1, "恰 1 条");
+  assert.match(initiator.prompts[0], /【系统代回执】[Cc]oder 本轮失败.+未完成/, "error 文案：含失败与未完成");
 
   const { readNotices } = await import("../src/notices.ts");
   const notices = await readNotices("coder"); // 通知提醒的是这条回合所在 Agent 的用户（owner 视角）

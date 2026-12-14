@@ -369,6 +369,28 @@ test("T4-f2 sweep 投递失败轨迹：第一次记 deliveryFailedAt，再试仍
   } finally { restore(); }
 });
 
+// ---------- none 对照组（架构师要求：语义没改宽的证明） ----------
+
+test("T-NONE 对照：receipt=\"none\" 的派活回合结束 → 派活方 0 条（不叫醒的语义保留）", async () => {
+  const { archSid } = await fullHome2();
+  const { prompts, restore, releaseAll } = await patchPrompt();
+  try {
+    const { createAgentTools } = await import("../src/agent-tools.ts");
+    const { getSession } = await import("../src/agent-host.ts");
+    const { peerConversation } = await import("../src/peer.ts");
+    const peer = await peerConversation("arch", "coder", "workspace", process.cwd(), { newSession: true });
+    const targetSid = peer.conversation.sessionId;
+    const archState = await getSession("arch", archSid);
+    const send = createAgentTools({ agentId: "arch", projectId: "workspace", sessionId: archSid }).find((t) => t.name === "lifeos_send");
+    await sendTo(archSid)(send.execute, "tnone", "不要回执的事", targetSid, "none");
+    const coderState = await getSession("coder", targetSid);
+    await waitForIt(async () => prompts.some((p) => p.session === coderState.session), "coder 回合开跑");
+    releaseAll(); // 回合结束：none 不建标 → sweep 无事 → arch 什么都不收
+    await sleepMs(600);
+    assert.equal(prompts.filter((p) => p.session === archState.session).length, 0, "none 派活派活方 0 条（不建标不收兜底——语义没改宽的对照）");
+  } finally { restore(); }
+});
+
 // ---------- T5 / T6 ----------
 
 test("T5 aborted → 1 条兜底，文案含「中断」不含「完成」", async () => {

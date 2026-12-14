@@ -301,7 +301,7 @@ test("T41c 归属透传：带 initiatorTaskId 显示回执自 task；缺省不�
   // 回执地址不受归属字段影响（receiptRoute 仍解析同一条 origin）
   const { receiptRouteOf } = await import("../src/receipt-route.ts");
   const route = receiptRouteOf([parseOrigin(stored)]);
-  assert.deepEqual(route, { ok: true, agentId: "fd", sessionId: "s1" });
+  assert.deepEqual(route, { ok: true, agentId: "fd", sessionId: "s1", callId: "c1" }, "callId 随 route 走（R1-126 清标识用）");
 });
 
 test("T41b 每轮重算：上一轮的 Agent 身份不漏到用户的下一轮", async () => {
