@@ -44,7 +44,7 @@ export type Notice = {
   agentId?: string;
   projectId?: string;
   /**
-   * 关联的派活 callId（R1-126）：兜底回执送达时带，同 callId 去重用（同一次派活的兑底不重复留痕）。
+   * 关联的派活 callId（R1-126）：兜底回执送达时带，同 callId 去重用（同一次派活的兜底不重复留痕）。
    * 可选：既有通知没有这个字段，读侧（readNotices 的逐元素校验）不检查它、照常保留——
    * 缺字段容忍，不因读不到就丢通知（架构师拍板 c-①）。NoticeKind 仍四值，不加第五种（c-②）。
    */

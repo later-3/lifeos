@@ -1354,8 +1354,8 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     void log.warn("agent-host", "runTurn", "写 turn origin 失败（不阻断回合）", { sessionId, turnId, details: { message: error instanceof Error ? error.message : String(error) } });
   }
   /*
-   * 回执兑底的未清标识（R1-126 · 设计 §4.2）：**在 origin 落盘之后建**——
-   * 事实已定（这笔派活真的开跑了），兑底才有依据。建标不抛（缺一条兑底不能阻断对话）。
+   * 回执兜底的未清标识（R1-126 · 设计 §4.2）：**在 origin 落盘之后建**——
+   * 事实已定（这笔派活真的开跑了），兜底才有依据。建标不抛（缺一条兜底不能阻断对话）。
    * 判据：agent 轮看本轮 origin（receipt !== true 才是派活，expectsReceipt === "required" 才建，
    * dispatch 按 origin.via 分——send 也带 callId，判 via 不判 callId，N11）；
    * batch 轮看两个列表的成员资格（每个 required 目标一条；字段是 expectsReceipt 不是 receipt——
@@ -1424,7 +1424,7 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
    */
   let queueEnding: "done" | "aborted" | "error" | undefined;
   // R1-126：失败种类也是 try/catch 的局部变量（成功分支的 failedKind / catch 里的 kind），
-  // finally 里的兑底 sweep 要用它选拼兑底文案——不 hoist 读不到（N14，终审④：两个参数都从外面传）。
+  // finally 里的兜底 sweep 要用它选拼兜底文案——不 hoist 读不到（N14，终审④：两个参数都从外面传）。
   let failureKind: string | undefined;
   try {
     // 发送前守卫（Task 0017）：会话可能是在凭据还正常时打开的，之后 key 被削/被改；
@@ -1471,7 +1471,7 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     /*
      * 完成不再自动叫醒发起方（Task 0051 · 用户 2026-12-04 拍板）：回执改由执行者
      * 自己调 `lifeos_send({kind:"back"})` 发——send 返回值即送达确认；
-     * 执行者忘了发时，调度者不会被叫醒，兑底是下面的通知中心（用户能看到「完成了」）。
+     * 执行者忘了发时，调度者不会被叫醒，兜底是下面的通知中心（用户能看到「完成了」）。
      */
     void log.info("agent-host", "runTurn", "回合完成", { sessionId, turnId, agentId, projectId: projectIdForLog, details: { aborted } });
     // 队列下发的结局先记下来，**真正下发在 finally 之后**（见下方）：下发要占位，
@@ -1507,7 +1507,7 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
           /*
            * R1-126（终审①）：扇出**返回逐目标成败**，await 之后**就地逐目标结算**——
            * 不进 finally、不整批结算（N12：deliverBatchReceipts 内部逐目标 catch，
-           * 整批结算会把投递失败的目标也标成 batch_fanout，兑底就不补了）。
+           * 整批结算会把投递失败的目标也标成 batch_fanout，兜底就不补了）。
            * 结算后 finally 的 sweep 只看还没结算的（扇出失败的、非批轮的）。
            */
           const fanout = await deliverBatchReceipts({
@@ -1564,11 +1564,11 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
     if (PAYLOAD_TOO_LARGE.test(message)) await recordPayloadObservation(target, "too_large");
     finishTurn(agentId, sessionId, turnId, "error");
     // 先算出分类：终态索引要它（recordCompletion），行补丁也要它——只算一次，两处用同一个值；
-    // R1-126：同时 hoist 给 finally 的兑底 sweep（failureKind 进兑底文案，终审④）。
+    // R1-126：同时 hoist 给 finally 的兜底 sweep（failureKind 进兜底文案，终审④）。
     const kind = classifyFailure({ errorMessage: message, hasContent: false }) ?? "unknown";
     failureKind = kind;
     const { onSession: failedOnSession } = recordCompletion(agentId, sessionId, false, projectIdForLog, kind, message);
-    // 失败同样不自动叫醒（Task 0051）：用户通知（下面 appendNotice）是唯一兑底。
+    // 失败同样不自动叫醒（Task 0051）：用户通知（下面 appendNotice）是唯一兜底。
     void log.error("agent-host", "runTurn", "回合失败", { sessionId, turnId, agentId, projectId: projectIdForLog, details: { message } });
     // 队列下发（E-4）：异常结束 → **不自动发**，队列保留（结局记下来，finally 之后处理）。
     queueEnding = "error";
@@ -1590,19 +1590,21 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
   } finally {
     unsubscribe();
     clearRunning(agentId, sessionId);
-    slot.release();
-    // 待落盘登记：只有文件真的落盘了才交给文件列表接管。首轮失败时 Pi 不会落盘（要等助手回复），
-    // 直接删登记会让会话从列表消失（2026-10-25 实测：模型不可用时新会话隐身，标题也丢）。
-    if (await findSessionFile(agentId, sessionId) !== undefined) state.pending.delete(sessionId);
     /*
-     * 回执兑底 sweep（R1-126）：占位已释放、本轮事实（账本/事件/补丁）已落定 →
+     * 回执兜底 sweep（R1-126）：本轮事实（账本/事件/补丁）已落定 →
      * 检查未清标识，逐条补发（G1“至少一次”的最后一道；单条路径的扇出/核销都挂在 done 分支，
      * error/aborted 时只有这里能兜住——批轮 error 分支扇出不跑，批项已被取走且不回队，N2）。
+     *
+     * **位置在 slot.release() 之前（检视 P2-3 拍板）**：兜底下发到的是 marker.route（派活方）的会话，
+     * 占的是**对方**的位，与本会话的 slot 无关——所以“下发要占位、释放前发必然 failed”那条理由
+     * 对兜底不成立（那是 queueEnding 下发的约束，见下方）。真正的理由是**互斥**：
+     * release 之后本会话对外已“空闲”，新一轮可以在 sweep 进行中被准入；若它很快走到自己的 finally，
+     * 两个 sweep 会读到同一批未结算 marker 并各发一次兜底。release 前跑 = 同一会话天然串行，
+     * 杜绝这个窗口（会话动作的发言权只有一处判定，backend 2.18 同一纪律）。
      *
      * **整段 try/catch，永不抛**（reviewer 三条之二）：finally 抛错会覆盖 try 的结局——
      * 一轮成功的回合会被记成 error，且下面 finally 之后的 dispatchPendingAfterTurn 也不会跑。
      * 失败只 log + 记 deliveryFailedAt（flushPendingReceipts 内部也是吞错的，这里是双保险）。
-     * 位置在 slot.release() 之后（下发要占位，同 queueEnding 的注释——在释放前发必然拿到 failed）。
      */
     try {
       await flushPendingReceipts({
@@ -1612,10 +1614,14 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
         ...(failureKind !== undefined ? { failureKind } : {}),
       });
     } catch (error: unknown) {
-      void log.error("agent-host", "runTurn", "兑底 sweep 抛错（已吞掉，不改回合结局）", {
+      void log.error("agent-host", "runTurn", "兜底 sweep 抛错（已吞掉，不改回合结局）", {
         sessionId, turnId, details: { message: error instanceof Error ? error.message : String(error) },
       });
     }
+    slot.release();
+    // 待落盘登记：只有文件真的落盘了才交给文件列表接管。首轮失败时 Pi 不会落盘（要等助手回复），
+    // 直接删登记会让会话从列表消失（2026-10-25 实测：模型不可用时新会话隐身，标题也丢）。
+    if (await findSessionFile(agentId, sessionId) !== undefined) state.pending.delete(sessionId);
   }
   /*
    * 队列下发（E-4 / 0019「一次吃完」）：占位已释放、running 已清、这一轮的事实（账本/未读/事件）都已落定
@@ -2969,7 +2975,7 @@ setQueueBudget(async ({ agentId, sessionId }) => {
 /*
  * 完成唤醒已删（Task 0051 · 用户 2026-12-04 拍板）：回执改由执行者自己调
  * `lifeos_send({kind:"back"})` 发（见 agent-tools.ts 的 deliverBackReceipt），
- * 本模块不再注入任何“叫醒”发送器；通知中心（appendNotice）是用户侧兑底。
+ * 本模块不再注入任何“叫醒”发送器；通知中心（appendNotice）是用户侧兜底。
  */
 /*
  * 队列变更 → 事件（E-6）：写操作只有 `session-queue.ts` 一处，事件也从它那里发，

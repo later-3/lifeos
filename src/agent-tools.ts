@@ -30,7 +30,7 @@ import { defaultReadOrder, roleLabel, type MemoryRole } from "./memory/roles.ts"
 import { resolveMemoryRole, type MemoryScope } from "./memory/resolve.ts";
 import {
   laneCount, listPeerAgents, listPeerSessions, namePeerSession, peerConversation,
-  peerSessionTitle, peerSnapshot, resolvePeer,
+  peerSessionTitle, peerSnapshot, resolvePeer, SESSION_FILE_ID_RE,
 } from "./peer.ts";
 import { appendPeerCall, peerProgressDetails, type PeerToolDetails, type SessionEntryWriter } from "./peer-call.ts";
 import { appendChildLink, childLinksFromBranch } from "./child-link.ts";
@@ -319,7 +319,7 @@ export async function settleDelegateReceiptIfMatched(
     if (settled.reason === "already_terminal") {
       // 重复回执：幂等，不报错也不二次投递（第一次摘要已入库，第二次不比它更真）。
       // R1-126：already_terminal 当"已结算"——marker 若因故还挂着也一并清（终审①），不二次汇合。
-      settleMarkerForCallId(ctx, childCallId, "back");
+      await settleMarkerForCallId(ctx, childCallId, "back");
       return {
         content: [{ type: "text", text: `这个子任务（${childCallId}）已经核销过了；本次回执没有重复入账，也没有再次通知派活方。` }],
         details: { agent: parentAgentId, sessionId: parentSessionId, conversationCreated: false, queued: false, completionWillArriveIn: null, direction: "back" },
@@ -345,8 +345,9 @@ export async function settleDelegateReceiptIfMatched(
   const settledNote = settled.allSettled ? undefined : `还剩 ${settled.openCount} 个子任务未完成`;
   // R1-126：核销成功 → 清这笔派活的未清回执标识（锚点 = 本轮 origin 的 callId，isDeliveryTurnOf 已保证
   // 它是"派活给我"；提前 return 的路径上面 already_terminal 分支同样清）。不清的话回合收尾 sweep
-  // 会对这笔已核销的委托再走一次兑底（already_terminal 兜得住，但白走一趟且审计脏）。
-  settleMarkerForCallId(ctx, childCallId, "back");
+  // 会对这笔已核销的委托再走一次兜底（already_terminal 兜得住，但白走一趟且审计脏）。
+  // 必须 await（P2-2）：§15-1 的判据是"回合内清掉"——back 完立刻结束回合时，sweep 不能看到未清 marker。
+  await settleMarkerForCallId(ctx, childCallId, "back");
   const text = settled.allSettled
     ? `已核销（call ${call.id}）：全部子任务已终态。汇合通知（含全部回执摘要）已送达派活方 ${call.parentAgentId}（会话 ${call.parentSessionId}）——你的回执文本已入账，无需再发。`
     : `已核销（call ${call.id}，${settledNote}）：回执已入账，**不要**再向派活方单独发回执——全部子任务完成后系统会发一次汇合通知（含全部摘要）。`;
@@ -499,7 +500,7 @@ async function deliverBackReceipt(
  * R1-126：返回**逐目标成败**（不加写者——只是把内部已有的投递结果带出来）：
  * `delivered: true` = dispatchPeerTurn 成功（含排队）；false 或缺失 = 未投出。
  * 调用方（agent-host runTurn 的 done 分支）据此**就地逐目标结算** marker（终审①）：
- * 整批结算会把投递失败的目标也标成 batch_fanout，兑底就不补了（N12）。
+ * 整批结算会把投递失败的目标也标成 batch_fanout，兜底就不补了（N12）。
  */
 export type BatchFanoutResult = { agentId: string; sessionId: string; callId: string; delivered: boolean };
 
@@ -587,7 +588,7 @@ export async function deliverBatchReceipts(input: {
  * **永不抛**：核销失败逐条 log（already_terminal 幂等 / call_not_found 账本无此账 /
  * not_this_child 归属不对禁止核销），不影响其余目标、不影响回合收尾。
  * 只挂在 runTurn 的 done 分支（与回执扇出同口径）：异常/打断 → 不在这里核销——
- * R1-126 起批内 delegate 也建 marker（每个 required 目标一条），打断/异常由兑底兜住
+ * R1-126 起批内 delegate 也建 marker（每个 required 目标一条），打断/异常由兜底兜住
  * （ending=aborted → settleDelegateChild failed("aborted")，D1：打断不冒充完成）。
  *
  * R1-126：返回**逐目标成败**（同 deliverBatchReceipts，不加写者）：
@@ -654,11 +655,11 @@ export async function settleBatchDelegateChildren(input: {
 }
 
 /*
- * ═══════════════════ 回执兑底（R1-126 · 第三层保证）═══════════════════
+ * ═══════════════════ 回执兜底（R1-126 · 第三层保证）═══════════════════
  *
  * marker 的建/读/结算纯函数在 receipt-ledger.ts；这里的职责只有编排：
  * ① settleMarkersForFanout：批扇出/批内核销的就地逐目标结算（agent-host done 分支调，终审①）；
- * ② flushPendingReceipts：回合收尾 sweep——未结算 marker 逐条兑底（send 直发 / delegate 账本核销），
+ * ② flushPendingReceipts：回合收尾 sweep——未结算 marker 逐条兜底（send 直发 / delegate 账本核销），
  *    永不抛（reviewer 三条之二：finally 里抛错会改写回合结局，agent-host 用 try/catch 包住调用）。
  * marker 的唯一写入口是 receipt-ledger 的 appendCustomEntry（会话条目，不换介质）。
  */
@@ -684,10 +685,10 @@ export function settleMarkersForFanout(
 }
 
 /**
- * 回合收尾 sweep：把该会话**未结算**的 marker 逐条兑底。**永不抛**（调用方在 finally 里）。
+ * 回合收尾 sweep：把该会话**未结算**的 marker 逐条兜底。**永不抛**（调用方在 finally 里）。
  *
- * - `dispatch:"send"` → 直发一条兑底（origin: receipt:true + via:"system"，不带 callId——
- *   兑底不是某次委托的交付凭证，receipt:true 已挡住误核销，receipt-route.ts isDeliveryTurnOf）；
+ * - `dispatch:"send"` → 直发一条兜底（origin: receipt:true + via:"system"，不带 callId——
+ *   兜底不是某次委托的交付凭证，receipt:true 已挡住误核销，receipt-route.ts isDeliveryTurnOf）；
  * - `dispatch:"delegate"` → 走账本：settleDelegateChild(verdict=failed)，与既有核销同一写入口；
  *   already_terminal = 已结算（child 自己 back 过，不二次汇合）；
  * - 投递失败：第一次只记 deliveryFailedAt（本轮不重试）；下次 sweep 见到再试一次，
@@ -724,7 +725,7 @@ export async function flushPendingReceipts(input: {
     const markers = effectiveMarkersOf(manager.getBranch());
     const unsettled = unsettledOf(markers);
     if (unsettled.length === 0) return;
-    void log.info("agent-tools", "flushPendingReceipts", "回合收尾 sweep：发现未回执的派活，补发兑底", {
+    void log.info("agent-tools", "flushPendingReceipts", "回合收尾 sweep：发现未回执的派活，补发兜底", {
       agentId, sessionId,
       details: { ending, count: unsettled.length, callIds: unsettled.map((m) => m.callId) },
     });
@@ -735,8 +736,8 @@ export async function flushPendingReceipts(input: {
       });
     }
   } catch (error: unknown) {
-    // 永不抛（reviewer 三条之二）：兑底失败不能改写回合结局，也不能阻断 dispatchPendingAfterTurn
-    void log.error("agent-tools", "flushPendingReceipts", "兑底 sweep 抛错（已吞掉，不改回合结局）", {
+    // 永不抛（reviewer 三条之二）：兜底失败不能改写回合结局，也不能阻断 dispatchPendingAfterTurn
+    void log.error("agent-tools", "flushPendingReceipts", "兜底 sweep 抛错（已吞掉，不改回合结局）", {
       agentId, sessionId,
       details: { message: error instanceof Error ? error.message : String(error) },
     });
@@ -759,7 +760,7 @@ async function flushOnePendingReceipt(input: {
   });
   try {
     if (marker.dispatch === "delegate") {
-      // delegate 兑底走账本核销（同一写入口 settleDelegateChild，不直调 failChild——reviewer 三条之三）。
+      // delegate 兜底走账本核销（同一写入口 settleDelegateChild，不直调 failChild——reviewer 三条之三）。
       // 诚实：父方汇合里看到的是"该 child 失败（无回执）"，不是完成（设计 §6）。
       const projectId = (await projectIdOfSession(agentId, sessionId).catch(() => undefined)) ?? "";
       const result = await settleDelegateChild({
@@ -779,17 +780,17 @@ async function flushOnePendingReceipt(input: {
         settlePendingReceipt(manager, { callId: marker.callId, settleReason: "delegate_ledger" });
         return;
       }
-      // call_not_found / not_this_child / unknown_child：账本里没有/不是它的账——兑底投递只会污染派活方。
+      // call_not_found / not_this_child / unknown_child：账本里没有/不是它的账——兜底投递只会污染派活方。
       // abandoned 如实落盘（架构师拍板：跑通即实证；正常链路里 delegate marker 必有对应账本条目，
       // 走到这里说明数据不一致，log 让它可见，不静默）。
-      void log.warn("agent-tools", "flushPendingReceipts", `delegate 兑底未落（${result.reason}），marker 标 abandoned`, {
+      void log.warn("agent-tools", "flushPendingReceipts", `delegate 兜底未落（${result.reason}），marker 标 abandoned`, {
         agentId, sessionId,
         details: { callId: marker.callId, route: marker.route },
       });
       settlePendingReceipt(manager, { callId: marker.callId, settleReason: "abandoned" });
       return;
     }
-    // send：直发一条兑底（收件方在跑则排队；排队也算了送达——回执语义见 api 2.11）
+    // send：直发一条兜底（收件方在跑则排队；排队也算了送达——回执语义见 api 2.11）
     const snapshot = await peerSnapshot(marker.route.agentId, marker.route.sessionId);
     if (snapshot.state === "missing") {
       recordDeliveryFailure(manager, marker, text);
@@ -801,7 +802,7 @@ async function flushOnePendingReceipt(input: {
       agentId,
       ...(selfName !== "" ? { name: selfName } : {}),
       // 起作用的是 receipt:true（receiptRouteOf / isDeliveryTurnOf 都先看它，receipt-route.ts:100-101）；
-      // via:"system" 标系统代发。不带 callId：兑底不是某次委托的交付凭证（设计 §7）。
+      // via:"system" 标系统代发。不带 callId：兜底不是某次委托的交付凭证（设计 §7）。
       receipt: true,
       via: "system",
     };
@@ -823,19 +824,19 @@ async function flushOnePendingReceipt(input: {
     }
   } catch (error: unknown) {
     // 单条失败不影响其余 marker（deliverBatchReceipts 同一口径）；不抛出循环
-    void log.error("agent-tools", "flushPendingReceipts", "单条兑底抛错（继续其余）", {
+    void log.error("agent-tools", "flushPendingReceipts", "单条兜底抛错（继续其余）", {
       agentId, sessionId,
       details: { callId: marker.callId, message: error instanceof Error ? error.message : String(error) },
     });
   }
 }
 
-/** 兑底投递失败（send 路径）：第一次记 deliveryFailedAt；重试仍失败 → abandoned + log + 通知一次（§9）。 */
+/** 兜底投递失败（send 路径）：第一次记 deliveryFailedAt；重试仍失败 → abandoned + log + 通知一次（§9）。 */
 function recordDeliveryFailure(manager: ManagerLike, marker: PendingReceiptMarker, text: string): void {
   if (marker.deliveryFailedAt !== undefined) {
     // 上一轮已失败过：这是重试，仍失败 → abandoned（终态；该目标最终收不到任何回执是诚实的终态——会话没了）
     settlePendingReceipt(manager, { callId: marker.callId, settleReason: "abandoned" });
-    void log.error("agent-tools", "flushPendingReceipts", "兑底重试仍投递失败，marker 标 abandoned（该目标最终收不到回执）", {
+    void log.error("agent-tools", "flushPendingReceipts", "兜底重试仍投递失败，marker 标 abandoned（该目标最终收不到回执）", {
       details: { callId: marker.callId, route: marker.route },
     });
     void appendNotice(marker.route.agentId, {
@@ -847,7 +848,7 @@ function recordDeliveryFailure(manager: ManagerLike, marker: PendingReceiptMarke
     return;
   }
   markReceiptDeliveryFailed(manager, marker.callId);
-  void log.warn("agent-tools", "flushPendingReceipts", "兑底投递失败（记 deliveryFailedAt，下轮 sweep 再试一次）", {
+  void log.warn("agent-tools", "flushPendingReceipts", "兜底投递失败（记 deliveryFailedAt，下轮 sweep 再试一次）", {
     details: { callId: marker.callId, route: marker.route },
   });
 }
@@ -871,31 +872,52 @@ type OwedReceipt = {
  * 本 Agent 全部会话的 marker 清单（lifeos_receipts 用；只读）。
  *
  * 为什么扫文件不装会话：装载每条会话要走 getSession（创建 Pi 会话、装配工具），
- * 查个清单不该付出这个代价；文件行过滤只碰含 marker 的行。
- * 会话被删 → 文件没了 → 自然不报（拍板 (a) 的验收：删会话 = 债消失）。
+ * 查个清单不该付出这个代价。会话被删 → 文件没了 → 自然不报（拍板 (a) 的验收：删会话 = 债消失）。
+ *
+ * 读法（P1 + P2-5 修后）：
+ * - sessionId 从文件名用 `SESSION_FILE_ID_RE` 反解（复用 peer.ts 的同一正则）——
+ *   文件名形状是 `<时间戳>_<uuid>.jsonl`，整段去后缀会把时间戳主干当成 id（P1 实测）。
+ * - 同一 sessionId 的多份文件（Pi 轮转/中断残留）→ **取 mtime 最新的主文件**（与
+ *   `findSessionFile` 同一判据，0058 实测：选错空/旧文件会把会话读成旧内容）；按文件报会重复。
+ * - **流式逐行过滤**（createReadStream + readline）：只把含 marker 的行留在内存——
+ *   实测 coder 的 sessions 目录 340 MB、单文件最大 55 MB，整文件 readFile 是"查个欠账"付不起的代价（P2-5）。
  */
 export async function owedReceiptsOf(agentId: string): Promise<OwedReceipt[]> {
-  const { readdir, readFile } = await import("node:fs/promises");
+  const { readdir, stat } = await import("node:fs/promises");
   const { join } = await import("node:path");
+  const { createReadStream } = await import("node:fs");
+  const { createInterface } = await import("node:readline");
   const projectsDir = join(resolveHome(), "agents", agentId, "projects");
   const projects = await readdir(projectsDir).catch(() => [] as string[]);
   const out: OwedReceipt[] = [];
   for (const projectId of projects) {
     const sessionsDir = join(projectsDir, projectId, "sessions");
-    const files = await readdir(sessionsDir).catch(() => [] as string[]);
+    const files = (await readdir(sessionsDir).catch(() => [] as string[])).filter((name) => name.endsWith(".jsonl"));
+    // 先按文件名反解 sessionId，同 sessionId 只留 mtime 最新的主文件（findSessionFile 同一判据）
+    const primaryBySession = new Map<string, { file: string; mtimeMs: number }>();
     for (const file of files) {
-      if (!file.endsWith(".jsonl")) continue;
-      const sessionId = file.replace(/\.jsonl$/, "");
-      const raw = await readFile(join(sessionsDir, file), "utf8").catch(() => "");
-      if (!raw.includes(PENDING_RECEIPT_ENTRY)) continue;
+      const sessionId = SESSION_FILE_ID_RE.exec(file)?.[1];
+      if (sessionId === undefined) continue;   // 名字里没有 uuid 的不是会话文件，跳过（不猜）
+      const mtimeMs = (await stat(join(sessionsDir, file)).catch(() => undefined))?.mtimeMs ?? 0;
+      const current = primaryBySession.get(sessionId);
+      if (current === undefined || mtimeMs > current.mtimeMs) primaryBySession.set(sessionId, { file, mtimeMs });
+    }
+    for (const [sessionId, primary] of primaryBySession) {
+      const path = join(sessionsDir, primary.file);
+      // 流式逐行：readline 背压由 stream 自管，内存只留含 marker 的行（marker 行在真实文件里是极少数）
+      const rl = createInterface({ input: createReadStream(path, { encoding: "utf8" }), crlfDelay: Infinity });
       const branch: Array<{ type?: string; customType?: string; data?: unknown }> = [];
-      for (const line of raw.split("\n")) {
-        if (!line.includes(PENDING_RECEIPT_ENTRY)) continue;
-        try {
-          const entry = JSON.parse(line) as { type?: string; customType?: string; data?: unknown };
-          if (entry?.type === "custom" && entry.customType === PENDING_RECEIPT_ENTRY) branch.push(entry);
-        } catch { /* 坏行跳过不猜 */ }
-      }
+      try {
+        rl.on("close", () => rl.close());
+        for await (const line of rl) {
+          if (!line.includes(PENDING_RECEIPT_ENTRY)) continue;
+          try {
+            const entry = JSON.parse(line) as { type?: string; customType?: string; data?: unknown };
+            if (entry?.type === "custom" && entry.customType === PENDING_RECEIPT_ENTRY) branch.push(entry);
+          } catch { /* 坏行跳过不猜 */ }
+        }
+      } catch { /* 读失败（权限/被删）：当无 marker，不拆整次扫描 */ }
+      if (branch.length === 0) continue;
       const currentTurnId = currentTurnIdOf(agentId, sessionId);
       for (const marker of effectiveMarkersOf(branch)) {
         const state = receiptStateOf(marker, currentTurnId);

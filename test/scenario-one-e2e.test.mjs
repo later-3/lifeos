@@ -200,12 +200,12 @@ test("场景一 E2E：用户问 architect → 派活 coder → 排队 → coder 
     assert.equal(coderPrompts[1], "顺便把 README 也改一下");
 
     // ⑥ 反转（0051）：coder 第一轮完成（⑤ 的队列下发就发生在收尾之后，即完成事实）
-    // → architect **无**新 turn；通知中心有用户提醒兑底
+    // → architect **无**新 turn；通知中心有用户提醒兜底
     await sleep(800);
     assert.equal(archTurns.length, 1, "⑥ coder 完成 ≠ architect 被叫醒（自动唤醒已删）");
     const noticesJson = await (await fetch(`${base}/api/agents/${coderId}/notices`)).json();
     const doneNotice = (noticesJson.items ?? []).find((n) => n.kind === "peer_done" && n.sessionId === coderSid);
-    assert.ok(doneNotice !== undefined, "⑥ 通知中心有用户提醒（兑底）");
+    assert.ok(doneNotice !== undefined, "⑥ 通知中心有用户提醒（兜底）");
 
     // ⑥b coder 执行 back 回执 → architect 会话收到新 turn（地址从 coder 会话的 origin 解析）
     const { createAgentTools } = await import("../src/agent-tools.ts");
@@ -314,7 +314,7 @@ test("场景一 E2E（异常路径）：coder 失败 → 不叫醒 architect；�
     for (const resolve of coderRelease) resolve();
     coderRelease = [];
 
-    // 失败 → catch 分支 → **不再叫醒**（0051）；通知中心（coder 名下）有用户提醒兑底。
+    // 失败 → catch 分支 → **不再叫醒**（0051）；通知中心（coder 名下）有用户提醒兜底。
     const coderEntries = await entriesOf(home, coderId, coderSid);
     const coderOrigin = originsOf(coderEntries).at(-1);
     assert.equal(coderOrigin?.kind, "agent", "前置：coder 这一轮的 origin 是 agent（architect 发起）");

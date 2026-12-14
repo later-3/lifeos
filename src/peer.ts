@@ -22,6 +22,14 @@ import { resolveHome } from "./home.ts";
 export const PEER_ENTRY = "lifeos_peer";
 
 /**
+ * 会话文件名里的 sessionId（文件名形状 = `<时间戳>_<uuid>.jsonl`，与 `findSessionFile`
+ * 的 \`endsWith(\`_${sessionId}.jsonl\`)\` 同一事实的另一向）。
+ * R1-126 前只在本文件用；`lifeos_receipts` 的 owed 扫描从文件名反解 sessionId 时
+ * 曾用"整段去后缀"拿到带时间戳的主干（P1），现在两处共用这一个正则。
+ */
+export const SESSION_FILE_ID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/;
+
+/**
  * 完成回流的自定义消息类型（T7）：目标回合结束后注入发起方会话。
  * 与 `lifeos_peer` 同族命名；`display: true` 让界面把它渲染成一条可读消息。
  */
@@ -148,7 +156,7 @@ export async function listPeerSessions(
   const out: PeerLaneEntry[] = [];
   for (const file of files) {
     if (!file.endsWith(".jsonl")) continue;
-    const match = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/.exec(file);
+    const match = SESSION_FILE_ID_RE.exec(file);
     const sessionId = match?.[1];
     if (sessionId === undefined) continue;
     const marker = await markerOfSessionFile(join(dir, file));
