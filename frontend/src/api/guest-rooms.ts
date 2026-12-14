@@ -16,10 +16,11 @@
  *
  * ## 刻意不做
  *
- * 不做主人房间的列表聚合（访客一次只在一间房里，房间坐标来自 invite 探测）；
+ * 不做主人房间的列表聚合（未读/已读推进是 owner 语义，0018 文件面）；
+ * 房间列表只取坐标（id/title/createdAt），不带未读（R2-125：workspace 房间坐标改走这里）。
  * 不做 @补全/成员管理（owner 专属，R3 边界）。
  */
-import { request } from "./guest";
+import { request } from "./guest.ts";
 import type { RoomCursor, RoomMessage, RoomRecord } from "./rooms";
 
 /** 历史窗口：与主人房间视图同一档（后端默认 50，`src/rooms/routes.ts`）。 */
@@ -60,4 +61,34 @@ export async function loadGuestRoomDetail(roomId: string): Promise<RoomRecord> {
 /** authorId → 显示名（正文作者/@芯片共用；没有的成员退回 id，不编名字）。 */
 export function memberNameMapOf(room: RoomRecord): Map<string, string> {
   return new Map(room.members.map((member) => [member.principalId, member.displayName ?? member.principalId]));
+}
+
+/** `GET /api/rooms` 裸列表里 workspace 需要的三字段（其余 owner 列表语义不进访客类型）。 */
+export type GuestRoomRef = { id: string; title: string; createdAt: string };
+
+/**
+ * 访客可见的房间列表（R2-125）：`GET /api/rooms` 裸列表 —— 0032 起按成员过滤
+ * （roomVisibleFilter，src/rooms/routes.ts:88；判据唯一源 authorize/room.ts），访客凭 cookie
+ * 直达真端点（与上面四条同一惯例：路径写全、走 `request()`，不经 transportOf——它会加 `/api/guest` 前缀）。
+ *
+ * 为什么 workspace 房间坐标改走这里（R2-125 缺陷 1）：旧实现探测 invite 码
+ * （GET /api/guest/invite/:code）用「码还有效吗」回答「我该不该进房」——码有效 ≠ 我是成员，
+ * 撤码后已入房成员登录成功却拿不到房。成员资格的唯一事实在 room_members 表，这个端点是它的列表形态。
+ */
+export async function listGuestRooms(): Promise<GuestRoomRef[]> {
+  const body = await request<{ items?: GuestRoomRef[] }>("/api/rooms");
+  return (body.items ?? []).map((item) => ({ id: item.id, title: item.title, createdAt: item.createdAt }));
+}
+
+/**
+ * workspace.room 的取舍（R2-125）：列表里取 **createdAt 最新**的一间；空列表（未入房）→ null。
+ *
+ * 注意排序方向：后端 `listRoomItems` 的 SQL 是 `ORDER BY created_at, id` **升序**
+ * （src/rooms/store.ts:282）—— items[0] 是最老的，不能直接取第一条，必须在这里降序比。
+ * 今天一个访客至多一间房；将来可见多间时 workspace.room 单值不够，改房间列表（R3 可见性，反转条件见 01-background）。
+ */
+export function latestRoomOf(items: GuestRoomRef[]): { id: string; title: string } | null {
+  if (items.length === 0) return null;
+  const newest = items.reduce((a, b) => (a.createdAt >= b.createdAt ? a : b));
+  return { id: newest.id, title: newest.title };
 }

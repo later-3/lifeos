@@ -29,7 +29,7 @@
  */
 
 import type { GuestInvite, GuestScope, GuestSessionTitle, GuestUser } from "./guest";
-import { readGuestNames } from "./guest-names";
+import { readGuestNames } from "./guest-names.ts";
 
 /** 契约 §1：12 位、去掉易混字符（I/L/O/U/0/1）。 */
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTVWXYZ23456789";
@@ -399,6 +399,14 @@ function route(state: MockState, path: string, method: string, body?: unknown): 
         createdAt: iso(now()), lastSeenAt: iso(now()),
       };
       state.users.push(user);
+      // R2-125：房间邀请注册即入房（对齐真后端 src/guest/users.ts:200-201 的 upsertMember）——
+      // workspace 房间坐标改按成员判（裸列表查 members），mock 不补这条，新注册访客在 mock 里拿不到房。
+      if (invite.roomId !== undefined) {
+        const room = state.rooms.find((entry) => entry.id === invite.roomId);
+        if (room !== undefined && !room.members.some((entry) => entry.principalType === "user" && entry.principalId === user.id)) {
+          room.members.push({ principalType: "user", principalId: user.id, role: "member", displayName: user.username });
+        }
+      }
       invite.uses += 1;
       issueToken(state, user.id, invite);
       return ok(meOf(state, user));
@@ -695,10 +703,19 @@ function route(state: MockState, path: string, method: string, body?: unknown): 
   }
 
   /* 房间段（0020）：/api/rooms/... —— 后端已把六条放进 PRINCIPAL_SCOPED，访客凭 cookie 可通；
-   * mock 只实现访客用到的四条，权限简化为「房内成员」（真实后端 canSeeRoom 查 room_members）。 */
+   * mock 只实现访客用到的五条（R2-125 补第五条：裸列表），权限简化为「房内成员」
+   * （真实后端 roomVisibleFilter 查 room_members）。 */
   if (segments[0] === "api" && segments[1] === "rooms") {
     const rest = segments.slice(2);
     const me = currentUser(state);
+    // R2-125：裸列表（GET /api/rooms，无 id）—— workspace 房间坐标的新来源（成员判，不是码判）。
+    // 未登录 → 空列表（真端点对未登录回 403，但 workspace 只在已登录时才调这里，mock 按空列表降级）。
+    if (rest.length === 0 && method === "GET") {
+      const items = me === undefined ? [] : state.rooms
+        .filter((room) => room.members.some((entry) => entry.principalType === "user" && entry.principalId === me.id))
+        .map((room) => ({ id: room.id, title: room.title, createdAt: room.createdAt }));
+      return ok({ items });
+    }
     const room = state.rooms.find((entry) => entry.id === rest[0]);
     if (room === undefined || me === undefined
       || !room.members.some((entry) => entry.principalType === "user" && entry.principalId === me.id)) {
