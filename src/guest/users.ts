@@ -13,6 +13,7 @@ import { guestError, type GuestError } from "./errors.ts";
 import { nowIso, openGuestDb, text, tx } from "./db.ts";
 import { consumeInviteUse, inviteFromRow, inviteProblem, type Invite } from "./invites.ts";
 import { createGrant } from "../grants.ts";
+import { assertRoomNameAvailable, isMember, upsertMember } from "../rooms/store.ts";
 
 export type GuestUserStatus = "active" | "pending" | "disabled";
 
@@ -136,15 +137,36 @@ export function listGuestUsers(inviteId?: string): GuestUser[] {
 
 export type RegisterInput = { username: string; email: string };
 
+/** 房间内撞名的统一文案（两条路径共用一份：同码重名 UNIQUE 路径 + 跨码同名房间不变量路径，api 2.7）。 */
+const ROOM_NAME_TAKEN = "这个房间已有同名用户，请换一个名字或用主人给的登录码登录";
+
 /**
  * 注册。调用方传入**已按 code 查到**的邀请码；本函数在事务里复查它的可用性
  * （名额可能刚好被别人用掉、码可能刚被撤销/过期），因此调用点不必自己再判一次。
+ *
+ * 房间码（0033/0037）：同名禁入是房间不变量（createRoom/addRoomMember 同判据），注册是第三个
+ * 写入口——在**开事务前**过唯一可入房闸 assertRoomNameAvailable（tx 只收同步回调；tx 对返回
+ * 错误值是 COMMIT——检查放 INSERT 之后会留下半个用户）。拒绝时 guest_users / room_members /
+ * grants / 名额四样全未动，失败干净。
  */
-export function registerGuestUser(invite: Invite, input: RegisterInput): { user: GuestUser; invite: Invite } | GuestError {
+export async function registerGuestUser(
+  invite: Invite,
+  input: RegisterInput,
+): Promise<{ user: GuestUser; invite: Invite } | GuestError> {
   const usernameIssue = usernameProblem(input.username);
   if (usernameIssue !== undefined) return guestError("invalid_request", usernameIssue, 400);
   const emailIssue = emailProblem(input.email);
   if (emailIssue !== undefined) return guestError("invalid_request", emailIssue, 400);
+
+  // 房间码：同名禁入（0037）。用参数 invite 的 roomId 预检是安全的：guest_invites 无任何 UPDATE
+  // 改 room_id 的路径（轮换是建新行），tx 内 fresh 复查照旧兜名额/撤销。
+  if (invite.roomId !== undefined) {
+    const admit = await assertRoomNameAvailable(invite.roomId, {
+      name: input.username.trim(),
+      why: "新注册用户",
+    });
+    if (!admit.ok) return guestError("user_exists", ROOM_NAME_TAKEN, 409);
+  }
 
   const db = openGuestDb();
   try {
@@ -159,8 +181,10 @@ export function registerGuestUser(invite: Invite, input: RegisterInput): { user:
       const taken = db.prepare("SELECT username_norm, email_norm FROM guest_users WHERE invite_id = ? AND (username_norm = ? OR email_norm = ?)")
         .get(fresh.id, normalizeUsername(input.username), normalizeEmail(input.email));
       if (taken !== undefined) {
+        // 房间码（0033）撞名/撞邮箱：给可行动文案（同一房间内同名 → 指去登录/换名，不假装成功——
+        // 访客没有密码，同名无法验证身份）。普通码维持原文案。
         const sameName = text(taken, "username_norm") === normalizeUsername(input.username);
-        return guestError("user_exists", sameName ? "用户名已被使用" : "邮箱已被使用", 409);
+        return guestError("user_exists", fresh.roomId !== undefined ? ROOM_NAME_TAKEN : sameName ? "用户名已被使用" : "邮箱已被使用", 409);
       }
 
       const user: GuestUser = {
@@ -189,9 +213,17 @@ export function registerGuestUser(invite: Invite, input: RegisterInput): { user:
       }
       consumeInviteUse(fresh.id);
       /*
+       * 房间码（0033）：注册即入房，与建用户同一事务（不会出现“用户建了但没入房”）。
+       * 成员写入走唯一入口 upsertMember（ON CONFLICT DO NOTHING：并发双注册第二个被 UNIQUE 挡住
+       * 的事务回滚，这里不会再撞；重复调用幂等）。房间码无 grants（allowed 恒 []）。
+       */
+      if (fresh.roomId !== undefined) {
+        upsertMember({ roomId: fresh.roomId, principalType: "user", principalId: user.id, role: "member" });
+      }
+      /*
        * 授权落库（D2）：邀请码的 `allowed` 每条都变成一条 `grant(agent, user, role)`。
-       * 从此"这个访客能看到哪个 Agent"由 grants 决定，不再每次去算 `allowed`；
-       * 工具集由角色算（viewer=只读四件，editor=+write/edit），没有"临时全开"。
+       * 从此“这个访客能看到哪个 Agent”由 grants 决定，不再每次去算 `allowed`；
+       * 工具集由角色算（viewer=只读四件，editor=+write/edit），没有“临时全开”。
        */
       for (const scope of fresh.allowed) {
         createGrant({
@@ -276,8 +308,28 @@ export function touchUser(userId: string, at: string = nowIso()): void {
   openGuestDb().prepare("UPDATE guest_users SET last_seen_at = ? WHERE id = ?").run(at, userId);
 }
 
-/** 邀请码不可用的统一响应（三种原因给同一个 code：不让探测者区分"撤销"还是"过期"之外的信息）。 */
+/** 邀请码不可用的统一响应（三种原因给同一个 code：不让探测者区分“撤销”还是“过期”之外的信息）。 */
 export function inviteInvalid(problem: "revoked" | "expired" | "exhausted"): GuestError {
   const message = problem === "revoked" ? "邀请码已撤销" : problem === "expired" ? "邀请码已过期" : "邀请码可用次数已用完";
   return guestError("invite_invalid", message, 401);
+}
+
+/**
+ * P0-2 借道登录的唯一判据（0033）：邀请码已失效（撤销/过期/用尽）时，按 username+email 找本房成员。
+ * 码必须指向房间（普通码没有“房”可回，不借道）；成员命中与正常登录同一判据（findUserByLogin）。
+ * - `undefined`：不是本房成员 → 调用方维持原错误（401）；
+ * - `{ allowed: true }`：active 成员 → 放行登录；
+ * - `{ allowed: false }`：disabled/pending 成员 → 调用方给可行动的 403：**禁用与审批闸
+ *   不因码失效而失效**（architect 2026-12-14 拍板：否则“禁用”被绕过）；文案也不能是
+ *   “邀请码已撤销”——否则被禁人只会反复试码（与 verifyToken 对被吊销 token 的处理同一理由）。
+ */
+export function findRoomMemberForRelogin(
+  invite: Invite,
+  username: string,
+  email: string,
+): { user: GuestUser; allowed: boolean } | undefined {
+  if (invite.roomId === undefined) return undefined;
+  const user = findUserByLogin(invite.id, username, email);
+  if (user === undefined || !isMember(invite.roomId, "user", user.id)) return undefined;
+  return { user, allowed: user.status === "active" };
 }

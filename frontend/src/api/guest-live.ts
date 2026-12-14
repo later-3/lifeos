@@ -25,6 +25,10 @@ export type GuestFrame = {
   delta?: unknown;
   text?: unknown;
   state?: unknown;
+  /** 0020：room 帧（`room_message`/`room_turn`）带 roomId、无 sessionId（`src/events.ts`）。 */
+  roomId?: unknown;
+  /** 0020：`room_message` 帧携带的消息本体（`RoomMessage`；room_turn 没有）。 */
+  message?: unknown;
 };
 
 export type GuestLiveStore = {
@@ -43,6 +47,18 @@ export function isOwnSessionFrame(event: GuestFrame, own: ReadonlySet<string>): 
   return typeof event.sessionId === "string" && own.has(event.sessionId);
 }
 
+/**
+ * 纯判定：这一帧是不是房间帧（0020）。
+ *
+ * 后端已按 `canSeeRoom` 过滤（第一重，`event-socket.ts`）；这里只负责**放行**到订阅者，
+ * 不解释它：上屏前的第二重保护（`frame.roomId === 当前打开的房`）在 GuestRoom 里判 ——
+ * store 不知道组件当前开着哪间房，也不该知道。
+ */
+export function isRoomFrame(event: GuestFrame): boolean {
+  return (event.type === "room_message" || event.type === "room_turn")
+    && typeof event.roomId === "string";
+}
+
 /** 建一个访客实时存储（App 里一个实例；B3 的对话区订阅它）。 */
 export function createGuestLiveStore(now: () => number = Date.now): GuestLiveStore {
   const texts = new Map<string, string>();
@@ -54,6 +70,12 @@ export function createGuestLiveStore(now: () => number = Date.now): GuestLiveSto
       return () => { listeners.delete(listener); };
     },
     apply: (event, own) => {
+      // 0020：房间帧不走 sessionId 白名单（它们没有 sessionId），放行给订阅者即止 ——
+      // 不进 texts/lastAt（那是 1:1 流式状态，房间消息有自己的 store）。
+      if (isRoomFrame(event)) {
+        for (const listener of listeners) listener(event);
+        return true;
+      }
       if (!isOwnSessionFrame(event, own)) return false;
       for (const listener of listeners) listener(event);
       const sessionId = event.sessionId as string;

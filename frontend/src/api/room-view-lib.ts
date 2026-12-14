@@ -6,7 +6,7 @@
  * **本文件不许有运行时 import**（只有 `import type`）：Node 的 strip-types 测试直接加载它，
  * 前端源码的 extensionless import 在这里解析不了（`room-view.ts` 持有 IO，由 Vite 打包）。
  */
-import type { RoomMessage, RoomState } from "./rooms";
+import type { RoomMember, RoomMessage, RoomState } from "./rooms";
 
 /** B1 `mention_json` 的形状（`src/rooms/mentions.ts`）。 */
 export type MentionSummary = {
@@ -74,10 +74,12 @@ export function presenceOf(state: RoomState): RoomPresence {
 }
 
 /**
- * `room_turn` 事件 → 新状态。事件只有 `queued | running | done | error` 四种（B2）：
+ * `room_turn` 事件 → 新状态。事件状态：`queued | running | done | error | skipped`（B2 四种；
+ * 0034 增 skipped = 成员被移出时 removeMember 结算）：
  * - running：该 Agent 从排队里拿走，进 running；清掉它上一轮的错误；
  * - done/error：running 结束；error 记一条行内错误（事件里**没有**原因文本，UI 只说"失败了"）；
- * - queued：入队（B2 目前不发这个事件，保留分支：收到时不把正在跑的挤掉）。
+ * - queued：入队（B2 目前不发这个事件，保留分支：收到时不把正在跑的挤掉）；
+ * - skipped：落到与 done/error 同一段（清 running/pending、不记错误）—— 移出成员后状态归零、不报错。
  */
 export function applyRoomTurn(
   presence: RoomPresence,
@@ -111,4 +113,28 @@ export function sendFailureTextOf(failure: { kind: "timeout" | "network" | "http
   if (failure.status !== undefined && failure.status >= 500) return `发送失败：后端报错（HTTP ${failure.status}）`;
   const reason = failure.message === undefined || failure.message === "" ? "" : ` · ${failure.message}`;
   return `发送被拒绝（HTTP ${failure.status ?? "?"}${reason}）`;
+}
+
+/**
+ * 成员管理操作（R2·W4 · 0019 添加/移出）的失败文案：写操作语境（同 sendFailureTextOf 的先例，
+ * 与 failureTextOf 的"加载失败"分档）；problem 信封的服务端 message 原样带上（如「只有主人能管理成员」）。
+ */
+export function memberOpFailureTextOf(failure: { kind: "timeout" | "network" | "http"; status?: number; message?: string }): string {
+  if (failure.kind === "timeout") return "操作超时：结果未确认，重试一次";
+  if (failure.kind === "network") return "操作失败：连不上后端（网络中断或服务未运行）";
+  const reason = failure.message === undefined || failure.message === "" ? "" : ` · ${failure.message}`;
+  return `操作被拒绝（HTTP ${failure.status ?? "?"}${reason}）`;
+}
+
+// —— R2·0017 成员面板的纯逻辑（组件在 views/room-members-drawer.tsx，渲染不在这里）——
+
+/** 面板顶部汇总：「N 位成员 · M 个 Agent」。 */
+export function membersSummaryOf(members: readonly RoomMember[]): string {
+  const agents = members.filter((member) => member.principalType === "agent").length;
+  return `${members.length} 位成员 · ${agents} 个 Agent`;
+}
+
+/** 单人房（R2：只有房主自己）→ 空态「只有你」。0 或 1 个成员都算（防御空列表）。 */
+export function isSoloRoomOf(members: readonly RoomMember[]): boolean {
+  return members.length <= 1;
 }

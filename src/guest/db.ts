@@ -124,7 +124,7 @@ CREATE TABLE IF NOT EXISTS room_turns(
   room_id TEXT NOT NULL REFERENCES rooms(id),
   agent_id TEXT NOT NULL,
   trigger_seq INTEGER NOT NULL,               -- 合并后取较大值
-  state TEXT NOT NULL DEFAULT 'queued',       -- queued | running | done | error
+  state TEXT NOT NULL DEFAULT 'queued',       -- queued | running | done | error | skipped（0034：移出成员时结算）
   notify_agent_id TEXT,                       -- 跑完要唤醒的触发者（D1：agent 触发才填；NULL = 不通知）
   session_id TEXT,                            -- 该 Agent 在本房间的 agent_session（首跑回填，D3）
   created_at TEXT NOT NULL, updated_at TEXT, finished_at TEXT);
@@ -222,6 +222,14 @@ export function applyColumnMigrations(db: DatabaseSync): void {
   ensureColumn(db, "guest_invites", "role", "TEXT DEFAULT 'viewer'");
   ensureColumn(db, "guest_sessions", "owner_principal", "TEXT");
   ensureColumn(db, "guest_audit", "detail", "TEXT");
+  // 房间链接（R2-2 · 0033）：`guest_invites.room_id` 非空 = 房间码（互斥：此时 allowed_json 恒 "[]"）。
+  // 刻意**不设** rooms 表的指针列（architect 2026-12-14 拍板）：它与 room_id+revoked_at
+  // 描述同一件事，两份状态会在 unrevoke 这类旁路漏同步；「当前有效链接」由 latestRoomInvite()
+  // 从 guest_invites 派生（单一事实源）。
+  ensureColumn(db, "guest_invites", "room_id", "TEXT");
+  // 索引在 ensureColumn **之后**建：SCHEMA 的 CREATE INDEX IF NOT EXISTS 对存量库会因列缺失而失败
+  // （CREATE TABLE IF NOT EXISTS 对已存在的表什么都不做，列只能靠上面的 ALTER 补）。
+  db.exec("CREATE INDEX IF NOT EXISTS idx_guest_invites_room ON guest_invites(room_id)");
 }
 
 /**

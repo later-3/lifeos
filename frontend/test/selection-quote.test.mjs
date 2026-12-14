@@ -3,7 +3,7 @@
 // 引号内保持原样（含多行），统一后接换行 + 箭头（用户接话位置）。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { quoteDraftOf } from "../src/selection-quote.ts";
+import { quoteDraftOf } from "../src/api/selection-quote.ts";
 
 test("assistant 块的选区 → 你说 + 箭头", () => {
   assert.equal(quoteDraftOf("这一段回复", "assistant"), "你说：“这一段回复”\n→ ");

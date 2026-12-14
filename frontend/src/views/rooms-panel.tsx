@@ -20,16 +20,27 @@
  * - 头像只有 `AgentAvatar` / `UserAvatar` 两个组件（本文件不画任何头像底板/首字母）；
  * - 时间用 `api/relative-time.ts` 的 `timeAgo`（会话行同一份），未读数字用 `UnreadBadge`；
  * - 空/加载/失败三态走 `listSurfaceOf`（与两列列表同一套判定，不发明"加载中"的第二种说法）。
+ *
+ * ## 新建房间（R1 · F5）
+ *
+ * 列头「＋」的**挂点**在主 chunk（`GroupsColumnHeader` 里的 `data-rooms-header` 空 span），
+ * 按钮本身由本文件 `createPortal` 进去——与 F2 的 `data-chat-column` 同一手法，
+ * 主 chunk 只多一个空 span（首屏 ≤230000 B，F2 时只剩 ~60 B 余量）。
+ * 表单面板 `RoomCreatePanel` 也住在本文件的 lazy chunk 里：标题 + 多选 Agent（App 的 `agents`，
+ * 即 `GET /api/agents`）→ `POST /api/rooms` → **就地插行并选中**（不整页刷新）。
+ * 空标题不发请求；失败（400/403）在面板内行内报错，不关面板、不丢输入。
  */
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { loadRoomList, type RoomItem, type RoomMember, type RoomMessage } from "../api/rooms";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { createRoom, loadRoomList, type RoomItem, type RoomMember, type RoomMessage, type RoomRecord } from "../api/rooms";
 import { applyReadCursor, applyRoomMessage } from "../api/room-unread";
 import { listSurfaceOf } from "../api/boot-state";
-import { failureTextOf, type LoadFailure } from "../api/fetch-timeout";
+import { failureLogOf, failureTextOf, type LoadFailure } from "../api/fetch-timeout";
 import { timeAgo } from "../api/relative-time";
 import { logger } from "../api/logger";
 import { avatarOverlapOffset } from "../api/avatar-style";
-import { IconButton, Row, UnreadBadge } from "../design/ui";
+import { IconButton, Button, Field, Row, ToggleChip, UnreadBadge, controlClass } from "../design/ui";
+import { Modal } from "../design/overlay";
 import { ListSkeleton } from "../design/skeleton";
 import { AppIcon } from "../design/icons";
 import { AgentAvatar, type AgentAvatarSpec } from "./agent-avatar";
@@ -51,6 +62,11 @@ export type RoomsPanelProps = {
   onSelect: (roomId: string | undefined) => void;
   agents: RoomAgent[];
   profile?: UserProfile;
+  /**
+   * 管理能力位（R2·W4 · 0019 方案 D）：App 从 /api/me capabilities 原样下传，房间面板不自算。
+   * R2 语义 = 「本机主人/登录 owner」（principal 级）；房间级粒度待 R3+（见 room-view canAdmin 注释）。
+   */
+  canAdmin: boolean;
   /** App 的那一条事件通道（房间视图订阅 room_message / room_turn；不新开连接）。 */
   liveEvents: RoomLiveEvents;
 };
@@ -124,15 +140,11 @@ function RoomRow({ item, selected, onSelect, agents, profile }: {
 }) {
   const { room } = item;
   /*
-   * 时间：末条 → `timeAgo`（与会话行同一份）。
-   * 没有末条时**分开说**：读取失败写「时间取不到」，真的没有消息才写「还没有消息」
-   *（frontend 2.32：失败不是空态）。
+   * 时间：末条 → `timeAgo`（与会话行同一份）；没有末条 = 空房，写「还没有消息」。
+   * 旧 2N 路径的「时间取不到」（行级读取失败）已随补充读删除（110b）：单请求后
+   * 读不到就是整列失败，走列表顶部的失败横幅，行上不再有第三种说法（frontend 2.32）。
    */
-  const time = item.lastMessage !== undefined
-    ? timeAgo(item.lastMessage.createdAt)
-    : item.lastReadFailed
-      ? "时间取不到"
-      : "还没有消息";
+  const time = item.lastMessage !== undefined ? timeAgo(item.lastMessage.createdAt) : "还没有消息";
   return (
     <Row
       variant="two-line"
@@ -143,17 +155,122 @@ function RoomRow({ item, selected, onSelect, agents, profile }: {
       titleLead={<AppIcon name="users" size={14} />}
       participants={<RoomMembersToken members={room.members} agents={agents} profile={profile} />}
       meta={<>{room.members.length} 位成员 · {time}</>}
+      /* 未读徽标：`unreadKnown === false`（未知）不显示数字 —— 未知 ≠ 0。
+       * #110a 起后端恒 true，这是将来后端可能回 false 留的出口（不是活分支）。 */
       status={item.unreadKnown && item.unread > 0
         ? <UnreadBadge count={item.unread} label={`${room.title}：${item.unread} 条未读`} />
         : undefined} />
   );
 }
 
-export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, agents, profile, liveEvents }: RoomsPanelProps) {
+/** 建房失败的界面文案：服务端信封的 `message` 是具体原因（空标题/未知 Agent/重名），优先原样展示。 */
+function createErrorTextOf(failure: LoadFailure): string {
+  if (failure.kind === "timeout") return "创建超时：后端没有响应，稍后再试。";
+  if (failure.kind === "network") return "创建失败：连不上后端（网络中断或服务未运行）。";
+  if (failure.status === 403) return "创建失败：只有主人能建房间。";
+  if (failure.message !== undefined && failure.message !== "") return `创建失败：${failure.message}`;
+  return `创建失败（HTTP ${failure.status ?? "?"}）`;
+}
+
+/**
+ * 建房面板（R1 · F5）：标题 + 多选 Agent → `POST /api/rooms`。
+ *
+ * 只组装既有 primitive：`Modal`（焦点陷阱/Esc/遮罩）、`Field` + `controlClass`（输入外观）、
+ * `ToggleChip`（aria-pressed 多选片）、`AgentAvatar`（不新画头像）、`Button`。
+ * 失败不关面板、不丢输入：状态全在本组件里，只有成功才回调 `onCreated`。
+ */
+function RoomCreatePanel({ agents, onClose, onCreated }: {
+  agents: RoomAgent[];
+  onClose: () => void;
+  onCreated: (room: RoomRecord) => void;
+}) {
+  const [title, setTitle] = useState("");
+  const [picked, setPicked] = useState<ReadonlySet<string>>(() => new Set());
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<LoadFailure | undefined>();
+  const titleRef = useRef<HTMLInputElement>(null);
+  const trimmed = title.trim();
+
+  const toggle = (id: string) => setPicked((previous) => {
+    const next = new Set(previous);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    return next;
+  });
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    // 空标题**不发请求**（验收 3）：按钮已 disabled，这里再兜一层回车/程序化提交。
+    if (busy || trimmed === "") return;
+    setBusy(true);
+    setFailure(undefined);
+    const result = await createRoom({ title: trimmed, agentIds: [...picked] });
+    setBusy(false);
+    if (!result.ok) {
+      logger.error("ui", `建房失败：${result.failure.label}`, failureLogOf(result.failure));
+      setFailure(result.failure);
+      return;
+    }
+    onCreated(result.value);
+  }
+
+  return (
+    <Modal title="新建房间" onClose={onClose} width={480} initialFocus={titleRef}
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose} disabled={busy}>取消</Button>
+          <Button variant="primary" type="submit" form="room-create-form"
+            disabled={busy || trimmed === ""} data-testid="rooms-create-submit">
+            {busy ? "创建中…" : "创建房间"}
+          </Button>
+        </>
+      }>
+      <form id="room-create-form" className="space-y-4" onSubmit={(event) => { void submit(event); }}>
+        <Field label="房间标题">
+          <input ref={titleRef} value={title} onChange={(event) => setTitle(event.currentTarget.value)}
+            data-testid="rooms-create-title" autoComplete="off"
+            className={`${controlClass} h-11 sm:h-9`} placeholder="例如：R1 评审" />
+        </Field>
+        <div className="space-y-1.5">
+          <span className="block text-meta text-ink-700">选 Agent（可多选，也可以先不选）</span>
+          {agents.length === 0
+            ? <p className="text-micro text-ink-500">还没有 Agent——空房间也合法，之后再邀请。</p>
+            : (
+              <div role="group" aria-label="选择房间成员" className="flex flex-wrap gap-1.5">
+                {agents.map((agent) => (
+                  <ToggleChip key={agent.id} shape="card" pressed={picked.has(agent.id)} disabled={busy}
+                    className="flex items-center gap-1.5" data-testid={`rooms-create-agent-${agent.id}`}
+                    onClick={() => toggle(agent.id)}>
+                    <AgentAvatar id={agent.id} name={agent.name}
+                      {...(agent.avatar !== undefined ? { avatar: agent.avatar } : {})} size={16} />
+                    <span className="truncate">{agent.name}</span>
+                  </ToggleChip>
+                ))}
+              </div>
+            )}
+        </div>
+        {failure !== undefined && (
+          <div role="alert" data-testid="rooms-create-error"
+            className="flex items-start gap-2 rounded-control bg-danger-soft px-3 py-2 text-meta text-danger">
+            <AppIcon name="info" size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+            <span className="min-w-0 flex-1">{createErrorTextOf(failure)}</span>
+          </div>
+        )}
+      </form>
+    </Modal>
+  );
+}
+
+export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, agents, profile, canAdmin, liveEvents }: RoomsPanelProps) {
   /** `undefined` = 还没加载过（不是"没有房间"）。 */
   const [items, setItems] = useState<RoomItem[] | undefined>(undefined);
   const [ready, setReady] = useState(false);
   const [failure, setFailure] = useState<LoadFailure | undefined>();
+  /** 建房面板开/关（F5）。入口：列头「＋」（portal 到主 chunk 的挂点）与空态按钮。 */
+  const [createOpen, setCreateOpen] = useState(false);
+  /** `data-rooms-header` 挂点：列头在主 chunk，按钮在本 lazy chunk（与 F2 的 chat-column 同一手法）。 */
+  const [headerHost, setHeaderHost] = useState<HTMLElement | null>(null);
+  useEffect(() => { setHeaderHost(document.querySelector<HTMLElement>("[data-rooms-header]")); }, []);
   /** 内部重试计数（失败横幅上的「重新加载」）。 */
   const [retry, setRetry] = useState(0);
   /*
@@ -207,6 +324,20 @@ export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, a
     setItems((previous) => previous === undefined ? previous : applyReadCursor(previous, roomId, readSeq));
   }, []);
 
+  /**
+   * F5：建房成功 → **就地插行并选中**（不整页刷新），关闭面板，再后台对账一次。
+   *
+   * 为什么还要对账：列表的首读可能是在建房**之前**发出的（拿到的是旧快照）。
+   * 对账走 `retry` 同一条 effect（旧请求会被 `cancelled` 守卫丢弃），内容优先下用户看不到闪烁。
+   */
+  const onCreated = useCallback((room: RoomRecord) => {
+    const item: RoomItem = { room, readSeq: 0, unread: 0, unreadKnown: true };
+    setItems((previous) => [item, ...(previous ?? []).filter((existing) => existing.room.id !== room.id)]);
+    setCreateOpen(false);
+    onSelect(room.id);
+    setRetry((value) => value + 1);
+  }, [onSelect]);
+
   /*
    * 别的房间来了新消息：那行未读 +1（末条 seq 前移 − 游标）。
    * **当前打开的这间**不在这里加：RoomView 会调 `POST /read`，读到就标读（F4）。
@@ -241,7 +372,10 @@ export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, a
           </div>
         )}
         {surface === "empty" && (
-          <PanelEmpty title="还没有房间" hint="房间会把人和多个 Agent 聚在同一个话题里。" />
+          <PanelEmpty title="还没有房间" hint="房间会把人和多个 Agent 聚在同一个话题里。"
+            action={<Button size="sm" variant="primary" onClick={() => setCreateOpen(true)} data-testid="rooms-empty-create">
+              <AppIcon name="plus" size={14} />新建房间
+            </Button>} />
         )}
         {surface === "ready" && list.map((item) => (
           <RoomRow key={item.room.id} item={item} selected={item.room.id === selectedRoomId}
@@ -251,7 +385,18 @@ export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, a
         {/* 房间视图整块在 lazy chunk 里（本文件被 lazy import）；portal 进聊天列，覆盖 header/main/footer。 */}
         {selectedRoomId !== undefined && (
           <RoomViewPortal key={selectedRoomId} roomId={selectedRoomId} agents={agents}
-            {...(profile !== undefined ? { profile } : {})} liveEvents={liveEvents} onRead={onRead} onClose={() => onSelect(undefined)} />
+            {...(profile !== undefined ? { profile } : {})} canAdmin={canAdmin} liveEvents={liveEvents} onRead={onRead} onClose={() => onSelect(undefined)} />
+        )}
+        {/* 建房面板（F5）：入口在列头（本组件 portal 进去）与空态，实现只此一份。 */}
+        {createOpen && (
+          <RoomCreatePanel agents={agents} onClose={() => setCreateOpen(false)} onCreated={onCreated} />
+        )}
+        {/* 列头「＋」：与会话列表里项目旁的「＋」同一语言（IconButton + plus），挂到主 chunk 的挂点。 */}
+        {headerHost !== null && createPortal(
+          <IconButton size="sm" label="新建房间" onClick={() => setCreateOpen(true)} data-testid="rooms-create">
+            <AppIcon name="plus" size={14} />
+          </IconButton>,
+          headerHost,
         )}
     </>
   );

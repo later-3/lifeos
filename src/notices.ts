@@ -43,6 +43,12 @@ export type Notice = {
   sessionId?: string;
   agentId?: string;
   projectId?: string;
+  /**
+   * 关联的派活 callId（R1-126）：兜底回执送达时带，同 callId 去重用（同一次派活的兜底不重复留痕）。
+   * 可选：既有通知没有这个字段，读侧（readNotices 的逐元素校验）不检查它、照常保留——
+   * 缺字段容忍，不因读不到就丢通知（架构师拍板 c-①）。NoticeKind 仍四值，不加第五种（c-②）。
+   */
+  callId?: string;
   /** 人读的一句话（**不是**回复正文：正文让 Agent 自己去 `session_read` 读，用户 2026-11-29）。 */
   text: string;
   read: boolean;
@@ -161,4 +167,11 @@ export async function markNoticesRead(agentId: string, ids?: string[]): Promise<
 /** 未读数（界面角标用它；不传就不算一遍）。 */
 export function unreadCountOf(file: NoticeFile): number {
   return file.items.filter((item) => !item.read).length;
+}
+
+/** 同 callId 的通知是否已存在（R1-126 兜底通知去重用；callId 为空串返回 false，不拦截无 callId 的普通通知）。 */
+export async function hasNoticeWithCallId(agentId: string, callId: string): Promise<boolean> {
+  if (callId === "") return false;
+  const file = await readNotices(agentId);
+  return file.items.some((item) => item.callId === callId);
 }

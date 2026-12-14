@@ -18,8 +18,10 @@ import type { RowActivity } from "../../../src/row-activity.ts";
 import type { SessionRow } from "../../../src/session-rows.ts";
 import type { Agent, Group, Project } from "../hooks/types";
 import type { Principal } from "../principal";
-import type { GuestOwnerSessionRow } from "./guest";
-import { transportOf } from "./transport";
+import { GuestFailure, type GuestOwnerSessionRow } from "./guest.ts";
+import { latestRoomOf, listGuestRooms } from "./guest-rooms.ts";
+import { logger } from "./logger.ts";
+import { transportOf } from "./transport.ts";
 
 /** `/api/guest/scopes` 的一行（真形状）。 */
 type ScopeRow = {
@@ -33,6 +35,12 @@ export type GuestWorkspace = {
   agents: Agent[];
   /** agentId → 该助手的项目分组（每组带自己的会话行）。 */
   groupsByAgent: Record<string, Group[]>;
+  /**
+   * R2-125：该访客所在房间的坐标（成员列表取最新一间，`latestRoomOf(listGuestRooms())`）。
+   * 判据是「我是不是成员」（room_members 表，0032 过滤），不是「码还有效吗」——
+   * 撤码后已入房成员重登仍要能进房（01-background 缺陷 1）。null = 未入房 / 取数失败（降级，不阻塞左栏）。
+   */
+  room: { id: string; title: string } | null;
 };
 
 /** 真 guest 会话行 → 主人 `SessionRow`（缺的字段给空值，不编内容）。 */
@@ -60,12 +68,23 @@ export function sessionRowOf(row: GuestOwnerSessionRow): SessionRow {
   };
 }
 
-/** 拉一次访客的左栏（助手 + 各自的项目/会话）。 */
+/** 拉一次访客的左栏（助手 + 各自的项目/会话）+ 房间坐标（R2-125 改按成员判）。 */
 export async function loadGuestWorkspace(principal: Principal): Promise<GuestWorkspace> {
   const transport = transportOf(principal);
-  const [scopesBody, sessionsBody] = await Promise.all([
+  const [scopesBody, sessionsBody, roomItems] = await Promise.all([
     transport.fetchJson<{ items?: ScopeRow[] }>("/scopes"),
     transport.fetchJson<{ items?: GuestOwnerSessionRow[] }>("/sessions"),
+    // 房间是加菜不是主食（M1 教训：Promise.all 一条未实现端点把访客首页整体打挂）：
+    // 取数失败降级空列表（→ room=null，留在会话视图），不弹错、不拖垮 scopes/sessions。
+    principal.kind === "guest"
+      ? listGuestRooms().catch((error: unknown) => {
+          logger.warn("guest-workspace", "房间列表取数失败，本次装配不带房间", {
+            code: error instanceof GuestFailure ? error.code : "request_failed",
+            ...(error instanceof GuestFailure ? { status: error.status } : {}),
+          });
+          return [];
+        })
+      : Promise.resolve([]),
   ]);
   const scopes = scopesBody.items ?? [];
   const rows = sessionsBody.items ?? [];
@@ -86,5 +105,5 @@ export async function loadGuestWorkspace(principal: Principal): Promise<GuestWor
       .map(sessionRowOf);
     (groupsByAgent[scope.agentId] ??= []).push({ project, sessions });
   }
-  return { agents, groupsByAgent };
+  return { agents, groupsByAgent, room: latestRoomOf(roomItems) };
 }

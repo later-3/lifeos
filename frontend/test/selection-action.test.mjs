@@ -3,7 +3,7 @@
 // 状态矩阵见任务 02-design.md §1（D7-D12）。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { selectionAction } from "../src/copy-on-select.ts";
+import { selectionAction } from "../src/api/copy-on-select.ts";
 
 const base = { insideZone: true, collapsed: false, text: "一段话", inFormField: false };
 

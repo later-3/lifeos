@@ -90,8 +90,24 @@
 - 规则：同一会话**已有一轮在跑**时，不带 `behavior` 的 `POST …/messages` → `409 {error:{code:"session_running", message}}`；
   message 必须写明三种出口（等它跑完 / 生成中按 Enter 插话 / 点停止打断后重发）。
 - 规则：带 `behavior` 时**不受**这条限制：在跑 → 202（进**会话队列**，回合结束后自动发），空闲 → `409 session_idle`（客户端改发新回合）。`behavior` 的取值**不再区分** steer / followUp —— 现在只有一种队列（见 `knowledge/architecture/conversation.md` §15）。
-- 规则：`409` 只用于"打架"（这一轮还没结束）；**不得**用于表达"这类会话不允许发言"——
+- 规则：`409` 只用于“打架”（这一轮还没结束）；**不得**用于表达“这类会话不允许发言”——
   会话来源不是权限（`specs/code/backend/code.md` 2.18）。
 - 规则：受理成功（202）要带回 `turnId`，排查工具与回执排查都靠它。
 - 依据：Task 0014。2026-11-07 之前这里是 `409 peer_conversation_readonly`（无条件拒绝），已删除。
 - 机器检查：`test/api.test.mjs`（空闲 202 / 在跑 409）、`test/session-origin.test.mjs`（并发唯一 202、T6）。
+
+### 2.12 访客凭据两种投递等价：`Authorization: Bearer` 与 `lifeos_guest` cookie（必须）
+
+- 场景：无头客户端（用户自己的 Agent）直接调访客/房间 API，不经过浏览器（R1-124 · 0035）。
+- 规则：两种投递是**同一个凭据**（cookie 里装的就是 token 明文），校验必须共用同一个
+  `verifyToken` 调用链；提取入口只有一处（`src/guest/auth.ts` `readGuestToken()`，
+  消费点两个：`resolveSession` 服务 `/api/guest/*`、`identity.resolvePrincipal` 服务 `/api/*` 闸门含 rooms）。
+- 规则：`Authorization` 头一出现即 cookie 作废（**不得**回落 cookie）——无效凭据必须 401，
+  避免“header 坏了再试 cookie”造成同一请求两次鉴权、审计口径不清；测试锁住（负例）。
+- 规则：明文 token 只在登录/注册响应体里回一次（与 Set-Cookie 同值），此后**不得**出现在任何响应、
+  日志或审计里；`logout` 对 Bearer 同样生效（撤销同一行 `guest_tokens`）。
+- 为什么：无头场景 token 长期有效（30 天），泄漏一次等于交出账号；而“取 header 就不回落”
+  是安全边界，不是性能优化——被“改回再试试 cookie”时凭据状态机就不清了。
+- 依据：Task 0035。机器检查：`test/guest-bearer.test.mjs`（等价/负例/真实链路 10 条）；
+  `grep -rn authorization src/ --include=*.ts -i` 的凭据读取只在 `src/guest/auth.ts`。
+- 边界：WebSocket upgrade 只认 cookie（`identity.principalFromCookieHeader`），无头场景用 REST。

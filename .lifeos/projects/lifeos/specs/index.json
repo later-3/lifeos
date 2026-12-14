@@ -32,6 +32,11 @@
       "required": false
     },
     {
+      "id": "code-testing-room-e2e",
+      "path": "code/testing/room-e2e.md",
+      "required": false
+    },
+    {
       "id": "development-harness",
       "path": "development-harness/development-harness.md",
       "required": false

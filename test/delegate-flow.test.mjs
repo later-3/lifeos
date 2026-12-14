@@ -48,14 +48,21 @@ async function fullHome3() {
   return home;
 }
 
-async function patchPrompt() {
+async function patchPrompt({ hold = false } = {}) {
   const { AgentSession } = await import("@earendil-works/pi-coding-agent");
   const originalPrompt = AgentSession.prototype.prompt;
   const originalModel = Object.getOwnPropertyDescriptor(AgentSession.prototype, "model");
   const prompts = []; // { session, text }
+  // 挂起杆（R1-126）：hold=true 时回合停在 prompt 里不结束，直到 releaseAll。
+  // 为什么需要它：兜底在回合收尾（finally）立即执行——child 的回合一旦结束，
+  // 未 back 的 marker 马上被兜底结算（delegate → 汇合 failed）。
+  // 真实链路里模型 back 发生在回合内（prompt 返回前），窗口不存在；
+  // 测试要复现“回合内 back”就必须把回合撑住（打桩三杆的挂起杆）。
+  const pending = [];
   AgentSession.prototype.prompt = async function (text) {
     prompts.push({ session: this, text: typeof text === "string" ? text : JSON.stringify(text) });
     this.sessionManager?.appendMessage?.({ role: "user", content: [{ type: "text", text: typeof text === "string" ? text : "(payload)" }], timestamp: Date.now() });
+    if (hold) await new Promise((resolve) => pending.push(resolve));
   };
   Object.defineProperty(AgentSession.prototype, "model", {
     get() { return undefined; },
@@ -63,6 +70,8 @@ async function patchPrompt() {
   });
   return {
     prompts,
+    /** 放行全部挂起的回合（模拟回合自然结束；之后 finally 的兜底 sweep 才会跑）。 */
+    releaseAll: () => { const list = pending.splice(0); for (const resolve of list) resolve(); },
     restore: () => {
       AgentSession.prototype.prompt = originalPrompt;
       Object.defineProperty(AgentSession.prototype, "model", originalModel);
@@ -81,7 +90,9 @@ async function callsFileOf(home) {
 
 test("D-1 两个 child：一回执不唤醒，全回执恰一次汇合（含两个摘要）", async () => {
   const home = await fullHome3();
-  const { prompts, restore } = await patchPrompt();
+  // R1-126：hold=true —— child 回合挂在 prompt 里，back 发生在回合内（与真实链路同时序），
+  // release 之后回合才结束、sweep 才跑（此时 marker 已清，无兜底）。
+  const { prompts, restore, releaseAll } = await patchPrompt({ hold: true });
   try {
     const { createAgentTools, } = await import("../src/agent-tools.ts");
     const { getSession, createSession } = await import("../src/agent-host.ts");
@@ -134,6 +145,13 @@ test("D-1 两个 child：一回执不唤醒，全回执恰一次汇合（含两�
     assert.ok(/已送达派活方 arch/.test(back2.content[0].text), "汇合去向如实");
 
     await waitForIt(async () => archPrompts().length === before + 1, "arch 恰好收到一条汇合回合");
+    releaseAll(); // 放行两个 child 的挂起回合（收尾 sweep：markers 已清，无兜底——下面的断言锁它）
+    await waitForIt(async () => {
+      const { effectiveMarkersOf } = await import("../src/receipt-ledger.ts");
+      return effectiveMarkersOf(coderState.session.sessionManager.getBranch())
+        .concat(effectiveMarkersOf(reviewerState.session.sessionManager.getBranch()))
+        .every((marker) => marker.settledAt !== undefined);
+    }, "两个 child 的 marker 全部结算（back 清的，不是兜底）");
     const convergence = prompts.find((p) => p.session === archState.session && p.text.includes("delegate 汇合"));
     assert.ok(convergence !== undefined, "汇合文本到达 arch");
     assert.match(convergence.text, /\[完成\] coder/, "含 coder 摘要");
@@ -164,7 +182,7 @@ test("D-1 两个 child：一回执不唤醒，全回执恰一次汇合（含两�
 
 test("D-2 一 child 校验失败（feature 不存在）→ failed 如实；另一回执后汇合列出失败行", async () => {
   const home = await fullHome3();
-  const { prompts, restore } = await patchPrompt();
+  const { prompts, restore, releaseAll } = await patchPrompt({ hold: true }); // R1-126：同 D-1，back 在回合内
   try {
     const { createAgentTools } = await import("../src/agent-tools.ts");
     const { getSession, createSession } = await import("../src/agent-host.ts");
@@ -198,6 +216,12 @@ test("D-2 一 child 校验失败（feature 不存在）→ failed 如实；另�
     assert.match(convergence.text, /\[失败\] coder/, "失败 child 如实列出");
     assert.match(convergence.text, /f-nope/, "失败原因随行");
     assert.match(convergence.text, /\[完成\] reviewer/, "完成 child 如实列出");
+    releaseAll(); // 放行 reviewer 挂起回合：marker 已被 back 清掉，无兜底重复（下面的断言锁它）
+    await waitForIt(async () => {
+      const { effectiveMarkersOf } = await import("../src/receipt-ledger.ts");
+      return effectiveMarkersOf(reviewerState.session.sessionManager.getBranch())
+        .every((marker) => marker.settledAt !== undefined);
+    }, "reviewer 的 marker 已结算（back 清的）");
   } finally { restore(); }
 });
 
@@ -232,7 +256,7 @@ test("D-3 循环依赖（1 层）：reviewer 名下有派给 arch 的 open call 
 
 test("D-4 重复回执幂等：不覆盖首次摘要、不二次汇合", async () => {
   const home = await fullHome3();
-  const { prompts, restore } = await patchPrompt();
+  const { prompts, restore, releaseAll } = await patchPrompt({ hold: true }); // R1-126：同 D-1，back 在回合内
   try {
     const { createAgentTools } = await import("../src/agent-tools.ts");
     const { getSession, createSession } = await import("../src/agent-host.ts");
@@ -258,5 +282,6 @@ test("D-4 重复回执幂等：不覆盖首次摘要、不二次汇合", async (
     assert.equal(archCount(), afterFirst, "不二次汇合");
     const file = await callsFileOf(home);
     assert.equal(file.calls[0].children[0].summary, "第一次回执", "首次摘要不被覆盖");
+    releaseAll(); // 放行 child 挂起回合：marker 已清（back + already_terminal 分支都清），无兜底
   } finally { restore(); }
 });

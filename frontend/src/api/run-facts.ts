@@ -93,7 +93,7 @@ export function applyRunEvent(facts: RunFacts, event: RunStreamEvent, now: numbe
      * 两个条件一真即真 → 打断/完成后 isRunning 恒真（最长 30s），QueueBar 因此不渲染
      * 「继续发送」按钮（queue-panel 只在 !running 时出）—— 而打断的队列永远不会自动发，
      * 用户在等一个不会来的自动发送（2026-12-04 用户实测「没有办法手动发送」）。
-     * 快照仲裁不受影响：snapshot 仍整体替换（T7f 兑底语义不变）。
+     * 快照仲裁不受影响：snapshot 仍整体替换（T7f 兜底语义不变）。
      */
     if (event.state !== "running" && facts.snapRunning.includes(sid)) {
       return { ...facts, snapRunning: facts.snapRunning.filter((running) => running !== sid), lastTurn, unread, meta };

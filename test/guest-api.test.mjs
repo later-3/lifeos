@@ -153,7 +153,7 @@ test("DELETE = 撤销（不删行，用户仍可反查）", async () => {
 
 // —— 验收 2：注册 → active/pending → token cookie → /me ——
 
-test("注册：200 + httpOnly cookie，/me 可读，响应里没有 token 明文", async () => {
+test("注册：200 + httpOnly cookie，/me 可读，响应体回 token 一次（与 Set-Cookie 同值；R1-124 取代旧契约“不进响应体”）", async () => {
   await enableExternal();
   const invite = await createInvite();
   const response = await api("/api/guest/register", {
@@ -163,7 +163,9 @@ test("注册：200 + httpOnly cookie，/me 可读，响应里没有 token 明文
   assert.equal(response.body.user.status, "active");
   assert.equal(response.body.user.username, "张三");
   assert.equal(response.body.invite.code, undefined, "邀请码不回显给访客");
-  assert.equal(response.body.token, undefined, "token 只走 cookie，不进响应体");
+  // R1-124（0035）：响应体回明文 token（仅此一次，无头客户端拿它走 Bearer）；仍与 Set-Cookie 同一值。
+  assert.equal(typeof response.body.token, "string", "响应体回 token 一次");
+  assert.equal(typeof response.body.expiresAt, "string", "响应体回 expiresAt");
   assert.deepEqual(response.body.scopes.map((item) => [item.agentId, item.projectId]), [[AGENT, "workspace"]]);
   assert.equal(response.body.scopes[0].agentName, "Life Agent", "标签取现有实现的名称");
 
