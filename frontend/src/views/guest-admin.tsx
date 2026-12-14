@@ -23,7 +23,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { copyText } from "../api/clipboard";
 import {
-  INVITE_ROLE_INFO, guestApi, guestErrorText, guestModeNow, groupCode, inviteLink, isLoopbackOrigin,
+  EXPIRY_CHOICES, INVITE_ROLE_INFO, guestApi, guestErrorText, guestModeNow, groupCode, inviteLink, isLoopbackOrigin,
   loadScopeAgents, loadScopeProjects, loadScopeTasks,
   type CreateInviteInput, type GuestInvite, type GuestInviteRole, type GuestScope, type GuestUser,
   type LoginCode, type ScopeOptionProject, type ScopeOptionTask,
@@ -114,8 +114,6 @@ type Draft = {
 
 let scopeSeq = 0;
 const newScope = (agentId = "", projectId = ""): ScopeDraft => ({ key: `s${++scopeSeq}`, agentId, projectId, taskId: "", featureId: "" });
-
-const EXPIRY_CHOICES = [7, 30, 90] as const;
 
 function draftOf(invite?: GuestInvite): Draft {
   if (invite === undefined) {
@@ -682,15 +680,28 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
                 const state = inviteState(invite);
                 const busy = rowBusy === invite.id;
                 const confirming = confirmRevoke === invite.id;
+                // 房间码（roomId 有值，0033）在管理页只展示（R2-fix-128 · D4）：编辑必 400
+                // （房间码无 allowed，PATCH 被后端拦）；轮换/撤销是房间链接变更、且语义与房间
+                // 分享卡片相反（卡片=撤旧建新，管理页 rotateInvite=原地换码）——都归卡片一处；
+                // 这里只留复制（同一条 /g/<code>）与一行指路，不默默少按钮。
+                const isRoom = invite.roomId !== undefined;
                 return (
-                  <div key={invite.id} className="rounded-control p-2 ring-1 ring-line" data-testid="guest-invite-row">
+                  <div key={invite.id} className="rounded-control p-2 ring-1 ring-line" data-testid={isRoom ? "guest-invite-room-row" : "guest-invite-row"}>
                     <div className="flex flex-wrap items-center gap-2">
                       <code className="min-w-0 truncate font-mono text-body text-ink-900" data-testid="guest-invite-code">{groupCode(invite.code)}</code>
+                      {isRoom && (
+                        <span className="shrink-0 rounded-control bg-hover px-2 py-1 text-micro text-ink-700 ring-1 ring-line" data-testid="guest-invite-room-tag">房间链接</span>
+                      )}
                       <StateBadge tone={state.tone}>{state.label}</StateBadge>
                       {invite.note !== undefined && <span className="min-w-0 truncate text-meta text-ink-700">{invite.note}</span>}
                     </div>
                     <div className="mt-1">
-                      <MetaLine items={[
+                      <MetaLine items={isRoom ? [
+                        invite.revokedAt !== undefined ? `撤销于 ${relativeTime(invite.revokedAt)}` : `到期 ${relativeTime(invite.expiresAt)}`,
+                        `已用 ${invite.uses}/${invite.maxUses === undefined ? "不限" : invite.maxUses}`,
+                        `${invite.userCount ?? 0} 位访客`,
+                        `${invite.sessionCount ?? 0} 条对话`,
+                      ] : [
                         `范围：${scopeSummary(invite)}`,
                         invite.revokedAt !== undefined ? `撤销于 ${relativeTime(invite.revokedAt)}` : `到期 ${relativeTime(invite.expiresAt)}`,
                         `已用 ${invite.uses}/${invite.maxUses === undefined ? "不限" : invite.maxUses}`,
@@ -705,11 +716,13 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
                       <Button size="sm" onClick={() => { void onCopy(invite); }} disabled={busy}>
                         <AppIcon name="copy" size={14} />复制链接
                       </Button>
-                      <Button size="sm" onClick={() => { setDraft(draftOf(invite)); }} disabled={busy}>编辑</Button>
-                      <Button size="sm" onClick={() => { void onRotate(invite); }} disabled={busy || invite.revokedAt !== undefined}>
-                        <AppIcon name="refresh" size={14} />轮换
-                      </Button>
-                      {confirming ? (
+                      {!isRoom && <Button size="sm" onClick={() => { setDraft(draftOf(invite)); }} disabled={busy}>编辑</Button>}
+                      {!isRoom && (
+                        <Button size="sm" onClick={() => { void onRotate(invite); }} disabled={busy || invite.revokedAt !== undefined}>
+                          <AppIcon name="refresh" size={14} />轮换
+                        </Button>
+                      )}
+                      {!isRoom && (confirming ? (
                         <>
                           <Button size="sm" variant="danger" onClick={() => { void onRevoke(invite); }} disabled={busy}>确认撤销</Button>
                           <Button size="sm" onClick={() => setConfirmRevoke(undefined)} disabled={busy}>取消</Button>
@@ -719,8 +732,13 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
                           disabled={busy || invite.revokedAt !== undefined}>
                           <AppIcon name="trash" size={14} />撤销
                         </Button>
-                      )}
+                      ))}
                     </div>
+                    {isRoom && (
+                      <p className="mt-1.5 text-micro text-ink-500">
+                        房间链接：在房间列表进房 → 顶栏「分享」里生成、轮换、撤销；这里只展示。
+                      </p>
+                    )}
                   </div>
                 );
               })}
@@ -768,7 +786,7 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
                       {invite?.note ?? invite?.code ?? "—"} · {user.lastSeenAt === undefined ? "还没进来过" : `最近 ${relativeTime(user.lastSeenAt)}`}
                     </span>
                     <span className="flex shrink-0 items-center gap-1.5">
-                      <Button size="sm" onClick={() => { void onLoginCode(user); }} disabled={busy || user.status === "disabled"}>
+                      <Button size="sm" data-testid="guest-login-code-generate" onClick={() => { void onLoginCode(user); }} disabled={busy || user.status === "disabled"}>
                         <AppIcon name="history" size={14} />生成登录码
                       </Button>
                       <Button size="sm" variant={user.status === "disabled" ? "secondary" : "ghost-danger"}

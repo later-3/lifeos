@@ -29,6 +29,7 @@ import { resolveHome } from "../home.ts";
 import {
   appendRoomMessage,
   finishRoomTurn,
+  isMember,
   latestUnansweredMentionOf,
   memberDisplayNames,
   readAgentCursor,
@@ -252,7 +253,14 @@ async function executeTurn(room: RoomRecord, turn: RoomTurn): Promise<void> {
     });
 
     // 4. 投影 + 游标（成功路径）。失败路径 turn 标 error，队列由 finally 拉起（单条失败不卡房间）。
-    if (result.ok) {
+    //    R2-3（0034）：投影前判成员资格（isMember，与 canSeeRoom 同一判据源 room_members）——
+    //    被移出的 Agent 不留话（R2-16）：run 返回后若成员已被移出，投影与游标一并丢弃，
+    //    turn 已被 removeMember 结算为 skipped（下面的收尾守卫会闸住广播）。
+    if (result.ok && !isMember(room.id, "agent", turn.agentId)) {
+      void log.info("rooms", "project", "成员已被移出，丢弃投影与游标", {
+        details: { roomId: room.id, agentId: turn.agentId, turnId: turn.id, reason: "member_removed" },
+      });
+    } else if (result.ok) {
       const reply = (await replyReader(turn.agentId, sessionId))?.trim() ?? "";
       if (reply !== "") {
         const projected = await appendRoomMessage({
@@ -276,7 +284,16 @@ async function executeTurn(room: RoomRecord, turn: RoomTurn): Promise<void> {
         details: { roomId: room.id, agentId: turn.agentId, reason: result.reason },
       });
     }
-    finishRoomTurn(turn.id, result.ok ? "done" : "error");
+    // 5. 收尾（守卫版，0034 architect 拍板）：finishRoomTurn 只翻 running；false = 该回合已被外部
+    //    结算（removeMember 翻 skipped / 启动复位翻 error）→ 不广播、不通知，防止把 skipped
+    //    覆盖回 done。finally 仍链式拉起 —— 房间队列不因跳过收尾而卡死。
+    const finalized = finishRoomTurn(turn.id, result.ok ? "done" : "error");
+    if (!finalized) {
+      void log.info("rooms", "execute", "回合已被外部结算（移出/复位），跳过收尾广播与通知", {
+        details: { roomId: room.id, agentId: turn.agentId, turnId: turn.id },
+      });
+      return;
+    }
     publishRoomTurn(room.id, turn.id, turn.agentId, turn.triggerSeq, result.ok ? "done" : "error");
 
     // 5. 完成通知（D1/D2）：agent 触发者 → 投回它的会话；用户触发/无触发者 → 零通知。
@@ -284,8 +301,10 @@ async function executeTurn(room: RoomRecord, turn: RoomTurn): Promise<void> {
       await notifyTrigger(room, turn);
     }
   } catch (error) {
-    finishRoomTurn(turn.id, "error");
-    publishRoomTurn(room.id, turn.id, turn.agentId, turn.triggerSeq, "error");
+    // 守卫版收尾（0034）：已被外部结算（skipped）时不广播 error —— 否则会把前端已收到的
+    // room_turn skipped 再翻成 error（同款覆盖问题）。
+    const finalized = finishRoomTurn(turn.id, "error");
+    if (finalized) publishRoomTurn(room.id, turn.id, turn.agentId, turn.triggerSeq, "error");
     void log.error("rooms", "execute", "回合异常", {
       ...(turn.sessionId !== undefined ? { sessionId: turn.sessionId } : {}),
       details: {

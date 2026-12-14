@@ -41,16 +41,18 @@ import { failureTextOf, type LoadFailure } from "../api/fetch-timeout";
 import { logger } from "../api/logger";
 import { relativeTime } from "../api/relative-time";
 import {
-  applyRoomTurn, loadEarlierMessages, loadRoomState, loadRoomThread, memberDisplayNameOf, mentionChipsOf, mergeRoomMessages,
-  presenceOf, sendFailureTextOf, sendRoomMessage, type RoomPresence,
+  applyRoomTurn, loadEarlierMessages, loadRoomState, loadRoomThread, memberDisplayNameOf, memberOpFailureTextOf, mentionChipsOf,
+  mergeRoomMessages, presenceOf, sendFailureTextOf, sendRoomMessage, type RoomPresence,
 } from "../api/room-view";
 import type { RoomMember, RoomMessage, RoomRecord } from "../api/rooms";
-import { markRoomRead } from "../api/rooms";
-import { Button, EmptyState, IconButton } from "../design/ui";
+import { addRoomMember, markRoomRead, removeRoomMember } from "../api/rooms";
+import { Button, EmptyState, IconButton, MicroButton } from "../design/ui";
 import { MessageSkeleton } from "../design/skeleton";
 import { AppIcon } from "../design/icons";
 import { LAYER_CLASS } from "../design/surface";
 import { MessageView } from "./Message";
+import { RoomMembersDrawer } from "./room-members-drawer";
+import { RoomShareCard } from "./room-share-card";
 import { AgentAvatar, type AgentAvatarSpec } from "./agent-avatar";
 import { UserAvatar, type UserProfile } from "./user-avatar";
 import { Composer, type ComposerCommand, type ComposerHandle } from "./Composer";
@@ -66,6 +68,20 @@ export type RoomViewProps = {
   roomId: string;
   agents: RoomViewAgent[];
   profile?: UserProfile;
+  /**
+   * 成员管理判据（R2·W4 · 0019 方案 D）：/api/me capabilities 的 canAdmin，App → RoomsPanel 原样下传。
+   *
+   * 判据来源 = `capabilitiesOf`（src/authorize/index.ts:55-63）：anonymous-local / 登录 owner → true，
+   * guest / 非 owner 用户 → false；/api/me 对 anonymous-local 也下发 capabilities（src/server.ts:328-334）。
+   * **不比 id**：`profile.id`（家目录档案，名字派生，src/profile.ts:113-119）与 `ownerUserId`
+   * （identity 用户 `u-*`，src/identity.ts:167-187）是两套 id 空间，比了恒 false（案例 C453）。
+   *
+   * **反转条件（architect 2026-12-14 拍板，别让它变成第二个「结构性恒真」）**：canAdmin 是
+   * **principal 级**，不是房间级——R2 里房间只有 owner 能建，所以「canAdmin = 本房主人」成立；
+   * R3+ 多用户/多房主一到，owner 对所有房都 true 就变粗，必须换成房间级判据
+   * （房间响应带 viewer 视角字段，或 room-scoped capability）。
+   */
+  canAdmin: boolean;
   liveEvents: RoomLiveEvents;
   /** 已读推进成功：宿主（房间列表）用服务端返回的实际游标就地更新那一行（F4）。 */
   onRead?: (roomId: string, readSeq: number) => void;
@@ -100,7 +116,7 @@ export function RoomViewPortal(props: RoomViewProps) {
   return createPortal(<RoomView {...props} />, host);
 }
 
-export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose }: RoomViewProps) {
+export function RoomView({ roomId, agents, profile, canAdmin, liveEvents, onRead, onClose }: RoomViewProps) {
   const [room, setRoom] = useState<RoomRecord | undefined>();
   const [messages, setMessages] = useState<RoomMessage[]>([]);
   const [presence, setPresence] = useState<RoomPresence>({ pending: [], errors: {} });
@@ -111,6 +127,9 @@ export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose 
   const [earlierError, setEarlierError] = useState<string | undefined>();
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [retry, setRetry] = useState(0);
+  /** 成员面板开关（R2·0017 只读）：点成员条展开，Esc/点遮罩关（Modal 内建）。 */
+  const [membersOpen, setMembersOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
   const composerRef = useRef<ComposerHandle>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
@@ -201,6 +220,33 @@ export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose 
       setPresence((previous) => ({ ...presenceOf(result.value), errors: previous.errors }));
     });
   }, [roomId]);
+
+  /** 成员就地刷新（0019）：加/移出成功后把 `state.members` patch 回 room，不重拉消息、不关面板。 */
+  const refreshMembers = useCallback(async () => {
+    const result = await loadRoomState(roomId);
+    if (!result.ok) return;
+    const nextMembers = result.value.members;
+    setRoom((previous) => previous === undefined ? previous : { ...previous, members: nextMembers });
+  }, [roomId]);
+
+  /**
+   * 添加所选 Agent（0019）：串行 POST（接口是单成员一调），任一失败把服务端 message
+   * 抛给面板行内展示；前面已成功的保留（重试时它们已不在可选清单，天然幂等）。
+   */
+  const addAgents = useCallback(async (agentIds: string[]) => {
+    for (const agentId of agentIds) {
+      const result = await addRoomMember(roomId, { principalType: "agent", principalId: agentId });
+      if (!result.ok) throw new Error(memberOpFailureTextOf(result.failure));
+    }
+    await refreshMembers();
+  }, [roomId, refreshMembers]);
+
+  /** 移出一名成员（0019）：成功后刷新 members，行就地消失；失败 message 抛给确认框内展示。 */
+  const removeMemberOf = useCallback(async (member: RoomMember) => {
+    const result = await removeRoomMember(roomId, member.principalType, member.principalId);
+    if (!result.ok) throw new Error(memberOpFailureTextOf(result.failure));
+    await refreshMembers();
+  }, [roomId, refreshMembers]);
 
   /** 实时：同一条事件通道；只认本房间的 `room_message` / `room_turn`。 */
   useEffect(() => liveEvents.subscribe((raw) => {
@@ -329,7 +375,14 @@ export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose 
         <h2 className="truncate text-body font-semibold text-ink-900" data-testid="room-title">{room?.title ?? "房间"}</h2>
         <p className="truncate text-micro text-ink-500">房间 · {members.length} 位成员</p>
       </div>
-      <div className="ml-auto flex min-w-0 items-center gap-3 overflow-x-auto" data-testid="room-members">
+      {/* 成员条（0017）：真 button —— 键盘 Enter/Space 免费，可访问名由内部文本提供。 */}
+      <button type="button" data-testid="room-members"
+        // 开抽屉即刷新（R2-125 缺陷 2 / C-0010-1）：视图装载的成员快照会 stale（B 后入房），
+        // 抽屉是「看成员」的地方，打开就取最新。与 0019 的动作后刷新同一条路径（refreshMembers，
+        // 全量替换 members，无增量拼接；真并发也只是最后写入胜出 + 一次多余 GET）。
+        onClick={() => { setMembersOpen(true); void refreshMembers(); }}
+        aria-label={`房间成员（${members.length} 位），点开查看`}
+        className="ml-auto flex min-w-0 cursor-pointer items-center gap-3 overflow-x-auto bg-transparent text-left">
         {members.map((member) => {
           const name = nameOfMember(member);
           return (
@@ -343,7 +396,10 @@ export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose 
             </span>
           );
         })}
-      </div>
+      </button>
+      {/* 分享入口（0018）：成员条之后，唯一的房间分享入口。 */}
+      <MicroButton tone="accent" className="shrink-0" data-testid="room-share-entry"
+        aria-label="分享链接" onClick={() => setShareOpen(true)}>分享</MicroButton>
     </header>
   );
 
@@ -447,6 +503,26 @@ export function RoomView({ roomId, agents, profile, liveEvents, onRead, onClose 
           />
         </div>
       </footer>
+      {membersOpen && room !== undefined && (
+        <RoomMembersDrawer members={members} nameOfMember={nameOfMember} avatarOf={avatarOf}
+          onClose={() => setMembersOpen(false)}
+          {...(canAdmin ? {
+            agentOptions: agents.map((agent) => ({ id: agent.id, name: agent.name })),
+            onAddAgents: addAgents,
+            onRemove: removeMemberOf,
+          } : {})} />
+      )}
+      {/*
+       * 分享链接（R2 · W3 · 0018）：入口只在顶栏摆一份，卡片打开才拉 GET。
+       * 0018 的「非 owner 不显示是结构性的（打开本视图的恒为 owner）」已失效：R2 起成员用户走同一
+       * RoomView（App 房间 tab 不分 owner/成员，rooms-panel.tsx:387；后端列表已放行成员，
+       * src/rooms/routes.ts:91 roomVisibleFilter）。0019 已给成员面板加了真判据（canAdmin，
+       * 见 RoomViewProps 注释）；分享入口 0019 未动（它仍在顶栏、成员视角不触发）——
+       * 若后续要把分享入口也对成员隐藏/开放，用同一个 canAdmin 判据，不要再造 id 比较。
+       */}
+      {shareOpen && room !== undefined && (
+        <RoomShareCard roomId={roomId} roomTitle={room.title} onClose={() => setShareOpen(false)} />
+      )}
     </section>
   );
 }

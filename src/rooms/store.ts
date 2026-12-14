@@ -13,7 +13,7 @@
 // 与 `session-queue.ts` 的 `setQueueChangeListener` 同一手法：写侧唯一出口 `emit`，
 // 监听方注入。理由：一处写入、一处广播 —— 让 append 的各调用点自己发事件必然漏（backend 2.1）。
 import { randomUUID } from "node:crypto";
-import { listAgents } from "../agents.ts";
+import { listAgents, readAgent } from "../agents.ts";
 import { resolveHome } from "../home.ts";
 import { readProfile } from "../profile.ts";
 import { log } from "../logging.ts";
@@ -24,6 +24,8 @@ export type RoomMember = {
   principalType: "user" | "agent";
   principalId: string;
   role: "owner" | "member";
+  /** 加入时间（0017 成员面板）：DB 列本就有（guest/db.ts），readMembers 的排序就在用它 —— 这里只是把既有事实暴露给前端。 */
+  joinedAt: string;
 };
 
 export type RoomRecord = {
@@ -63,7 +65,7 @@ export type RoomTurn = {
   roomId: string;
   agentId: string;
   triggerSeq: number;
-  state: "queued" | "running" | "done" | "error";
+  state: "queued" | "running" | "done" | "error" | "skipped";
   /** 跑完要唤醒的触发者（D1：agent 触发才填）；缺省 = 不通知。 */
   notifyAgentId?: string;
   /** 该 Agent 在本房间的 agent_session（首跑回填，D3）。 */
@@ -100,6 +102,7 @@ const memberRowOf = (row: Record<string, unknown>): RoomMember => ({
   principalType: text(row, "principal_type") === "agent" ? "agent" : "user",
   principalId: String(row.principal_id ?? ""),
   role: text(row, "role") === "owner" ? "owner" : "member",
+  joinedAt: String(row.joined_at ?? ""),
 });
 
 const messageRowOf = (row: Record<string, unknown>): RoomMessage => {
@@ -190,6 +193,16 @@ async function memberDisplayNamesOf(members: RoomMember[]): Promise<Map<string, 
       .all(...userIds) as Array<Record<string, unknown>>) {
       userRows.set(String(row.id), { kind: row.kind, username: row.username });
     }
+    // R2-1：guest 成员在 guest_users（gu-*），不在 users —— 查不到的再批查一次（SQL 条数仍不随成员数增长）。
+    // 判定仍走 userDisplayNameOfRow（非 owner → username），一处实现。
+    const missing = userIds.filter((id) => !userRows.has(id));
+    if (missing.length > 0) {
+      for (const row of openGuestDb()
+        .prepare(`SELECT id, username FROM guest_users WHERE id IN (${missing.map(() => "?").join(", ")})`)
+        .all(...missing) as Array<Record<string, unknown>>) {
+        userRows.set(String(row.id), { kind: "guest", username: row.username });
+      }
+    }
   }
   let ownerProfileName: string | undefined;
   let profileRead = false;
@@ -259,10 +272,11 @@ export type RoomListItem = {
  * 房间列表聚合（#110a）：一次请求给出每房的末条 + 未读 + 成员显示名，消灭前端 2N 补充读。
  * SQL 条数**不随房间数增长**：rooms 1 + members 1 + 末条（join 子查询取每房 MAX(seq) 行）1 +
  * 房主游标 1 + users（IN 批查）1 = 5 条固定语句（0 房时直接返回）。
- * 可见性仍走 canSeeRoom（R1 = 房主本人；R2 改成员可见性只动那一处）；
+ * 可见性**不在这里判**（R2-1 起 authorize/room.ts 的 canSeeRoom 是唯一判据；本函数返回原始列表，
+ * 过滤由唯一 HTTP 入口 rooms/routes.ts 做 —— store 不 import authorize，依赖保持单向）。
  * 末条/游标与 GET /:id/messages、/state 同表同源（同一事实一套规则）。
  */
-export async function listRoomItems(ownerUserId: string): Promise<RoomListItem[]> {
+export async function listRoomItems(viewerUserId: string): Promise<RoomListItem[]> {
   const db = openGuestDb();
   const rooms = (
     db.prepare("SELECT * FROM rooms WHERE archived_at IS NULL ORDER BY created_at, id").all() as Array<
@@ -307,13 +321,14 @@ export async function listRoomItems(ownerUserId: string): Promise<RoomListItem[]
     lastByRoom.set(message.roomId, message);
   }
 
-  // 房主游标批查：unread = maxSeq − read_seq（缺失按 0），clamp ≥ 0（与前端 unreadOf 同口径）。
+  // 查看者游标批查：unread = maxSeq − read_seq（缺失按 0），clamp ≥ 0（与前端 unreadOf 同口径）。
+  // R2-1：按当前 principal 的 userId 查（不是写死房主），成员看自己的未读。
   const readSeqByRoom = new Map<string, number>();
   for (const row of db
     .prepare(
       `SELECT room_id, read_seq FROM room_cursors WHERE consumer_type = 'user' AND consumer_id = ? AND room_id IN (${placeholders})`,
     )
-    .all(ownerUserId, ...ids) as Array<Record<string, unknown>>) {
+    .all(viewerUserId, ...ids) as Array<Record<string, unknown>>) {
     readSeqByRoom.set(String(row.room_id), num(row, "read_seq") ?? 0);
   }
 
@@ -349,15 +364,217 @@ export async function listRoomItems(ownerUserId: string): Promise<RoomListItem[]
         unread: Math.max(0, (last?.seq ?? 0) - (readSeqByRoom.get(room.id) ?? 0)),
         unreadKnown: true as const,
       };
-    })
-    .filter((item) => canSeeRoom(item, ownerUserId));
+    });
 }
 
 /**
- * R1 的可见性：只有房主能进（外部成员 R2 再接）。`ownerUserId` 传当前 owner 用户的 id；
- * 授权闸已把非 owner 挡成 403，这里是数据面的兜底（房主 ≠ 当前人）。
+ * 成员写入的**唯一入口**（0033 硬约束，0034 复用）：已存在时幂等跳过（`ON CONFLICT DO NOTHING`，
+ * 不报错、不重复行）。createRoom（owner+agents）与注册入房（member）都走它——
+ * 同一件事不允许第二处 INSERT（规范：同一样东西只有一个源头；第二处是下一个缺陷的来源）。
+ *
+ * 调用方持有事务时（如 registerGuestUser）安全：openGuestDb 按路径缓存，返回同一连接，
+ * 写入落在调用方的 `BEGIN IMMEDIATE` 里。
  */
-export const canSeeRoom = (room: RoomRecord, ownerUserId: string): boolean => room.ownerUserId === ownerUserId;
+export function upsertMember(input: {
+  roomId: string;
+  principalType: "user" | "agent";
+  principalId: string;
+  role: "owner" | "member";
+  joinedAt?: string;
+}): void {
+  openGuestDb()
+    .prepare(
+      `INSERT INTO room_members(room_id, principal_type, principal_id, role, joined_at)
+       VALUES(?, ?, ?, ?, ?)
+       ON CONFLICT(room_id, principal_type, principal_id) DO NOTHING`,
+    )
+    .run(input.roomId, input.principalType, input.principalId, input.role, input.joinedAt ?? nowIso());
+}
+
+/**
+ * 成员存在性（R2-1）：`room_members` 表唯一读写处在 store，authorize/room.ts 的 canSeeRoom 消费它。
+ * 单向依赖：store 不 import authorize（架构师 2026-12-14 拍板）。
+ */
+export function isMember(roomId: string, principalType: string, principalId: string): boolean {
+  const row = openGuestDb()
+    .prepare("SELECT 1 FROM room_members WHERE room_id = ? AND principal_type = ? AND principal_id = ? LIMIT 1")
+    .get(roomId, principalType, principalId);
+  return row !== undefined;
+}
+
+/**
+ * 成员显示名两两重复检测（B5 基准 = 显示名；任务书 §2「歧义不进解析层」）。
+ * 唯一比较实现：createRoom（房主 + 初批 agent）与 addRoomMember（现有成员 + 新成员）都经这里 ——
+ * 同一件事不允许第二处比较（backend 2.7 / api 2.7）。名字来源两侧都必须走同一事实源：
+ * user 走 userDisplayNameOf 系，agent 走 agent.name。
+ */
+export function assertNoDuplicateName(
+  names: ReadonlyArray<{ name: string; why: string }>,
+): { ok: true } | { ok: false; message: string } {
+  for (let i = 0; i < names.length; i += 1) {
+    for (let j = i + 1; j < names.length; j += 1) {
+      const a = names[i];
+      const b = names[j];
+      if (a === undefined || b === undefined) continue;
+      if (a.name === b.name && a.name !== "") {
+        return {
+          ok: false,
+          message: `成员显示名重复（"${a.name}"：${a.why} 与 ${b.why}）—— @ 解析会歧义，拒绝入房`,
+        };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * 可入房闸（0037）：候选显示名 vs 现有成员显示名的唯一判定入口。「同名禁入」是房间不变量，
+ * 三个写入口必须同一判据：createRoom（房未建，候选两两比，同走 assertNoDuplicateName 比较核心）、
+ * addRoomMember、房码注册（users.registerGuestUser）——过去只有前两个过闸，注册漏了
+ * （reviewer 真 HTTP 探针：用房主名注册 200，@房主名 静默命中）。mentions.ts:9 的前提
+ * （"入房时同名成员已被 store 拒绝"）由这道闸保证。
+ *
+ * 异步（名字事实源要读 agent.json / profile），因此调用方必须在**写之前**过闸：
+ * registerGuestUser 在开事务前调用（tx 只收同步回调，guest/db.ts:196；tx 对返回错误值是 COMMIT
+ * ——检查放 INSERT 之后返回错误 = 半个用户落库）。
+ *
+ * 残余竞态（如实留档）：最后一次事实读（guest_users/room_members 的 sync 查询）与调用方落库之间，
+ * 若房内有 owner 成员还有一次 readProfile 的 fs 读可被并发同名写入插队——毫秒级窗口、需要
+ * 两个不同邀请码同房同名同 tick 竞争；同邀请码并发已由 guest_users UNIQUE(invite_id, username_norm)
+ * 兜底。低于当前威胁模型，不加锁（协议 §3.13：无参考实现、无实测必要性，不自创约束）。
+ */
+export async function assertRoomNameAvailable(
+  roomId: string,
+  candidate: { name: string; why: string },
+): Promise<{ ok: true } | { ok: false; code: string; message: string }> {
+  const existing = await memberDisplayNames(roomId);
+  const names = readMembers(roomId).map((member) => ({
+    name: existing.get(`${member.principalType}:${member.principalId}`) ?? member.principalId,
+    why: `${member.principalType} ${member.principalId}`,
+  }));
+  names.push(candidate);
+  const duplicate = assertNoDuplicateName(names);
+  return duplicate.ok ? { ok: true } : { ok: false, code: "invalid_request", message: duplicate.message };
+}
+
+/**
+ * 加成员（R2-3 · 0034 的唯一入口）：principal 存在性 → 同名拒绝（assertRoomNameAvailable，
+ * 0037 起与建房/注册同一道闸）→ upsertMember（唯一写入口，0033）。role 恒 member —— owner 只有房主本人，
+ * 建房时写入，不可授予（02-design §接口）。幂等：已在房 → ok（upsertMember DO NOTHING）。
+ */
+export async function addRoomMember(input: {
+  roomId: string;
+  principalType: "user" | "agent";
+  principalId: string;
+}): Promise<{ ok: true } | { ok: false; code: string; message: string }> {
+  const room = readRoom(input.roomId);
+  if (room === undefined) return { ok: false, code: "not_found", message: "房间不存在" };
+  if (isMember(input.roomId, input.principalType, input.principalId)) return { ok: true };
+
+  // principal 存在性（01-background：人 → users/guest_users；agent → readAgent）+ 候选显示名
+  //（与 @ 解析同一来源：user 走 userDisplayNameOf 系；guest 不在 users，读 guest_users.username）
+  let candidateName: string;
+  if (input.principalType === "agent") {
+    const agent = await readAgent(input.principalId);
+    if (agent === undefined) return { ok: false, code: "invalid_request", message: `agent 不存在：${input.principalId}` };
+    candidateName = agent.name;
+  } else {
+    const userRow = openGuestDb().prepare("SELECT id FROM users WHERE id = ?").get(input.principalId);
+    const guestRow = userRow === undefined
+      ? openGuestDb().prepare("SELECT username FROM guest_users WHERE id = ?").get(input.principalId) as
+        | { username?: unknown }
+        | undefined
+      : undefined;
+    if (userRow === undefined && guestRow === undefined) {
+      return { ok: false, code: "invalid_request", message: `用户不存在：${input.principalId}` };
+    }
+    const username = guestRow !== undefined && typeof guestRow.username === "string" && guestRow.username !== ""
+      ? guestRow.username
+      : undefined;
+    candidateName = (await userDisplayNameOf(input.principalId)) ?? username ?? input.principalId;
+  }
+
+  // 同名拒绝：走唯一可入房闸（0037，注册路径同判据；候选名已按事实源解析）
+  const duplicate = await assertRoomNameAvailable(input.roomId, {
+    name: candidateName,
+    why: `${input.principalType} ${input.principalId}`,
+  });
+  if (!duplicate.ok) return duplicate;
+
+  upsertMember({ roomId: input.roomId, principalType: input.principalType, principalId: input.principalId, role: "member" });
+  return { ok: true };
+}
+
+/**
+ * 改角色（R2-3 · 0034，守门形态）：owner 档只有房主本人 —— role:"owner" 一律拒绝；
+ * 目标 = 房主本人一律拒绝（不能自我降级）；只放 member 档内的转移。
+ */
+export function setRoomMemberRole(input: {
+  roomId: string;
+  principalType: "user" | "agent";
+  principalId: string;
+  role: "owner" | "member";
+}): { ok: true } | { ok: false; code: string; message: string } {
+  const room = readRoom(input.roomId);
+  if (room === undefined) return { ok: false, code: "not_found", message: "房间不存在" };
+  if (input.role === "owner") {
+    return { ok: false, code: "invalid_request", message: "owner 只有房主本人，不可授予" };
+  }
+  if (input.principalType === "user" && input.principalId === room.ownerUserId) {
+    return { ok: false, code: "invalid_request", message: "不能修改房主本人的角色" };
+  }
+  if (!isMember(input.roomId, input.principalType, input.principalId)) {
+    return { ok: false, code: "not_found", message: "成员不存在" };
+  }
+  openGuestDb()
+    .prepare("UPDATE room_members SET role = 'member' WHERE room_id = ? AND principal_type = ? AND principal_id = ?")
+    .run(input.roomId, input.principalType, input.principalId);
+  return { ok: true };
+}
+
+/** removeMember 结算的回合（供路由层广播 room_turn —— store 不 import events，单向依赖）。 */
+export type RemovedTurn = { id: string; agentId: string; triggerSeq: number };
+
+/**
+ * 成员移除（R2-3 · 0034 的唯一删除入口）：删行 + 清该 Agent 的排队/在跑
+ * （queued/running → skipped）+ 清 room_turns.session_id 关联（会话文件与房间历史保留，02-design §边界）。
+ * 同一件事不允许第二处 DELETE（backend 2.7）。running 也翻 skipped（architect 2026-12-14 拍板）：
+ * 不翻则「正在跑的一轮说完才停」违反 R2-16；执行器收尾有 state='running' 守卫，不会把 skipped 覆盖回 done。
+ */
+export function removeMember(input: {
+  roomId: string;
+  principalType: "user" | "agent";
+  principalId: string;
+}): RemovedTurn[] {
+  const db = openGuestDb();
+  if (input.principalType !== "agent") {
+    db.prepare("DELETE FROM room_members WHERE room_id = ? AND principal_type = ? AND principal_id = ?")
+      .run(input.roomId, input.principalType, input.principalId);
+    return [];
+  }
+  return tx(db, (): RemovedTurn[] => {
+    db.prepare("DELETE FROM room_members WHERE room_id = ? AND principal_type = ? AND principal_id = ?")
+      .run(input.roomId, input.principalType, input.principalId);
+    const toSettle = db
+      .prepare("SELECT id, agent_id, trigger_seq FROM room_turns WHERE room_id = ? AND agent_id = ? AND state IN ('queued','running')")
+      .all(input.roomId, input.principalId) as Array<Record<string, unknown>>;
+    if (toSettle.length > 0) {
+      const at = nowIso();
+      db.prepare(
+        "UPDATE room_turns SET state = 'skipped', finished_at = ?, updated_at = ?"
+        + " WHERE room_id = ? AND agent_id = ? AND state IN ('queued','running')",
+      ).run(at, at, input.roomId, input.principalId);
+    }
+    // 清会话关联（含历史行）：再入时 sessionCreator 重建首跑会话（D3）；session 文件不动
+    db.prepare("UPDATE room_turns SET session_id = NULL, updated_at = ? WHERE room_id = ? AND agent_id = ? AND session_id IS NOT NULL")
+      .run(nowIso(), input.roomId, input.principalId);
+    return toSettle.map((row) => ({
+      id: String(row.id ?? ""),
+      agentId: String(row.agent_id ?? ""),
+      triggerSeq: num(row, "trigger_seq") ?? 0,
+    }));
+  });
+}
 
 export function listRoomMessages(roomId: string, options: { before?: number; limit?: number } = {}): RoomMessage[] {
   const limit = options.limit ?? 50;
@@ -433,24 +650,12 @@ export async function createRoom(input: {
   const agentNameOf = (id: string): string => agents.find((agent) => agent.id === id)?.name ?? id;
   // 房主的 @ 名 = 显示名（与 memberDisplayNames 同一实现；读不到 user 行时回落 principalId）
   const ownerDisplayName = (await userDisplayNameOf(input.ownerUserId)) ?? input.ownerUserId;
-  const names = [
+  // 同名拒绝走唯一比较实现（0034 从这里的内联双循环抽出；addRoomMember 复用同一段）
+  const duplicate = assertNoDuplicateName([
     { name: ownerDisplayName, why: "房主" },
     ...input.agentIds.map((id) => ({ name: agentNameOf(id), why: `agent ${id}` })),
-  ];
-  for (let i = 0; i < names.length; i += 1) {
-    for (let j = i + 1; j < names.length; j += 1) {
-      const a = names[i];
-      const b = names[j];
-      if (a === undefined || b === undefined) continue;
-      if (a.name === b.name && a.name !== "") {
-        return {
-          ok: false,
-          code: "invalid_request",
-          message: `成员显示名重复（"${a.name}"：${a.why} 与 ${b.why}）—— @ 解析会歧义，拒绝入房`,
-        };
-      }
-    }
-  }
+  ]);
+  if (!duplicate.ok) return { ok: false, code: "invalid_request", message: duplicate.message };
 
   const id = `room-${randomUUID()}`;
   const at = nowIso();
@@ -459,11 +664,11 @@ export async function createRoom(input: {
     db.prepare("INSERT INTO rooms(id, title, owner_user_id, speak_mode, created_at) VALUES(?, ?, ?, 'open', ?)").run(
       id, title, input.ownerUserId, at,
     );
-    const insert = db.prepare(
-      "INSERT INTO room_members(room_id, principal_type, principal_id, role, joined_at) VALUES(?, ?, ?, ?, ?)",
-    );
-    insert.run(id, "user", input.ownerUserId, "owner", at);
-    for (const agentId of input.agentIds) insert.run(id, "agent", agentId, "member", at);
+    // 成员写入走唯一入口（0033）：upsertMember 用 DO NOTHING，新建房不可能撞主键，语义不变。
+    upsertMember({ roomId: id, principalType: "user", principalId: input.ownerUserId, role: "owner", joinedAt: at });
+    for (const agentId of input.agentIds) {
+      upsertMember({ roomId: id, principalType: "agent", principalId: agentId, role: "member", joinedAt: at });
+    }
   });
   const room = readRoom(id);
   if (room === undefined) throw new Error(`房间刚建就读不到：${id}`);
@@ -548,7 +753,9 @@ const turnRowOf = (row: Record<string, unknown>): RoomTurn => {
     roomId: String(row.room_id ?? ""),
     agentId: String(row.agent_id ?? ""),
     triggerSeq: num(row, "trigger_seq") ?? 0,
-    state: state === "running" || state === "done" || state === "error" ? state : "queued",
+    // skipped（0034）是合法终态：移出成员时 removeMember 结算；未知 state 仍归一 queued（防御，
+    // 漏标会把 skipped 静默归回 queued 再跑一次 —— 02-design §风险 2）。
+    state: state === "running" || state === "done" || state === "error" || state === "skipped" ? state : "queued",
     ...(notifyAgentId !== undefined && notifyAgentId !== "" ? { notifyAgentId } : {}),
     ...(sessionId !== undefined && sessionId !== "" ? { sessionId } : {}),
     createdAt: String(row.created_at ?? ""),
@@ -636,11 +843,19 @@ export function tryClaimNextTurn(roomId: string): RoomTurn | undefined {
   });
 }
 
-/** 回合收尾：翻终态（done/error）。finally 语义的一部分 —— 单条失败不卡队列。 */
-export function finishRoomTurn(turnId: string, state: "done" | "error"): void {
+/**
+ * 回合收尾：翻终态（done/error）。finally 语义的一部分 —— 单条失败不卡队列。
+ * 守卫（0034 architect 拍板）：只翻 running —— 返回 false = 该回合已被外部结算
+ * （removeMember 移出翻 skipped / 启动复位翻 error），调用方不得再做后续收尾动作
+ * （不广播、不通知），否则会把 skipped 覆盖回 done。
+ */
+export function finishRoomTurn(turnId: string, state: "done" | "error"): boolean {
   const db = openGuestDb();
   const at = nowIso();
-  db.prepare("UPDATE room_turns SET state = ?, finished_at = ?, updated_at = ? WHERE id = ?").run(state, at, at, turnId);
+  const result = db
+    .prepare("UPDATE room_turns SET state = ?, finished_at = ?, updated_at = ? WHERE id = ? AND state = 'running'")
+    .run(state, at, at, turnId);
+  return Number(result.changes) > 0;
 }
 
 /**

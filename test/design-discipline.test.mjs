@@ -80,8 +80,13 @@ test("页面层自绘控件全部登记（未登记即红）", () => {
  * —— ToggleChip 的 border 模型装不下头像环；② 月历格（热力四档底色数据格）；
  * ③ 卡片动作行的四等分（flex-1）行内动作。均为首次出现、无既有 primitive 能承接；
  * 可改用 primitive 的都已改（月切换 → IconButton、项目行 → ClickableRow、筛选 chip → MicroButton）。
+ *
+ * 2026-12-14（R2 · 0017）**再涨 1**（32 → 33）：房间顶部成员条从 div 改成可点（点开成员面板）。
+ * 它是 header 右侧的**内容自适应宽度滚动容器**（一排头像 chip 复合锚点：ml-auto + shrink +
+ * overflow-x + min-w-0）——ClickableRow 是 w-full 整行模型，MicroButton 是 shrink-0 固定尺寸档，
+ * 都装不下「随成员数伸缩、溢出滚动」的形态。理由已写进 ALLOW。
  */
-const BASELINE = 32;
+const BASELINE = 33;
 
 test("自绘总数不超过基线（只许降不许升）", () => {
   const total = [...countButtons().values()].reduce((a, b) => a + b, 0);
@@ -89,9 +94,9 @@ test("自绘总数不超过基线（只许降不许升）", () => {
   assert.ok(total <= BASELINE, `自绘控件涨到 ${total}（基线 ${BASELINE}）——新增自绘必须改用 primitive`);
 });
 
-test("收敛成果：自绘总数 ≤ 降一个量级的目标（70 → ≤32；2026-11-23 工作台四条，理由见 BASELINE 注释）", () => {
+test("收敛成果：自绘总数 ≤ 目标（70 → ≤33；2026-11-23 工作台四条 + 2026-12-14 成员条一条，理由见 BASELINE 注释）", () => {
   const total = [...countButtons().values()].reduce((a, b) => a + b, 0);
-  assert.ok(total <= 32, `自绘 ${total} 处，超过目标（≤32；四条涨的理由见 BASELINE 注释）`);
+  assert.ok(total <= 33, `自绘 ${total} 处，超过目标（≤33；每条涨的理由见 BASELINE 注释）`);
 });
 
 test("MicroButton / ClickableRow 已成为 design/ 的 primitive（收敛的落点存在）", () => {

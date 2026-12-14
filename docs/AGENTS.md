@@ -7,6 +7,7 @@
 | 文件 | 是什么 |
 |---|---|
 | `getting-started.md` | 完整安装与排障：代理、家目录校验、两种运行模式、更新 Pi SDK、常见问题 |
+| `headless-api.md` | 无头客户端（用户自己的 Agent）用 Bearer token 直接调 API 的三段示例与错误码（R1-124） |
 | `images/` | README 引用的截图与动图。**入库**（Task 0022 D4）：相对路径才能让 PR 看到图的变化 |
 
 > 素材数据源：`~/.lifeos-showcase`（真实家目录的副本，14 Agent / 真头像）。

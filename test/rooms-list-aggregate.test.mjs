@@ -91,15 +91,15 @@ test("验收 1：一次请求拿到 3 房行摘要——空房无 lastMessage、
   assert.equal(a.unread, 1, "未读 = 末条 seq 2 − 游标 1");
   assert.equal(a.unreadKnown, true);
 
-  // 成员带显示名：owner=profile 名、agent=agent.json 名；形状冻结为 4 字段。
+  // 成员带显示名：owner=profile 名、agent=agent.json 名；形状冻结为 5 字段（0017 加 joinedAt，列表/详情同源）。
   const ownerMember = a.members.find((m) => m.role === "owner");
   const agentMember = a.members.find((m) => m.principalType === "agent");
   assert.equal(ownerMember?.displayName, "Xu Later", "owner 显示名 = profile 名（memberDisplayNames 同一实现）");
   assert.equal(agentMember?.displayName, agentName, "agent 显示名 = agent.json.name");
   assert.deepEqual(
     Object.keys(ownerMember).sort(),
-    ["displayName", "principalId", "principalType", "role"],
-    "members 元素形状 = {principalType, principalId, role, displayName}",
+    ["displayName", "joinedAt", "principalId", "principalType", "role"],
+    "members 元素形状 = {principalType, principalId, role, joinedAt, displayName}（0017）",
   );
 
   // 空房 B：不带 lastMessage，未读 0，unreadKnown 仍 true。
@@ -173,9 +173,12 @@ test("验收 2：SQL 次数不随房间数增长——prepare 计数器 3 房与
   }
 });
 
-test("验收 3：权限不回退——访客 cookie 打 GET /api/rooms 仍 403（默认拒绝）", async () => {
+test("验收 3（R2-1 语义升级）：访客列表不被挡在闸外，但内容按成员过滤 —— 不回退的含义从「403」变成「不泄主人房」", async () => {
   const guest = await fetch(`${base}/api/rooms`, { headers: { cookie: guestCookie } });
-  assert.equal(guest.status, 403, `访客应 403，实际 ${guest.status}`);
+  assert.equal(guest.status, 200, `访客列表应 200，实际 ${guest.status}`);
   const body = await guest.json();
-  assert.equal(body.error?.code, "forbidden", "403 body 带 code（backend 2.5）");
+  // 该访客未加入任何房：列表为空（也不含主人的房）。owner 侧列表不受影响（下方对账）。
+  assert.deepEqual(body.items, [], "未加入任何房的访客列表应为空");
+  const ownerList = (await api("/api/rooms")).body;
+  assert.ok(ownerList.items.length > 0, "owner 列表行为零变化（R2-1 纯重构约束）");
 });

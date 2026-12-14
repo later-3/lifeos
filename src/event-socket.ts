@@ -54,7 +54,8 @@ import { subscribeBus, eventsSeq } from "./events.ts";
 import { globalSnapshot, pruneSessionViewsOnce } from "./agent-host.ts";
 import { principalFromCookieHeader, ensureOwnerUser, type Principal } from "./identity.ts";
 import { canSee, isOwnerPrincipal } from "./authorize/index.ts";
-import { canSeeRoom, readRoom } from "./rooms/store.ts";
+import { canSeeRoom } from "./authorize/room.ts";
+import { readRoom } from "./rooms/store.ts";
 import { listGuestSessionLinks, readGuestSessionLink } from "./guest/sessions.ts";
 import { log } from "./logging.ts";
 
@@ -173,12 +174,11 @@ function snapshotFor(principal: Principal): ReturnType<typeof globalSnapshot> {
  * 访客/外部用户的"能看见"由 `guest_sessions.owner_principal` 决定（`canSee(session, read)`）。
  */
 export function eventVisibleTo(principal: Principal, event: { type: string; sessionId?: string; agentId?: string; roomId?: string | undefined }): boolean {
-  // 房间事件先判（一处判：canSeeRoom 是唯一可见性实现，R2 外部成员进来时只改那个函数）。
+  // 房间事件先判（一处判：canSeeRoom 是唯一可见性实现，R2-1 起按成员判）。
   // 放在 owner 快速通道之前：非 owner 连接也会带类型路由到这里，不能借“无 sessionId”的全局事件分支泄漏。
   if (event.type === "room_message" || event.type === "room_turn") {
     const room = event.roomId !== undefined ? readRoom(event.roomId) : undefined;
-    const owner = isOwnerPrincipal(principal) ? ensureOwnerUser().id : undefined;
-    return room !== undefined && owner !== undefined && canSeeRoom(room, owner);
+    return room !== undefined && canSeeRoom(room, principal);
   }
   if (isOwnerPrincipal(principal)) return true;
   if (OWNER_ONLY_EVENTS.has(event.type)) return false;

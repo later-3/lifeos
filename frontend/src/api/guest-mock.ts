@@ -29,7 +29,7 @@
  */
 
 import type { GuestInvite, GuestScope, GuestSessionTitle, GuestUser } from "./guest";
-import { readGuestNames } from "./guest-names";
+import { readGuestNames } from "./guest-names.ts";
 
 /** 契约 §1：12 位、去掉易混字符（I/L/O/U/0/1）。 */
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTVWXYZ23456789";
@@ -77,6 +77,30 @@ type MockLoginCode = {
   attempts: number;
 };
 
+/** 0020：mock 的一条房间消息（形状对齐后端 `RoomMessage`；mock 不解析 @，mentions 恒空）。 */
+type MockRoomMessage = {
+  id: string;
+  roomId: string;
+  seq: number;
+  authorType: "user" | "agent";
+  authorId: string;
+  text: string;
+  createdAt: string;
+  state: string;
+};
+
+/** 0020：mock 的一间房（演示用：访客凭 cookie 作成员；权限比真实后端粗，不能当真实行为依据）。 */
+type MockRoom = {
+  id: string;
+  title: string;
+  ownerUserId: string;
+  speakMode: string;
+  createdAt: string;
+  members: Array<{ principalType: "user" | "agent"; principalId: string; role: "owner" | "member"; displayName?: string }>;
+  messages: MockRoomMessage[];
+  readSeq: Record<string, number>;
+};
+
 type MockState = {
   invites: GuestInvite[];
   users: GuestUser[];
@@ -89,6 +113,8 @@ type MockState = {
   attempts: Array<{ inviteId: string; at: number; kind: "register" | "login" }>;
   /** 访客会话（M2c）。 */
   sessions: MockSession[];
+  /** 0020：演示房间（旧 localStorage 无此字段 → 空数组，探测无 roomId，行为同现状）。 */
+  rooms: MockRoom[];
   seq: number;
 };
 
@@ -151,6 +177,7 @@ function seed(): MockState {
         readOnly: true, autoReply: false, requireApproval: false, role: "viewer",
         expiresAt: days(INVITE_DAYS), maxUses: 10, uses: 3, createdAt: iso(now() - 2 * 24 * 60 * 60 * 1000),
         userCount: 3, sessionCount: 0,
+        roomId: "room_demo",
       },
       {
         id: revokedId, code: "BRXW2NQK8MVT", note: "已停用的合作方", allowed,
@@ -189,6 +216,24 @@ function seed(): MockState {
         ],
       },
     ],
+    rooms: [
+      {
+        id: "room_demo", title: "前端组同步", ownerUserId: "usr_owner_demo", speakMode: "all",
+        createdAt: iso(now() - 3 * 24 * 60 * 60 * 1000),
+        members: [
+          { principalType: "user", principalId: "usr_owner_demo", role: "owner", displayName: "房主" },
+          { principalType: "agent", principalId: "lifeosagent", role: "member", displayName: "Life OS Agent" },
+          { principalType: "user", principalId: "usr_demo1", role: "member", displayName: "小明" },
+        ],
+        messages: [
+          { id: "rm_1", roomId: "room_demo", seq: 1, authorType: "user", authorId: "usr_owner_demo",
+            text: "欢迎来到房间：这里说的话所有人都能看到，@ 谁谁才会回。", createdAt: iso(now() - 26 * 60 * 60 * 1000), state: "logged" },
+          { id: "rm_2", roomId: "room_demo", seq: 2, authorType: "agent", authorId: "lifeosagent",
+            text: "收到，我在房间里待命。", createdAt: iso(now() - 25 * 60 * 60 * 1000), state: "logged" },
+        ],
+        readSeq: {},
+      },
+    ],
     seq: 10,
   };
 }
@@ -203,7 +248,7 @@ function load(): MockState {
           invites: parsed.invites, users: parsed.users as GuestUser[],
           loginCodes: parsed.loginCodes ?? [], tokens: parsed.tokens ?? [],
           ...(parsed.session !== undefined ? { session: parsed.session } : {}),
-          attempts: parsed.attempts ?? [], sessions: parsed.sessions ?? [], seq: parsed.seq ?? 100,
+          attempts: parsed.attempts ?? [], sessions: parsed.sessions ?? [], rooms: parsed.rooms ?? [], seq: parsed.seq ?? 100,
         };
       }
     }
@@ -322,10 +367,16 @@ function route(state: MockState, path: string, method: string, body?: unknown): 
     if (rest[0] === "invite" && rest.length === 2 && method === "GET") {
       const invite = state.invites.find((entry) => entry.code === rest[1]);
       if (invite === undefined || !inviteUsable(invite)) return fail(401, "invite_invalid");
+      // 0033 房间邀请：带 cookie 且已登录 → alreadyMember + roomId/roomTitle（前端据此直接进房）。
+      // mock 的成员判定简化为「已登录且同一邀请码」（真实后端查 room_members）。
+      const me = currentUser(state);
+      const member = me !== undefined && me.inviteId === invite.id && invite.roomId !== undefined;
+      const room = invite.roomId !== undefined ? state.rooms.find((entry) => entry.id === invite.roomId) : undefined;
       return ok({
         note: invite.note,
         expiresAt: invite.expiresAt,
         requireApproval: invite.requireApproval,
+        ...(invite.roomId !== undefined ? { alreadyMember: member, roomId: invite.roomId, roomTitle: room?.title ?? null } : {}),
       });
     }
 
@@ -342,12 +393,26 @@ function route(state: MockState, path: string, method: string, body?: unknown): 
       const duplicate = state.users.some((user) => user.inviteId === invite.id
         && (norm(user.username) === norm(username) || norm(user.email) === norm(email)));
       if (duplicate) return fail(409, "user_exists");
+      // 0037 同形：同名禁入是房间不变量（真后端 assertRoomNameAvailable），注册是第三个写入口 ——
+      // 候选名 vs 现有成员 displayName 撞名 → 同款 409 user_exists（替身同形，testing 2.28）。
+      const roomOfInvite = invite.roomId !== undefined ? state.rooms.find((entry) => entry.id === invite.roomId) : undefined;
+      if (roomOfInvite !== undefined && roomOfInvite.members.some((entry) => entry.displayName === username)) {
+        return fail(409, "user_exists");
+      }
       const user: GuestUser = {
         id: `usr_${state.seq++}`, inviteId: invite.id, username, email,
         status: invite.requireApproval ? "pending" : "active",
         createdAt: iso(now()), lastSeenAt: iso(now()),
       };
       state.users.push(user);
+      // R2-125：房间邀请注册即入房（对齐真后端 src/guest/users.ts:200-201 的 upsertMember）——
+      // workspace 房间坐标改按成员判（裸列表查 members），mock 不补这条，新注册访客在 mock 里拿不到房。
+      if (invite.roomId !== undefined) {
+        const room = state.rooms.find((entry) => entry.id === invite.roomId);
+        if (room !== undefined && !room.members.some((entry) => entry.principalType === "user" && entry.principalId === user.id)) {
+          room.members.push({ principalType: "user", principalId: user.id, role: "member", displayName: user.username });
+        }
+      }
       invite.uses += 1;
       issueToken(state, user.id, invite);
       return ok(meOf(state, user));
@@ -640,6 +705,53 @@ function route(state: MockState, path: string, method: string, body?: unknown): 
       }
     }
 
+    return fail(404, "invalid_request");
+  }
+
+  /* 房间段（0020）：/api/rooms/... —— 后端已把六条放进 PRINCIPAL_SCOPED，访客凭 cookie 可通；
+   * mock 只实现访客用到的五条（R2-125 补第五条：裸列表），权限简化为「房内成员」
+   * （真实后端 roomVisibleFilter 查 room_members）。 */
+  if (segments[0] === "api" && segments[1] === "rooms") {
+    const rest = segments.slice(2);
+    const me = currentUser(state);
+    // R2-125：裸列表（GET /api/rooms，无 id）—— workspace 房间坐标的新来源（成员判，不是码判）。
+    // 未登录 → 空列表（真端点对未登录回 403，但 workspace 只在已登录时才调这里，mock 按空列表降级）。
+    if (rest.length === 0 && method === "GET") {
+      const items = me === undefined ? [] : state.rooms
+        .filter((room) => room.members.some((entry) => entry.principalType === "user" && entry.principalId === me.id))
+        .map((room) => ({ id: room.id, title: room.title, createdAt: room.createdAt }));
+      return ok({ items });
+    }
+    const room = state.rooms.find((entry) => entry.id === rest[0]);
+    if (room === undefined || me === undefined
+      || !room.members.some((entry) => entry.principalType === "user" && entry.principalId === me.id)) {
+      return fail(404, "room_not_found");
+    }
+
+    if (rest.length === 1 && method === "GET") {
+      return ok({ room });
+    }
+    if (rest.length === 2 && rest[1] === "messages" && method === "GET") {
+      return ok({ items: [...room.messages].sort((a, b) => a.seq - b.seq) });
+    }
+    if (rest.length === 2 && rest[1] === "messages" && method === "POST") {
+      const input = (body ?? {}) as { text?: unknown };
+      if (typeof input.text !== "string" || input.text.trim() === "") return fail(400, "invalid_request");
+      const seq = (room.messages.at(-1)?.seq ?? 0) + 1;
+      const message = {
+        id: `rm_${state.seq++}`, roomId: room.id, seq, authorType: "user" as const, authorId: me.id,
+        text: input.text, createdAt: iso(now()), state: "logged",
+        mentions: { agents: [], users: [], all: false, unknown: [] },
+      };
+      room.messages.push(message);
+      return { status: 201, body: { message } };
+    }
+    if (rest.length === 2 && rest[1] === "read" && method === "POST") {
+      const input = (body ?? {}) as { seq?: unknown };
+      const seq = typeof input.seq === "number" && Number.isFinite(input.seq) ? input.seq : 0;
+      room.readSeq[me.id] = Math.max(room.readSeq[me.id] ?? 0, seq);
+      return ok({ cursor: { consumerType: "user", consumerId: me.id, readSeq: room.readSeq[me.id] } });
+    }
     return fail(404, "invalid_request");
   }
 
