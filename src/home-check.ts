@@ -26,6 +26,11 @@ const gitOut = (args: string[], cwd: string): Promise<string> =>
 export type HomeCheckReport = { errors: string[]; warnings: string[]; checked: number };
 
 const TASK_TYPES = new Set(["daily", "development", "general", "troubleshooting"]);
+/** Task 子树内需要说明文件的「协议层目录」白名单（#141 · 0042 v2）。
+ *  A 类收窄 v1 整棵删递归被 T6 活性拦下：cases/knowledge/todo/tools 的说明书要求是
+ *  协议 §5.2 对层目录的规定，不能连着删掉。任意过程目录（evidence/、staging/、devices/…）不要求。
+ *  phases/ 按协议算层目录（任务的阶段文档层），纳入白名单（architect 确认）。 */
+const TASK_LAYER_DIRS = ["specs", "cases", "knowledge", "tools", "todo", "phases"];
 /** F 历史豁免截止日（#141 · 0042）：骨架检查只对创建日期 ≥ 此日的 Task 生效。
  *  2026-12-01 是规则生效日（architect 2026-12-15 拍板）——四次复犯整改（0040 规范进模板 12-14、
  *  0041 门禁 12-15）之后，结构要求才是「有机器门禁的现行规则」；之前的 Task 是旧约定产物，
@@ -207,10 +212,20 @@ async function checkTask(
       if (!ok) errors.push(`必需文档缺失：${relative(home, root)}/${item}`);
     }
   }
-  } // F 历史豁免闭合：截止日前的 Task 跳过以上全部骨架检查
-  // A 类收窄（#141 · 0042）：tasks/NNNN/** 是一个 Task 的工作区，不是「层」——协议只要求层目录
-  // 有说明文件。原两行 requireNotes（工作区文档树递归 + 主区 Task 目录递归）删除——真机 191 条噪声
-  // （evidence/、staging/、devices/…）都来自这里。Task 根的 AGENTS.md 仍由共同结构块（doc 侧）覆盖。
+    // A 类收窄 v2（#141 · 0042）：Task 子树只对「协议层目录」要求说明文件（白名单判定，不整棵递归）——
+    // v1 整棵删递归被 T6 活性拦下（worktree-mount.test.mjs T6）：cases/knowledge/todo/tools 的说明书
+    // 要求是协议 §5.2 对层目录的规定，不能连着删掉。任意过程目录（evidence/、staging/、devices/…）
+    // 不要求（真机 191 条噪声的来源）。phases/ 按协议算层目录，纳入白名单。目录存在才查。
+    // 白名单也在豁免块内：历史豁免的 Task 连白名单一起跳过（「只查日期≥截止的 Task」）。
+    for (const root of doc !== dir ? [doc, dir] : [doc]) {
+      for (const layer of TASK_LAYER_DIRS) {
+        const layerDir = join(root, layer);
+        if (await isDir(layerDir) && !await isFile(join(layerDir, "AGENTS.md"))) {
+          errors.push(`缺少说明文件 AGENTS.md：${relative(home, layerDir)}/`);
+        }
+      }
+    }
+  } // F 历史豁免闭合（含 A 白名单）：截止日前的 Task 跳过以上全部检查
   counter.n += 1;
   return { type, isDefault: type === "daily" };
 }
