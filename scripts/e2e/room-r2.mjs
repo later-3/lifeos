@@ -28,7 +28,7 @@ import {
   pollUntil, short, snapshotRoomState,
 } from "./lib/room-env.mjs";
 import {
-  createRoomViaUi, generateShareLink, openRoomView, registerGuestAndEnterRoom,
+  closeRoomMembersDrawer, createRoomViaUi, generateShareLink, openRoomView, registerGuestAndEnterRoom,
   sendGuestMessageViaUi, sendRoomMessageViaUi, waitGuestRoomTitle, waitTimelineText,
 } from "./lib/room-flow.mjs";
 
@@ -186,11 +186,9 @@ async function main() {
       if (still) throw new Error("成员列表里还有 B");
       return "removed";
     });
-    await pageA.keyboard.press("Escape"); // 关抽屉，不挡后续（Modal Esc：overlay.tsx:59）
-    await pollUntil(5_000, 200, async () => {
-      if ((await pageA.locator('[data-testid="room-members-list"]').count()) > 0) throw new Error("成员抽屉未关闭");
-      return "closed";
-    });
+    await closeRoomMembersDrawer(pageA); // 显式关抽屉（点关闭钮 overlay.tsx:106）+ 真身校验（role=dialog 归零）
+    // 注：不用 Esc + room-members-list count 当代理——0022 后移出成功抽屉翻 solo，list 本来就消失，
+    // 代理校验会假绿（architect 失败现场实证：抽屉开着但 list count=0，我的关闭校验被骗过）
 
     // B 立刻发言的 API 契约：roomFor 反探测 → 404（src/rooms/routes.ts:56-63，backend 2.5）
     const rejected = await guestFetch(`/api/rooms/${roomId}/messages`, { method: "POST", body: { text: "移出后还想说话" } });
@@ -281,6 +279,12 @@ async function main() {
 
   // ── 条 4：撤销链接 → 新用户拒；已入房朋友登出再登录仍能进 ────
   await runStep(base, "条4", "撤销链接→新用户注册失败（guest-invalid）→朋友登出再登录（一次性码）仍能进", 45_000, async () => {
+    // 前置卫生断言：上一步留下的覆盖层不许影响本步（architect 硬要求；0022 教训）
+    await pollUntil(5_000, 200, async () => {
+      const open = (await pageA.locator('[role="dialog"]').count()) + (await pageB.locator('[role="dialog"]').count()) + (await pageD.locator('[role="dialog"]').count());
+      if (open > 0) throw new Error(`条 4 开始前仍有 ${open} 个 dialog（上一步覆盖层未清）`);
+      return "clean";
+    });
     // 顺序（architect 条 4 语义 + UI 可达性）：B 先登出（链接还有效 → 落在表单，能切到登录页签）；
     // 再撤销；再新用户 D 开已撤链接 → guest-invalid；最后 B 提交登录 → 走 P0-2 重登（routes.ts:183-186）。
     // （若先撤再登出，B 会落在已撤码的 invalid 相位，门户不给表单——后端支持重登但 UI 不可达，UX 发现，回执报告）

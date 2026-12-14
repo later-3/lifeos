@@ -99,27 +99,30 @@ async function main() {
     const enterHow = await registerGuestAndEnterRoom(pageB, base, url, { username: B_NAME, email: B_EMAIL });
     await waitGuestRoomTitle(pageB, roomTitle);
 
-    // B @ Agent（访客 composer，纯文本；@ 解析在 appendRoomMessage，R1/0009 回归实证格式）
-    const before = await roomMessagesApi(base, roomId);
+    // B @ Agent（访客 composer，纯文本；@ 解析在 appendRoomMessage，R1/0010 实证格式）。
+    // 断言只锁行为「触发 → 恰一次回复」：回复文本是否复述词元是模型的自由（首跑实证：模型可以不复述），
+    // 不把词元复述当验收——那是对模型行为的过度约束（假红源）。
+    const beforeAgentCount = (await roomMessagesApi(base, roomId)).filter((message) => message.authorType === "agent").length;
     await sendGuestMessageViaUi(pageB, "@Life Agent 只回复 R2I2-OK");
     await pollUntil(45_000, 1_000, async () => {
       const counts = await roomStateCounts(base, roomId);
       if (counts.running + counts.pending === 0) {
         const items = await roomMessagesApi(base, roomId);
-        if (items.length > before.length) return "settled"; // 回合太快已收尾也算触发
-        throw new Error("@ 后回合状态一直空（未触发）");
+        const agentNow = items.filter((message) => message.authorType === "agent").length;
+        if (agentNow > beforeAgentCount) return "settled"; // 回合太快已收尾也算触发
+        throw new Error("@ 后回合状态一直空且无 agent 回复（未触发）");
       }
       return "active";
     });
-    // settle + 恰 1 条 agent 回复
+    // settle + 恰 1 条 agent 回复（按作者计数，不按词元）
     await pollUntil(45_000, 1_000, async () => {
       const counts = await roomStateCounts(base, roomId);
       if (counts.running + counts.pending > 0) throw new Error("回合未收尾");
       const items = await roomMessagesApi(base, roomId);
-      const agentReplies = items.filter((message) => message.authorType === "agent" && /\bR2I2-OK\b/.test(message.text));
-      if (agentReplies.length < 1) throw new Error("还没有 R2I2-OK 回复");
-      assert(agentReplies.length === 1, `R2I2-OK 出现 ${agentReplies.length} 次（应恰 1）`);
-      return agentReplies.length;
+      const agentDelta = items.filter((message) => message.authorType === "agent").length - beforeAgentCount;
+      if (agentDelta < 1) throw new Error("还没有 agent 回复");
+      assert(agentDelta === 1, `B 的 @ 触发 ${agentDelta} 条 agent 回复（应恰 1）`);
+      return agentDelta;
     });
     const bRows = await guestTimelineDom(pageB);
     const bAgentRow = bRows.filter((line) => line.authorType === "agent");
@@ -137,16 +140,17 @@ async function main() {
     };
     const baseline = await agentCount();
 
-    // 阶段一：queued 期合并
+    // 阶段一：queued 期合并。A1 用长任务把回合拉到 10s+（R1 验证过的杠杆），给 B1/A2 留出宽窗口；
+    // 否则模型快回合几秒内收尾，B 的 @ 落地时窗口已关（竞态实测：pending 恒 0）。
     winA.current = "条3";
-    await sendRoomMessageViaUi(pageA, "@Life Agent 只回复 R2Q3-A1");
+    await sendRoomMessageViaUi(pageA, "@Life Agent 请写一段约一百字的关于秋天的短文，写完就好（R2Q3-A1）");
     await pollUntil(20_000, 500, async () => {
       const counts = await roomStateCounts(base, roomId);
       if (counts.running !== 1) throw new Error(`running 应恰 1，实际 ${counts.running}（等回合被抢占）`);
       return counts;
     });
     winB.current = "条3";
-    await sendGuestMessageViaUi(pageB, "@Life Agent 只回复 R2Q3-B1");
+    await sendGuestMessageViaUi(pageB, "@Life Agent 请在上文短文末尾加一句关于雨的描写（R2Q3-B1）");
     await pollUntil(15_000, 500, async () => {
       const counts = await roomStateCounts(base, roomId);
       if (counts.pending !== 1) throw new Error(`B @ 后 pending 应 1，实际 ${counts.pending}（B 的回合应排队在 A 回合后）`);
@@ -154,7 +158,7 @@ async function main() {
     });
     // queued 期（turn1 running、B1 已 queued）A 再 @ → 必须合并：pending 仍 1（store.ts:414-450）
     winA.current = "条3-合并";
-    await sendRoomMessageViaUi(pageA, "@Life Agent 只回复 R2Q3-A2");
+    await sendRoomMessageViaUi(pageA, "@Life Agent 请再把短文改成第一人称（R2Q3-A2）");
     await pollUntil(10_000, 400, async () => {
       const counts = await roomStateCounts(base, roomId);
       if (counts.pending !== 1) throw new Error(`A2 @ 后 pending 应仍 1（合并），实际 ${counts.pending}——queued 合并未生效`);
@@ -173,14 +177,14 @@ async function main() {
     // 阶段二：running 期再 @ → 独立回合（增量再 +1；不丢、不吞、不并进运行中回合）
     const midBaseline = await agentCount();
     winA.current = "条3-running";
-    await sendRoomMessageViaUi(pageA, "@Life Agent 只回复 R2Q3-A3");
+    await sendRoomMessageViaUi(pageA, "@Life Agent 请写一段约一百字的关于冬天的短文，写完就好（R2Q3-A3）");
     await pollUntil(20_000, 500, async () => {
       const counts = await roomStateCounts(base, roomId);
       if (counts.running !== 1) throw new Error(`A3 后 running 应 1，实际 ${counts.running}`);
       return counts;
     });
     winB.current = "条3-running";
-    await sendGuestMessageViaUi(pageB, "@Life Agent 只回复 R2Q3-B2");
+    await sendGuestMessageViaUi(pageB, "@Life Agent 请在上文短文开头加一句关于雪的描写（R2Q3-B2）");
     await pollUntil(15_000, 500, async () => {
       const counts = await roomStateCounts(base, roomId);
       if (counts.pending !== 1) throw new Error(`B2 @ 后 pending 应 1，实际 ${counts.pending}`);

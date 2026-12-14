@@ -10,6 +10,22 @@ import { join } from "node:path";
 import { api, assert, guestTimelineDom, pollUntil, roomTimelineDom } from "./room-env.mjs";
 
 /**
+ * 显式关闭成员抽屉（弹层纪律：一个步骤留下的覆盖层不许影响下一步）。
+ * 点 Modal 自带的关闭钮（overlay.tsx:106，label=关闭）——比 Esc 稳（不依赖焦点/对话框栈顶）；
+ * 校验真身：role=dialog 归零，**不用**内部元素 count 当代理（0022 后移出成功抽屉翻 solo 态，
+ * room-members-list 本来就消失——拿它验证关闭会假绿，architect 失败现场实证）。
+ */
+export async function closeRoomMembersDrawer(page) {
+  const drawer = page.locator('[role="dialog"][aria-label="房间成员"]');
+  if ((await drawer.count()) === 0) return "already-closed";
+  await drawer.getByRole("button", { name: "关闭" }).click();
+  return pollUntil(5_000, 200, async () => {
+    if ((await drawer.count()) > 0) throw new Error("成员抽屉未关闭（点了关闭钮仍在）");
+    return "closed";
+  });
+}
+
+/**
  * A 建房（UI 全程）：rooms-entry → rooms-create → 标题（+可选选 agent chips）→ 提交 → 行可见。
  * 返回 roomId。agentIds 形如 ["lifeosagent"]（chip testid = rooms-create-agent-<id>，rooms-panel.tsx:237）。
  */
