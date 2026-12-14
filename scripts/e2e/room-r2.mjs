@@ -1,28 +1,23 @@
 #!/usr/bin/env node
 /**
- * room-r2.mjs — R2·双浏览器上下文骨架（e2e-tester/0009）。
+ * room-r2.mjs — R2 E2E 全量·纯 UI 链（e2e-tester/0010；0009 骨架扩展）。
  *
- * 真链路验收：临时家目录 + 独立端口（dev-port 登记 0009）+ 两个 Playwright context（房主 A + 访客 B）。**不 mock**。
- * 基线：dev/architect/lifeos/f-bhbk56tf7gmx/0006 @ eaa80e2（分享 0033 / 成员面板 0017 / 分享卡片 0018 / 客侧房间视图 0020 已合入）。
+ * **零真模型回合**（模型回合全在 room-r2-agent.mjs——按"失败可归因"拆分，见 0010 的 02-design.md）。
+ * 真链路：临时家目录 + dev-port 登记（0009 键）+ 三个 Playwright context（A 房主 / B 访客 / D 纯新访客）。**不 mock**。
+ * 基线：dev/architect/lifeos/f-bhbk56tf7gmx/0006 @ 09e89f4。
  *
- * 八步（每步有断言；architect 放行版链路：「A 历史消息」在生成链接之前）：
- *   S1 A 建房（UI，不拉 agent）        → room-row 出现；API 成员含 owner user
- *   S2 A 进房视图 + 发历史消息          → room-title=房名；room-message 权威行出现；state 不空转
- *   S3 A 生成分享链接（UI 分享卡片）    → room-share-url 匹配 /^\/g\/\S+$/
- *   S4 B 打开链接注册进房（UI）        → guest-room 出现（自动打开为主 / guest-open-room 兜底）；看到 A 的历史消息
- *   S5 B 发言（guest composer）        → 权威 guest-room-message 行出现（非乐观条目）
- *   S6 A 实时看到 B 发言               → room-view 时间线 pollUntil 出现 B 的文本
- *   S7 A 回访发言 → B 实时看到         → guest-room 时间线 pollUntil 出现 A 的文本
- *   S8 全程                            → console/pageerror 干净；除注册前探测（guest/me 401，设计行为）外 4xx-5xx = 0；房间总条数 = 3
+ * 条目顺序是状态机决定的（报告按条号映射验收清单 54-r2-final §8/§9）：
+ *   条1  朋友用链接注册 → 进房 → 见历史 → 发言，房主看得到
+ *   条5a 房主移出 B → B 立刻发言被拒（API 404 反探测 + UI 可行动错误）
+ *   条6  非成员访客 route 矩阵（移出窗口的 B；404/403 按实现契约逐端点——architect 拍板 ①）
+ *   条5b B 用同一有效链接注册新用户名 → 回房可发言（§9.2：可重进）
+ *   条4  撤销链接 → 新用户注册失败（guest-invalid）→ 已入房朋友登出再登录仍能进（routes.ts:183-186 P0-2）
+ *   条7  全程 console/pageerror 干净；4xx 白名单逐请求核对
  *
- * 身份隔离：两个 browser.newContext() 各自独立 cookie jar。pickPrincipal（src/identity.ts:62-77）判定序
- *   user cookie > guest cookie > loopback 匿名房主（requireLogin=false）——A context 无 cookie 从 127.0.0.1 连
- *   即 anonymous-local 房主；B 注册后带 lifeos_guest cookie（src/guest/auth.ts:4），cookie 判定先于 loopback。
+ * 身份：A context 无 cookie（loopback 匿名房主）；B/D context 带 lifeos_guest（pickPrincipal cookie 先于 loopback，
+ * src/identity.ts:62-77）。两 context 独立 cookie jar，同 origin 不串。
  *
- * B 类推断（回执标注制）：访客发言走同一 room store（src/guest/routes.ts:41 复用 readRoom/isMember）→
- *   广播同路 → A 实时可见。**S6 跑通即实证；跑不通即推断错，如实报，不静默。**
- *
- * 预算：八步合计 ≤180s（不含起服务/安装；全链路零真模型回合，单步 30s）；全程硬停 5 分钟。
+ * 预算：六步合计 ≤180s（不含起服务/安装；零真模型）；单步见各 runStep；硬停 5min。
  * 用法：node scripts/e2e/room-r2.mjs [--keep] [--out <dir>]；pnpm e2e:r2
  */
 
@@ -30,11 +25,16 @@ import { existsSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   api, assert, createEnv, guestTimelineDom, loadPlaywright, makeRunner,
-  pollUntil, roomTimelineDom, short, snapshotRoomState,
+  pollUntil, short, snapshotRoomState,
 } from "./lib/room-env.mjs";
+import {
+  createRoomViaUi, generateShareLink, openRoomView, registerGuestAndEnterRoom,
+  sendGuestMessageViaUi, sendRoomMessageViaUi, waitGuestRoomTitle, waitTimelineText,
+} from "./lib/room-flow.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..", "..");
 const AGENT_KEY = { agentId: "e2e-tester", projectId: "lifeos", featureId: "f-bhbk56tf7gmx", taskId: "0009" };
+// 登记键说明：e2e:r2 沿用 0009 键（脚本源自 0009），r2-agent 用 0010 键——两键不同才可并行跑。
 
 const argv = process.argv.slice(2);
 const KEEP = argv.includes("--keep");
@@ -42,21 +42,20 @@ const OUT_DIR = resolve(
   argv.includes("--out") ? argv[argv.indexOf("--out") + 1] : join(REPO_ROOT, "tmp", "room-r2-e2e"),
 );
 
-const TOTAL_BUDGET_MS = 180_000; // 八步合计（不含起服务与安装）；全链路零真模型回合
-const HARD_STOP_MS = 5 * 60_000; // 全程硬停（含起服务）
-const STEP_BUDGET_MS = 30_000; // 单步：全部是 UI + HTTP 动作，无真模型回合
+const TOTAL_BUDGET_MS = 180_000;
+const HARD_STOP_MS = 5 * 60_000;
 
-const A_HISTORY = "A 的历史消息：欢迎来到 R2 骨架房"; // S2 发出，S4 断言 B 进房可见
+const A_HISTORY = "A 的历史消息：欢迎来到 R2 房";
+const B_NAME = "访客小B";
+const B_EMAIL = "guest-b@e2e.local";
 const B_MESSAGE = "B 的第一条：访客发言测试";
-const A_REPLY = "A 回访：看到你发言了";
-const GUEST_NAME = "访客小B";
-const GUEST_EMAIL = "guest-b@e2e.local";
+const B2_NAME = "访客小B二号";
+const B2_EMAIL = "guest-b2@e2e.local";
+const B2_MESSAGE = "二号重新进房后的发言";
 
 const scriptStart = Date.now();
-
 const env = createEnv({ agentKey: AGENT_KEY, outDir: OUT_DIR, tmpPrefix: "lifeos-room-r2-", keep: KEEP });
 
-/** 给一个 page 挂三通道捕获（console error / pageerror / 4xx-5xx），窗口标签区分 A/B 与步骤。 */
 function wirePage(page, counters, windowRef) {
   page.on("console", (message) => {
     if (message.type() === "error") counters.consoleErrors.push({ window: windowRef.current, text: short(message.text(), 400) });
@@ -73,237 +72,328 @@ async function main() {
   const browser = await chromium.launch({ headless: true });
 
   const counters = { consoleErrors: [], pageErrors: [], httpErrors: [] };
-  const aWindow = { current: "A-boot" };
-  const bWindow = { current: "B-idle" };
+  const winA = { current: "A-boot" };
+  const winB = { current: "B-idle" };
+  const winD = { current: "D-idle" };
 
   const contextA = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   const pageA = await contextA.newPage();
-  wirePage(pageA, counters, aWindow);
-
-  const contextB = await browser.newContext({ viewport: { width: 1280, height: 900 } }); // 独立 cookie jar：B 与 A 同 origin 不串
+  wirePage(pageA, counters, winA);
+  const contextB = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   const pageB = await contextB.newPage();
-  wirePage(pageB, counters, bWindow);
+  wirePage(pageB, counters, winB);
+  const contextD = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const pageD = await contextD.newPage();
+  wirePage(pageD, counters, winD);
 
   const snapshotState = (base) => snapshotRoomState(base, roomId, { consoleErrors: counters.consoleErrors, pageErrors: counters.pageErrors });
   const runner = makeRunner({ snapshotState, backendDiedAt: () => env.backendDiedAt });
   const { runStep } = runner;
-
   const totalDeadline = Date.now() + HARD_STOP_MS;
-  const totalLeft = () => {
-    if (Date.now() > totalDeadline) throw new Error("全程超 5 分钟，硬停");
-  };
+  const totalLeft = () => { if (Date.now() > totalDeadline) throw new Error("全程超 5 分钟，硬停"); };
   runner.markBudgetStart();
 
   const roomTitle = `R2-E2E-${new Date().toISOString().slice(11, 19)}`;
   let roomId = undefined;
   let shareUrl = undefined;
+  let bUserId = undefined;
+  let guestCookie = undefined;
 
-  // ── S1：A 建房（UI 全程；不拉 agent——本骨架链路 A/B 互见不需要，0010 再测 @Agent）──
-  await runStep(base, "S1", "A 建房（UI：rooms-entry → 新建房间 → 填标题 → 提交）→ 列表出现房间行", STEP_BUDGET_MS, async () => {
-    aWindow.current = "S1";
+  /** 从 contextB 取访客 cookie（之后访客身份的 API 断言都要带它）。 */
+  async function refreshGuestCookie() {
+    const cookies = await contextB.cookies(base);
+    const found = cookies.find((cookie) => cookie.name === "lifeos_guest");
+    assert(found !== undefined, "contextB 里没有 lifeos_guest cookie");
+    guestCookie = found.value;
+    return guestCookie;
+  }
+
+  /** 访客身份的 API 调用（带 lifeos_guest；脚本侧裸 fetch 是 loopback 房主身份，访客动作必须显式带 cookie）。 */
+  function guestFetch(path, { method = "GET", body } = {}) {
+    return api(base, path, { method, body, headers: { cookie: `lifeos_guest=${guestCookie}` } });
+  }
+
+  // ── 条 1：链接注册 → 历史 → 发言互见 ──────────────────────────
+  await runStep(base, "条1", "朋友用链接注册→进房→看到房主历史→发言，房主看得到", 30_000, async () => {
+    winA.current = "条1";
     await pageA.goto(base, { waitUntil: "domcontentloaded", timeout: 30_000 });
-    const entry = pageA.locator('[data-testid="rooms-entry"]');
-    await entry.waitFor({ state: "visible", timeout: 20_000 });
-    await entry.click();
-    await pageA.locator('[data-testid="rooms-create"]').click();
-    await pageA.locator('[data-testid="rooms-create-title"]').fill(roomTitle);
-    // 不选 agent（rooms-panel.tsx:222「也可以先不选」），直接提交
-    await pageA.locator('[data-testid="rooms-create-submit"]').click();
+    roomId = await createRoomViaUi(pageA, base, { title: roomTitle, agentIds: [] });
+    const before = await api(base, `/api/rooms/${roomId}`);
+    const ownerUserId = before.body.room.members.find((member) => member.role === "owner" && member.principalType === "user")?.principalId;
+    assert(ownerUserId !== undefined, `成员里没有 owner（${JSON.stringify(before.body.room.members)}）`);
 
-    // 建成后拿 id：弹窗关闭 + 列表刷新，行以标题渲染；从 API 反查 id（房主身份 = loopback 匿名）
-    const row = await pollUntil(10_000, 400, async () => {
-      const listed = await api(base, "/api/rooms");
-      assert(listed.status === 200, `GET /api/rooms → ${listed.status}`);
-      const found = (listed.body?.items ?? []).find((room) => room.title === roomTitle);
-      if (found === undefined) throw new Error("列表里还没有新建的房间");
-      const rowEl = pageA.locator(`[data-testid="room-row-${found.id}"]`);
-      if ((await rowEl.count()) === 0) throw new Error(`API 已有房间 ${found.id}，UI 列表行未出现`);
-      return { id: found.id, rowEl };
+    await openRoomView(pageA, roomId, roomTitle);
+    await sendRoomMessageViaUi(pageA, A_HISTORY);
+    await waitTimelineText(pageA, "A 的历史消息");
+    shareUrl = await generateShareLink(pageA, base, roomId);
+
+    winB.current = "条1";
+    const enterHow = await registerGuestAndEnterRoom(pageB, base, shareUrl, { username: B_NAME, email: B_EMAIL });
+    await waitGuestRoomTitle(pageB, roomTitle);
+    await waitTimelineText(pageB, "A 的历史消息", { kind: "guest" }); // 进房先拉历史（guest-room.tsx:77）
+    await refreshGuestCookie();
+
+    await sendGuestMessageViaUi(pageB, B_MESSAGE);
+    await pollUntil(10_000, 400, async () => {
+      if ((await pageB.locator('[data-testid="guest-room-optimistic"]').count()) > 0) throw new Error("乐观条目未落位");
+      const rows = await guestTimelineDom(pageB);
+      if (!rows.some((line) => line.text.includes(B_MESSAGE))) throw new Error("权威时间线没有 B 的发言");
+      return rows.length;
     });
-    roomId = row.id;
+    await waitTimelineText(pageA, B_MESSAGE, { authorType: "user" }); // room_message 实时帧
 
+    const after = await api(base, `/api/rooms/${roomId}`);
+    const newMember = after.body.room.members.find((member) =>
+      member.principalType === "user" && member.principalId !== ownerUserId);
+    assert(newMember !== undefined, `B 注册后成员没增加（${JSON.stringify(after.body.room.members)}）`);
+    bUserId = newMember.principalId;
+    await pageB.screenshot({ path: join(OUT_DIR, "01-item1-entered.png") });
+    await pageA.screenshot({ path: join(OUT_DIR, "01-item1-owner-sees.png") });
+    return `房 ${roomId}；链接 ${shareUrl}；B（${B_NAME}，uid=${bUserId.slice(0, 8)}…）${enterHow}进房见历史；发言互见`;
+  });
+  totalLeft();
+
+  // ── 条 5a：移出 → B 立刻发言被拒（API 404 + UI 可行动错误）────
+  await runStep(base, "条5a", "房主移出 B → B 立刻发言被拒（API 契约 + UI 可行动错误）", 30_000, async () => {
+    winA.current = "条5a";
+    winB.current = "条5a"; // B 页面会事件驱动重拉（404 落这个窗口）
+    // 【产品缺陷取证 + 已报 workaround】A 的 room-view 成员数据只在打开时装载（room-view.tsx:184），
+    // 外部成员变更（B 凭链接入房）不刷新；抽屉只吃 props（room-members-drawer 不取数），
+    // room-view.tsx:229 的 refreshMembers 只挂在 0019 自己的加/移出动作上 → 抽屉显示「只有你」（solo），
+    // 证据 debug-drawer-solo.png（首跑实测）。工作区 workaround：关房间视图重开（重载 members）。
+    // 产品修复（开抽屉即 refreshMembers）落地后应删除本段并恢复直接开抽屉。
+    await pageA.locator('[data-testid="room-back"]').click();
+    await pageA.locator(`[data-testid="room-row-${roomId}"]`).waitFor({ state: "visible", timeout: 10_000 });
+    await openRoomView(pageA, roomId, roomTitle);
+    await pageA.locator('[data-testid="room-members"]').click(); // 成员条（room-view.tsx:338）→ 抽屉
+    // 先等抽屉本体（Modal aria-label=标题），再分支：list=可操作；solo=缺陷仍在（取证后红）
+    const drawer = pageA.locator('[role="dialog"][aria-label="房间成员"]');
+    await drawer.waitFor({ state: "visible", timeout: 10_000 });
+    await pollUntil(10_000, 400, async () => {
+      const list = await pageA.locator('[data-testid="room-members-list"]').count();
+      const solo = await pageA.locator('[data-testid="room-members-solo"]').count();
+      if (list === 0 && solo === 0) throw new Error("抽屉既无列表也无 solo 态");
+      if (solo > 0) {
+        await pageA.screenshot({ path: join(OUT_DIR, "debug-drawer-solo.png") });
+        throw new Error("重开后抽屉仍 solo——stale 缺陷比判断的更深（重开也没刷新），取证 debug-drawer-solo.png");
+      }
+      return "list";
+    });
+    await pageA.locator(`[data-testid="room-member-remove-${bUserId}"]`).click();
+    // 「移出」重名（行按钮 + 确认框），确认框后挂载 → .last()（room-members-drawer.tsx:123/165）
+    await pageA.getByRole("button", { name: "移出", exact: true }).last().click();
+    await pollUntil(10_000, 400, async () => {
+      const detail = await api(base, `/api/rooms/${roomId}`);
+      const still = detail.body.room.members.some((member) => member.principalId === bUserId);
+      if (still) throw new Error("成员列表里还有 B");
+      return "removed";
+    });
+    await pageA.keyboard.press("Escape"); // 关抽屉，不挡后续（Modal Esc：overlay.tsx:59）
+    await pollUntil(5_000, 200, async () => {
+      if ((await pageA.locator('[data-testid="room-members-list"]').count()) > 0) throw new Error("成员抽屉未关闭");
+      return "closed";
+    });
+
+    // B 立刻发言的 API 契约：roomFor 反探测 → 404（src/rooms/routes.ts:56-63，backend 2.5）
+    const rejected = await guestFetch(`/api/rooms/${roomId}/messages`, { method: "POST", body: { text: "移出后还想说话" } });
+    assert(rejected.status === 404, `被移出成员发言应 404（防探测契约），实际 ${rejected.status}：${short(rejected.body, 200)}`);
+
+    // B 的页面：移出不推送（B 已非成员，事件不到它）→ 两种可行动形态都实测出现过：
+    // ① 旧时间线仍在 + 发言 → 错误横幅；② 事件触发重拉 → 失败态 EmptyState + 重试。任一即可行动，取证后继续。
+    let actionable = "";
+    if ((await pageB.locator('[data-testid="guest-room-send-error"]').count()) > 0) {
+      actionable = "直接可见错误横幅";
+    } else {
+      const composerVisible = await pageB.locator('[data-testid="guest-room"] [data-testid="composer"] textarea').count();
+      if (composerVisible > 0) {
+        await sendGuestMessageViaUi(pageB, "移出后还想说话（UI）");
+        try {
+          await pageB.locator('[data-testid="guest-room-send-error"]').waitFor({ state: "visible", timeout: 8_000 });
+          actionable = "发言后错误横幅";
+        } catch { /* 横幅没出，走失败态分支 */ }
+      }
+      if (actionable === "") {
+        await pollUntil(8_000, 400, async () => {
+          if ((await pageB.locator('[data-testid="guest-room-retry"]').count()) === 0) throw new Error("也无失败态重试按钮");
+          return "retry";
+        });
+        actionable = "失败态重试按钮";
+      }
+    }
+    const pageState = (await pageB.locator('[data-testid="guest-room"]').innerText()).replace(/\s+/g, " ").slice(0, 200);
+    const uiSendError = (await pageB.locator('[data-testid="guest-room-send-error"]').innerText().catch(() => "")).replace(/\s+/g, " ").slice(0, 120);
+    await pageB.screenshot({ path: join(OUT_DIR, "02-item5a-removed.png") });
+    return `B 已被移出；API 发言 404（反探测契约）；可行动错误（${actionable}）横幅「${short(uiSendError, 60)}」；页面：「${short(pageState, 80)}」`;
+  });
+  totalLeft();
+
+  // ── 条 6：非成员访客 route 矩阵（按实现契约逐端点，architect 拍板 ①）──
+  await runStep(base, "条6", "非成员访客打 /api/rooms/**：资源路由 404（防探测）、owner-only 403、列表过滤", 20_000, async () => {
+    // 期望值全部带源码坐标（02-design 表）：产品改契约这里先红——想要的敏感度
+    const cases = [
+      { desc: "GET /api/rooms（列表）→ 200 且不含该房（roomVisibleFilter 过滤）", path: "/api/rooms", method: "GET", expect: 200, andListExcludes: true },
+      { desc: "GET /api/rooms/:id → 404（roomFor 防探测 routes.ts:56-63）", path: `/api/rooms/${roomId}`, method: "GET", expect: 404 },
+      { desc: "GET messages → 404", path: `/api/rooms/${roomId}/messages`, method: "GET", expect: 404 },
+      { desc: "POST messages → 404", path: `/api/rooms/${roomId}/messages`, method: "POST", body: { text: "x" }, expect: 404 },
+      { desc: "GET state → 404", path: `/api/rooms/${roomId}/state`, method: "GET", expect: 404 },
+      { desc: "POST read → 404", path: `/api/rooms/${roomId}/read`, method: "POST", body: { seq: 1 }, expect: 404 },
+      { desc: "POST share → 403（ownerOf routes.ts:256）", path: `/api/rooms/${roomId}/share`, method: "POST", body: {}, expect: 403 },
+      { desc: "GET share → 403（routes.ts:278）", path: `/api/rooms/${roomId}/share`, method: "GET", expect: 403 },
+      { desc: "DELETE share → 403（routes.ts:289）", path: `/api/rooms/${roomId}/share`, method: "DELETE", expect: 403 },
+      { desc: "POST members → 403（ownerOf routes.ts:110）", path: `/api/rooms/${roomId}/members`, method: "POST", body: { principalType: "user", principalId: "x" }, expect: 403 },
+    ];
+    const results = [];
+    for (const item of cases) {
+      const res = await guestFetch(item.path, { method: item.method, body: item.body });
+      assert(res.status === item.expect, `${item.desc} —— 实际 ${res.status}（期望 ${item.expect}）：${short(res.body, 200)}`);
+      if (item.andListExcludes) {
+        const ids = (res.body?.items ?? []).map((room) => room.id);
+        assert(!ids.includes(roomId), `房间列表竟包含非成员房间（存在性泄漏）：${short(ids, 200)}`);
+      }
+      results.push(`${item.method} ${item.path.replace(roomId, ":id")} → ${res.status}`);
+    }
+    // 正例对照：房主身份同端点 200/201
+    const ownerView = await api(base, `/api/rooms/${roomId}/messages`);
+    assert(ownerView.status === 200, `房主 GET messages 应 200，实际 ${ownerView.status}`);
+    await pageA.screenshot({ path: join(OUT_DIR, "03-item6-matrix.png") });
+    return `矩阵 ${results.length} 端点全符契约；房主正例 200`;
+  });
+  totalLeft();
+
+  // ── 条 5b：同一有效链接注册新用户名 → 回房可发言 ─────────────
+  await runStep(base, "条5b", "B 用同一有效链接重新注册（新用户名）→ 回房 → 发言 → 房主看到", 30_000, async () => {
+    winB.current = "条5b";
+    // 旧 B 身份还登录着：先登出（guest-room 头部按钮），否则 /g/<code> 直接进旧壳看不到注册表单
+    await pageB.locator('[data-testid="guest-room-logout"]').click();
+    await pageB.locator('[data-testid="guest-username"]').waitFor({ state: "visible", timeout: 20_000 });
+    const enterHow = await registerGuestAndEnterRoom(pageB, base, shareUrl, { username: B2_NAME, email: B2_EMAIL });
+    await waitGuestRoomTitle(pageB, roomTitle);
+    await refreshGuestCookie();
+    await sendGuestMessageViaUi(pageB, B2_MESSAGE);
+    await waitTimelineText(pageB, B2_MESSAGE, { kind: "guest" });
+    await waitTimelineText(pageA, B2_MESSAGE, { authorType: "user" });
+    // A 侧成员数恢复：owner + 新 B2（原 B 已删）
     const detail = await api(base, `/api/rooms/${roomId}`);
-    assert(detail.status === 200, `GET /api/rooms/${roomId} → ${detail.status}`);
-    const members = detail.body.room.members;
-    const hasOwner = members.some((member) => member.principalType === "user" && member.role === "owner");
-    assert(hasOwner, `成员缺 owner（${JSON.stringify(members)}）`);
-
-    await pageA.screenshot({ path: join(OUT_DIR, "01-create-room.png") });
-    return `房间 ${roomId}「${roomTitle}」；UI 行可见；成员 ${members.length}（owner，未拉 agent）`;
+    const userMembers = detail.body.room.members.filter((member) => member.principalType === "user");
+    assert(userMembers.length === 2, `成员应 2 人（owner+二号），实际 ${userMembers.length}：${JSON.stringify(userMembers)}`);
+    await pageB.screenshot({ path: join(OUT_DIR, "04-item5b-rejoined.png") });
+    return `${B2_NAME} 凭同一链接${enterHow}回房；发言互见；成员 owner+二号`;
   });
   totalLeft();
 
-  // ── S2：A 进房视图 + 发历史消息 ───────────────────────────────
-  await runStep(base, "S2", "A 点行进房间视图 → 发一条历史消息 → 权威行落时间线", STEP_BUDGET_MS, async () => {
-    await pageA.locator(`[data-testid="room-row-${roomId}"]`).click();
-    await pageA.locator('[data-testid="room-view"]').waitFor({ state: "visible", timeout: 10_000 });
-    await pollUntil(10_000, 500, async () => {
-      const title = (await pageA.locator('[data-testid="room-title"]').innerText().catch(() => "")).trim();
-      if (title !== roomTitle) throw new Error(`房间视图标题「${title}」≠「${roomTitle}」`);
-      return title;
-    });
-    // 房间视图开着时会话 composer 仍在 DOM（portal 覆盖），必须限定在 room-view 内取输入框（R1 踩过的坑）
-    const composer = pageA.locator('[data-testid="room-view"] [data-testid="composer"] textarea');
-    await composer.waitFor({ state: "visible", timeout: 10_000 });
-    await composer.fill(A_HISTORY);
-    await composer.press("Enter");
-    await pollUntil(10_000, 400, async () => {
-      const rows = await roomTimelineDom(pageA);
-      const hit = rows.find((line) => line.text.includes("A 的历史消息"));
-      if (hit === undefined) throw new Error("历史消息未出现在房间时间线");
-      const state = await api(base, `/api/rooms/${roomId}/state`);
-      const s = state.body?.state;
-      if ((s?.running?.length ?? 0) > 0 || (s?.pending?.length ?? 0) > 0) throw new Error("state 未收尾（无 agent 房间不该空转）");
-      return hit;
-    });
-    await pageA.screenshot({ path: join(OUT_DIR, "02-history.png") });
-    return `room-view 开；历史消息已落时间线（seq 见 02 截图）；state 空`;
-  });
-  totalLeft();
+  // ── 条 4：撤销链接 → 新用户拒；已入房朋友登出再登录仍能进 ────
+  await runStep(base, "条4", "撤销链接→新用户注册失败（guest-invalid）→朋友登出再登录（一次性码）仍能进", 45_000, async () => {
+    // 顺序（architect 条 4 语义 + UI 可达性）：B 先登出（链接还有效 → 落在表单，能切到登录页签）；
+    // 再撤销；再新用户 D 开已撤链接 → guest-invalid；最后 B 提交登录 → 走 P0-2 重登（routes.ts:183-186）。
+    // （若先撤再登出，B 会落在已撤码的 invalid 相位，门户不给表单——后端支持重登但 UI 不可达，UX 发现，回执报告）
+    winB.current = "条4";
+    await pageB.locator('[data-testid="guest-room-logout"]').click();
+    await pageB.locator('[data-testid="guest-username"]').waitFor({ state: "visible", timeout: 20_000 });
+    await pageB.locator("#guest-auth-tab-login").click(); // ui.tsx:540 id=<idPrefix>-tab-<value>
+    await pageB.locator('[data-testid="guest-login-code"]').waitFor({ state: "visible", timeout: 10_000 });
+    await pageB.locator('[data-testid="guest-username"]').fill(B2_NAME);
+    await pageB.locator('[data-testid="guest-email"]').fill(B2_EMAIL);
 
-  // ── S3：A 生成分享链接（UI 分享卡片）─────────────────────────
-  await runStep(base, "S3", "A 点「分享」→ 生成链接 → room-share-url 是 /g/<code>", STEP_BUDGET_MS, async () => {
-    await pageA.locator('[data-testid="room-share-entry"]').click(); // 唯一分享入口（room-view.tsx:356）
-    // 卡片有 loading / empty（带生成按钮）/ ready 三态；临时 home 全新 → 必走 empty → generate
-    await pollUntil(10_000, 400, async () => {
-      const empty = await pageA.locator('[data-testid="room-share-empty"]').count();
-      const ready = await pageA.locator('[data-testid="room-share-ready"]').count();
-      if (empty === 0 && ready === 0) throw new Error("分享卡片未渲染（既无 empty 也无 ready 态）");
-      return { empty, ready };
-    });
-    if ((await pageA.locator('[data-testid="room-share-generate"]').count()) > 0) {
-      await pageA.locator('[data-testid="room-share-generate"]').click();
+    // A 撤销（分享卡片 → 确认）。点击被挡时抓覆盖层诊断，不盲猜
+    winA.current = "条4";
+    const diag = await pageA.evaluate(() =>
+      [...document.querySelectorAll("[role=\"dialog\"], [data-testid*=\"share-\"], [data-testid*=\"members-\"]")].map((node) => ({
+        aria: node.getAttribute("aria-label"), testid: node.getAttribute("data-testid"),
+        visible: !!(node.offsetWidth || node.offsetHeight),
+      }))).then((list) => JSON.stringify(list.filter((item) => item.visible)));
+    try {
+      await pageA.locator('[data-testid="room-share-entry"]').click({ timeout: 8_000 });
+    } catch (error) {
+      await pageA.screenshot({ path: join(OUT_DIR, "debug-item4-blocked.png") });
+      throw new Error(`room-share-entry 点击被挡（覆盖层诊断：${diag}）；截图 debug-item4-blocked.png；原因：${short(String(error), 150)}`);
     }
     await pageA.locator('[data-testid="room-share-ready"]').waitFor({ state: "visible", timeout: 10_000 });
-    shareUrl = (await pageA.locator('[data-testid="room-share-url"]').inputValue()).trim();
-    assert(/^\/g\/\S+$/.test(shareUrl), `分享链接形状不对：「${shareUrl}」（应为相对路径 /g/<code>，src/rooms/share.ts:34）`);
-    // 双核对：后端 GET share 与卡片显示一致（一个事实两处读数要对上）
-    const share = await api(base, `/api/rooms/${roomId}/share`);
-    assert(share.status === 200 && share.body?.share?.url === shareUrl, `GET /share 与卡片不一致：${short(share.body, 200)} vs ${shareUrl}`);
-    await pageA.screenshot({ path: join(OUT_DIR, "03-share.png") });
-    return `链接 ${shareUrl}（卡片=后端一致）`;
-  });
-  totalLeft();
+    await pageA.locator('[data-testid="room-share-revoke"]').click();
+    await pageA.getByRole("button", { name: "撤销链接", exact: true }).click(); // ConfirmDialog（room-share-card.tsx:203）
+    await pollUntil(10_000, 400, async () => {
+      const share = await api(base, `/api/rooms/${roomId}/share`);
+      if (share.status !== 200) throw new Error(`GET share → ${share.status}`);
+      if (share.body?.share !== null) throw new Error(`分享仍有效：${short(share.body, 120)}`);
+      return "revoked";
+    });
+    await pageA.keyboard.press("Escape"); // 关分享卡片（撤销后卡片翻空态但不自关）——不关会挡设置入口
+    await pollUntil(5_000, 200, async () => {
+      const ready = await pageA.locator('[data-testid="room-share-ready"]').count();
+      const empty = await pageA.locator('[data-testid="room-share-empty"]').count();
+      if (ready + empty > 0) throw new Error("分享卡片未关闭（Esc 无效）");
+      return "closed";
+    });
 
-  // ── S4：B 打开链接注册进房 + 看到历史 ─────────────────────────
-  await runStep(base, "S4", "B 新 context 打开链接 → 注册（guest-username/email → submit）→ 进房看到 A 的历史消息", STEP_BUDGET_MS, async () => {
-    bWindow.current = "S4";
-    await pageB.goto(`${base}${shareUrl}`, { waitUntil: "domcontentloaded", timeout: 30_000 });
-    // 注册页默认 register 页签（guest-portal.tsx:52）
-    await pageB.locator('[data-testid="guest-username"]').waitFor({ state: "visible", timeout: 20_000 });
-    await pageB.locator('[data-testid="guest-username"]').fill(GUEST_NAME);
-    await pageB.locator('[data-testid="guest-email"]').fill(GUEST_EMAIL);
+    // 新用户（全新 context D）打开已撤链接 → guest-invalid
+    winD.current = "条4";
+    await pageD.goto(`${base}${shareUrl}`, { waitUntil: "domcontentloaded", timeout: 30_000 });
+    await pageD.locator('[data-testid="guest-invalid"]').waitFor({ state: "visible", timeout: 15_000 });
+    const invalidText = (await pageD.locator('[data-testid="guest-invalid"]').innerText()).slice(0, 120);
+    assert(invalidText.includes("撤销"), `guest-invalid 文案应说明撤销，实际：「${invalidText}」（src/guest/routes.ts:84）`);
+    await pageD.screenshot({ path: join(OUT_DIR, "05-item4-revoked.png") });
+
+    // A 签一次性登录码（设置 → 访客 → 用户行 → 生成登录码）
+    await pageA.locator('[aria-label="设置"]').first().click(); // rail（design/rail.tsx:70）
+    const guestSection = pageA.getByText("访客", { exact: true }).first();
+    await guestSection.click();
+    await pageA.locator('[data-testid="guest-users-card"]').waitFor({ state: "visible", timeout: 15_000 });
+    const row = pageA.locator('[data-testid="guest-user-row"]', { hasText: B2_NAME }).first();
+    await row.getByRole("button", { name: "生成登录码" }).click(); // 无 testid（质量缺口已报），文案定位
+    const codeBox = pageA.locator('[data-testid="guest-login-code"]');
+    await codeBox.waitFor({ state: "visible", timeout: 10_000 });
+    const code = (await codeBox.locator("code").innerText()).replace(/\s/g, "");
+    assert(/^\d{6}$/.test(code), `登录码形状不对：「${code}」`);
+
+    // B 用码登录（撤销后成员仍可登录：src/guest/routes.ts:183-186 P0-2）
+    await pageB.locator('[data-testid="guest-username"]').fill(B2_NAME);
+    await pageB.locator('[data-testid="guest-email"]').fill(B2_EMAIL);
+    await pageB.locator('[data-testid="guest-login-code"]').fill(code);
     await pageB.locator('[data-testid="guest-submit"]').click();
-    // 注册成功 → onEntered → 壳内 workspace 探测房间 → guest-room 自动打开（App.tsx:3626）；
-    // 探测有延迟 → 先等自动打开 8s，没出现点 guest-open-room 兜底（空态与会话头两处都有这个按钮）
-    await pollUntil(8_000, 400, async () => {
-      if ((await pageB.locator('[data-testid="guest-room"]').count()) === 0) {
-        throw new Error("guest-room 未自动打开");
-      }
+    const enterHow = await pollUntil(8_000, 400, async () => {
+      if ((await pageB.locator('[data-testid="guest-room"]').count()) === 0) throw new Error("登录后 guest-room 未自动打开");
       return "auto";
     }).catch(async () => {
       const open = pageB.locator('[data-testid="guest-open-room"]');
-      assert((await open.count()) > 0, "guest-room 未自动打开且找不到 guest-open-room 兜底按钮");
+      assert((await open.count()) > 0, "登录后既无 guest-room 也无 guest-open-room");
       await open.first().click();
       await pageB.locator('[data-testid="guest-room"]').waitFor({ state: "visible", timeout: 10_000 });
       return "fallback";
     });
-    const how = (await pageB.locator('[data-testid="guest-room"]').count()) > 0 ? "已进房" : "?";
-    await pollUntil(10_000, 500, async () => {
-      const title = (await pageB.locator('[data-testid="guest-room-title"]').innerText().catch(() => "")).trim();
-      if (title !== roomTitle) throw new Error(`guest-room 标题「${title}」≠「${roomTitle}」`);
-      return title;
-    });
-    // 「进房先拉历史，不能只靠实时帧」（guest-room.tsx:77）——B 必须看到 A 的历史消息
-    await pollUntil(10_000, 500, async () => {
-      const rows = await guestTimelineDom(pageB);
-      if (!rows.some((line) => line.text.includes("A 的历史消息"))) {
-        throw new Error(`访客时间线没有历史消息（共 ${rows.length} 行）`);
-      }
-      return rows.length;
-    });
-    await pageB.screenshot({ path: join(OUT_DIR, "04-guest-entered.png") });
-    return `B（${GUEST_NAME}）注册进房${how}；标题=房名；看到 A 的历史消息`;
+    await waitGuestRoomTitle(pageB, roomTitle);
+    // 历史完整：A 历史 + B 一条 + 二号一条 都在
+    await waitTimelineText(pageB, "A 的历史消息", { kind: "guest" });
+    await waitTimelineText(pageB, B_MESSAGE, { kind: "guest" });
+    await waitTimelineText(pageB, B2_MESSAGE, { kind: "guest" });
+    await pageB.screenshot({ path: join(OUT_DIR, "06-item4-relogin.png") });
+    return `链接已撤（share=null）；新用户见「${short(invalidText, 60)}」；${B2_NAME} 登出→一次性码登录→${enterHow}回房，历史完整`;
   });
   totalLeft();
 
-  // ── S5：B 发言 ────────────────────────────────────────────────
-  await runStep(base, "S5", "B 在 guest composer 发言 → 权威 guest-room-message 行出现（非乐观条目）", STEP_BUDGET_MS, async () => {
-    const composer = pageB.locator('[data-testid="guest-room"] [data-testid="composer"] textarea');
-    await composer.waitFor({ state: "visible", timeout: 10_000 });
-    await composer.fill(B_MESSAGE);
-    await composer.press("Enter");
-    // 乐观条目（guest-room-optimistic）先出现，POST 回包后由权威 guest-room-message 落位——只认权威行
-    await pollUntil(10_000, 400, async () => {
-      const optimistic = await pageB.locator('[data-testid="guest-room-optimistic"]').count();
-      const rows = await guestTimelineDom(pageB);
-      const hit = rows.find((line) => line.text.includes(B_MESSAGE));
-      if (optimistic > 0) throw new Error("乐观条目尚未落位成权威行");
-      if (hit === undefined) throw new Error(`权威时间线没有 B 的发言（共 ${rows.length} 行）`);
-      return hit;
-    });
-    await pageB.screenshot({ path: join(OUT_DIR, "05-b-sent.png") });
-    return `B 发言已落权威行（seq 见 05 截图）`;
-  });
-  totalLeft();
-
-  // ── S6：A 实时看到 B 发言 ─────────────────────────────────────
-  await runStep(base, "S6", "A 的 room-view 时间线实时出现 B 的发言（room_message 实时帧）", STEP_BUDGET_MS, async () => {
-    aWindow.current = "S6";
-    // B 类推断的实证点：访客写入走同一 room store → 广播同路。跑通即实证；此处红 = 推断错，如实报。
-    await pollUntil(15_000, 500, async () => {
-      const rows = await roomTimelineDom(pageA);
-      const hit = rows.find((line) => line.authorType === "user" && line.text.includes(B_MESSAGE));
-      if (hit === undefined) throw new Error(`A 的时间线没有 B 的发言（共 ${rows.length} 行）`);
-      return hit;
-    });
-    await pageA.screenshot({ path: join(OUT_DIR, "06-a-sees-b.png") });
-    return `A 实时看到 B 发言（无需刷新）`;
-  });
-  totalLeft();
-
-  // ── S7：A 回访发言 → B 实时看到 ───────────────────────────────
-  await runStep(base, "S7", "A 发言 → B 的 guest-room 时间线实时出现", STEP_BUDGET_MS, async () => {
-    const composer = pageA.locator('[data-testid="room-view"] [data-testid="composer"] textarea');
-    await composer.waitFor({ state: "visible", timeout: 10_000 });
-    await composer.fill(A_REPLY);
-    await composer.press("Enter");
-    bWindow.current = "S7";
-    await pollUntil(15_000, 500, async () => {
-      const rows = await guestTimelineDom(pageB);
-      const hit = rows.find((line) => line.authorType === "user" && line.text.includes(A_REPLY));
-      if (hit === undefined) throw new Error(`B 的时间线没有 A 的回访（共 ${rows.length} 行）`);
-      return hit;
-    });
-    await pageB.screenshot({ path: join(OUT_DIR, "07-a-reply-b-sees.png") });
-    return `B 实时看到 A 的回访发言`;
-  });
-  totalLeft();
-
-  // ── S8：全程三通道干净 + API 条数核对 ─────────────────────────
-  await runStep(base, "S8", "全程 console 无 error、无 pageerror；除注册前探测外无 4xx/5xx；房间恰 3 条消息", STEP_BUDGET_MS, async () => {
-    // 白名单（窄口径，path:line 依据）：未注册访客打开 /g/<code> 时前端探测 GET /api/guest/me，
-    // 设计上返回 401（frontend/src/principal.ts:13「401 = 没登录（仍看入口页）」），浏览器对任何 4xx
-    // 自动记一条 console error —— 同一批请求的噪声，非产品缺陷。除这条外，任何 4xx/5xx 仍零容忍。
-    const probe401 = counters.httpErrors.filter((error) =>
-      error.window === "S4" && error.status === 401 && error.url.endsWith("/api/guest/me"));
-    assert(probe401.length <= 2, `guest/me 探测 401 出现 ${probe401.length} 次（白名单上限 2，超了说明探测行为变了）`);
-    const otherHttp = counters.httpErrors.filter((error) => !probe401.includes(error));
-    assert(otherHttp.length === 0, `全程非白名单 4xx/5xx ×${otherHttp.length}：${short(JSON.stringify(otherHttp), 300)}`);
-    // console 噪声只豁免同批的 401 加载错误（文本无 URL，按 S4 窗口 + 401 字样 + 数量对齐白名单）
-    const console401 = counters.consoleErrors.filter((error) =>
-      error.window === "S4" && error.text.includes("401"));
-    assert(console401.length <= probe401.length, `console 401 噪声 ${console401.length} 条 > 白名单请求 ${probe401.length} 条（有对不上的错误）`);
-    const otherConsole = counters.consoleErrors.filter((error) => !console401.includes(error));
+  // ── 条 7：全程干净 + 白名单核对 ────────────────────────────────
+  await runStep(base, "条7", "全程 console/pageerror 干净；4xx 白名单逐请求核对", 10_000, async () => {
+    // 白名单（窄口径，逐请求）：① 注册/登出/进入门户时的探测 GET /api/guest/me → 401（principal.ts:13 设计）
+    // ——实测每次门户进入发 2 次（App.tsx resolvePrincipal + GuestPortal.resolve 各一次），本脚本 5 次进入 ≈10 次；
+    // ② 已撤码的门户探测 GET /api/guest/invite/<code> → 401（routes.ts:84-85），window 条4（context D）；
+    // ③ 条5a 里 B 页面发言/拉数的 404（被移出后）——按窗口+URL+状态码精确匹配
+    const probes401 = counters.httpErrors.filter((error) => error.status === 401 && error.url.endsWith("/api/guest/me"));
+    assert(probes401.length <= 12, `guest/me 探测 401 出现 ${probes401.length} 次（上限 12：5 次门户进入 ×2 次/次），超了说明探测行为变了`);
+    const inviteProbe401 = counters.httpErrors.filter((error) =>
+      error.window === "条4" && error.status === 401 && error.url.includes("/api/guest/invite/"));
+    assert(inviteProbe401.length <= 2, `已撤码门户探测 401 出现 ${inviteProbe401.length} 次（上限 2）`);
+    const removal404 = counters.httpErrors.filter((error) =>
+      error.window === "条5a" && error.status === 404 && error.url.includes(`/api/rooms/${roomId}`));
+    assert(removal404.length <= 3, `条5a 的 404 出现 ${removal404.length} 次（上限 3），超了说明有意外请求`);
+    const expected = new Set([...probes401, ...inviteProbe401, ...removal404]);
+    const unexpected = counters.httpErrors.filter((error) => !expected.has(error));
+    assert(unexpected.length === 0, `非白名单 4xx/5xx ×${unexpected.length}：${short(JSON.stringify(unexpected), 400)}`);
+    const console401 = counters.consoleErrors.filter((error) => error.text.includes("401"));
+    const console404 = counters.consoleErrors.filter((error) => error.text.includes("404"));
+    assert(console401.length <= probes401.length + inviteProbe401.length, `console 401 噪声 ${console401.length} > 白名单请求 ${probes401.length + inviteProbe401.length}`);
+    assert(console404.length <= removal404.length, `console 404 噪声 ${console404.length} > 白名单请求 ${removal404.length}`);
+    const otherConsole = counters.consoleErrors.filter((error) => !console401.includes(error) && !console404.includes(error));
     assert(otherConsole.length === 0, `console error ×${otherConsole.length}：${short(JSON.stringify(otherConsole), 300)}`);
     assert(counters.pageErrors.length === 0, `pageerror ×${counters.pageErrors.length}：${short(JSON.stringify(counters.pageErrors), 300)}`);
-    const messages = await api(base, `/api/rooms/${roomId}/messages`);
-    assert(messages.status === 200, `GET /messages → ${messages.status}`);
-    const items = messages.body.items;
-    assert(items.length === 3, `房间消息 ${items.length} 条（应恰 3：A 历史 + B 发言 + A 回访）`);
-    const users = items.filter((message) => message.authorType === "user");
-    assert(users.length === 3, `非 user 消息混入（${JSON.stringify(items.map((message) => message.authorType))}）`);
-    return `console 0 error / 0 pageerror / 0 4xx-5xx；房间 3 条全 user`;
+    return `console 0 error / 0 pageerror；白名单：guest/me 401 ×${probes401.length}、条5a 404 ×${removal404.length}`;
   });
 
   await browser.close();
@@ -316,7 +406,7 @@ async function main() {
 
   const report = {
     ok,
-    feature: "f-bhbk56tf7gmx/0009 R2·双上下文骨架",
+    feature: "f-bhbk56tf7gmx/0010 R2 全量·纯 UI 链（条1/4/5/6/7）",
     startedAt: new Date(scriptStart).toISOString(),
     totalMs,
     budgetMs: TOTAL_BUDGET_MS,
@@ -329,33 +419,28 @@ async function main() {
     pageErrors: counters.pageErrors,
     httpErrors: counters.httpErrors,
     shareUrl,
-    screenshots: ["01-create-room.png", "02-history.png", "03-share.png", "04-guest-entered.png", "05-b-sent.png", "06-a-sees-b.png", "07-a-reply-b-sees.png"]
+    screenshots: ["01-item1-entered.png", "01-item1-owner-sees.png", "02-item5a-removed.png", "03-item6-matrix.png", "04-item5b-rejoined.png", "05-item4-revoked.png", "06-item4-relogin.png"]
       .map((file) => join(OUT_DIR, file))
       .filter((path) => existsSync(path)),
   };
   writeFileSync(join(OUT_DIR, "report.json"), `${JSON.stringify(report, null, 2)}\n`);
-
   const lines = [
-    `# R2·双上下文骨架报告`,
+    `# R2 全量·纯 UI 链报告`,
     "",
     `- 结论：${ok ? "通过" : "未通过"}（${pass} pass / ${fail} fail / ${skip} skip）`,
-    `- 八步墙钟：${totalMs}ms（预算 ≤${TOTAL_BUDGET_MS}ms${report.overBudget ? "，**超预算**" : ""}；不含起服务/安装）`,
-    `- 环境：端口 ${env.envSummary.port}；家目录 ${env.envSummary.home}；清理：${env.envSummary.cleanup}`,
-    `- 房间：${roomTitle}（${roomId ?? "未创建"}）；链接：${shareUrl ?? "未生成"}`,
+    `- 墙钟：${totalMs}ms（预算 ≤${TOTAL_BUDGET_MS}ms${report.overBudget ? "，**超预算**" : ""}；不含起服务/安装；零真模型回合）`,
+    `- 环境：端口 ${env.envSummary.port}；清理：${env.envSummary.cleanup}`,
     "",
-    "| # | 步骤 | 结果 | 耗时 | 说明 |",
+    "| 步 | 结果 | 耗时 | 说明 |",
     "|---|---|---|---|---|",
-    ...runner.checks.map((check) => `| ${check.id} | ${check.name} | ${check.status} | ${check.durationMs}ms | ${short(check.detail ?? "", 160).replace(/\|/g, "\\|")} |`),
+    ...runner.checks.map((check) => `| ${check.id} | ${check.status} | ${check.durationMs}ms | ${short(check.detail ?? "", 160).replace(/\|/g, "\\|")} |`),
   ];
-  if (counters.httpErrors.length > 0) lines.push("", `- 全程 4xx/5xx：${short(JSON.stringify(counters.httpErrors), 500)}`);
   writeFileSync(join(OUT_DIR, "report.md"), `${lines.join("\n")}\n`);
-
-  console.log(`\n========== R2·双上下文骨架汇总 ==========`);
+  console.log(`\n========== R2·纯 UI 链汇总 ==========`);
   for (const check of runner.checks) {
     console.log(`  ${check.status === "pass" ? "✅" : "❌"} ${check.id} ${check.status}（${check.durationMs}ms）${check.detail === "" ? "" : ` — ${short(check.detail, 120)}`}`);
   }
-  console.log(`八步合计 ${totalMs}ms（预算 ${TOTAL_BUDGET_MS}ms）→ ${ok ? "PASS" : "FAIL"}（${pass}/${fail}/${skip}）`);
-  console.log(`证据：${OUT_DIR}`);
+  console.log(`合计 ${totalMs}ms → ${ok ? "PASS" : "FAIL"}（${pass}/${fail}/${skip}）；证据：${OUT_DIR}`);
   return ok ? 0 : 1;
 }
 

@@ -14,12 +14,43 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, openSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, rmSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claimPorts, isPortBusy, releasePorts } from "../../dev-ports-core.mjs";
+
+const REPO_ROOT = resolve(import.meta.dirname, "..", "..", "..");
+
+/**
+ * dist 新鲜度闸（C-0009-4，architect 拍板：断言不自动 build）。
+ * frontend/dist 是 gitignored 构建产物：不存在或比 frontend/src 旧 → 服务端会用旧前端应答，
+ * 整套 E2E 测的是历史版本。失败报错带可复制命令。
+ */
+function assertDistFresh() {
+  const distIndex = join(REPO_ROOT, "frontend", "dist", "index.html");
+  const buildHint = "先构建：cd " + join(REPO_ROOT, "frontend") + " && pnpm build（约 5s），再跑本脚本";
+  if (!existsSync(distIndex)) {
+    throw new Error("[dist 闸] frontend/dist/index.html 不存在——服务端会 404。" + buildHint);
+  }
+  const distMtime = statSync(distIndex).mtimeMs;
+  let newestSrc = 0;
+  let newestSrcPath = "";
+  const srcRoot = join(REPO_ROOT, "frontend", "src");
+  for (const rel of readdirSync(srcRoot, { recursive: true })) {
+    const full = join(srcRoot, String(rel));
+    const st = statSync(full);
+    if (st.isFile() && st.mtimeMs > newestSrc) {
+      newestSrc = st.mtimeMs;
+      newestSrcPath = String(rel);
+    }
+  }
+  if (newestSrc > distMtime) {
+    throw new Error("[dist 闸] frontend/dist 过期：dist/index.html " + new Date(distMtime).toISOString()
+      + " 早于 src 最新文件 " + newestSrcPath + "（" + new Date(newestSrc).toISOString() + "）。继续跑会测旧前端。" + buildHint);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // 小工具
@@ -49,10 +80,13 @@ export async function runNode(args, { env = {}, cwd = resolve(import.meta.dirnam
   });
 }
 
-export async function api(base, path, { method = "GET", body } = {}) {
+export async function api(base, path, { method = "GET", body, headers = {} } = {}) {
   const response = await fetch(`${base}${path}`, {
     method,
-    headers: body !== undefined ? { "content-type": "application/json" } : {},
+    headers: {
+      ...(body !== undefined ? { "content-type": "application/json" } : {}),
+      ...headers,
+    },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(30_000),
   });
@@ -117,6 +151,7 @@ export function createEnv({ agentKey, outDir, tmpPrefix = "lifeos-room-e2e-", ke
   let backendDiedAt = undefined; // 后端存活看门狗：就绪后若端口无监听，记下时刻（区分「服务死了」和「产品缺陷」）
 
   async function boot() {
+    assertDistFresh(); // C-0009-4：起服务前先验 dist 新鲜度，不许静默测旧前端
     const claimed = await claimPorts({ home: join(homedir(), ".lifeos"), ...agentKey });
     port = claimed.backend;
     tmpHome = mkdtempSync(join(tmpdir(), tmpPrefix));
