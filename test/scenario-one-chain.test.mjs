@@ -153,11 +153,11 @@ test("F 全链路：send 立即返回 → 目标跑完 → 发起方被真的唤
   await sleep(800);
   assert.equal(initiator.prompts.length, 0, "完成不叫醒发起方（自动唤醒已删，回执改由执行者自己发）");
 
-  // ④ 兑底还在：通知中心有用户提醒（peer_done），不含正文
+  // ④ 兜底还在：通知中心有用户提醒（peer_done），不含正文
   const { readNotices } = await import("../src/notices.ts");
   const notices = await readNotices("coder"); // 通知提醒的是这条回合所在 Agent 的用户（owner 视角）
   const doneNotice = notices.items.find((n) => n.kind === "peer_done" && n.sessionId === targetSessionId);
-  assert.ok(doneNotice !== undefined, "通知中心有「完成了」的用户提醒（执行者忘发回执时的兑底）");
+  assert.ok(doneNotice !== undefined, "通知中心有「完成了」的用户提醒（执行者忘发回执时的兜底）");
   assert.doesNotMatch(doneNotice.text, /内容实体的接口现在能用了吗/, "通知也不含用户原文");
 
   // ④ 发起方（或用户）仍读得到 → 主动 read 的能力不变（回执链路在 send-contract B-2 / e2e 另证）

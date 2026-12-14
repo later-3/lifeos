@@ -102,7 +102,7 @@ test("T0040-12 多轮对话：结论只挂最后那一轮，历史轮不重复",
 
 test("T0040-13 失败轮（不折叠）里也有一个宿主：最后一条非卡片回复", () => {
   // Task 0027：aborted 轮已归入折叠路径（T0040-3），「不折叠」的现场用真失败夹具（语义不变：
-  // 失败轮不折，hostReplyOf 的不折叠兑底返回尾条）。
+  // 失败轮不折，hostReplyOf 的不折叠兜底返回尾条）。
   const messages = [user(), tool(), failedTail()];
   assert.equal(conclusionHostOf(messages), 2);
 });

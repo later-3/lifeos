@@ -93,6 +93,25 @@
 
 （格式引用入口：`lifeos_send` 工具说明；本文是唯一事实源。）
 
+### 9.3 回执的三层保证（R1-126 · 2026-12-14）
+
+`receipt:"required"` 的保证分三层，逐层加强：
+
+1. **参数硬校验**：派活必填 `receipt`，缺了报 `invalid_request`（工具-120）——保证派活方**说过**要不要；
+2. **提示词注入**：`expectsReceipt` 随 origin 落盘，接收方身份段写「要求回执」——保证接收方**知道**要回；
+3. **回合收尾兜底**：接收方开跑时落未清标识（`lifeos_pending_receipt`，会话条目、随会话持久化）；
+   主动 back 则清；回合收尾 sweep 发现没清 → 系统补发一条兜底（`【系统代回执】…`，`receipt:true` + `via:"system"`），
+   delegate 派活走账本核销（`settleDelegateChild`，汇合里如实标 failed）。**至少一次**，不是 exactly-once。
+
+- **必须**：把「回执发出」当作**完成的一部分**——兜底会发，但它只有一句结论；
+- **必须不**：把兜底当替代品：你主动发的回执带过程与验证，兜底只带结论（丢的过程兜底补不回来）；
+- **可以**：发**进度回执**（「已收到，在做」）——每发一次清一次标识；多轮任务 = 多条回执；
+- **可以**：用 `lifeos_receipts`（只读）查自己欠的回执：`state ∈ open/stale/settled`（读侧派生，
+  `stale` = 建标识的那轮已不是会话当前轮——重启残留，不落盘）。
+
+（实现坐标：`src/receipt-ledger.ts` 纯函数 · `src/agent-tools.ts` `flushPendingReceipts` 编排 ·
+`src/agent-host.ts` origin 落盘后建标 + finally sweep。）
+
 ## 立项时评估影响面：一个 Task 只碰一件事（必须）
 
 > 适用：把一件新工作立成 Task 之前（谁立都一样：用户指派、Agent 自建、调度方派活）。

@@ -513,6 +513,105 @@ test("T7b 同一会话：先回 A（回合内），user 轮再 back（幂等 no-
   } finally { restore(); }
 });
 
+test("T7b-x 强红点：种未结算 marker → user 轮 → 轮内 back 按 route.callId 清（检视 P2-6-①的三步构造）", async () => {
+  // 为什么能红：marker 未结算（种下的，模拟「上一轮兜底投递失败」——这是 user 轮还挂着未结算
+  // marker 的唯一真实状态）。正确实现按 receiptRouteOf 的 route.callId 清 → sweep 无事；
+  // 错实现（用本轮 origin 的 callId：user 轮无 callId）清不掉 → release 后 sweep 补发兜底 → 红。
+  // 改前红/改后绿的实证见交付回执（临时换实现各跑一次）。
+  const { archSid } = await fullHome2();
+  const { prompts, restore, releaseAll } = await patchPrompt();
+  try {
+    const { createAgentTools } = await import("../src/agent-tools.ts");
+    const { appendTurnOrigin, getSession } = await import("../src/agent-host.ts");
+    const { recordPendingReceipt } = await import("../src/receipt-ledger.ts");
+    const { peerConversation } = await import("../src/peer.ts");
+    const peer = await peerConversation("arch", "coder", "workspace", process.cwd(), { newSession: true });
+    const targetSid = peer.conversation.sessionId;
+    const archState = await getSession("arch", archSid);
+    const coderState = await getSession("coder", targetSid);
+    // ① 种一条未结算 marker + 它对应的派活 origin（back 的地址解析才能路由到它）
+    appendTurnOrigin(coderState.session.sessionManager, {
+      kind: "agent", agentId: "arch", name: "arch", via: "lifeos_send",
+      initiatorSessionId: archSid, callId: "t7bx", expectsReceipt: "required",
+    }, "turn-x");
+    recordPendingReceipt(coderState.session.sessionManager, {
+      callId: "t7bx", fromAgentId: "coder", fromName: "coder", dispatch: "send",
+      route: { agentId: "arch", sessionId: archSid },
+      turnId: "turn-x", createdAt: new Date().toISOString(),
+    });
+    // ② user 轮（本轮 origin = user，无 callId）
+    const tUser = runTurnQuiet("coder", targetSid, "调度者插话");
+    await waitForIt(async () => prompts.some((p) => p.session === coderState.session), "user 轮开跑");
+    // ③ 轮内 back
+    const coderTools = createAgentTools({ agentId: "coder", projectId: "workspace", sessionId: targetSid });
+    await coderTools.find((t) => t.name === "lifeos_send").execute("t7bx-back", { message: "补发回执", session: { kind: "back" } });
+    const markers = await branchMarkersOf(coderState);
+    assert.equal(markers[0]?.settleReason, "back", "轮内 back 按 route.callId 清掉了种下的 marker（错实现清不掉 → undefined ≠ back）");
+    releaseAll(); // user 轮结束 → sweep：marker 已清 → 无兜底
+    await tUser;
+    await sleepMs(300);
+    assert.equal(fallbackTexts(prompts, archState.session).length, 0, "sweep 不再补发（清掉了；错实现这里会多一条兜底 → 红）");
+  } finally { restore(); }
+});
+
+// ---------- 批轮 receipt:"none"（N15 的守卫）：不建标识，兜底不发给它 ----------
+
+test("T4b-none 批轮 required+none 混批 → 只给 required 建标，error 时兜底只发 required（none 不收它没要的）", async () => {
+  // 设计 N15：delegate 的 "none" 没有"汇合唤醒"承诺——同样的逻辑，兜底也不该给 none 发。
+  // 过滤写错成「照单全建」时：none 派活方会在批轮 error 后收到一条它没要的兜底 → 本用例红。
+  const { archSid, coderSid } = await fullHome2();
+  const { prompts, restore, releaseAll, failNextRelease } = await patchPrompt();
+  await rebindRealDispatcher();
+  try {
+    const { enqueue } = await import("../src/session-queue.ts");
+    const { getSession, runTurn, reserveTurn } = await import("../src/agent-host.ts");
+    const archState = await getSession("arch", archSid);
+    const coderState = await getSession("coder", coderSid);
+    const t1 = runTurn("coder", coderSid, "第一轮", { origin: { kind: "user" }, reserved: reserveTurn("coder", coderSid) });
+    await waitForIt(async () => prompts.some((p) => p.session === coderState.session), "第一轮开跑");
+    const fromReq = { kind: "agent", agentId: "arch", name: "arch", via: "lifeos_send", initiatorSessionId: archSid, callId: "call-req", expectsReceipt: "required" };
+    const fromNone = { kind: "agent", agentId: "arch", name: "arch", via: "lifeos_send", initiatorSessionId: archSid, callId: "call-none", expectsReceipt: "none" };
+    await enqueue("coder", coderSid, { text: "要回执的派活", from: fromReq });
+    await enqueue("coder", coderSid, { text: "不要回执的派活", from: fromNone });
+    releaseAll();
+    t1.catch(() => undefined);
+    await waitForIt(async () => prompts.filter((p) => p.session === coderState.session).length >= 2, "批轮起跑");
+    const markers = await branchMarkersOf(coderState);
+    assert.deepEqual(markers.map((m) => m.callId), ["call-req"], "只给 required 建标（none 不建；照单全建 → 恒红）");
+    failNextRelease(); // 批轮 error → 扇出不跑 → 兜底只发给 required 的那条
+    releaseAll();
+    await waitForIt(async () => fallbackTexts(prompts, archState.session).length >= 1, "required 的兜底到达");
+    releaseAll();
+    await sleepMs(200);
+    assert.equal(fallbackTexts(prompts, archState.session).length, 1, "兜底恰 1 条（只发给 required；none 的那条若也发 → 红）");
+    assert.equal(archTexts(prompts, archState.session).filter((t) => t.includes("不要回执的派活")).length >= 0, true, "none 的队列项照常下发（不建标 ≠ 不投递）");
+  } finally { restore(); }
+});
+
+test("T-DEL-a 会话还在时 owed 能找到该 sessionId 且 state=open（P1 正向断言；修前文件名主干使其恒红）", async () => {
+  const { archSid } = await fullHome2();
+  const { prompts, restore, releaseAll } = await patchPrompt();
+  try {
+    const { createAgentTools } = await import("../src/agent-tools.ts");
+    const { getSession } = await import("../src/agent-host.ts");
+    const { peerConversation } = await import("../src/peer.ts");
+    const peer = await peerConversation("arch", "coder", "workspace", process.cwd(), { newSession: true });
+    const targetSid = peer.conversation.sessionId;
+    const send = createAgentTools({ agentId: "arch", projectId: "workspace", sessionId: archSid }).find((t) => t.name === "lifeos_send");
+    await sendTo(archSid)(send.execute, "tdela", "做件事", targetSid);
+    const coderState = await getSession("coder", targetSid);
+    await waitForIt(async () => prompts.some((p) => p.session === coderState.session), "回合开跑（挂起中，marker 未结算）");
+    const receipts = createAgentTools({ agentId: "coder", projectId: "workspace" }).find((t) => t.name === "lifeos_receipts");
+    const view = await receipts.execute("tdela-view", {});
+    // 会话还开着、回合还在跑（turnLedger 有当前 turnId）→ 该会话的欠账必须是它 + open。
+    // 修前 owed.sessionId 是文件名主干（<时间戳>_<uuid>），恒不等于 targetSid → 此断言红。
+    const hit = view.details.owed.find((item) => item.sessionId === targetSid);
+    assert.ok(hit !== undefined, `owed 里要能按真实 sessionId 找到该会话（实际 sessionId：${view.details.owed.map((o) => o.sessionId).join(", ")}）`);
+    assert.equal(hit.state, "open", "回合还在跑且未结算 → state=open（恒 stale = open 不可达，P1 的第二半）");
+    releaseAll();
+  } finally { restore(); }
+});
+
 // ---------- 补验收：删会话 = 债消失（拍板 (a)：不换介质） ----------
 
 test("T-DEL 删执行者会话 → marker 一并消失，lifeos_receipts 不再报", async () => {

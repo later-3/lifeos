@@ -214,7 +214,7 @@ export const WIDTH_LIMITS: Record<keyof Widths, [number, number]> = {
 };
 
 /**
- * 右栏的常量区间：常量只做技术兑底（防 localStorage 脏值），真实上限由 `maxWidthOf()`
+ * 右栏的常量区间：常量只做技术兜底（防 localStorage 脏值），真实上限由 `maxWidthOf()`
  * 从视口算（与 c1/c2 同构，见上方注释）。
  */
 export const RIGHT_LIMITS: [number, number] = [RIGHT_MIN, SANITY];

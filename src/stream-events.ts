@@ -197,7 +197,7 @@ export function toStreamEvent(event: unknown, speaker?: TurnOrigin): StreamEvent
        * user 消息落盘（Task 0030）：文本提取与 `messagesOf()` 的 user 分支同语义
        * （string 直取；块数组只拼 text 块，图片不进事件——轮末 loadMessages 会带上）。
        * 不截断：queue_changed 的 items 本就整条带 text（PendingMessage 直接渲染），
-       * 全文本单事件是既有形态；过载保护由 bounded-sink 兑底。
+       * 全文本单事件是既有形态；过载保护由 bounded-sink 兜底。
        */
       return { type: "user_message", text: userMessageTextOf(input.message), speaker: speaker ?? { kind: "user" } };
     }

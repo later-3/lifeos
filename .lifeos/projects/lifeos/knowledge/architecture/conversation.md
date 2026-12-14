@@ -468,9 +468,13 @@ toast 是纯瞬时的（`design/toast.tsx` 2.6s / 8s 后从数组删），此前
 - 落盘：`state/notices/<agentId>.json`（`src/notices.ts`），**新的在前**。
 - 四个 `kind`：`peer_done`（用户不在看的会话完成）/ `peer_error`（回复本身失败）/
   `turn_error`（这一轮抛异常，一律写）/ `queue_failed`（排队的那条下发失败）。
+  **不因 R1-126 加第五种**：兜底回执送达的通知复用 `peer_done`（送不到的复用 `peer_error`），
+  条目带可选 `callId`（同 callId 去重；读侧容忍缺字段，前端不渲染它）。
 - **判据只有一处**：复用 `recordCompletion` 的 `onSession`（"用户此刻停在这个会话上"），
   与"发不发未读"共用同一个值 —— 判据分两处会出现"有未读没通知"或反过来。
-- **Task 0051 后是用户侧兑底**（2026-12-04）：自动唤醒已删（`peer_done`/`peer_error` 不再触发发起方回合），
+  （R1-126 补：兜底通知用**同一判据的另一头**——`!isOnSession(派活方会话)` 时才写，
+  查的就是 events.ts 同一个 `isOnSession`，不另写判定。）
+- **Task 0051 后是用户侧兜底**（2026-12-04）：自动唤醒已删（`peer_done`/`peer_error` 不再触发发起方回合），
   执行者忘了用 `lifeos_send({kind:"back"})` 发回执时，调度者不会被动醒 —— 用户从通知中心仍能看到「它完成了/失败了」。
 - **正文不写回复内容**：通知只说"哪条会话、什么结局"。回复让 Agent 用 `lifeos_session_read` 读。
 - HTTP：`GET /api/agents/:aid/notices`、`POST …/notices/read`（`ids` 可选，不传=全部）。
