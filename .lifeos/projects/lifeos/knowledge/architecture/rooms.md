@@ -247,7 +247,15 @@ Hono 同名参数取值不按段，实测四个用例同红一个根因）。用
 - **卡片**：`views/room-share-card.tsx`（Modal；随 rooms-panel lazy chunk，不二次 lazy）；纯函数在
   `api/room-share-lib.ts`（**零运行时 import** 纪律同 room-view-lib.ts:6，node strip-types 直接加载）。
 - **三态**（frontend 2.32）：`loading`/`empty`/`ready` 结构互斥，唯一派生 `shareModeOf(phase, share)`；
-  打开即 GET，**每次变更后 GET 回读**（不猜状态）。
+  打开即 GET，**每次变更后 GET 回读**（不猜状态）。**失败也是 loaded**（R2-fix-128 · 2026-12-14）：
+  GET 失败 → phase 置 loaded + 错误条（文案用 `failureTextOf`，fetch-timeout.ts，api.md 2.3 的一处实现）
+  + 重试（回到 loading 再落 loaded）；**不造 timeout 态**——spinner 永转的根因就是失败不落 loaded；
+  失败期间隐藏「还没有分享链接」这句确定性断言。UI 契约 `frontend/test/ui-room-share.mjs`（500/403/网络
+  三种失败文案各断一次；重试计数取 StrictMode 首载落定后的基线再断恰好 +1）。
+- **管理页分离**（R2-fix-128 · D4）：房间码（`roomId` 有值）在 guest-admin 邀请码列表**只展示**——
+  无编辑（必 400）/轮换（原地语义与卡片相反）/撤销（房间链接变更归卡片一处）三钮，保 复制链接 +
+  「房间链接」标签 + 指路文案；行 testid `guest-invite-room-row`。房间链接的变更入口**只有分享卡片一处**
+  （判据：`deleteRoomShare|upsertRoomShare` 非测试调用点只在 room-share-card.tsx）。
 - **链路**：生成 = POST（缺省字段不下发——后端同设置复用判定依赖）→ GET；撤销 = ConfirmDialog danger → DELETE → GET；
   **轮换 = DELETE → POST(原设置) → GET**（后端同设置 POST=复用，想换一条必须先撤）；轮换中途失败 →
   `rotateNotice` 警示条「链接已撤销，未生成新的——请重新点生成」，不静默空态。
