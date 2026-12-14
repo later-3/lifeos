@@ -204,3 +204,9 @@
   取走的条目会从队列里移除——**不是"队列没删导致重投"**。
   剩余可疑：① 投递成功率判据（`dispatchPeerTurn` 在目标忙时反复入队？）；② 上层重试；③ 回执与原文各算一条。
   **追加判据**：在目标会话的 `state/queued/<agent>/<session>.json` 里，同一 `text` 的条目数应为 1。
+  **2026-12-15 实测定位（我扫了目标会话 JSONL）**：同一 `callId` 的 `lifeos_turn_origin` 条目出现 **9 次**
+  （`call_req_azp10` ×9、`call_req_azp11` ×3），而同 callId 只应 1 条。
+  ⇒ **同一条消息被"开跑"了 9 次**（origin 在 runTurn 里写，9 条 origin = 9 次 run）；
+  队列侧 `takeQueuedBatch` 是原子的（已排除），所以嫌疑集中在「**投递失败后整批放回 + 再投递**」
+  或「**runTurn 失败但消息未标记已投递**」。
+  队列文件此刻为空（已投完），复现方法：让目标会话在投递瞬间处于 running，观察 `restoreBatch` 是否反复放回同一条。
