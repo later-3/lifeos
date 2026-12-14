@@ -38,6 +38,11 @@ const AGENT_KEY = { agentId: "e2e-tester", projectId: "lifeos", featureId: "f-bh
 
 const argv = process.argv.slice(2);
 const KEEP = argv.includes("--keep");
+// --viewport=宽x高：差异条件探针（0010 条 4 flaky 排查：窄幅下成员条/标题/分享钮的几何压力）。默认 1280x900。
+const viewportArg = argv.find((arg) => arg.startsWith("--viewport="));
+const VIEWPORT = viewportArg === undefined
+  ? { width: 1280, height: 900 }
+  : (([w, h]) => ({ width: Number(w), height: Number(h) }))(viewportArg.slice("--viewport=".length).split("x"));
 const OUT_DIR = resolve(
   argv.includes("--out") ? argv[argv.indexOf("--out") + 1] : join(REPO_ROOT, "tmp", "room-r2-e2e"),
 );
@@ -76,13 +81,13 @@ async function main() {
   const winB = { current: "B-idle" };
   const winD = { current: "D-idle" };
 
-  const contextA = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const contextA = await browser.newContext({ viewport: VIEWPORT });
   const pageA = await contextA.newPage();
   wirePage(pageA, counters, winA);
-  const contextB = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const contextB = await browser.newContext({ viewport: VIEWPORT });
   const pageB = await contextB.newPage();
   wirePage(pageB, counters, winB);
-  const contextD = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const contextD = await browser.newContext({ viewport: VIEWPORT });
   const pageD = await contextD.newPage();
   wirePage(pageD, counters, winD);
 
@@ -287,19 +292,54 @@ async function main() {
     await pageB.locator('[data-testid="guest-username"]').fill(B2_NAME);
     await pageB.locator('[data-testid="guest-email"]').fill(B2_EMAIL);
 
-    // A 撤销（分享卡片 → 确认）。点击被挡时抓覆盖层诊断，不盲猜
+    // A 撤销（分享卡片 → 确认）。点击被挡时抓覆盖层诊断 + 几何矩形（bbox 相交定案），不盲猜
     winA.current = "条4";
-    const diag = await pageA.evaluate(() =>
-      [...document.querySelectorAll("[role=\"dialog\"], [data-testid*=\"share-\"], [data-testid*=\"members-\"]")].map((node) => ({
-        aria: node.getAttribute("aria-label"), testid: node.getAttribute("data-testid"),
-        visible: !!(node.offsetWidth || node.offsetHeight),
-      }))).then((list) => JSON.stringify(list.filter((item) => item.visible)));
-    try {
-      await pageA.locator('[data-testid="room-share-entry"]').click({ timeout: 8_000 });
-    } catch (error) {
-      await pageA.screenshot({ path: join(OUT_DIR, "debug-item4-blocked.png") });
-      throw new Error(`room-share-entry 点击被挡（覆盖层诊断：${diag}）；截图 debug-item4-blocked.png；原因：${short(String(error), 150)}`);
-    }
+    const grabGeo = () => pageA.evaluate(() => {
+      const pick = (testid) => {
+        const node = document.querySelector(`[data-testid="${testid}"]`);
+        if (node === null) return null;
+        const box = node.getBoundingClientRect();
+        return { testid, x: Math.round(box.x), y: Math.round(box.y), w: Math.round(box.width), h: Math.round(box.height), cx: Math.round(box.x + box.width / 2), cy: Math.round(box.y + box.height / 2) };
+      };
+      return {
+        viewport: { w: window.innerWidth, h: window.innerHeight },
+        boxes: [pick("room-share-entry"), pick("room-members"), pick("room-members-stack"), pick("room-title")],
+        dialogs: [...document.querySelectorAll("[role=\"dialog\"]")].map((node) => ({
+          aria: node.getAttribute("aria-label"), visible: !!(node.offsetWidth || node.offsetHeight),
+        })),
+      };
+    });
+    const boxesIntersect = (a, b) => a !== null && b !== null && a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+    // 点击前先做 hit-test 稳定判据：中心点必须命中 share-entry 自身/子孙（临时 toast/动效占位时等它过去）。
+    // 不用 force（会把真遮挡藏起来）；超时则带完整几何+占据者证据报错。
+    await pollUntil(12_000, 300, async () => {
+      const hit = await pageA.evaluate(() => {
+        const node = document.querySelector('[data-testid="room-share-entry"]');
+        if (node === null) throw new Error("share-entry 不在 DOM");
+        const box = node.getBoundingClientRect();
+        const cx = box.x + box.width / 2;
+        const cy = box.y + box.height / 2;
+        const top = document.elementFromPoint(cx, cy);
+        const describe = (element) => element === null ? "null" : `${element.tagName.toLowerCase()}${element.getAttribute("data-testid") ? `[${element.getAttribute("data-testid")}]` : ""}${element === node || node.contains(element) ? "(share 自身)" : ""}`;
+        return {
+          hitOK: top !== null && (top === node || node.contains(top)),
+          topDesc: describe(top),
+          box: { x: Math.round(box.x), y: Math.round(box.y), w: Math.round(box.width), h: Math.round(box.height) },
+        };
+      });
+      if (!hit.hitOK) throw new Error(`中心点被 ${hit.topDesc} 占据 box=${JSON.stringify(hit.box)}`);
+      return hit;
+    }).catch(async (waitError) => {
+      const geo = await grabGeo();
+      await pageA.screenshot({ path: join(OUT_DIR, "debug-item4-blocked.png"), fullPage: true });
+      const [share, memberBar, stack] = geo.boxes;
+      const overlaps = [
+        memberBar !== null && boxesIntersect(share, memberBar) ? "room-members 与 share-entry 矩形相交" : null,
+        stack !== null && boxesIntersect(share, stack) ? "room-members-stack 与 share-entry 矩形相交" : null,
+      ].filter(Boolean).join("；") || "未见矩形相交（嫌疑转向时序/hit-test）";
+      throw new Error(`room-share-entry 不可点击（hit-test 等待超时）。几何：share=${JSON.stringify(geo.boxes[0])} memberBar=${JSON.stringify(geo.boxes[1])} stack=${JSON.stringify(geo.boxes[2])} viewport=${JSON.stringify(geo.viewport)}；判定：${overlaps}；dialogs=${JSON.stringify(geo.dialogs)}；截图 debug-item4-blocked.png；等待详情：${short(String(waitError), 200)}`);
+    });
+    await pageA.locator('[data-testid="room-share-entry"]').click({ timeout: 8_000 });
     await pageA.locator('[data-testid="room-share-ready"]').waitFor({ state: "visible", timeout: 10_000 });
     await pageA.locator('[data-testid="room-share-revoke"]').click();
     await pageA.getByRole("button", { name: "撤销链接", exact: true }).click(); // ConfirmDialog（room-share-card.tsx:203）
