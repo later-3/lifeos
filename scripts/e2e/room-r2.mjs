@@ -157,16 +157,9 @@ async function main() {
   await runStep(base, "条5a", "房主移出 B → B 立刻发言被拒（API 契约 + UI 可行动错误）", 30_000, async () => {
     winA.current = "条5a";
     winB.current = "条5a"; // B 页面会事件驱动重拉（404 落这个窗口）
-    // 【产品缺陷取证 + 已报 workaround】A 的 room-view 成员数据只在打开时装载（room-view.tsx:184），
-    // 外部成员变更（B 凭链接入房）不刷新；抽屉只吃 props（room-members-drawer 不取数），
-    // room-view.tsx:229 的 refreshMembers 只挂在 0019 自己的加/移出动作上 → 抽屉显示「只有你」（solo），
-    // 证据 debug-drawer-solo.png（首跑实测）。工作区 workaround：关房间视图重开（重载 members）。
-    // 产品修复（开抽屉即 refreshMembers）落地后应删除本段并恢复直接开抽屉。
-    await pageA.locator('[data-testid="room-back"]').click();
-    await pageA.locator(`[data-testid="room-row-${roomId}"]`).waitFor({ state: "visible", timeout: 10_000 });
-    await openRoomView(pageA, roomId, roomTitle);
+    // 0022 后抽屉打开即 refreshMembers（room-view.tsx:241），stale 缺陷已修（C-0010-1）；
+    // 保留 solo 分支作为金丝雀：若再现「只有你」即为回归，取证后红。
     await pageA.locator('[data-testid="room-members"]').click(); // 成员条（room-view.tsx:338）→ 抽屉
-    // 先等抽屉本体（Modal aria-label=标题），再分支：list=可操作；solo=缺陷仍在（取证后红）
     const drawer = pageA.locator('[role="dialog"][aria-label="房间成员"]');
     await drawer.waitFor({ state: "visible", timeout: 10_000 });
     await pollUntil(10_000, 400, async () => {
@@ -175,7 +168,7 @@ async function main() {
       if (list === 0 && solo === 0) throw new Error("抽屉既无列表也无 solo 态");
       if (solo > 0) {
         await pageA.screenshot({ path: join(OUT_DIR, "debug-drawer-solo.png") });
-        throw new Error("重开后抽屉仍 solo——stale 缺陷比判断的更深（重开也没刷新），取证 debug-drawer-solo.png");
+        throw new Error("抽屉显示「只有你」——0022 修复后 stale 回归，取证 debug-drawer-solo.png");
       }
       return "list";
     });
@@ -338,7 +331,7 @@ async function main() {
     await guestSection.click();
     await pageA.locator('[data-testid="guest-users-card"]').waitFor({ state: "visible", timeout: 15_000 });
     const row = pageA.locator('[data-testid="guest-user-row"]', { hasText: B2_NAME }).first();
-    await row.getByRole("button", { name: "生成登录码" }).click(); // 无 testid（质量缺口已报），文案定位
+    await row.locator('[data-testid="guest-login-code-generate"]').click(); // 0022 补的 testid（guest-admin.tsx:769），替代原文案定位
     const codeBox = pageA.locator('[data-testid="guest-login-code"]');
     await codeBox.waitFor({ state: "visible", timeout: 10_000 });
     const code = (await codeBox.locator("code").innerText()).replace(/\s/g, "");
