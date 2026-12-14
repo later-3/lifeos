@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installHome } from "../src/home.ts";
 import { checkHome } from "../src/home-check.ts";
+import { writeFileAt } from "../src/home-sync.ts";
 
 async function tempPath(prefix) {
   const base = await mkdtemp(join(tmpdir(), prefix));
@@ -102,4 +103,56 @@ test("安装出来的家目录通过结构校验（协议 §5、§6）", async (
   await installHome(process.cwd(), home);
   const report = await checkHome(home);
   assert.deepEqual(report.errors, [], "结构错误：\n" + report.errors.join("\n"));
+});
+
+// —— #139 · 0041：只在安装副本存在的同步范围文件必须报错 ——
+
+test("#139：安装副本里多出同步范围内的 spec → 红且指名文件与下一步", async () => {
+  const home = await tempPath("lifeos-extra-spec-");
+  await installHome(process.cwd(), home);
+  await writeFileAt(join(home, "projects", "lifeos", "specs", "robot-car-control.md"), "# 只在 home 的规范\n");
+  const report = await checkHome(home);
+  const hit = report.errors.filter((line) => line.includes("robot-car-control.md"));
+  assert.equal(hit.length, 1, "应恰好一条指名该文件的错误：\n" + report.errors.join("\n"));
+  assert.match(hit[0], /home:sync --apply 会用模板覆盖/, "要点名后果（会被静默回滚）");
+  assert.match(hit[0], /搬进仓库模板/, "要给下一步：搬进模板");
+  assert.match(hit[0], /或删除/, "要给下一步：或删除");
+});
+
+test("#139：内容不同不报（模板刚改没 sync 是正常态）", async () => {
+  const home = await tempPath("lifeos-diff-spec-");
+  await installHome(process.cwd(), home);
+  await writeFileAt(join(home, "projects", "lifeos", "specs", "AGENTS.md"), "# 本地临时改动（模板也有这个文件）\n");
+  const report = await checkHome(home);
+  assert.deepEqual(report.errors, [], "内容不同不该被 extra 门禁报：\n" + report.errors.join("\n"));
+});
+
+test("#139：home 不存在 → 跳过（warning，不算失败）", async () => {
+  const base = await mkdtemp(join(tmpdir(), "lifeos-nohome-"));
+  const home = join(base, "not-installed");
+  const report = await checkHome(home);
+  assert.deepEqual(report.errors, [], "home 不存在不该有错误：\n" + report.errors.join("\n"));
+  assert.ok(report.warnings.some((line) => line.includes("家目录不存在")), "跳过本身要可见：" + report.warnings.join("；"));
+});
+
+test("#139：模板里不存在的 pid（用户运行项目）的 specs 不报——sync 无源可拷不会碰它", async () => {
+  const home = await tempPath("lifeos-user-proj-");
+  await installHome(process.cwd(), home);
+  await writeFileAt(join(home, "projects", "ziji-my-own", "specs", "AGENTS.md"), "# 用户自己项目的规范（模板里没有 ziji-my-own）\n");
+  const report = await checkHome(home);
+  // 只看本门禁的错误（extra 类文案）：ziji-my-own 目录不全触发的既有结构检查噪音与本测试无关。
+  const extraHits = report.errors.filter((line) => line.includes("只在安装副本存在") || line.includes("home:sync --apply 会用模板覆盖"));
+  assert.deepEqual(
+    extraHits.filter((line) => line.includes("ziji-my-own")), [],
+    "用户运行项目的 specs 不是模板管理对象，报了就是误伤：\n" + extraHits.join("\n"),
+  );
+});
+
+test("#139：模板根不存在 → 该段静默跳过（门禁失效形态要可见）", async () => {
+  const home = await tempPath("lifeos-extra-spec2-");
+  await installHome(process.cwd(), home);
+  await writeFileAt(join(home, "projects", "lifeos", "specs", "robot-car-control.md"), "# x\n");
+  const report = await checkHome(home, { templateRoot: join(home, "no-such-template") });
+  assert.equal(report.errors.filter((line) => line.includes("robot-car-control.md")).length, 0, "模板根缺失时该段失效");
+  assert.ok(report.warnings.some((line) => line.includes("模板根不存在")), "失效要可见：" + report.warnings.join("；"));
 });

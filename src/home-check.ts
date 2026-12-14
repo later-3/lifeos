@@ -15,6 +15,8 @@ import { MARKER_FILE } from "./task-worktree.ts";
 import { scanConflictMarkers } from "./conflict-markers.ts";
 import { isWorktreeMount } from "./worktree-mount.ts";
 import { taskDocRootOf, type TaskScope } from "./task-doc-path.ts";
+import { planHomeSync } from "./home-sync.ts";
+import { TEMPLATE_DIR } from "./home.ts";
 
 export type HomeCheckReport = { errors: string[]; warnings: string[]; checked: number };
 
@@ -176,11 +178,25 @@ async function checkSpecIndex(home: string, root: string, errors: string[]): Pro
   }
 }
 
-export async function checkHome(home: string): Promise<HomeCheckReport> {
+/**
+ * 校验家目录结构（协议 §5、§6）。
+ *
+ * `options.templateRoot`（缺省 `process.cwd()/.lifeos`，即仓根模板）：给了且存在时，额外跑
+ * 「只在安装副本存在」的门禁（#139 · 0041）：同步范围（interaction-harness/ 与 projects/<pid>/specs/，
+ * 复用 home-sync 的同一份范围判定）里 home 有、模板没有的文件 → 报错。那些文件在模板里不存在，
+ * 下一次 `home:sync --apply` 会被模板整树覆盖掉（src/home-sync.ts:118/133）——写错层的条文会被静默回滚。
+ * 按**路径**不比内容：模板改了还没 sync（内容不同）是正常态，不归这里管。
+ * 模板根不存在（在仓外跑）→ 跳过该段并 warning（门禁失效要可见）。
+ */
+export async function checkHome(home: string, options: { templateRoot?: string } = {}): Promise<HomeCheckReport> {
   const errors: string[] = [];
   const warnings: string[] = [];
   const counter = { n: 0 };
-  if (!await isDir(home)) return { errors: [`家目录不存在：${home}`], warnings, checked: 0 };
+  if (!await isDir(home)) {
+    // #139：CI / 他人机器上家目录还没装 → 跳过（不算失败），但跳过本身要可见。
+    warnings.push(`家目录不存在，跳过结构检查：${home}`);
+    return { errors, warnings, checked: 0 };
+  }
 
   // 运行数据目录（程序写入、不入库）同样要有说明文件（协议 §5.2）：存在才检查，不存在不报错。
   for (const runtime of ["logs", "state", "media"]) {
@@ -374,6 +390,30 @@ export async function checkHome(home: string): Promise<HomeCheckReport> {
   for (const hit of markers.hits) errors.push(`冲突标记：${hit.path}:${hit.line}（${hit.text.trim().slice(0, 60)}）`);
   // 活性下限：一个文件都没读到，说明清单/遍历坏了——那时报「绿」等于没查。
   if (markers.scanned === 0) warnings.push(`冲突标记扫描没有读到任何文件（${markers.source}），门禁可能已失效`);
+
+  // 只在安装副本存在的 specs 文件（#139 · 0041）：模板里存在同路径时，home:sync --apply 会用
+  // 模板覆盖回去（src/home-sync.ts:118/133 cp force）——写错层的条文会被静默回滚（0040 C3 第四次复犯）。
+  // 判定复用 planHomeSync 的同一份范围与 extraInHome（不写第二份扫描器）；按路径不比内容。
+  // **只报模板里存在该 pid 的项目**：用户自己的项目（模板里没有 projects/<pid>/）的 specs 是运行数据，
+  // sync 无源可拷不会碰它们——报了就是误伤（首跑实测 267 处全是这类，已修正）。
+  // **本期不查 interaction-harness/**：模板文件与活数据（飞轮、概念空间、.shipped.json）混居同一棵树，
+  // 全报会把协议运行产物当违规（真机首跑 257 处里它占绝对多数）——要查它得先设计活数据/模板文件的
+  // 区分口径，归下一个 Task；spec/ 是任务书硬要求，先落它。
+  const templateRoot = options.templateRoot ?? join(process.cwd(), TEMPLATE_DIR);
+  if (await isDir(templateRoot)) {
+    const plan = await planHomeSync(templateRoot, home);
+    const templateProjectIds = new Set(await subdirs(join(templateRoot, "projects")));
+    const extra = plan.extraInHome.filter((rel) => {
+      const parts = rel.split("/");
+      return parts[0] === "projects" && templateProjectIds.has(parts[1] ?? "");
+    });
+    counter.n += 1;
+    for (const rel of extra) {
+      errors.push(`安装副本里多出同步范围内的文件（home:sync --apply 会用模板覆盖掉它）：${rel} —— 搬进仓库模板 .lifeos/${rel}（模板才是事实源），或删除`);
+    }
+  } else {
+    warnings.push(`模板根不存在（${templateRoot}），跳过「只在安装副本存在」检查`);
+  }
 
   return { errors, warnings, checked: counter.n };
 }
