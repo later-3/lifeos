@@ -13,7 +13,7 @@ import type { TurnOrigin } from "./turn-origin.ts";
 
 /** 解析结果。失败带原因，让调用方能给出**可行动**的报错文案（api 2.3 的同一条纪律）。 */
 export type ReceiptRoute =
-  | { ok: true; agentId: string; sessionId: string }
+  | { ok: true; agentId: string; sessionId: string; /** 那条派活 origin 的 callId（R1-126：back 成功后清它对应的未清回执标识）。 */ callId: string }
   | { ok: false; reason: "no_agent_origin" | "no_initiator_session" };
 
 /**
@@ -37,6 +37,10 @@ export type ReceiptRoute =
  *   只有第一类能回答"回执发给谁"。
  * - 流里没有派活 origin → `no_agent_origin`（这个会话从未被派活过；
  *   老数据的回执轮没有 `receipt` 标记，会按旧语义被当成派活——不猜，不迁移）。
+ *
+ * `callId`（R1-126）：返回的那条派活 origin 的 callId——**这次 back 实际投递到的去处**的标识键。
+ * 清未清回执标识用它，不用本轮 origin 的 callId：后续回合的 origin 可能是 user 或另一条派活
+ * （reviewer 三条易错之一；T7b 锁）。老数据无 callId → 返回空串（调用方清不到，与旧行为兼容）。
  */
 export function receiptRouteOf(origins: readonly TurnOrigin[]): ReceiptRoute {
   // `no_initiator_session` 只在“找到过 agent origin、但都没有地址”时给出：
@@ -52,7 +56,7 @@ export function receiptRouteOf(origins: readonly TurnOrigin[]): ReceiptRoute {
       sawAgentOriginWithoutAddress = true;
       continue;
     }
-    return { ok: true, agentId: origin.agentId, sessionId };
+    return { ok: true, agentId: origin.agentId, sessionId, callId: origin.callId ?? "" };
   }
   return sawAgentOriginWithoutAddress
     ? { ok: false, reason: "no_initiator_session" }
