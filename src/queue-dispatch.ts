@@ -42,7 +42,7 @@
 //    agent-host 里会让"下发"这段逻辑与"跑一轮"缠在一起，无法单独测。
 //    所以这里只做**决策 + 拼装 + 调注入的下发器**，agent-host 注入实现（与 peer 的工具层同一手法）。
 import { log } from "./logging.ts";
-import { readQueue, restoreBatch, restoreHead, shiftQueued, takeQueued, takeQueuedBatch, restoreAt } from "./session-queue.ts";
+import { markDelivered, readQueue, restoreBatch, restoreHead, shiftQueued, takeQueued, takeQueuedBatch, restoreAt } from "./session-queue.ts";
 import { appendNotice } from "./notices.ts";
 import { originLabel } from "./turn-origin.ts";
 import type { QueueItem, QueueOrigin } from "./session-queue.ts";
@@ -150,6 +150,9 @@ async function dispatchWithFallback(input: {
       });
       return 0;
     }
+    // 投递留痕（0043 · #142）：成功了才写；永不抛（内部 catch），再拉一道防御——
+    // 它若抛，外层 catch 会把**已发出**的这条 restore 回队列 → 真正的重复投递。
+    await markDelivered(agentId, sessionId, [head]).catch(() => undefined);
     void log.info("queue", "dispatchPendingAfterTurn", "队列消息已下发", {
       agentId, sessionId, details: { itemId: head.id, from: head.from, reason },
     });
@@ -218,6 +221,8 @@ async function dispatchBatchWithFallback(input: {
       });
       return 0;
     }
+    // 投递留痕（0043 · #142）：批内每条都记；永不抛（内部 catch）+ 调用点防御（同单条的理由）。
+    await markDelivered(agentId, sessionId, items).catch(() => undefined);
     void log.info("queue", "dispatchPendingAfterTurn", "队列批已合并下发（一次吃完）", {
       agentId, sessionId, details: { reason, items: items.length, chars: composed.chars, authors: receiptTargets.length > 0 ? `含 ${receiptTargets.length} 条 Agent 来源于回执扇出` : "全部用户来源" },
     });
