@@ -60,8 +60,10 @@ const flag = (name) => { const i = argv.indexOf(`--${name}`); return i === -1 ? 
  * 归一化 chunk hash（#126 · Task 0040）：入口 chunk 内嵌各 lazy chunk 的文件名
  * （如 rooms-panel-Ck9XDV3N.js），改任何 lazy chunk 内容 → 它的 hash 变 → 入口里那串字变
  * → gzip 字节数抖动 ±10 B，两次被误判为“首屏变大”。
- * gzip 前把「8 位 chunk hash + .js」替换成等长占位符 HASH00.js（12 字符 → 12 字符，长度不变），
- * 剩下的差异才是真的首屏代码变化。预算判定仍用实际字节（本函数只服务诊断列）。
+ * gzip 前把「8 位 chunk hash + .js」（11 字符，如 Ck9XDV3N.js）替换成占位符 HASH00.js（9 字符）——
+ * **不是等长替换**：每处净短 2 字符，但命中数在两次构建间不变（同一批 chunk 引用），偏移恒定，
+ * 两次构建的剔除列相减时抵消——Δ 判断不受影响，只有绝对值整体平移；
+ * 所以占位符无需凑等长（等长反而要造一个更不自然的 11 字符串）。预算判定仍用实际字节（本函数只服务诊断列）。
  */
 function normalizedGzip(body) {
   return gzipSync(body.toString("utf8").replace(/[A-Za-z0-9_-]{8}\.js/g, "HASH00.js")).length;
