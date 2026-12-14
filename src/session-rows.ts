@@ -15,6 +15,7 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { resolveHome } from "./home.ts";
+import { guestOwnedSessionIds } from "./guest/session-ids.ts";
 import { classifyFailure, type FailureKind } from "./failure.ts";
 import { readGlobalProject } from "./project-registry.ts";
 import { listTasks, localDateOfIso } from "./tasks.ts";
@@ -462,8 +463,8 @@ export type SessionRowsOptions = {
   /**
    * 访客拥有的会话 id（D10）：普通列表排除它们（「访客」组才是这些会话的位置）。
    *
-   * 为什么由调用侧注入：`guest/sessions.ts` import 本模块（行组装），反向 import 会成环；
-   * 集合来自 `guestOwnedSessionIds()`（`guest_sessions` 索引）。
+   * R2.2-136 起这是**显式覆盖**，不是必传参：不传时全量分支自动取 `guestOwnedSessionIds()`
+   * （`guest/session-ids.ts`，只依赖 db.ts——它被本模块 import 不成环，`guest/sessions.ts` 则不行）。
    * 只作用于**全量扫描分支**——`ids` 精确取不受它影响（点名要就给，与 B4 房间会话同一纪律：
    * 访客详情、跨 Agent 子行、R4 视图都走那条路）。
    */
@@ -607,9 +608,10 @@ async function assemblyOf(agentId: string, projectId: string, now: number): Prom
  * 这是过滤的**唯一实现**：列表（`loadProjectRows`）与日历（`dayIndex`）共用；
  * 渲染层（SessionRow/前端）没有 roomId 字段，写不了第二份。
  *
- * D10 追加：访客会话也从普通列表排除（`guestOwned` 参，可选）——集合由调用侧注入
- * （`guestOwnedSessionIds()`，见 `guest/sessions.ts` 的依赖方向说明）。
- * 不传时行为与 B4 完全一致（旧调用方/旧扫描结果零改动）。
+ * D10 追加：访客会话也从普通列表排除（`guestOwned` 参，可选）。
+ * R2.2-136 起，`loadProjectRows` 的全量分支**默认自动取** `guestOwnedSessionIds()`
+ * （`guest/session-ids.ts`，只依赖 db.ts，反向环不存在）；显式传参只剩"覆盖"一个用途。
+ * 本函数仍保持纯过滤：给什么集合滤什么，两个调用路径（全量分支自动取、`dayIndex` 显式传）共用这一份判据。
  */
 export function ordinarySessionsOf(scanned: readonly ScannedSession[], guestOwned?: ReadonlySet<string>): ScannedSession[] {
   return scanned.filter((item) => item.roomId === undefined && guestOwned?.has(item.sessionId) !== true);
@@ -629,9 +631,12 @@ async function loadProjectRows(
 ): Promise<{ scanned: ScannedSession[]; rows: SessionRow[] } | undefined> {
   const assembly = await assemblyOf(agentId, projectId, options.now ?? Date.now());
   if (assembly === undefined) return undefined;
+  // R2.2-136：访客集合**默认自动取**，不再依赖调用方记得传——`sessionsByTask` 曾因
+  // `loadProjectRows(agentId, projectId, {})` 漏传让访客会话泄进 Task 分组树。
+  // 显式传参只剩"覆盖"用途（测试注入假集合 / 未来"要看全量"的调用点）。
   const scanned = options.ids !== undefined
     ? await scanSessionsByIds(agentId, options.ids)
-    : ordinarySessionsOf(await scanProject(agentId, projectId), options.guestOwnedSessionIds);
+    : ordinarySessionsOf(await scanProject(agentId, projectId), options.guestOwnedSessionIds ?? guestOwnedSessionIds());
   return { scanned, rows: await rowsOfScanned(agentId, assembly, scanned, options) };
 }
 

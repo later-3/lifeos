@@ -43,6 +43,8 @@ const ALLOW = new Map([
   ["views/workbench-feed.tsx", "卡片动作行是四等分（flex-1）行内动作，Button/MicroButton 的尺寸与内距档装不下等分形态"],
   // ── Task R2·0017 房间成员条（首次出现且无既有 primitive 能承接）───
   ["views/room-view.tsx", "成员条是 header 右侧的内容自适应宽度滚动容器（一排头像 chip 复合锚点，需 ml-auto + shrink + overflow-x + min-w-0），ClickableRow 的 w-full 行模型与 MicroButton 的 shrink-0 固定尺寸档都装不下"],
+  // ── R2.1·0027：成员条抽成共享件，主人/访客共用（交接点仍是上面那条同一种容器）───
+  ["views/room-members-stack.tsx", "成员条本体（0027 从 room-view 抽出，主人与访客共用）：整条是 header 右侧内容自适应宽度的滚动容器，一排头像 chip 复合锚点，需 ml-auto + shrink + overflow-x + min-w-0；ClickableRow 的 w-full 行模型与 MicroButton 的 shrink-0 固定尺寸档都装不下"],
 ]);
 
 /* 只查 <button：input/select 在本项目里统一用 `controlClass`（design/ui 导出的类），
