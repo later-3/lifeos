@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { closeGuestDb, guestDbPath, openGuestDb } from "../src/guest/db.ts";
+import { isGuestError } from "../src/guest/errors.ts";
 import {
   INVITE_CODE_ALPHABET, INVITE_CODE_LENGTH, createInvite, inviteProblem, newInviteCode,
   readInviteByCode, revokeInvite, rotateInvite, unrevokeInvite, updateInvite,
@@ -178,6 +179,43 @@ test("轮换/撤销/恢复：旧码立刻失效，撤销后可恢复", async () 
   assert.equal(inviteProblem(revoked), "revoked");
   const restored = unrevokeInvite(invite.id);
   assert.equal(inviteProblem(restored), undefined);
+});
+
+// #125：rotate 对房间码设拦（一房一条未撤销房码不变量）。原地换 code 会留下未撤销旧行，
+// latestRoomInvite 只取最新一条 → 两条活码并存。房间轮换唯一实现在 rooms/share.ts（撤旧建新）。
+test("轮换设拦：房间码 rotate 被拒（400 invalid_request），code/rotated_at 无副作用", async () => {
+  const roomInvite = createInvite({ roomId: "room-x", allowed: [] });
+  assert.equal("code" in roomInvite, true, `建房间码失败：${JSON.stringify(roomInvite)}`);
+  const before = readInviteByCode(roomInvite.code);
+  assert.ok(before, "房间码应能按 code 读到");
+  assert.equal(before.rotatedAt, undefined, "前置：房间码尚未轮换过");
+
+  const result = rotateInvite(roomInvite.id);
+  assert.equal(isGuestError(result), true, "房间码 rotate 应返回 GuestError");
+  if (!isGuestError(result)) return;
+  assert.equal(result.status, 400);
+  assert.equal(result.code, "invalid_request");
+  assert.ok(result.message.includes("分享卡片"), `文案应指向正确入口：${result.message}`);
+
+  // 失败无副作用：检查在任何 UPDATE 之前 → 逐字段断言 code / rotatedAt 都没变。
+  const after = readInviteByCode(roomInvite.code);
+  assert.ok(after, "失败后房间码仍按原 code 可读（code 未被换掉）");
+  assert.equal(after.code, before.code);
+  assert.equal(after.rotatedAt, before.rotatedAt);
+  assert.equal(after.id, before.id);
+});
+
+test("轮换设拦：普通码 rotate 正常（原地换码，rotated_at 写入）", async () => {
+  const invite = makeInvite();
+  assert.equal(invite.rotatedAt, undefined, "前置：新码未轮换过");
+  const rotated = rotateInvite(invite.id);
+  assert.equal(isGuestError(rotated), false, "普通码 rotate 不受房间码设拦影响");
+  if (isGuestError(rotated)) return;
+  assert.notEqual(rotated.code, invite.code, "原地换 code");
+  assert.ok(rotated.rotatedAt, "rotated_at 应被写入");
+  assert.equal(Number.isNaN(Date.parse(rotated.rotatedAt)), false, "rotated_at 是 ISO 时间");
+  assert.equal(readInviteByCode(invite.code), undefined, "旧 code 查不到");
+  assert.equal(readInviteByCode(rotated.code)?.id, invite.id, "新 code 可查到同一条");
 });
 
 test("token：到期取早（30 天 vs 邀请码到期）", async () => {
