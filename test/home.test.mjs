@@ -211,3 +211,105 @@ test("#139：模板根不存在 → 该段静默跳过（门禁失效形态要�
   assert.equal(report.errors.filter((line) => line.includes("robot-car-control.md")).length, 0, "模板根缺失时该段失效");
   assert.ok(report.warnings.some((line) => line.includes("门禁未生效")), "失效要可见且要说门禁未生效：" + report.warnings.join("；"));
 });
+
+// —— #141 · 0042：存量收敛（A/C/D/G 缩范围 + F 历史豁免）——
+
+/** 在安装后的 home 里造一个 development Task（可选日期与必需文档），返回其目录。 */
+async function makeTask(home, num, { date = "2026-12-15", required = false } = {}) {
+  const dir = join(home, "agents", "lifeosagent", "projects", "workspace", "features", "f-default", "tasks", num + "-测试收敛");
+  await writeFileAt(join(dir, "task.md"), "# t\n\nID: " + num + "\n类型：development\n" + (date ? "日期：" + date + "\n" : "") + "必需文档：" + (required ? "log.md" : "02-design.md·") + "\n");
+  await writeFileAt(join(dir, "log.md"), "# log\n");
+  for (const sub of ["specs", "cases", "knowledge", "tools", "todo"]) await mkdir(join(dir, sub), { recursive: true });
+  await writeFileAt(join(dir, "AGENTS.md"), "# t\n");
+  await writeFileAt(join(dir, "concept-space.md"), "# t\n");
+  await writeFileAt(join(dir, "flywheel.md"), "# t\n");
+  return dir;
+}
+
+test("#0042 验收 2：新建 Task（日期≥截止）缺必需文档 → 红", async () => {
+  const home = await tempPath("lifeos-0042-new-");
+  await installHome(process.cwd(), home);
+  await makeTask(home, "9001", { date: "2026-12-15", required: false });
+  const report = await checkHome(home);
+  assert.ok(
+    report.errors.some((line) => line.includes("必需文档缺失") && line.includes("9001-测试收敛")),
+    "截止之后的 Task 骨架仍要查：\n" + report.errors.join("\n"),
+  );
+});
+
+test("#0042 验收 3：历史 Task（日期<截止）缺必需文档 → 不红（F 历史豁免）", async () => {
+  const home = await tempPath("lifeos-0042-old-");
+  await installHome(process.cwd(), home);
+  await makeTask(home, "9002", { date: "2026-11-01", required: false });
+  const report = await checkHome(home);
+  assert.equal(
+    report.errors.filter((line) => line.includes("9002-测试收敛")).length, 0,
+    "历史 Task 应被豁免：\n" + report.errors.join("\n"),
+  );
+});
+
+test("#0042 验收 4：tasks/NNNN/evidence/ 缺 AGENTS.md → 不红（A 类收窄）", async () => {
+  const home = await tempPath("lifeos-0042-evi-");
+  await installHome(process.cwd(), home);
+  const dir = await makeTask(home, "9003", { date: "2026-12-15", required: true });
+  await writeFileAt(join(dir, "evidence", "raw.txt"), "原始输出（过程资料，不是层目录）\n");
+  const report = await checkHome(home);
+  assert.equal(
+    report.errors.filter((line) => line.includes("evidence")).length, 0,
+    "Task 深层过程目录不再是说明对象：\n" + report.errors.join("\n"),
+  );
+});
+
+test("#0042 验收 5：模板外 pid 结构异常 → 不红但列 warning（D 类收窄）", async () => {
+  const home = await tempPath("lifeos-0042-pid-");
+  await installHome(process.cwd(), home);
+  await writeFileAt(join(home, "projects", "foo-selfmade", "note.txt"), "用户自建项目\n");
+  const report = await checkHome(home);
+  assert.equal(
+    report.errors.filter((line) => line.includes("foo-selfmade")).length, 0,
+    "模板外 pid 不受模板结构约束：\n" + report.errors.join("\n"),
+  );
+  assert.ok(
+    report.warnings.some((line) => line.includes("foo-selfmade") && line.includes("模板外项目")),
+    "可见但不拦：" + report.warnings.join("；"),
+  );
+});
+
+test("#0042 验收 b：新建 Task 缺 task.md（目录 mtime 新）→ 红", async () => {
+  const home = await tempPath("lifeos-0042-notask-");
+  await installHome(process.cwd(), home);
+  await writeFileAt(join(home, "agents", "lifeosagent", "projects", "workspace", "features", "f-default", "tasks", "9004-刚建还没写", "draft.md"), "刚写的草稿 " + new Date().toISOString() + "\n");
+  const report = await checkHome(home);
+  const hit = report.errors.filter((line) => line.includes("9004-刚建还没写") && line.includes("task.md"));
+  assert.equal(hit.length, 1, "活跃的新 Task 缺 task.md 应红：\n" + report.errors.join("\n") + "\nwarn:" + report.warnings.join("；"));
+  assert.match(hit[0], /活跃的 Task/);
+});
+
+test("#0042 验收 b 反面：旧目录缺 task.md → 待清理 warning 不红", async () => {
+  const home = await tempPath("lifeos-0042-oldnotask-");
+  await installHome(process.cwd(), home);
+  const dir = join(home, "agents", "lifeosagent", "projects", "workspace", "features", "f-default", "tasks", "9005-历史残留");
+  await writeFileAt(join(dir, "draft.md"), "很久以前的草稿\n");
+  const past = new Date(Date.parse("2026-11-01T00:00:00Z"));
+  const { utimes } = await import("node:fs/promises");
+  await utimes(join(dir, "draft.md"), past, past);
+  const report = await checkHome(home);
+  assert.equal(
+    report.errors.filter((line) => line.includes("9005-历史残留")).length, 0,
+    "历史残留不该红：\n" + report.errors.join("\n"),
+  );
+  assert.ok(
+    report.warnings.some((line) => line.includes("9005-历史残留") && line.includes("待清理")),
+    "应列待清理：" + report.warnings.join("；"),
+  );
+});
+
+test("#0042：daily 默认 Task（模板 0001，无日期字段）不进待清理、不被豁免误伤", async () => {
+  const home = await tempPath("lifeos-0042-daily-");
+  await installHome(process.cwd(), home);
+  const report = await checkHome(home);
+  assert.equal(
+    report.warnings.filter((line) => line.includes("0001-default") && line.includes("待清理")).length, 0,
+    "daily 类型不适用日期豁免，也不该被标待清理：" + report.warnings.join("；"),
+  );
+});
