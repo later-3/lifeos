@@ -56,6 +56,19 @@ const MAX_PRECACHE_BYTES = 1 * 1024 * 1024;
 const argv = process.argv.slice(2);
 const flag = (name) => { const i = argv.indexOf(`--${name}`); return i === -1 ? undefined : argv[i + 1]; };
 
+/**
+ * 归一化 chunk hash（#126 · Task 0040）：入口 chunk 内嵌各 lazy chunk 的文件名
+ * （如 rooms-panel-Ck9XDV3N.js），改任何 lazy chunk 内容 → 它的 hash 变 → 入口里那串字变
+ * → gzip 字节数抖动 ±10 B，两次被误判为“首屏变大”。
+ * gzip 前把「8 位 chunk hash + .js」（11 字符，如 Ck9XDV3N.js）替换成占位符 HASH00.js（9 字符）——
+ * **不是等长替换**：每处净短 2 字符，但命中数在两次构建间不变（同一批 chunk 引用），偏移恒定，
+ * 两次构建的剔除列相减时抵消——Δ 判断不受影响，只有绝对值整体平移；
+ * 所以占位符无需凑等长（等长反而要造一个更不自然的 11 字符串）。预算判定仍用实际字节（本函数只服务诊断列）。
+ */
+function normalizedGzip(body) {
+  return gzipSync(body.toString("utf8").replace(/[A-Za-z0-9_-]{8}\.js/g, "HASH00.js")).length;
+}
+
 /** `index.html` 引用的全部 `/assets/` 文件（首屏 JS + CSS）。 */
 function htmlAssetRefs(distDir) {
   const htmlPath = join(distDir, "index.html");
@@ -90,6 +103,7 @@ function firstScreenOf(distDir) {
       missing: false,
       raw: body.length,
       gzip: gzipSync(body).length,
+      gzipNorm: normalizedGzip(body),
       brotli: brotliCompressSync(body, { params: [zlibConstants.BROTLI_PARAM_QUALITY, 5] }).length,
     };
   });
@@ -171,6 +185,7 @@ if (precache === null) {
 }
 
 const firstScreenGzip = first.reduce((sum, file) => sum + file.gzip, 0);
+const firstScreenGzipNorm = first.reduce((sum, file) => sum + file.gzipNorm, 0);
 const bad = violationsOf({
   firstScreenGzip,
   precacheTotal: precache.total,
@@ -182,7 +197,8 @@ console.log("首屏 JS（index.html 的 script + modulepreload）：");
 for (const file of first) {
   console.log(`  ${(file.raw / 1024).toFixed(0).padStart(5)} KiB raw  ${(file.gzip / 1024).toFixed(1).padStart(6)} KiB gzip  ${(file.brotli / 1024).toFixed(1).padStart(6)} KiB br  ${file.url}`);
 }
-console.log(`  合计 ${firstScreenGzip} B = ${(firstScreenGzip / 1024).toFixed(1)} KiB gzip（上限 ${MAX_FIRST_SCREEN_GZIP} B；公网 Caddy 实测 ×1.042）`);
+console.log(`  合计（实际） ${firstScreenGzip} B = ${(firstScreenGzip / 1024).toFixed(1)} KiB gzip（预算按这列；上限 ${MAX_FIRST_SCREEN_GZIP} B；公网 Caddy 实测 ×1.042）`);
+console.log(`  合计（剔除 hash） ${firstScreenGzipNorm} B —— 诊断列：chunk-hash 归一化后；两次构建对比看这列（hash 抖动已吸收）`);
 console.log(`SW 预缓存 ${precache.urls.length} 个文件 / ${(precache.total / 1048576).toFixed(2)} MiB（上限 1 MiB，.map ${precache.urls.filter((url) => url.endsWith(".map")).length} 个）`);
 
 if (bad.length > 0) {

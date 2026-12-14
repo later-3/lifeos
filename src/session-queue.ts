@@ -59,11 +59,39 @@ export type QueueItem = {
   images?: Array<{ data: string; mimeType: ImageMimeType }>;
 };
 
+/**
+ * 已投递留痕（0043 · #142）：投递成功后写入 `delivered` 段，供事后诊断
+ * "同一 text 多条"是**入队重复**（发起侧重放，看 createdAt 挤在一起）还是
+ * **投递重复**（接收侧 bug，同 itemId 在 delivered 里出现两次）。
+ *
+ * 为什么是**裁剪形状**而不是整条 QueueItem：队列文件是待发送队列，不是消息历史；
+ * 留痕只要能对账（itemId + 何时 + 谁 + 说了什么的开头），不存全文——
+ * 上限 50 条（architect 2026-12-15 拍板），否则它会长成第二个无界日志。
+ */
+export type DeliveredQueueItem = {
+  itemId: string;
+  deliveredAt: string;
+  from: QueueOrigin;
+  /** 只留前 40 字（对账用，不是全文）。 */
+  text: string;
+};
+
+/** delivered 段长度上限（architect 拍板；判据：投 60 条 → 长度 ≤ 50）。 */
+const DELIVERED_KEEP = 50;
+/** delivered 条目 text 留痕长度（对账够用，不存全文）。 */
+const DELIVERED_TEXT_CHARS = 40;
+
 export type SessionQueue = {
   schemaVersion: 1;
   agentId: string;
   sessionId: string;
   items: QueueItem[];
+  /**
+   * 最近投递留痕（0043，可选段：老文件没有 → undefined，读侧不猜）。
+   * `items` 是"待发送"；`delivered` 是"已送出的近期历史"——两者不重叠
+   * （条目被 take 移出 items 后才进 delivered；take/restore 一行没动）。
+   */
+  delivered?: DeliveredQueueItem[];
 };
 
 const STATE_NOTE = `# state/queued/
@@ -115,8 +143,25 @@ export async function readQueue(agentId: string, sessionId: string): Promise<Ses
         ...(images !== undefined && images.length > 0 ? { images } : {}),
       }];
     });
-    return { schemaVersion: 1, agentId, sessionId, items };
+    return { schemaVersion: 1, agentId, sessionId, items, ...parseDelivered(data.delivered) };
   } catch { return empty; }
+}
+
+/**
+ * 解析 delivered 段（0043）：可选；逐条形状校验，坏条目跳过不整段丢（与 images 同一条纪律）。
+ * `itemId/deliveredAt/from/text` 四个字段都在（from 是对象）才收——
+ * 老文件没有这段 → undefined；写坏了的条目 → 只丢那条，别的留痕还在。
+ */
+function parseDelivered(raw: unknown): { delivered?: DeliveredQueueItem[] } {
+  if (!Array.isArray(raw)) return {};
+  const rows = raw.flatMap((candidate: unknown): DeliveredQueueItem[] => {
+    if (typeof candidate !== "object" || candidate === null) return [];
+    const row = candidate as Partial<DeliveredQueueItem>;
+    if (typeof row.itemId !== "string" || typeof row.deliveredAt !== "string" || typeof row.text !== "string") return [];
+    if (typeof row.from !== "object" || row.from === null) return [];
+    return [{ itemId: row.itemId, deliveredAt: row.deliveredAt, from: row.from, text: row.text }];
+  });
+  return rows.length > 0 ? { delivered: rows } : {};
 }
 
 async function writeQueue(queue: SessionQueue): Promise<void> {
@@ -165,6 +210,41 @@ async function serial<T>(agentId: string, sessionId: string, work: () => Promise
   }
 }
 
+/**
+ * 入队去重（0043 · #142）：**只对 agent 来源生效**（user/guest 豁免）。
+ *
+ * ## 为什么豁免 user/guest
+ *
+ * 用户在 UI 连发两条一样的话（"好的"/"？"/催促连发"在吗"）是真实行为；
+ * 吞掉第二条 = 前端已渲染"排队中"气泡（attemptEnqueue 拿到 202）、后端却没有这条——
+ * **静默丢失**，用户无感知、难排查。事故（#142）源头在 agent 工具路径（宿主重放），
+ * 用户路径没有自动重放源（浏览器 fetch 对 POST 无自动重试）。
+ *
+ * ## 键与窗口
+ *
+ * - 键 = `agent:<agentId>:<initiatorSessionId>` + trim 后正文。**不含 callId**：
+ *   事故 8 条 callId 互不相同，含了永远拦不住；**含 initiatorSessionId**：
+ *   不含会吞掉跨发起会话的合法双发，且第二发的回执地址（唤醒发起方的唯一地址）随条目一起丢。
+ * - 窗口 5 秒（`DEDUPE_WINDOW_MS`）：事故 8 条挤在 146ms（34 倍余量）；agent 有意重发的
+ *   最短间隔 = 回执周期（一轮几十秒到分钟级），远大于 5 秒。窗口参照**队列现存同类条目**
+ *   的 createdAt——条目被投递移除后窗口随之失效，同正文可再次正常入队。
+ *
+ * ## 为什么必须在 serial 锁内判
+ *
+ * 事故形态是**并发** 8 连发（15–146ms 间隔）：锁外读-判-写会全部竞态通过、8 条全入队。
+ * enqueue 本身在 serial 锁内执行，判重放在锁内 = 与写队列同一把锁，天然串行。
+ *
+ * 命中行为：不写文件，返回已保留的那条（调用方 `queueSessionInput` 仍回 `{queued:true}`，
+ * 形状不变），写一条 warn 日志（agentId/sessionId/被丢弃的 callId/保留条 id）。
+ */
+const DEDUPE_WINDOW_MS = 5000;
+
+/** agent 来源的去重键；非 agent 来源返回 undefined（豁免，不判重）。 */
+function agentDedupeKeyOf(from: QueueOrigin): string | undefined {
+  if (from.kind !== "agent") return undefined;
+  return `agent:${from.agentId}:${from.initiatorSessionId ?? ""}`;
+}
+
 /** 追加一条（运行中发消息 / Agent send 撞运行）。 */
 export async function enqueue(
   agentId: string,
@@ -175,6 +255,25 @@ export async function enqueue(
   if (text === "") throw new Error("invalid_request: 队列消息不能为空");
   return await serial(agentId, sessionId, async () => {
     const queue = await readQueue(agentId, sessionId);
+    // 去重判据（0043）：serial 锁内读-判-写（并发 8 连发只放行第一个）。
+    const dedupeKey = agentDedupeKeyOf(input.from);
+    if (dedupeKey !== undefined) {
+      const now = Date.now();
+      const twin = queue.items.find((existing) =>
+        agentDedupeKeyOf(existing.from) === dedupeKey
+        && existing.text === text
+        // createdAt 解析失败（老数据空串）→ 不命中：宁可漏拦，不误杀
+        && Number.isFinite(Date.parse(existing.createdAt))
+        && now - Date.parse(existing.createdAt) <= DEDUPE_WINDOW_MS);
+      if (twin !== undefined) {
+        const droppedCallId = input.from.kind === "agent" ? input.from.callId : undefined;
+        void log.warn("queue", "enqueue", "重复入队已去重（5 秒窗口内同发起方同正文）", {
+          agentId, sessionId,
+          details: { keptItemId: twin.id, keptCreatedAt: twin.createdAt, ...(droppedCallId !== undefined ? { droppedCallId } : {}) },
+        });
+        return twin;
+      }
+    }
     // id 由"现有条数 + 1"递增；同一条被删过也不复用（用最大序号 + 1）
     const maxSeq = queue.items.reduce((max, item) => {
       const seq = Number(item.id.replace(/^q-/, ""));
@@ -346,6 +445,51 @@ export async function restoreBatch(agentId: string, sessionId: string, items: Qu
     emit({ ...queue, items: nextItems });
     return nextItems;
   });
+}
+
+/**
+ * 投递留痕（0043 · #142）：一批条目**真的发出去之后**调用，把裁剪条目写进 `delivered` 段头部。
+ *
+ * ## 调用点与失败语义
+ *
+ * 调用点在 `queue-dispatch.ts` 的两处成功分支（单条 `dispatchWithFallback` / 批
+ * `dispatchBatchWithFallback`），覆盖全部投递链路（回合单条、手动单条 0029、批 0019）。
+ * **永不抛**（内部全 catch）：它若抛，dispatch 成功分支会落进外层 catch 走 restoreBatch——
+ * 已发出的消息被放回队列 → 下轮再投 → **制造真正的重复投递**。留痕失败只写 warn，不影响投递。
+ *
+ * 与 take/restore 的关系：条目被 take 移出 items **之后**才进 delivered；
+ * take/restore 一行没动（architect 拍板），items 与 delivered 不重叠。
+ * 同一 itemId 出现两条 delivered = 投递重复的现场证据（这正是本段的可观测用途）。
+ *
+ * 上限 `DELIVERED_KEEP`（50，architect 拍板）：超出从尾部挤出（最旧的先丢）。
+ */
+export async function markDelivered(
+  agentId: string,
+  sessionId: string,
+  items: ReadonlyArray<Pick<QueueItem, "id" | "text" | "from">>,
+): Promise<void> {
+  if (items.length === 0) return;
+  try {
+    await serial(agentId, sessionId, async () => {
+      const queue = await readQueue(agentId, sessionId);
+      const deliveredAt = new Date().toISOString();
+      // 输入 items 按队列顺序（旧→新）；留痕段最新的排最前 → 输入先反转
+      const rows = [...items].reverse().map((item) => ({
+        itemId: item.id,
+        deliveredAt,
+        from: item.from,
+        text: item.text.slice(0, DELIVERED_TEXT_CHARS),
+      }));
+      const next = { ...queue, delivered: [...rows, ...(queue.delivered ?? [])].slice(0, DELIVERED_KEEP) };
+      await writeQueue(next);
+      emit(next);
+    });
+  } catch (error) {
+    void log.warn("queue", "markDelivered", "投递留痕写入失败（不影响投递本身）", {
+      agentId, sessionId,
+      details: { itemIds: items.map((item) => item.id), message: error instanceof Error ? error.message : String(error) },
+    });
+  }
 }
 
 /** 清空（用户明确要清，或会话被删）。 */

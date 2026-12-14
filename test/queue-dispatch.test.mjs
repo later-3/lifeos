@@ -727,9 +727,11 @@ test("B3-2 回执扇出：批内 2 条来自 send → 两个发起方各收到�
     stubSuspendable(env.state, env.prompts, releasesExecutor, "合并结论 R1-OK");
 
     // 排队 3 条：1 用户 + 2 Agent 来源（带完整回执地址）
-    await enqueue(env.agentId, env.sid, "给执行者的活", { kind: "agent", agentId: agentB.id, name: "Queue Peer B", via: "lifeos_send", initiatorSessionId: sidB, callId: "call-b1" });
+    // 0044 起：扇出只给 expectsReceipt==="required" 的来源（老数据缺字段按 none 不发）——
+    // 本用例测扇出机制本身，两条来源补上 required 对齐新契约（原为 R1-126 之前的老形状）。
+    await enqueue(env.agentId, env.sid, "给执行者的活", { kind: "agent", agentId: agentB.id, name: "Queue Peer B", via: "lifeos_send", initiatorSessionId: sidB, callId: "call-b1", expectsReceipt: "required" });
     await enqueue(env.agentId, env.sid, "用户也插了一条");
-    await enqueue(env.agentId, env.sid, "给执行者的活二", { kind: "agent", agentId: agentC.id, name: "Queue Peer C", via: "lifeos_send", initiatorSessionId: sidC, callId: "call-c1" });
+    await enqueue(env.agentId, env.sid, "给执行者的活二", { kind: "agent", agentId: agentC.id, name: "Queue Peer C", via: "lifeos_send", initiatorSessionId: sidC, callId: "call-c1", expectsReceipt: "required" });
 
     env.release(); // 第一轮结束 → 批下发 → 合并轮起跑（挂起）
     await waitFor(async () => env.prompts.length === 2, "合并轮起跑");
