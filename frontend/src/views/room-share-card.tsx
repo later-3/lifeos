@@ -5,6 +5,9 @@
  *   / `ready`（有链接）三选一分支，不用 `undefined` 兼作"未拿到"；
  * - **失败也到达 loaded**（R2-fix-128 · D3）：GET 失败 → phase 置 loaded + 错误条（`failureTextOf`，
  *   api.md 2.3 的一处实现）+ 重试。不造 `timeout` 态——spinner 永转的根因就是失败不落 loaded；
+ *   **失败且 share=null（链接状态未知）只给重试、不渲染生成表单**：未知状态下 POST 异设置会被后端
+ *   判成轮换（撤旧建新），用户会在不知情下换掉旧链接（reviewer 0003 复检残余，2026-12-14）；
+ *   ready 带错误条时状态已知（share 有值），复制/轮换/撤销照常。
  * - **回显不猜状态**（任务书硬约束）：打开即 GET；生成/撤销/轮换的**每次变更后**再 GET 回读；
  * - **轮换 = DELETE → POST（原设置）→ GET**：后端「同设置 POST=复用」，想换一条必须先撤；
  *   中途失败（旧码已撤、新码没建成）不静默变空态——警示条明说「链接已撤销，请重新生成」
@@ -141,17 +144,17 @@ export function RoomShareCard({ roomId, roomTitle, onClose }: RoomShareCardProps
               <MicroButton tone="accent" onClick={() => { setPhase("loading"); void reload(); }}>重试</MicroButton>
             </div>
           )}
-          {mode === "empty" ? (
+          {/* 失败且无已知链接（share=null）→ 状态未知：只给「重试」，不渲染生成表单——
+              此时 POST 异设置会被后端判成轮换（撤旧建新），用户会在不知情下换掉旧链接
+              （reviewer 0003 复检残余）。ready 带错误条时状态已知，动作保留。 */}
+          {mode === "empty" && loadFailure === undefined ? (
             <div className="flex flex-col gap-3" data-testid="room-share-empty">
               {rotateNotice && (
                 <p className="rounded-inner bg-danger-soft px-2.5 py-2 text-micro text-danger" data-testid="room-share-rotate-notice">
                   链接已撤销，未生成新的——请重新点「生成链接」。
                 </p>
               )}
-              {/* 读不到时不该断言「还没有」：失败期间这句确定性文案隐藏，由错误条说话（D3）。 */}
-              {loadFailure === undefined && (
-                <p className="text-body text-ink-700">还没有分享链接。生成后把链接发给要进房的人。</p>
-              )}
+              <p className="text-body text-ink-700">还没有分享链接。生成后把链接发给要进房的人。</p>
               <div className="flex flex-col gap-3 sm:flex-row">
                 <div className="min-w-0 flex-1">
                   <Field label="有效期" hint="默认 30 天（后端 INVITE_TTL_DAYS）；到期后注册和凭码登录不再被接受。">

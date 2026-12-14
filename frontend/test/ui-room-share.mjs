@@ -9,7 +9,9 @@
  *   3. 403 → 「请求被拒绝」文案（信封原文可见），可行动，不转圈；
  *   4. 网络失败 → 「连不上后端」文案（architect 补充：500/403/网络三处各断一次，不只测 500）；
  *   5. 失败期间「还没有分享链接」这句确定性断言不出现（读不到就不该说没有）；
- *   6. 放行路由后重试 → 回到 ready（成功路径 empty/ready 不变）。
+ *   6. 放行路由后重试 → 回到正常态（生成区恢复）；成功路径 empty/ready 不变；
+ *   7. **失败态只给重试，生成区整块不渲染**（复检残余，2026-12-14）：未知状态下 POST 异设置
+ *      会被后端判成轮换（撤旧建新）——断言整个失败回合后端没收到任何 POST/DELETE。
  *   403 用 route 注入而非第二个用户：隔离实例只有主人身份（ui-room-members 同款理由），
  *   注入的信封形状照真 API 抄（{error:{code,message}}，契约 v1.3），锁的是**失败种类**。
  *
@@ -98,12 +100,30 @@ async function main() {
   await page.keyboard.press("Escape");
   await page.getByTestId("room-share-entry").waitFor({ state: "visible" });
 
-  /* ── D3：失败注入（route 层；真 POST/DELETE 一律放行，只拦 GET）。 */
+  // ── fixture：失败段用一间**无链接**的房——「生成区藏/恢复」要在真实空态房上断（有链接房的
+  //    失败恢复会落到 ready，混入另一种分支）。这间房在失败回合内不建链接，管理页也不会多一行。
+  const failRoom = await page.evaluate(async () => {
+    const response = await fetch("/api/rooms", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "失败态契约房", agentIds: [] }),
+    });
+    if (!response.ok) return { ok: false, status: response.status };
+    const body = await response.json();
+    return { ok: true, id: body.room.id };
+  });
+  check("fixture：失败段建房（无链接）", failRoom.ok, JSON.stringify(failRoom));
+  if (!failRoom.ok) return finish(browser);
+
+  /* ── D3：失败注入（route 层；只拦失败房的 GET）。写操作（POST/DELETE）**计数不拦**：
+      判据 2 要的是「后端一次写都没收到」——UI 若发了写，计数非零即红，且真链路照常可见。 */
   let shareGetCount = 0;
+  let shareWriteCount = 0;
   let failMode = "pass"; // "500" | "403" | "network" | "pass"
   await page.route("**/api/rooms/*/share", async (route) => {
     const request = route.request();
-    if (request.method() !== "GET" || failMode === "pass") return route.fallback();
+    if (!request.url().includes(`/${failRoom.id}/share`)) return route.fallback();
+    if (request.method() !== "GET") { shareWriteCount += 1; return route.fallback(); }
+    if (failMode === "pass") return route.fallback();
     shareGetCount += 1;
     if (failMode === "500") {
       return route.fulfill({ status: 500, contentType: "application/json",
@@ -135,6 +155,10 @@ async function main() {
   };
 
   failMode = "500";
+  // 进失败房再开卡片：无链接房 + 首载即失败 = 「状态未知 + 表单在场」的原始事故形态。
+  await page.getByTestId("rooms-entry").click();
+  await page.getByTestId(`room-row-${failRoom.id}`).click();
+  await page.getByTestId("room-view").waitFor({ state: "visible" });
   await page.getByTestId("room-share-entry").click();
   const dialog = page.getByRole("dialog", { name: /分享链接/ });
   await dialog.waitFor({ state: "visible" });
@@ -147,6 +171,12 @@ async function main() {
       && (await page.getByTestId("room-share-loading").count()) === 0,
     text500.replace(/\n/g, " | ").slice(0, 160));
   check("D3-1b 失败期间不出现「还没有分享链接」确定性断言", !text500.includes("还没有分享链接"), text500.slice(0, 80));
+  check("D3-1c 失败态只给重试（判据 1）：生成按钮/设置区/空态块整块不渲染，重试钮恰一个",
+    (await page.getByTestId("room-share-generate").count()) === 0
+      && (await page.getByTestId("room-share-empty").count()) === 0
+      && (await dialog.locator('select[name="room-share-days"]').count()) === 0
+      && (await dialog.getByRole("button", { name: "重试" }).count()) === 1,
+    `generate=${await page.getByTestId("room-share-generate").count()} retry=${await dialog.getByRole("button", { name: "重试" }).count()}`);
 
   await dialog.getByRole("button", { name: "重试" }).click();
   let expected = baseline + 1;
@@ -154,8 +184,9 @@ async function main() {
     await waitCount(expected) && shareGetCount === expected, `baseline=${baseline} count=${shareGetCount}`);
   await page.getByTestId("room-share-loading").waitFor({ state: "detached" }).catch(() => {});
   const text500b = await dialog.innerText();
-  check("D3-2b 重试仍失败 → 错误条持续可行动（不落空态、不永转）",
-    text500b.includes("后端报错（HTTP 500）") && (await page.getByTestId("room-share-loading").count()) === 0,
+  check("D3-2b 重试仍失败 → 错误条持续可行动（不落空态、不永转），生成区仍不在场",
+    text500b.includes("后端报错（HTTP 500）") && (await page.getByTestId("room-share-loading").count()) === 0
+      && (await page.getByTestId("room-share-generate").count()) === 0,
     text500b.replace(/\n/g, " | ").slice(0, 120));
 
   failMode = "network";
@@ -179,12 +210,14 @@ async function main() {
 
   failMode = "pass";
   await dialog.getByRole("button", { name: "重试" }).click();
-  await page.getByTestId("room-share-url").waitFor({ state: "visible" });
+  await page.getByTestId("room-share-empty").waitFor({ state: "visible" });
   const textOk = await dialog.innerText();
-  check("D3-5 放行后重试 → 回到 ready（成功三态互斥不变），错误条退场",
-    (await page.getByTestId("room-share-loading").count()) === 0
+  check("D3-5 放行后重试 → 恢复正常空态，生成区回来了（判据 2 前半），错误条退场",
+    (await page.getByTestId("room-share-generate").count()) === 1
       && !textOk.includes("后端报错") && !textOk.includes("连不上后端") && !textOk.includes("请求被拒绝"),
     textOk.replace(/\n/g, " | ").slice(0, 120));
+  check("D3-5b 整个失败回合（4 次失败 GET + 1 次恢复）后端没收到任何 POST/DELETE（判据 2 后半：无意轮换不可能发生）",
+    shareWriteCount === 0, `writes=${shareWriteCount}`);
   await page.keyboard.press("Escape");
   await page.getByTestId("room-share-entry").waitFor({ state: "visible" });
   await page.unroute("**/api/rooms/*/share");
