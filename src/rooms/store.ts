@@ -38,6 +38,13 @@ export type RoomRecord = {
   members: RoomMember[];
 };
 
+/**
+ * 消息来源标签（0039）：纯展示用，**永不参与授权**（铁律，01-background）。
+ * `kind:"api"` = 经 Bearer 认证送来；`client` = 客户端自报（X-LifeOS-Client，清洗后）。
+ * NULL（字段省略）= 界面通道（cookie 会话 / 回环主人 / agent 投影）。
+ */
+export type RoomMessageVia = { kind: "api"; client?: string };
+
 export type RoomMessage = {
   id: string;
   roomId: string;
@@ -49,6 +56,8 @@ export type RoomMessage = {
   triggerSeq?: number;
   state: string;
   createdAt: string;
+  /** 经 API 送来时才有；缺省（不落键）= 界面通道。 */
+  via?: RoomMessageVia;
 };
 
 /** 房间状态读：members + cursors + running/pending（B2 起真读 room_turns）。 */
@@ -107,15 +116,30 @@ const memberRowOf = (row: Record<string, unknown>): RoomMember => ({
 
 const messageRowOf = (row: Record<string, unknown>): RoomMessage => {
   let mentions: MentionResult = { agents: [], users: [], all: false, unknown: [] };
-  const raw = text(row, "mention_json");
-  if (raw !== undefined) {
+  const rawMention = text(row, "mention_json");
+  if (rawMention !== undefined) {
     try {
-      const parsed = JSON.parse(raw) as MentionResult;
+      const parsed = JSON.parse(rawMention) as MentionResult;
       if (Array.isArray(parsed.agents) && Array.isArray(parsed.users) && Array.isArray(parsed.unknown)) {
         mentions = parsed;
       }
     } catch {
       // 存量脏数据按"无 mention"处理：读接口不因一行坏 JSON 全体 500（降级 + 不静默由日志层管）。
+    }
+  }
+  // via_json（0039）：坏 JSON / 非 api kind / client 非 string → 整体或部分降级省略（同 mention_json 手法：
+  // 读接口不因一行脏数据全体 500）。铁律：这里是纯数据管道，解析结果不进任何判定。
+  let via: RoomMessageVia | undefined;
+  const rawVia = text(row, "via_json");
+  if (rawVia !== undefined) {
+    try {
+      const parsed = JSON.parse(rawVia) as { kind?: unknown; client?: unknown };
+      if (parsed !== null && typeof parsed === "object" && parsed.kind === "api") {
+        const client = typeof parsed.client === "string" && parsed.client !== "" ? parsed.client : undefined;
+        via = { kind: "api", ...(client !== undefined ? { client } : {}) };
+      }
+    } catch {
+      // 同 mention_json：脏行降级为无 via。
     }
   }
   const triggerSeq = num(row, "trigger_seq");
@@ -130,6 +154,7 @@ const messageRowOf = (row: Record<string, unknown>): RoomMessage => {
     ...(triggerSeq !== undefined ? { triggerSeq } : {}),
     state: text(row, "state") ?? "logged",
     createdAt: String(row.created_at ?? ""),
+    ...(via !== undefined ? { via } : {}),
   };
 };
 
@@ -263,7 +288,8 @@ export type RoomListItem = {
   speakMode: string;
   createdAt: string;
   members: Array<RoomMember & { displayName: string }>;
-  lastMessage?: Pick<RoomMessage, "seq" | "authorType" | "authorId" | "text" | "createdAt">;
+  /** #110a 契约 5 字段 + 0039 起可选 via（加法：旧字段不动，无 via 不落键）。 */
+  lastMessage?: Pick<RoomMessage, "seq" | "authorType" | "authorId" | "text" | "createdAt" | "via">;
   unread: number;
   unreadKnown: true;
 };
@@ -358,6 +384,7 @@ export async function listRoomItems(viewerUserId: string): Promise<RoomListItem[
                 authorId: last.authorId,
                 text: last.text,
                 createdAt: last.createdAt,
+                ...(last.via !== undefined ? { via: last.via } : {}),
               },
             }
           : {}),
@@ -685,6 +712,8 @@ export async function appendRoomMessage(input: {
   authorType: "user" | "agent";
   authorId: string;
   text: string;
+  /** 0039：经 Bearer API 送来的来源标签（路由层组装好传入）；缺省 = 界面通道，落 NULL。只进这一列，不参与任何判定。 */
+  via?: RoomMessageVia;
   /**
    * 投影特例（D4）：agent 这轮没说话 → 落 `state="no_text"` 的空文本行（时间线可见，不冒充回复）。
    * 只有 no_text 允许空文本；其余状态空文本照旧拒绝。
@@ -716,13 +745,16 @@ export async function appendRoomMessage(input: {
       const nextSeq = ((maxRow === undefined ? undefined : num(maxRow, "max_seq")) ?? 0) + 1;
       const id = `rm-${randomUUID()}`;
       const at = nowIso();
+      // via_json：有 via 才序列化；缺省 NULL（界面通道）。列是纯数据，这里零分支、零判定（铁律）。
+      const viaJson = input.via === undefined ? null : JSON.stringify(input.via);
       db.prepare(
-        "INSERT INTO room_messages(id, room_id, seq, author_type, author_id, text, mention_json, trigger_seq, state, created_at)"
-        + " VALUES(?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
-      ).run(id, input.roomId, nextSeq, input.authorType, input.authorId, body, JSON.stringify(mentions), state, at);
+        "INSERT INTO room_messages(id, room_id, seq, author_type, author_id, text, mention_json, trigger_seq, state, via_json, created_at)"
+        + " VALUES(?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+      ).run(id, input.roomId, nextSeq, input.authorType, input.authorId, body, JSON.stringify(mentions), state, viaJson, at);
       return {
         id, roomId: input.roomId, seq: nextSeq, authorType: input.authorType, authorId: input.authorId,
         text: body, mentions, state, createdAt: at,
+        ...(input.via !== undefined ? { via: input.via } : {}),
       };
     });
   let message: RoomMessage;

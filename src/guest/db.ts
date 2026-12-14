@@ -106,6 +106,8 @@ CREATE TABLE IF NOT EXISTS room_messages(
   mention_json TEXT,                          -- parseMentions 的解析结果（B1 写，读侧原样返回）
   trigger_seq INTEGER,                        -- 这轮触发基于哪个 seq（B2 用，B1 恒 NULL）
   state TEXT NOT NULL DEFAULT 'logged',       -- 消费状态语义由 B2 定义；B1 只写默认值
+  via_json TEXT,                              -- 0039：经 Bearer API 送来的标签 {kind:"api",client?}；NULL = 界面通道（cookie/回环）。
+                                              -- 铁律：纯标签，永不参与授权（任何 canSee/成员判定不得读它）。
   created_at TEXT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS room_messages_seq ON room_messages(room_id, seq);
 CREATE TABLE IF NOT EXISTS room_cursors(
@@ -227,6 +229,9 @@ export function applyColumnMigrations(db: DatabaseSync): void {
   // 描述同一件事，两份状态会在 unrevoke 这类旁路漏同步；「当前有效链接」由 latestRoomInvite()
   // 从 guest_invites 派生（单一事实源）。
   ensureColumn(db, "guest_invites", "room_id", "TEXT");
+  // 消息来源标签（0039）：{kind:"api",client?} 或 NULL（界面通道）。铁律：纯标签，永不参与授权 ——
+  // 这里只加列，不含任何判定；写入口唯一在 rooms/store.ts 的 appendRoomMessage。
+  ensureColumn(db, "room_messages", "via_json", "TEXT");
   // 索引在 ensureColumn **之后**建：SCHEMA 的 CREATE INDEX IF NOT EXISTS 对存量库会因列缺失而失败
   // （CREATE TABLE IF NOT EXISTS 对已存在的表什么都不做，列只能靠上面的 ALTER 补）。
   db.exec("CREATE INDEX IF NOT EXISTS idx_guest_invites_room ON guest_invites(room_id)");
