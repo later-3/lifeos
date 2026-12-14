@@ -315,7 +315,7 @@ Agent 工具清单 → `review-mode.md` §7。
   `build-staging` 的 120s 构建门禁会在资源争抢下假红（实测 2026-12-14：并行红、单独重跑 13/13 绿）。
 
 **依据**：2026-12-14 · Task 0020 · 案例 C452（`.lifeos/projects/lifeos/cases/2026-12-14.md`）。
-## 7.11 Task 目录名含特殊字符（`#`）时构建工具会断（必须，2026-12-14）
+### 7.11 Task 目录名含特殊字符（`#`）时构建工具会断（必须，2026-12-14）
 
 **现象**：Task 目录名含 `#`（如 `0040-#138：…`）时，worktree 内 `pnpm build` 报
 `Failed to resolve /src/main.tsx from …/frontend/index.html`——vite/rollup 把路径里的 `#` 当 URL fragment，
