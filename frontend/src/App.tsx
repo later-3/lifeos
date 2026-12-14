@@ -100,6 +100,7 @@ import { applyUserMessageEvent, authorOfMessage, type MessageAuthor, type Messag
 import { turnNumbersOf } from "./api/turn-numbering";
 import { originsOf, type ThinkingOrigin } from "./api/thinking-origin";
 import { fetchJsonWithTimeout, failureLogOf, failureTextOf, withTimeout, type LoadFailure, type LoadResult } from "./api/fetch-timeout";
+import { onOwnerForbidden } from "./api/owner-forbidden";
 import { timeAgo } from "./api/relative-time";
 import { createEventChannel } from "./api/event-channel";
 import { withThinkingSlot } from "./api/thinking-queue";
@@ -542,15 +543,30 @@ function OwnerApp({ principal }: { principal: Principal }) {
    */
   const [caps, setCaps] = useState<Capabilities>(() => (isOwner ? { canWrite: true, canAdmin: true } : { canWrite: false, canAdmin: false }));
   const [capsNotice, setCapsNotice] = useState<string>();
+  /**
+   * 访客身份抢占（R2.1-133）：主人浏览器登过分享链接 → guest cookie 顶掉本机身份
+   * （`src/identity.ts:52-77` guest 判在 loopback 之前；而前端 principal 按路径判 owner，`principal.ts:31`）
+   * → 壳照主人渲染、owner 请求全 403。主判定：/api/me 的 kind==="guest"（启动必到，零新增请求）；
+   * 兜底：壳开着时被抢 → owner-only 403 事件（fetch-timeout 发，取先到）。横幅是逃生口，不改身份模型。
+   */
+  const [ownerHijack, setOwnerHijack] = useState(false);
   useEffect(() => {
     let alive = true;
     void fetchMe().then((result) => {
       if (!alive) return;
-      if (result.kind === "ok") { setCaps(result.capabilities); setCapsNotice(undefined); return; }
+      if (result.kind === "ok") {
+        setCaps(result.capabilities); setCapsNotice(undefined);
+        // 主判定（R2.1-133）：服务端身份确实是访客。严格按 kind，不按能力位推断（注册用户能力位也可能是 false，会误报）。
+        if (result.body.kind === "guest") setOwnerHijack(true);
+        return;
+      }
       if (result.kind === "error") setCapsNotice(result.message);
     });
     return () => { alive = false; };
   }, []);
+  // 兜底接收（R2.1-133）：壳开着时被抢（访客在别的标签页登录、cookie 同 origin 共享）→ 任一 owner-only
+  // 请求 403 且文案命中（fetch-timeout 判）→ 这里亮横幅；与上面的 /api/me 主判定取先到。
+  useEffect(() => onOwnerForbidden(() => setOwnerHijack(true)), []);
   useEffect(() => {
     if (channelReady) { setBootTimedOut(false); return; }
     const override = (window as { __lifeosBootTimeoutMs?: unknown }).__lifeosBootTimeoutMs;
@@ -6486,6 +6502,25 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           </>
         )}
         {principal.kind === "owner" && (<>
+        {/*
+         * 访客身份抢占的逃生口（R2.1-133）：流内横幅——不是 toast、不自动消失；它在 data-chat-column
+         * （flex-col）里把顶栏往下推，物理上不可能遮住顶栏按钮（0010 红的是 backdrop 盖顶栏，这次不用任何浮层）。
+         * 访客门户 /g/*（guest-entry）与访客传输分支不渲染 owner 分支，天然不显示这条。
+         */}
+        {ownerHijack && (
+          <div role="alert" data-testid="guest-hijack-banner"
+            className="flex shrink-0 items-center gap-2 border-b border-line bg-danger-soft px-4 py-2 text-meta text-danger">
+            <AppIcon name="info" size={14} className="shrink-0" aria-hidden="true" />
+            <span className="min-w-0 flex-1">
+              你现在是访客身份：这个浏览器登录过分享链接，主人接口都被拒绝。点「回到主人」清除访客登录；
+              再要看访客视角，请用无痕窗口或另一个浏览器档案。
+            </span>
+            <Button size="sm" className="shrink-0" data-testid="guest-hijack-back"
+              onClick={() => { void guestAuth.logout().finally(() => { window.location.reload(); }); }}>
+              回到主人
+            </Button>
+          </div>
+        )}
         {/*
           `relative` 是手机动作层的**定位父级**（P7-S5 修正）：动作层展开时以头部为基准
           `left-11 right-11`，避开左侧返回/菜单按钮与右侧 ⋯ 本身。

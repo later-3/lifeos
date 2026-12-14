@@ -20,7 +20,7 @@ import {
   loadGuestRoomDetail, loadGuestRoomMessages, markGuestRoomRead, memberNameMapOf, sendGuestRoomMessage,
 } from "../api/guest-rooms";
 import { isRoomFrame, type GuestFrame, type GuestLiveStore } from "../api/guest-live";
-import { mergeRoomMessages, mentionChipsOf } from "../api/room-view-lib";
+import { mergeRoomMessages, mentionChipsOf, mentionDisplayOf } from "../api/room-view-lib";
 import { relativeTime } from "../api/relative-time";
 import type { RoomMessage } from "../api/rooms";
 import type { Principal } from "../principal";
@@ -282,8 +282,12 @@ function RoomMessageRow({ message, avatarOf, name, nameOfMention }: {
   name: string;
   nameOfMention: (kind: "agent" | "user", id: string) => string;
 }) {
-  const chips = mentionChipsOf(message.mentions, nameOfMention);
-  const unknown = message.mentions?.unknown ?? [];
+  // unknown 提示只对用户消息展示（与主人 room-view 同调 mentionDisplayOf，判据一处实现）。
+  const { chips, unknown } = mentionDisplayOf(
+    message,
+    mentionChipsOf(message.mentions, nameOfMention),
+    message.mentions?.unknown ?? [],
+  );
   const at = Date.parse(message.createdAt);
   const blocks = message.text === "" ? [] : [{ type: "text" as const, text: message.text }];
   return (
