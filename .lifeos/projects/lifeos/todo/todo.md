@@ -161,3 +161,13 @@
   ③ R3 之后访客长期在多个房间出现。
   **B 的做法**：访客客户端请求显式带标记（`x-lifeos-identity: guest`），服务端**只有看到标记才认 guest cookie**；
   WebSocket 用 URL 参数带同一标记（浏览器 WS 不能加 header）。
+
+- [ ] #139（2026-12-15 · **第四次**同族复犯后立）**项目层规范写进 home = 会被 home:sync 静默回滚**
+  实测：`src/home-sync.ts:118` 判定 `overwrite` → `src/home-sync.ts:133` 用 `cp(source, target, { force: true })` 覆盖。
+  即：写进安装副本（`~/.lifeos/projects/<pid>/specs/`）而模板没有 → **下一次 `pnpm home:sync --apply` 覆盖回模板版本**。
+  复犯四次：0036（api.md / agent.md）、0027（testing §2.15）、0028（backend 2.28）、0040（§2.32 / §7.11）。
+  **要做什么（结构性，不靠提醒）**：在 `pnpm test` 里加一条门禁——
+  「**home 的 specs 必须在模板里存在且同内容**」：扫 `~/.lifeos/projects/*/specs/**`，
+  模板缺或内容不同 → 红，错误信息写「要么搬进 `Code/lifeos/.lifeos/`，要么别写在那里」。
+  **判据**：故意往安装副本塞一份假 spec → `pnpm test` 必须红并指名该文件。
+  **为什么这条比"再提醒一次"强**：提醒已失效四次；**能被机器检查的规则才会被遵守**。
