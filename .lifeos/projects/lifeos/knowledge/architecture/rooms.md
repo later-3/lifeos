@@ -291,3 +291,29 @@ Hono 同名参数取值不按段，实测四个用例同红一个根因）。用
   文件面隔离下的已知债，0018 合并后统一提炼（todo 登记）。
 - **用例**：`test/guest-room-frame.test.mjs`（帧放行三用例）、`frontend/test/guest-shell.mjs` R1-R9
   （mock 双浏览器契约）、e2e 真链路 11 用例（Task 0020 evidence）。
+
+## 14 已知竞态窗：同房"同名成员"在并发注册下可同时成立（2026-12-14 · reviewer 0003 复检实测）
+
+**现象（4/4 复现，含纯 HTTP）**：
+1. `POST /api/rooms/:id/share` 建码 → `POST /share {maxUses:5}`（设置不同 → 轮换）→
+   `PATCH /api/guest/invites/:id {revoked:false}` 把旧码**恢复**（`src/guest/routes.ts:529`，管理界面无此按钮但有 API）
+   → **两条码同时有效**；
+2. 用两条码**并发**注册**同名**用户 → `200/200` → 同一房间出现**两个同名成员**；
+3. 而 `GET /share` 只回**一条**（`latestRoomInvite`），**房主在分享卡片上看不出有两条活码**。
+
+**根因**：可入房闸 `assertRoomNameAvailable` 是**事务外预检**（`src/rooms/store.ts`，0037 加的），
+注册路径 `registerGuestUser` 在 `tx()` **之前**过闸 → 预检通过到 INSERT 之间没有互斥。
+（为什么不塞进事务：`tx()` 只收同步回调、且对错误返回 COMMIT 不是 ROLLBACK，见 0037 `02-design`。）
+
+**这一版的决定**：**不加锁**。理由：可达路径需要"房主手工 unrevoke 旧码"这个旁路，
+正常流程（`revokeAllRoomInvites` 保证一房一条活码）下不可达；而加锁要把闸挪进事务体，代价大于收益。
+
+**反转条件（出现任一条就回来做）**：
+- 管理界面给"恢复已撤销码"入口；
+- 或出现多码并存的正规场景（如按成员分组的多条邀请链接）；
+- 或有人报告"房间里出现两个同名成员"。
+修法方向：同事务 INSERT 后复查再 `throw` 回滚，或闸下沉到 `upsertMember`（同步化判据）。
+
+**结构边界（别把它当"结构保证"）**：`room_members` 全仓 **1 处 INSERT**（`store.ts:387`）、
+`upsertMember` **3 个调用点**（createRoom / addRoomMember / 注册）——这是**约定 + 可 grep 的约束**，
+不是类型或事务层的结构保证。改这三个调用点里的任何一个时，**必须回来读这一节**。
