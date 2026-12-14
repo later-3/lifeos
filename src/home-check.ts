@@ -10,6 +10,7 @@
 //    今天恰好凑齐的名字清单——2026-11-19 实测：只按名字跳过时，一个历史 `worktree/`
 //    让 check 报了 195 条假错误，而挂载点自身仍被要求说明文件（再 24 条）。
 import { readdir, readFile, stat } from "node:fs/promises";
+import { execFile } from "node:child_process";
 import { join, relative } from "node:path";
 import { MARKER_FILE } from "./task-worktree.ts";
 import { scanConflictMarkers } from "./conflict-markers.ts";
@@ -17,6 +18,10 @@ import { isWorktreeMount } from "./worktree-mount.ts";
 import { taskDocRootOf, type TaskScope } from "./task-doc-path.ts";
 import { planHomeSync } from "./home-sync.ts";
 import { TEMPLATE_DIR } from "./home.ts";
+
+/** git 子进程封装：失败（非仓/无 git）返回空串，由调用方降级处理。 */
+const gitOut = (args: string[], cwd: string): Promise<string> =>
+  new Promise((resolve) => { execFile("git", args, { cwd }, (error, stdout) => resolve(error ? "" : String(stdout))); });
 
 export type HomeCheckReport = { errors: string[]; warnings: string[]; checked: number };
 
@@ -391,28 +396,66 @@ export async function checkHome(home: string, options: { templateRoot?: string }
   // 活性下限：一个文件都没读到，说明清单/遍历坏了——那时报「绿」等于没查。
   if (markers.scanned === 0) warnings.push(`冲突标记扫描没有读到任何文件（${markers.source}），门禁可能已失效`);
 
-  // 只在安装副本存在的 specs 文件（#139 · 0041）：模板里存在同路径时，home:sync --apply 会用
-  // 模板覆盖回去（src/home-sync.ts:118/133 cp force）——写错层的条文会被静默回滚（0040 C3 第四次复犯）。
-  // 判定复用 planHomeSync 的同一份范围与 extraInHome（不写第二份扫描器）；按路径不比内容。
-  // **只报模板里存在该 pid 的项目**：用户自己的项目（模板里没有 projects/<pid>/）的 specs 是运行数据，
-  // sync 无源可拷不会碰它们——报了就是误伤（首跑实测 267 处全是这类，已修正）。
-  // **本期不查 interaction-harness/**：模板文件与活数据（飞轮、概念空间、.shipped.json）混居同一棵树，
-  // 全报会把协议运行产物当违规（真机首跑 257 处里它占绝对多数）——要查它得先设计活数据/模板文件的
-  // 区分口径，归下一个 Task；spec/ 是任务书硬要求，先落它。
+  // #139 · 0041 v2（architect 2026-12-15 修正判据后的实现）：
+  // - **extra（只在安装副本存在）**：sync 对它们永不删除——真实风险是**静默不分发**
+  //   （别的机器/Agent 读不到，且不被版本控制）→ 红，搬模板或删。
+  // - **overwrite（同路径内容不同）**：分方向——模板更新（还没 sync）是正常态 → 提示先 sync；
+  //   home 副本更新（有人往安装副本写）→ 红。本轮四次复犯（0036/0027/0028/0040）全是后者。
+  //   「谁更新」不用 mtime（检出/存档会重置），用两条证据：① home 仓该路径有**未提交改动**（现场写入）；
+  //   ② home 仓干净但 home 侧最后 commit 晚于模板侧（已提交的写入）——原案只抓①漏②（0038 式合并写入）。
+  //   git 不可用/非仓 → 降级为提示（保守，不指控）。
+  // - **只报模板里存在该 pid 的项目**：用户运行项目（模板无该 pid）的 specs 是活数据，报了就是误伤
+  //   （首跑实测）；**本期不查 interaction-harness/**（活数据与模板文件混居，口径归下一个 Task）。
   const templateRoot = options.templateRoot ?? join(process.cwd(), TEMPLATE_DIR);
   if (await isDir(templateRoot)) {
     const plan = await planHomeSync(templateRoot, home);
     const templateProjectIds = new Set(await subdirs(join(templateRoot, "projects")));
-    const extra = plan.extraInHome.filter((rel) => {
+    const inScope = (rel: string): boolean => {
       const parts = rel.split("/");
       return parts[0] === "projects" && templateProjectIds.has(parts[1] ?? "");
-    });
+    };
     counter.n += 1;
+    warnings.push(`模板根：${templateRoot}（以下「只在安装副本存在/内容不同」检查的比对基准）`);
+    const extra = plan.extraInHome.filter(inScope);
     for (const rel of extra) {
-      errors.push(`安装副本里多出同步范围内的文件（home:sync --apply 会用模板覆盖掉它）：${rel} —— 搬进仓库模板 .lifeos/${rel}（模板才是事实源），或删除`);
+      errors.push(`只在安装副本存在（别的机器/Agent 读不到它，模板才是分发源）：${rel} —— 搬进仓库模板 .lifeos/${rel}，或删除`);
+    }
+    // overwrite 分诊的证据收集（一次性）：home 仓的脏文件集 + 两侧最后 commit 时间。
+    const homeIsRepo = await isDir(join(home, ".git"));
+    const dirty = homeIsRepo
+      ? new Set((await gitOut(["status", "--porcelain"], home)).split("\n").map((line) => line.slice(3).trim()).filter(Boolean))
+      : null;
+    // 两仓「每个路径最后 commit 时间」一次拿全（家目录仓很大，逐文件 git log -1 是 O(n) 子进程，
+    // 真机首跑 2m37s 的教训）——输出按时间倒序，每个路径第一次出现即最新。
+    const commitMap = async (repo: string): Promise<Map<string, string>> => {
+      const out = await gitOut(["log", "--format=%cI", "--name-only", "--", "projects"], repo);
+      const map = new Map<string, string>();
+      let at: string | undefined;
+      for (const line of out.split("\n")) {
+        if (/^\d{4}-\d{2}-\d{2}T/.test(line)) { at = line; continue; }
+        const rel = line.trim();
+        if (at !== undefined && rel !== "" && !map.has(rel)) map.set(rel, at);
+      }
+      return map;
+    };
+    const [homeCommits, templateCommits] = await Promise.all([commitMap(home), commitMap(templateRoot)]);
+    for (const entry of plan.entries) {
+      if (entry.action !== "overwrite" || !inScope(entry.path)) continue;
+      const rel = entry.path;
+      if (dirty !== null && dirty.has(rel)) {
+        errors.push(`这份内容比模板新（home 仓有未提交改动）——看起来是写进了安装副本：${rel} —— 搬进仓库模板 .lifeos/${rel}，否则下次 home:sync --apply 会覆盖掉它`);
+        continue;
+      }
+      const homeAt = homeCommits.get(rel);
+      const templateAt = templateCommits.get(rel);
+      if (homeAt !== undefined && templateAt !== undefined && homeAt > templateAt) {
+        errors.push(`这份内容比模板新（home 仓最后提交晚于模板）——疑似写进了安装副本：${rel} —— 搬进仓库模板 .lifeos/${rel}，否则下次 home:sync --apply 会覆盖掉它`);
+      } else {
+        warnings.push(`${rel} 与模板内容不同（多为模板已更新还没同步）——先跑 pnpm home:sync --apply 对齐`);
+      }
     }
   } else {
-    warnings.push(`模板根不存在（${templateRoot}），跳过「只在安装副本存在」检查`);
+    warnings.push(`模板根不存在（${templateRoot}）——「只在安装副本存在/内容不同」门禁未生效`);
   }
 
   return { errors, warnings, checked: counter.n };
