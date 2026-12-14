@@ -413,7 +413,7 @@ Task 0028 的 `knowledge/ws-transport.md`（`agents/coder/projects/lifeos/tasks/
   不能跨进程（重启丢）、不能调序。而产品要的是「多条排队 + 单条改/删/调序 + 刷新可见 + 来源标注」。
 - **`from` 存完整 `TurnOrigin`**（不只是 `{kind, agentId}`）：`send` 与 back 回执撞上目标在跑时会进队，
   它的 `initiatorSessionId` + `callId` 是回执地址链的载体（执行者 back 时从自己会话的 origin 解析出派活方；
-  队列项下发时 origin 原样交给 `runTurn` 落盘）；丢了这个字段，排队那条路径的地址链就断了。（Task 0051：自动唤醒已删，地址只被工具回执消费。）
+  队列项下发时 origin 原样交给 `runTurn` 落盘）；丢了这个字段，排队那条路径的地址链就断了。（Task 0051：自动唤醒已删；地址被工具回执与 R1-126 兜底消费。）
 - **投递三结局**（`src/queue-dispatch.ts` 一处判定，用户 2026-11-30 拍板）：
 
   | 上一轮怎么结束 | 判据 | 队列 |
@@ -474,12 +474,12 @@ toast 是纯瞬时的（`design/toast.tsx` 2.6s / 8s 后从数组删），此前
   与"发不发未读"共用同一个值 —— 判据分两处会出现"有未读没通知"或反过来。
   （R1-126 补：兜底通知用**同一判据的另一头**——`!isOnSession(派活方会话)` 时才写，
   查的就是 events.ts 同一个 `isOnSession`，不另写判定。）
-- **Task 0051 后是用户侧兜底**（2026-12-04）：自动唤醒已删（`peer_done`/`peer_error` 不再触发发起方回合），
-  用户从通知中心仍能看到「它完成了/失败了」。
-  **R1-126（2026-12-14）修正上面这句的适用范围**：「完成不叫醒」现在**只对两种情况成立**——
-  ① 执行者**主动发了回执**；② 派活方写的是 `receipt:"none"`。
-  **`receipt:"required"` 且执行者忘了回 → 系统代回执会在回合收尾叫醒派活方一次**（`【系统代回执】…`）。
-  口径正文在共享规范 `agent-collaboration §9.3`（本处只留指针，不复制条文）。
+- **Task 0051 后是用户侧兜底，R1-126 后加派活方兜底**（2026-12-04 拍，2026-12-14 更新）：自动唤醒已删；
+  执行者忘了用 `lifeos_send({kind:"back"})` 发回执时，**required 的派活由系统代发一条兜底回执给派活方会话**
+  （起一轮，见 `agent.md` 兜底条目与共享规范 §9.3）——「完成/失败不触发发起方回合」不再成立；
+  通知中心仍是用户侧可查历史（coder 名下的 peer_done/peer_error 照写，兜底送达的 peer_done 带 callId）。
+  **适用范围**：「完成不叫醒」只对 ① 执行者主动发了回执 ② 派活方写 `receipt:"none"` 成立；
+  `required` 且未回 → 系统代回执叫醒一次。口径正文在 `agent-collaboration §9.3`（本处只留指针）。
 - **正文不写回复内容**：通知只说"哪条会话、什么结局"。回复让 Agent 用 `lifeos_session_read` 读。
 - HTTP：`GET /api/agents/:aid/notices`、`POST …/notices/read`（`ids` 可选，不传=全部）。
   事件：`notices_changed`（整体快照 + `unread`）。**标已读不删历史** —— 那正是它存在的意义。
