@@ -517,7 +517,10 @@ export async function deliverBatchReceipts(input: {
   const executorState = await getSession(agentId, sessionId).catch(() => undefined);
   const scopeTaskId = executorState !== undefined ? activeScopeOf(executorState.session.sessionManager, projectId).taskId : "";
   const note = batchSize > 1 ? `（与另外 ${batchSize - 1} 条排队消息一并处理）` : "";
-  const body = conclusion.trim() !== "" ? conclusion : "（本轮没有文本结论）";
+  // 前置条件：conclusion 永非空——唯一生产调用方（agent-host runTurn 批轮收尾）用 boundedReceiptText
+  // 兜底（空则「本轮已结束」）。原「（本轮没有文本结论）」空句分支生产/测试均不可达，0045 删
+  //（architect 2026-12-15 拍板：不留没人走的分支；新调用方若要传空，先自己兜底）。
+  const body = conclusion;
   const results: BatchFanoutResult[] = [];
   for (let index = 0; index < targets.length; index += 1) {
     const target = targets[index];
@@ -606,7 +609,8 @@ export async function settleBatchDelegateChildren(input: {
   const { agentId, sessionId, conclusion, targets, batchSize } = input;
   const projectId = (await projectIdOfSession(agentId, sessionId).catch(() => undefined)) ?? "";
   const note = batchSize > 1 ? `（与另外 ${batchSize - 1} 条一并处理）` : "";
-  const body = conclusion.trim() !== "" ? conclusion : "（本轮没有文本结论）";
+  // 同 deliverBatchReceipts：调用方保证永非空（见那里的前置条件注释），空句分支已删（0045）。
+  const body = conclusion;
   const results: BatchDelegateSettleResult[] = [];
   for (const target of targets) {
     if (target.kind !== "agent") continue;
