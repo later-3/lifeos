@@ -95,27 +95,19 @@ test("T-B 外部检出不是协作层：无论叫什么名字（旧式 worktree/
   assert.deepEqual(errorsOf(report, `${task.dirName}/worktree/`), [], "worktree/ 自身也不该要求说明文件");
 });
 
-test("T-C 过程资料：evidence/ 自己要有说明文件（真阳性），内部不递归；必需文档在 evidence/ 时看两处", async () => {
+test("T-C A 类收窄：evidence/（Task 深层过程目录）不再要求说明文件（0042 拍板）", async () => {
   const home = await freshHome();
-  const created = await createTask(ctx, { title: "过程证据", category: "G", type: "general" });
+  const created = await createTask(ctx, { title: "过程证据", category: "G", type: "general", date: "2026-12-15" });
   const task = created.task;
   const evidence = join(task.path, "evidence");
   await mkdir(join(evidence, "screens"), { recursive: true });
   await writeFile(join(evidence, "screens", "a.png"), "x", "utf8");
-  // 必需文档里点名 evidence/（合法写法：它的文件不进工作区，·只存在于主区）
-  const taskMdPath = join(task.path, "task.md");
-  const text = await readFile(taskMdPath, "utf8");
-  await writeFile(taskMdPath, text.replace(/^必需文档：.*$/m, "必需文档：01-background.md · evidence/"), "utf8");
 
   const report = await checkHome(home);
-  assert.ok(errorsOf(report, `${task.dirName}/evidence/`).some((line) => line.includes("缺少说明文件")), "evidence/ 缺说明文件必须报：\n" + report.errors.join("\n"));
-  assert.deepEqual(errorsOf(report, `${task.dirName}/evidence/screens/`), [], "evidence/ 内部（screens/）不该被检查：\n" + report.errors.join("\n"));
-  assert.deepEqual(errorsOf(report, "必需文档缺失"), [], "evidence/ 存在于主区，不该判必需文档缺失");
-
-  // 补上说明文件后通过
-  await writeFile(join(evidence, "AGENTS.md"), "# evidence\n\n过程证据。\n", "utf8");
-  const after = await checkHome(home);
-  assert.deepEqual(errorsOf(after, `${task.dirName}/evidence/`), [], "补上说明文件后不该再报");
+  assert.deepEqual(
+    errorsOf(report, `${task.dirName}/evidence/`), [],
+    "Task 深层过程目录不是「层」，不再要求说明文件（0042 拍板 A 类；evidence/ 内部同样不查）：\n" + report.errors.join("\n"),
+  );
 });
 
 test("T-C2 工作区形态下必需文档点名 evidence/：写在主区也算存在（不逼人把证据挪进工作区）", async () => {
@@ -142,20 +134,27 @@ test("T-C2 工作区形态下必需文档点名 evidence/：写在主区也算�
   assert.ok(errorsOf(after, "必需文档缺失").some((line) => line.includes("evidence")), "两边都没了必须报：\n" + after.errors.join("\n"));
 });
 
-test("T-D 真阳性不许被顺手关掉：缺骨架、共享层缺 project.json 仍然报", async () => {
+test("T-D 新规则下的真阳性仍报：日期≥截止的 Task 缺骨架红；模板外 pid 只 warning（0042 拍板）", async () => {
   const home = await freshHome();
-  const created = await createTask(ctx, { title: "骨架缺失", category: "G", type: "general" });
+  const created = await createTask(ctx, { title: "骨架缺失", category: "G", type: "general", date: "2026-12-15" });
   const task = created.task;
   const { rm } = await import("node:fs/promises");
   await rm(join(task.path, "flywheel.md"), { force: true });
   await rm(join(task.path, "specs"), { recursive: true, force: true });
-  // 共享层缺 project.json（真实家目录里 projects/longagentshare/ 的形态）
+  // 共享层缺 project.json（模板外 pid：用户自建项目形态）
   await mkdir(join(home, "projects", "nosuchshare", "specs"), { recursive: true });
 
   const report = await checkHome(home);
-  assert.ok(errorsOf(report, task.dirName).some((line) => line.includes("flywheel.md")), "缺 flywheel.md 必须报");
+  assert.ok(errorsOf(report, task.dirName).some((line) => line.includes("flywheel.md")), "日期≥截止的 Task 缺 flywheel.md 必须报（新规则真阳性）");
   assert.ok(errorsOf(report, task.dirName).some((line) => line.includes("specs/")), "缺 specs/ 必须报");
-  assert.ok(errorsOf(report, "nosuchshare").some((line) => line.includes("project.json")), "共享层缺 project.json 必须报");
+  assert.ok(
+    report.warnings.some((line) => line.includes("nosuchshare") && line.includes("模板外项目")),
+    "模板外 pid 列 warning（可见不拦）：" + report.warnings.join("；"),
+  );
+  assert.equal(
+    errorsOf(report, "nosuchshare").filter((line) => line.includes("project.json")).length, 0,
+    "模板外 pid 不再按模板结构报错（D 收窄）",
+  );
 });
 
 test("T-E 协议层目录的任意深子目录仍被要求说明文件（不许因为跳过名单而少查）", async () => {
