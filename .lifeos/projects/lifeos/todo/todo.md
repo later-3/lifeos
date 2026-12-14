@@ -101,3 +101,10 @@
   ③ "单独成一轮"在现有派发里**做不到**：取批按预算拿队首 k 条（`:371-408` `takeQueuedBatch` 无 per-item 排除），要排除就得改这个**唯一派发函数**；
   ④ 收尾时 slot 已释放（`src/agent-host.ts:1488-1496`），空闲入队缺省回 `session_idle`（`:1942`）——"塞一条"还差一个 `whenIdle:"enqueue"` + "谁来触发下发"。
   → **所以 #124 的实际工作量是三件**：新增 origin 种类 + 改取批决策 + 定义下发触发点。不是"调一个 enqueue"。
+
+- [ ] #125（2026-12-14 · 0023 反串讲发现）**后端 `POST /api/guest/invites/:id/rotate` 对房间码不设拦**
+  `rotateInvite` 不判 `roomId` → 房间码也能被"原地换 code"。
+  前端已把房间码的轮换入口收口到分享卡片（0023 D4），所以今天**只有直接调 API 才碰得到**，且 owner-only，风险低。
+  **但它违反「一房一条未撤销房码」不变量**（原地换码保住 `invite_id`，与卡片的"撤旧建新"语义相反）。
+  **要做什么**：`rotateInvite` 遇 `room_id` 非空 → 400 `invalid_request`（房间轮换归 `src/rooms/share.ts`）。
+  **触发条件**：D4 合并后看实际暴露面；或有人报"房间码莫名换了"时立刻做。
