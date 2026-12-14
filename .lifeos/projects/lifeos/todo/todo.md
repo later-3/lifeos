@@ -95,3 +95,9 @@
   **当前不做**：先只做 A（系统兜底，保证"至少一次"）。
   **三个坑（做时必须一起解）**：① 催账消息不得与真实消息批合并（会混成一轮）② 上限一次 ③ 零副作用（不通知/不进房）。
   **触发条件**：实测"主动回执率" < 60%，或出现"回执内容即交付物"（签收/计费）的场景。
+  **开工前必须解决的四处（reviewer 0004 第二轮实测，`02-检视意见.md` §8）** —— 我原以为"塞一条即可"，**不成立**：
+  ① `TurnOrigin` 只有 user/guest/agent/batch（`src/turn-origin.ts:31-106`），**没有 system 种类**；冒充 user/agent 会让 `speakerSection`（`:398`）说错话；新开一种要同时接 `parseOrigin`（`:132-190`）、`speakerSection`、`originLabel`（`:226-235`）、前端消息映射；
+  ② `dispatchPendingAfterTurn` **只在 `ending === "done"` 下发**（`src/queue-dispatch.ts:354`）——异常/打断的回合里，塞进去的催账消息根本不会跑；
+  ③ "单独成一轮"在现有派发里**做不到**：取批按预算拿队首 k 条（`:371-408` `takeQueuedBatch` 无 per-item 排除），要排除就得改这个**唯一派发函数**；
+  ④ 收尾时 slot 已释放（`src/agent-host.ts:1488-1496`），空闲入队缺省回 `session_idle`（`:1942`）——"塞一条"还差一个 `whenIdle:"enqueue"` + "谁来触发下发"。
+  → **所以 #124 的实际工作量是三件**：新增 origin 种类 + 改取批决策 + 定义下发触发点。不是"调一个 enqueue"。
