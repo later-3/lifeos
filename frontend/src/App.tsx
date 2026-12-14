@@ -3500,9 +3500,9 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   /** 访客对话区的重拉键（W9：回前台/上网对账时 +1，GuestConversation 据此重拉自己的消息）。 */
   const [guestRefreshKey, setGuestRefreshKey] = useState(0);
   /*
-   * 0020 客侧房间视图：坐标（探测 invite 得来）与当前视图开关分开存 ——
-   * 探测结果对账可反复同步；视图开关尊重用户的离开（dismissed 只活在本页生命周期，刷新即重置，
-   * 所以刷新后仍默认回房间——恢复靠 cookie + invite 探测，不靠 localStorage 存 roomId）。
+   * 0020 客侧房间视图：坐标（成员列表取最新一间，R2-125 改按成员判）与当前视图开关分开存 ——
+   * 装配可反复同步；视图开关尊重用户的离开（dismissed 只活在本页生命周期，刷新即重置，
+   * 所以刷新后仍默认回房间——恢复靠 cookie + 成员判（GET /api/rooms），不靠 localStorage 存 roomId）。
    */
   const [guestRoomDetected, setGuestRoomDetected] = useState<{ id: string; title: string }>();
   const [guestRoomActive, setGuestRoomActive] = useState(false);
@@ -3620,7 +3620,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       if (!alive) return;
       guestGroupsRef.current = workspace.groupsByAgent;
       setAgents(workspace.agents);
-      // 0020：房间坐标跟着 workspace 走（探测在 loadGuestWorkspace 内，有缓存）；
+      // 0020：房间坐标跟着 workspace 走（成员列表在 loadGuestWorkspace 内取，取数失败降级不带房）；
       // 默认进房，用户主动离开后（dismissed）不再自动拉回 —— 刷新后 ref 重置，又回到默认进房。
       setGuestRoomDetected(workspace.room ?? undefined);
       if (workspace.room !== null && !guestRoomDismissed.current) setGuestRoomActive(true);

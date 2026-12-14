@@ -766,7 +766,7 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
                       {invite?.note ?? invite?.code ?? "—"} · {user.lastSeenAt === undefined ? "还没进来过" : `最近 ${relativeTime(user.lastSeenAt)}`}
                     </span>
                     <span className="flex shrink-0 items-center gap-1.5">
-                      <Button size="sm" onClick={() => { void onLoginCode(user); }} disabled={busy || user.status === "disabled"}>
+                      <Button size="sm" data-testid="guest-login-code-generate" onClick={() => { void onLoginCode(user); }} disabled={busy || user.status === "disabled"}>
                         <AppIcon name="history" size={14} />生成登录码
                       </Button>
                       <Button size="sm" variant={user.status === "disabled" ? "secondary" : "ghost-danger"}

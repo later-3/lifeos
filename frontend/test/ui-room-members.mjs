@@ -113,6 +113,53 @@ async function main() {
   await page.getByTestId("room-members-solo").waitFor({ state: "visible" });
   check("刷新后仍不在（已持久化删除，回到 solo 态）", (await page.getByTestId("room-member-row-lifeosagent").count()) === 0);
 
+  /* —— R2-125 · C-0010-1：抽屉开即刷新（视图开着时成员表变了，开抽屉就要看到）——
+   * 假绿防法（architect 拍板）：序列固定 A 开视图（成员快照已定格）→ B 后入房 → A 不重开视图
+   * 直接开抽屉 → 断言看到 B。若先 B 入房再开视图，初始装载就含 B，修不修都绿。 */
+  {
+    // 上一段抽屉还开着（Modal 遮罩会拦截后续点击）：先 Esc 关掉。
+    await page.keyboard.press("Escape");
+    await page.getByTestId("room-members-solo").waitFor({ state: "detached" });
+    const stale = await page.evaluate(async () => {
+      const response = await fetch("/api/rooms", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ title: "抽屉刷新契约房", agentIds: [] }),
+      });
+      if (!response.ok) return { ok: false, status: response.status };
+      const body = await response.json();
+      return { ok: true, id: body.room.id };
+    });
+    check("fixture：第二间房创建（owner 身份）", stale.ok, JSON.stringify(stale));
+    if (stale.ok) {
+      // 进房视图：此刻成员快照定格为只有房主；之后保持视图开着，模拟 A 开着 room-view。
+      await page.getByTestId("rooms-entry").click();
+      await page.getByTestId(`room-row-${stale.id}`).click();
+      await page.getByTestId("room-view").waitFor({ state: "visible" });
+      // 快照定格判据：顶栏已渲染「1 位成员」（room.members 已装载）。
+      // 没有这道等，注册可能跑在装载完成之前 → 初始快照已含 B → 修不修都绿（实测踩过）。
+      await page.getByText("房间 · 1 位成员").waitFor({ state: "visible" });
+
+      // B 入房走真链路：分享码 → 访客注册（注册即入房，src/guest/users.ts:200-201）。
+      // node fetch（不进浏览器 cookie jar）：页面不沾访客 cookie，A 保持主人身份。
+      const base = APP_URL.replace("localhost", "127.0.0.1");
+      const share = await (await fetch(`${base}/api/rooms/${stale.id}/share`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+      })).json();
+      const registered = await (await fetch(`${base}/api/guest/register`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: share.share.code, username: "后入房小B", email: "late-b@example.com" }),
+      })).json();
+      check("fixture：分享码 + 访客注册（注册即入房）", Boolean(registered?.user?.id), JSON.stringify(registered).slice(0, 160));
+
+      // 不重开视图、不刷新页面：直接开抽屉 → 打开即刷新 → 应看到 2 位成员（含后入房的小B）。
+      await page.getByTestId("room-members").click();
+      await page.getByTestId(`room-member-row-${registered.user.id}`).waitFor({ state: "visible" });
+      check("开抽屉即刷新：后入房成员的行出现（不重开视图）", true);
+      check("成员计数同步：顶栏 2 位成员", await page.getByText("房间 · 2 位成员").isVisible());
+      check("非 solo 态：EmptyState 分支退场", (await page.getByTestId("room-members-solo").count()) === 0);
+    }
+  }
+
   await browser.close();
   return finish();
 }
