@@ -151,7 +151,7 @@ export function registerGuestRoutes(app: Hono): void {
     const gate = gateByCode(c, code, "register");
     if ("error" in gate) { const error = json(gate.error); return c.json(error.body, error.status); }
 
-    const result = registerGuestUser(gate.invite, { username, email });
+    const result = await registerGuestUser(gate.invite, { username, email });
     if (isGuestError(result)) { const error = json(result); return c.json(error.body, error.status); }
 
     const issued = issueToken(result.user, result.invite);

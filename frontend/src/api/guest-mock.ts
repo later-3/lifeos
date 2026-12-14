@@ -393,6 +393,12 @@ function route(state: MockState, path: string, method: string, body?: unknown): 
       const duplicate = state.users.some((user) => user.inviteId === invite.id
         && (norm(user.username) === norm(username) || norm(user.email) === norm(email)));
       if (duplicate) return fail(409, "user_exists");
+      // 0037 同形：同名禁入是房间不变量（真后端 assertRoomNameAvailable），注册是第三个写入口 ——
+      // 候选名 vs 现有成员 displayName 撞名 → 同款 409 user_exists（替身同形，testing 2.28）。
+      const roomOfInvite = invite.roomId !== undefined ? state.rooms.find((entry) => entry.id === invite.roomId) : undefined;
+      if (roomOfInvite !== undefined && roomOfInvite.members.some((entry) => entry.displayName === username)) {
+        return fail(409, "user_exists");
+      }
       const user: GuestUser = {
         id: `usr_${state.seq++}`, inviteId: invite.id, username, email,
         status: invite.requireApproval ? "pending" : "active",

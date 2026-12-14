@@ -58,7 +58,7 @@ if (invite === undefined) {
 // 2) 访客用户：按 (inviteId, username) 找回，没有才注册。
 let user = findUserByUsername(invite.id, USERNAME);
 if (user === undefined) {
-  const registered = registerGuestUser(invite, { username: USERNAME, email: EMAIL });
+  const registered = await registerGuestUser(invite, { username: USERNAME, email: EMAIL });
   if (!("user" in registered)) throw new Error(`registerGuestUser 失败：${JSON.stringify(registered)}`);
   user = registered.user;
 }

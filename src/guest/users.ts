@@ -13,7 +13,7 @@ import { guestError, type GuestError } from "./errors.ts";
 import { nowIso, openGuestDb, text, tx } from "./db.ts";
 import { consumeInviteUse, inviteFromRow, inviteProblem, type Invite } from "./invites.ts";
 import { createGrant } from "../grants.ts";
-import { isMember, upsertMember } from "../rooms/store.ts";
+import { assertRoomNameAvailable, isMember, upsertMember } from "../rooms/store.ts";
 
 export type GuestUserStatus = "active" | "pending" | "disabled";
 
@@ -137,15 +137,36 @@ export function listGuestUsers(inviteId?: string): GuestUser[] {
 
 export type RegisterInput = { username: string; email: string };
 
+/** 房间内撞名的统一文案（两条路径共用一份：同码重名 UNIQUE 路径 + 跨码同名房间不变量路径，api 2.7）。 */
+const ROOM_NAME_TAKEN = "这个房间已有同名用户，请换一个名字或用主人给的登录码登录";
+
 /**
  * 注册。调用方传入**已按 code 查到**的邀请码；本函数在事务里复查它的可用性
  * （名额可能刚好被别人用掉、码可能刚被撤销/过期），因此调用点不必自己再判一次。
+ *
+ * 房间码（0033/0037）：同名禁入是房间不变量（createRoom/addRoomMember 同判据），注册是第三个
+ * 写入口——在**开事务前**过唯一可入房闸 assertRoomNameAvailable（tx 只收同步回调；tx 对返回
+ * 错误值是 COMMIT——检查放 INSERT 之后会留下半个用户）。拒绝时 guest_users / room_members /
+ * grants / 名额四样全未动，失败干净。
  */
-export function registerGuestUser(invite: Invite, input: RegisterInput): { user: GuestUser; invite: Invite } | GuestError {
+export async function registerGuestUser(
+  invite: Invite,
+  input: RegisterInput,
+): Promise<{ user: GuestUser; invite: Invite } | GuestError> {
   const usernameIssue = usernameProblem(input.username);
   if (usernameIssue !== undefined) return guestError("invalid_request", usernameIssue, 400);
   const emailIssue = emailProblem(input.email);
   if (emailIssue !== undefined) return guestError("invalid_request", emailIssue, 400);
+
+  // 房间码：同名禁入（0037）。用参数 invite 的 roomId 预检是安全的：guest_invites 无任何 UPDATE
+  // 改 room_id 的路径（轮换是建新行），tx 内 fresh 复查照旧兜名额/撤销。
+  if (invite.roomId !== undefined) {
+    const admit = await assertRoomNameAvailable(invite.roomId, {
+      name: input.username.trim(),
+      why: "新注册用户",
+    });
+    if (!admit.ok) return guestError("user_exists", ROOM_NAME_TAKEN, 409);
+  }
 
   const db = openGuestDb();
   try {
@@ -160,11 +181,10 @@ export function registerGuestUser(invite: Invite, input: RegisterInput): { user:
       const taken = db.prepare("SELECT username_norm, email_norm FROM guest_users WHERE invite_id = ? AND (username_norm = ? OR email_norm = ?)")
         .get(fresh.id, normalizeUsername(input.username), normalizeEmail(input.email));
       if (taken !== undefined) {
-        // 房间码（0033）撞名/撞邮箱：给可行动文案（同一房间内同名 → 指去登录，不假装成功——
+        // 房间码（0033）撞名/撞邮箱：给可行动文案（同一房间内同名 → 指去登录/换名，不假装成功——
         // 访客没有密码，同名无法验证身份）。普通码维持原文案。
-        const roomMessage = "这个房间已有同名用户，请用主人给的登录码登录";
         const sameName = text(taken, "username_norm") === normalizeUsername(input.username);
-        return guestError("user_exists", fresh.roomId !== undefined ? roomMessage : sameName ? "用户名已被使用" : "邮箱已被使用", 409);
+        return guestError("user_exists", fresh.roomId !== undefined ? ROOM_NAME_TAKEN : sameName ? "用户名已被使用" : "邮箱已被使用", 409);
       }
 
       const user: GuestUser = {
