@@ -203,7 +203,7 @@ test("场景一 E2E：用户问 architect → 派活 coder → 排队 → coder 
     // → required 派活没 back → 系统代回执到达 architect（「完成不叫醒」不再成立）；
     // 通知中心仍有 coder 名下的用户提醒（owner 视角历史）
     await waitFor(async () => archTurns.length >= 2, "⑥ architect 收到系统代回执（新 turn）");
-    assert.match(archTurns[1].text, /【系统代回执】/, "⑥ 兑底可辨（前缀；旧断言 archTurns==1 不再成立）");
+    assert.match(archTurns[1].text, /【系统代回执】/, "⑥ 兜底可辨（前缀；旧断言 archTurns==1 不再成立）");
     const noticesJson = await (await fetch(`${base}/api/agents/${coderId}/notices`)).json();
     const doneNotice = (noticesJson.items ?? []).find((n) => n.kind === "peer_done" && n.sessionId === coderSid);
     assert.ok(doneNotice !== undefined, "⑥ 通知中心有用户提醒（兜底）");
@@ -224,8 +224,8 @@ test("场景一 E2E：用户问 architect → 派活 coder → 排队 → coder 
     assert.equal(backResult.details.sessionId, archSid, "⑥b 回执进 architect 的原会话，不新建");
     assert.equal(backResult.details.queued, false, "⑥b architect 空闲 → 直投");
 
-    await waitFor(async () => archTurns.length === 3, "⑥b architect 收到回执（兑底 + back 共两条新 turn）");
-    assert.equal(archTurns[2].text, "回执：接口能用，GET /api/feed 返回 200（详情用 lifeos_session_read 读我的会话）。", "⑥b 回执文本原样到达（archTurns[1] 是兑底）");
+    await waitFor(async () => archTurns.length === 3, "⑥b architect 收到回执（兜底 + back 共两条新 turn）");
+    assert.equal(archTurns[2].text, "回执：接口能用，GET /api/feed 返回 200（详情用 lifeos_session_read 读我的会话）。", "⑥b 回执文本原样到达（archTurns[1] 是兜底）");
     const archOrigin2 = originsOf(await entriesOf(home, architect.id, archSid)).at(-1);
     assert.equal(archOrigin2?.kind, "agent", "⑥b 回执轮 origin=agent");
     assert.equal(archOrigin2?.agentId, coderId, "⑥b 发起方是 coder（执行者）");
@@ -315,7 +315,7 @@ test("场景一 E2E（异常路径）：coder 失败 → 系统代回执说清�
     for (const resolve of coderRelease) resolve();
     coderRelease = [];
 
-    // 失败 → catch 分支 → R1-126 新契约：required 派活失败也发兑底给 architect（error 文案说清失败）；
+    // 失败 → catch 分支 → R1-126 新契约：required 派活失败也发兜底给 architect（error 文案说清失败）；
     // 通知中心（coder 名下）有用户提醒兜底。
     const coderEntries = await entriesOf(home, coderId, coderSid);
     const coderOrigin = originsOf(coderEntries).at(-1);
@@ -326,8 +326,8 @@ test("场景一 E2E（异常路径）：coder 失败 → 系统代回执说清�
       const meta = await (await fetch(`${base}/api/agents/${coderId}/sessions/${coderSid}`)).json();
       return meta.meta?.running !== true;
     }, "coder 失败收尾（running 清理）");
-    await waitFor(async () => archTurns.length >= 1, "失败兑底到达 architect（新契约：error 结局也补发）");
-    assert.match(archTurns[0], /【系统代回执】.+失败.+未完成/, "兑底文案含失败与未完成（不含「已完成」）");
+    await waitFor(async () => archTurns.length >= 1, "失败兜底到达 architect（新契约：error 结局也补发）");
+    assert.match(archTurns[0], /【系统代回执】.+失败.+未完成/, "兜底文案含失败与未完成（不含「已完成」）");
     const { readNotices } = await import("../src/notices.ts");
     const notices = await readNotices(coderId);
     const failNotice = notices.items.find((n) => (n.kind === "peer_error" || n.kind === "turn_error") && n.sessionId === coderSid);
@@ -343,8 +343,8 @@ test("场景一 E2E（异常路径）：coder 失败 → 系统代回执说清�
     });
     assert.equal(backResult.details.agent, architect.id);
     assert.equal(backResult.details.sessionId, archSid);
-    await waitFor(async () => archTurns.length >= 2, "back 回执 → architect 收到（兑底 + back）");
-    assert.match(archTurns[1], /任务失败了/, "回执文本原样到达（archTurns[0] 是兑底；失败信息由执行者自己组织）");
+    await waitFor(async () => archTurns.length >= 2, "back 回执 → architect 收到（兜底 + back）");
+    assert.match(archTurns[1], /任务失败了/, "回执文本原样到达（archTurns[0] 是兜底；失败信息由执行者自己组织）");
     const archBackOrigin = originsOf(await entriesOf(home, architect.id, archSid)).at(-1);
     assert.equal(archBackOrigin?.kind, "agent");
     assert.equal(archBackOrigin?.agentId, coderId);
