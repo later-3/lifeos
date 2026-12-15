@@ -235,7 +235,13 @@ export function GuestOwnerGroup({ agentId, onOpen }: {
       if (!allowedIds.has(user.inviteId)) continue;
       byUser.set(user.id, { userId: user.id, username: user.username, status: user.status, rows: [], latest: undefined });
     }
-    const list = [...byUser.values()];
+    /**
+     * status 过滤（2026-12-15 architect 拍板）：列 active + pending，不列 disabled
+     * （禁用的人不占左栏，设置→对外·访客里看全量）。在聚合后过滤：disabled 但有会话的用户
+     * 也已在 byUser 里被注册表覆盖了 status，这里统一拦住；幽灵用户（注册表无行，status
+     * undefined）保守显示。pending 行带「待批准」标记（他注册了还没被批，房主该看见）。
+     */
+    const list = [...byUser.values()].filter((user) => user.status !== "disabled");
     for (const user of list) {
       user.rows.sort((a, b) => (sessionTimeOf(b) ?? "").localeCompare(sessionTimeOf(a) ?? ""));
     }
@@ -374,15 +380,13 @@ export function GuestOwnerGroup({ agentId, onOpen }: {
                     {hasSessions ? <AppIcon name={expanded ? "chevron-down" : "chevron-right"} size={14} /> : null}
                   </span>
                   <span className="min-w-0 flex-1 truncate text-body text-ink-900">{user.username}</span>
-                  {/* 用户行只给三样：用户名 / 会话数 / 状态点（2026-12-15 用户追加：不要邀请码 id 与可访问范围，
+                  {/* 用户行只给三样：用户名 / 会话数 / 状态（2026-12-15 用户追加：不要邀请码 id 与可访问范围，
                       时间在展开后的会话行里已有）。「太丑」的审查口径：行右不出现第二段文字。 */}
                   <span className="flex shrink-0 items-center gap-1.5 text-micro text-nav-muted">
-                    {user.status === "disabled" && (
-                      /* 灰点（ink-300 只做装饰不承载文本，tokens.css 注释）；不发明新语义色——
-                         项目拍板过不用橙（与 danger 在 14px 上 ΔRGB 仅 32 分不出）。 */
-                      <span data-state-dot="guest-disabled" title="已停用" className="h-1.5 w-1.5 shrink-0 rounded-full bg-ink-300" />
-                    )}
-                    {hasSessions ? `${user.rows.length} 条` : "还没开始"}
+                    {user.status === "pending"
+                      /* pending：注册了还没批，房主该看见（architect 拍板）；比 muted 深一档但不吵。 */
+                      ? <span className="text-ink-700">待批准</span>
+                      : hasSessions ? `${user.rows.length} 条` : "还没开始"}
                   </span>
                 </ClickableRow>
 

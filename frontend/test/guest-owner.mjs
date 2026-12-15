@@ -65,6 +65,7 @@ const USERS = [
   { id: "gu3", inviteId: "gi_z", username: "小陈", email: "chen@example.com", status: "active", createdAt: iso(2 * 24 * 60 * 60 * 1000) },
   { id: "gu4", inviteId: "gi_w", username: "小李", email: "li@example.com", status: "active", createdAt: iso(1 * 24 * 60 * 60 * 1000) },
   { id: "gu5", inviteId: "gi_x", username: "老周", email: "zhou@example.com", status: "disabled", createdAt: iso(5 * 24 * 60 * 60 * 1000), disabledAt: iso(1 * 24 * 60 * 60 * 1000) },
+  { id: "gu6", inviteId: "gi_y", username: "小吴", email: "wu@example.com", status: "pending", createdAt: iso(2 * 60 * 60 * 1000) },
 ];
 /** 邀请码（#152 join 用）：gi_z 只开放给 lifeosagent（小陈显示）；gi_w 开放给不在列表里的 ag3（小李哪都不显示，且 ag2 真 0 访客）。 */
 const INVITES = [
@@ -146,9 +147,6 @@ async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
   const userCount = await page.locator('[data-testid="guest-owner-user"]').count();
   check("T3 展开组 → 用户列表（4 人）", userCount === 4, `${userCount} 人`);
 
-  // T-A6（2026-12-15 追加）：disabled 用户带灰点（不发明新色，ink-300 装饰点）。
-  const disabledDot = await page.locator('[data-state-dot="guest-disabled"]').count();
-  check("T-A6 停用用户带灰状态点（仅 1 个）", disabledDot === 1, `dots=${disabledDot}`);
   // T-A7（2026-12-15 追加）：用户行收紧为「N 条 / 还没开始」，不再有「最近 X」（时间在会话行里）。
   const rowText = await page.locator('[data-testid="guest-owner-group"]').innerText();
   check("T-A7 用户行无「最近」（只用户名+条数+状态点）", !/最近/.test(rowText) && /2 条/.test(rowText), rowText.replace(/\n/g, " | ").slice(0, 140));
@@ -162,6 +160,10 @@ async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
   // 验收 3/4（#152）：注册了没会话的小陈显示「还没开始」；邀请码不含本 Agent 的小李不出现。
   check("T-A3 无会话用户显示「还没开始」", /小陈/.test(bodyText) && /还没开始/.test(bodyText), bodyText.replace(/\n/g, " | ").slice(0, 160));
   check("T-A4 邀请码不含本 Agent 的用户不出现", !/小李/.test(bodyText), bodyText.replace(/\n/g, " | ").slice(0, 160));
+  // 2026-12-15 architect 拍板：不列 disabled（设置里看全量）；pending 列且带「待批准」。
+  check("T-A6 disabled 用户不出现（老周）", !/老周/.test(bodyText), bodyText.replace(/\n/g, " | ").slice(0, 140));
+  const wuRow = await page.locator('[data-testid="guest-owner-user"][data-user-id="gu6"]').innerText().catch(() => "");
+  check("T-A6a pending 用户出现且带「待批准」标记", /小吴/.test(wuRow) && /待批准/.test(wuRow), wuRow.replace(/\n/g, " | "));
 
   // 展开小明 → 会话（今天/昨天）
   await page.locator('[data-testid="guest-owner-user"]').filter({ hasText: "小明" }).first().getByRole("button").first().click();
