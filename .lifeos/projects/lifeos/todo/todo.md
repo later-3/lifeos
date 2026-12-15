@@ -384,11 +384,3 @@
   **为什么值得记**：它把「Agent 列表 / 访客列表 / 会话归属」三件事收到**一个联系人模型**里；
   但依赖 R5（跨实例 A2A）才能"和人聊天"。**先不动**；R3 之后再看。
 
-- [ ] #154（2026-12-15 · 用户纠正：「不是啥都不设计，该有的字段还得设计」）**R3 私聊的字段与登记（设计 v2 的落点）**
-  用户否掉了 v1 的「零 schema」：**区分 public/private 必须有字段**。v2 至少要有：
-  1. 会话侧标记：`lifeos_room` 条目扩成 `{ roomId, kind: "public" | "private" }`（公屏/私聊）；
-  2. **登记表**（append-only）：`room_sessions(room_id, session_id, kind, created_by, created_at)` ——
-     不能靠 `room_turns.session_id`（`store.ts:590-597` 移出成员时会被置 NULL → 旧公屏会被误判成私聊）；
-  3. 私聊的 `owner` = 发起人（访客写 `guest_sessions.owner_principal`；房主天然）；
-  4. 展示/未读都从登记表取，不扫会话文件。
-  **状态**：已登记，随 R3 v2 设计一起交付。
