@@ -79,6 +79,7 @@ export const TOOL_POLICY: readonly ToolPolicy[] = [
   all("lifeos_review_comment_resolve"),
   // ── 会话 / 媒体 ─────────────────────────────────────────────────────────
   all("lifeos_session_read"),
+  all("lifeos_session_list", "只读：列自己的会话（state+task+大小）——派活前挑空闲会话复用，而不是每次新建（Task 0048）"),
   all("lifeos_session_attach"),
   all("lifeos_media_catalog"),
   all("lifeos_media_avatar_set"),

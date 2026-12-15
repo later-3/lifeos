@@ -62,6 +62,12 @@ test("工具定义：名字钉死、英文描述、参数 schema 齐全；删除
   const send = tools.find((tool) => tool.name === "lifeos_send");
   assert.ok(send.description.includes("回执格式"), "description 指向 agent-collaboration · 回执格式条文");
   assert.ok(send.promptGuidelines.some((g) => g.includes("回执格式")), "promptGuidelines 有回执格式条目（归属+结论+情况+验证）");
+  // #134 收尾（Task 0047）：「不打算回执也要发进度回执清标」必须写进工具说明——
+  // 规范 §9.3 已有这条纪律，但说明层没有；模型会把「不发系统会兜底」读成“兜底是给我省事的”。
+  assert.ok(send.description.includes("progress"), "description 写明进度回执（progress receipt/note）");
+  assert.ok(send.description.includes("clear"), "description 写明清标识（clear the pending flag）");
+  assert.ok(/do NOT plan to send/.test(send.description), "description 写明『不打算发正式回执也必须发进度回执』的义务句");
+  assert.ok(send.promptGuidelines.some((g) => g.includes("progress receipt")), "promptGuidelines 有进度回执短句");
 });
 
 test("lifeos_agent_create：id 由 name 生成（中文名要求英文名）、骨架齐、同名幂等", async () => {
