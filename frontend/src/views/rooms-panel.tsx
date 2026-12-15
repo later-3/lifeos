@@ -49,7 +49,7 @@ import { PanelEmpty } from "./groups-panel";
 import { RoomViewPortal, type RoomLiveEvents } from "./room-view";
 
 /** 画成员头像需要的最小 Agent 形状（App 的 `agents` 列表直接满足）。 */
-export type RoomAgent = { id: string; name: string; avatar?: AgentAvatarSpec };
+export type RoomAgent = { id: string; name: string; avatar?: AgentAvatarSpec; /** 0033 建房 projectId 的兑底来源：agent 的默认项目。 */ defaultProjectId?: string };
 
 /** 回传给左栏的摘要（主 chunk 只需要这几个数字：入口绿点 + 列头计数）。 */
 export type RoomsSummary = { ready: boolean; count: number; unread: number; failed: boolean };
@@ -62,6 +62,11 @@ export type RoomsPanelProps = {
   onSelect: (roomId: string | undefined) => void;
   agents: RoomAgent[];
   profile?: UserProfile;
+  /**
+   * 左栏当前选中的项目（0033 建房 projectId 的首选来源：房间挂在哪个项目下与左栏一致）。
+   * undefined 或 "workspace"（家目录项目，无路径）时退回第一个选中 agent 的 defaultProjectId。
+   */
+  selectedProjectId?: string;
   /**
    * 管理能力位（R2·W4 · 0019 方案 D）：App 从 /api/me capabilities 原样下传，房间面板不自算。
    * R2 语义 = 「本机主人/登录 owner」（principal 级）；房间级粒度待 R3+（见 room-view canAdmin 注释）。
@@ -191,8 +196,10 @@ function createErrorTextOf(failure: LoadFailure): string {
  * `ToggleChip`（aria-pressed 多选片）、`AgentAvatar`（不新画头像）、`Button`。
  * 失败不关面板、不丢输入：状态全在本组件里，只有成功才回调 `onCreated`。
  */
-function RoomCreatePanel({ agents, onClose, onCreated }: {
+function RoomCreatePanel({ agents, selectedProjectId, onClose, onCreated }: {
   agents: RoomAgent[];
+  /** 左栏当前选中项目（0033 建房 projectId 首选）；undefined/"workspace" 时退 agent 的 defaultProjectId。 */
+  selectedProjectId?: string;
   onClose: () => void;
   onCreated: (room: RoomRecord) => void;
 }) {
@@ -214,9 +221,21 @@ function RoomCreatePanel({ agents, onClose, onCreated }: {
     event.preventDefault();
     // 空标题**不发请求**（验收 3）：按钮已 disabled，这里再兜一层回车/程序化提交。
     if (busy || trimmed === "") return;
+    // projectId（0033 · P0 回归修复）：0050 起后端必填，缺了直接 400。
+    // 首选左栏当前选中项目；undefined/"workspace"（家目录项目，无路径）退第一个选中 agent 的默认项目。
+    const firstPicked = agents.find((agent) => picked.has(agent.id));
+    const projectId = selectedProjectId !== undefined && selectedProjectId !== "workspace"
+      ? selectedProjectId
+      : firstPicked?.defaultProjectId;
+    if (projectId === undefined || projectId === "") {
+      // 都拿不到 → 表单**可见错误**，不静默提交（发了也是 400）。
+      setFailure({ kind: "http", status: 400, label: "room-create", ms: 0,
+        message: "选不到项目：先在左栏选一个项目，或在上方勾选一个带默认项目的 Agent。" });
+      return;
+    }
     setBusy(true);
     setFailure(undefined);
-    const result = await createRoom({ title: trimmed, agentIds: [...picked] });
+    const result = await createRoom({ title: trimmed, agentIds: [...picked], projectId });
     setBusy(false);
     if (!result.ok) {
       logger.error("ui", `建房失败：${result.failure.label}`, failureLogOf(result.failure));
@@ -273,7 +292,7 @@ function RoomCreatePanel({ agents, onClose, onCreated }: {
   );
 }
 
-export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, agents, profile, canAdmin, liveEvents, onOpenSession }: RoomsPanelProps) {
+export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, agents, profile, canAdmin, liveEvents, onOpenSession, selectedProjectId }: RoomsPanelProps) {
   /** `undefined` = 还没加载过（不是"没有房间"）。 */
   const [items, setItems] = useState<RoomItem[] | undefined>(undefined);
   const [ready, setReady] = useState(false);
@@ -402,7 +421,7 @@ export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, a
         )}
         {/* 建房面板（F5）：入口在列头（本组件 portal 进去）与空态，实现只此一份。 */}
         {createOpen && (
-          <RoomCreatePanel agents={agents} onClose={() => setCreateOpen(false)} onCreated={onCreated} />
+          <RoomCreatePanel agents={agents} selectedProjectId={selectedProjectId} onClose={() => setCreateOpen(false)} onCreated={onCreated} />
         )}
         {/* 列头「＋」：与会话列表里项目旁的「＋」同一语言（IconButton + plus），挂到主 chunk 的挂点。 */}
         {headerHost !== null && createPortal(

@@ -21,7 +21,7 @@
  * 不做 @补全/成员管理（owner 专属，R3 边界）。
  */
 import { request } from "./guest.ts";
-import type { RoomCursor, RoomMessage, RoomRecord } from "./rooms";
+import type { RoomCursor, RoomMessage, RoomRecord, RoomSessionItem } from "./rooms";
 
 /** 历史窗口：与主人房间视图同一档（后端默认 50，`src/rooms/routes.ts`）。 */
 const HISTORY_LIMIT = 50;
@@ -30,6 +30,18 @@ const HISTORY_LIMIT = 50;
 export async function loadGuestRoomMessages(roomId: string): Promise<RoomMessage[]> {
   const body = await request<{ items?: RoomMessage[] }>(
     `/api/rooms/${encodeURIComponent(roomId)}/messages?limit=${HISTORY_LIMIT}`,
+  );
+  return body.items ?? [];
+}
+
+
+/** 房间下会话列表的一行（与主人侧 `RoomSessionItem` 同一份契约，import type 不进 chunk）。 */
+export type { RoomSessionItem } from "./rooms";
+
+/** 房间下会话列表（0033 · 0051 契约）：公屏 + 我自己的私聊（后端按访客身份裁）。访客可调。 */
+export async function loadGuestRoomSessions(roomId: string): Promise<RoomSessionItem[]> {
+  const body = await request<{ items?: RoomSessionItem[] }>(
+    `/api/rooms/${encodeURIComponent(roomId)}/sessions`,
   );
   return body.items ?? [];
 }

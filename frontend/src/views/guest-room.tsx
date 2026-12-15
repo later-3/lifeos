@@ -24,15 +24,16 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { guestAuth, guestErrorText } from "../api/guest";
 import {
-  loadGuestRoomDetail, loadGuestRoomMessages, markGuestRoomRead, memberNameMapOf, sendGuestRoomMessage,
+  loadGuestRoomDetail, loadGuestRoomMessages, loadGuestRoomSessions, markGuestRoomRead, memberNameMapOf, sendGuestRoomMessage,
 } from "../api/guest-rooms";
+import { RoomSessionsDrawer } from "./room-sessions-drawer";
 import { isRoomFrame, type GuestFrame, type GuestLiveStore } from "../api/guest-live";
 import { mergeRoomMessages, mentionChipsOf, mentionDisplayOf } from "../api/room-view-lib";
 import { relativeTime } from "../api/relative-time";
 import type { RoomMember, RoomMessage } from "../api/rooms";
 import type { Principal } from "../principal";
 import { AppIcon } from "../design/icons";
-import { Button, EmptyState, IconButton, Skeleton, Spinner } from "../design/ui";
+import { Button, EmptyState, IconButton, MicroButton, Skeleton, Spinner } from "../design/ui";
 import { useToast } from "../design/toast";
 import { Composer, type ComposerHandle } from "./Composer";
 import { RoomMembersDrawer } from "./room-members-drawer";
@@ -45,12 +46,14 @@ import { useIsMobile } from "../use-mobile";
 /** 访客侧头像尺寸：与 guest-conversation 同档（22），不自造尺寸体系。 */
 const AVATAR_SIZE = 22;
 
-export function GuestRoom({ room, principal, live, onBackToSessions }: {
+export function GuestRoom({ room, principal, live, onBackToSessions, onOpenSession }: {
   room: { id: string; title: string };
   principal: Extract<Principal, { kind: "guest" }>;
   live: GuestLiveStore;
   /** 访客点「会话」回 1:1 列表（壳把房间视图换回 GuestConversation；左栏会话列表原样保留）。 */
   onBackToSessions: () => void;
+  /** 打开一条会话（0033）：房间会话抽屉点击后，壳把房间视图换成 GuestConversation 打开该会话。 */
+  onOpenSession: (agentId: string, sessionId: string) => void;
 }) {
   const toast = useToast();
   const isMobile = useIsMobile();
@@ -62,6 +65,8 @@ export function GuestRoom({ room, principal, live, onBackToSessions }: {
   const [failure, setFailure] = useState<string>();
   const [members, setMembers] = useState<RoomMember[]>([]);
   const [membersOpen, setMembersOpen] = useState(false);
+  /** 房间下会话抽屉开关（0033）：公屏 + 我自己的私聊。 */
+  const [sessionsOpen, setSessionsOpen] = useState(false);
   const [memberNames, setMemberNames] = useState<Map<string, string>>(new Map());
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string>();
@@ -229,6 +234,10 @@ export function GuestRoom({ room, principal, live, onBackToSessions }: {
           <RoomMembersStack members={members} nameOfMember={nameOfMember} avatarOf={avatarOfPrincipal}
             testId="guest-room-members" onOpen={() => setMembersOpen(true)} />
         )}
+        {/* 房间下会话列表（0033 · V3-UI）：访客看公屏 + 自己的私聊（后端裁），点击打开；
+            不塞访客普通会话列表（Q3 隔离，只在房间入口）。 */}
+        <MicroButton className="shrink-0" data-testid="guest-room-sessions-drawer-entry"
+          onClick={() => setSessionsOpen(true)}>房间会话</MicroButton>
         <Button size="sm" data-testid="guest-room-sessions" onClick={onBackToSessions}>
           <AppIcon name="message-circle" size={14} />会话
         </Button>
@@ -322,6 +331,18 @@ export function GuestRoom({ room, principal, live, onBackToSessions }: {
       {membersOpen && (
         <RoomMembersDrawer members={members} nameOfMember={nameOfMember} avatarOf={avatarOfPrincipal}
           onClose={() => setMembersOpen(false)} />
+      )}
+      {sessionsOpen && (
+        <RoomSessionsDrawer roomId={room.id}
+          load={loadGuestRoomSessions}
+          ownerNameOf={(ownerPrincipal) => {
+            // 访客视角：自己的私聊 ownerPrincipal = user:<我的 id>；后端已裁到只剩自己的，其他形态兜底「成员」。
+            if (ownerPrincipal === `user:${principal.user.id}`) return principal.user.username;
+            if (ownerPrincipal === "owner:local") return "房主";
+            return ownerPrincipal ?? "成员";
+          }}
+          onOpen={(agentId, sessionId) => { setSessionsOpen(false); onOpenSession(agentId, sessionId); }}
+          onClose={() => setSessionsOpen(false)} />
       )}
     </section>
   );

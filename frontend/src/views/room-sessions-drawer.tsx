@@ -14,7 +14,7 @@
  * 行点击 → `onOpen(agentId, sessionId)`（宿主复用现有会话视图，不造第二个会话页）。
  */
 import { useCallback, useEffect, useState } from "react";
-import { loadRoomSessions, type RoomSessionItem } from "../api/rooms";
+import type { RoomSessionItem } from "../api/rooms";
 import { failureTextOf, type LoadFailure } from "../api/fetch-timeout";
 import { relativeTime } from "../api/relative-time";
 import { MicroButton } from "../design/ui";
@@ -23,6 +23,12 @@ import { AppIcon } from "../design/icons";
 
 export type RoomSessionsDrawerProps = {
   roomId: string;
+  /**
+   * 数据加载由宿主注入（0033）：主人传 owner 调用面（LoadResult 适配成抛错）、
+   * 访客传 guest 调用面（guest-rooms，cookie 同端点）。组件只管渲染，不知道调用面身份。
+   * 失败：抛 Error（message 进行内错误条，带重试）。
+   */
+  load: (roomId: string) => Promise<RoomSessionItem[]>;
   /** 属主名的解析（宿主下发：owner:local → 房主名；user:<id> → 成员名）。 */
   ownerNameOf: (ownerPrincipal: string | undefined) => string;
   /** 打开一条会话（宿主闭包：复用现有会话视图）。 */
@@ -30,7 +36,7 @@ export type RoomSessionsDrawerProps = {
   onClose: () => void;
 };
 
-export function RoomSessionsDrawer({ roomId, ownerNameOf, onOpen, onClose }: RoomSessionsDrawerProps) {
+export function RoomSessionsDrawer({ roomId, load, ownerNameOf, onOpen, onClose }: RoomSessionsDrawerProps) {
   const [items, setItems] = useState<RoomSessionItem[]>();
   const [failure, setFailure] = useState<LoadFailure>();
   const [retry, setRetry] = useState(0);
@@ -38,13 +44,11 @@ export function RoomSessionsDrawer({ roomId, ownerNameOf, onOpen, onClose }: Roo
   useEffect(() => {
     let cancelled = false;
     setFailure(undefined);
-    void loadRoomSessions(roomId).then((result) => {
-      if (cancelled) return;
-      if (result.ok) setItems(result.value);
-      else setFailure(result.failure);
-    });
+    load(roomId)
+      .then((value) => { if (!cancelled) { setItems(value); setFailure(undefined); } })
+      .catch((cause) => { if (!cancelled) setFailure({ kind: "http", status: 0, label: "room-sessions", ms: 0, message: cause instanceof Error ? cause.message : String(cause) }); });
     return () => { cancelled = true; };
-  }, [roomId, retry]);
+  }, [roomId, load, retry]);
 
   /** 公屏在上、私聊在下（与任务书 §2 的顺序一致）；组内按最近活动倒序。 */
   const sortDesc = useCallback((list: RoomSessionItem[]) =>

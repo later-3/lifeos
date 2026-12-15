@@ -158,7 +158,7 @@ const RoomsPanel = lazy(() => import("./views/rooms-panel").then((m) => ({ defau
 // 三级级联菜单：第1列 Agent → 第2列 其 Projects → 第3列 该项目的所有事情 → 主区聊天。
 // 折叠态统一走 44px 单轨（design/rail.tsx），成本不随层数增长；宽度全部由 design/layout.ts 计算。
 // 视觉：tokens（design/tokens.css）+ primitive（design/ui.tsx），页面层只组装。
-type Agent = { id: string; name: string; description?: string; avatar?: AgentAvatarSpec };
+type Agent = { id: string; name: string; description?: string; avatar?: AgentAvatarSpec; defaultProjectId?: string };
 type Project = { id: string; name: string; isDefault: boolean; path?: string };
 type UsageSummary = { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number; totalTokens: number };
 /**
@@ -5769,6 +5769,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                   <RoomsPanel reloadToken={roomsReloadToken} onSummary={setRoomsSummary}
                     selectedRoomId={selectedRoomId} onSelect={setSelectedRoomId}
                     agents={agents} profile={profile} canAdmin={caps.canAdmin} liveEvents={liveEvents}
+                    selectedProjectId={selectedProjectId}
                     onOpenSession={(openAgentId, openSessionId) => {
                       // 私聊/房间会话点开后回到普通会话模式（房间 portal 会盖住聊天列，先退出再开）。
                       setRoomsMode(false);
@@ -6461,7 +6462,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               room={guestRoomDetected}
               principal={principal}
               live={guestLive}
-              onBackToSessions={() => { guestRoomDismissed.current = true; setGuestRoomActive(false); }} />
+              onBackToSessions={() => { guestRoomDismissed.current = true; setGuestRoomActive(false); }}
+              onOpenSession={(_openAgentId, openSessionId) => {
+                // 0033：访客从房间会话抽屉打开自己的私聊——退出房间视图、按 sessionId 打开
+                // GuestConversation（Q3 隔离：不进访客普通会话列表，只是直接打开视图）。
+                guestRoomDismissed.current = true;
+                setGuestRoomActive(false);
+                setSessionId(openSessionId);
+              }} />
           </LazyPanel>
         )}
         {/* B3：访客用同一个对话区组件（MessageView + 同一套流式状态机），不是第二套界面。 */}
