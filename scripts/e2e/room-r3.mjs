@@ -20,6 +20,11 @@
  *   用法：git worktree add /tmp/r3-red <main-commit> && cp scripts/e2e/room-r3.mjs /tmp/r3-red/scripts/e2e/
  *         cd /tmp/r3-red/frontend && pnpm build && cd .. && node scripts/e2e/room-r3.mjs --red
  *
+ * --recheck：修复后定点复跑（0011 复验）：紧凑 setup（建房+链接+A/B 注册+A/B 各建 DM）
+ *   → V3（API 半 + UI 半：客侧「房间会话」抽屉点行打开；不进访客普通会话列表）
+ *   → V11（房主访客列表排除房间私聊；房间会话列表仍见）→ AB（A/B 互不可见：API + 各自抽屉 UI）。
+ *   用法：node scripts/e2e/room-r3.mjs --recheck --out <dir>
+ *
  * 用法：node scripts/e2e/room-r3.mjs [--keep] [--out <dir>]；pnpm e2e:r3
  */
 
@@ -36,9 +41,10 @@ import {
 
 const REPO_ROOT = resolve(import.meta.dirname, "..", "..");
 const RED = process.argv.includes("--red");
+const RECHECK = process.argv.includes("--recheck");
 const KEEP = process.argv.includes("--keep");
 const OUT_DIR = resolve(
-  process.argv.includes("--out") ? process.argv[process.argv.indexOf("--out") + 1] : join(REPO_ROOT, "tmp", RED ? "room-r3-red" : "room-r3-e2e"),
+  process.argv.includes("--out") ? process.argv[process.argv.indexOf("--out") + 1] : join(REPO_ROOT, "tmp", RED ? "room-r3-red" : RECHECK ? "room-r3-recheck" : "room-r3-e2e"),
 );
 // 红基线 run 与绿 run 共用 0011 键（串行执行，端口登记先 release 再 claim）
 const AGENT_KEY = { agentId: "e2e-tester", projectId: "lifeos", featureId: "f-bhbk56tf7gmx", taskId: "0011" };
@@ -158,6 +164,145 @@ async function main() {
     console.log(`\n[红基线] ${pass} pass / ${fail} fail —— pass = 探针在 main 上确到旧行为（404），红绿对照成立；探针意外失败 = ${fail} 条（红证据缺口）`);
     await browser.close();
     return fail === 0 ? 0 : 2; // 红 run 的正常结局是探针全失败（返回 2 = 预期红）；探针意外全绿返回 0 但报告里说明
+  }
+
+  if (RECHECK) {
+    // ══ --recheck：V3 / V11 / A-B 互不可见的定点复跑（0011 复验，基线 r3i2）══
+    await runStep(base, "setup", "紧凑 setup：建房（API）→ 房主 UI 历史+链接 → A/B 注册 → A/B 各建 DM", 60_000, async () => {
+      const created = await api(base, "/api/rooms", { method: "POST", body: { title: ROOM_TITLE, agentIds: [agentId], projectId } });
+      assert(created.status === 201, `建房应 201，实际 ${created.status}：${short(created.body, 200)}`);
+      roomId = created.body.room.id;
+      winO.current = "setup";
+      await pageO.goto(base, { waitUntil: "domcontentloaded", timeout: 30_000 });
+      await pageO.locator('[data-testid="rooms-entry"]').waitFor({ state: "visible", timeout: 20_000 });
+      await pageO.locator('[data-testid="rooms-entry"]').click();
+      await pageO.locator(`[data-testid="room-row-${roomId}"]`).waitFor({ state: "visible", timeout: 15_000 });
+      await openRoomView(pageO, roomId, ROOM_TITLE);
+      await sendRoomMessageViaUi(pageO, "房主的历史消息：R3 复跑");
+      shareUrl = await generateShareLink(pageO, base, roomId);
+      winA.current = "setup";
+      await registerGuestAndEnterRoom(pageA, base, shareUrl, { username: A_NAME, email: A_EMAIL });
+      await waitGuestRoomTitle(pageA, ROOM_TITLE);
+      guestA = await cookieOf(contextA);
+      winB.current = "setup";
+      await registerGuestAndEnterRoom(pageB, base, shareUrl, { username: B_NAME, email: B_EMAIL });
+      await waitGuestRoomTitle(pageB, ROOM_TITLE);
+      guestB = await cookieOf(contextB);
+      const dmA = await asA(`/api/rooms/${roomId}/dm`, { method: "POST", body: { agentId } });
+      assert(dmA.status === 201, `A 建 DM 应 201，实际 ${dmA.status}：${short(dmA.body, 160)}`);
+      sidA = dmA.body?.sessionId;
+      const dmB = await asB(`/api/rooms/${roomId}/dm`, { method: "POST", body: { agentId } });
+      assert(dmB.status === 201, `B 建 DM 应 201，实际 ${dmB.status}`);
+      sidB = dmB.body?.sessionId;
+      assert(sidA !== sidB, "A/B 的 DM 应是两条不同会话");
+      return `房 ${roomId}；A/B 进房；sidA=${sidA.slice(0, 8)}… sidB=${sidB.slice(0, 8)}…`;
+    });
+
+    await runStep(base, "V3", "V3 复跑：API 半（访客可读自己 DM）；UI 半（客侧「房间会话」抽屉点行打开；不进访客普通列表）", 45_000, async () => {
+      const detail = await asA(`/api/guest/sessions/${sidA}`);
+      assert(detail.status === 200, `A 读自己 DM 应 200，实际 ${detail.status}：${short(detail.body, 160)}`);
+      // UI 半：客侧房间顶栏「房间会话」入口（0033）→ 抽屉列自己的私聊 → 点行打开
+      winA.current = "V3";
+      await pageA.locator('[data-testid="guest-room-sessions-drawer-entry"]').click();
+      const drawer = pageA.locator('[data-testid="room-sessions-drawer"]');
+      await drawer.waitFor({ state: "visible", timeout: 10_000 });
+      const rowA = pageA.locator(`[data-testid="room-session-${sidA}"]`);
+      await rowA.waitFor({ state: "visible", timeout: 10_000 });
+      await pageA.screenshot({ path: join(OUT_DIR, "re-V3-drawer.png") });
+      await rowA.click();
+      await pageA.waitForTimeout(1_200);
+      const convOpen = await pageA.locator('[data-testid="guest-conversation"]').count();
+      const roomGone = (await pageA.locator('[data-testid="guest-room"]').count()) === 0;
+      assert(convOpen > 0 || roomGone, `点行后既无会话视图 guest-room 也没退出房间视图（页面：「${short((await pageA.locator("body").innerText()).replace(/\s+/g, " "), 160)}」）`);
+      await pageA.screenshot({ path: join(OUT_DIR, "re-V3-dm-opened.png") });
+      // Q3 隔离：不进访客普通会话列表——先回房间（若在会话视图），再回普通列表，那里不应出现房间会话行
+      const openRoomBtn = pageA.locator('[data-testid="guest-open-room"]');
+      if ((await openRoomBtn.count()) > 0) {
+        await openRoomBtn.first().click();
+        await pageA.locator('[data-testid="guest-room"]').waitFor({ state: "visible", timeout: 10_000 });
+      }
+      await pageA.locator('[data-testid="guest-room-sessions"]').click();
+      await pageA.waitForTimeout(800);
+      const ordinaryRows = await pageA.locator('[data-testid^="room-session-"]').count();
+      assert(ordinaryRows === 0, `访客普通会话列表出现了房间会话行 ×${ordinaryRows}（Q3 隔离被破坏）`);
+      await pageA.screenshot({ path: join(OUT_DIR, "re-V3-not-in-ordinary-list.png") });
+      // 回房间视图（后续步骤要用）
+      const backBtn = pageA.locator('[data-testid="guest-open-room"]');
+      if ((await backBtn.count()) > 0) {
+        await backBtn.first().click();
+        await pageA.locator('[data-testid="guest-room"]').waitFor({ state: "visible", timeout: 10_000 });
+      }
+      return `API 200；客侧抽屉见自己 DM、点行打开（${convOpen > 0 ? "guest-conversation" : "退出房间视图"}）；普通列表无房间会话行`;
+    });
+
+    await runStep(base, "V11", "V11 复跑：房主访客列表排除房间私聊（0052）；房间会话列表仍见", 20_000, async () => {
+      const ownerGuest = await api(base, "/api/guest/sessions");
+      assert(ownerGuest.status === 200, `GET /api/guest/sessions（房主）→ ${ownerGuest.status}`);
+      const ids = (ownerGuest.body?.items ?? []).map((i) => i.sessionId);
+      const leaked = ids.filter((id) => id === sidA || id === sidB);
+      if (leaked.length > 0) {
+        await pageO.screenshot({ path: join(OUT_DIR, "re-V11-leak.png"), fullPage: true });
+        throw new Error(`房主访客列表仍含房间私聊 ×${leaked.length}（0052 过滤未生效）：${short(JSON.stringify(ids), 240)}`);
+      }
+      const ownerRoom = await api(base, `/api/rooms/${roomId}/sessions`);
+      const roomIds = (ownerRoom.body?.items ?? []).map((i) => i.sessionId);
+      assert(roomIds.includes(sidA) && roomIds.includes(sidB), `房间会话列表应仍见两条私聊，实际 ${short(roomIds, 200)}`);
+      return `访客列表 0 泄漏（${ids.length} 条）；房间会话列表仍见 A+B`;
+    });
+
+    await runStep(base, "AB", "A/B 互不可见：API 视野各只自己；客侧抽屉 UI 各只自己（FD 本地未验）", 40_000, async () => {
+      const aView = await asA(`/api/rooms/${roomId}/sessions`);
+      const aIds = (aView.body?.items ?? []).map((i) => i.sessionId);
+      assert(aIds.includes(sidA) && !aIds.includes(sidB), `A 的房间会话视野应只有自己，实际 ${short(aIds, 200)}`);
+      const bView = await asB(`/api/rooms/${roomId}/sessions`);
+      const bIds = (bView.body?.items ?? []).map((i) => i.sessionId);
+      assert(bIds.includes(sidB) && !bIds.includes(sidA), `B 的房间会话视野应只有自己，实际 ${short(bIds, 200)}`);
+      // UI：B 的客侧抽屉不应出现 A 的 DM 行
+      winB.current = "AB";
+      await pageB.locator('[data-testid="guest-room-sessions-drawer-entry"]').click();
+      const drawerB = pageB.locator('[data-testid="room-sessions-drawer"]');
+      await drawerB.waitFor({ state: "visible", timeout: 10_000 });
+      await pageB.locator(`[data-testid="room-session-${sidB}"]`).waitFor({ state: "visible", timeout: 10_000 });
+      const leakRow = await pageB.locator(`[data-testid="room-session-${sidA}"]`).count();
+      if (leakRow > 0) {
+        await pageB.screenshot({ path: join(OUT_DIR, "re-AB-leak.png") });
+        throw new Error(`B 的客侧抽屉出现了 A 的私聊行（越权可见）`);
+      }
+      await pageB.screenshot({ path: join(OUT_DIR, "re-AB-drawer-b.png") });
+      return `API：A=[自己] B=[自己]；UI：B 抽屉无 A 的行`;
+    });
+
+    await runStep(base, "hygiene", "卫生（复跑范围）：console/pageerror 干净", 10_000, async () => {
+      assert(counters.pageErrors.length === 0, `pageerror ×${counters.pageErrors.length}：${short(JSON.stringify(counters.pageErrors), 300)}`);
+      const fatal = counters.consoleErrors.filter((e) => !/401|404|403/.test(e.text));
+      assert(fatal.length === 0, `console error ×${fatal.length}：${short(JSON.stringify(fatal), 300)}`);
+      return `console 干净（4xx 白名单类 ${counters.consoleErrors.length - fatal.length} 条均为身份探测）`;
+    });
+
+    await browser.close();
+    const totalMs = runner.elapsedMs();
+    const pass = runner.checks.filter((c) => c.status === "pass").length;
+    const fail = runner.checks.filter((c) => c.status === "fail").length;
+    const report = {
+      ok: fail === 0,
+      mode: "recheck",
+      feature: "f-bhbk56tf7gmx/0011 R3 复验（V3/V11/AB · 基线 r3i2）",
+      startedAt: new Date(scriptStart).toISOString(),
+      totalMs, env: env.envSummary,
+      summary: { pass, fail },
+      checks: runner.checks,
+      consoleErrors: counters.consoleErrors,
+      pageErrors: counters.pageErrors,
+      httpErrors: counters.httpErrors,
+      artifacts: readdirSync(OUT_DIR).filter((f) => f.endsWith(".png")).map((f) => join(OUT_DIR, f)),
+    };
+    writeFileSync(join(OUT_DIR, "report.json"), `${JSON.stringify(report, null, 2)}\n`);
+    console.log(`\n========== R3 复跑（V3/V11/AB）==========`);
+    for (const c of runner.checks) {
+      console.log(`  ${c.status === "pass" ? "✅" : "❌"} ${c.id}（${c.durationMs}ms）${c.detail === "" ? "" : ` — ${short(c.detail, 140)}`}`);
+    }
+    console.log(`合计 ${totalMs}ms → ${fail === 0 ? "PASS" : "FAIL"}（${pass}/${fail}）；证据：${OUT_DIR}`);
+    return fail === 0 ? 0 : 1;
   }
 
   // ══ 绿基线：建房（API；UI 建房契约漂移见报告「发现」）+ 链接 + A/B 注册 ══
