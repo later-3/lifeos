@@ -50,7 +50,7 @@ async function main() {
   const page = await context.newPage();
   page.setDefaultTimeout(10_000);
 
-  const state = { dmCalls: [], openedSessions: [] };
+  const state = { dmCalls: [], openedSessions: [], createCalls: [], createdRoom: undefined };
   const json = (route, body, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
 
   await page.route((url) => new URL(url).pathname.startsWith("/api/"), async (route) => {
@@ -71,7 +71,14 @@ async function main() {
         meta: { running: false },
       });
     }
-    if (path === "/api/rooms") return json(route, { items: [roomRow(ROOM_ID, "契约房", 3, 1), roomRow(ROOM_QUIET, "安静房", 0, 0)] });
+    if (path === "/api/rooms" && method === "GET") return json(route, { items: [roomRow(ROOM_ID, "契约房", 3, 1), roomRow(ROOM_QUIET, "安静房", 0, 0)] });
+    if (path === "/api/rooms" && method === "POST") {
+      // 契约断言点（0033 T6a）：记录真实请求体——projectId 必须在（0050 起后端必填，缺了 400）。
+      const body = JSON.parse(route.request().postData() ?? "{}");
+      state.createCalls.push(body);
+      state.createdRoom = { id: "room_new", title: body.title, ownerUserId: "xu", speakMode: "open", createdAt: iso(0), members: [member("xu", "user")] };
+      return json(route, { room: state.createdRoom }, 201);
+    }
     if (path === `/api/rooms/${ROOM_ID}/dm` && method === "POST") {
       const body = JSON.parse(route.request().postData() ?? "{}");
       state.dmCalls.push(body);
@@ -182,6 +189,19 @@ async function main() {
   await page.getByTestId("room-sessions-drawer").waitFor({ state: "detached", timeout: 5000 }).catch(() => {});
   const drawerGone = await page.getByTestId("room-sessions-drawer").count();
   check("T5d 点行后抽屉关闭", drawerGone === 0);
+
+  // ── 6 建房请求体含 projectId（0033 · P0 回归断言）：UI 表单提交的真实请求体必须带 projectId ──
+  // T5c 切到了普通会话模式：先回房间列表（列头「＋」挂点只在 roomsMode 出现）。
+  await page.getByTestId("rooms-entry").click();
+  await page.getByTestId(`room-row-${ROOM_ID}`).waitFor({ state: "visible" });
+  await page.getByTestId("rooms-create").click();
+  await page.getByTestId("rooms-create-title").fill("契约新房");
+  await page.getByTestId("rooms-create-agent-lifeosagent").click();
+  await page.getByTestId("rooms-create-submit").click();
+  await page.waitForTimeout(600);
+  check("T6a 建房请求体含 projectId（0050 必填回归）", state.createCalls.length === 1 && state.createCalls[0]?.projectId === "workspace",
+    JSON.stringify(state.createCalls));
+  check("T6b 建房 201 且房行就地插入", state.createdRoom !== undefined, JSON.stringify(state.createdRoom));
 
   await browser.close();
 }

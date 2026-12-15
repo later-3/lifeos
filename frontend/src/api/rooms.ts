@@ -423,7 +423,7 @@ async function httpFailureOf(response: Response, label: string, ms: number): Pro
  * 空标题在前端就拦住（按钮 disabled + submit 守卫，验收 3：不发请求）；
  * 这里仍保留服务端校验的失败通道——400 的原因（空标题/未知 Agent/成员重名）由面板原样展示。
  */
-export async function createRoom(input: { title: string; agentIds: string[] }): Promise<LoadResult<RoomRecord>> {
+export async function createRoom(input: { title: string; agentIds: string[]; /** 0033/0050 起必填：房间挂在哪个项目下（缺了后端 400）。 */ projectId: string }): Promise<LoadResult<RoomRecord>> {
   const started = Date.now();
   const result = await withTimeout(
     (signal) => fetch("/api/rooms", {
