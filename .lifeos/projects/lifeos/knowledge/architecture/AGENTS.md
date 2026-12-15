@@ -15,6 +15,7 @@
 | `identity.md` | **身份（D1）**：四种 principal、`/api` 白名单、`config/auth.json`、`users`/`user_sessions` 两张表、中间件位置、行为变化 |
 | `identifiers.md` | 实体 id 规则（url 类 ASCII / fs 类可读名；不再静默生成随机 id） |
 | `remote-access.md` | 跨设备访问 |
+| `schedules.md` | **定时模块数据层（`src/schedules.ts`）**：落盘位置、`Schedule`/`Run` 形状、Map 单写入口、时间语义（DST 三用例、`every` 锚点）、fold/推导、给 T3/T4 的边界 |
 | `review-mode.md` | **检视模式**：检视对象（worktree + Task 文档）在哪、模块分层、diff 两条基线、评论数据模型与四条规则、界面结构、Pi 工具、与相邻机制的关系 |
 | `session-list-rendering.md` | 会话列表的渲染规模：实测规模/成本、折叠与行级 patch 的目标、**虚拟滚动的计划与触发条件**（当前暂不实施） |
 | `session-status.md` | **会话状态：点/数字与它们的来源**（运行·终态·已读三概念、四个显示位置各自唯一来源、状态机为什么不是计数器、六个踩过的坑、怎么用 `pnpm state` 排查） |
