@@ -332,6 +332,30 @@ test("S-16 run：未注册 runner 如实报错；注册后把 {agentId, schedule
   await runTool("lifeos_schedule_delete", { id });
 });
 
+test("S-18 create 拒绝跨 project 的 task（P1 边界，文案给出口）；同 project 不受影响", async () => {
+  // 造一个属于别的 project 的 Task（真实形态：agents/<agent>/projects/<pid>/features/<fid>/tasks/<NNNN-*>）。
+  // 用 0002 避开模板自带的任务：模板里 lifeos project 已有 0001-default。
+  const foreignTask = join(home, "agents", "lifeosagent", "projects", "lifeos", "features", "f-default", "tasks", "0002-probe");
+  await mkdir(foreignTask, { recursive: true });
+  await writeFile(join(foreignTask, "task.md"), "# probe\n");
+  try {
+    await assert.rejects(
+      runTool("lifeos_schedule_create", {
+        itemId: "S20",
+        trigger: everyTrigger(),
+        task: { projectId: "lifeos", featureId: "f-default", taskId: "0002" },
+      }),
+      /跨 project 的调度 P1 不支持：task 在 project lifeos，当前会话属于 workspace。请在目标 project 的会话里建/,
+    );
+    // 同 project 的显式 task 照常成功（证明拒绝的是「跨 project」而不是「显式 task」）
+    const sameProject = await runTool("lifeos_schedule_create", { itemId: "S21", trigger: everyTrigger(), task: DEFAULT_TASK });
+    assert.equal(sameProject.details.task.projectId, "workspace");
+    await runTool("lifeos_schedule_delete", { id: sameProject.details.id });
+  } finally {
+    await rm(foreignTask, { recursive: true, force: true });
+  }
+});
+
 // ── other（跨 Agent）──────────────────────────────────────────────────────────
 
 test("S-17 schedule_other：不能指向自己；未知 Agent 拒绝；能给目标建/查/删；create 必须带 task", async () => {

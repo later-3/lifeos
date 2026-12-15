@@ -2974,6 +2974,11 @@ export function createAgentTools(ctx: ToolContext) {
     task?: ScheduleTask | undefined;
     /** 会话是显式传的还是缺省（缺省 = 当前会话，构造上有效，不核盘）。 */
     explicitSession: boolean;
+    /**
+     * 当前**会话**的 project（只有自用工具传）。传了就把「task 必须在同一个 project」当硬边界。
+     * 跨 Agent（`schedule_other`）不传：操作者与目标的 project 本来就可能不同。
+     */
+    sessionProjectId?: string | undefined;
   }): Promise<CreateScheduleResult> => {
     const itemId = input.itemId.trim();
     if (!isSafeSegment(itemId)) {
@@ -2982,6 +2987,22 @@ export function createAgentTools(ctx: ToolContext) {
     const taskVerdict = await scheduleTaskOf(input.target, input.task, input.target.agentId === ctx.agentId);
     if (!taskVerdict.ok) return taskVerdict;
     const task = taskVerdict.task;
+    /*
+     * 跨 project 的调度 P1 不支持（2026-12-16 architect 拍板，T4 交付时暴露的边界）：
+     * `schedules.md` 的读根是 `taskDocRootOf(taskDir, scope, dirName)`，而 scope 里的 project
+     * 是**会话的 project**（写守卫/装配的读点）。task 在别的 project 时，到点那一轮的写守卫
+     * 会按会话 project 找文档根 → 找不到 → 拒写。
+     * 现在只拦 create；`update{task}` 若改到别的 project 由 runner 的 failed_launch + pause 兜底（T4）。
+     */
+    if (input.sessionProjectId !== undefined && task.projectId !== input.sessionProjectId) {
+      return {
+        ok: false,
+        code: "invalid_request",
+        message:
+          `跨 project 的调度 P1 不支持：task 在 project ${task.projectId}，当前会话属于 ${input.sessionProjectId}。`
+          + "请在目标 project 的会话里建。",
+      };
+    }
 
     let session: ScheduleSession;
     if (input.session !== undefined) {
@@ -3362,6 +3383,7 @@ export function createAgentTools(ctx: ToolContext) {
       + "The item must live in the task's `schedules.md` as a heading like `## S1 检查 3000 端口` (itemId = S1); the heading text becomes the title used in the wake-up. "
       + "If the item is missing from the document the schedule is still created, but the reply carries a ⚠ warning (write the document first — '先把任务准备好再挂'). "
       + "`once` cannot use catchUp:\"latest\". Creating the same itemId of the same task twice is rejected (use update instead). "
+      + "The task must belong to this conversation's project — cross-project schedules are not supported (P1): create them from a conversation in the target project. "
       + "Side effects: writes the schedule state file under ~/.lifeos/state/schedules; never writes Task documents. "
       + "Cross-agent schedules need lifeos_schedule_other.",
     promptSnippet: "Create a schedule (wake me up at / every …) tied to a schedules.md item",
@@ -3386,6 +3408,7 @@ export function createAgentTools(ctx: ToolContext) {
         ...(params.session !== undefined ? { session: params.session as ScheduleSession } : {}),
         ...(params.task !== undefined ? { task: params.task } : {}),
         explicitSession: params.session !== undefined,
+        sessionProjectId: ctx.projectId,
       });
       if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
       const s = result.schedule;
