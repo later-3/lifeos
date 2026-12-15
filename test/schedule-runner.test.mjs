@@ -525,16 +525,39 @@ test("手动触发：未注册 → schedule_runner_not_running；注册后到期
   assert.ok(Date.parse(freshDue.nextRunAt) > Date.now(), "到期的手动执行会推进 nextRunAt");
 });
 
-test("排队中的定时项被删：该 seq 记 cancelled（removeQueued 的单点）", async () => {
+test("排队中的定时项被删：该 seq 恰好一行 cancelled（removeQueued 是唯一写者；重复删/重复补记不叠加）", async () => {
   await freshHome("lifeos-runner-cancel-");
   const schedule = await seed(def());
+  const { appendRun } = await lib();
+  const plannedAt = new Date(Date.now() - 3_000).toISOString();
+  // 真实链路的顺序：tick 先记 dispatched → 投递时忙 → 入队。这里直接复现这条账。
+  await appendRun(schedule, { seq: 1, state: "dispatched", plannedAt, firedAt: plannedAt, dueReason: "timer" });
+
   const sq = await import("../src/session-queue.ts");
   const item = await sq.enqueue("agentA", "sess-q", { text: "wake", from: scheduleOrigin(schedule, 1) });
+
+  // T5 的 delete/update 撤在途项就是这一步（只调 removeQueued，不再自己补记）
   const removed = await sq.removeQueued("agentA", "sess-q", item.id);
   assert.equal(removed.ok, true);
   await waitFor(async () => (await foldedRuns(schedule)).some((row) => row.state === "cancelled"), "cancelled 落盘");
-  const cancelled = (await foldedRuns(schedule)).find((row) => row.state === "cancelled");
-  assert.equal(cancelled.seq, 1);
+
+  const rows = await foldedRuns(schedule);
+  const cancelledRows = rows.filter((row) => row.state === "cancelled");
+  assert.equal(cancelledRows.length, 1, "只写一行 cancelled");
+  assert.equal(cancelledRows[0].seq, 1);
+  assert.equal(cancelledRows[0].plannedAt, plannedAt, "保留 dispatched 行的 plannedAt（折叠覆盖后仍能回答'哪一次'）");
+
+  // 再删一次：明确失败，不新增行
+  const again = await sq.removeQueued("agentA", "sess-q", item.id);
+  assert.equal(again.ok, false);
+  assert.equal(again.code, "queue_item_not_found");
+
+  // 防御性重复补记（T5 已不做补记；万一将来加了）→ 幂等，不叠加
+  const { settleScheduleCancelled } = await import("../src/schedule-settle.ts");
+  await import("../src/schedule-runner.ts");
+  await settleScheduleCancelled(scheduleOrigin(schedule, 1), "duplicate");
+  const after = await foldedRuns(schedule);
+  assert.equal(after.filter((row) => row.state === "cancelled").length, 1, "同一 seq 的 cancelled 不重复");
 });
 
 test("#9b new 型首次唤醒建会话并 pin：第二次唤醒复用同一条（不重复建）", async () => {
