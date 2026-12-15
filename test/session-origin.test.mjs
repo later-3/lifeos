@@ -325,3 +325,37 @@ test("T41b 每轮重算：上一轮的 Agent 身份不漏到用户的下一轮",
     void base;
   } finally { server.close(); }
 });
+
+// T1（f-97foptuixy5f/0003）：定时任务轮的来源走真实链路——
+// 落盘 origin（plain custom）→ 详情端点 author → 当前身份段。纯函数测试证明不了"接通了"（quality 1）。
+test("T43 schedule origin：详情 author=定时任务 S1；当前身份段是定时任务（T1 验收 5）", async () => {
+  const { server, base, agentId, sid, state } = await setup();
+  try {
+    const { appendTurnOrigin, currentOriginOf } = await import("../src/agent-host.ts");
+    const { speakerSection } = await import("../src/turn-origin.ts");
+    const mgr = state.session.sessionManager;
+    const origin = {
+      kind: "schedule",
+      agentId,
+      scheduleId: "lifeos--f-97foptuixy5f--0003--S1",
+      itemId: "S1",
+      task: { projectId: "lifeos", featureId: "f-97foptuixy5f", taskId: "0003" },
+      seq: 3,
+    };
+    appendTurnOrigin(mgr, origin);
+    mgr.appendMessage({ role: "user", content: [{ type: "text", text: "[S1] 每 10 分钟检查 3000 端口" }], timestamp: Date.now() });
+
+    const detail = await (await fetch(`${base}/api/agents/${agentId}/sessions/${sid}`)).json();
+    const user = detail.messages.find((m) => m.role === "user");
+    assert.equal(user?.speaker?.kind, "schedule", "读侧按真实条目配对出 speaker");
+    assert.deepEqual(
+      user?.author,
+      { kind: "schedule", id: origin.scheduleId, name: "定时任务 S1" },
+      "详情端点必经 withMessageAuthors：author 不是 undefined，也不会回落成「我」",
+    );
+    assert.equal(currentOriginOf(mgr)?.kind, "schedule", "本条 origin 立即落盘、可重算（重启后同一判据）");
+    const section = speakerSection(currentOriginOf(mgr));
+    assert.match(section, /定时任务 S1/);
+    assert.ok(!section.includes("另一个 Agent"), "模型侧不能收到 Agent 派活的措辞");
+  } finally { server.close(); }
+});

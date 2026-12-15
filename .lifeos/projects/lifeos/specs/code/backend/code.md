@@ -142,7 +142,7 @@
 
 ### 2.19 每条用户轮必须记录发起方（必须）
 
-- 规则：每轮开跑前写一条 plain custom 条目 `lifeos_turn_origin`（`{kind:"user"} | {kind:"agent", agentId, name?, via?}`），
+- 规则：每轮开跑前写一条 plain custom 条目 `lifeos_turn_origin`（五种 kind：`{kind:"user"}` / `guest` / `agent` / `batch` / `schedule`；`schedule` 是定时任务轮、**只由服务端 runner 构造**（HTTP `parseOriginInput` 不收；`parseOrigin` 缺字段 → `undefined`，不回落 user，f-97foptuixy5f · T1）），
   三条入口（HTTP / `lifeos_ask` / `lifeos_send`）与两种排队（`steer` / `followUp`）**全部覆盖**。
 - 规则：读侧 `messagesOf()` 按条目顺序配对，一条 origin 只配**紧接的那一条** user 消息（用完即清）；
   找不到 origin（老会话）回落 `{kind:"user"}`，**不猜**。
