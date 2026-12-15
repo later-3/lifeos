@@ -45,7 +45,7 @@ import {
   mergeRoomMessages, presenceOf, sendFailureTextOf, sendRoomMessage, type RoomPresence,
 } from "../api/room-view";
 import type { RoomMember, RoomMessage, RoomRecord } from "../api/rooms";
-import { addRoomMember, createRoomDm, markRoomRead, removeRoomMember } from "../api/rooms";
+import { addRoomMember, createRoomDm, loadRoomSessions, markRoomRead, removeRoomMember } from "../api/rooms";
 import { Button, EmptyState, IconButton, MicroButton } from "../design/ui";
 import { MessageSkeleton } from "../design/skeleton";
 import { AppIcon } from "../design/icons";
@@ -537,6 +537,12 @@ export function RoomView({ roomId, agents, profile, canAdmin, liveEvents, onRead
       )}
       {sessionsOpen && (
         <RoomSessionsDrawer roomId={roomId}
+          load={async (id) => {
+            // 主人调用面：LoadResult 适配成抛错（drawer 统一接 Error）。
+            const result = await loadRoomSessions(id);
+            if (!result.ok) throw new Error(failureTextOf(result.failure));
+            return result.value;
+          }}
           ownerNameOf={(ownerPrincipal) => {
             if (ownerPrincipal === undefined || ownerPrincipal === "owner:local") return profile?.name ?? "房主";
             const [, userId] = ownerPrincipal.split(":");
