@@ -357,3 +357,14 @@
     懒加载切的是渲染块不是逻辑域，拆分收益有限；而预算只剩 131 B。
   **恢复条件**：基础功能做完后 / 下次动首屏预算（#118-2）时再回来拍。
   **别删分支**：`dev/frontend-developer/lifeos/f-bhbk56tf7gmx/0029`（878ae17）与 `.../0030`（8a49165）。
+
+- [ ] #152（2026-12-15 · 用户：「我怎么看到每个 agent 下面都有访客呢？有些根本就没有被对外的吧？」）**「访客」组没有按当前 Agent 过滤**
+  事实：`frontend/src/views/guest-owner-group.tsx` 的 `load()` 调 `guestOwner.sessions()`**不带任何过滤**
+  → 后端 `GET /api/guest/sessions` 返回**全实例所有 Agent** 的访客会话；
+  而这个组是挂在**当前 Agent 左栏**里的（`App.tsx:6030`），于是**切到哪个 Agent 都看到同一批访客**。
+  数据佐证（2026-12-15 实测，`~/.lifeos/state/guest.db`）：`guest_sessions` 只有 `lifeosagent` 有 9 条，
+  其它 Agent **0 条**；但界面上每个 Agent 都显示「访客」。
+  **要做什么**：`GuestOwnerGroup` 收 `agentId`（当前 Agent）→ `guestOwner.sessions({ agentId })`；
+  本 Agent 没有访客时整组不渲染（已有 G10 守卫，只是喂了全量数据）。
+  **判据**：切到未开放的 Agent → 看不到「访客」组；切回 `lifeosagent` → 看到它自己的 9 条。
+  **附带确认**：这是**显示层缺陷**（不是越权）——点开行仍走 `onOpen(agentId, sessionId)`，读的还是那条会话的属主。
