@@ -108,6 +108,8 @@ export type RoomListItem = {
   members: Array<RoomMember & { displayName: string }>;
   lastMessage?: Pick<RoomMessage, "seq" | "authorType" | "authorId" | "text" | "createdAt">;
   unread: number;
+  /** 我的私聊未读**会话数**（R3-P2 · 0049/0050；与 `unread` 单位不同，**不相加**）。老快照/夹具没有 → 视为 0。 */
+  dmUnread?: number;
   unreadKnown: true;
 };
 
@@ -123,6 +125,8 @@ export type RoomItem = {
   readSeq: number;
   /** 当前 principal 未读条数。`unreadKnown=false` 时这个值不可用（不显示）。 */
   unread: number;
+  /** 我的私聊未读**会话数**（R3-P3）；与 `unread` 单位不同，行上分开显示，不相加。 */
+  dmUnread: number;
   /**
    * 未读数是否可信。#110a 起后端恒 true（真数）；保留字段与 `false` 分支是
    * **为将来后端可能回 false 留的出口**（如游标缺失、按成员可见性改动后）——
@@ -172,6 +176,7 @@ export async function loadRoomList(): Promise<LoadResult<RoomItem[]>> {
       ...(lastMessage !== undefined ? { lastMessage } : {}),
       readSeq: derivedReadSeq({ lastMessage, unread }),
       unread,
+      dmUnread: Math.max(0, room.dmUnread ?? 0),
       /* 契约恒 true；缺字段/非 true 走「不显示数字」的 false 出口 ——
        * 不把「没给」读成「有数」（frontend 2.32 同一纪律）。 */
       unreadKnown: room.unreadKnown === true,
@@ -202,6 +207,60 @@ export type RoomShare = {
   maxUses?: number;
   uses: number;
 };
+
+/**
+ * 建私聊（R3-P3 · 0050 契约）：`POST /api/rooms/:id/dm { agentId }`。
+ * 后端负责建/复用（0 消息的那条）→ `201 { sessionId, reused }`；前端只转译状态码
+ * （403 非成员/未登录 · 404 房间不存在 · 503 会话文件被占用等）。失败形态与 share 同款。
+ */
+export async function createRoomDm(
+  roomId: string, agentId: string,
+): Promise<LoadResult<{ sessionId: string; reused: boolean }>> {
+  const path = `/api/rooms/${encodeURIComponent(roomId)}/dm`;
+  const started = Date.now();
+  const result = await withTimeout(
+    (signal) => fetch(path, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ agentId }), signal,
+    }),
+    ROOMS_LOAD_TIMEOUT_MS, "room-dm",
+  );
+  if (!result.ok) return result;
+  const response = result.value;
+  const ms = Date.now() - started;
+  if (!response.ok) return { ok: false, failure: await httpFailureOf(response, "room-dm", ms) };
+  try {
+    const body = await response.json() as { sessionId?: unknown; reused?: unknown };
+    if (typeof body.sessionId !== "string" || body.sessionId === "") {
+      return { ok: false, failure: { kind: "http", status: response.status, label: "room-dm", ms, detail: "响应缺少 sessionId" } };
+    }
+    return { ok: true, value: { sessionId: body.sessionId, reused: body.reused === true } };
+  } catch {
+    return { ok: false, failure: { kind: "http", status: response.status, label: "room-dm", ms, detail: "非 JSON 响应" } };
+  }
+}
+
+/** 房间下会话列表的一行（R3-P2.1 · 0051 契约照抄，别猜名）。 */
+export type RoomSessionItem = {
+  sessionId: string;
+  agentId: string;
+  /** public = 公屏（每 agent 一条）；private = 私聊（ownerPrincipal 是会话属主）。 */
+  kind: "public" | "private";
+  /** 仅 private：会话属主（`owner:local` = 房主自己，其他 = guest id）。 */
+  ownerPrincipal?: string;
+  title: string;
+  lastActivityAt?: string;
+  /** 这条会话的未读消息数（列表自带，不用再查）。 */
+  unread: number;
+};
+
+/** 房间下会话列表（R3-P3 · 0051 契约）：公屏 + 我能看到的私聊（房主全部 / 成员只有自己的）。 */
+export async function loadRoomSessions(roomId: string): Promise<LoadResult<RoomSessionItem[]>> {
+  const listed = await fetchJsonWithTimeout<{ items?: RoomSessionItem[] }>(
+    `/api/rooms/${encodeURIComponent(roomId)}/sessions`, ROOMS_LOAD_TIMEOUT_MS, "room-sessions");
+  if (!listed.ok) return listed;
+  return { ok: true, value: Array.isArray(listed.value.items) ? listed.value.items : [] };
+}
 
 /**
  * 当前有效链接（R2·W3 · 0018）：`GET /api/rooms/:id/share`。

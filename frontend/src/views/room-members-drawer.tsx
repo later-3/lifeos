@@ -40,9 +40,14 @@ export type RoomMembersDrawerProps = {
   onAddAgents?: (agentIds: string[]) => Promise<void>;
   /** 移出：面板内二次确认后调用；resolve = 成功（宿主刷新成员，行消失）。 */
   onRemove?: (member: RoomMember) => Promise<void>;
+  /**
+   * 点 Agent 行开私聊（R3-P3 · 0032）：只对 Agent 行给（用户间私聊是 R5）；
+   * 宿主负责 POST /dm 与打开会话。不传 = 不给入口（访客只读形态暂不传，R5 再接）。
+   */
+  onDmAgent?: (agentId: string) => void;
 };
 
-export function RoomMembersDrawer({ members, nameOfMember, avatarOf, onClose, agentOptions, onAddAgents, onRemove }: RoomMembersDrawerProps) {
+export function RoomMembersDrawer({ members, nameOfMember, avatarOf, onClose, agentOptions, onAddAgents, onRemove, onDmAgent }: RoomMembersDrawerProps) {
   const canManage = onRemove !== undefined && onAddAgents !== undefined;
   // 已在房的 Agent 不再出现在可选清单里（重复添加后端也拒：同名拒绝，store.ts:407）。
   const joinedAgentIds = new Set(members.filter((m) => m.principalType === "agent").map((m) => m.principalId));
@@ -118,6 +123,13 @@ export function RoomMembersDrawer({ members, nameOfMember, avatarOf, onClose, ag
                 <span className="shrink-0 text-micro text-ink-500" title={member.joinedAt}>
                   {relativeTime(member.joinedAt)}
                 </span>
+                {/* 私聊入口（R3-P3）：只对 Agent 行（用户间私聊是 R5；房主本人行 role=owner 不给）。 */}
+                {member.principalType === "agent" && onDmAgent !== undefined && (
+                  <MicroButton onClick={() => onDmAgent(member.principalId)}
+                    data-testid={`room-member-dm-${member.principalId}`}>
+                    私聊
+                  </MicroButton>
+                )}
                 {removable && (
                   <MicroButton tone="danger" onClick={() => { setRemoveError(undefined); setConfirmRemove(member); }}
                     data-testid={`room-member-remove-${member.principalId}`}>

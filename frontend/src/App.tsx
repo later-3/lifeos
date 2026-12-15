@@ -5768,7 +5768,13 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 <LazyPanel loading={<ListSkeleton rows={4} />}>
                   <RoomsPanel reloadToken={roomsReloadToken} onSummary={setRoomsSummary}
                     selectedRoomId={selectedRoomId} onSelect={setSelectedRoomId}
-                    agents={agents} profile={profile} canAdmin={caps.canAdmin} liveEvents={liveEvents} />
+                    agents={agents} profile={profile} canAdmin={caps.canAdmin} liveEvents={liveEvents}
+                    onOpenSession={(openAgentId, openSessionId) => {
+                      // 私聊/房间会话点开后回到普通会话模式（房间 portal 会盖住聊天列，先退出再开）。
+                      setRoomsMode(false);
+                      const owner = agentFor(openAgentId);
+                      if (owner !== undefined) void openSession(owner, openSessionId);
+                    }} />
                 </LazyPanel>
               </div>
             ) : (

@@ -69,6 +69,11 @@ export type RoomsPanelProps = {
   canAdmin: boolean;
   /** App 的那一条事件通道（房间视图订阅 room_message / room_turn；不新开连接）。 */
   liveEvents: RoomLiveEvents;
+  /**
+   * 打开一条会话（R3-P3 · 0032）：私聊/房间会话列表点击后，宿主切出房间模式、
+   * 复用现有会话视图（App 的 openSession）——本 chunk 不造第二个会话页。
+   */
+  onOpenSession: (agentId: string, sessionId: string) => void;
 };
 
 /**
@@ -155,10 +160,17 @@ function RoomRow({ item, selected, onSelect, agents, profile }: {
       titleLead={<AppIcon name="users" size={14} />}
       participants={<RoomMembersToken members={room.members} agents={agents} profile={profile} />}
       meta={<>{room.members.length} 位成员 · {time}</>}
-      /* 未读徽标：`unreadKnown === false`（未知）不显示数字 —— 未知 ≠ 0。
-       * #110a 起后端恒 true，这是将来后端可能回 false 留的出口（不是活分支）。 */
-      status={item.unreadKnown && item.unread > 0
-        ? <UnreadBadge count={item.unread} label={`${room.title}：${item.unread} 条未读`} />
+      /* 未读徽标（R3-P3）：两个数**分开显示、不相加**（单位不同：条数 vs 会话数，store.ts:300）。
+       * 0 不显示；aria/title 各自说明（「公屏 N 条未读」「私聊 M 个会话」）。
+       * `unreadKnown === false`（未知）不显示数字 —— 未知 ≠ 0（#110a 起后端恒 true，非活分支）。 */
+      /* 未读徽标（R3-P3）：两个数**分开显示、不相加**（单位不同：条数 vs 会话数，store.ts:300）。
+       * 0 不显示；aria/title 各自说明（「公屏 N 条未读」「私聊 M 个会话」）。
+       * `unreadKnown === false`（未知）不显示数字 —— 未知 ≠ 0（#110a 起后端恒 true，非活分支）。 */
+      status={item.unreadKnown && (item.unread > 0 || item.dmUnread > 0)
+        ? <span className="flex items-center gap-1" data-testid={`room-unread-${room.id}`}>
+            {item.unread > 0 && <UnreadBadge count={item.unread} label={`${room.title}：公屏 ${item.unread} 条未读`} />}
+            {item.dmUnread > 0 && <UnreadBadge count={item.dmUnread} label={`${room.title}：私聊 ${item.dmUnread} 个会话`} />}
+          </span>
         : undefined} />
   );
 }
@@ -261,7 +273,7 @@ function RoomCreatePanel({ agents, onClose, onCreated }: {
   );
 }
 
-export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, agents, profile, canAdmin, liveEvents }: RoomsPanelProps) {
+export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, agents, profile, canAdmin, liveEvents, onOpenSession }: RoomsPanelProps) {
   /** `undefined` = 还没加载过（不是"没有房间"）。 */
   const [items, setItems] = useState<RoomItem[] | undefined>(undefined);
   const [ready, setReady] = useState(false);
@@ -331,7 +343,7 @@ export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, a
    * 对账走 `retry` 同一条 effect（旧请求会被 `cancelled` 守卫丢弃），内容优先下用户看不到闪烁。
    */
   const onCreated = useCallback((room: RoomRecord) => {
-    const item: RoomItem = { room, readSeq: 0, unread: 0, unreadKnown: true };
+    const item: RoomItem = { room, readSeq: 0, unread: 0, dmUnread: 0, unreadKnown: true };
     setItems((previous) => [item, ...(previous ?? []).filter((existing) => existing.room.id !== room.id)]);
     setCreateOpen(false);
     onSelect(room.id);
@@ -385,7 +397,8 @@ export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, a
         {/* 房间视图整块在 lazy chunk 里（本文件被 lazy import）；portal 进聊天列，覆盖 header/main/footer。 */}
         {selectedRoomId !== undefined && (
           <RoomViewPortal key={selectedRoomId} roomId={selectedRoomId} agents={agents}
-            {...(profile !== undefined ? { profile } : {})} canAdmin={canAdmin} liveEvents={liveEvents} onRead={onRead} onClose={() => onSelect(undefined)} />
+            {...(profile !== undefined ? { profile } : {})} canAdmin={canAdmin} liveEvents={liveEvents} onRead={onRead} onClose={() => onSelect(undefined)}
+            onOpenSession={onOpenSession} />
         )}
         {/* 建房面板（F5）：入口在列头（本组件 portal 进去）与空态，实现只此一份。 */}
         {createOpen && (
