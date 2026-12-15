@@ -277,3 +277,13 @@
   4. 产出：一份「核对表」（哪份文档、核了几条、改了几条）放 `knowledge/` 或 `cases/`。
   **判据**：能指出"哪几份重读了"，且 `#146` 的门禁能扫出 0 处悬空引用。
   **状态**：已登记，**等 #146 门禁落地后一起做**（先有尺子，再量）。
+
+- [ ] #148（2026-12-15 · 用户问"完整历史里 prompt 分几个区"时发现）**`PROMPT_REGIONS` 漏登记两个区 → 完整历史显示「未登记区域」**
+  事实（会话文件 290 条 system 消息累计出的 section 集合）：实际有 8 个 section
+  （`preamble / skills / cwd / tools / rules / lifeos_interaction_harness / lifeos_current_speaker / docs`），
+  而 `frontend/src/api/prompt-regions.ts` 的 `PROMPT_REGIONS` 只登记 6 个 →
+  **`lifeos_current_speaker`（本轮谁在说话）** 与 **`docs`（Pi 文档索引）** 落到「未登记区域」红标。
+  代码注释自己写了「P1 会补：未登记区红标 + 测试（payload 出现未登记 section 就失败）」——**测试没写**。
+  **要做什么**：① 补登记两个区（label + owner + assembledBy + code）；
+  ② **门禁测试**：`buildPromptParts` 产出的 section key 必须全在 `PROMPT_REGIONS`（反则红）。
+  **判据**：删掉登记里一条 → 测试红；完整历史不再出现「未登记区域」。
