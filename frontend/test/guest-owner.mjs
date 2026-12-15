@@ -58,14 +58,37 @@ const ROWS = [
   },
 ];
 
+/** 已注册用户（#152）：gu3 注册了但没会话（验收 3）；gu4 的邀请码不含 lifeosagent（验收 4）。 */
+const USERS = [
+  { id: "gu1", inviteId: "gi_x", username: "小明", email: "ming@example.com", status: "active", createdAt: iso(30 * 24 * 60 * 60 * 1000), lastSeenAt: iso(10 * 60 * 1000) },
+  { id: "gu2", inviteId: "gi_y", username: "老张", email: "zhang@example.com", status: "active", createdAt: iso(20 * 24 * 60 * 60 * 1000), lastSeenAt: iso(5 * 60 * 60 * 1000) },
+  { id: "gu3", inviteId: "gi_z", username: "小陈", email: "chen@example.com", status: "active", createdAt: iso(2 * 24 * 60 * 60 * 1000) },
+  { id: "gu4", inviteId: "gi_w", username: "小李", email: "li@example.com", status: "active", createdAt: iso(1 * 24 * 60 * 60 * 1000) },
+  { id: "gu5", inviteId: "gi_x", username: "老周", email: "zhou@example.com", status: "disabled", createdAt: iso(5 * 24 * 60 * 60 * 1000), disabledAt: iso(1 * 24 * 60 * 60 * 1000) },
+  { id: "gu6", inviteId: "gi_y", username: "小吴", email: "wu@example.com", status: "pending", createdAt: iso(2 * 60 * 60 * 1000) },
+];
+/** 邀请码（#152 join 用）：gi_z 只开放给 lifeosagent（小陈显示）；gi_w 开放给不在列表里的 ag3（小李哪都不显示，且 ag2 真 0 访客）。 */
+const INVITES = [
+  { id: "gi_x", code: "AXQM9XPW4TRZ", allowed: [{ agentId: "lifeosagent", projectId: "workspace" }], readOnly: true, autoReply: true, requireApproval: false, expiresAt: iso(-7 * 24 * 60 * 60 * 1000), uses: 1, createdAt: iso(30 * 24 * 60 * 60 * 1000) },
+  { id: "gi_y", code: "BYQM9XPW4TRZ", allowed: [{ agentId: "lifeosagent", projectId: "workspace" }], readOnly: true, autoReply: true, requireApproval: false, expiresAt: iso(-7 * 24 * 60 * 60 * 1000), uses: 1, createdAt: iso(20 * 24 * 60 * 60 * 1000) },
+  { id: "gi_z", code: "CZQM9XPW4TRZ", allowed: [{ agentId: "lifeosagent", projectId: "workspace" }], readOnly: true, autoReply: true, requireApproval: false, expiresAt: iso(-7 * 24 * 60 * 60 * 1000), uses: 1, createdAt: iso(2 * 24 * 60 * 60 * 1000) },
+  { id: "gi_w", code: "DWQM9XPW4TRZ", allowed: [{ agentId: "ag3", projectId: "workspace" }], readOnly: true, autoReply: true, requireApproval: false, expiresAt: iso(-7 * 24 * 60 * 60 * 1000), uses: 1, createdAt: iso(1 * 24 * 60 * 60 * 1000) },
+];
+/** 待批准（T-A5）：gr1 挂在本 Agent 会话 gs_a1 上；gr2 挂在别的 Agent 的会话上——只该显示 1 条。 */
+const PENDING = [
+  { id: "gr1", sessionId: "gs_a1", text: "帮我看看这个", state: "pending", createdAt: iso(20 * 60 * 1000), user: { id: "gu1", username: "小明" }, invite: { id: "gi_x", note: null } },
+  { id: "gr2", sessionId: "gs_other", text: "别家的回复", state: "pending", createdAt: iso(15 * 60 * 1000), user: { id: "gu4", username: "小李" }, invite: { id: "gi_w", note: null } },
+];
+
 const browser = await chromium.launch({ headless: true });
 
 async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
   const json = (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
   let failedOnce = false;
-  /** 重拉计数（T11/T12/T13 的打桩断言用）。 */
-  const state = { sessionsLoads: 0, repliesLoads: 0 };
+  /** 重拉计数（T11/T12/T13 的打桩断言用）；lastAgentQuery 记录 sessions 最近一次带的 ?agent=（T-A1）。 */
+  const state = { sessionsLoads: 0, repliesLoads: 0, lastAgentQuery: undefined };
   const AGENT = { schemaVersion: 1, id: "lifeosagent", name: "Life OS Agent", defaultProjectId: "workspace" };
+  const AGENT2 = { schemaVersion: 1, id: "ag2", name: "Second Agent", defaultProjectId: "workspace" };
   const PROJECT = { id: "workspace", name: "workspace", isDefault: true };
   const row = {
     sessionId: "gs_a1", title: { raw: "怎么开始看这个项目", display: "怎么开始看这个项目" }, project: PROJECT,
@@ -78,7 +101,7 @@ async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
     return path.startsWith("/api/") && !path.startsWith("/api/guest/invite/");
   }, async (route) => {
     const path = new URL(route.request().url()).pathname;
-    if (path === "/api/agents") return json(route, { items: [AGENT] });
+    if (path === "/api/agents") return json(route, { items: [AGENT, AGENT2] });
     if (path === "/api/profile") return json(route, { id: "xu", name: "xu" });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [PROJECT] });
     if (/\/groups$/.test(path)) return json(route, { items: [{ project: PROJECT, sessions: [row] }] });
@@ -90,14 +113,19 @@ async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
     }
     if (path === "/api/guest/sessions") {
       state.sessionsLoads += 1;
+      const url = new URL(route.request().url());
+      state.lastAgentQuery = url.searchParams.get("agent");
       if (ownerFail && !failedOnce) { failedOnce = true; return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: { code: "internal", message: "读不到访客会话" } }) }); }
-      return json(route, { items: empty ? [] : ROWS });
+      // ag2 没有任何访客会话（验收 1/2 的 mock 侧）；lifeosagent 返回全量夹具。
+      return json(route, { items: empty || state.lastAgentQuery === "ag2" ? [] : ROWS });
     }
-    // 待批准子块（T3）也会拉；这里没有回复数据，只计数（T11 要断言它跟着重拉）。
+    // 待批准子块（T3）也会拉；这里带两条（gr1 挂本 Agent 会话、gr2 挂别家），前端该只显示 gr1（T-A5）。
     if (path === "/api/guest/replies" && route.request().method() === "GET") {
       state.repliesLoads += 1;
-      return json(route, { items: [] });
+      return json(route, { items: empty ? [] : PENDING });
     }
+    if (path === "/api/guest/users") return json(route, { items: empty ? [] : USERS });
+    if (path === "/api/guest/invites") return json(route, { items: empty ? [] : INVITES });
     return json(route, { items: [] });
   });
   return state;
@@ -112,14 +140,30 @@ async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
   check("T1 左栏出现「访客」组", (await page.locator('[data-testid="guest-owner-group"]').count()) === 1);
 
   const headerText = await page.locator('[data-testid="guest-owner-header"]').innerText().catch(() => "");
-  check("T2 组头显示计数（3）", /访客/.test(headerText) && /3/.test(headerText), headerText.replace(/\n/g, " | "));
+  // 152：头部计数是访客人数（小明 + 老张 + 小陈 + 老周 = 4）；用户行只给用户名/会话数/状态点。
+  check("T2 组头显示访客人数（4）", /访客/.test(headerText) && /4/.test(headerText), headerText.replace(/\n/g, " | "));
 
   await page.waitForSelector('[data-testid="guest-owner-user"]', { timeout: 8000 }).catch(() => {});
   const userCount = await page.locator('[data-testid="guest-owner-user"]').count();
-  check("T3 展开组 → 用户列表（2 人）", userCount === 2, `${userCount} 人`);
+  check("T3 展开组 → 用户列表（4 人）", userCount === 4, `${userCount} 人`);
+
+  // T-A7（2026-12-15 追加）：用户行收紧为「N 条 / 还没开始」，不再有「最近 X」（时间在会话行里）。
+  const rowText = await page.locator('[data-testid="guest-owner-group"]').innerText();
+  check("T-A7 用户行无「最近」（只用户名+条数+状态点）", !/最近/.test(rowText) && /2 条/.test(rowText), rowText.replace(/\n/g, " | ").slice(0, 140));
+
+  // T-A5（#152）：待批准只计当前 Agent 会话上的（gr1 挂 gs_a1 显示；gr2 挂 gs_other 不显示）。
+  const pendingCount = await page.locator('[data-testid="guest-pending-count"]').innerText().catch(() => "");
+  check("T-A5 待批准只计本 Agent 会话的（1 条）", pendingCount.trim() === "1", `count=${pendingCount}`);
 
   const bodyText = await page.locator('[data-testid="guest-owner-group"]').innerText();
-  check("T4 不显示邀请码明文（只有用户名）", /小明/.test(bodyText) && !/inv_x|inv_y/.test(bodyText), bodyText.replace(/\n/g, " | ").slice(0, 120));
+  check("T4 不显示邀请码明文（只有用户名）", /小明/.test(bodyText) && !/inv_x|inv_y|gi_w/.test(bodyText), bodyText.replace(/\n/g, " | ").slice(0, 120));
+  // 验收 3/4（#152）：注册了没会话的小陈显示「还没开始」；邀请码不含本 Agent 的小李不出现。
+  check("T-A3 无会话用户显示「还没开始」", /小陈/.test(bodyText) && /还没开始/.test(bodyText), bodyText.replace(/\n/g, " | ").slice(0, 160));
+  check("T-A4 邀请码不含本 Agent 的用户不出现", !/小李/.test(bodyText), bodyText.replace(/\n/g, " | ").slice(0, 160));
+  // 2026-12-15 architect 拍板：不列 disabled（设置里看全量）；pending 列且带「待批准」。
+  check("T-A6 disabled 用户不出现（老周）", !/老周/.test(bodyText), bodyText.replace(/\n/g, " | ").slice(0, 140));
+  const wuRow = await page.locator('[data-testid="guest-owner-user"][data-user-id="gu6"]').innerText().catch(() => "");
+  check("T-A6a pending 用户出现且带「待批准」标记", /小吴/.test(wuRow) && /待批准/.test(wuRow), wuRow.replace(/\n/g, " | "));
 
   // 展开小明 → 会话（今天/昨天）
   await page.locator('[data-testid="guest-owner-user"]').filter({ hasText: "小明" }).first().getByRole("button").first().click();
@@ -158,8 +202,9 @@ async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
   check("T11 window.focus → 静默重拉访客列表与待批准",
     afterFocus.sessions > before.sessions && afterFocus.replies > before.replies,
     `${JSON.stringify(before)} → ${JSON.stringify(afterFocus)}`);
+  await page.waitForSelector('[data-testid="guest-owner-user"]', { timeout: 8000 }).catch(() => {});
   const stillShown = await page.locator('[data-testid="guest-owner-user"]').count();
-  check("T12 重拉是静默的（列表不清空、不闪骨架）", stillShown === 2, `${stillShown} 人`);
+  check("T12 重拉是静默的（列表不清空、不闪骨架）", stillShown === 4, `${stillShown} 人`);
 
   // 页面不可见 → visibilitychange 不触发重拉
   await page.evaluate(() => {
@@ -196,7 +241,28 @@ async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
   check("T9 错态可见并带重试", (await page.locator('[data-testid="guest-owner-error"]').count()) === 1);
   await page.getByRole("button", { name: "重试" }).first().click();
   await page.waitForSelector('[data-testid="guest-owner-user"]', { timeout: 8000 }).catch(() => {});
-  check("T10 重试后恢复出用户", (await page.locator('[data-testid="guest-owner-user"]').count()) === 2);
+  check("T10 重试后恢复出用户", (await page.locator('[data-testid="guest-owner-user"]').count()) === 4);
+  await context.close();
+}
+
+/* #152 验收 1/2/6：切到没有访客的 Agent → 组整组消失；请求必须带 ?agent=。 */
+{
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+  const page = await context.newPage();
+  const state = await bootstrap(page);
+  await page.goto(APP_URL, { waitUntil: "networkidle" });
+  await page.waitForSelector('[data-testid="guest-owner-group"]', { timeout: 8000 }).catch(() => {});
+  check("T-A1 访客会话请求带 ?agent=lifeosagent", state.lastAgentQuery === "lifeosagent", `agent=${state.lastAgentQuery}`);
+  // 切到第二个 Agent（ag2：mock 里 0 会话、邀请码也不含它）。
+  await page.locator('[data-shot-mask="agent-rows"] [role="button"]').nth(1).click();
+  await page.waitForSelector('[data-testid="guest-owner-group"]', { state: "detached", timeout: 8000 }).catch(() => {});
+  const gone = await page.locator('[data-testid="guest-owner-group"]').count();
+  check("T-A2 切到无访客的 Agent → 组整组消失（验收 1/6）", gone === 0 && state.lastAgentQuery === "ag2", `group=${gone} agent=${state.lastAgentQuery}`);
+  // 切回 lifeosagent → 组回来，仍是那 3 人（验收 2）。
+  await page.locator('[data-shot-mask="agent-rows"] [role="button"]').first().click();
+  await page.waitForSelector('[data-testid="guest-owner-user"]', { timeout: 8000 }).catch(() => {});
+  const back = await page.locator('[data-testid="guest-owner-user"]').count();
+  check("T-A2a 切回 lifeosagent → 组回来（4 人，验收 2）", back === 4 && state.lastAgentQuery === "lifeosagent", `users=${back} agent=${state.lastAgentQuery}`);
   await context.close();
 }
 
