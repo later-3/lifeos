@@ -4,7 +4,7 @@
 >
 > 实现：`src/schedules.ts`（基线 `main @ 26a8f84` 之后新增）· 测试：`test/schedules.test.mjs`（17 条）。
 > 设计规格：`projects/lifeos/features/f-97foptuixy5f/docs/14-定时模块设计-v10.md` §2 / §3 / §6。
-> 本文只写**现在事实**：数据在哪、形状是什么、谁写谁读、哪些语义已经锁在测试里。tick/deliver/settle（T3）与 8 个工具（T4）还没落地。
+> 本文只写**现在事实**：数据在哪、形状是什么、谁写谁读、哪些语义已经锁在测试里。执行器（tick/deliver/settle）见 §7；8 个工具（T5）另见。
 
 ## 1 落盘位置
 
@@ -76,7 +76,53 @@
 - T3 追加终态行时必须**带上 `plannedAt`/`firedAt`**（`Run` 的落盘形状是必填；settle 从 dispatched 行取）。§5 的示例只写了 `{seq, state, endedAt, turnId}`，实现按 §2 收紧。
 - 定义文件坏 / 文件名与内部 `id`/`agentId` 不一致 → `loadSchedules` 跳过并 `log.warn`；runs 的坏行逐行跳过并 warn。一条坏数据不拖垮整轮 tick。
 
-## 7 失效条件
+## 7 执行器（T4 · `src/schedule-runner.ts`）
+
+> 实现：`src/schedule-runner.ts` + 接缝 `src/schedule-settle.ts`（终态写入注入）+ `src/schedule-fire.ts`（手动触发，T5 的文件）；测试 `test/schedule-runner.test.mjs`（14 条）。
+
+### 7.1 tick（60s 自排，`startScheduleRunner` 由 `main.ts` 一行启动；`LIFEOS_SCHEDULE_RUNNER=off` 时不启动）
+
+| 段 | 时机 | 动作 | 位置 |
+|---|---|---|---|
+| ① 冻结闸 | 每轮开头 | `isFrozen()` → 整轮跳过，不记账不推进（N11） | `tickBody` :169 |
+| ② 对账 | 仅首轮 | fold 后**所有** `dispatched` 行，`firedAt < PROCESS_STARTED_AT` → `failed_launch("进程中断")` | `reconcileInterrupted` :214 |
+| ③ 到期 | 每条 due | `dueAt = 最后一个 ≤ now 的计划时刻` → catchUp → coalesced → `fireDue` | `handleDue` :242 |
+| ④ 落盘 | 每轮 | `lastTickAt` → `state/schedules/.runner.json`（停摆检测基准） | `saveRunnerLastTick` |
+| ⑤ 兜底 | 每轮 | 扫盘（`listQueueOwners`）；**队首**是定时项且会话空闲 → `resumeQueue`；非 `session_running` 的失败 → 撤项 + 暂停 + 通知 | `sweepQueueBackstop` :499 |
+
+tick 与手动触发共用一把串行闸（`withTickGate`）——并发触发串行处理，不会两条投递同时判同一批调度。
+
+### 7.2 两条实现级事实（容易改错）
+
+1. **推进 `nextRunAt` 在投递之前**：`dispatchToSession` 不等整轮结束，失败结算可能先于 tick 写盘；先推进后，`settleTurn` 的 `min(现有, now+backoff)` 才有效（`fireDue` :317）。
+2. **终态行保留 `plannedAt`/`firedAt`**（取同 seq 的 `dispatched` 行），结束时刻写 `endedAt`：`foldRuns` 同 seq 取最后一行，不保留就把“何时下发”覆成“何时结算”了。
+
+### 7.3 九个状态的写者（一条一处）
+
+| 状态 | 谁在什么时机写 | 位置 |
+|---|---|---|
+| `dispatched` | tick 到期 / 手动触发，**投递前** | `fireDue` :317 |
+| `completed` / `aborted` / `failed` | 回合 finally（`ending` 三条路） | `agent-host.ts` :1681 → `settleTurn` :545 |
+| `failed_launch` | ①首轮对账 ②`deliver` 的 terminal ③`runTurn` 回报 `{ok:false}`（会话/队列下发）④队列单条下发失败/抛错 | `reconcileInterrupted` / `terminal` / `session-dispatch.ts:156` / `agent-host.ts:3029` / `queue-dispatch.ts:149,173` |
+| `missed` | tick 补账（none 整段 / latest 前面几个）+ 手动触发到期时补前面几个 | `handleDue` :255/:270 |
+| `coalesced` | tick 到期且队列**任意位置**已有本调度的未下发项 | `handleDue` :283 |
+| `cancelled` | `removeQueued` 删掉定时项（用户删 / delete / update 改 session 都走它） | `session-queue.ts:368` |
+| `config_changed` | `lifeos_schedule_update`（T5） | — |
+
+`sessionMeta.activeTaskId` 与会话列表**不**按 origin 读（仍读指针）；按 origin 的只有四处：`getParts`、写守卫 `getTaskId`/`getFeatureId`、`customTools.taskId`（`agent-host.ts` :317/:352/:360/:402）。
+
+### 7.4 手动触发（`lifeos_schedule_run`）
+
+- 契约在 `src/schedule-fire.ts`：`fireManualSchedule({agentId, scheduleId})`；未注册（runner 未启动）→ `schedule_runner_not_running`，不伪造执行。
+- runner 侧 `fireNow`：与 tick 共用串行闸；**到期**按 tick 同一条 due 路径（含补 missed）并推进；**未到期**只多发一条（`plannedAt = now`）且**不推进**。不判 `coalesced`（显式意图）。
+
+### 7.5 边界
+
+- **跨 project 的调度不支持**：读点用 `origin.task.projectId`，但写守卫的 `projectId` 固定在会话所属 project。跨 project 的调度会让守卫看错文档根（登记 todo，等架构师定边界）。
+- 暂停通知用 `NoticeKind = "turn_error"`（不新增第五种）。
+- 一次运行超过间隔 = 背靠背（不堆积），与 v10 §12 一致。
+
+## 8 失效条件
 
 - `docs/14` 的 §2/§6 改了形状或时间语义 → 本文与实现一起改；
 - T3/T4 落地后，tick 的写点（`dispatched`/`missed`/`coalesced`）与工具的 `config_changed` 会补进「谁写」的链路，本文只写数据层。

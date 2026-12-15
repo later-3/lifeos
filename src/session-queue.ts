@@ -15,11 +15,12 @@
 //
 // 与 `session-views.json` / `review-viewed` 同：`writeTextAtomic`（tmp+rename）；
 // 目录 `AGENTS.md` 用 `wx` 写一次，不覆盖。
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { writeTextAtomic } from "./atomic-file.ts";
 import { resolveHome } from "./home.ts";
 import { isSafeSegment } from "./safe-segment.ts";
+import { settleScheduleCancelled } from "./schedule-settle.ts";
 import { log } from "./logging.ts";
 import { IMAGE_MIME_TYPES, type ImageMimeType } from "./image-input.ts";
 import type { TurnOrigin } from "./turn-origin.ts";
@@ -348,14 +349,50 @@ export async function restoreAt(agentId: string, sessionId: string, item: QueueI
 
 /** 删除一条（`not_found` 是明确的失败，不是静默成功）。 */
 export async function removeQueued(agentId: string, sessionId: string, itemId: string): Promise<{ ok: true; items: QueueItem[] } | { ok: false; code: "queue_item_not_found" }> {
-  return await serial(agentId, sessionId, async () => {
+  const outcome = await serial(agentId, sessionId, async () => {
     const queue = await readQueue(agentId, sessionId);
+    const removed = queue.items.find((item) => item.id === itemId);
     const items = queue.items.filter((item) => item.id !== itemId);
-    if (items.length === queue.items.length) return { ok: false, code: "queue_item_not_found" as const };
+    if (items.length === queue.items.length) return { ok: false as const, code: "queue_item_not_found" as const, removed: undefined };
     await writeQueue({ ...queue, items });
     emit({ ...queue, items });
-    return { ok: true as const, items };
+    return { ok: true as const, items, removed };
   });
+  /*
+   * 定时项被删 = 那条唤醒**不会再有结局**（N3）：记 `cancelled`，否则该 seq 永远停在 dispatched。
+   * 放在 serial 锁外：终态写者要读 runs（`schedules.ts`），不该占着队列的写锁做无关 IO。
+   * `settleScheduleCancelled` 自己不抛（schedule-settle 吞异常并记日志）。
+   */
+  if (outcome.ok) {
+    const from = outcome.removed?.from;
+    if (from?.kind === "schedule") await settleScheduleCancelled(from, "queue_item_removed");
+    return { ok: true, items: outcome.items };
+  }
+  return { ok: false, code: outcome.code };
+}
+
+/**
+ * 所有**存在队列文件的**会话（兜底扫盘用，`schedule-runner.ts` 的 tick 第 ⑤ 段）。
+ *
+ * 为什么扫盘而不是扫内存：重启后带队列的会话不在内存里（`state.sessions` 是进程态）——
+ * 只扫内存会漏的正是“上次进程 abort 后走开”的那一类（N1）。
+ */
+export async function listQueueOwners(): Promise<Array<{ agentId: string; sessionId: string }>> {
+  const root = join(resolveHome(), "state", "queued");
+  const agents = await readdir(root, { withFileTypes: true }).catch(() => []);
+  const owners: Array<{ agentId: string; sessionId: string }> = [];
+  for (const agent of agents) {
+    if (!agent.isDirectory() || !isSafeSegment(agent.name)) continue;
+    const dir = join(root, agent.name);
+    const files = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const file of files) {
+      if (!file.isFile() || !file.name.endsWith(".json")) continue;
+      const sessionId = file.name.slice(0, -".json".length);
+      if (!isSafeSegment(sessionId)) continue;
+      owners.push({ agentId: agent.name, sessionId });
+    }
+  }
+  return owners;
 }
 
 /** 改一条的文本。 */

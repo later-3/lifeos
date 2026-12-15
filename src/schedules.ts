@@ -282,6 +282,11 @@ async function ensureRuntimeNote(): Promise<void> {
   await writeFile(join(schedulesRoot(), "AGENTS.md"), STATE_NOTE, { flag: "wx", mode: 0o600 }).catch(() => undefined);
 }
 
+/** 确保运行根目录与说明文件存在（runner 写 `.runner.json` 前调；与 `appendRun` / `writeSchedule` 同一份说明）。 */
+export async function ensureSchedulesDir(): Promise<void> {
+  await ensureRuntimeNote();
+}
+
 /** 同一个 key 上的写操作串行化：并发 append 不互相覆盖、并发写定义不撕裂。 */
 const locks = new Map<string, Promise<unknown>>();
 

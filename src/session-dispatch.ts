@@ -42,6 +42,7 @@
 // HTTP 版还有第三条"带 behavior 进队列"，本模块没有队列，所以只给两条。
 import { getSession, nameSessionFromFirstMessage, reserveTurn, runTurn } from "./agent-host.ts";
 import { isFrozen } from "./session-runtime.ts";
+import { settleScheduleLaunchFailed } from "./schedule-settle.ts";
 import type { ImageAttachment } from "./image-input.ts";
 import { log } from "./logging.ts";
 import type { TurnOrigin } from "./turn-origin.ts";
@@ -146,6 +147,14 @@ export async function dispatchToSession(input: DispatchInput): Promise<DispatchR
     void log[level]("dispatch", "dispatchToSession", `占位成功但 runTurn 回报 ${result.reason}`, {
       details: { agentId, sessionId, reason: result.reason },
     });
+    /*
+     * 第四条终态入口（T4 · v10 §4.3）：定时唤醒的 `runTurn` 没起来 → 这条 run 不能永远停在 dispatched。
+     * `session_running` 会在 `deliver` 里被当成“忙”重入队（那里先判过 `sessionBusyOf`，走到这里是竞态）；
+     * 到这里说明连入队都没成——如实记 failed_launch（不计失败、不暂停）。
+     */
+    if (input.origin?.kind === "schedule") {
+      void settleScheduleLaunchFailed(input.origin, `run_turn_${result.reason}`);
+    }
   }).catch((error: unknown) => {
     void log.error("dispatch", "dispatchToSession", "runTurn 抛出未捕获错误", {
       details: { agentId, sessionId, message: error instanceof Error ? error.message : String(error) },

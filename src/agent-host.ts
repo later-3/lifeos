@@ -52,6 +52,7 @@ export type { AgentEvent } from "./events.ts";
 export type { RunSnapshot } from "./session-runtime.ts";
 
 import { activeScopeOf, activeTaskIdOf, setSessionScope, type SessionScope } from "./session-scope.ts";
+import { settleScheduleLaunchFailed, settleScheduleTurn } from "./schedule-settle.ts";
 import { readInvite as readGuestInvite } from "./guest/invites.ts";
 import { DEFAULT_FEATURE_ID, readFeatureTitle } from "./feature.ts";
 
@@ -313,10 +314,22 @@ async function createHostedSession(
   // 身份同理（Task 0014 · D8′）：每轮从最新的 `lifeos_turn_origin` 重算，不把上一轮的身份漏到这一轮。
   const getParts = async (): Promise<Awaited<ReturnType<typeof buildPromptParts>>> => {
     const scope = activeScopeOf(sessionManager, projectId);
-    // T0：装配读点唯一来源 = 会话指针（`activeScopeOf`）。内存腿已删——指针是唯一事实源。
-    const currentTaskId = scope.taskId !== "" ? scope.taskId : activeTaskOf(sessionManager) ?? taskId;
-    const base = await buildPromptParts(agentId, projectId, currentTaskId, scope.featureId);
     const origin = currentOriginOf(sessionManager);
+    /*
+     * 定时任务轮（T4 · v10 §9 读点 1）：装配按**被调度的 Task**，不是会话指针。
+     * 只认严格的 `kind === "schedule"` —— `batch` origin 没有 task 字段（读它会拿到 undefined 再拼出坏路径），
+     * 其余四种（user/guest/agent）继续读指针（同一会话的普通轮行为不变）。
+     */
+    const scheduled = origin?.kind === "schedule" ? origin.task : undefined;
+    const currentTaskId = scheduled !== undefined
+      ? scheduled.taskId
+      : scope.taskId !== "" ? scope.taskId : activeTaskOf(sessionManager) ?? taskId;
+    const base = await buildPromptParts(
+      agentId,
+      scheduled !== undefined ? scheduled.projectId : projectId,
+      currentTaskId,
+      scheduled !== undefined ? scheduled.featureId : scope.featureId,
+    );
     /*
      * 访客轮要带上**这个访客的角色**（W6）：身份段的措辞随角色变，
      * viewer 说"不能写"、editor 说"可以写（限授权目录）"—— 不能一律说"只读"。
@@ -332,11 +345,21 @@ async function createHostedSession(
     cwd, configDir, settingsManager, parts, getParts, agentId,
     // 当前 Task 必须**实时读**：会话可以中途切 Task；创建时取一次会永久滞后（与 customTools 同一口径）。
     // T0：读点唯一来源 = 会话指针（与 getFeatureId 同一手法）。跨 Agent 派活只写指针也能立刻生效。
+    // T4（v10 §9）：定时轮按 origin.task 读——唤醒轮要能写**被调度 Task** 的文档，
+    // 而 `sessionMeta.activeTaskId`（界面头部）继续读指针（用户看到的是他自己停在哪，不是定时任务的 Task）。
     writeGuard: {
       agentId, projectId,
-      getTaskId: () => activeTaskIdOf(sessionManager, projectId) ?? activeTaskOf(sessionManager),
-      // 同号 Task 消歧（Task 0066）：守卫要按**会话自己的 feature** 解析“本 Task”，否则取错文档根。
-      getFeatureId: () => activeScopeOf(sessionManager, projectId).featureId,
+      getTaskId: () => {
+        const origin = currentOriginOf(sessionManager);
+        if (origin?.kind === "schedule") return origin.task.taskId;
+        return activeTaskIdOf(sessionManager, projectId) ?? activeTaskOf(sessionManager);
+      },
+      // 同号 Task 消歧（Task 0066）：守卫要按**会话自己的 feature** 解析"本 Task"，否则取错文档根。
+      getFeatureId: () => {
+        const origin = currentOriginOf(sessionManager);
+        if (origin?.kind === "schedule") return origin.task.featureId;
+        return activeScopeOf(sessionManager, projectId).featureId;
+      },
     },
   });
 
@@ -375,7 +398,10 @@ async function createHostedSession(
       // 当前 Task 必须**实时读**：会话可以中途切 Task（/task、lifeos_task_enter），
       // 在创建时取一次会永久滞后。用 getter 每次调用现读（Task 0015 · T1 的 lane 维度）。
       // T0：读点唯一来源 = 会话指针（`activeTaskIdOf`），内存腿已删。
+      // T4（v10 §9）：定时轮按 origin.task（ask_list 的 lane 与写守卫同源）。
       get taskId(): string | undefined {
+        const origin = currentOriginOf(sessionManager);
+        if (origin?.kind === "schedule") return origin.task.taskId;
         return activeTaskIdOf(sessionManager, projectId) ?? activeTaskOf(sessionManager);
       },
       // 本会话的条目写入器（Task 0034 · P1 · P0-1）：ask/send 要用它落 `lifeos_peer_call`，
@@ -490,12 +516,17 @@ async function canonicalProjectId(agentId: string, projectId: string): Promise<s
  *
  * `toolNames` 是**会话级**工具白名单（场景一 M2a：访客会话只给 `read/grep/find/ls`）。
  * 缺省 = `ALL_TOOL_NAMES`（普通会话行为不变）；它只影响这一条会话，不动全局工具集。
+ *
+ * `scope`（T4 · v10 §4）：调用方已经知道新会话该落在哪个 feature/task 时传它——
+ * 定时任务的 `{kind:"new"}` 首次唤醒必须落**被调度的 Task**，而不是默认的 `f-default/默认 task`。
+ * 不传 = 与改动前逐字一致（旧调用方零改动）；传了但校验不过 → throw（会话建了但指针没落对是静默错误，不能吞）。
  */
 export async function createSession(
   agentId: string,
   cwd: string,
   projectIdInput = "workspace",
   toolNames?: readonly string[],
+  scope?: Pick<SessionScope, "featureId" | "taskId">,
 ): Promise<string> {
   const projectId = await canonicalProjectId(agentId, projectIdInput);
   if (projectId === "workspace") {
@@ -503,23 +534,29 @@ export async function createSession(
     await ensureAgentProjectLayer(join(resolveHome(), "agents", agentId, "projects", "workspace"));
   }
   // 默认 Task（协议 §6.1）：每个 Agent × 项目一个。分片不在这里建：只有真正发起对话（每轮）才按当天日期建。
+  // 传了 scope 时仍调用：它幂等，且默认 Task 的登记/骨架也要齐（不因定时任务绕过结构）。
   const task = await ensureDefaultTask({ agentId, projectId });
+  const initialTaskId = scope?.taskId ?? task.id;
   const manager = SessionManager.create(cwd, sessionDir(agentId, projectId));
   // 落盘工具集（C3）：恢复时靠它还原，而不是靠"创建时传没传"。
   if (toolNames !== undefined) {
     manager.appendCustomEntry(ALLOWED_TOOLS_ENTRY, { tools: [...toolNames] });
   }
-  const { session, modelRuntime, modelLabel } = await createHostedSession(agentId, manager, "new", task.id, toolNames);
+  const { session, modelRuntime, modelLabel } = await createHostedSession(agentId, manager, "new", initialTaskId, toolNames);
   const sessionId = manager.getSessionId();
   // 持久化 scope（协议 §3.7）：默认落到 f-default + 默认 task；一条原子写。
   // 校验：默认 task 豁免 tasks[] 登记，validateScope 对 f-default 直接放行。
-  await setSessionScope(manager, {
-    projectId, featureId: DEFAULT_FEATURE_ID, taskId: task.id,
+  const written = await setSessionScope(manager, {
+    projectId, featureId: scope?.featureId ?? DEFAULT_FEATURE_ID, taskId: initialTaskId,
   }, agentId);
-  if (modelLabel !== undefined) console.log(`[assembly] 新建会话 ${sessionId} · 模型 ${modelLabel} · Task ${task.id}`);
+  if (!written.ok && scope !== undefined) {
+    // 显式传了 scope 却没落上：会话已建、指针却没对准——后续装配/写守卫会落到错的 Task（静默错误）。
+    throw new Error(`新建会话的 scope 落盘失败：${written.message}`);
+  }
+  if (modelLabel !== undefined) console.log(`[assembly] 新建会话 ${sessionId} · 模型 ${modelLabel} · Task ${initialTaskId}`);
   // T0：内存腿已删。createSession 之前已写指针（上面 setSessionScope），读点从指针现读。
   stateOf(agentId).sessions.set(sessionId, { session, modelRuntime });
-  stateOf(agentId).pending.set(sessionId, { projectId, at: new Date().toISOString(), taskId: task.id });
+  stateOf(agentId).pending.set(sessionId, { projectId, at: new Date().toISOString(), taskId: initialTaskId });
   return sessionId;
 }
 
@@ -1625,6 +1662,25 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
       });
     } catch (error: unknown) {
       void log.error("agent-host", "runTurn", "兜底 sweep 抛错（已吞掉，不改回合结局）", {
+        sessionId, turnId, details: { message: error instanceof Error ? error.message : String(error) },
+      });
+    }
+    /*
+     * 定时任务轮结算（T4 · v10 §5）：与回执兜底**同级**、`slot.release()` **之前**。
+     *
+     * 为什么要在这里、为什么不直接 await 裸放：
+     * - 位置：release 之后本会话对外已“空闲”，下一轮可被准入；结算要按 seq 对位写运行记录，
+     *   与“新一轮已经开始”交错不会损坏数据，但会让“这一轮的结局”晚于下一轮的事实，排查时反直觉；
+     *   与 flushPendingReceipts 同理：release 前跑 = 同一会话天然串行。
+     * - try/catch：finally 抛错会**覆盖 try 的结局**（成功轮被记成 error），且阻断 `slot.release()`
+     *   与 finally 之后的 `dispatchPendingAfterTurn`（队列永远不再往下发）。
+     *   `queueEnding ?? "error"` 一处覆盖三条路：成功 / 异常 / `runTurn` 抛错前的缺值。
+     */
+    try {
+      const ending = queueEnding ?? "error";
+      if (origin.kind === "schedule") await settleScheduleTurn(origin, ending, turnId);
+    } catch (error: unknown) {
+      void log.error("agent-host", "runTurn", "定时任务结算抛错（已吞掉，不改回合结局）", {
         sessionId, turnId, details: { message: error instanceof Error ? error.message : String(error) },
       });
     }
@@ -2966,6 +3022,14 @@ setQueueDispatcher(
           },
         }
         : {}),
+    }).then((result) => {
+      /*
+       * 第三条终态入口（v10 §4.3 / T4）：`runTurn` 的 `{ok:false}` 是 **resolved 值**，只有 `.catch`
+       * 拦不到。队列里的定时项从队列弹出后没起来 → 这条 run 永远停在 dispatched —— 必须补写 failed_launch。
+       * 只认 `from.kind === "schedule"`（批 origin 不进这条单条路径）。
+       */
+      if (result.ok || from.kind !== "schedule") return;
+      void settleScheduleLaunchFailed(from, `queue_dispatch:${result.reason}`);
     }).catch((error: unknown) => {
       void log.error("agent-host", "queueDispatch", "队列回合启动失败", {
         agentId, sessionId, details: { message: error instanceof Error ? error.message : String(error) },
@@ -3022,7 +3086,13 @@ setQueueChangeListener((queue) => {
         text: item.text,
         from: item.from.kind === "agent"
           ? { kind: "agent" as const, agentId: item.from.agentId, ...(item.from.name !== undefined ? { name: item.from.name } : {}), ...(item.from.initiatorSessionId !== undefined ? { initiatorSessionId: item.from.initiatorSessionId } : {}), ...(item.from.callId !== undefined ? { callId: item.from.callId } : {}) }
-          : { kind: "user" as const },
+          /*
+           * 定时任务来源（T4）：不投成 `user` —— 队列里的定时项会显示成“我写的”。
+           * 与前端 `ScheduleSpeaker`（`{kind:"schedule", scheduleId, itemId}`，T3 已就位）同形。
+           */
+          : item.from.kind === "schedule"
+            ? { kind: "schedule" as const, scheduleId: item.from.scheduleId, itemId: item.from.itemId }
+            : { kind: "user" as const },
         createdAt: item.createdAt,
         ...(item.images !== undefined && item.images.length > 0 ? { images: item.images } : {}),
       })),
