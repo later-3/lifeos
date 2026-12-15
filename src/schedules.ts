@@ -379,17 +379,21 @@ export function fireCountOf(folded: readonly Run[]): number {
 }
 
 /** 从最新终态往前数**连续 failed**（「第 N 次」与退避都用它）。
- *  只看终态：missed / coalesced / cancelled / config_changed / dispatched 跳过（既不累计也不中断）；
- *  failed_launch 是终态但**不计失败**（§11 #5），所以它中断连续计数。
+ *  规则（架构 2026-12-16 确认）：
+ *  - `failed` → 计数 +1；
+ *  - `completed` / `aborted` → **中断**（这两者是“跑完了”，重置连续失败是合理的）；
+ *  - `failed_launch` / `missed` / `coalesced` / `cancelled` / `config_changed` / `dispatched` → **跳过**，
+ *    既不 +1 也不重置。为什么 failed_launch 必须跳过（不能当“跑完了”）：它是“没跑起来”，
+ *    若它重置退避，一个**每次启动都崩**的任务永远不会被暂停——越坏越不触发保护，正好反了。
  *  入参用 `foldRuns` 的结果；这里再按 seq 排一次序，防止调用方传原始行。 */
 export function consecutiveFailuresOf(folded: readonly Run[]): number {
   const rows = [...folded].sort((a, b) => a.seq - b.seq);
   let fails = 0;
   for (let index = rows.length - 1; index >= 0; index -= 1) {
     const run = rows[index];
-    if (run === undefined || !FIRE_TERMINAL.has(run.state)) continue;
-    if (run.state !== "failed") break;
-    fails += 1;
+    if (run === undefined) continue;
+    if (run.state === "completed" || run.state === "aborted") break;
+    if (run.state === "failed") fails += 1;
   }
   return fails;
 }

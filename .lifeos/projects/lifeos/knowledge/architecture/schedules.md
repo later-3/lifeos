@@ -43,11 +43,11 @@
 | `readRuns(schedule, {month?, limit?})` | `:318` | 默认磁盘上**最新 2 个月份文件**；坏行逐行跳过；返回追加顺序 |
 | `foldRuns(runs)` | `:369` | 同 seq 取**最后一行**，按 seq 升序 |
 | `fireCountOf(folded)` | `:377` | 终态 ∈ {completed,failed,aborted,failed_launch} 的 distinct seq 数 |
-| `consecutiveFailuresOf(folded)` | `:385` | 从最新终态往前数连续 failed |
-| `backoffMinutes(fails)` | `:399` | `min(2·2^(fails-1), 60)`；`fails≤0 → 0` |
-| `nextAfter(trigger, from, now)` | `:548` | **严格 > max(now, from)**；once 过点 → null |
-| `lastPlannedAtOrBefore(trigger, from, now)` | `:582` | `[from, now]` 内**最大**计划时刻 |
-| `countPlanned(trigger, from, to)` | `:616` | `[from, to]` 含首尾的计划时刻个数 |
+| `consecutiveFailuresOf(folded)` | `:389` | 从最新 run 往前数：`failed` +1；`completed`/`aborted` 中断；其余跳过（含 `failed_launch`） |
+| `backoffMinutes(fails)` | `:403` | `min(2·2^(fails-1), 60)`；`fails≤0 → 0` |
+| `nextAfter(trigger, from, now)` | `:552` | **严格 > max(now, from)**；once 过点 → null |
+| `lastPlannedAtOrBefore(trigger, from, now)` | `:586` | `[from, now]` 内**最大**计划时刻 |
+| `countPlanned(trigger, from, to)` | `:620` | `[from, to]` 含首尾的计划时刻个数 |
 
 **签名偏差（B 类，待架构师确认）**：`countPlanned` 比任务书多一个 `trigger`——没有周期数不出"跨 3 个周期 = 4"。
 
@@ -67,7 +67,7 @@
 - **月份按 `plannedAt`**：同一条 seq 的 `dispatched` 行与终态行必须在同一个文件，否则「最近 2 个月」的默认读法会把一条 seq 的两半分开、`foldRuns` 取不到最后一行。
 - `foldRuns` 取最后一行：settle 的终态行晚于 tick 写的 `dispatched` 行。
 - `fireCountOf` 不算 `coalesced`/`missed`/`cancelled`/`config_changed`。
-- `consecutiveFailuresOf`：非终态（`dispatched`/`missed`/`coalesced`/`cancelled`/`config_changed`）**跳过**；`failed_launch` 是终态但**不计失败**，因此**中断**连续计数（"从最新终态往前数"的字面语义；待架构师确认是否改成跳过）。
+- `consecutiveFailuresOf`（架构 2026-12-16 确认）：`failed` → +1；`completed`/`aborted` → **中断**（跑完了，重置合理）；`failed_launch`/`missed`/`coalesced`/`cancelled`/`config_changed`/`dispatched` → **跳过**（既不 +1 也不重置）。`failed_launch` 必须跳过：它是「没跑起来」，若它重置退避，一个每次启动都崩的任务永远不会被暂停。
 
 ## 6 边界与注意（给 T3/T4）
 

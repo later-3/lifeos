@@ -220,15 +220,34 @@ test("T2-8 foldRuns 同 seq 取最后一行；fireCount 不被 coalesced/missed 
   assert.equal(
     consecutiveFailuresOf([run(1, "failed", "2026-12-01T00:00:00.000Z"), run(2, "aborted", "2026-12-01T00:10:00.000Z")]),
     0,
-    "aborted 不计失败且中断连续计数",
+    "aborted 是“跑完了” → 重置",
   );
   assert.equal(
     consecutiveFailuresOf([
       run(1, "failed", "2026-12-01T00:00:00.000Z"),
       run(2, "failed_launch", "2026-12-01T00:10:00.000Z", { error: "进程中断" }),
     ]),
-    0,
-    "failed_launch 是终态但不计失败（§11 #5）：它中断连续计数，不累加",
+    1,
+    "failed_launch 是“没跑起来” → 跳过（既不 +1 也不重置）",
+  );
+  assert.equal(
+    consecutiveFailuresOf([
+      run(1, "failed", "2026-12-01T00:00:00.000Z"),
+      run(2, "failed_launch", "2026-12-01T00:10:00.000Z", { error: "进程中断" }),
+      run(3, "failed", "2026-12-01T00:20:00.000Z"),
+    ]),
+    2,
+    "failed, failed_launch, failed → 2（架构 2026-12-16 点名用例：不是 1，也不是 3）",
+  );
+  assert.equal(
+    consecutiveFailuresOf([
+      run(1, "failed", "2026-12-01T00:00:00.000Z"),
+      run(2, "cancelled", "2026-12-01T00:10:00.000Z"),
+      run(3, "config_changed", "2026-12-01T00:20:00.000Z"),
+      run(4, "failed", "2026-12-01T00:30:00.000Z"),
+    ]),
+    2,
+    "cancelled / config_changed 也都不是“跑完了” → 跳过（不让删队列项 / 改配置重置退避）",
   );
 });
 
