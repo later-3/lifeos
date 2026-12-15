@@ -25,6 +25,7 @@ import { addReply, pendingFor, readComments, setCommentState, upsertComment } fr
 import { broadcast } from "./events.ts";
 import { formatReviewOverview, reviewOverviewOf } from "./review-overview.ts";
 import { bindProject, cwdOfProject, listAgentProjects, unbindProject } from "./projects.ts";
+import { sessionRowsOf, type SessionRow } from "./session-rows.ts";
 import { deleteMemory, recordMemory, searchMemory, searchMemoryScopes } from "./memory/index.ts";
 import { defaultReadOrder, roleLabel, type MemoryRole } from "./memory/roles.ts";
 import { resolveMemoryRole, type MemoryScope } from "./memory/resolve.ts";
@@ -1635,6 +1636,62 @@ export function createAgentTools(ctx: ToolContext) {
    */
 
   /**
+   * 列自己的会话（Task 0048）：`lifeos_send` guideline 里「派活前挑空闲会话复用」的数据源。
+   *
+   * 为什么必须有这个工具：guideline 原来就叫 agent 先调 `lifeos_session_list`——但工具不存在，
+   * 规则悬空，每次派活默认 `kind:"new"`（会话越堆越多）。工具补的是判据的**输入**：
+   * `state`（四态，来自 `row.activity.state`，本工具不自判）+ `taskId`/`featureId`（会话指针）
+   * + `messageCount`（长会话接近压缩）+ `lastMessageAt`（挑最近的）。
+   *
+   * 一个形状一处实现：数据全部来自 `sessionRowsOf`（与 HTTP 列表同一份组装；本文件不扫任何会话目录）。
+   * 访客集合不传——R2.2-136 起 `sessionRowsOf` 默认自动取，访客会话天然不在结果里。
+   * 缺省列全部绑定项目（`listAgentProjects`）；传 `projectId` 只看一个。
+   */
+  const sessionList = defineTool({
+    name: "lifeos_session_list",
+    label: "List your own sessions (state, task, size)",
+    description:
+      "List YOUR OWN sessions (of this agent, across your bound projects) with state, current task, size and last activity. "
+      + "Use it before lifeos_send to pick an idle session to reuse (session:{kind:\"id\"}) instead of opening a new one every time. "
+      + "Skip sessions whose state is \"running\" (a turn is in flight; your dispatch would be queued behind it). "
+      + "Prefer the most recent session with state:\"idle\" whose task.featureId matches the work you are about to dispatch. "
+      + "A large messageCount means the session is long (likely near compaction) — prefer a new session for substantially new work. "
+      + "Guest-owned sessions are excluded (same rule as the UI list). Read-only; no side effects.",
+    promptSnippet: "List your own sessions (state + task) to pick one for reuse before dispatching",
+    promptGuidelines: [
+      "Before dispatching with session:{kind:\"new\"}, run the three steps: ① call lifeos_session_list; ② reuse (session:{kind:\"id\"}) the most recent session with state:\"idle\" and a matching task.featureId (same-domain continuation, no parallelism needed); ③ otherwise open session:{kind:\"new\"} (different feature or domain, parallel work, session too long or drifted, review tasks, or the previous work is closed out).",
+    ],
+    parameters: Type.Object({
+      projectId: Type.Optional(Type.String({ description: "Only list sessions of this project id. Omit = all your bound projects." })),
+    }),
+    async execute(_toolCallId, params) {
+      const wanted = params.projectId?.trim();
+      const projects = wanted !== undefined && wanted !== "" ? [{ id: wanted }] : await listAgentProjects(ctx.agentId);
+      const rows: SessionRow[] = [];
+      for (const project of projects) {
+        rows.push(...(await sessionRowsOf(ctx.agentId, project.id)));
+      }
+      // sessionRowsOf 排序是项目内的；跨项目合并后按同一键重排（最近活动在前）。
+      rows.sort((a, b) => (a.time.lastActivityAt < b.time.lastActivityAt ? 1 : -1));
+      const sessions = rows.map((row) => ({
+        sessionId: row.sessionId,
+        state: row.activity.state,
+        ...(row.task !== null ? { taskId: row.task.id, featureId: row.task.featureId, taskTitle: row.task.title } : {}),
+        title: row.title.display,
+        messageCount: row.counts.total,
+        ...(row.time.lastMessageAt !== undefined ? { lastMessageAt: row.time.lastMessageAt } : {}),
+        project: row.project.id,
+      }));
+      const text = sessions.length === 0
+        ? "No sessions yet."
+        : sessions
+          .map((row) => `${row.sessionId} · ${row.state} · ${row.project} · ${row.taskId ?? "—"} · ${row.messageCount} msgs · ${row.lastMessageAt ?? "—"} · ${row.title}`)
+          .join("\n");
+      return { content: [{ type: "text" as const, text }], details: { sessions } };
+    },
+  });
+
+  /**
    * 读另一条会话（阶段 D）：只读、不往里发消息。
    * 阶段 C 的唤醒通知**故意不带正文**，所以发起方被叫醒后靠这个工具把答复读回来。
    */
@@ -1743,7 +1800,7 @@ export function createAgentTools(ctx: ToolContext) {
       "Receipt text follows the shared-workspace spec agent-collaboration · 回执格式：归属 + 结论 + 情况 + 验证（受阻时加一行「问题：需要谁决策什么」），不粘贴大段内容。",
       "To read another session use lifeos_session_read with an explicit agent + sessionId — never guess ids.",
       "Do not pass large content through the message body. Write a handoff document to the target agent's task directory, then send a short message with the path.",
-      "Before creating a new session, call lifeos_session_list and pick an idle session of the target agent when one fits — do not pile up new sessions when an existing one can continue the work.",
+      "Before creating a new session, pick in three steps: ① call lifeos_session_list; ② reuse (session:{kind:\"id\", sessionId}) the most recent session with state:\"idle\" whose task.featureId matches this dispatch's featureId — when the new work continues the same code/domain and you do not need parallelism; ③ otherwise open session:{kind:\"new\"} (different feature or domain, parallel work, previous session too long or drifted, review tasks, or the previous work is closed out). Do not pile up new sessions when an existing one can continue the work.",
     ],
     parameters: sendParameters,
     async execute(toolCallId, params, _signal, onUpdate) {
@@ -2788,7 +2845,7 @@ export function createAgentTools(ctx: ToolContext) {
   // 注册与权限是两件事（Task 0072）：工具**一律注册**；「这个 Agent 能不能用」由策略表算出的
   // active set 决定（`access` + `tools.granted/denied`，见 agent-host.ts:369）。
   // 建 Task 路径同理（Task 0001）：跨 Agent 建 task = 有没有 `lifeos_task_create_other` 这把工具。
-  const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionAttach, mediaCatalog, mediaAvatarSet, featureCreate];
+  const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, mediaCatalog, mediaAvatarSet, featureCreate];
   all.push(featureAddMember, featureAddTask, agentGrant);
   return all;
 }
