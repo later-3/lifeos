@@ -77,7 +77,7 @@ after(async () => {
 });
 
 test("验收 1：建房 → 列表有这条，成员含房主(owner) + 传入 Agent(member)", async () => {
-  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "R1 验收房", agentIds: [AGENT] }) });
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "R1 验收房", agentIds: [AGENT], projectId: "workspace" }) });
   assert.equal(created.status, 201, JSON.stringify(created.body));
   const roomId = created.body.room.id;
 
@@ -96,7 +96,7 @@ test("验收 1：建房 → 列表有这条，成员含房主(owner) + 传入 Ag
 });
 
 test("0017 joinedAt：详情与列表的 members 都下发加入时间（memberRowOf 一处实现，口径一致）", async () => {
-  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "加入时间房", agentIds: [AGENT] }) });
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "加入时间房", agentIds: [AGENT], projectId: "workspace" }) });
   assert.equal(created.status, 201, JSON.stringify(created.body));
   const roomId = created.body.room.id;
 
@@ -117,7 +117,7 @@ test("0017 joinedAt：详情与列表的 members 都下发加入时间（memberR
 });
 
 test("验收 2：连发 3 条无 @ → 3 行、seq 1/2/3、零会话产生（runTurn=0 的证据）", async () => {
-  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "无 @ 房", agentIds: [AGENT] }) });
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "无 @ 房", agentIds: [AGENT], projectId: "workspace" }) });
   const roomId = created.body.room.id;
   for (const text of ["一", "二", "三"]) {
     const sent = await api(`/api/rooms/${roomId}/messages`, { method: "POST", body: JSON.stringify({ text }) });
@@ -136,7 +136,7 @@ test("验收 2：连发 3 条无 @ → 3 行、seq 1/2/3、零会话产生（run
 });
 
 test("验收 2b：并发连发 5 条 → seq 连续不重不漏（UNIQUE(room_id, seq) 防御纵深）", async () => {
-  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "并发房", agentIds: [] }) });
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "并发房", agentIds: [], projectId: "workspace" }) });
   const roomId = created.body.room.id;
   const responses = await Promise.all(
     ["a", "b", "c", "d", "e"].map((text) =>
@@ -152,7 +152,7 @@ test("验收 2b：并发连发 5 条 → seq 连续不重不漏（UNIQUE(room_id
 });
 
 test("验收 3：@Life Agent → agents=[lifeosagent]；@张三 非成员 → unknown 不报错", async () => {
-  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "@ 房", agentIds: [AGENT] }) });
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "@ 房", agentIds: [AGENT], projectId: "workspace" }) });
   const roomId = created.body.room.id;
 
   const hit = await api(`/api/rooms/${roomId}/messages`, {
@@ -175,7 +175,7 @@ test("B5 displayName：detail 下发（owner=profile 名 / agent=agent 名 / 外
   const { writeProfile } = await import("../src/profile.ts");
   await writeProfile(home, { name: "Xu Later" });
 
-  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "显示名房", agentIds: [AGENT] }) });
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "显示名房", agentIds: [AGENT], projectId: "workspace" }) });
   assert.equal(created.status, 201, JSON.stringify(created.body));
   const roomId = created.body.room.id;
 
@@ -214,7 +214,7 @@ test("B5 displayName：detail 下发（owner=profile 名 / agent=agent 名 / 外
 });
 
 test("验收 4：分页 limit=2&before=<seq> → 更早的 2 条，seq 升序", async () => {
-  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "分页房", agentIds: [] }) });
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "分页房", agentIds: [], projectId: "workspace" }) });
   const roomId = created.body.room.id;
   for (let i = 1; i <= 5; i += 1) {
     await api(`/api/rooms/${roomId}/messages`, { method: "POST", body: JSON.stringify({ text: `第${i}条` }) });
@@ -235,7 +235,7 @@ test("验收 4：分页 limit=2&before=<seq> → 更早的 2 条，seq 升序", 
 });
 
 test("验收 5（R2-1 语义升级）：非成员访客 → :id 资源 404（防探测，不泄存在性）、列表 200 但不含、建房仍 403", async () => {
-  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "权限房", agentIds: [] }) });
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "权限房", agentIds: [], projectId: "workspace" }) });
   const roomId = created.body.room.id;
   // 建房：能力表 §9.5 只 owner，仍默认拒绝。
   const createHit = await fetch(`${base}/api/rooms`, {
@@ -268,9 +268,9 @@ test("验收 5（R2-1 语义升级）：非成员访客 → :id 资源 404（防
 test("失败路径：房不存在 404、title/text 空 400、agent 不存在与同名 400（backend 2.5）", async () => {
   assert.equal((await api("/api/rooms/room-nope")).status, 404);
   assert.equal((await api("/api/rooms/room-nope/messages", { method: "POST", body: JSON.stringify({ text: "x" }) })).status, 404);
-  const noTitle = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "  ", agentIds: [] }) });
+  const noTitle = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "  ", agentIds: [], projectId: "workspace" }) });
   assert.equal(noTitle.status, 400);
-  const noAgent = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "x", agentIds: ["ghost"] }) });
+  const noAgent = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "x", agentIds: ["ghost"], projectId: "workspace" }) });
   assert.equal(noAgent.status, 400);
   assert.ok(/不存在/.test(noAgent.body.error.message));
   const noText = await api(`/api/rooms/${(await api("/api/rooms")).body.items[0].id}/messages`, {
@@ -280,7 +280,7 @@ test("失败路径：房不存在 404、title/text 空 400、agent 不存在与�
 });
 
 test("state 读：members/cursors 是真数据形状，running/pending 空数组（B2 前）", async () => {
-  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "状态房", agentIds: [AGENT] }) });
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "状态房", agentIds: [AGENT], projectId: "workspace" }) });
   const state = (await api(`/api/rooms/${created.body.room.id}/state`)).body.state;
   assert.ok(Array.isArray(state.members) && state.members.length === 2);
   assert.deepEqual(state.cursors, [], "B1 无游标写入，返回空数组");
@@ -292,7 +292,7 @@ test("state 读：members/cursors 是真数据形状，running/pending 空数组
 // 事实：user 游标没有任何写入口（store 只有 setAgentCursor）→ 前端按 read_seq=0 算 → 徽标永远假未读。
 // 语义 = 显式「我看到这里了」（architect 拍板）：POST /api/rooms/:id/read {seq}，不用 GET 带副作用。
 test("B7 read：推进 user 游标 → state.cursors 里 user readSeq 变大；访客仍 403", async () => {
-  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "未读房", agentIds: [AGENT] }) });
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "未读房", agentIds: [AGENT], projectId: "workspace" }) });
   assert.equal(created.status, 201, JSON.stringify(created.body));
   const roomId = created.body.room.id;
   for (const text of ["一", "二", "三"]) {
@@ -323,7 +323,7 @@ test("B7 read：推进 user 游标 → state.cursors 里 user readSeq 变大；�
 });
 
 test("B7 read：seq 超过最大消息 seq → 夹到最大，不造未来值", async () => {
-  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "夹值房", agentIds: [AGENT] }) });
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "夹值房", agentIds: [AGENT], projectId: "workspace" }) });
   const roomId = created.body.room.id;
   await api(`/api/rooms/${roomId}/messages`, { method: "POST", body: JSON.stringify({ text: "唯一一条" }) });
   const marked = await api(`/api/rooms/${roomId}/read`, { method: "POST", body: JSON.stringify({ seq: 99 }) });
@@ -337,7 +337,7 @@ test("B7 read 失败路径：房间不存在 404、seq 非法/缺失 400（backe
   const noRoom = await api("/api/rooms/room-nope/read", { method: "POST", body: JSON.stringify({ seq: 1 }) });
   assert.equal(noRoom.status, 404);
   assert.equal(noRoom.body.error?.code, "not_found");
-  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "非法 seq 房", agentIds: [] }) });
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "非法 seq 房", agentIds: [], projectId: "workspace" }) });
   assert.equal(created.status, 201);
   const roomId = created.body.room.id;
   for (const seq of [-1, 1.5, "x", null]) {

@@ -128,14 +128,16 @@ test("C2 路由矩阵（R2-1）：房间六条读写路由放行到处理器（p
     ["GET", "/api/rooms/room-x/messages"],
     ["GET", "/api/rooms/room-x/state"],
     ["POST", "/api/rooms/room-x/read"],
+    // R3-P2（Task 0050）：建私聊——放行到处理器，canSeeRoom + agent∈成员收窄。
+    ["POST", "/api/rooms/room-x/dm"],
   ];
   for (const [method, path] of mustBePrincipal) {
     assert.equal(apiAccessOf(method, path), "principal", `${method} ${path} 应为 principal（R2-1 放行到处理器收窄）`);
   }
   assert.equal(
     PRINCIPAL_SCOPED.filter((rule) => rule.pattern.source.replaceAll("\\", "").includes("/api/rooms")).length,
-    6,
-    "PRINCIPAL_SCOPED 里房间规则应恰好 6 条",
+    7,
+    "PRINCIPAL_SCOPED 里房间规则应恰好 7 条（R3-P2 起加 dm 一条）",
   );
 });
 
@@ -188,7 +190,7 @@ test("R2-1 可见性：成员 200 / 非成员 404 / 列表互不可见 / owner �
     return { status: response.status, body, headers: response.headers };
   };
   // owner（无 cookie = 回环主人）建房
-  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "R2-1 可见性房", agentIds: [] }) });
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "R2-1 可见性房", agentIds: [], projectId: "workspace" }) });
   assert.equal(created.status, 201, JSON.stringify(created.body));
   const roomId = created.body.room.id;
 
@@ -258,7 +260,7 @@ test("R2-1 事件可见性：room_message/room_turn 只投给 owner 与成员连
   };
   const { eventVisibleTo } = await import("../src/event-socket.ts");
   const { openGuestDb: openDb } = await import("../src/guest/db.ts");
-  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "R2-1 事件房", agentIds: [] }) });
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "R2-1 事件房", agentIds: [], projectId: "workspace" }) });
   const roomId = created.body.room.id;
   const jia = openDb().prepare("SELECT id FROM guest_users WHERE username = '甲'").get();
   const yi = openDb().prepare("SELECT id FROM guest_users WHERE username = '乙'").get();

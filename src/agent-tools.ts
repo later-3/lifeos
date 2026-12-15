@@ -35,10 +35,13 @@ import {
 } from "./peer.ts";
 import { appendPeerCall, peerProgressDetails, type PeerToolDetails, type SessionEntryWriter } from "./peer-call.ts";
 import { appendChildLink, childLinksFromBranch } from "./child-link.ts";
-import { originsOf, type TurnOrigin } from "./turn-origin.ts";
+import { originsOf, lastOriginOf, type TurnOrigin } from "./turn-origin.ts";
 import { canSee } from "./authorize/index.ts";
 import { readGuestSessionLink } from "./guest/sessions.ts";
 import { currentOriginOf as currentOriginFromBranch, reduceTurnOrigin } from "./tool-guard.ts";
+import { createRoomDm, requesterFromOrigin, turnOriginOfRequester, type RoomDmRequester } from "./rooms/dm.ts";
+import { isMember } from "./rooms/store.ts";
+import { ensureOwnerUser } from "./identity.ts";
 import { activeScopeOf } from "./session-scope.ts";
 import { delegateAnchorOf, isDeliveryTurnOf, receiptRouteErrorText, receiptRouteOf } from "./receipt-route.ts";
 import {
@@ -1217,7 +1220,77 @@ export function createAgentTools(ctx: ToolContext) {
   });
 
   /*
-   * 跨 Agent 建 task（Task 0072）：**独立工具**而不是 lifeos_task_create 的一个参数——
+   * 房间私聊（R3-P2 · Task 0050）：agent 主动给某个成员建一条私聊并发一句话。
+   *
+   * 与 HTTP 端点 `POST /api/rooms/:id/dm` **同一个内部函数**（`rooms/dm.ts` 的 `createRoomDm`）——
+   * 两个入口只差“谁在要”（origin 归约 vs `canSeeRoom`），不差建会话的任何一步。
+   * 那一轮必须**显式传 origin**（P2-5：`runTurn` 缺省是 USER_ORIGIN），否则成员触发的轮会被当房主。
+   */
+  const roomDm = defineTool({
+    name: "lifeos_room_dm",
+    label: "Send a private message to a room member",
+    description:
+      "Create (or reuse the empty latest) private 1:1 session with one room member and queue one message into it. "
+      + "Use it when a room member should get a private follow-up instead of public chatter. "
+      + "The target must be a member of the room (user member); the DM session gets viewer tool access and belongs to that member. "
+      + "Constraints: a guest-triggered turn may only message the guest itself; an agent-triggered turn may message any member; the owner may message any member. "
+      + "The message is queued (does not block this turn).",
+    promptSnippet: "Create/reuse a private session with a room member and queue a message",
+    promptGuidelines: [
+      "Guest-triggered turns can only DM the guest themselves — never message another member on their behalf.",
+      "Prefer the public room for things everyone should see; DMs are for private follow-ups.",
+    ],
+    parameters: Type.Object({
+      roomId: Type.String({ description: "Room id (the agent must be a member of it)." }),
+      userId: Type.String({ description: "Target member's user id (must be in room_members)." }),
+      text: Type.String({ description: "Message to queue into the private session." }),
+    }),
+    async execute(_toolCallId, params) {
+      const roomId = params.roomId.trim();
+      const userId = params.userId.trim();
+      const text = params.text.trim();
+      if (roomId === "" || userId === "" || text === "") {
+        throw new Error("invalid_request: roomId / userId / text 都不能为空");
+      }
+      const branch = ctx.sessionId === undefined
+        ? []
+        : ((await getSession(ctx.agentId, ctx.sessionId).catch(() => undefined))?.session.sessionManager.getBranch() ?? []);
+      const requester = requesterFromOrigin(lastOriginOf(branch as ReadonlyArray<{ type?: string; customType?: string; data?: unknown }>));
+      if (requester === undefined) {
+        throw new Error("forbidden: 这条会话没有 turn origin，按最严拒绝建私聊（无法判定你是房主/成员）。");
+      }
+      const ownerId = requester.kind === "owner" ? ensureOwnerUser().id : undefined;
+      const effective: RoomDmRequester = requester.kind === "owner" && ownerId !== undefined
+        ? { kind: "owner", userId: ownerId }
+        : requester;
+      // 目标必须是该房成员（P1-10）；成员轮只能发自己。
+      if (!isMember(roomId, "user", userId)) {
+        throw new Error(`forbidden: ${userId} 不是房间 ${roomId} 的成员——私聊只能发给同房成员。`);
+      }
+      if (effective.kind === "guest" && effective.userId !== userId) {
+        throw new Error("forbidden: 访客触发的轮次只能给自己建私聊（不能替别人建）。");
+      }
+      const created = await createRoomDm({ roomId, agentId: ctx.agentId, requester: effective });
+      if (!created.ok) throw new Error(`${created.code}: ${created.message}`);
+      // P2-5：显式传 origin（不是 USER_ORIGIN）——访客触发就是 guest，房主就是 user，agent 就是 agent。
+      const verdict = await queueSessionInput(
+        ctx.agentId, created.sessionId, text, turnOriginOfRequester(effective), [], { whenIdle: "enqueue" },
+      );
+      if ("code" in verdict && verdict.code === "session_not_found") {
+        throw new Error(`session_not_found: 刚建/复用的私聊会话读不到：${created.sessionId}`);
+      }
+      // 入队不阻塞：下一条待处理消息由队列在会话空闲时拉起（调用方不等模型）。
+      void resumeQueue(ctx.agentId, created.sessionId);
+      return {
+        content: [{ type: "text" as const, text:
+          `Private session ${created.sessionId} with ${userId} ${created.reused ? "reused (was empty)" : "created"}; the message is queued.` }],
+        details: { sessionId: created.sessionId, userId, reused: created.reused, queued: "queued" in verdict },
+      };
+    },
+  });
+
+  /*
+   * 建 task 在别人空间（Task 0072）：**独立工具**而不是 lifeos_task_create 的一个参数——
    * 「建在谁的空间」由**工具**决定，参数里没有隐藏开关（Task 0001 拍板）。
    * 权限由策略表决定（access: "admin"）：普通 Agent 的 active set 里没有它，授给谁谁就能用；
    * 所以工具内部**不需要**再判能力位（"权限 = 有没有这个工具"）。
@@ -2888,7 +2961,7 @@ export function createAgentTools(ctx: ToolContext) {
   // 注册与权限是两件事（Task 0072）：工具**一律注册**；「这个 Agent 能不能用」由策略表算出的
   // active set 决定（`access` + `tools.granted/denied`，见 agent-host.ts:369）。
   // 建 Task 路径同理（Task 0001）：跨 Agent 建 task = 有没有 `lifeos_task_create_other` 这把工具。
-  const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, mediaCatalog, mediaAvatarSet, featureCreate];
+  const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, roomDm, mediaCatalog, mediaAvatarSet, featureCreate];
   all.push(featureAddMember, featureAddTask, agentGrant);
   return all;
 }

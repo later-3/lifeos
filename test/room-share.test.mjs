@@ -45,7 +45,7 @@ after(async () => {
 
 /** 建一间纯人房（owner 段无鉴权，与 rooms.test.mjs 同口径）。 */
 async function makeRoom(title) {
-  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title, agentIds: [] }) });
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title, agentIds: [], projectId: "workspace" }) });
   assert.equal(created.status, 201, `建房应 201：${JSON.stringify(created.body)}`);
   return created.body.room;
 }

@@ -60,9 +60,9 @@ after(async () => {
 
 /** 三间房：A 带 Agent（2 条消息 + 游标推到 1）、B 空房、C 1 条消息。返回各房 id 与末条事实。 */
 async function seedThreeRooms() {
-  const roomA = (await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "聚合房 A", agentIds: [AGENT] }) })).body.room.id;
-  const roomB = (await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "空房 B", agentIds: [] }) })).body.room.id;
-  const roomC = (await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "聚合房 C", agentIds: [] }) })).body.room.id;
+  const roomA = (await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "聚合房 A", agentIds: [AGENT], projectId: "workspace" }) })).body.room.id;
+  const roomB = (await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "空房 B", agentIds: [], projectId: "workspace" }) })).body.room.id;
+  const roomC = (await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "聚合房 C", agentIds: [], projectId: "workspace" }) })).body.room.id;
   const first = (await api(`/api/rooms/${roomA}/messages`, { method: "POST", body: JSON.stringify({ text: "一" }) })).body.message;
   const second = (await api(`/api/rooms/${roomA}/messages`, { method: "POST", body: JSON.stringify({ text: "二" }) })).body.message;
   const only = (await api(`/api/rooms/${roomC}/messages`, { method: "POST", body: JSON.stringify({ text: "only" }) })).body.message;
@@ -153,7 +153,7 @@ test("验收 2：SQL 次数不随房间数增长——prepare 计数器 3 房与
 
     // 再建 3 房（其中 2 间带消息）→ 6 房。
     for (const [title, messages] of [["增长房 D", 2], ["增长房 E", 1], ["空房 F", 0]]) {
-      const roomId = (await api("/api/rooms", { method: "POST", body: JSON.stringify({ title, agentIds: [] }) })).body.room.id;
+      const roomId = (await api("/api/rooms", { method: "POST", body: JSON.stringify({ title, agentIds: [], projectId: "workspace" }) })).body.room.id;
       for (let i = 0; i < messages; i += 1) {
         await api(`/api/rooms/${roomId}/messages`, { method: "POST", body: JSON.stringify({ text: `#${i + 1}` }) });
       }
