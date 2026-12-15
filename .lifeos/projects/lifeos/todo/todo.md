@@ -296,3 +296,46 @@
   **要做什么**：① 失败时打全错误（或截图 + dump DOM），看第二个 `房间成员` 对话框从哪来；
   ② 修根因（重复挂载 / 双重打开）或修测试；**不许**用 `.first()` 盖掉。
   **判据**：连跑 10 次 `pnpm e2e:r2` 全 6/0/0。
+
+- [ ] #150（2026-12-15 · 用户：「加了 feature 之后，prompt 组装 + 相关文档说明需要联合审查一遍」）**「Prompt 组装及其相关文档」刷新**
+  起因：feature 层是后加的；prompt 组装（`src/assembly.ts`）与协议 §9 / §4.3、`prompt-regions.ts`、
+  AGENTS.md 的「场景入口地图」、knowledge 的路径说明——**这几处是一年多里分别长出来的，没有一起对过账**。
+  本次只登记（与 #147 刷文档同族，但它只刷内容；这条是**组装本身 + 它的说明**）。
+
+  **已知问题（今天查出来的，全部带坐标）**：
+  1. **`PROMPT_REGIONS` 漏登记 2 个区**（= #148）：实际 8 个 section（`preamble / skills / cwd / tools /
+     rules / lifeos_interaction_harness / lifeos_current_speaker / docs`），注册表只有 6 个 →
+     后两个在「完整历史」里显示「未登记区域」；注释里说好的门禁测试没写。
+  2. **加载顺序与协议不一致**：协议 §4.3 写 `Agent 本身 → 共享 workspace → 共享 project → feature →
+     Agent × project → Task`；`src/assembly.ts:194-205` 实际是
+     `共享 workspace → 共享项目 → Agent×项目 → **feature** → Task`（代码注释还写「按协议 §4.3 插在 Agent×项目之后」）。
+     **两者必有一错；先定谁对，再改另一处。**
+  3. **知识路径说明过期**：`projects/workspace/knowledge/reference-projects.md` 仍写「唯一根 `~/Code/reference/`」；
+     现行登记层是 `projects/lifeos/knowledge/references/index.md`（唯一根 `~/.lifeos/reference/`，122 项）。
+     两份文件对同一件事说两个答案。
+  4. **悬空引用**：skill `reference-digest`（`agents/architect/skills/`）第一步说「从 `matrix.md` 找到功能格」——
+     **全仓没有 matrix.md**（同 `lifeos_session_list` 一类，见 #146）。
+  5. **architect 自己的层是空的**：`agents/architect/projects/lifeos/specs/index.json` = `{"specs": []}`，
+     `knowledge/` 只有 AGENTS.md；skills 2 个（reference-digest / task-brief）、tools 只有 AGENTS.md。
+     Task 0007（f-default）设计的「四区」（identity / skills / specs L3 / tools）只落了两区。
+  6. **装配体积与分级**：实测 harness 区 **50,606 字符/轮**（protocol 20,927 + workspace 规范 15,798
+     + project 规范一索引 1,785 + 项目 AGENTS 5,667 + 类型规则 3,016 + Task 1,709 + 说明索引 1,197 + …）。
+     project 16 份规范**全部按需**（只给索引行）；`knowledge/cases/flywheel/concept-space/memory/tools`
+     **只有目录名**（正文不注入）。→ 要不要瘦身/加必读，一起定。
+  7. **文档没说清「历史只记变化的段」**：会话文件 290 条 system 消息里，完整 `lifeos_interaction_harness`
+     只在第 1 条出现（135,690 字符；现在 50,606）；之后几乎都只有 `lifeos_current_speaker`。
+     翻历史的人会以为「没加载」——应在协议 §9 或说明里写一句。
+  8. 与 **#147（刷文档）/ #146（文档里的工具名门禁）/ #148（PROMPT_REGIONS 门禁）** 互为三块：
+     #146/#148 是门禁（机器查）；#147 是内容（specs/knowledge 对不对）；**#150 是组装机制 + 它的说明**。
+
+  **要做什么**：
+  1. 画一张「**实际组装**（`src/assembly.ts` 逐步）vs **协议 §9 / §4.3** vs **说明文件**（AGENTS.md 场景入口地图、
+     `prompt-regions.ts`）」三方对照表；不一致的逐条定谁是对、改错的那一方；
+  2. 对上面 8 条逐个给结论（改 / 登记 / 不认）；
+  3. 定几个开放题：protocol 要不要瘦身（占 20.9K/50.6K）；project 规范要不要挑几份升 `required`；
+     `knowledge/` 要不要建 `index.json` + `required`；feature 层文档要不要出现在 prompt；
+  4. 产出：一份审查结论文档（放 `knowledge/architecture/`）+ 改后的条文/代码。
+
+  **判据**：对照表能逐行指到 `文件:行`；8 条都有结论；改完后 `pnpm test` 里的装配测试仍绿 + 新门禁绿。
+
+  **状态**：已登记，未派。
