@@ -417,6 +417,41 @@ test("#23 冻结：tick 不记账、不推进", async () => {
   }
 });
 
+test("跨 project 调度（P1 不支持）：运行期兜底 failed_launch(cross_project) + 暂停 + 通知，不派发", async () => {
+  const { agentId, sid, prompts } = await setupServer("lifeos-runner-cross-");
+  // pinned：会话在 workspace，调度 task 在别的 project
+  const pinned = await seed(def({
+    agentId,
+    task: { projectId: "other-project", featureId: "f-default", taskId: "0001" },
+    session: { kind: "pinned", sessionId: sid },
+    nextRunAt: new Date(Date.now() - 1_000).toISOString(),
+  }));
+  // new：会话将建在别的 project，调度 task 在 workspace
+  const fresh = await seed(def({
+    agentId,
+    itemId: "S9",
+    task: TASK,
+    session: { kind: "new", projectId: "other-project" },
+    nextRunAt: new Date(Date.now() - 1_000).toISOString(),
+  }));
+
+  const runner = await import("../src/schedule-runner.ts");
+  runner.resetScheduleRunnerForTest();
+  await runner.tickOnceForTest();
+
+  for (const schedule of [pinned, fresh]) {
+    await waitFor(async () => (await foldedRuns(schedule)).some((row) => row.state === "failed_launch"), `${schedule.itemId} failed_launch`);
+    const row = (await foldedRuns(schedule)).find((r) => r.state === "failed_launch");
+    assert.match(row.error, /^cross_project:/, "写清是跨 project，而不是别的失败");
+    const state = (await lib()).cachedSchedule(agentId, schedule.id);
+    assert.equal(state.paused, true, "跨 project 必须暂停（不能每轮报一次）");
+  }
+  assert.equal(prompts.length, 0, "不静默跑错文档根");
+  const { readNotices } = await import("../src/notices.ts");
+  const notices = (await readNotices(agentId)).items;
+  assert.ok(notices.filter((notice) => notice.text.includes("cross_project")).length >= 2, "两条都写了用户可见通知");
+});
+
 // ─────────────────────────────────────────────────────────────
 // #7 连续 aborted 8 次不暂停
 // ─────────────────────────────────────────────────────────────

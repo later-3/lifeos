@@ -52,7 +52,7 @@ import { registerManualScheduleFire, type ManualFireResult, type ManualScheduleF
 import { setScheduleSettleHooks, type ScheduledOrigin, type ScheduledTurnEnding } from "./schedule-settle.ts";
 import { listQueueOwners, readQueue, removeQueued } from "./session-queue.ts";
 import { dispatchToSession } from "./session-dispatch.ts";
-import { sessionBusyOf, queueSessionInput, resumeQueue, createSession } from "./agent-host.ts";
+import { sessionBusyOf, queueSessionInput, resumeQueue, createSession, projectIdOfSession } from "./agent-host.ts";
 import { isFrozen } from "./session-runtime.ts";
 import { resolveTaskDocDir } from "./tasks.ts";
 
@@ -348,6 +348,16 @@ type DeliverOutcome = { kind: "dispatched" } | { kind: "queued" } | { kind: "fai
  * - `dispatchToSession` 回 `session_running` = 刚被占 → 当忙处理（入队）。
  */
 async function deliver(schedule: Schedule, run: Run): Promise<DeliverOutcome> {
+  /*
+   * 跨 project 调度的运行期兜底（architect 2026-12-16 裁决：P1 不支持，create 侧由 T5 拒；
+   * 这里盖“老数据 / 手改定义”）。写守兵的 `projectId` 固定在会话所属 project，
+   * 跨 project 时会按错的文档根放行/拒绝——宁可暂停也不能静默跑错根。
+   */
+  const crossProject = await crossProjectOf(schedule);
+  if (crossProject !== undefined) {
+    await terminal(schedule, run, "cross_project", crossProject);
+    return { kind: "failed", reason: "cross_project" };
+  }
   const resolved = await resolveSession(schedule);
   if ("error" in resolved) {
     await terminal(schedule, run, resolved.error);
@@ -397,6 +407,22 @@ async function deliver(schedule: Schedule, run: Run): Promise<DeliverOutcome> {
   return await dispatchDirect();
 }
 
+/**
+ * 跨 project 调度的判据（返回可读的差异描述；同 project / 判不出来 → undefined）。
+ *
+ * 为什么“判不出来”不拦：会话不存在时要让 `dispatchToSession` 报 `session_not_found`
+ * （那个终态会暂停 + 通知），在这里拦会把原因说成“跨 project”，指向错方向。
+ */
+async function crossProjectOf(schedule: Schedule): Promise<string | undefined> {
+  if (schedule.session.kind === "new") {
+    const target = schedule.session.projectId ?? schedule.task.projectId;
+    return target === schedule.task.projectId ? undefined : `会话将建在 project ${target}，调度 task 在 ${schedule.task.projectId}`;
+  }
+  const projectId = await projectIdOfSession(schedule.agentId, schedule.session.sessionId).catch(() => undefined);
+  if (projectId === undefined || projectId === schedule.task.projectId) return undefined;
+  return `会话在 project ${projectId}，调度 task 在 ${schedule.task.projectId}`;
+}
+
 /** new 型：首次唤醒建会话。**不抛**：失败返回 {error}，由 deliver 落 terminal（否则这条 run 无终态）。 */
 async function resolveSession(schedule: Schedule): Promise<{ sessionId: string; created: boolean } | { error: string }> {
   if (schedule.session.kind === "pinned") return { sessionId: schedule.session.sessionId, created: false };
@@ -417,27 +443,31 @@ async function resolveSession(schedule: Schedule): Promise<{ sessionId: string; 
   }
 }
 
-/** 记终态；**只有** session_not_found 额外 paused（否则每 tick 报一次），且必须写通知（N4）。 */
-async function terminal(schedule: Schedule, run: Run, code: string): Promise<void> {
+/**
+ * 记终态；**只有** `session_not_found` 与 `cross_project` 额外 paused（否则每 tick 报一次），且必须写通知（N4）。
+ * `cross_project`：P1 不支持跨 project 调度（architect 2026-12-16 裁决）——运行期兜底，写明差在哪。
+ */
+async function terminal(schedule: Schedule, run: Run, code: string, detail?: string): Promise<void> {
+  const error = detail === undefined ? code : `${code}: ${detail}`;
   await appendRun(schedule, {
     seq: run.seq,
     plannedAt: run.plannedAt,
     firedAt: run.firedAt,
     state: "failed_launch",
-    error: code,
+    error,
     endedAt: new Date().toISOString(),
   });
   void log.warn("schedule", "deliver", "定时唤醒没有发出去", {
     details: { id: schedule.id, agentId: schedule.agentId, seq: run.seq, code },
   });
-  if (code === "session_not_found") {
+  if (code === "session_not_found" || code === "cross_project") {
     if (!schedule.paused) {
       schedule.paused = true;
       await writeSchedule(schedule);
     }
     await appendNotice(schedule.agentId, {
       kind: "turn_error",
-      text: `定时任务「${schedule.title ?? schedule.itemId}」已暂停：${code}`,
+      text: `定时任务「${schedule.title ?? schedule.itemId}」已暂停：${error}`,
     });
   }
   // backend_draining 等罕见竞态：只记终态，**不暂停**（下一轮照常触发）。
