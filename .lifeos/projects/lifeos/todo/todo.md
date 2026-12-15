@@ -278,7 +278,12 @@
   **判据**：能指出"哪几份重读了"，且 `#146` 的门禁能扫出 0 处悬空引用。
   **状态**：已登记，**等 #146 门禁落地后一起做**（先有尺子，再量）。
 
-- [ ] #151（2026-12-16 · T2 实现时发现；原记 #148，reviewer 发现与 T3 撞号后重编号）**`config_changed` 行必须新开 seq**
-  **背景**：`src/schedules.ts` 的 `foldRuns` 同 seq 取最后一行（settle 的终态行晚于 tick 的 dispatched 行，这是 §2 的语义）。
-  **是什么**：T4 的 `lifeos_schedule_update` 写 `config_changed` 行时，若复用当前 `s.seq`，会覆盖那条 run 的终态（`fireCount` 少算）；若那条 seq 还是 `dispatched`，启动对账也看不到它。
-  **要做什么**：update 用新号（`++s.seq`）写 `config_changed`（`plannedAt` 用当前 `nextRunAt`、`firedAt` 用 now）；加断言：改 trigger 后 `foldRuns` 里原 run 的终态仍在、`fireCount` 不变。事实见 `knowledge/architecture/schedules.md` §6。
+- [x] #151（2026-12-16 · T2 实现时发现；原记 #148，reviewer 发现与 T3 撞号后重编号；**T5 已实现**）`config_changed` 行新开 seq —— `updateScheduleOp` 写 `config_changed` 前 `schedule.seq += 1`（`plannedAt` = 旧 nextRunAt、`firedAt` = now、带 before/after）；`test/schedule-tools.test.mjs` S-12 锁住。
+- [ ] #152（2026-12-16 · T5 实现时发现，登记在 #151 之后；main 最新为 #147，T4 已用到 #151）**`Schedule.title` 与文档标题会漂移**
+  **是什么**：`title` 只在 `create` 与 `update{task}` 时从 `schedules.md` 的 `## S1 <标题>` 抓一次并落盘。
+  用户事后**改文档里的标题**（很常见：事项描述变了）不会回写已有的 `Schedule.title`，唤醒文案首行仍是旧标题；
+  `list` 显示的也是定义里那份（不是文档里的）。
+  **要做什么**：二选一——① `run`/唤醒前现读文档取标题（多一次文件读，但永远新鲜）；
+  ② 保留落盘副本，加一条 `update{refreshTitle:true}` 或让 `list` 旁注文档标题与定义标题不一致（`⚠`）。
+  **判据**：改文档标题 → 下一次 `list`（或唤醒文案）能看到新标题，或明确标出不一致。
+  **状态**：已登记；等 architect 选口径（①/② 都改不动数据形状，① 更简单）。
