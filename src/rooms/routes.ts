@@ -28,6 +28,7 @@ import {
 } from "./store.ts";
 import { readActiveRoomShare, revokeRoomShare, upsertRoomShare } from "./share.ts";
 import { createRoomDm } from "./dm.ts";
+import { listRoomSessionItems } from "./session-list.ts";
 import { publish } from "../events.ts";
 
 /**
@@ -151,6 +152,23 @@ export function registerRoomRoutes(app: Hono): void {
       return c.json(problem(created.code, created.message, status).body, status);
     }
     return c.json({ sessionId: created.sessionId, reused: created.reused }, 201);
+  });
+
+  /*
+   * 房间下会话列表（R3-P2.1 · Task 0051，设计 §6.4）：公屏（每 agent 一条）+ **我能看到的私聊**。
+   * 可见性与非成员防探测都在这里：`roomFor` = 存在 + `canSeeRoom`，非成员一律 404（与其它房间端点同口径）。
+   * 形状是契约（P3 照此写）：{ items: [{ sessionId, agentId, kind, ownerPrincipal?, title, lastActivityAt?, unread }] }。
+   */
+  app.get("/api/rooms/:id/sessions", async (c) => {
+    const viewer = viewerOf(c);
+    if (viewer === undefined) return c.json(problem("forbidden", "登录后才能看房间会话", 403).body, 403);
+    const room = roomFor(c, c.req.param("id"));
+    if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
+    const items = await listRoomSessionItems({
+      roomId: room.id,
+      viewer: { userId: viewer.userId, isOwner: isOwnerPrincipal(viewer.principal) },
+    });
+    return c.json({ items: items ?? [] });
   });
 
   // 成员下发显示名（R1·B5）：与 @ 解析同一实现（memberDisplayNames）——

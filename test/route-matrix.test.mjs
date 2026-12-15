@@ -130,14 +130,16 @@ test("C2 路由矩阵（R2-1）：房间六条读写路由放行到处理器（p
     ["POST", "/api/rooms/room-x/read"],
     // R3-P2（Task 0050）：建私聊——放行到处理器，canSeeRoom + agent∈成员收窄。
     ["POST", "/api/rooms/room-x/dm"],
+    // R3-P2.1（Task 0051）：房间下会话列表——放行到处理器，canSeeRoom + private 归属收窄。
+    ["GET", "/api/rooms/room-x/sessions"],
   ];
   for (const [method, path] of mustBePrincipal) {
     assert.equal(apiAccessOf(method, path), "principal", `${method} ${path} 应为 principal（R2-1 放行到处理器收窄）`);
   }
   assert.equal(
     PRINCIPAL_SCOPED.filter((rule) => rule.pattern.source.replaceAll("\\", "").includes("/api/rooms")).length,
-    7,
-    "PRINCIPAL_SCOPED 里房间规则应恰好 7 条（R3-P2 起加 dm 一条）",
+    8,
+    "PRINCIPAL_SCOPED 里房间规则应恰好 8 条（R3-P2 加 dm、R3-P2.1 加 sessions）",
   );
 });
 
