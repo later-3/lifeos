@@ -24,6 +24,7 @@ import { runTurn, createSession, getSession, displayMessagesOf, type RunTurnOpti
 import { dispatchPeerTurn } from "../agent-tools.ts";
 import { publish } from "../events.ts";
 import { readAgent } from "../agents.ts";
+import { readUser } from "../guest/users.ts";
 import { log } from "../logging.ts";
 import { resolveHome } from "../home.ts";
 import {
@@ -233,23 +234,58 @@ async function executeTurn(room: RoomRecord, turn: RoomTurn): Promise<void> {
     const names = await memberDisplayNames(room.id);
     const text = composeBatch(room, incremental, cursor, names);
 
-    // 3. 跑（origin kind:"batch"，D9 统一形状：origins 是基座 = 这批消息作者去重 user/agent 各一条，
+    // 3. 跑（origin kind:"batch"，D9 统一形状：origins 是基座 = 这批消息作者去重，
     // roomId/triggerSeq 只是房间增量的可选附加；HTTP 入参造不出它 —— 只能由调度器写）。
+    // R3-P1（Task 0049）origin 修真：
+    //   - 作者是访客 → `{kind:"guest", userId, inviteId}`（不再折叠成 user）——否则同一条公屏轮里
+    //     成员发言会被当房主，工具守卫整道门失效；
+    //   - 去重键 = `(kind, id)`（§12.1）：同一批里两个不同 guest 各自一条；
+    //   - inviteId 来源 = `guest_users.invite_id`（§12.2）；查不到但仍在该房 user 成员里 →
+    //     `inviteId:"unknown"` + batch 标 `hasUnresolvableGuest`（§13.3 两道保险）。
     const origins: TurnOrigin[] = [];
+    const seen = new Set<string>();
+    let hasUnresolvableGuest = false;
     for (const message of incremental) {
       const name = names.get(`${message.authorType}:${message.authorId}`);
-      const candidate: TurnOrigin = message.authorType === "agent"
-        ? { kind: "agent", agentId: message.authorId, ...(name !== undefined && name !== "" ? { name } : {}) }
-        : { kind: "user" };
-      const duplicated = origins.some((existing) =>
-        candidate.kind === "agent" && existing.kind === "agent"
-          ? existing.agentId === candidate.agentId
-          : existing.kind === candidate.kind);
-      if (!duplicated) origins.push(candidate);
+      let candidate: TurnOrigin;
+      if (message.authorType === "agent") {
+        candidate = { kind: "agent", agentId: message.authorId, ...(name !== undefined && name !== "" ? { name } : {}) };
+      } else if (message.authorId === room.ownerUserId) {
+        candidate = { kind: "user" };
+      } else {
+        const guest = readUser(message.authorId);
+        if (guest !== undefined) {
+          candidate = {
+            kind: "guest", userId: message.authorId, inviteId: guest.inviteId,
+            ...(name !== undefined && name !== "" ? { username: name } : {}),
+          };
+        } else if (room.members.some((member) => member.principalType === "user" && member.principalId === message.authorId)) {
+          // 是该房的 user 成员、但 guest_users 查不到邀请码 —— 仍写成 guest（不回落 user），
+          // 用非空占位 `unknown` + batch 标记，归约遇标记直接取最严（§13.3）。
+          candidate = {
+            kind: "guest", userId: message.authorId, inviteId: "unknown",
+            ...(name !== undefined && name !== "" ? { username: name } : {}),
+          };
+          hasUnresolvableGuest = true;
+        } else {
+          candidate = { kind: "user" };   // 老数据/非成员：维持现状（不猜）
+        }
+      }
+      const key = candidate.kind === "agent"
+        ? `agent:${candidate.agentId}`
+        : candidate.kind === "guest"
+          ? `guest:${candidate.userId}`
+          : "user";
+      if (seen.has(key)) continue;
+      seen.add(key);
+      origins.push(candidate);
     }
     const result = await executor({
       agentId: turn.agentId, sessionId, text,
-      origin: { kind: "batch", origins, roomId: room.id, triggerSeq: turn.triggerSeq },
+      origin: {
+        kind: "batch", origins, roomId: room.id, triggerSeq: turn.triggerSeq,
+        ...(hasUnresolvableGuest ? { hasUnresolvableGuest: true as const } : {}),
+      },
     });
 
     // 4. 投影 + 游标（成功路径）。失败路径 turn 标 error，队列由 finally 拉起（单条失败不卡房间）。

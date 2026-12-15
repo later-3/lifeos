@@ -36,6 +36,9 @@ import {
 import { appendPeerCall, peerProgressDetails, type PeerToolDetails, type SessionEntryWriter } from "./peer-call.ts";
 import { appendChildLink, childLinksFromBranch } from "./child-link.ts";
 import { originsOf, type TurnOrigin } from "./turn-origin.ts";
+import { canSee } from "./authorize/index.ts";
+import { readGuestSessionLink } from "./guest/sessions.ts";
+import { currentOriginOf as currentOriginFromBranch, reduceTurnOrigin } from "./tool-guard.ts";
 import { activeScopeOf } from "./session-scope.ts";
 import { delegateAnchorOf, isDeliveryTurnOf, receiptRouteErrorText, receiptRouteOf } from "./receipt-route.ts";
 import {
@@ -1692,6 +1695,45 @@ export function createAgentTools(ctx: ToolContext) {
   });
 
   /**
+   * `lifeos_session_read` 的资源鉴权（R3-P1 · Task 0049）：读前按当前轮的发起方接 `canSee`。
+   *
+   * 为什么在工具层而不在 `readPeerSession`：读实现的单测（`session-read.test.mjs`）直接调它，
+   * 那里没有 ctx/origin；鉴权需要的是“谁在读”，而那是**工具调用**的上下文。
+   *
+   * 归属来源（§6.2.2）：目标会话在 `guest_sessions` 里就用它的 `owner_principal`；否则 = 房主。
+   * 主体：guest → 真 principal；owner → 房主（快速通道）；agent → 只一条判据（读房主会话保持现状，
+   * 读访客名下 → 拒，§6.2.4）；无 origin → 拒（最严，§6.2.3）。
+   */
+  const assertCanReadSession = async (targetAgentId: string, targetSessionId: string): Promise<void> => {
+    const link = readGuestSessionLink(targetSessionId);
+    const ownerPrincipal = link === undefined ? "owner:local" : (link.ownerPrincipal ?? `user:${link.userId}`);
+    const branch = ctx.sessionId === undefined
+      ? []
+      : ((await getSession(ctx.agentId, ctx.sessionId).catch(() => undefined))?.session.sessionManager.getBranch() ?? []);
+    const actor = reduceTurnOrigin(currentOriginFromBranch(branch));
+    if (actor.kind === "agent") {
+      // §6.2.4：agent 轮读**房主名下**会话保持现状；读**访客名下**（owner 是访客）→ 拒。
+      if (link !== undefined) {
+        throw new Error(`forbidden: 会话 ${targetSessionId} 归 ${ownerPrincipal}（不是你这一轮的发起者/房主）；`
+          + `agent 轮次只能读房主名下的会话。`);
+      }
+      return;
+    }
+    const principal = actor.kind === "guest"
+      ? ({ kind: "guest", userId: actor.userId, inviteId: actor.inviteId } as const)
+      : actor.kind === "owner"
+        ? ({ kind: "anonymous-local" } as const)
+        : undefined;
+    if (principal === undefined) {
+      throw new Error(`forbidden: 这条会话没有 turn origin，按最严拒绝读会话（session ${targetSessionId}）。`);
+    }
+    const verdict = canSee(principal, "read", { type: "session", sessionId: targetSessionId, agentId: targetAgentId, ownerPrincipal });
+    if (!verdict.allowed) {
+      throw new Error(`forbidden: 不能读会话 ${targetSessionId}（${verdict.reason}）——它不是你的会话。`);
+    }
+  };
+
+  /**
    * 读另一条会话（阶段 D）：只读、不往里发消息。
    * 阶段 C 的唤醒通知**故意不带正文**，所以发起方被叫醒后靠这个工具把答复读回来。
    */
@@ -1716,6 +1758,7 @@ export function createAgentTools(ctx: ToolContext) {
       query: Type.Optional(Type.String({ description: "Search the whole session for this substring instead of taking the tail." })),
     }),
     async execute(_toolCallId, params) {
+      await assertCanReadSession(params.agent.trim(), params.sessionId.trim());
       const result = await readPeerSession({
         agentId: params.agent.trim(),
         sessionId: params.sessionId.trim(),

@@ -194,6 +194,16 @@ export function readInvite(id: string): Invite | undefined {
   return row === undefined ? undefined : inviteFromRow(row);
 }
 
+/**
+ * 邀请码上的角色（R3-P1 · Task 0049）：工具守卫与身份段共用这一份。
+ *
+ * 读不到按 `viewer`——与工具下发的兜底同一口径（最保守）：
+ * 一张已删的邀请码不得因为"查不到"而变成"没限制"。
+ */
+export function inviteRoleOf(inviteId: string): Role {
+  return readInvite(inviteId)?.role ?? "viewer";
+}
+
 /** 按 code 查（注册/登录/公开探测都走它；轮换后旧 code 自然查不到）。 */
 export function readInviteByCode(code: string): Invite | undefined {
   const row = openGuestDb().prepare("SELECT * FROM guest_invites WHERE code = ?").get(code.trim().toUpperCase());

@@ -55,6 +55,17 @@ async function fixture({ withGit = false } = {}) {
  *   handler 在 `handlers: Map<string, HandlerFn[]>` 里（**不是普通对象**——第二版用对象取，恒 undefined）。
  * 两处都是"读错了形状"，与代码对不对无关；记在这里免得下次再踩。
  */
+/** tool_call 处理器打桩时用的 ctx：真实会话每轮都由 `runTurn` 先写 `lifeos_turn_origin`
+ *（`agent-host.ts:1329/1352`），离线调用必须把它补上——否则工具守卫按「无 origin = 最严」
+ * 把 `write` 也拦了（R3-P1 · Task 0049 的契约变更，不是回归）。 */
+const guardCtx = (cwd) => ({
+  cwd,
+  sessionManager: {
+    getBranch: () => [{ type: "custom", customType: "lifeos_turn_origin", data: { kind: "user" } }],
+    getSessionId: () => "wiring-test",
+  },
+});
+
 async function toolCallHandlersOf(loader) {
   const loaded = loader.getExtensions();
   assert.deepEqual(loaded.errors ?? [], [], "扩展加载不该有错误");
@@ -92,7 +103,7 @@ test("W1 传了 writeGuard → loader 里出现 lifeos-write-guard，且能拦�
   const target = join(task.path, "task.md");
   const results = [];
   for (const handler of handlers) {
-    const out = await handler({ toolName: "write", input: { path: target, content: "x" } }, { cwd: project });
+    const out = await handler({ toolName: "write", input: { path: target, content: "x" } }, guardCtx(project));
     if (out !== undefined) results.push(out);
   }
   assert.ok(results.some((out) => out.block === true), `主区写入必须被拦，实际：${JSON.stringify(results)}`);
@@ -101,7 +112,7 @@ test("W1 传了 writeGuard → loader 里出现 lifeos-write-guard，且能拦�
   // 同一条链上，写工作区那份不 block
   const allowed = [];
   for (const handler of handlers) {
-    const out = await handler({ toolName: "write", input: { path: join(task.docPath, "01-background.md"), content: "x" } }, { cwd: project });
+    const out = await handler({ toolName: "write", input: { path: join(task.docPath, "01-background.md"), content: "x" } }, guardCtx(project));
     if (out !== undefined) allowed.push(out);
   }
   assert.deepEqual(allowed, [], `工作区写入不该被拦：${JSON.stringify(allowed)}`);
@@ -134,7 +145,7 @@ test("W3 getTaskId 每次现读：切 Task 后守卫立刻按新 Task 判", asyn
   taskId = second.id;                    // 模拟 lifeos_task_enter 之后
   let blocked;
   for (const handler of handlers) {
-    const out = await handler({ toolName: "write", input: { path: written, content: "x" } }, { cwd: project });
+    const out = await handler({ toolName: "write", input: { path: written, content: "x" } }, guardCtx(project));
     if (out?.block === true) blocked = out;
   }
   assert.equal(blocked, undefined, `切到新 Task 后，它的工作区必须可写：${JSON.stringify(blocked)}`);

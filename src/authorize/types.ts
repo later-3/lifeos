@@ -39,8 +39,8 @@ export const isOwnerPrincipal = (principal: Principal): boolean =>
   principal.kind === "anonymous-local" || (principal.kind === "user" && principal.isOwner === true);
 
 /** 角色强弱（与 `src/grants.ts` 同一张表；这里只做"至少需要"的比较）。 */
-const RANK: Record<Role, number> = { viewer: 1, runner: 2, editor: 3, owner: 4 };
-export const atLeast = (role: Role, required: Role): boolean => RANK[role] >= RANK[required];
+export const ROLE_RANK: Record<Role, number> = { viewer: 1, runner: 2, editor: 3, owner: 4 };
+export const atLeast = (role: Role, required: Role): boolean => ROLE_RANK[role] >= ROLE_RANK[required];
 
 export type Decision = { allowed: true; role?: Role } | { allowed: false; reason: string };
 

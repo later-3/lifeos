@@ -20,6 +20,7 @@ import { resolveHome } from "./home.ts";
 import { createAgentTools, deliverBatchReceipts, settleBatchDelegateChildren, flushPendingReceipts, settleMarkersForFanout } from "./agent-tools.ts";
 import { recordPendingReceipt, type PendingReceiptMarker } from "./receipt-ledger.ts";
 import { createLifeOsWriteGuardExtension } from "./write-guard.ts";
+import { createLifeOsToolGuardExtension } from "./tool-guard.ts";
 import { ALL_TOOL_NAMES, effectiveToolsOf, LIFEOS_TOOL_NAMES } from "./tool-policy.ts";
 import { readAgent } from "./agents.ts";
 import { createLifeOsToolLoadoutExtension } from "./tool-loadout.ts";
@@ -52,7 +53,7 @@ export type { AgentEvent } from "./events.ts";
 export type { RunSnapshot } from "./session-runtime.ts";
 
 import { activeScopeOf, activeTaskIdOf, setSessionScope, type SessionScope } from "./session-scope.ts";
-import { readInvite as readGuestInvite } from "./guest/invites.ts";
+import { inviteRoleOf } from "./guest/invites.ts";
 import { DEFAULT_FEATURE_ID, readFeatureTitle } from "./feature.ts";
 
 /**
@@ -278,6 +279,10 @@ export async function createHostedResourceLoader(input: {
       // 写入守卫（Task 0004 · P4 · L2）：Agent 的 write/edit/bash 只能落在**当前 Task 的工作区**里。
       // 挂在这里而不是文件系统层：`git merge` 不经过工具层 → "合并写入主区"自动合法，条文才落得下去。
       ...(input.writeGuard !== undefined ? [createLifeOsWriteGuardExtension(input.writeGuard)] : []),
+      // 身份级工具守卫（R3-P1 · Task 0049）：按本会话当前 turn origin 降权 + 会话文件程序专属。
+      // 无条件挂：它不需要任何外部作用域（origin/房标记都从 `ctx.sessionManager` 现读），
+      // 少挂一处就是一次真实的洞（房间公屏会话全工具，`bash cat` 就能读出别人的会话）。
+      createLifeOsToolGuardExtension(input.agentId),
     ],
   });
   await loader.reload();
@@ -1214,11 +1219,12 @@ export function appendTurnOrigin(
   });
 }
 
-/** 访客的角色（邀请码上的 `role`；读不到按 viewer —— 与工具下发的兜底同一口径）。 */
-function guestRoleOf(inviteId: string): "viewer" | "runner" | "editor" | "owner" {
-  const invite = readGuestInvite(inviteId);
-  return invite?.role ?? "viewer";
-}
+/** 访客的角色（邀请码上的 `role`；读不到按 viewer）。
+ *
+ * R3-P1（Task 0049）：单一来源搬到 `guest/invites.inviteRoleOf`——工具守卫要用同一判据，
+ * 不许两处各写一份（一处改口径、另一处忘改 = 安判据漂移）。
+ */
+const guestRoleOf: (inviteId: string) => "viewer" | "runner" | "editor" | "owner" = inviteRoleOf;
 
 /**
  * 会话落盘的工具集 → 数组；没有条目时返回 `undefined`（= 走 `ALL_TOOL_NAMES`）。
