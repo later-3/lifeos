@@ -34,7 +34,7 @@
     "test:ui": "node frontend/test/run-isolated.mjs --seed frontend/test/ui-contract.mjs",
     "test:ui:update": "node frontend/test/run-isolated.mjs --seed frontend/test/ui-contract.mjs --update-baseline",
     "audit:ui": "node scripts/audit-ui.mjs",
-    "verify": "pnpm typecheck && pnpm lint:tokens && pnpm lint:icons && pnpm check:size && pnpm test && pnpm test:unit-frontend && pnpm test:ui && pnpm test:layer && pnpm test:tree && pnpm test:feature && pnpm test:header && pnpm test:boot && pnpm test:visual && pnpm test:mobile && pnpm test:quick && pnpm test:stream && pnpm test:peer && pnpm test:guest && pnpm test:guest-owner && pnpm test:guest-approval && pnpm test:pwa && pnpm test:pwa-update && pnpm test:lazy && pnpm test:parity && pnpm test:conclusion && pnpm test:queue && pnpm test:send-burst && pnpm test:notices",
+    "verify": "pnpm typecheck && pnpm lint:tokens && pnpm lint:icons && pnpm check:size && pnpm test && pnpm test:unit-frontend && pnpm test:ui && pnpm test:layer && pnpm test:tree && pnpm test:feature && pnpm test:header && pnpm test:boot && pnpm test:visual && pnpm test:mobile && pnpm test:quick && pnpm test:stream && pnpm test:peer && pnpm test:guest && pnpm test:guest-owner && pnpm test:guest-approval && pnpm test:pwa && pnpm test:pwa-update && pnpm test:lazy && pnpm test:parity && pnpm test:conclusion && pnpm test:queue && pnpm test:schedule && pnpm test:send-burst && pnpm test:notices",
     "test:peer": "node frontend/test/peer-panel.mjs",
     "test:send-burst": "node frontend/test/run-isolated.mjs --seed frontend/test/send-burst-contract.mjs",
     "test:guest": "node frontend/test/guest-m1.mjs",
@@ -96,7 +96,8 @@
     "test:groups-failure": "node frontend/test/groups-failure.mjs",
     "home:sync": "node --experimental-strip-types src/home-sync-cli.ts",
     "browser": "node scripts/browser/guard.mjs",
-    "audit:guest": "node --experimental-strip-types scripts/guest-audit.mjs"
+    "audit:guest": "node --experimental-strip-types scripts/guest-audit.mjs",
+    "test:schedule": "node frontend/test/run-isolated.mjs --seed frontend/test/schedule-speaker-ui.mjs"
   },
   "type": "module",
   "devDependencies": {

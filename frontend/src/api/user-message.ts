@@ -83,17 +83,28 @@ export function applyUserMessageEvent<B>(
  *
  * 与后端 D12a 契约同形。
  */
-export type MessageAuthor = { kind: "user" | "guest" | "agent"; id: string; name: string };
+export type MessageAuthor = { kind: "user" | "guest" | "agent" | "schedule"; id: string; name: string };
+
+/** 定时任务发起（Task T3 · f-97foptuixy5f）：一条 user 消息，但**不是人**说的。 */
+export type ScheduleSpeaker = {
+  kind: "schedule";
+  scheduleId: string;
+  /** `schedules.md` 里的事项编号（S1…）：显示名用它，不用易变的标题。 */
+  itemId: string;
+  title?: string;
+};
 
 /**
  * 旧的"这一轮谁发起"字段（Task 0014 · D8′）。
  *
- * 只保留前端真正消费的三支：`user`（主人本人）、`guest`（访客）、`agent`（另一个 Agent 发起）。
+ * 只保留前端真正消费的四支：`user`（主人本人）、`guest`（访客）、`agent`（另一个 Agent 发起）、
+ * `schedule`（定时任务到点唤醒，Task T3）。
  */
 export type MessageSpeaker =
   | { kind: "user" }
   | { kind: "guest"; userId: string; username?: string }
-  | { kind: "agent"; agentId: string; name?: string; via?: string };
+  | { kind: "agent"; agentId: string; name?: string; via?: string }
+  | ScheduleSpeaker;
 
 /** 当前查看者（主人或当前助手）：只取回落需要的两个字段。 */
 export type ViewerIdentity = { id: string; name: string };
@@ -114,5 +125,12 @@ export function authorOfMessage(
   if (author?.id && author.name) return author;
   if (speaker?.kind === "agent") return { kind: "agent", id: speaker.agentId, name: speaker.name ?? speaker.agentId };
   if (speaker?.kind === "guest") return { kind: "guest", id: speaker.userId, name: speaker.username ?? speaker.userId };
+  if (speaker?.kind === "schedule") return { kind: "schedule", id: speaker.scheduleId, name: `定时任务 ${speaker.itemId}` };
+  /*
+   * 未识别的 kind：宁可不画名字/头像，也不假装是当前查看者。
+   * 旧写法是链式三元的隐含 default——它会把下一种发起者静默画成「我」，即在冒充用户本人；
+   * 本仓纪律同源：HTTP origin 标错必须报错，不得静默变成 user（`src/server.ts:940-942`）。
+   */
+  if (speaker !== undefined && speaker.kind !== "user") return undefined;
   return viewer === undefined ? undefined : { kind: isUser ? "user" : "agent", id: viewer.id, name: viewer.name };
 }

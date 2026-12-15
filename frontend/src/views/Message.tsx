@@ -162,7 +162,7 @@ function formatClock(at: number): string {
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
-export function MessageView({ role, blocks, busy, error, failure, align = "end", onRetry, at, historical, retriedTimes, fixHintText, onOpenPeer, avatar, authorName, turnNumber, process, messageId, loadThinking, loadToolPayload, blockOrigins, annotationsOfBlock, annotationActions, responseBar, markBar, draftRequest = null, onDraftHandled }: {  role: "user" | "assistant"; blocks: Block[]; busy: boolean; error?: string; failure?: FailureKind;
+export function MessageView({ role, blocks, busy, error, failure, align = "end", onRetry, at, historical, retriedTimes, fixHintText, onOpenPeer, avatar, authorName, authorKind, turnNumber, process, messageId, loadThinking, loadToolPayload, blockOrigins, annotationsOfBlock, annotationActions, responseBar, markBar, draftRequest = null, onDraftHandled }: {  role: "user" | "assistant"; blocks: Block[]; busy: boolean; error?: string; failure?: FailureKind;
   /** 消息时间（毫秒）：失败块据此显示时刻（历史失败不该被当成当前状态） */
   at?: number;
   /** 聊天区用户消息靠右（end）；历史时间线里靠左（start），避免与头像/时间脱开 */
@@ -189,6 +189,14 @@ export function MessageView({ role, blocks, busy, error, failure, align = "end",
   avatar?: ReactNode;
   /** 说话人名字（社交媒体式：头像旁要能看出是谁） */
   authorName?: string;
+  /**
+   * 署名来源（Task T3）：默认就是两侧角色；`schedule` = 定时任务唤醒。
+   *
+   * 只做一件事：在消息容器上写 `data-speaker`（值是显示名，如「定时任务 S1」），
+   * 让划词引用（`use-copy-on-select` 的 `speakerOf`）能区分「同一条 user 气泡里的不同来源」
+   * ——“定时任务 S1 说：”而不是“我说：”。头像/名字的映射不在这里（在 App 的身份分支，唯一处）。
+   */
+  authorKind?: "user" | "guest" | "agent" | "schedule";
   /**
    * 轮次序号（Task 0030）：这一轮是全量会话里的第几轮。
    *
@@ -296,7 +304,9 @@ export function MessageView({ role, blocks, busy, error, failure, align = "end",
     const images = blocks.filter((block): block is Extract<Block, { type: "image" }> => block.type === "image");
     return (
       <div className={`flex flex-col gap-1 ${align === "end" ? "items-end" : "items-start"}`}
-        data-testid="message" data-role="user" data-message-id={messageId} {...hover}>
+        data-testid="message" data-role="user" data-message-id={messageId}
+        data-speaker={authorKind === "schedule" ? authorName : undefined}
+        {...hover}>
         {header}
         {text !== "" && (
           /* text-content：让气泡自己的字号与正文同行（`.md-body` 也是 --text-content）。

@@ -1,4 +1,5 @@
 import { MicroButton } from "../design/ui";
+import type { SelectionQuoteSpeaker } from "../api/selection-quote";
 /**
  * 选中功能条（Task 0018 · SelectionToolbar）：拖选/双击/三击松手后浮在选区旁的一排功能入口。
  *
@@ -48,7 +49,7 @@ export type SelectionToolbarProps = {
     text: string;
     anchor: RectLike;
     annotatable: boolean;
-    speaker: "user" | "assistant" | undefined;
+    speaker: SelectionQuoteSpeaker;
     buttons: { copy: boolean; annotate: boolean; quote: boolean };
   };
   onClose: () => void;
