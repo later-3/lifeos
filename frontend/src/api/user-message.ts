@@ -97,14 +97,17 @@ export type ScheduleSpeaker = {
 /**
  * 旧的"这一轮谁发起"字段（Task 0014 · D8′）。
  *
- * 只保留前端真正消费的四支：`user`（主人本人）、`guest`（访客）、`agent`（另一个 Agent 发起）、
- * `schedule`（定时任务到点唤醒，Task T3）。
+ * 前端消费的五支：`user`（主人本人）、`guest`（访客）、`agent`（另一个 Agent 发起）、
+ * `schedule`（定时任务到点唤醒，Task T3）、`batch`（队列合并轮：一批来自多个发起方）。
+ * 与后端 `TurnOrigin` 同形（`src/turn-origin.ts`）：speaker 是**完整 origin**，
+ * 所以在真实数据里 `batch` 也会跑到这里（`agent-host.ts:2744` 照传）。
  */
 export type MessageSpeaker =
   | { kind: "user" }
   | { kind: "guest"; userId: string; username?: string }
   | { kind: "agent"; agentId: string; name?: string; via?: string }
-  | ScheduleSpeaker;
+  | ScheduleSpeaker
+  | { kind: "batch"; origins: MessageSpeaker[]; roomId?: string; triggerSeq?: number };
 
 /** 当前查看者（主人或当前助手）：只取回落需要的两个字段。 */
 export type ViewerIdentity = { id: string; name: string };
@@ -126,6 +129,12 @@ export function authorOfMessage(
   if (speaker?.kind === "agent") return { kind: "agent", id: speaker.agentId, name: speaker.name ?? speaker.agentId };
   if (speaker?.kind === "guest") return { kind: "guest", id: speaker.userId, name: speaker.username ?? speaker.userId };
   if (speaker?.kind === "schedule") return { kind: "schedule", id: speaker.scheduleId, name: `定时任务 ${speaker.itemId}` };
+  /*
+   * 批量合并轮（`TurnOrigin` 第四型）：一批消息来自多个发起方，**不能**用一个 author 代表——
+   * 那是把集合说成一个人。与后端 `message-author.ts:45` 同一口径：batch → undefined，读侧不猜。
+   * 旧前端会把它回落成「我」；这是一次**刻意的行为变更**（不是把它当“未知 kind”碰巧挡住的）。
+   */
+  if (speaker?.kind === "batch") return undefined;
   /*
    * 未识别的 kind：宁可不画名字/头像，也不假装是当前查看者。
    * 旧写法是链式三元的隐含 default——它会把下一种发起者静默画成「我」，即在冒充用户本人；

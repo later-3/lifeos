@@ -1,8 +1,10 @@
 // 定时唤醒的署名（Task T3 · f-97foptuixy5f）——纯函数穷举。
 //
-// 锁的四件事：
+// 锁的五件事：
 //  1. schedule 消息的署名是「定时任务 S1」，不是查看者（旧实现会静默回落成「我」）；
 //  2. 未知 kind 不冒充「我」（本仓禁止静默回落；宁可没有名字）；
+//  2b. **batch（TurnOrigin 第四型）显式不带署名**——同为“不冒充”，但不是“未知”
+//      （后端 message-author.ts:45 同口径；旧前端会显示成「我」，刻意的行为变更）；
 //  3. 引用前缀按真实来源写（定时任务 S1 说：），复制链不带前缀（原样复制）；
 //  4. 队列项的来源标签与「可编辑/可立即发送」判定：定时项两条动作收起，其余来源不变。
 import { test } from "node:test";
@@ -29,6 +31,14 @@ test("后端 author=schedule（新契约）优先于 speaker，原样透出", ()
 test("未知 speaker kind 不回落成「我」：没有名字也不冒充查看者", () => {
   // 运行时的老/未来数据：类型外，但读侧必须扛住（这正是旧实现出错的地方）
   assert.equal(authorOfMessage(undefined, { kind: "pipeline" }, VIEWER, true), undefined);
+});
+
+test("batch（合并轮，TurnOrigin 第四型）显式不带署名：与后端 message-author 同口径", () => {
+  // 一批消息来自多个发起方，用一个 author 代表 = 把集合说成一个人（后端注释的原话）
+  const batch = { kind: "batch", origins: [{ kind: "user" }, { kind: "agent", agentId: "architect" }] };
+  assert.equal(authorOfMessage(undefined, batch, VIEWER, true), undefined);
+  // 旧前端会把它回落成「我」｜这是**刻意的行为变更**：不是“未知 kind”碰巧挡住的
+  assert.equal(authorOfMessage(undefined, { kind: "batch", origins: [] }, VIEWER, true), undefined);
 });
 
 test("guest speaker 不变（访客仍显示访客的名字）", () => {

@@ -97,10 +97,16 @@ const USER_TEXT = "我自己的话：帮我看看今天的安排。";
 const SCHEDULE_TEXT = "到点了：该喝水了（这是定时任务的提醒正文）。";
 /* 流式 `user_message` 事件插进来的消息只有 `speaker`（没有 `author`）——第二条定时消息走这条路径。 */
 const SCHEDULE_LIVE_TEXT = "到点了：该活动一下（流式插入的那一条，只有 speaker）。";
+/* 合并轮（TurnOrigin 第四型）：一批来自多个发起方——显式不带署名，**不得**画成「我」。放在最上面（滚动锚在底部）。 */
+const BATCH_TEXT = "合并轮：三条一起下发的消息（batch 来源）。";
 const detailFor = (sid) => ({
   sessionId: sid,
   meta: { thinkingLevel: "off", running: false, context: null },
   messages: [
+    {
+      role: "user", text: BATCH_TEXT, blocks: [{ type: "text", text: BATCH_TEXT }], id: "fx-u-0",
+      speaker: { kind: "batch", origins: [{ kind: "user" }, { kind: "agent", agentId: "architect", name: "Architect" }] },
+    },
     { role: "user", text: USER_TEXT, blocks: [{ type: "text", text: USER_TEXT }], id: "fx-u-1" },
     { role: "assistant", text: "好，我来安排。", blocks: [{ type: "text", text: "好，我来安排。" }], id: "fx-a-1" },
     {
@@ -113,7 +119,7 @@ const detailFor = (sid) => ({
       speaker: { kind: "schedule", scheduleId: "sch-2", itemId: "S2" },
     },
   ],
-  total: 4, tailStart: 0, hasOlder: false,
+  total: 5, tailStart: 0, hasOlder: false,
 });
 
 const playwright = await loadPlaywright();
@@ -163,10 +169,15 @@ try {
   check("1e speaker-only 的定时消息同样署名（流式路径）", (await liveMsg.count()) === 1 && liveHeader.includes("定时任务 S2"), `count=${await liveMsg.count()} header=${JSON.stringify(liveHeader)}`);
 
   /* ── 2. 回归：普通用户消息的署名不变 ───────────────────────────── */
-  const userMsg = page.locator("[data-testid='message'][data-role='user']:not([data-speaker])").first();
+  // 按正文定位“我自己那条”（batch 合并轮现在也在列表里，同样没有 data-speaker，不能用 first）
+  const userMsg = page.locator("[data-testid='message'][data-role='user']", { hasText: USER_TEXT }).first();
   const userHeader = (await userMsg.locator("[data-testid='message-header']").innerText()).trim();
   check("2a 普通用户消息仍显示档案名", userHeader.includes(profileName), `header=${JSON.stringify(userHeader)}`);
   check("2b 普通用户消息没有 schedule 标记", (await userMsg.getAttribute("data-speaker")) === null);
+  /* 合并轮（batch）：显式不带署名——没头部、没有名字，也不显示成「我」 */
+  const batchMsg = page.locator("[data-testid='message']", { hasText: BATCH_TEXT }).first();
+  const batchHeader = await batchMsg.locator("[data-testid='message-header']").count();
+  check("2c batch 合并轮不画身份（不回落「我」）", batchHeader === 0 && (await batchMsg.getAttribute("data-speaker")) === null, `header=${batchHeader}`);
 
   /* ── 3. 队列：来源标签与动作收起 ───────────────────────────────── */
   await page.waitForSelector("[data-testid='pending-message']", { timeout: 15_000 });
