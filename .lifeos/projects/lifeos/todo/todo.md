@@ -287,3 +287,12 @@
   **要做什么**：① 补登记两个区（label + owner + assembledBy + code）；
   ② **门禁测试**：`buildPromptParts` 产出的 section key 必须全在 `PROMPT_REGIONS`（反则红）。
   **判据**：删掉登记里一条 → 测试红；完整历史不再出现「未登记区域」。
+
+- [ ] #149（2026-12-15 · architect 复跑 e2e:r2 时发现）**`e2e:r2` 条5a 不稳定（约 1/3 概率红），main 上就有**
+  症状：`条5a fail` → `locator('[role="dialog"][aria-label="房间成员"]').getByRole('button', { name: '关闭' })
+  resolved to 2 elements`；随后 `条4 fail`（上一步的覆盖层未清）。
+  实测：**主分支（2a4f805）3 次里 1 次 FAIL；0029 分支 6 次里 2–3 次 FAIL** → **不是 0029 引入的**，是存量 flake。
+  已知：report 把 playwright 报错截到 300 字符，第二元素是什么看不清。
+  **要做什么**：① 失败时打全错误（或截图 + dump DOM），看第二个 `房间成员` 对话框从哪来；
+  ② 修根因（重复挂载 / 双重打开）或修测试；**不许**用 `.first()` 盖掉。
+  **判据**：连跑 10 次 `pnpm e2e:r2` 全 6/0/0。
