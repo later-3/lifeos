@@ -770,6 +770,21 @@ export function roomSessionOf(sessionId: string): RoomSessionRecord | undefined 
   return row === undefined ? undefined : roomSessionRowOf(row);
 }
 
+/**
+ * 一批 session id 里**已在登记表里**的那些（R3-fix · Task 0052）。
+ *
+ * 用途：房主的访客列表要滤掉「房间私聊」（设计 0010 §6.4 / Q3：私聊只在房间入口，不进「访客」组）。
+ * 判据是登记表本身（**不扫会话文件名**——那会把"文件名里带 sessionId"当成分类事实）。
+ * 一次 SQL，调用方按集合过滤。
+ */
+export function roomRegisteredSessionIds(sessionIds: readonly string[]): Set<string> {
+  if (sessionIds.length === 0) return new Set();
+  const rows = openGuestDb().prepare(
+    `SELECT session_id FROM room_sessions WHERE session_id IN (${sessionIds.map(() => "?").join(", ")})`,
+  ).all(...sessionIds) as Array<Record<string, unknown>>;
+  return new Set(rows.map((row) => String(row.session_id)));
+}
+
 /** 某房间的登记行（按 kind 过滤可省略）。 */
 export function listRoomSessions(roomId: string, kind?: RoomSessionKind): RoomSessionRecord[] {
   const db = openGuestDb();

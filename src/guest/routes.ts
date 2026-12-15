@@ -38,7 +38,7 @@ import {
   approveUser, findRoomMemberForRelogin, findUserByLogin, listGuestUsers, listUsersOfInvite, readUser, registerGuestUser,
   setUserStatus, updateUserEmail, type GuestUser,
 } from "./users.ts";
-import { isMember, readRoom } from "../rooms/store.ts";
+import { isMember, readRoom, roomRegisteredSessionIds } from "../rooms/store.ts";
 
 const json = (error: GuestError) => ({ body: { error: { code: error.code, message: error.message } }, status: error.status });
 
@@ -354,11 +354,19 @@ export function registerGuestRoutes(app: Hono): void {
       return c.json(error.body, error.status);
     }
     if (isOwnerPrincipal(principal)) {
-      const links = listGuestSessionLinks({
+      const all = listGuestSessionLinks({
         ...(c.req.query("user") !== undefined ? { userId: String(c.req.query("user")) } : {}),
         ...(c.req.query("invite") !== undefined ? { inviteId: String(c.req.query("invite")) } : {}),
         ...(c.req.query("agent") !== undefined ? { agentId: String(c.req.query("agent")) } : {}),
       });
+      /*
+       * 房间私聊**不进「访客」组**（R3-fix · Task 0052，设计 0010 §6.4 / Q3）：
+       * 私聊只在房间入口（`GET /api/rooms/:id/sessions`）。判据 = `room_sessions` 有登记行
+       * （登记表是唯一判据；**不扫会话文件名**——文件名不是分类事实）。
+       * 实测事故：R3 用 `guest_sessions` 存私聊归属后，房主访客列表里冒出 2 条房间私聊（V11）。
+       */
+      const roomOwned = roomRegisteredSessionIds(all.map((link) => link.sessionId));
+      const links = all.filter((link) => !roomOwned.has(link.sessionId));
       const rows = await rowsOfLinks(links);
       return c.json({
         items: links.flatMap((link) => {
@@ -367,7 +375,13 @@ export function registerGuestRoutes(app: Hono): void {
         }),
       });
     }
-    // 非主人：只自己的（`owner_principal` 命中）。
+    /*
+     * 非主人：只自己的（`owner_principal` 命中）。
+     *
+     * 访客侧**暂不过滤房间私聊**（Task 0052 明确「先不动」）：访客的私聊入口在房间视图里，
+     * 但访客是否应该在自己的列表里也看到它，是产品语义问题（未拍板）。
+     * 现状：能看到自己的（不是泄漏——owner_principal 命中）。改与不改都要先拍板，见本任务 todo。
+     */
     const mine = principal.kind === "user" || principal.kind === "guest" ? `user:${principal.userId}` : undefined;
     const links = mySessionLinks(mine);
     const rows = await rowsOfLinks(links);
