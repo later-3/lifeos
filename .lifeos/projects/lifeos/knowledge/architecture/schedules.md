@@ -67,7 +67,7 @@
 - **月份按 `plannedAt`**：同一条 seq 的 `dispatched` 行与终态行必须在同一个文件，否则「最近 2 个月」的默认读法会把一条 seq 的两半分开、`foldRuns` 取不到最后一行。
 - `foldRuns` 取最后一行：settle 的终态行晚于 tick 写的 `dispatched` 行。
 - `fireCountOf` 不算 `coalesced`/`missed`/`cancelled`/`config_changed`。
-- `consecutiveFailuresOf`（架构 2026-12-16 确认）：`failed` → +1；`completed`/`aborted` → **中断**（跑完了，重置合理）；`failed_launch`/`missed`/`coalesced`/`cancelled`/`config_changed`/`dispatched` → **跳过**（既不 +1 也不重置）。`failed_launch` 必须跳过：它是「没跑起来」，若它重置退避，一个每次启动都崩的任务永远不会被暂停。
+- `consecutiveFailuresOf`（架构 2026-12-16 两轮确认）：**只有「跑完了」才重置**——`failed` → +1；`completed`/`aborted` → 中断（重置）；「没跑成」一律**跳过**（既不 +1 也不重置）：`failed_launch`（没跑起来，重置 = 每次启动都崩的任务永远不暂停）、`missed`、`coalesced`、`cancelled`（删队列项/删调度不是结局）、`config_changed`（**尤其不该重置**：用户改配置往往正因任务在失败，改一次就清零等于坏任务永不暂停）、`dispatched`（不是终态，fold 后同 seq 还会被后一行覆盖）。
 
 ## 6 边界与注意（给 T3/T4）
 
