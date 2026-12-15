@@ -1502,26 +1502,36 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
        * 直接调 agent-tools 的实现（与 createAgentTools 同一 import 面；环已受控存在）。
        */
       if (options.batch !== undefined && (options.batch.receiptTargets.length > 0 || (options.batch.delegateTargets?.length ?? 0) > 0)) {
-        const conclusion = lastAssistantTextOf(target.session.sessionManager);
+        // #144 刀 2「正文有界」：这段文本会被投给其他 Agent（回执扇出 + 批内 delegate 汇合共用），
+        // 不是给用户看的回复——整段搬运会把写给用户的话泄漏给第三方（2026-12-15 实测）。
+        const conclusion = boundedReceiptText(lastAssistantTextOf(target.session.sessionManager), sessionId);
         if (options.batch.receiptTargets.length > 0) {
           /*
+           * #144 刀 1「只给要求回执的来源」：`expectsReceipt === "required"` 才代发——
+           * none 派活、老数据（缺字段）、**回执到达轮**（receipt:true 按命名纪律不带该字段，
+           * turn-origin.ts）一律不发。乒乓第三跳的引擎正是最后一类：B 的回复/回执排进 A 的
+           * 队列 → A 批轮 → 收尾把 A 的文本原样投回 B → 永不停止（0043 入队去重拦不住，每轮是新话）。
+           * 判据与上方建标处（expectsReceipt === "required"）同族，两处读同一字段。
            * R1-126（终审①）：扇出**返回逐目标成败**，await 之后**就地逐目标结算**——
            * 不进 finally、不整批结算（N12：deliverBatchReceipts 内部逐目标 catch，
            * 整批结算会把投递失败的目标也标成 batch_fanout，兜底就不补了）。
            * 结算后 finally 的 sweep 只看还没结算的（扇出失败的、非批轮的）。
            */
-          const fanout = await deliverBatchReceipts({
-            agentId, sessionId,
-            conclusion,
-            targets: options.batch.receiptTargets,
-            batchSize: options.batch.size,
-          }).catch((error: unknown) => {
-            void log.error("agent-host", "runTurn", "批回执扇出失败（不影响回合收尾）", {
-              agentId, sessionId, details: { message: error instanceof Error ? error.message : String(error) },
+          const receiptTargets = options.batch.receiptTargets.filter((t) => t.kind === "agent" && t.expectsReceipt === "required");
+          if (receiptTargets.length > 0) {
+            const fanout = await deliverBatchReceipts({
+              agentId, sessionId,
+              conclusion,
+              targets: receiptTargets,
+              batchSize: options.batch.size,
+            }).catch((error: unknown) => {
+              void log.error("agent-host", "runTurn", "批回执扇出失败（不影响回合收尾）", {
+                agentId, sessionId, details: { message: error instanceof Error ? error.message : String(error) },
+              });
+              return undefined;
             });
-            return undefined;
-          });
-          if (fanout !== undefined) settleMarkersForFanout(managerForMarkers, fanout, "batch_fanout");
+            if (fanout !== undefined) settleMarkersForFanout(managerForMarkers, fanout, "batch_fanout");
+          }
         }
         const delegateTargets = options.batch.delegateTargets ?? [];
         if (delegateTargets.length > 0) {
@@ -1631,6 +1641,20 @@ export async function runTurn(agentId: string, sessionId: string, text: string, 
    */
   if (queueEnding !== undefined) await dispatchPendingAfterTurn({ agentId, sessionId, ending: queueEnding });
   return { ok: true, turnId };
+}
+
+/**
+ * 批回执/批内 delegate 汇合的结论文本（#144 刀 2「正文有界」）。
+ *
+ * 为什么截断在调用点共用：这段文本会被**投给其他 Agent**，它不是给用户看的回复——
+ * 整段搬运会把写给用户的话泄漏给第三方（2026-12-15 实测：写给用户的三条状态汇报被
+ * 原样投进 coder 的收件）——“让整段搬运在结构上不可能”。
+ * 上限 200 = architect 拍板（01-background「要做什么」第 2 刀），不是测出来的值。
+ */
+function boundedReceiptText(text: string, sessionId: string): string {
+  if (text.trim() === "") return "本轮已结束";
+  if (text.length > 200) return `${text.slice(0, 200)}……（详见会话 ${sessionId}）`;
+  return text;
 }
 
 /** 会话分支里最后一条 assistant 消息的文本（批回执的结论文本）；没有 → 空串（回执降级为通知句，不编）。 */

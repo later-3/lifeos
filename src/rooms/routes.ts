@@ -8,6 +8,7 @@
 import type { Context, Hono } from "hono";
 import { isOwnerPrincipal, principalKey } from "../authorize/index.ts";
 import { canSeeRoom, roomVisibleFilter } from "../authorize/room.ts";
+import { readGuestToken } from "../guest/auth.ts";
 import { ensureOwnerUser, resolvePrincipal, type Principal } from "../identity.ts";
 import { problem } from "../problem.ts";
 import {
@@ -22,6 +23,7 @@ import {
   removeMember,
   setRoomMemberRole,
   setUserCursor,
+  type RoomMessageVia,
   type RoomRecord,
 } from "./store.ts";
 import { readActiveRoomShare, revokeRoomShare, upsertRoomShare } from "./share.ts";
@@ -58,6 +60,35 @@ function roomFor(c: Context, roomId: string): RoomRecord | undefined {
 }
 
 const invalid = (c: Context, message: string) => c.json(problem("invalid_request", message, 400).body, 400);
+
+/**
+ * 客户端自报名清洗（0039，任务书授权"你定"）。纯函数，只塑形不判定 —— **结果永不参与授权**（铁律）。
+ *
+ * - 上限 40 字符是任务书拍板的；超限**截断**不丢弃：截断仍保区分度，丢弃让两个长名客户端都变"无 client"。
+ * - 剥控制字符（\u0000-\u001f、\u007f）+ trim：HTTP 头本不容 CR/LF（llhttp 层就 400），这里是纵深防御
+ *   （防 Hono `app.request` 类旁路，以及保证存量形状）。剥光 → undefined（client 省略，kind:"api" 照记）。
+ * - 残留非 ASCII（>0x7F）→ undefined（architect 2026-12-14 拍板）：via 是展示标签，UI 出乱码比丢 client 更糟；
+ *   合法客户端名本来就是 ASCII（RFC 9110 §10.1.5 产品令牌惯例）。编码**不猜**，按 HTTP 事实收 latin1 原样。
+ */
+export function sanitizeClientLabel(raw: string): string | undefined {
+  const stripped = raw.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  if (stripped === "" || /[^\u0000-\u007f]/.test(stripped)) return undefined;
+  return stripped.slice(0, 40);
+}
+
+/**
+ * 消息来源标签（0039）：只在 Bearer 认证的请求里有值，cookie/回环一律 undefined（落 NULL）。
+ * 这里二次调用 `readGuestToken` 只为拿 `via`（header = Bearer 通道），`resolvePrincipal` 签名不动是权衡；
+ * **仍是同一个实现**（guest/auth.ts，R1-124 唯一入口），不要在这里另写一份头解析。
+ * 代价：双凭据（头+cookie 同现）时 guest/auth 的"双凭据"日志会多一行 —— 本路径 viewerOf 已调两次、
+ * 本就会双日志，属既有噪声类别，不新增问题类别。
+ */
+function roomMessageViaOf(c: Context): RoomMessageVia | undefined {
+  const cred = readGuestToken(c);
+  if (cred === undefined || cred.via !== "header") return undefined;
+  const client = sanitizeClientLabel(c.req.header("x-lifeos-client") ?? "");
+  return { kind: "api", ...(client !== undefined ? { client } : {}) };
+}
 
 export function registerRoomRoutes(app: Hono): void {
   // 建房：{title, agentIds[]}。agentIds 缺省 = 纯人房（只有房主）。
@@ -185,6 +216,7 @@ export function registerRoomRoutes(app: Hono): void {
 
   // 发消息：解析 @ → append（seq 单调）→ 落库。不触发模型（B1 的硬边界）。
   // R2-1（R2-7 修复）：作者署**当前 principal**（成员/访客署自己的 userId，不写死房主）。
+  // 0039：Bearer 请求带来源标签 via（纯展示，不参与授权 —— 铁律见 01-background）；cookie 恒 NULL。
   app.post("/api/rooms/:id/messages", async (c) => {
     const room = roomFor(c, c.req.param("id"));
     if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
@@ -192,8 +224,10 @@ export function registerRoomRoutes(app: Hono): void {
     if (viewer === undefined) return c.json(problem("forbidden", "登录后才能发言", 403).body, 403);
     const body = (await c.req.json().catch(() => undefined)) as { text?: unknown } | undefined;
     if (body === undefined || typeof body.text !== "string") return invalid(c, "需要 text 字段（非空字符串）");
+    const via = roomMessageViaOf(c);
     const appended = await appendRoomMessage({
       roomId: room.id, authorType: "user", authorId: viewer.userId, text: body.text,
+      ...(via !== undefined ? { via } : {}),
     });
     if (!appended.ok) {
       const status = appended.code === "not_found" ? 404 : 400;

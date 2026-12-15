@@ -517,7 +517,12 @@ export async function deliverBatchReceipts(input: {
   const executorState = await getSession(agentId, sessionId).catch(() => undefined);
   const scopeTaskId = executorState !== undefined ? activeScopeOf(executorState.session.sessionManager, projectId).taskId : "";
   const note = batchSize > 1 ? `（与另外 ${batchSize - 1} 条排队消息一并处理）` : "";
-  const body = conclusion.trim() !== "" ? conclusion : "（本轮没有文本结论）";
+  // 前置条件：conclusion 永非空——唯一生产调用方（agent-host runTurn 批轮收尾）用 boundedReceiptText
+  // 兜底（空则「本轮已结束」）。原「（本轮没有文本结论）」空句分支生产/测试均不可达，0045 删
+  //（architect 2026-12-15 拍板：不留没人走的分支）。
+  // **本函数不挡空串**：传入空串会照常投递（空正文回执/空文本轮）——「空串应当不发」
+  // 未实现（0046 architect 提醒）。新调用方传入前必须自己兜底，或先在这里加挡 + 测试。
+  const body = conclusion;
   const results: BatchFanoutResult[] = [];
   for (let index = 0; index < targets.length; index += 1) {
     const target = targets[index];
@@ -606,7 +611,8 @@ export async function settleBatchDelegateChildren(input: {
   const { agentId, sessionId, conclusion, targets, batchSize } = input;
   const projectId = (await projectIdOfSession(agentId, sessionId).catch(() => undefined)) ?? "";
   const note = batchSize > 1 ? `（与另外 ${batchSize - 1} 条一并处理）` : "";
-  const body = conclusion.trim() !== "" ? conclusion : "（本轮没有文本结论）";
+  // 同 deliverBatchReceipts：调用方保证永非空（见那里的前置条件注释），空句分支已删（0045）。
+  const body = conclusion;
   const results: BatchDelegateSettleResult[] = [];
   for (const target of targets) {
     if (target.kind !== "agent") continue;
@@ -1723,13 +1729,16 @@ export function createAgentTools(ctx: ToolContext) {
       + "then send a short message with the document path. The receiving agent reads it from disk, not from the message body. "
       + "Receipt text (kind='back') follows the shared-workspace spec「agent-collaboration · 回执格式」：归属 + 结论 + 情况 + 验证（受阻时加一行「问题：需要谁决策什么」）。 "
       + "A receipt can also be a progress note (e.g. received, working on it) — every one you send clears the pending flag for this dispatch (R1-126). "
-      + "If you never send one, the system sends a one-line fallback receipt to the dispatcher at the end of your turn — "
-      + "it is a safety net, not a substitute: your own receipt carries the detail, the fallback carries only a conclusion. "
+      + "Even if you do NOT plan to send a final receipt this turn (e.g. waiting for approval, or just answering briefly), "
+      + "you MUST still send a progress receipt (kind:'back') to clear the pending flag — "
+      + "otherwise the system's fallback fires at turn end and the dispatcher may think you forgot. "
+      + "That fallback is a safety net, not a substitute: your own receipt carries the detail, the fallback carries only a conclusion. "
       + "receipt is REQUIRED for kind='new'/'id': 'required' tells the receiver a receipt is expected (injected into its context); "
       + "'none' says not required, but a receipt asked for in the message body still wins (OR rule). Omitting it is an error.",
     promptSnippet: "Hand work to another agent without waiting; send back a receipt with session:{kind:\"back\"} when done",
     promptGuidelines: [
       "After lifeos_send, tell the user what you handed off and to whom — do not claim the work is done.",
+      "Even when you do NOT plan to send a final receipt this turn (waiting for approval, or answering briefly), still send a progress receipt (kind:\"back\") to clear the pending flag — otherwise the system's fallback fires at turn end.",
       "Never sleep or poll for the result; there is no automatic wake-up. When you finish the dispatched work, deliver a receipt with session:{kind:\"back\"} (no address parameters needed), then end your turn.",
       "Receipt text follows the shared-workspace spec agent-collaboration · 回执格式：归属 + 结论 + 情况 + 验证（受阻时加一行「问题：需要谁决策什么」），不粘贴大段内容。",
       "To read another session use lifeos_session_read with an explicit agent + sessionId — never guess ids.",

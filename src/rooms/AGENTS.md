@@ -16,6 +16,8 @@
   POST/GET `/api/rooms/:id/messages`、GET `/api/rooms/:id/state`）。
   全部 owner-only：**不**进 `src/authorize/routes.ts` 的任何放行清单（默认拒绝自动生效，
   `test/route-matrix.test.mjs` 从源码枚举覆盖 403）；处理器内过 `canSeeRoom`（R1 = 房主本人）。
+  0039 起 POST messages 还组装来源标签 `via`（Bearer 才记；`roomMessageViaOf` 复用 `readGuestToken().via`
+  唯一通道实现）+ 客户端自报名清洗 `sanitizeClientLabel` —— **铁律：via 纯展示标签，永不参与授权**。
 
 ## 什么时候读
 

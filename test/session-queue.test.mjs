@@ -202,3 +202,198 @@ test("IMG-4 编辑文字不动图片；下发载荷带图（DispatchPayload）",
   const head = await shiftQueued("agentImg", "s4");
   assert.deepEqual(head?.images, [{ data: PNG_1PX, mimeType: "image/png" }], "下发取到的队首带图");
 });
+
+// ===== 0043 · #142 派活幂等：入队去重 + delivered 留痕 =====
+//
+// 现场（01-background）：state/queued/coder/01a27529….json 同段正文 8 条、createdAt 挤在
+// 146ms、8 个 callId 互不相同 → 发起侧同一秒 8 次独立 lifeos_send，全部入队 → 副作用 ×8。
+// 修复：agent 来源同发起会话 + 同正文 + 5 秒窗口 → 不重复入队（返回已保留的那条）；
+//       user/guest 豁免（用户连发两条一样的话是真实行为，吞掉 = 静默丢失）；
+//       投递成功写 delivered 留痕段（最近 50 条，诊断"入队重复 vs 投递重复"）。
+
+/** agent origin（带发起会话与 callId，= lifeos_send 撞运行时入队的真实形状）。 */
+function agentOrigin(agentId, callId, initiatorSessionId = "init-1") {
+  return { kind: "agent", agentId, via: "lifeos_send", initiatorSessionId, callId };
+}
+
+/** 读当天 backend 日志里匹配 msg 片段的行数（断言"命中日志"用；先 flushLogs 排空写链）。 */
+async function logLinesContaining(fragment) {
+  const { flushLogs, logsDir } = await import("../src/logging.ts");
+  const { readdir, readFile } = await import("node:fs/promises");
+  await flushLogs();
+  const dir = logsDir();
+  let lines = [];
+  for (const entry of await readdir(dir)) {
+    if (!/^backend-\d{4}-\d{2}-\d{2}\.jsonl$/.test(entry)) continue;
+    const raw = await readFile(join(dir, entry), "utf8").catch(() => "");
+    lines = lines.concat(raw.split("\n").filter((line) => line.includes(fragment)));
+  }
+  return lines;
+}
+
+test("0043-1 agent 同发起会话同正文 3 连发（callId 互异）→ 队列 1 条、返回同一条、命中日志 2 条", async () => {
+  const { enqueue, readQueue } = await queue();
+  const first = await enqueue("agentD", "sD1", { text: "同一句派活", from: agentOrigin("architect", "call-a") });
+  const second = await enqueue("agentD", "sD1", { text: "同一句派活", from: agentOrigin("architect", "call-b") });
+  const third = await enqueue("agentD", "sD1", { text: "同一句派活", from: agentOrigin("architect", "call-c") });
+
+  const items = (await readQueue("agentD", "sD1")).items;
+  assert.equal(items.length, 1, "三条只入队一条");
+  assert.equal(second.id, first.id, "第二次返回已保留的那条（queued:true 形状不变）");
+  assert.equal(third.id, first.id, "第三次同上");
+  assert.equal(items[0].id, first.id);
+
+  const hits = await logLinesContaining("重复入队已去重");
+  assert.equal(hits.length, 2, "第 2、3 次各写一条命中日志");
+  assert.ok(hits.every((line) => line.includes("agentD") && line.includes("sD1")), "日志带 agentId/sessionId");
+  assert.ok(hits.some((line) => line.includes("call-b")) && hits.some((line) => line.includes("call-c")), "日志带被丢弃的 callId");
+});
+
+test("0043-2 同 from 不同正文 → 2 条（不去重）", async () => {
+  const { enqueue, readQueue } = await queue();
+  await enqueue("agentD", "sD2", { text: "第一条", from: agentOrigin("architect", "call-a") });
+  await enqueue("agentD", "sD2", { text: "第二条", from: agentOrigin("architect", "call-b") });
+  assert.equal((await readQueue("agentD", "sD2")).items.length, 2);
+});
+
+test("0043-3 同正文、键互不相同（agentId 或发起会话不同）→ 3 条全保留（回执地址各自在）", async () => {
+  const { enqueue, readQueue } = await queue();
+  await enqueue("agentD", "sD3", { text: "同一句", from: agentOrigin("architect", "call-a", "init-1") });
+  await enqueue("agentD", "sD3", { text: "同一句", from: agentOrigin("architect", "call-b", "init-2") });
+  await enqueue("agentD", "sD3", { text: "同一句", from: agentOrigin("coder", "call-c", "init-1") });
+  const items = (await readQueue("agentD", "sD3")).items;
+  assert.equal(items.length, 3, "三条键互不相同（agent:architect:init-1 / agent:architect:init-2 / agent:coder:init-1）→ 都不拦");
+  assert.deepEqual(items.map((item) => item.from.initiatorSessionId).sort(), ["init-1", "init-1", "init-2"], "每发的回执地址都在");
+});
+
+test("0043-3b 同发起会话同正文 → 拦；换发起会话同正文 → 不拦（键含 initiatorSessionId 的正向验证）", async () => {
+  const { enqueue, readQueue } = await queue();
+  await enqueue("agentD", "sD3b", { text: "同一句", from: agentOrigin("architect", "call-a", "init-1") });
+  await enqueue("agentD", "sD3b", { text: "同一句", from: agentOrigin("architect", "call-b", "init-1") },);
+  await enqueue("agentD", "sD3b", { text: "同一句", from: agentOrigin("architect", "call-c", "init-2") });
+  const items = (await readQueue("agentD", "sD3b")).items;
+  assert.equal(items.length, 2, "同键（init-1）的第二发被拦；init-2 的合法双发保留");
+});
+
+test("0043-4 窗口外（保留条 6 秒前）→ 2 条", async () => {
+  const { enqueue, readQueue } = await queue();
+  await enqueue("agentD", "sD4", { text: "同一句", from: agentOrigin("architect", "call-a") });
+  // 直接改文件把保留条的 createdAt 拨到 6 秒前（避免测试钩子；IMG-3 同一手法）
+  const { writeFile, readFile } = await import("node:fs/promises");
+  const path = join(home, "state", "queued", "agentD", "sD4.json");
+  const raw = JSON.parse(await readFile(path, "utf8"));
+  raw.items[0].createdAt = new Date(Date.now() - 6000).toISOString();
+  await writeFile(path, JSON.stringify(raw), "utf8");
+
+  await enqueue("agentD", "sD4", { text: "同一句", from: agentOrigin("architect", "call-b") });
+  assert.equal((await readQueue("agentD", "sD4")).items.length, 2, "5 秒窗口外不拦");
+});
+
+test("0043-5 user 豁免：1 秒内连发两条相同正文 → 2 条（architect 放行时加的验收）", async () => {
+  const { enqueue, readQueue } = await queue();
+  await enqueue("agentD", "sD5", { text: "好的", from: { kind: "user" } });
+  await enqueue("agentD", "sD5", { text: "好的", from: { kind: "user" } });
+  assert.equal((await readQueue("agentD", "sD5")).items.length, 2, "用户连发不吞（吞掉=前端已渲染排队、后端没有这条的静默丢失）");
+});
+
+test("0043-6 guest 豁免：同正文 2 连发 → 2 条", async () => {
+  const { enqueue, readQueue } = await queue();
+  await enqueue("agentD", "sD6", { text: "在吗", from: { kind: "guest", userId: "g1", inviteId: "inv1" } });
+  await enqueue("agentD", "sD6", { text: "在吗", from: { kind: "guest", userId: "g1", inviteId: "inv1" } });
+  assert.equal((await readQueue("agentD", "sD6")).items.length, 2);
+});
+
+test("0043-7 并发 8 连发（事故形态）→ 队列 1 条", async () => {
+  const { enqueue, readQueue } = await queue();
+  // 不 await 逐条，Promise.all 同时发：判重在 serial 锁内，8 个并发只放行第一个
+  await Promise.all(
+    Array.from({ length: 8 }, (_, i) =>
+      enqueue("agentD", "sD7", { text: "同一秒的 8 连发", from: agentOrigin("architect", `call-${i}`) })),
+  );
+  assert.equal((await readQueue("agentD", "sD7")).items.length, 1, "并发判重不竞态（锁外判重会 8 条全过）");
+});
+
+test("0043-8 markDelivered：投递后 items 空、delivered 出现一条带 deliveredAt；readQueue 原样返回", async () => {
+  const { enqueue, readQueue, markDelivered, takeQueued } = await queue();
+  const item = await enqueue("agentD", "sD8", { text: "要投递的一条", from: agentOrigin("architect", "call-a") });
+  // 真实投递流程：take 把条目移出 items（take/restore 一行没动）→ 投递成功 → markDelivered 留痕
+  const taken = await takeQueued("agentD", "sD8", item.id);
+  assert.ok(taken, "take 成功");
+  await markDelivered("agentD", "sD8", [taken.item]);
+
+  const queue1 = await readQueue("agentD", "sD8");
+  assert.equal(queue1.items.length, 0, "items 空（take 语义没动，delivered 是附加段）");
+  assert.equal(queue1.delivered?.length, 1, "delivered 出现一条");
+  const row = queue1.delivered?.[0];
+  assert.ok(row, "delivered[0] 存在");
+  assert.equal(row.itemId, item.id, "itemId 对得上");
+  assert.ok(Number.isFinite(Date.parse(row.deliveredAt)), "deliveredAt 是可解析的时间");
+  assert.equal(row.text, "要投递的一条", "text 留痕");
+  assert.deepEqual(row.from, agentOrigin("architect", "call-a"), "from 留痕（诊断入队重复 vs 投递重复）");
+
+  const queue2 = await readQueue("agentD", "sD8");
+  assert.deepEqual(queue2.delivered, queue1.delivered, "重新读（模拟刷新）一致：readQueue 原样透传 delivered 段");
+});
+
+test("0043-9 delivered 环形：投 60 条 → 长度 ≤ 50 且留的是最新的", async () => {
+  const { enqueue, readQueue, markDelivered } = await queue();
+  const items = [];
+  for (let i = 0; i < 60; i += 1) {
+    items.push(await enqueue("agentD", "sD9", { text: `第 ${i} 条`, from: { kind: "user" } }));
+  }
+  await markDelivered("agentD", "sD9", items);
+  const { delivered } = await readQueue("agentD", "sD9");
+  assert.ok(delivered.length <= 50, `上限 50（实际 ${delivered.length}）`);
+  assert.equal(delivered[0].itemId, items[59].id, "最新的排最前");
+  assert.equal(delivered.at(-1).itemId, items[10].id, "最旧的 10 条被挤出");
+});
+
+test("0043-10 接线·单条：dispatchQueuedItem 成功 → delivered 出现、items 空", async () => {
+  const { enqueue, readQueue } = await queue();
+  const { setQueueDispatcher, dispatchQueuedItem } = await import("../src/queue-dispatch.ts");
+  setQueueDispatcher(async () => "sent");
+  try {
+    const item = await enqueue("agentD", "sD10", { text: "手动单发", from: { kind: "user" } });
+    const result = await dispatchQueuedItem({ agentId: "agentD", sessionId: "sD10", itemId: item.id });
+    assert.deepEqual(result, { ok: true, sent: true });
+    const q = await readQueue("agentD", "sD10");
+    assert.equal(q.items.length, 0);
+    assert.equal(q.delivered?.length, 1);
+    assert.equal(q.delivered[0].itemId, item.id);
+  } finally {
+    setQueueDispatcher(undefined);
+  }
+});
+
+test("0043-11 接线·批：dispatchPendingAfterTurn(done) 成功 → 批内每条都进 delivered", async () => {
+  const { enqueue, readQueue } = await queue();
+  const { setQueueDispatcher, dispatchPendingAfterTurn } = await import("../src/queue-dispatch.ts");
+  setQueueDispatcher(async () => "sent");
+  try {
+    const a = await enqueue("agentD", "sD11", { text: "批第一条", from: { kind: "user" } });
+    const b = await enqueue("agentD", "sD11", { text: "批第二条", from: { kind: "user" } });
+    const sent = await dispatchPendingAfterTurn({ agentId: "agentD", sessionId: "sD11", ending: "done" });
+    assert.equal(sent, 2);
+    const q = await readQueue("agentD", "sD11");
+    assert.equal(q.items.length, 0);
+    assert.deepEqual(q.delivered?.map((row) => row.itemId), [b.id, a.id], "批内两条都有留痕（最新的排最前，与环形语义一致）");
+  } finally {
+    setQueueDispatcher(undefined);
+  }
+});
+
+test("0043-12 投递失败不写 delivered（失败=放回队列，不是投递）", async () => {
+  const { enqueue, readQueue } = await queue();
+  const { setQueueDispatcher, dispatchQueuedItem } = await import("../src/queue-dispatch.ts");
+  setQueueDispatcher(async () => "failed");
+  try {
+    const item = await enqueue("agentD", "sD12", { text: "会失败的一条", from: { kind: "user" } });
+    const result = await dispatchQueuedItem({ agentId: "agentD", sessionId: "sD12", itemId: item.id });
+    assert.deepEqual(result, { ok: true, sent: false });
+    const q = await readQueue("agentD", "sD12");
+    assert.equal(q.items.length, 1, "失败放回队列");
+    assert.equal(q.delivered, undefined, "没投出去就不留痕");
+  } finally {
+    setQueueDispatcher(undefined);
+  }
+});

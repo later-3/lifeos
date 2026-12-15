@@ -60,10 +60,15 @@ curl -s http://localhost:43120/api/rooms/<roomId> \
 curl -s -X POST http://localhost:43120/api/rooms/<roomId>/messages \
   -H 'Authorization: Bearer <token>' \
   -H 'content-type: application/json' \
+  -H 'X-LifeOS-Client: hermes/1.2' \
   -d '{"text":"我的 Agent 来报个到"}'
 ```
 
 返回 201 与消息对象；房主的房间时间线立刻可见。
+
+可选头 `X-LifeOS-Client`（0039）：客户端自报名（≤40 字符 ASCII，控制字符剥除；非 ASCII/空 → 省略），
+消息会带 `via: {"kind":"api","client":"hermes/1.2"}` 落库与读侧可见 —— **纯展示标签，不影响任何权限**；
+不带该头则 `via` 只有 `{"kind":"api"}`；浏览器 cookie 通道不发 via。
 
 ## 出错时
 

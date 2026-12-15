@@ -252,6 +252,13 @@ export function updateInvite(id: string, patch: UpdateInviteInput): Invite | Gue
 export function rotateInvite(id: string): Invite | GuestError {
   const current = readInvite(id);
   if (current === undefined) return guestError("invite_not_found", "找不到这个邀请码", 404);
+  // 房间码设拦（#125）：房间轮换语义是撤旧建新（唯一实现在 rooms/share.ts），
+  // 原地换 code 会留下未撤销的旧行，破坏「一房一条未撤销房码」不变量（latestRoomInvite 只取最新一条）。
+  // 检查必须在任何 UPDATE 之前：失败路径不含写语句，才谈得上“无副作用”。
+  // （活性验证已做：本检查临时移到 UPDATE 之后时，“房间码 rotate 被拒”单测变红，证明它测的是位置。）
+  if (current.roomId !== undefined) {
+    return guestError("invalid_request", "房间链接的轮换在房间的分享卡片里；这个接口只管普通邀请码", 400);
+  }
   const db = openGuestDb();
   const rotatedAt = nowIso();
   for (let attempt = 0; attempt < 5; attempt += 1) {

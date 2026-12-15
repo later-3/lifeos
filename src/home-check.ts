@@ -10,15 +10,32 @@
 //    今天恰好凑齐的名字清单——2026-11-19 实测：只按名字跳过时，一个历史 `worktree/`
 //    让 check 报了 195 条假错误，而挂载点自身仍被要求说明文件（再 24 条）。
 import { readdir, readFile, stat } from "node:fs/promises";
+import { execFile } from "node:child_process";
 import { join, relative } from "node:path";
 import { MARKER_FILE } from "./task-worktree.ts";
 import { scanConflictMarkers } from "./conflict-markers.ts";
 import { isWorktreeMount } from "./worktree-mount.ts";
 import { taskDocRootOf, type TaskScope } from "./task-doc-path.ts";
+import { planHomeSync } from "./home-sync.ts";
+import { TEMPLATE_DIR } from "./home.ts";
+
+/** git 子进程封装：失败（非仓/无 git）返回空串，由调用方降级处理。 */
+const gitOut = (args: string[], cwd: string): Promise<string> =>
+  new Promise((resolve) => { execFile("git", args, { cwd }, (error, stdout) => resolve(error ? "" : String(stdout))); });
 
 export type HomeCheckReport = { errors: string[]; warnings: string[]; checked: number };
 
 const TASK_TYPES = new Set(["daily", "development", "general", "troubleshooting"]);
+/** Task 子树内需要说明文件的「协议层目录」白名单（#141 · 0042 v2）。
+ *  A 类收窄 v1 整棵删递归被 T6 活性拦下：cases/knowledge/todo/tools 的说明书要求是
+ *  协议 §5.2 对层目录的规定，不能连着删掉。任意过程目录（evidence/、staging/、devices/…）不要求。
+ *  phases/ 按协议算层目录（任务的阶段文档层），纳入白名单（architect 确认）。 */
+const TASK_LAYER_DIRS = ["specs", "cases", "knowledge", "tools", "todo", "phases"];
+/** F 历史豁免截止日（#141 · 0042）：骨架检查只对创建日期 ≥ 此日的 Task 生效。
+ *  2026-12-01 是规则生效日（architect 2026-12-15 拍板）——四次复犯整改（0040 规范进模板 12-14、
+ *  0041 门禁 12-15）之后，结构要求才是「有机器门禁的现行规则」；之前的 Task 是旧约定产物，
+ *  补历史文档没有价值，反而污染 git 历史。 */
+const STRUCTURE_CHECK_SINCE = "2026-12-01";
 const LEGACY_HARNESS = ["flywheel.md", "memory.md", "concept-space.md", "concept-space", "cases"];
 const DATE_FILE = /^\d{4}-\d{2}-\d{2}\.md$/;
 const TASK_DIR = /^(\d{4})-.+$/;
@@ -30,6 +47,24 @@ const GENERATED_DIR_NAMES = new Set(["node_modules", "__pycache__"]);
 
 async function isDir(path: string): Promise<boolean> {
   return stat(path).then((info) => info.isDirectory(), () => false);
+}
+
+/** 目录内所有文件（递归）的最新 mtime（ISO）；目录为空/不存在 → undefined。
+ *  #139 验收 b：缺 task.md 的 Task 无法用日期字段判新旧，改用目录活跃度（最新文件写入时间）。 */
+async function newestMtimeIso(dir: string): Promise<string | undefined> {
+  let newest: number | undefined;
+  const walk = async (current: string): Promise<void> => {
+    for (const entry of await readdir(current, { withFileTypes: true }).catch(() => [])) {
+      const child = join(current, entry.name);
+      if (entry.isDirectory()) await walk(child);
+      else {
+        const mtime = await stat(child).then((info) => info.mtimeMs, () => undefined);
+        if (mtime !== undefined && (newest === undefined || mtime > newest)) newest = mtime;
+      }
+    }
+  };
+  await walk(dir);
+  return newest === undefined ? undefined : new Date(newest).toISOString();
 }
 async function isFile(path: string): Promise<boolean> {
   return stat(path).then((info) => info.isFile(), () => false);
@@ -115,7 +150,18 @@ async function checkTask(
   const doc = await taskDocRootOf(dir, scope, dirName);
   const docRel = relative(home, doc);
   const taskMd = join(doc, "task.md");
-  if (!await isFile(taskMd)) { errors.push(`Task 缺少 task.md：${docRel}/`); return undefined; }
+  if (!await isFile(taskMd)) {
+    // #141 · 0042：新建 Task 也可能缺 task.md（日期本来就在 task.md 里，此时无法用日期豁免）——
+    // 改用 **Task 目录内最新文件的 mtime** 判活跃度：mtime ≥ 截止 → 红（活跃的新 Task 却连 task.md 都没有）；
+    // 否则 → 待清理 warning（历史残留）。mtime 在这里只当「目录活跃度」用，不做两侧内容比较。
+    const newest = await newestMtimeIso(dir);
+    if (newest !== undefined && Date.parse(newest) >= Date.parse(STRUCTURE_CHECK_SINCE)) {
+      errors.push(`活跃的 Task 缺少 task.md（目录内最新文件 ${newest.slice(0, 10)}，截止 ${STRUCTURE_CHECK_SINCE} 之后）：${docRel}/ —— 补上 task.md，或确认是残留后删除目录`);
+    } else {
+      warnings.push(`待清理：Task 缺少 task.md（无法判创建日期，已跳过骨架检查）：${docRel}/`);
+    }
+    return undefined;
+  }
   const text = await readFile(taskMd, "utf8");
   const field = (label: string): string | undefined => {
     const line = text.split("\n").find((candidate) => candidate.startsWith(`${label}：`) || candidate.startsWith(`${label}:`));
@@ -127,6 +173,17 @@ async function checkTask(
   else if (id !== dirId) errors.push(`task.md 的 ID（${id}）与目录编号（${dirId}）不一致：${docRel}/`);
   const type = field("类型") ?? "";
   if (!TASK_TYPES.has(type)) errors.push(`task.md 的类型 "${type}" 不在 ${[...TASK_TYPES].join("/")} 之内：${docRel}/task.md`);
+  // F 历史豁免（#141 · 0042）：骨架检查只对「日期 ≥ 截止日」的 Task 生效——截止日之前的 Task 是
+  // 规则生效前的产物（规则生效日 2026-12-01，architect 拍板；之前补历史文档没有价值，反而污染历史）。
+  // daily 类型不适用豁免：默认 Task 按天分片本就不写日期字段（模板 0001 实测），不能因此漏检。
+  const dateField = field("日期");
+  const exempt = type !== "daily"
+    && dateField !== undefined
+    && dateField.slice(0, 10) < STRUCTURE_CHECK_SINCE;
+  if (dateField === undefined && type !== "daily") {
+    warnings.push(`待清理：task.md 没有「日期」字段，无法判是否适用历史豁免，已跳过骨架检查：${docRel}/task.md`);
+  }
+  if (!exempt) {
   // 共同结构（协议 §5.1）
   for (const file of ["AGENTS.md", "concept-space.md", "flywheel.md"]) {
     if (!await isFile(join(doc, file))) errors.push(`Task 缺少 ${file}：${docRel}/`);
@@ -155,10 +212,20 @@ async function checkTask(
       if (!ok) errors.push(`必需文档缺失：${relative(home, root)}/${item}`);
     }
   }
-  // Task 子树里每个目录也要有说明文件（协议 §5.2）；Task 根由上面那组共同结构检查覆盖。
-  await requireNotes(home, doc, errors, counter);
-  // 工作区形态下主区那份只有挂载点与 `evidence/`：前者按名字跳过，后者照 §5.2 要说明文件。
-  if (doc !== dir) await requireNotes(home, dir, errors, counter);
+    // A 类收窄 v2（#141 · 0042）：Task 子树只对「协议层目录」要求说明文件（白名单判定，不整棵递归）——
+    // v1 整棵删递归被 T6 活性拦下（worktree-mount.test.mjs T6）：cases/knowledge/todo/tools 的说明书
+    // 要求是协议 §5.2 对层目录的规定，不能连着删掉。任意过程目录（evidence/、staging/、devices/…）
+    // 不要求（真机 191 条噪声的来源）。phases/ 按协议算层目录，纳入白名单。目录存在才查。
+    // 白名单也在豁免块内：历史豁免的 Task 连白名单一起跳过（「只查日期≥截止的 Task」）。
+    for (const root of doc !== dir ? [doc, dir] : [doc]) {
+      for (const layer of TASK_LAYER_DIRS) {
+        const layerDir = join(root, layer);
+        if (await isDir(layerDir) && !await isFile(join(layerDir, "AGENTS.md"))) {
+          errors.push(`缺少说明文件 AGENTS.md：${relative(home, layerDir)}/`);
+        }
+      }
+    }
+  } // F 历史豁免闭合（含 A 白名单）：截止日前的 Task 跳过以上全部检查
   counter.n += 1;
   return { type, isDefault: type === "daily" };
 }
@@ -176,11 +243,25 @@ async function checkSpecIndex(home: string, root: string, errors: string[]): Pro
   }
 }
 
-export async function checkHome(home: string): Promise<HomeCheckReport> {
+/**
+ * 校验家目录结构（协议 §5、§6）。
+ *
+ * `options.templateRoot`（缺省 `process.cwd()/.lifeos`，即仓根模板）：给了且存在时，额外跑
+ * 「只在安装副本存在」的门禁（#139 · 0041）：同步范围（interaction-harness/ 与 projects/<pid>/specs/，
+ * 复用 home-sync 的同一份范围判定）里 home 有、模板没有的文件 → 报错。那些文件在模板里不存在，
+ * 下一次 `home:sync --apply` 会被模板整树覆盖掉（src/home-sync.ts:118/133）——写错层的条文会被静默回滚。
+ * 按**路径**不比内容：模板改了还没 sync（内容不同）是正常态，不归这里管。
+ * 模板根不存在（在仓外跑）→ 跳过该段并 warning（门禁失效要可见）。
+ */
+export async function checkHome(home: string, options: { templateRoot?: string } = {}): Promise<HomeCheckReport> {
   const errors: string[] = [];
   const warnings: string[] = [];
   const counter = { n: 0 };
-  if (!await isDir(home)) return { errors: [`家目录不存在：${home}`], warnings, checked: 0 };
+  if (!await isDir(home)) {
+    // #139：CI / 他人机器上家目录还没装 → 跳过（不算失败），但跳过本身要可见。
+    warnings.push(`家目录不存在，跳过结构检查：${home}`);
+    return { errors, warnings, checked: 0 };
+  }
 
   // 运行数据目录（程序写入、不入库）同样要有说明文件（协议 §5.2）：存在才检查，不存在不报错。
   for (const runtime of ["logs", "state", "media"]) {
@@ -206,10 +287,18 @@ export async function checkHome(home: string): Promise<HomeCheckReport> {
     if (await isFile(join(harness, legacy)) || await isDir(join(harness, legacy))) errors.push(`协议目录里有旧结构残留（应移到共享 workspace）：interaction-harness/${legacy}`);
   }
 
-  // 共享层：共享 workspace 与共享项目
+  // 共享层：共享 workspace 与共享项目（#141 · 0042 D 收窄：只查模板里存在的 pid——
+  // 模板里没有的 pid 是用户自建项目，不受模板结构约束；不拦，但列 warning 可见）
   const projectsRoot = join(home, "projects");
+  const templateRoot = options.templateRoot ?? join(process.cwd(), TEMPLATE_DIR);
+  const templateProjectIds = new Set(await subdirs(join(templateRoot, "projects")));
+  const templateGate = await isDir(templateRoot);
   for (const pid of await subdirs(projectsRoot)) {
     const dir = join(projectsRoot, pid);
+    if (templateGate && !templateProjectIds.has(pid)) {
+      warnings.push(`projects/${pid}/ 是模板外项目（用户自建），结构不按模板检查`);
+      continue;
+    }
     const manifest = await readJsonFile(join(dir, "project.json"));
     if (manifest === undefined) { errors.push(`共享层缺少 project.json：projects/${pid}/`); continue; }
     if (manifest.id !== pid) errors.push(`project.json 的 id（${String(manifest.id)}）与目录（${pid}）不一致：projects/${pid}/`);
@@ -225,7 +314,12 @@ export async function checkHome(home: string): Promise<HomeCheckReport> {
     await checkSpecIndex(home, dir, errors);
     counter.n += 1;
   }
-  await requireNotes(home, projectsRoot, errors, counter);
+  // D 收窄（#141）：模板外 pid 的项目目录整棵跳过说明文件检查（同上口径，可见不拦）。
+  const nonTemplatePids = new Set<string>();
+  for (const pid of await subdirs(projectsRoot)) {
+    if (templateGate && !templateProjectIds.has(pid)) nonTemplatePids.add(join(projectsRoot, pid));
+  }
+  await requireNotes(home, projectsRoot, errors, counter, nonTemplatePids);
 
   // Agent 本身与 Agent × 项目
   const agentsRoot = join(home, "agents");
@@ -365,7 +459,10 @@ export async function checkHome(home: string): Promise<HomeCheckReport> {
       }
     }
   }
-  await requireNotes(home, harness, errors, counter);
+  // C 收窄（#141 · 0042）：interaction-harness/ 不再纳入 requireNotes——里面的活数据目录
+  // （concept-space/、protocol/、cases/…）是运行数据不是结构层，要求每条数据目录写说明书不现实
+  // （真机 4 处误报）。模板文件（protocol.md、skeleton/、task-types/）由上方专项检查覆盖。
+  // 归 #142：活数据/模板文件的区分口径在那边设计（原 requireNotes(home, harness, …) 已删）。
 
   // 已提交内容里不得残留未解决的合并标记（案例 C168，判据在 `conflict-markers.ts`，与
   // `test/doc-markers.test.mjs` 同一份实现）。这里接的是**家目录仓**：那次事故的标记就是被
@@ -374,6 +471,68 @@ export async function checkHome(home: string): Promise<HomeCheckReport> {
   for (const hit of markers.hits) errors.push(`冲突标记：${hit.path}:${hit.line}（${hit.text.trim().slice(0, 60)}）`);
   // 活性下限：一个文件都没读到，说明清单/遍历坏了——那时报「绿」等于没查。
   if (markers.scanned === 0) warnings.push(`冲突标记扫描没有读到任何文件（${markers.source}），门禁可能已失效`);
+
+  // #139 · 0041 v2（architect 2026-12-15 修正判据后的实现）：
+  // - **extra（只在安装副本存在）**：sync 对它们永不删除——真实风险是**静默不分发**
+  //   （别的机器/Agent 读不到，且不被版本控制）→ 红，搬模板或删。
+  // - **overwrite（同路径内容不同）**：分方向——模板更新（还没 sync）是正常态 → 提示先 sync；
+  //   home 副本更新（有人往安装副本写）→ 红。本轮四次复犯（0036/0027/0028/0040）全是后者。
+  //   「谁更新」不用 mtime（检出/存档会重置），用两条证据：① home 仓该路径有**未提交改动**（现场写入）；
+  //   ② home 仓干净但 home 侧最后 commit 晚于模板侧（已提交的写入）——原案只抓①漏②（0038 式合并写入）。
+  //   git 不可用/非仓 → 降级为提示（保守，不指控）。
+  // - **只报模板里存在该 pid 的项目**：用户运行项目（模板无该 pid）的 specs 是活数据，报了就是误伤
+  //   （首跑实测）；**本期不查 interaction-harness/**（活数据与模板文件混居，口径归下一个 Task）。
+  //   templateRoot/templateProjectIds 在共享层段（D 收窄）已计算，这里直接复用。
+  if (await isDir(templateRoot)) {
+    const plan = await planHomeSync(templateRoot, home);
+    const templateProjectIds = new Set(await subdirs(join(templateRoot, "projects")));
+    const inScope = (rel: string): boolean => {
+      const parts = rel.split("/");
+      return parts[0] === "projects" && templateProjectIds.has(parts[1] ?? "");
+    };
+    counter.n += 1;
+    warnings.push(`模板根：${templateRoot}（以下「只在安装副本存在/内容不同」检查的比对基准）`);
+    const extra = plan.extraInHome.filter(inScope);
+    for (const rel of extra) {
+      errors.push(`只在安装副本存在（别的机器/Agent 读不到它，模板才是分发源）：${rel} —— 搬进仓库模板 .lifeos/${rel}，或删除`);
+    }
+    // overwrite 分诊的证据收集（一次性）：home 仓的脏文件集 + 两侧最后 commit 时间。
+    const homeIsRepo = await isDir(join(home, ".git"));
+    const dirty = homeIsRepo
+      ? new Set((await gitOut(["status", "--porcelain"], home)).split("\n").map((line) => line.slice(3).trim()).filter(Boolean))
+      : null;
+    // 两仓「每个路径最后 commit 时间」一次拿全（家目录仓很大，逐文件 git log -1 是 O(n) 子进程，
+    // 真机首跑 2m37s 的教训）——输出按时间倒序，每个路径第一次出现即最新。
+    const commitMap = async (repo: string): Promise<Map<string, string>> => {
+      const out = await gitOut(["log", "--format=%cI", "--name-only", "--", "projects"], repo);
+      const map = new Map<string, string>();
+      let at: string | undefined;
+      for (const line of out.split("\n")) {
+        if (/^\d{4}-\d{2}-\d{2}T/.test(line)) { at = line; continue; }
+        const rel = line.trim();
+        if (at !== undefined && rel !== "" && !map.has(rel)) map.set(rel, at);
+      }
+      return map;
+    };
+    const [homeCommits, templateCommits] = await Promise.all([commitMap(home), commitMap(templateRoot)]);
+    for (const entry of plan.entries) {
+      if (entry.action !== "overwrite" || !inScope(entry.path)) continue;
+      const rel = entry.path;
+      if (dirty !== null && dirty.has(rel)) {
+        errors.push(`这份内容比模板新（home 仓有未提交改动）——看起来是写进了安装副本：${rel} —— 搬进仓库模板 .lifeos/${rel}，否则下次 home:sync --apply 会覆盖掉它`);
+        continue;
+      }
+      const homeAt = homeCommits.get(rel);
+      const templateAt = templateCommits.get(rel);
+      if (homeAt !== undefined && templateAt !== undefined && homeAt > templateAt) {
+        errors.push(`这份内容比模板新（home 仓最后提交晚于模板）——疑似写进了安装副本：${rel} —— 搬进仓库模板 .lifeos/${rel}，否则下次 home:sync --apply 会覆盖掉它`);
+      } else {
+        warnings.push(`${rel} 与模板内容不同（多为模板已更新还没同步）——先跑 pnpm home:sync --apply 对齐`);
+      }
+    }
+  } else {
+    warnings.push(`模板根不存在（${templateRoot}）——「只在安装副本存在/内容不同」门禁未生效`);
+  }
 
   return { errors, warnings, checked: counter.n };
 }
