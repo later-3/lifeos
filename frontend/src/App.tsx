@@ -21,7 +21,6 @@ import { featureLabelOf } from "./api/feature-label";
 import { rebuildHighlightStyles } from "./api/annotations";
 import { useToast } from "./design/toast";
 import { LazyPanel, PanelLoadingOverlay } from "./views/lazy-panel";
-import { GuestOwnerGroup } from "./views/guest-owner-group";
 import { AgentAvatar, type AgentAvatarSpec } from "./views/agent-avatar";
 import { UserAvatar, type UserProfile } from "./views/user-avatar";
 import { DisplayPrefsPanel } from "./views/display-prefs-panel";
@@ -154,6 +153,13 @@ const PeerPanel = lazy(() => import("./views/PeerPanel").then((m) => ({ default:
  * 与上面几个面板同一套 `LazyPanel` 边界（加载态 + 失败重试），不另写 Suspense。
  */
 const RoomsPanel = lazy(() => import("./views/rooms-panel").then((m) => ({ default: m.RoomsPanel })));
+
+/*
+ * 访客组（152 · 0031）：左栏最后一块，只有主人用 —— 独立 chunk 不进首屏（≤230000 B）。
+ * 原来是顶层 import：152 加了归属 join 后增量 +351 B gzip，首屏只剩 131 B 放不下，
+ * 改成与上面几个面板同一套 lazy + LazyPanel 边界（实测基线 229869 B）。
+ */
+const GuestOwnerGroup = lazy(() => import("./views/guest-owner-group").then((m) => ({ default: m.GuestOwnerGroup })));
 
 // 三级级联菜单：第1列 Agent → 第2列 其 Projects → 第3列 该项目的所有事情 → 主区聊天。
 // 折叠态统一走 44px 单轨（design/rail.tsx），成本不随层数增长；宽度全部由 design/layout.ts 计算。
@@ -6026,11 +6032,16 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               })}
               {/* 访客组（场景一 M2d）：项目列表之后，按"访客用户 → 会话"看外面的人聊了什么。
                   数据是 owner API（本地主人），与访客页的 cookie 路径无关；点一条走现有 session 视图。 */}
+              {/* agentId（152）：访客组跟着当前 Agent 过滤；undefined = Agent 未就绪，组先不拉。
+                  loading=null：chunk 就绪前完全空着 —— 骨架会与真实项目行同帧（I1 互斥量红），
+                  且违背 G10「没用过的功能不占位」；失败态仍由 LazyPanel 的错误边界接管。 */}
               {caps.canAdmin && sessionSurface !== "loading" && (
-                <GuestOwnerGroup onOpen={(openAgentId, openSessionId) => {
-                  const owner = agentFor(openAgentId);
-                  if (owner !== undefined) void openSession(owner, openSessionId);
-                }} />
+                <LazyPanel loading={null}>
+                  <GuestOwnerGroup agentId={agent?.id} onOpen={(openAgentId, openSessionId) => {
+                    const owner = agentFor(openAgentId);
+                    if (owner !== undefined) void openSession(owner, openSessionId);
+                  }} />
+                </LazyPanel>
               )}
             </div>
             {/* B2：访客没有"添加项目"（那会去调主人端点；项目来自 scope）。 */}

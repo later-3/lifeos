@@ -4,13 +4,18 @@
  * ## 它回答什么
  *
  * 主人打开自己的主界面时，除了自己的会话，还要能回答"外面的人在我这儿聊了什么"：
- * 哪几个访客有会话、各自最近一次是什么时候、点进去能看到完整对话（含工具）。
+ * **当前 Agent 被开放给了哪些访客**（152：按已注册用户列，没会话也显示「还没开始」）、
+ * 各自最近一次是什么时候、点进去能看到完整对话（含工具）。
  *
- * ## 数据从哪来 / 不是从哪来
+ * ## 数据从哪来 / 不是从哪来（152 改）
  *
- * - **owner API**：`guestOwner.sessions()` → `GET /api/guest/sessions`（本地主人、无 guest cookie）；
+ * - **owner API**：`guestOwner.sessions({ agentId })` → `GET /api/guest/sessions?agent=…`
+ *   （本地主人、无 guest cookie；后端按 agent 过滤，切 Agent 只看自己的）；
+ * - **已注册用户与邀请码**：`guestApi.listUsers()` / `guestApi.listInvites()`，前端 join 归属：
+ *   用户的 `invite.allowed` 含当前 Agent，**或**该用户已有本 Agent 的会话（兜住 allowed 改过/码删了的）；
  * - **不用** 访客侧的 `guestAuth`：那条路带 cookie 过滤到"我自己"，而且会触发 mock 模式探测
- *   （主人界面永远不该落到"演示数据"）。
+ *   （主人界面永远不该落到"演示数据"——这也是 sessions 失败时不用 users/invites 结果的原因：
+ *   admin 段走 mock 探测，后端未就绪会返回演示数据）。
  *
  * ## 与 M2c 访客侧的分工
  *
@@ -22,7 +27,7 @@
  * 行里只有访客用户名与"哪条会话"；邀请码是主人的管理数据，归设置·访客（M1）。
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { guestErrorText, guestOwner, sessionTitleText, type GuestOwnerSessionRow, type GuestReply } from "../api/guest";
+import { guestApi, guestErrorText, guestOwner, sessionTitleText, type GuestInvite, type GuestOwnerSessionRow, type GuestReply, type GuestUser } from "../api/guest";
 import { guestNameOf } from "../api/guest-names";
 import { relativeTime } from "../api/relative-time";
 import { AppIcon } from "../design/icons";
@@ -69,12 +74,16 @@ type UserGroup = {
   latest: string | undefined;
 };
 
-export function GuestOwnerGroup({ onOpen }: {
+export function GuestOwnerGroup({ agentId, onOpen }: {
+  /** 当前 Agent（这个左栏属于谁）：过滤与归属判据都跟着它走（152）。undefined = Agent 未就绪，先不拉。 */
+  agentId: string | undefined;
   /** 打开现有普通 session 视图（App 的 openSession）。 */
   onOpen: (agentId: string, sessionId: string) => void;
 }) {
   const toast = useToast();
   const [rows, setRows] = useState<GuestOwnerSessionRow[]>();
+  const [registeredUsers, setRegisteredUsers] = useState<GuestUser[]>();
+  const [invites, setInvites] = useState<GuestInvite[]>();
   const [error, setError] = useState<string>();
   const [open, setOpen] = useState(true);
   const [openUsers, setOpenUsers] = useState<Record<string, boolean>>({});
@@ -89,22 +98,34 @@ export function GuestOwnerGroup({ onOpen }: {
 
   /**
    * 拉数据。`silent` = 后台重拉（focus/可见/轮询）：
-   * - **不闪骨架**（`rows` 仍是上一次的值，渲染分支不变）；
+   * - **不闪骨架**（各 state 仍是上一次的值，渲染分支不变）；
    * - **失败不清内容**（上一次的数据留着，不把主人的列表换成空/错误条——那正是"以为没人来"的误判源）。
+   *
+   * 三路并行（152）：会话（后端已按 agent 过滤）+ 全量已注册用户 + 全量邀请码，前端 join 归属。
+   * users/invites 失败不设错误条：归属退化成"只按会话"，主功能不受损。
    */
   const load = useCallback(async (options?: { silent?: boolean }) => {
     const silent = options?.silent === true;
+    if (agentId === undefined) return;
     if (!silent) setError(undefined);
-    try {
-      const items = await guestOwner.sessions();
-      setRows(items);
-      if (silent) setError(undefined);
-    } catch (cause) {
-      if (silent) return;
-      setRows([]);
-      setError(guestErrorText(cause));
+    // 三路并行（152）：会话（后端已按 agent 过滤）+ 全量已注册用户 + 全量邀请码，前端 join 归属。
+    const [sessions, users, inviteList] = await Promise.allSettled([
+      guestOwner.sessions({ agentId }),
+      guestApi.listUsers(),
+      guestApi.listInvites(),
+    ]);
+    if (sessions.status === "rejected") {
+      // 用户/邀请码只在会话这条路成功时才采用：admin 段走 mock 探测，后端未就绪时会返回
+      // 演示数据——主人界面永不显示假访客（组件头注释的既有纪律）。silent 失败保留旧数据。
+      if (!silent) { setRows([]); setError(guestErrorText(sessions.reason)); }
+      return;
     }
-  }, []);
+    setRows(sessions.value);
+    if (silent) setError(undefined);
+    // users/invites 失败不设错误条：归属退化成"只按会话"，主功能不受损。
+    if (users.status === "fulfilled") setRegisteredUsers(users.value);
+    if (inviteList.status === "fulfilled") setInvites(inviteList.value);
+  }, [agentId]);
 
   const loadReplies = useCallback(async (options?: { silent?: boolean }) => {
     const silent = options?.silent === true;
@@ -122,6 +143,14 @@ export function GuestOwnerGroup({ onOpen }: {
   }, []);
 
   useEffect(() => { void load(); void loadReplies(); }, [load, loadReplies]);
+
+  /**
+   * 换 Agent：旧 rows 是别的 Agent 的访客，先清（闪骨架可接受——左栏整体都在换）。
+   * users/invites 是全量表、不随 Agent 变，保留复用；归属由 useMemo 按 agentId 重算。
+   */
+  useEffect(() => {
+    setRows(undefined);
+  }, [agentId]);
 
   /**
    * 访客在另一台设备上新建会话/发消息时，主界面**没有任何事件**（后端不广播）。
@@ -174,8 +203,18 @@ export function GuestOwnerGroup({ onOpen }: {
     }
   }, [loadReplies, toast]);
 
-  /** 按访客用户分组；用户之间按"最近活跃"倒序，用户内部按同一键倒序。 */
+  /**
+   * 按「当前 Agent 被开放给的用户」分组（152）：
+   * - 有会话的来自 rows（后端已按 agent 过滤，天然满足判据 B"在本 Agent 有会话"）；
+   * - 没会话但 invite 命中的从注册表补进来（0 条，「还没开始」）——判据 A（allowed 含本 Agent 的邀请码 id）；
+   * - 用户名以注册表为权威（rows 里的 `guest.username` 可能缺，coder 0007 在补）。
+   * 用户之间按"最近活跃"倒序；无会话的排最后（之间按用户名）。
+   */
   const users = useMemo<UserGroup[]>(() => {
+    const allowedIds = new Set<string>();
+    for (const invite of invites ?? []) {
+      if (invite.allowed.some((scope) => scope.agentId === agentId)) allowedIds.add(invite.id);
+    }
     const byUser = new Map<string, UserGroup>();
     for (const row of rows ?? []) {
       const current = byUser.get(row.guest.userId) ?? { userId: row.guest.userId, username: guestNameOfRow(row), rows: [], latest: undefined };
@@ -184,24 +223,43 @@ export function GuestOwnerGroup({ onOpen }: {
       if (at !== undefined && (current.latest === undefined || at > current.latest)) current.latest = at;
       byUser.set(row.guest.userId, current);
     }
+    for (const user of registeredUsers ?? []) {
+      const current = byUser.get(user.id);
+      if (current !== undefined) {
+        current.username = user.username;
+        continue;
+      }
+      if (!allowedIds.has(user.inviteId)) continue;
+      byUser.set(user.id, { userId: user.id, username: user.username, rows: [], latest: undefined });
+    }
     const list = [...byUser.values()];
     for (const user of list) {
       user.rows.sort((a, b) => (sessionTimeOf(b) ?? "").localeCompare(sessionTimeOf(a) ?? ""));
     }
+    // undefined（无会话）经 `?? ""` 自然排在倒序末尾，不需要显式分支。
     list.sort((a, b) => (b.latest ?? "").localeCompare(a.latest ?? ""));
     return list;
-  }, [rows]);
+  }, [rows, registeredUsers, invites, agentId]);
 
-  const total = rows?.length ?? 0;
+  /** 待批准只显示当前 Agent 的：reply 挂在会话上，会话不在本 Agent 的 rows 里就不属于这（152，否则验收 1/6 破功）。 */
+  const agentReplies = useMemo(() => {
+    if (replies === undefined || rows === undefined) return [];
+    const sessionIds = new Set(rows.map((row) => row.sessionId));
+    return replies.filter((reply) => sessionIds.has(reply.sessionId));
+  }, [replies, rows]);
+
+  /* ── 头部计数 = 过滤后的访客人数（组内容按用户列，计数与内容一致——152 前是会话数）。 ── */
+  const total = users.length;
 
   /*
-   * G10（收口 T2）：**没用过这个功能的人不该看到一个空的「访客」组**。
-   * 只有"确认加载完 + 确实 0 条 + 没有错误"才整组不渲染；
+   * G10（收口 T2）：**没用过这个功能的人不该看到一个空的「访客」组**（152：判据改成
+   * 过滤后用户数为 0——本 Agent 一个被开放给的人都没有，组就不渲染，即使别的 Agent 有）。
+   * 只有"确认加载完 + 确实 0 人 + 没有错误"才整组不渲染；
    * 加载中仍给骨架（用户知道这里在查），出错仍给错误条（这是需要处理的事）。
    */
   if (
-    rows !== undefined && rows.length === 0 && error === undefined
-    && replies !== undefined && replies.length === 0 && replyError === undefined
+    users.length === 0 && rows !== undefined && error === undefined
+    && replies !== undefined && agentReplies.length === 0 && replyError === undefined
   ) return null;
 
   return (
@@ -230,13 +288,13 @@ export function GuestOwnerGroup({ onOpen }: {
               <Button size="sm" onClick={() => { void loadReplies(); }}>重试</Button>
             </div>
           )}
-          {replies !== undefined && replies.length > 0 && (
+          {replies !== undefined && agentReplies.length > 0 && (
             <div data-testid="guest-pending-replies" className="flex flex-col gap-0.5">
               <div className="flex items-center gap-2 px-1 pt-1">
                 <Label>待批准</Label>
-                <span className="text-micro tabular-nums text-nav-muted" data-testid="guest-pending-count">{replies.length}</span>
+                <span className="text-micro tabular-nums text-nav-muted" data-testid="guest-pending-count">{agentReplies.length}</span>
               </div>
-              {replies.map((reply) => {
+              {agentReplies.map((reply) => {
                 const expanded = expandedReply === reply.id;
                 const draft = drafts[reply.id] ?? reply.text;
                 const busy = busyReply === reply.id;
@@ -301,20 +359,24 @@ export function GuestOwnerGroup({ onOpen }: {
           )}
           {users.map((user) => {
             const expanded = openUsers[user.userId] === true;
+            const hasSessions = user.rows.length > 0;
             return (
               <div key={user.userId} data-testid="guest-owner-user" data-user-id={user.userId}>
-                <ClickableRow shape="row" aria-expanded={expanded} onClick={() => setOpenUsers((current) => ({ ...current, [user.userId]: !expanded }))}
+                <ClickableRow shape="row"
+                  /* 没会话的用户行不可展开（没有内容可看），也不显示展开箭头（152）。 */
+                  aria-expanded={hasSessions ? expanded : undefined}
+                  onClick={hasSessions ? () => setOpenUsers((current) => ({ ...current, [user.userId]: !expanded })) : undefined}
                   className="h-11 px-1 sm:h-9">
                   <span className="flex w-7 shrink-0 justify-center">
-                    <AppIcon name={expanded ? "chevron-down" : "chevron-right"} size={14} />
+                    {hasSessions ? <AppIcon name={expanded ? "chevron-down" : "chevron-right"} size={14} /> : null}
                   </span>
                   <span className="min-w-0 flex-1 truncate text-body text-ink-900">{user.username}</span>
                   <span className="shrink-0 text-micro text-nav-muted">
-                    {user.rows.length} 条 · 最近 {relativeTime(user.latest)}
+                    {hasSessions ? `${user.rows.length} 条 · 最近 ${relativeTime(user.latest)}` : "还没开始"}
                   </span>
                 </ClickableRow>
 
-                {expanded && (
+                {expanded && hasSessions && (
                   <div className="flex flex-col gap-0.5 pl-6">
                     {user.rows.map((row, index) => {
                       const key = dayKeyOf(sessionTimeOf(row));
