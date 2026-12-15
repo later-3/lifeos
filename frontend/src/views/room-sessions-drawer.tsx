@@ -17,7 +17,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { RoomSessionItem } from "../api/rooms";
 import { failureTextOf, type LoadFailure } from "../api/fetch-timeout";
 import { relativeTime } from "../api/relative-time";
-import { MicroButton } from "../design/ui";
+import { ClickableRow, MicroButton } from "../design/ui";
 import { Modal } from "../design/overlay";
 import { AppIcon } from "../design/icons";
 
@@ -58,9 +58,10 @@ export function RoomSessionsDrawer({ roomId, load, ownerNameOf, onOpen, onClose 
 
   const row = (item: RoomSessionItem) => (
     <li key={item.sessionId}>
-      <button type="button" data-testid={`room-session-${item.sessionId}`}
+      {/* 行点击走 design primitive（ClickableRow，design-discipline）：不自绘 button。 */}
+      <ClickableRow shape="row" data-testid={`room-session-${item.sessionId}`}
         onClick={() => onOpen(item.agentId, item.sessionId)}
-        className="flex w-full cursor-pointer items-center gap-2 rounded-inner px-2 py-1.5 text-left hover:bg-wash-chip">
+        className="w-full px-2 py-1.5">
         <span className="min-w-0 flex-1">
           <span className="block truncate text-body text-ink-900">{item.title}</span>
           <span className="block truncate text-micro text-nav-muted">
@@ -77,7 +78,7 @@ export function RoomSessionsDrawer({ roomId, load, ownerNameOf, onOpen, onClose 
           </span>
         )}
         <AppIcon name="chevron-right" size={12} className="shrink-0 text-ink-300" />
-      </button>
+      </ClickableRow>
     </li>
   );
 
