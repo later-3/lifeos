@@ -4,6 +4,7 @@
 // - user → {kind:"user", id: profile.id, name: profile.name}
 // - guest → {kind:"guest", id: userId, name: username ?? 表名 ?? userId}
 // - agent → {kind:"agent", id: agentId, name: name ?? agentId}
+// - schedule → {kind:"schedule", id: scheduleId, name: `定时任务 ${itemId}`}（T1 · f-97foptuixy5f）
 // - 找不到 origin / batch → 不带 author（读侧不猜：说错作者比不说更糟）
 //
 // 纯函数穷举（backend 2.7）：deps 注入，不碰真家目录与真 guest db（testing 2.1）。
@@ -61,6 +62,25 @@ test("author=agent：name 用 origin 快照；缺失回落 agentId（originLabel
   const noName = await authorOf({ kind: "agent", agentId: "reviewer" }, deps);
   assert.deepEqual(noName, { kind: "agent", id: "reviewer", name: "reviewer" });
   // agent 分支不读 profile、不查 guest 表
+  assert.equal(calls.profile, 0);
+  assert.deepEqual(calls.guestName, []);
+});
+
+test("author=schedule：id 用 scheduleId，name 用「定时任务 itemId」（T1 验收 5）", async () => {
+  const { deps, calls } = fakeDeps();
+  const author = await authorOf(
+    {
+      kind: "schedule",
+      agentId: "coder",
+      scheduleId: "lifeos--f-97foptuixy5f--0003--S1",
+      itemId: "S1",
+      task: { projectId: "lifeos", featureId: "f-97foptuixy5f", taskId: "0003" },
+      seq: 3,
+    },
+    deps,
+  );
+  assert.deepEqual(author, { kind: "schedule", id: "lifeos--f-97foptuixy5f--0003--S1", name: "定时任务 S1" });
+  // 定时任务不查用户 profile、不查访客表
   assert.equal(calls.profile, 0);
   assert.deepEqual(calls.guestName, []);
 });

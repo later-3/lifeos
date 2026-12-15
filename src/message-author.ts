@@ -15,6 +15,7 @@
 // - batch 是"多条消息拼接的一轮、来源是集合"（D9），单 author 会把集合说成一个人。
 //
 // 名字口径（与房间 displayName 同源，backend 2.7 / 任务书第 3 条）：
+// - schedule → `定时任务 ${itemId}`（T1；id = scheduleId，前端按 kind:"schedule" 渲染）；
 // - user → `readProfile()`（「当前用户显示名」的唯一权威源，`/api/profile` 同一实现）；
 // - guest → origin 快照 `username` → `userDisplayNameOf(userId)`（rooms/store 唯一实现）→ `userId`
 //   （`originLabel` 同口径 `username ?? userId`，不空手）；
@@ -26,8 +27,13 @@
 
 import type { TurnOrigin } from "./turn-origin.ts";
 
-/** 会话详情 user 消息的作者（对外形状；不含 TurnOrigin 的任何内部字段）。 */
-export type MessageAuthor = { kind: "user" | "guest" | "agent"; id: string; name: string };
+/**
+ * 会话详情 user 消息的作者（对外形状；不含 TurnOrigin 的任何内部字段）。
+ *
+ * `schedule` 是 T1（f-97foptuixy5f）新加的：定时任务的唤醒轮也要有作者，
+ * 否则前端 `author` 优先的渲染路径会回落成「我」（设计 v10 的「五个看起来对但一定错」#5）。
+ */
+export type MessageAuthor = { kind: "user" | "guest" | "agent" | "schedule"; id: string; name: string };
 
 /** 名字来源的注入点：真实现读 profile 与 users 表，测试给受控假件（backend 2.7 纯函数）。 */
 export type MessageAuthorDeps = {
@@ -58,6 +64,10 @@ export async function authorOf(
   }
   if (speaker.kind === "agent") {
     return { kind: "agent", id: speaker.agentId, name: nonEmpty(speaker.name) ?? speaker.agentId };
+  }
+  if (speaker.kind === "schedule") {
+    // 定时任务（T1）：id 用 scheduleId（唯一），name 用事项编号（人可读，T3 直接渲染它）。
+    return { kind: "schedule", id: speaker.scheduleId, name: `定时任务 ${speaker.itemId}` };
   }
   return undefined; // batch：集合来源，单 author 会说错话 —— 不带
 }
