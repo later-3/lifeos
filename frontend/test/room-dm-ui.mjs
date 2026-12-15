@@ -156,15 +156,30 @@ async function main() {
   await page.keyboard.press("Escape");
 
   // ── 5 房间下会话列表：公屏/私聊分组 + 点行打开 ──
+  /** 轮询抽屉文本直到正则命中（列表是异步拉的，抽屉先渲染「正在读取…」占位）。 */
+  const pollDrawerText = async (pattern, timeoutMs = 10000) => {
+    const deadline = Date.now() + timeoutMs;
+    let text = "";
+    while (Date.now() < deadline) {
+      text = await page.getByTestId("room-sessions-drawer").innerText().catch(() => "");
+      if (pattern.test(text)) break;
+      await page.waitForTimeout(300);
+    }
+    return text;
+  };
   await page.keyboard.press("Escape");
   await page.getByTestId("room-sessions-entry").click();
   await page.getByTestId("room-sessions-drawer").waitFor({ state: "visible" });
-  const drawerText = await page.getByTestId("room-sessions-drawer").innerText();
+  // 等数据（列表接口异步返回）；占位是「正在读取会话列表…」，命中任一行标题即数据已到。
+  const drawerText = await pollDrawerText(/公屏会话甲/);
   check("T5a 公屏段（每 agent 一条，带「公屏」）", /公屏/.test(drawerText) && /公屏会话甲/.test(drawerText) && /公屏会话乙/.test(drawerText), drawerText.replace(/\n/g, " | ").slice(0, 160));
   check("T5b 私聊段带属主名（私聊 · xu）", /私聊 · xu/.test(drawerText), drawerText.replace(/\n/g, " | ").slice(0, 160));
+  // 等行渲染再点（点击的 actionability 自带等待，但显式 waitFor 让失败信息更准）。
+  await page.getByTestId("room-session-sess_pub_1").waitFor({ state: "visible" });
   await page.getByTestId("room-session-sess_pub_1").click();
   await page.waitForTimeout(600);
   check("T5c 点公屏行 → 打开该会话", state.openedSessions.at(-1) === "sess_pub_1", JSON.stringify(state.openedSessions));
+  await page.getByTestId("room-sessions-drawer").waitFor({ state: "detached", timeout: 5000 }).catch(() => {});
   const drawerGone = await page.getByTestId("room-sessions-drawer").count();
   check("T5d 点行后抽屉关闭", drawerGone === 0);
 
