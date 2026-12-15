@@ -27,7 +27,7 @@
  * 行里只有访客用户名与"哪条会话"；邀请码是主人的管理数据，归设置·访客（M1）。
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { guestApi, guestErrorText, guestOwner, sessionTitleText, type GuestInvite, type GuestOwnerSessionRow, type GuestReply, type GuestUser } from "../api/guest";
+import { guestApi, guestErrorText, guestOwner, sessionTitleText, type GuestInvite, type GuestOwnerSessionRow, type GuestReply, type GuestUser, type GuestUserStatus } from "../api/guest";
 import { guestNameOf } from "../api/guest-names";
 import { relativeTime } from "../api/relative-time";
 import { AppIcon } from "../design/icons";
@@ -70,6 +70,8 @@ function guestNameOfRow(row: GuestOwnerSessionRow): string {
 type UserGroup = {
   userId: string;
   username: string;
+  /** 注册表里的状态（active/pending/disabled）；幽灵会话用户（注册表无行）没有 → 无点。 */
+  status?: GuestUserStatus;
   rows: GuestOwnerSessionRow[];
   latest: string | undefined;
 };
@@ -227,10 +229,11 @@ export function GuestOwnerGroup({ agentId, onOpen }: {
       const current = byUser.get(user.id);
       if (current !== undefined) {
         current.username = user.username;
+        current.status = user.status;
         continue;
       }
       if (!allowedIds.has(user.inviteId)) continue;
-      byUser.set(user.id, { userId: user.id, username: user.username, rows: [], latest: undefined });
+      byUser.set(user.id, { userId: user.id, username: user.username, status: user.status, rows: [], latest: undefined });
     }
     const list = [...byUser.values()];
     for (const user of list) {
@@ -371,8 +374,15 @@ export function GuestOwnerGroup({ agentId, onOpen }: {
                     {hasSessions ? <AppIcon name={expanded ? "chevron-down" : "chevron-right"} size={14} /> : null}
                   </span>
                   <span className="min-w-0 flex-1 truncate text-body text-ink-900">{user.username}</span>
-                  <span className="shrink-0 text-micro text-nav-muted">
-                    {hasSessions ? `${user.rows.length} 条 · 最近 ${relativeTime(user.latest)}` : "还没开始"}
+                  {/* 用户行只给三样：用户名 / 会话数 / 状态点（2026-12-15 用户追加：不要邀请码 id 与可访问范围，
+                      时间在展开后的会话行里已有）。「太丑」的审查口径：行右不出现第二段文字。 */}
+                  <span className="flex shrink-0 items-center gap-1.5 text-micro text-nav-muted">
+                    {user.status === "disabled" && (
+                      /* 灰点（ink-300 只做装饰不承载文本，tokens.css 注释）；不发明新语义色——
+                         项目拍板过不用橙（与 danger 在 14px 上 ΔRGB 仅 32 分不出）。 */
+                      <span data-state-dot="guest-disabled" title="已停用" className="h-1.5 w-1.5 shrink-0 rounded-full bg-ink-300" />
+                    )}
+                    {hasSessions ? `${user.rows.length} 条` : "还没开始"}
                   </span>
                 </ClickableRow>
 

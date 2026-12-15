@@ -64,6 +64,7 @@ const USERS = [
   { id: "gu2", inviteId: "gi_y", username: "老张", email: "zhang@example.com", status: "active", createdAt: iso(20 * 24 * 60 * 60 * 1000), lastSeenAt: iso(5 * 60 * 60 * 1000) },
   { id: "gu3", inviteId: "gi_z", username: "小陈", email: "chen@example.com", status: "active", createdAt: iso(2 * 24 * 60 * 60 * 1000) },
   { id: "gu4", inviteId: "gi_w", username: "小李", email: "li@example.com", status: "active", createdAt: iso(1 * 24 * 60 * 60 * 1000) },
+  { id: "gu5", inviteId: "gi_x", username: "老周", email: "zhou@example.com", status: "disabled", createdAt: iso(5 * 24 * 60 * 60 * 1000), disabledAt: iso(1 * 24 * 60 * 60 * 1000) },
 ];
 /** 邀请码（#152 join 用）：gi_z 只开放给 lifeosagent（小陈显示）；gi_w 开放给不在列表里的 ag3（小李哪都不显示，且 ag2 真 0 访客）。 */
 const INVITES = [
@@ -138,12 +139,19 @@ async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
   check("T1 左栏出现「访客」组", (await page.locator('[data-testid="guest-owner-group"]').count()) === 1);
 
   const headerText = await page.locator('[data-testid="guest-owner-header"]').innerText().catch(() => "");
-  // #152：头部计数现在是访客人数（小明 + 老张 + 小陈 = 3），不再是会话数。
-  check("T2 组头显示访客人数（3）", /访客/.test(headerText) && /3/.test(headerText), headerText.replace(/\n/g, " | "));
+  // 152：头部计数是访客人数（小明 + 老张 + 小陈 + 老周 = 4）；用户行只给用户名/会话数/状态点。
+  check("T2 组头显示访客人数（4）", /访客/.test(headerText) && /4/.test(headerText), headerText.replace(/\n/g, " | "));
 
   await page.waitForSelector('[data-testid="guest-owner-user"]', { timeout: 8000 }).catch(() => {});
   const userCount = await page.locator('[data-testid="guest-owner-user"]').count();
-  check("T3 展开组 → 用户列表（3 人：2 有会话 + 1 没会话）", userCount === 3, `${userCount} 人`);
+  check("T3 展开组 → 用户列表（4 人）", userCount === 4, `${userCount} 人`);
+
+  // T-A6（2026-12-15 追加）：disabled 用户带灰点（不发明新色，ink-300 装饰点）。
+  const disabledDot = await page.locator('[data-state-dot="guest-disabled"]').count();
+  check("T-A6 停用用户带灰状态点（仅 1 个）", disabledDot === 1, `dots=${disabledDot}`);
+  // T-A7（2026-12-15 追加）：用户行收紧为「N 条 / 还没开始」，不再有「最近 X」（时间在会话行里）。
+  const rowText = await page.locator('[data-testid="guest-owner-group"]').innerText();
+  check("T-A7 用户行无「最近」（只用户名+条数+状态点）", !/最近/.test(rowText) && /2 条/.test(rowText), rowText.replace(/\n/g, " | ").slice(0, 140));
 
   // T-A5（#152）：待批准只计当前 Agent 会话上的（gr1 挂 gs_a1 显示；gr2 挂 gs_other 不显示）。
   const pendingCount = await page.locator('[data-testid="guest-pending-count"]').innerText().catch(() => "");
@@ -194,7 +202,7 @@ async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
     `${JSON.stringify(before)} → ${JSON.stringify(afterFocus)}`);
   await page.waitForSelector('[data-testid="guest-owner-user"]', { timeout: 8000 }).catch(() => {});
   const stillShown = await page.locator('[data-testid="guest-owner-user"]').count();
-  check("T12 重拉是静默的（列表不清空、不闪骨架）", stillShown === 3, `${stillShown} 人`);
+  check("T12 重拉是静默的（列表不清空、不闪骨架）", stillShown === 4, `${stillShown} 人`);
 
   // 页面不可见 → visibilitychange 不触发重拉
   await page.evaluate(() => {
@@ -231,7 +239,7 @@ async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
   check("T9 错态可见并带重试", (await page.locator('[data-testid="guest-owner-error"]').count()) === 1);
   await page.getByRole("button", { name: "重试" }).first().click();
   await page.waitForSelector('[data-testid="guest-owner-user"]', { timeout: 8000 }).catch(() => {});
-  check("T10 重试后恢复出用户", (await page.locator('[data-testid="guest-owner-user"]').count()) === 3);
+  check("T10 重试后恢复出用户", (await page.locator('[data-testid="guest-owner-user"]').count()) === 4);
   await context.close();
 }
 
@@ -252,7 +260,7 @@ async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
   await page.locator('[data-shot-mask="agent-rows"] [role="button"]').first().click();
   await page.waitForSelector('[data-testid="guest-owner-user"]', { timeout: 8000 }).catch(() => {});
   const back = await page.locator('[data-testid="guest-owner-user"]').count();
-  check("T-A2a 切回 lifeosagent → 组回来（3 人，验收 2）", back === 3 && state.lastAgentQuery === "lifeosagent", `users=${back} agent=${state.lastAgentQuery}`);
+  check("T-A2a 切回 lifeosagent → 组回来（4 人，验收 2）", back === 4 && state.lastAgentQuery === "lifeosagent", `users=${back} agent=${state.lastAgentQuery}`);
   await context.close();
 }
 
