@@ -16,6 +16,7 @@ import { nowIso, openGuestDb, text } from "./db.ts";
 import { guestError, type GuestError } from "./errors.ts";
 import { agentIsExternal, isScopeAllowed, type InviteScope } from "./scope.ts";
 import { canSee, toolNamesForRole } from "../authorize/index.ts";
+import { isMember, roomSessionOf } from "../rooms/store.ts";
 import type { TokenSession } from "./tokens.ts";
 
 /** 会话里标记"这条会话属于哪个访客"的 custom entry（契约 §3 第 3 步）。 */
@@ -114,6 +115,15 @@ export function assertGuestCanAccess(session: TokenSession, sessionId: string): 
     { type: "session", sessionId: link.sessionId, agentId: link.agentId, ...(link.ownerPrincipal !== undefined ? { ownerPrincipal: link.ownerPrincipal } : {}) },
   );
   if (!verdict.allowed) return guestError("session_not_found", "找不到这个会话", 404);
+  /*
+   * 房间私聊的放行（R3-P2 · Task 0050，设计 §11 P1-9）：房间码的 `allowed` 是空的（入房资格走
+   * `room_members`，不走 grants），所以「房间码访客打不开自己的私聊」必须在这里单独收口。
+   * 判据 = **该会话在 room_sessions 里 kind=private 且我是该 room 的成员**（不是"owner 是我"）。
+   */
+  const roomSession = roomSessionOf(link.sessionId);
+  if (roomSession !== undefined && roomSession.kind === "private" && isMember(roomSession.roomId, "user", session.user.id)) {
+    return link;
+  }
   const allowed = isScopeAllowed(session.invite.allowed, {
     agentId: link.agentId,
     projectId: link.projectId,

@@ -30,7 +30,7 @@ import {
 } from "./sessions.ts";
 import type { GuestReply, GuestReplyState } from "./messages.ts";
 import { decideReply, listRepliesForOwner, sendGuestMessage, visibleMessagesOf } from "./messages.ts";
-import { getSession } from "../agent-host.ts";
+import { getSession, markSessionViewed } from "../agent-host.ts";
 import { resolvePrincipal, type Principal } from "../identity.ts";
 import { canSee, isOwnerPrincipal } from "../authorize/index.ts";
 import { grantsOf } from "../grants.ts";
@@ -379,6 +379,11 @@ export function registerGuestRoutes(app: Hono): void {
     if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
     const link = assertGuestCanAccess(session, c.req.param("id"));
     if (isGuestError(link)) { const error = json(link); return c.json(error.body, error.status); }
+    /*
+     * 已读（R3-P2 · Task 0050，设计 §12.4）：**读接口**写已读，且只写自己的。
+     * 传 `user:<自己>` —— `markSessionViewed` 内部按 `owner_principal` 收口（别人的会话不写）。
+     */
+    markSessionViewed(link.agentId, link.sessionId, new Date().toISOString(), link.projectId, `user:${session.user.id}`);
     const rows = await rowsOfLinks([link]);
     const row = rows.get(link.sessionId);
     if (row === undefined) {

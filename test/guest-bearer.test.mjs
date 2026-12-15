@@ -68,7 +68,7 @@ const cookieOf = (response) => {
 };
 
 async function makeRoom(title) {
-  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title, agentIds: [] }) });
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title, agentIds: [], projectId: "workspace" }) });
   assert.equal(created.status, 201, `建房应 201：${JSON.stringify(created.body)}`);
   return created.body.room;
 }

@@ -26,6 +26,7 @@ import { publish } from "../events.ts";
 import { readAgent } from "../agents.ts";
 import { log } from "../logging.ts";
 import { resolveHome } from "../home.ts";
+import { cwdOfProject } from "../projects.ts";
 import {
   appendRoomMessage,
   finishRoomTurn,
@@ -37,6 +38,7 @@ import {
   readRoom,
   readRoomMessagesBetween,
   readRoomState,
+  registerRoomSession,
   resetStaleRunningTurns,
   setAgentCursor,
   setRoomTurnSession,
@@ -114,15 +116,27 @@ const defaultNotifier: RoomNotifier = async ({ agentId, sessionId, text, origin 
 };
 
 const defaultSessionCreator: RoomSessionCreator = async (room, turn) => {
-  const agent = await readAgent(turn.agentId);
-  const sessionId = await createSession(turn.agentId, resolveHome(), agent?.defaultProjectId ?? "workspace");
+  /*
+   * 房间公屏会话（R3-P2 · Task 0050，设计 §6.1）：
+   * - cwd/project 取**房间绑定的项目**（无项目/解析失败 → 回落到 agent 默认项目，与 P2 之前行为一致）；
+   * - 建完**必须登记** `room_sessions(kind=public)` —— 否则它落进「未登记 → 按 private」（§11 P1-2），
+   *   房间公屏列表与未读全错。登记表是分类的**唯一判据**（不看 `room_turns.session_id`）。
+   */
+  const projectId = room.projectId !== "" ? room.projectId : "workspace";
+  const cwd = await cwdOfProject(turn.agentId, projectId).catch(() => undefined);
+  const sessionId = await createSession(
+    turn.agentId,
+    cwd !== undefined && cwd.ok ? cwd.cwd : resolveHome(),
+    projectId,
+  );
   const state = await getSession(turn.agentId, sessionId);
   if (state === undefined) throw new Error(`刚建的房间会话读不到：${turn.agentId}/${sessionId}`);
   state.session.sessionManager.appendCustomEntry(ROOM_SESSION_ENTRY, { roomId: room.id });
   setRoomTurnSession(turn.id, sessionId);
-  void log.info("rooms", "roomSession", "首次被 @ → 建 agent_session", {
+  registerRoomSession({ roomId: room.id, sessionId, kind: "public", createdBy: `user:${room.ownerUserId}` });
+  void log.info("rooms", "roomSession", "首次被 @ → 建 agent_session（已登记 kind=public）", {
     sessionId,
-    details: { roomId: room.id, agentId: turn.agentId, sessionId },
+    details: { roomId: room.id, agentId: turn.agentId, sessionId, projectId },
   });
   return sessionId;
 };
