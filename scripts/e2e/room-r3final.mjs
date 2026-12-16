@@ -159,32 +159,28 @@ async function main() {
       return "registered";
     });
     await pageE.screenshot({ path: join(OUT_DIR, "E2-registered-via-invite.png") });
-    // 同 context 打开房间链接 → join 相位（失败时带页面状态 + cookie 直探证据归因）
+    // 同 context 打开房间链接 → 壳顶「加入」横幅（0035：resolvePrincipal 不动，流内横幅给入口）
     win.E = "E2-join";
     await pageE.goto(`${base}${shareUrl}`, { waitUntil: "domcontentloaded", timeout: 30_000 });
     const cookiesNow = await ctxE.cookies(base);
     const guestC = cookiesNow.find((c) => c.name === "lifeos_guest")?.value;
     await pollUntil(15_000, 400, async () => {
-      if ((await pageE.locator('[data-testid="guest-join"]').count()) > 0) return "join";
-      throw new Error("join 相位未出现");
+      if ((await pageE.locator('[data-testid="guest-join-banner"]').count()) > 0) return "banner";
+      throw new Error("加入横幅未出现");
     }).catch(async (waitError) => {
       const bodyText = (await pageE.locator("body").innerText().catch(() => "")).replace(/\s+/g, " ");
       const meProbe = guestC === undefined ? "无 cookie" : short((await api(base, "/api/guest/me", { headers: { cookie: `lifeos_guest=${guestC}` } })).text, 200);
       const probeProbe = guestC === undefined ? "无 cookie" : short((await api(base, `/api/guest/invite/${shareCode}`, { headers: { cookie: `lifeos_guest=${guestC}` } })).text, 300);
-      // 后端半边直探：join 端点本身能不能把 C 加进房（归因：后端 OK → 缺陷在前端路由不渲染 portal）
-      const joinProbe = guestC === undefined ? "无 cookie" : await api(base, "/api/guest/join", { method: "POST", body: { code: shareCode }, headers: { cookie: `lifeos_guest=${guestC}` } });
-      const joinProbeText = typeof joinProbe === "string" ? joinProbe : `${joinProbe.status} ${short(joinProbe.text, 160)}`;
-      const mineProbe = guestC === undefined ? "" : short((await api(base, "/api/rooms", { headers: { cookie: `lifeos_guest=${guestC}` } })).text, 200);
-      await pageE.screenshot({ path: join(OUT_DIR, "E2-no-join.png"), fullPage: true });
-      throw new Error(`join 相位未出现（已登录访客开 /g/<房卡> 直接进访客壳，GuestPortal/join 落地页不挂载——principal.ts resolvePrincipal:me 200 → kind=guest → OwnerApp）；URL=${pageE.url()}；me=${meProbe}；invite 探测=${probeProbe}；直探 POST /api/guest/join → ${joinProbeText}；join 后 GET /api/rooms=${mineProbe}；原等待错：${short(String(waitError), 120)}`);
+      await pageE.screenshot({ path: join(OUT_DIR, "E2-no-banner.png"), fullPage: true });
+      throw new Error(`加入横幅未出现；URL=${pageE.url()}；页面：「${short(bodyText, 160)}」；me=${meProbe}；invite 探测=${probeProbe}；原等待错：${short(String(waitError), 120)}`);
     });
-    const hint = (await pageE.locator('[data-testid="guest-join-hint"]').innerText()).replace(/\s+/g, " ").trim();
-    assert(hint.includes(C_NAME), `join 提示应含「${C_NAME}」，实际「${hint}」`);
-    assert(hint.includes(ROOM_TITLE), `join 提示应含房名 ${ROOM_TITLE}，实际「${hint}」`);
-    const joinBtn = pageE.locator('[data-testid="guest-join-confirm"]');
+    const bannerText = (await pageE.locator('[data-testid="guest-join-banner"]').innerText()).replace(/\s+/g, " ").trim();
+    assert(bannerText.includes(ROOM_TITLE), `横幅应含房名 ${ROOM_TITLE}，实际「${short(bannerText, 120)}」`);
+    assert(bannerText.includes("还没有加入"), `横幅应含「还没有加入」，实际「${short(bannerText, 120)}」`);
+    const joinBtn = pageE.locator('[data-testid="guest-join-banner-confirm"]');
     assert((await joinBtn.innerText()).includes("加入"), `按钮应「加入」，实际「${await joinBtn.innerText()}」`);
-    await pageE.screenshot({ path: join(OUT_DIR, "E2-join-landing.png") });
-    // 点加入 → POST /api/guest/join → 进房
+    await pageE.screenshot({ path: join(OUT_DIR, "E2-join-banner.png") });
+    // 点加入 → POST /api/guest/join → 刷新 workspace → 自动进房
     await joinBtn.click();
     const joinCall = await pollUntil(10_000, 300, async () => {
       const hit = counters.excerpts.find((e) => e.url.includes("/api/guest/join"));
@@ -202,10 +198,11 @@ async function main() {
     assert(mine.status === 200 && (mine.body?.items ?? []).some((r) => r.id === roomId),
       `C 的房间列表应含 ${roomId}，实际 ${short(mine.body, 200)}`);
     await pageE.screenshot({ path: join(OUT_DIR, "E2-in-room.png") });
-    return `提示「${short(hint, 60)}」；join ${joinCall.method}→${joinCall.status}；进房 + 房间列表含该房`;
+    return `横幅「${short(bannerText, 60)}」；join ${joinCall.method}→${joinCall.status}；自动进房（房间出现在左栏且标题正确）+ 房间列表含该房`;
   });
 
-  // ══ E3：房卡多条（独立房间，不与 setup 的房卡混计数）══
+  // ══ E3：房卡多条（--only-e1e2 时跳过；独立房间断 delta，不与 setup 混计数）══
+  if (!process.argv.includes("--only-e1e2")) {
   await runStep(base, "E3", "E3 房卡多条：新房间 POST /share 两次（不同 maxUses）→ 两条；撤一条 → 另一条仍在", 30_000, async () => {
     const room3 = await api(base, "/api/rooms", { method: "POST", body: { title: `${ROOM_TITLE}-E3`, agentIds: [], projectId } });
     assert(room3.status === 201, `E3 建房应 201，实际 ${room3.status}`);
@@ -231,6 +228,7 @@ async function main() {
     assert(left.length === 1 && left[0]?.code === codes[1], `撤后应只剩 ${codes[1]}，实际 ${short(after.body, 240)}`);
     return `两条（${codes[0].slice(0, 6)}… / ${codes[1].slice(0, 6)}…）；撤第一条 → 只剩第二条`;
   });
+  }
 
   // ══ 卫生 ══
   await runStep(base, "hygiene", "卫生：console/pageerror 干净；4xx 白名单", 10_000, async () => {
