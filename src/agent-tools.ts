@@ -2960,10 +2960,37 @@ export function createAgentTools(ctx: ToolContext) {
     return removed;
   };
 
-  /** 跨 project 的拒绝文案：create 与 update{task} 共用一份——同一不变量只有一种说法。 */
+  /** 跨 project 的拒绝文案：create / update{task} / 会话（pinned・new）三处入口共用一份——同一不变量只有一种说法。 */
   const crossProjectReason = (taskProject: string, sessionProject: string): string =>
     `跨 project 的调度 P1 不支持：task 在 project ${taskProject}，当前会话属于 ${sessionProject}。`
     + "请在目标 project 的会话里操作。";
+
+  /**
+   * 会话侧的同一不变量（第三处入口，2026-12-16 architect 拍板）：**唤醒会话的 project 必须 = task 的 project**。
+   * 为什么工具侧要判：runner 的 `failed_launch` + `pause` 是**到点之后**才发生（用户等几小时才看到停摆）；
+   * 这里当场拒绝并给出口。同一不变量在 create / update{task} / 会话三处都判，不留旁路。
+   *
+   * 返回拒绝文案；`undefined` = 通过。
+   */
+  const sessionProjectReasonOf = async (
+    target: ScheduleTarget,
+    session: ScheduleSession,
+    task: ScheduleTask,
+  ): Promise<string | undefined> => {
+    if (session.kind === "new") {
+      const project = session.projectId ?? task.projectId;
+      return project === task.projectId ? undefined : crossProjectReason(task.projectId, project);
+    }
+    // 当前会话按定义就在 ctx.projectId（自用工具已于 task 校验过它 = task.projectId）；
+    // 新建会话还没落盘时 `projectIdOfSession` 查不到它——用身份短路，不去猜（离线/测试场景也走这条）。
+    if (target.agentId === ctx.agentId && session.sessionId === ctx.sessionId) return undefined;
+    const project = await projectIdOfSession(target.agentId, session.sessionId).catch(() => undefined);
+    if (project === undefined) {
+      return `无法确认会话 ${session.sessionId} 属于哪个 project（会话记录里没有项目信息）：`
+        + "请改用 session:{kind:\"new\"}，或换一个在目标 project 里的会话。";
+    }
+    return project === task.projectId ? undefined : crossProjectReason(task.projectId, project);
+  };
 
   type CreateScheduleResult =
     | { ok: true; schedule: Schedule; warning?: string; docPath?: string }
@@ -3022,6 +3049,12 @@ export function createAgentTools(ctx: ToolContext) {
     } else {
       // 跨 Agent 且没指定会话：不往自己的会话里发，也不猜别人的会话——首跑建一条新的。
       session = { kind: "new", projectId: task.projectId };
+    }
+
+    // 会话侧的同一不变量（第三处入口）：唤醒会话的 project 必须 = task 的 project。
+    const sessionReason = await sessionProjectReasonOf(input.target, session, task);
+    if (sessionReason !== undefined) {
+      return { ok: false, code: "invalid_request", message: sessionReason };
     }
 
     if (input.trigger.kind === "once" && input.catchUp === "latest") {
@@ -3247,6 +3280,14 @@ export function createAgentTools(ctx: ToolContext) {
       }
     }
     if (input.paused !== undefined) changed.push("paused");
+    // 会话侧的同一不变量（第三处入口）：只有 task / session 被改时才判（不改就沿用原状，
+    // 不去拦暂停/恢复这类不想扩大违例的操作——否则一条存量坏数据会连停都停不掉）。
+    if (input.task !== undefined || input.session !== undefined) {
+      const sessionReason = await sessionProjectReasonOf(input.target, nextSession, nextTask);
+      if (sessionReason !== undefined) {
+        return { ok: false, code: "invalid_request", message: sessionReason };
+      }
+    }
     if (changed.length === 0) {
       return { ok: false, code: "invalid_request", message: "update 至少给一个可变字段：trigger / catchUp / session / task / paused" };
     }

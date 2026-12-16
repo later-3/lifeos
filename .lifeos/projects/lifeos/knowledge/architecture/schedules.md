@@ -103,11 +103,12 @@
 2. `once` + `catchUp:"latest"` → **拒**（文案给出口：改成 `none`，或改用 calendar/every）；
 3. 重复 create 同一 itemId（同 Task） → **拒**并指向已有的那条。
 
-**P1 边界·跨 project 不支持**（2026-12-16 补，T4 交付时暴露）：`create` **与** `update{task}` 时 `task.projectId !== 当前会话的 projectId` → **拒**，
+**P1 边界·跨 project 不支持**（2026-12-16 补，T4 交付时暴露）：`create` **与** `update{task}` 时 `task.projectId !== 当前会话的 projectId` → **拒**；
+**会话侧同样判**——`pinned` 会话所属 project（`projectIdOfSession`）或 `new.projectId` 与 `task.projectId` 不一致 → **拒**（同一文案口径）。
 文案给出口（「请在目标 project 的会话里操作」）。原因：`schedules.md` 的读根 `taskDocRootOf(taskDir, scope, dirName)` 的 scope 带的是
 **会话的 project**（写守卫/装配的读点）；task 在别的 project 时，到点那轮的写守卫按会话 project 找文档根 → 找不到 → 拒写。
-同一不变量在**每一处入口都判**（create / update 各一条，update 不能绕过 create）。
-钉住的会话 / new 会话被显式指到别的 project 时仍可能产生同一状态——由 runner 的 `failed_launch` + `pause` 兜底（T4）。
+同一不变量在**每一处入口都判**（create / update{task} / 会话三处，任何一条都不能被旁路）。
+工具侧现拦不到的形状（老数据里已存的违例）由 runner 的 `failed_launch` + `pause` 兜底（T4）。
 
 **权限**：7 个自用工具 `access:"all"`、schema 里**没有 `agent` 参数**（Pi 只按 schema 校验、不剥离未声明属性）；跨 Agent 只有 `lifeos_schedule_other`。判据单点在 `src/schedule-permission.ts` 的 `assertCanSchedule`（现在：自己恒可；跨 Agent = 持有 `lifeos_schedule_other`）。
 

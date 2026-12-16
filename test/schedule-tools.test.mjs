@@ -380,6 +380,46 @@ test("S-19 update 改 task 到别的 project 同样拒绝（同一不变量每�
   }
 });
 
+// ── 会话侧跨 project（第三处入口）──────────────────────────────────────────
+
+test("S-20 会话被钉到别的 project（pinned / new.projectId 给错）→ 同样拒绝，同一文案口径；同 project 的 new 照常", async () => {
+  // 造一个属于 lifeos project 的会话文件（findSessionFile / sessionExists 按文件名与所在目录反推 project）
+  const foreignSessions = join(home, "agents", "lifeosagent", "projects", "lifeos", "sessions");
+  await mkdir(foreignSessions, { recursive: true });
+  await writeFile(join(foreignSessions, "2026-12-16T00-00-00_sess-foreign.jsonl"), JSON.stringify({ type: "session", id: "sess-foreign" }) + "\n");
+  const reason = /跨 project 的调度 P1 不支持：task 在 project workspace，当前会话属于 lifeos。请在目标 project 的会话里操作/;
+  try {
+    await assert.rejects(
+      runTool("lifeos_schedule_create", { itemId: "S23", trigger: everyTrigger(), session: { kind: "pinned", sessionId: "sess-foreign" } }),
+      reason,
+    );
+    await assert.rejects(
+      runTool("lifeos_schedule_create", { itemId: "S24", trigger: everyTrigger(), session: { kind: "new", projectId: "lifeos" } }),
+      reason,
+    );
+
+    const created = await runTool("lifeos_schedule_create", { itemId: "S25", trigger: everyTrigger() });
+    const id = created.details.id;
+    try {
+      await assert.rejects(
+        runTool("lifeos_schedule_update", { id, session: { kind: "pinned", sessionId: "sess-foreign" } }),
+        reason,
+      );
+      const after = await readSchedule("lifeosagent", id);
+      assert.deepEqual(after.session, { kind: "pinned", sessionId: "sess-test" }, "拒绝时 session 不变");
+    } finally {
+      await runTool("lifeos_schedule_delete", { id });
+    }
+
+    // 同一 project 的 new（不指定 projectId）照常能建
+    const okNew = await runTool("lifeos_schedule_create", { itemId: "S26", trigger: everyTrigger(), session: { kind: "new" } });
+    assert.deepEqual(okNew.details.session, { kind: "new" });
+    await runTool("lifeos_schedule_delete", { id: okNew.details.id });
+  } finally {
+    await rm(foreignSessions, { recursive: true, force: true });
+  }
+});
+
 // ── other（跨 Agent）──────────────────────────────────────────────────────────
 
 test("S-17 schedule_other：不能指向自己；未知 Agent 拒绝；能给目标建/查/删；create 必须带 task", async () => {
