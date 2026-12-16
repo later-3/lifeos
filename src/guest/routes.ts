@@ -10,6 +10,7 @@ import type { Context, Hono } from "hono";
 import { broadcast } from "../events.ts";
 import { readAgent, writeAgent } from "../agents.ts";
 import { problem } from "../problem.ts";
+import { log } from "../logging.ts";
 import { getCookie } from "hono/cookie";
 import { clientIp, authenticate, clearGuestCookie, resolveSession, setGuestCookie } from "./auth.ts";
 import { countAudit, recordAudit, listAudit } from "./audit.ts";
@@ -42,10 +43,30 @@ import { isMember, readRoom, roomRegisteredSessionIds } from "../rooms/store.ts"
 
 const json = (error: GuestError) => ({ body: { error: { code: error.code, message: error.message } }, status: error.status });
 
-/** 访客可见的邀请码信息（**不含 id 与 code**：id 会通向无鉴权的主人段，code 就是口令本身）。 */
-function publicInvite(invite: Invite) {
-  // 房间邀请（0033）：前端按 roomId 分派落地页/进房；roomTitle 供展示（房被归档时 null）。
-  const room = invite.roomId !== undefined ? readRoom(invite.roomId) : undefined;
+/**
+ * 访客可见的邀请码信息（**不含 id 与 code**：id 会通向无鉴权的主人段，code 就是口令本身）。
+ *
+ * R3（Task 0055）：邀请码是**容器** —— 同时返回它携带的 Agent 与房间。
+ * - `agents`：从 `allowed` 展开（名字查 agent 注册表；查不到给 id，不编）；
+ * - `rooms`：从 `invite.rooms` 解析（房被归档 → 该条省略 + warn）；
+ * - 旧的 `roomId` / `roomTitle` **保留一个版本**（= rooms[0]），供前端 0034 切换前使用。
+ */
+async function publicInvite(invite: Invite) {
+  const agents = await Promise.all(invite.allowed.map(async (scope) => {
+    const agent = await readAgent(scope.agentId).catch(() => undefined);
+    return { id: scope.agentId, name: agent?.name ?? scope.agentId, projectId: scope.projectId };
+  }));
+  const rooms = invite.rooms.flatMap((room) => {
+    const record = readRoom(room.roomId);
+    if (record === undefined) {
+      // 房被归档/删除：省略该条（不 500、不编标题）；主人视角可查日志。
+      void log.warn("guest", "publicInvite", "邀请码里的房间已不可见，已从公开探测里省略", {
+        details: { inviteId: invite.id, roomId: room.roomId },
+      });
+      return [];
+    }
+    return [{ id: record.id, title: record.title }];
+  });
   return {
     note: invite.note ?? null,
     expiresAt: invite.expiresAt,
@@ -53,8 +74,11 @@ function publicInvite(invite: Invite) {
     autoReply: invite.autoReply,
     requireApproval: invite.requireApproval,
     revoked: invite.revokedAt !== undefined,
-    roomId: invite.roomId ?? null,
-    roomTitle: room?.title ?? null,
+    agents,
+    rooms,
+    // 兼容旧字段一个版本（前端 0034 切到 agents/rooms 后删）。
+    roomId: rooms[0]?.id ?? null,
+    roomTitle: rooms[0]?.title ?? null,
   };
 }
 
@@ -122,7 +146,7 @@ export function registerGuestRoutes(app: Hono): void {
   // —— 访客段 ——
 
   /** 公开探测：这个码现在能不能用（不泄露任何用户信息）。 */
-  app.get("/api/guest/invite/:code", (c) => {
+  app.get("/api/guest/invite/:code", async (c) => {
     const invite = readInviteByCode(c.req.param("code"));
     if (invite === undefined) return c.json({ valid: false, reason: "invalid" as const });
     const problemOfInvite = inviteProblem(invite);
@@ -133,10 +157,10 @@ export function registerGuestRoutes(app: Hono): void {
      * 非房间码恒 false（形状稳定，前端不需要分支判字段存在）。
      */
     const session = resolveSession(c);
+    // 多房间（Task 0055）：**任一**邀请码房间已加入即 alreadyMember（不再只看 rooms[0]）。
     const alreadyMember = !isGuestError(session)
-      && invite.roomId !== undefined
-      && isMember(invite.roomId, "user", session.user.id);
-    return c.json({ valid: true, reason: null, alreadyMember, ...publicInvite(invite) });
+      && invite.rooms.some((room) => isMember(room.roomId, "user", session.user.id));
+    return c.json({ valid: true, reason: null, alreadyMember, ...(await publicInvite(invite)) });
   });
 
   app.post("/api/guest/register", async (c) => {
@@ -159,7 +183,7 @@ export function registerGuestRoutes(app: Hono): void {
     recordAudit({ action: "user_register", userId: result.user.id, inviteId: result.invite.id });
     return c.json({
       user: publicUser(result.user),
-      invite: publicInvite(result.invite),
+      invite: await publicInvite(result.invite),
       scopes: await describeScopes(result.invite.allowed),
       // 明文 token 只在这里回这一次（无头客户端拿它走 Bearer；浏览器继续用 cookie，R1-124）。
       token: issued.token,
@@ -214,7 +238,7 @@ export function registerGuestRoutes(app: Hono): void {
       recordAudit({ action: "user_login", userId: member.user.id, inviteId: reloginInvite.id });
       return c.json({
         user: publicUser(member.user),
-        invite: publicInvite(reloginInvite),
+        invite: await publicInvite(reloginInvite),
         scopes: await describeScopes(reloginInvite.allowed),
         token: issued.token,
         expiresAt: issued.expiresAt,
@@ -255,7 +279,7 @@ export function registerGuestRoutes(app: Hono): void {
     recordAudit({ action: "user_login", userId: user.id, inviteId: gate.invite.id });
     return c.json({
       user: publicUser(user),
-      invite: publicInvite(gate.invite),
+      invite: await publicInvite(gate.invite),
       scopes: await describeScopes(gate.invite.allowed),
       // 明文 token 只在这里回这一次（无头客户端拿它走 Bearer；浏览器继续用 cookie，R1-124）。
       token: issued.token,
@@ -278,12 +302,12 @@ export function registerGuestRoutes(app: Hono): void {
    * 自己的资料。**同样过状态闸门**（契约 §8：disabled → 403 `user_disabled`、pending → 403 `user_pending`）：
    * 访客从 403 的 code/message 就能读出"在等批准 / 被禁用"，比给一个 200 更不容易被界面漏掉。
    */
-  app.get("/api/guest/me", (c) => {
+  app.get("/api/guest/me", async (c) => {
     const session = authenticate(c);
     if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
     return c.json({
       user: publicUser(session.user),
-      invite: publicInvite(session.invite),
+      invite: await publicInvite(session.invite),
       expiresAt: session.expiresAt,
     });
   });

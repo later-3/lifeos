@@ -158,10 +158,17 @@ export async function registerGuestUser(
   const emailIssue = emailProblem(input.email);
   if (emailIssue !== undefined) return guestError("invalid_request", emailIssue, 400);
 
-  // 房间码：同名禁入（0037）。用参数 invite 的 roomId 预检是安全的：guest_invites 无任何 UPDATE
-  // 改 room_id 的路径（轮换是建新行），tx 内 fresh 复查照旧兜名额/撤销。
-  if (invite.roomId !== undefined) {
-    const admit = await assertRoomNameAvailable(invite.roomId, {
+  /*
+   * 房间容器（Task 0055，设计 0010/07 §3）：同名禁入是**每个房间**的不变量（createRoom/addRoomMember
+   * 同判据），注册是第三个写入口。`rooms` 可 0..N → **逐个预检，全部通过才继续**；
+   * 任一失败直接 409，此时 guest_users / room_members / grants / 名额四样全未动（"不放半只脚"）。
+   *
+   * 预检放在开事务之前：`tx` 只收同步回调，而 `assertRoomNameAvailable` 是 async；
+   * 放到 INSERT 之后会留下半个用户（0033 的原始教训，这里扩展成 N 个房间）。
+   * 已知边界（沿用单房路径）：预检不是并发安全；成员表没有 name 唯一索引，两个并发注册仍可能都过。
+   */
+  for (const room of invite.rooms) {
+    const admit = await assertRoomNameAvailable(room.roomId, {
       name: input.username.trim(),
       why: "新注册用户",
     });
@@ -184,7 +191,7 @@ export async function registerGuestUser(
         // 房间码（0033）撞名/撞邮箱：给可行动文案（同一房间内同名 → 指去登录/换名，不假装成功——
         // 访客没有密码，同名无法验证身份）。普通码维持原文案。
         const sameName = text(taken, "username_norm") === normalizeUsername(input.username);
-        return guestError("user_exists", fresh.roomId !== undefined ? ROOM_NAME_TAKEN : sameName ? "用户名已被使用" : "邮箱已被使用", 409);
+        return guestError("user_exists", fresh.rooms.length > 0 ? ROOM_NAME_TAKEN : sameName ? "用户名已被使用" : "邮箱已被使用", 409);
       }
 
       const user: GuestUser = {
@@ -213,12 +220,12 @@ export async function registerGuestUser(
       }
       consumeInviteUse(fresh.id);
       /*
-       * 房间码（0033）：注册即入房，与建用户同一事务（不会出现“用户建了但没入房”）。
-       * 成员写入走唯一入口 upsertMember（ON CONFLICT DO NOTHING：并发双注册第二个被 UNIQUE 挡住
-       * 的事务回滚，这里不会再撞；重复调用幂等）。房间码无 grants（allowed 恒 []）。
+       * 房间容器（Task 0055）：注册即加入**全部** rooms，与建用户同一事务（不会出现“用户建了但没入房”）。
+       * 成员写入走唯一入口 upsertMember（ON CONFLICT DO NOTHING：重复/并发幂等）。
+       * 入房资格只走 `room_members`，不发 grants。
        */
-      if (fresh.roomId !== undefined) {
-        upsertMember({ roomId: fresh.roomId, principalType: "user", principalId: user.id, role: "member" });
+      for (const room of fresh.rooms) {
+        upsertMember({ roomId: room.roomId, principalType: "user", principalId: user.id, role: "member" });
       }
       /*
        * 授权落库（D2）：邀请码的 `allowed` 每条都变成一条 `grant(agent, user, role)`。
@@ -328,8 +335,10 @@ export function findRoomMemberForRelogin(
   username: string,
   email: string,
 ): { user: GuestUser; allowed: boolean } | undefined {
-  if (invite.roomId === undefined) return undefined;
+  // 房间容器（Task 0055）：老码（room_id 折叠成 rooms）与新房码（rooms_json）同一判据；
+  // 只要有**任意一个**邀请码房间尚未被移出，即视为"房间类重登录"（成员闸仍按 room_members）。
+  if (invite.rooms.length === 0) return undefined;
   const user = findUserByLogin(invite.id, username, email);
-  if (user === undefined || !isMember(invite.roomId, "user", user.id)) return undefined;
+  if (user === undefined || !invite.rooms.some((room) => isMember(room.roomId, "user", user.id))) return undefined;
   return { user, allowed: user.status === "active" };
 }
