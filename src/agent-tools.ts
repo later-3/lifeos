@@ -2960,6 +2960,11 @@ export function createAgentTools(ctx: ToolContext) {
     return removed;
   };
 
+  /** 跨 project 的拒绝文案：create 与 update{task} 共用一份——同一不变量只有一种说法。 */
+  const crossProjectReason = (taskProject: string, sessionProject: string): string =>
+    `跨 project 的调度 P1 不支持：task 在 project ${taskProject}，当前会话属于 ${sessionProject}。`
+    + "请在目标 project 的会话里操作。";
+
   type CreateScheduleResult =
     | { ok: true; schedule: Schedule; warning?: string; docPath?: string }
     | { ok: false; code: string; message: string };
@@ -2992,15 +2997,14 @@ export function createAgentTools(ctx: ToolContext) {
      * `schedules.md` 的读根是 `taskDocRootOf(taskDir, scope, dirName)`，而 scope 里的 project
      * 是**会话的 project**（写守卫/装配的读点）。task 在别的 project 时，到点那一轮的写守卫
      * 会按会话 project 找文档根 → 找不到 → 拒写。
-     * 现在只拦 create；`update{task}` 若改到别的 project 由 runner 的 failed_launch + pause 兜底（T4）。
+     * **每一处入口都判**（create 与 update 各一条；update 不能绕过 create 的边界）。
+     * 钉住的会话 / new 会话的 project 已显式给错的情况仍会产生同一状态——runner 侧 failed_launch + pause 兜底（T4）。
      */
     if (input.sessionProjectId !== undefined && task.projectId !== input.sessionProjectId) {
       return {
         ok: false,
         code: "invalid_request",
-        message:
-          `跨 project 的调度 P1 不支持：task 在 project ${task.projectId}，当前会话属于 ${input.sessionProjectId}。`
-          + "请在目标 project 的会话里建。",
+        message: crossProjectReason(task.projectId, input.sessionProjectId),
       };
     }
 
@@ -3180,6 +3184,8 @@ export function createAgentTools(ctx: ToolContext) {
     task?: ScheduleTask | undefined;
     paused?: boolean | undefined;
     explicitSession: boolean;
+    /** 当前会话的 project（只自用工具传）：task 改到别的 project 时拒绝（与 create 同一条不变量）。 */
+    sessionProjectId?: string | undefined;
   }): Promise<UpdateScheduleResult> => {
     const schedule = await readSchedule(input.target.agentId, input.id.trim());
     if (schedule === undefined) {
@@ -3218,6 +3224,9 @@ export function createAgentTools(ctx: ToolContext) {
     if (input.task !== undefined) {
       const verdict = await scheduleTaskOf(input.target, input.task, false);
       if (!verdict.ok) return verdict;
+      if (input.sessionProjectId !== undefined && verdict.task.projectId !== input.sessionProjectId) {
+        return { ok: false, code: "invalid_request", message: crossProjectReason(verdict.task.projectId, input.sessionProjectId) };
+      }
       nextTask = verdict.task;
       changed.push("task");
       configChanged.push("task");
@@ -3552,6 +3561,7 @@ export function createAgentTools(ctx: ToolContext) {
         ...(params.task !== undefined ? { task: params.task } : {}),
         ...(params.paused !== undefined ? { paused: params.paused } : {}),
         explicitSession: params.session !== undefined,
+        sessionProjectId: ctx.projectId,
       });
       if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
       const s = result.schedule;

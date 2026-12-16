@@ -345,13 +345,37 @@ test("S-18 create 拒绝跨 project 的 task（P1 边界，文案给出口）；
         trigger: everyTrigger(),
         task: { projectId: "lifeos", featureId: "f-default", taskId: "0002" },
       }),
-      /跨 project 的调度 P1 不支持：task 在 project lifeos，当前会话属于 workspace。请在目标 project 的会话里建/,
+      /跨 project 的调度 P1 不支持：task 在 project lifeos，当前会话属于 workspace。请在目标 project 的会话里操作/,
     );
     // 同 project 的显式 task 照常成功（证明拒绝的是「跨 project」而不是「显式 task」）
     const sameProject = await runTool("lifeos_schedule_create", { itemId: "S21", trigger: everyTrigger(), task: DEFAULT_TASK });
     assert.equal(sameProject.details.task.projectId, "workspace");
     await runTool("lifeos_schedule_delete", { id: sameProject.details.id });
   } finally {
+    await rm(foreignTask, { recursive: true, force: true });
+  }
+});
+
+test("S-19 update 改 task 到别的 project 同样拒绝（同一不变量每一处入口都判），且不改任何字段", async () => {
+  // 与 S-18 同一个外部 Task（lifeos project 的 0002-probe；避开模板自带的 0001-default）
+  const foreignTask = join(home, "agents", "lifeosagent", "projects", "lifeos", "features", "f-default", "tasks", "0002-probe");
+  await mkdir(foreignTask, { recursive: true });
+  await writeFile(join(foreignTask, "task.md"), "# probe\n");
+  const created = await runTool("lifeos_schedule_create", { itemId: "S22", trigger: everyTrigger() });
+  const id = created.details.id;
+  try {
+    await assert.rejects(
+      runTool("lifeos_schedule_update", { id, task: { projectId: "lifeos", featureId: "f-default", taskId: "0002" } }),
+      /跨 project 的调度 P1 不支持：task 在 project lifeos，当前会话属于 workspace。请在目标 project 的会话里操作/,
+    );
+    const after = await readSchedule("lifeosagent", id);
+    assert.deepEqual(after.task, DEFAULT_TASK, "拒绝时一个字段都不能改（校验在任何写之前）");
+
+    // 同一 project 的 task 照常能改（拒的是「跨 project」，不是「update{task}」本身）
+    const same = await runTool("lifeos_schedule_update", { id, task: DEFAULT_TASK });
+    assert.deepEqual(same.details.changed, ["task"]);
+  } finally {
+    await runTool("lifeos_schedule_delete", { id });
     await rm(foreignTask, { recursive: true, force: true });
   }
 });
