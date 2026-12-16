@@ -33,8 +33,6 @@ import { legacyGroupsOpen } from "./api/layout-storage";
 import { useWorkspace } from "./hooks/useWorkspace";
 import { fetchUiPrefs, persistBadgePrefs, persistDisplayPrefs, persistTheme, persistSelectionPrefs, cachedSelectionPrefs } from "./api/ui-prefs-client";
 import type { SelectionPrefs } from "./api/selection-prefs";
-import { quoteDraftOf } from "./api/selection-quote";
-import { SelectionToolbar } from "./views/selection-toolbar";
 import { calculatePalette, hex, saveTheme, type ThemeState } from "./design/theme";
 import {
   avatarSizeOf, fontVars, parsePrefs, widthVar, type DisplayPrefs,
@@ -154,6 +152,11 @@ const PeerPanel = lazy(() => import("./views/PeerPanel").then((m) => ({ default:
  * 与上面几个面板同一套 `LazyPanel` 边界（加载态 + 失败重试），不另写 Suspense。
  */
 const RoomsPanel = lazy(() => import("./views/rooms-panel").then((m) => ({ default: m.RoomsPanel })));
+/*
+ * 选中功能条（Task T3）：它在**拖选之后**才出现，与上面几个面板同一类（点了才会用到）——
+ * 首屏不带它（≤230000 B 门禁）；弹出时加载一个本地 chunk，看不到中间态（`loading={null}`）。
+ */
+const SelectionToolbar = lazy(() => import("./views/selection-toolbar").then((m) => ({ default: m.SelectionToolbar })));
 
 // 三级级联菜单：第1列 Agent → 第2列 其 Projects → 第3列 该项目的所有事情 → 主区聊天。
 // 折叠态统一走 44px 单轨（design/rail.tsx），成本不随层数增长；宽度全部由 design/layout.ts 计算。
@@ -1343,13 +1346,19 @@ function OwnerApp({ principal }: { principal: Principal }) {
   /** 引用（D15）：格式化后追加进输入框（不覆盖已有草稿），焦点交给用户接话。 */
   const onQuoteFromToolbar = useCallback(() => {
     if (toolbar === null) return;
-    const quote = quoteDraftOf(toolbar.text, toolbar.speaker);
-    if (quote !== "") {
+    const { text, speaker } = toolbar;
+    closeToolbar();
+    /*
+     * 格式化模块**按需加载**（首屏预算门禁）：点「引用」时才需要它，
+     * 首屏不必为一次点击带一个格式化函数。失败只丢这一次引用，不打断会话。
+     */
+    void import("./api/selection-quote").then(({ quoteDraftOf }) => {
+      const quote = quoteDraftOf(text, speaker);
+      if (quote === "") return;
       // 判空与拼接在 Composer 内（它才持有文字）；这里只表达"追加"这个意图。
       composerRef.current?.appendText(quote);
       composerRef.current?.focus();
-    }
-    closeToolbar();
+    }).catch(() => undefined);
   }, [toolbar, closeToolbar]);
   const followTail = useRef(true);
   /**
@@ -6430,19 +6439,21 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           : {})} />
       {/* 选中功能条（Task 0018）：portal 到 body，fixed 定位；按钮组合弹出时已定死 */}
       {toolbar !== null && (
-        <SelectionToolbar
-          state={{
-            text: toolbar.text,
-            anchor: toolbar.anchor,
-            annotatable: toolbar.annotatable,
-            speaker: toolbar.speaker,
-            buttons: toolbar.buttons,
-          }}
-          onClose={closeToolbar}
-          onCopy={submitCopy}
-          onAnnotate={onAnnotateFromToolbar}
-          onQuote={onQuoteFromToolbar}
-        />
+        <LazyPanel loading={null}>
+          <SelectionToolbar
+            state={{
+              text: toolbar.text,
+              anchor: toolbar.anchor,
+              annotatable: toolbar.annotatable,
+              speaker: toolbar.speaker,
+              buttons: toolbar.buttons,
+            }}
+            onClose={closeToolbar}
+            onCopy={submitCopy}
+            onAnnotate={onAnnotateFromToolbar}
+            onQuote={onQuoteFromToolbar}
+          />
+        </LazyPanel>
       )}
 
       {/* 主区 · 聊天（历史作为右侧并列列，不覆盖） */}
@@ -6984,14 +6995,21 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                   // 头像尺寸随字号缩放（用户 2026-11-02：字号变大而头像不变会畸形）
                   const avatarSize = avatarSizeOf(22, prefs.font.scale);
                   // 身份只从 `api/user-message.ts` 的 `authorOfMessage` 来（author → 老 speaker → 当前查看者），
-                  // 这里只把身份映射成两个既有头像组件，不另写一份「谁是谁」的映射。
+                  // 这里只把身份映射成头像组件，不另写一份「谁是谁」的映射。
                   const identity = authorOfMessage(message.author, isUser ? message.speaker : undefined, isUser ? profile : agent, isUser);
+                  /*
+                   * 署名来源 → 头像（Task T3）：三类身份三种画法，**不写“不是 agent 就是用户”的二元回退**。
+                   * 定时任务不是人：不画档案照片/首字母/Agent 色；徽标只是一个 ⏰ 字符（任务书 §3），
+                   * 不占头像的几何——它的身份靠名字（「定时任务 S1」）说清楚。
+                   */
                   const avatarNode = identity === undefined
                     ? undefined
                     : identity.kind === "agent"
                       ? <AgentAvatar id={identity.id} name={identity.name} avatar={agents.find((item) => item.id === identity.id)?.avatar} size={avatarSize} />
-                      // user（主人）仍用档案头像（含真实图片）；访客没有档案，走「无头像 → 首字母」
-                      : <UserAvatar profile={identity.kind === "user" && profile !== undefined ? profile : { id: identity.id, name: identity.name, avatar: null }} size={avatarSize} />;
+                      : identity.kind === "schedule"
+                        ? <span aria-hidden="true">⏰</span>
+                        // user（主人）仍用档案头像（含真实图片）；访客没有档案，走「无头像 → 首字母」
+                        : <UserAvatar profile={identity.kind === "user" && profile !== undefined ? profile : { id: identity.id, name: identity.name, avatar: null }} size={avatarSize} />;
                   const authorName = identity?.name;
 
                   // 折叠时 blocks 用合并后的全轮块；不折叠时就是本条消息的块
@@ -7072,6 +7090,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                       onOpenPeer={openPeerPanel}
                       {...(avatarNode !== undefined ? { avatar: avatarNode } : {})}
                       {...(authorName !== undefined ? { authorName } : {})}
+                      authorKind={identity?.kind}
                       {...(turnNumbers !== undefined && message.role === "assistant" && message.streaming !== true ? { turnNumber: turnNumbers[index] } : {})}
                       {...(process !== undefined ? { process } : {})}
                       {...(message.at !== undefined ? { at: message.at } : {})}

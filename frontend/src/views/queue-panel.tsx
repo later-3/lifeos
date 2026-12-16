@@ -23,12 +23,7 @@
 import { AppIcon } from "../design/icons";
 import { IconButton, MicroButton } from "../design/ui";
 import { Markdown } from "./message-markdown";
-import type { QueueItem } from "../api/run-facts";
-
-/** 来源标签：用户本人 / 某个 Agent。 */
-function originLabel(item: QueueItem): string {
-  return item.from.kind === "agent" ? (item.from.name ?? item.from.agentId) : "我";
-}
+import { queueItemEditable, queueOriginLabel, type QueueItem } from "../api/run-facts";
 
 /**
  * 排队消息里附带的图片缩略（`data:` URL 直接渲染 —— 入队时图还没落盘，
@@ -81,7 +76,7 @@ export function PendingMessage({ item, index, total, actions }: {
     <div className="flex flex-col items-end gap-1" data-testid="pending-message" data-queue-id={item.id}>
       <div className="flex select-none items-center gap-1.5 text-micro text-ink-500">
         <span className="rounded bg-hover px-1.5 py-0.5">待发送 · {index + 1}/{total}</span>
-        <span>{originLabel(item)}</span>
+        <span data-testid="pending-origin">{queueOriginLabel(item.from)}</span>
       </div>
       {editing ? (
         <div className="flex w-full max-w-bubble flex-col gap-1">
@@ -122,11 +117,16 @@ export function PendingMessage({ item, index, total, actions }: {
               * tone=accent 与 QueueBar 的「继续发送」同一视觉语义（都是"发出去"的主操作）。
               * 发送逻辑在后端一个原子端点（`POST …/queue/:id/send`），不在这里拼 move+resume
               * 两段请求（api 2.7：一个动作一处实现；中间态会让顺序被改了却没发出去）。
+              *
+              * 定时任务的项**没有这一颗**（Task T3）：那条文字不是你写的，提前发它 = 用它的署名
+              * 跑一轮你没说过的话。编辑按钮同理。删除/调序保留（取消提醒、控制顺序）。
               */}
-            <MicroButton tone="accent" disabled={actions.busy} data-testid="pending-send-now"
-              onClick={() => actions.onSendNow(item)}>
-              立即发送
-            </MicroButton>
+            {queueItemEditable(item.from) && (
+              <MicroButton tone="accent" disabled={actions.busy} data-testid="pending-send-now"
+                onClick={() => actions.onSendNow(item)}>
+                立即发送
+              </MicroButton>
+            )}
             <IconButton label="上移" size="sm" disabled={actions.busy || index === 0}
               onClick={() => actions.onMove(item, index - 1)}>
               <AppIcon name="arrow-up" size={12} />
@@ -135,9 +135,11 @@ export function PendingMessage({ item, index, total, actions }: {
               onClick={() => actions.onMove(item, index + 1)}>
               <AppIcon name="arrow-down" size={12} />
             </IconButton>
-            <IconButton label="编辑" size="sm" disabled={actions.busy} onClick={() => actions.onEdit(item)}>
-              <AppIcon name="pencil" size={12} />
-            </IconButton>
+            {queueItemEditable(item.from) && (
+              <IconButton label="编辑" size="sm" disabled={actions.busy} data-testid="pending-edit" onClick={() => actions.onEdit(item)}>
+                <AppIcon name="pencil" size={12} />
+              </IconButton>
+            )}
             <IconButton label="删除" size="sm" disabled={actions.busy} onClick={() => actions.onRemove(item)}>
               <AppIcon name="x" size={12} />
             </IconButton>

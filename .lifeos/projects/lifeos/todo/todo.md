@@ -278,6 +278,25 @@
   **判据**：能指出"哪几份重读了"，且 `#146` 的门禁能扫出 0 处悬空引用。
   **状态**：已登记，**等 #146 门禁落地后一起做**（先有尺子，再量）。
 
+- [ ] #148（2026-12-16 · T3 收尾时发现）**队列里 Agent 来源的项仍可「编辑/立即发送」**
+  T3 只给 `schedule` 来源收起了这两颗（`api/run-facts.ts` 的 `queueItemEditable`）。Agent 排的队同样**不是你写的**，
+  改它/提前发它也是伪造来源。**要做什么**：把判据从“不是 schedule”改成“是不是当前用户本人”，
+  并给出 owner 视角（`from.kind === "agent"` 是否允许“改派/撤回”而不是“编辑”）。
+  **判据**：Agent 排队项没有铅笔；删除/调序仍在；`frontend/test/schedule-speaker-ui.mjs` 的 3g 改成新口径。
+  **状态**：已登记（T3 任务书只点名 schedule，未擅自扩大）。
+
+- [ ] #149（2026-12-16 · T3）**加 `clock` 语义图标，把定时任务的 `⏰` 字符换成 `AppIcon`**
+  现状：消息头用 `⏰` 字符（首屏预算下最小实现）。**要做什么**：`design/icons.tsx` 的 `ICONS` 加 `clock`，
+  `icon-sets.tsx` 两张表补 lucide/phosphor 映射，`pnpm gen:icons`，`pnpm lint:icons`。
+  **判据**：消息头显示图标而不是 emoji；48 张视觉矩阵无漂移或已确认。
+  **状态**：已登记（emoji 在三个图标集之外，换主题时不跟）。
+
+- [ ] #150（2026-12-16 · T3 收尾）**首屏余量只剩 243 B：下一件前端功能前先做一次「首屏下沉」**
+  T3 为进 230000 B 把 `SelectionToolbar`（5.8 KB）下沉成 lazy chunk（省 360 B），余量 131 → 243 B。
+  **要做什么**：盘一次入口还有哪些“点了才会打开”的模块（`DisplayPrefsPanel` 5.5 KB、`NoticesPanel` 4.9 KB 仍是静态 import），
+  一次下沉 ≥1 KB，把余量拉到 ~1.5 KB。**判据**：`pnpm check:size` 余量 ≥1 KB；`test:ui`/`test:visual` 绿。
+  **状态**：已登记（不是 T3 的范围）。
+
 - [x] #151（2026-12-16 · T2 实现时发现；原记 #148，reviewer 发现与 T3 撞号后重编号；**T5 已实现**）`config_changed` 行新开 seq —— `updateScheduleOp` 写 `config_changed` 前 `schedule.seq += 1`（`plannedAt` = 旧 nextRunAt、`firedAt` = now、带 before/after）；`test/schedule-tools.test.mjs` S-12 锁住。
 - [ ] #152（2026-12-16 · T5 实现时发现，登记在 #151 之后；main 最新为 #147，T4 已用到 #151）**`Schedule.title` 与文档标题会漂移**
   **是什么**：`title` 只在 `create` 与 `update{task}` 时从 `schedules.md` 的 `## S1 <标题>` 抓一次并落盘。
