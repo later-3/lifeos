@@ -87,6 +87,15 @@ export const TOOL_POLICY: readonly ToolPolicy[] = [
   admin("lifeos_feature_create", "feature 跨 Agent（建一个跨 Agent 的需求）"),
   admin("lifeos_feature_add_member", "往需求里拉别的 Agent"),
   admin("lifeos_feature_add_task", "把别人的 task 登记进需求"),
+  // ── 定时（v10 §7）：自用 7 个 all；跨 Agent 1 个 admin ────────────────────
+  all("lifeos_schedule_create", "给自己挂到点唤醒是默认能力；跨 Agent 是独立的 lifeos_schedule_other（admin 档、可授予）"),
+  all("lifeos_schedule_list"),
+  all("lifeos_schedule_show"),
+  all("lifeos_schedule_history"),
+  all("lifeos_schedule_update"),
+  all("lifeos_schedule_delete"),
+  all("lifeos_schedule_run"),
+  admin("lifeos_schedule_other", "跨 Agent 建/改/停别人的定时任务 → 独立工具（schema 带 agent），默认只有管理员能授予"),
   // ── 分配工具本身（放最后：既有工具的位置索引不变）─────────────────────
   admin(GRANT_TOOL_NAME, "分配工具权限：分配权只属超级管理员，且不可授出"),
 ];

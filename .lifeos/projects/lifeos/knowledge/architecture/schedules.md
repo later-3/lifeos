@@ -4,7 +4,7 @@
 >
 > 实现：`src/schedules.ts`（基线 `main @ 26a8f84` 之后新增）· 测试：`test/schedules.test.mjs`（17 条）。
 > 设计规格：`projects/lifeos/features/f-97foptuixy5f/docs/14-定时模块设计-v10.md` §2 / §3 / §6。
-> 本文只写**现在事实**：数据在哪、形状是什么、谁写谁读、哪些语义已经锁在测试里。执行器（tick/deliver/settle）见 §7；8 个工具（T5）另见。
+> 本文只写**现在事实**：数据在哪、形状是什么、谁写谁读、哪些语义已经锁在测试里。执行器（tick/deliver/settle，T4）见 §7；8 个工具（T5）见 §8。
 
 ## 1 落盘位置
 
@@ -122,7 +122,39 @@ tick 与手动触发共用一把串行闸（`withTickGate`）——并发触发�
 - 暂停通知用 `NoticeKind = "turn_error"`（不新增第五种）。
 - 一次运行超过间隔 = 背靠背（不堆积），与 v10 §12 一致。
 
-## 8 失效条件
+## 9 失效条件
 
 - `docs/14` 的 §2/§6 改了形状或时间语义 → 本文与实现一起改；
-- T3/T4 落地后，tick 的写点（`dispatched`/`missed`/`coalesced`）与工具的 `config_changed` 会补进「谁写」的链路，本文只写数据层。
+- T3/T4 落地后，tick 的写点（`dispatched`/`missed`/`coalesced`）与工具的 `config_changed` 会补进「谁写」的链路。
+
+## 8 8 个工具（T5，2026-12-16 落地）
+
+实现：`src/agent-tools.ts`（工具定义 + 共用的操作函数）· 测试：`test/schedule-tools.test.mjs`（17 条）。
+
+| 工具 | 作用 | 关键事实 |
+|---|---|---|
+| `lifeos_schedule_create` | 给某个 Task 的 itemId 挂上时间 | `task` 缺省当前 scope、`session` 缺省当前会话；id = `<project>--<feature>--<task>--<itemId>`；`title` 从 `schedules.md` 的 `## S1 <标题>` 抓；`nextRunAt = nextAfter(trigger, now, now)`（once 已过 → `null`，回执带警告） |
+| `lifeos_schedule_list` | 本 Agent 的全部调度 | 每行：id ・ itemId（标题）・ nextRunAt ・ paused ・ fired N ・ last <state> ・ task ・ by <创建者>；文档对不上时行尾 `⚠ itemId 不在文档里` / `⚠ Task 找不到` |
+| `lifeos_schedule_show` | 定义 + 最近 5 次 | fold 后倒序 |
+| `lifeos_schedule_history` | 折叠、倒序、可按月 | 默认页大小 20（只是输出页，不是上限）；同 seq 取最后一行 |
+| `lifeos_schedule_update` | trigger/session/task/catchUp/paused | 改 trigger **必须重算 nextRunAt**（once → `at`（哪怕已过，下一 tick 即到期）；every/calendar → `nextAfter`，改期不补跑）；改 session 或 `paused:true` 会撤掉**在途队列项**；改 trigger/session/task 写 `config_changed`（**新开 seq**，带 before/after） |
+| `lifeos_schedule_delete` | 删定义、runs 留 | 先撤在途队列项再删；`cancelled` 行由 `removeQueued` 记（唯一写者） |
+| `lifeos_schedule_run` | 立即跑一次 | 经 `src/schedule-fire.ts` 的注册钩子交给 runner（`dueReason:"manual"`，不改 nextRunAt）；runner 未注册 → `schedule_runner_not_running`（不伪造执行） |
+| `lifeos_schedule_other` | 跨 Agent（`access:"admin"`、可授予） | `{action, agent, …}`；`agent` 不能是自己；目标必须先自己写 `schedules.md`（写守卫禁写别人的 Task 目录）；create 时 `task` 必填，缺省会话是「目标任务 project 下的新会话」 |
+
+**三条硬校验**（create）：
+
+1. `itemId` 在 `schedules.md` 里找不到 → **警告不拒绝**（读 `taskDocRootOf` 那份，有工作区就是工作区里的）；
+2. `once` + `catchUp:"latest"` → **拒**（文案给出口：改成 `none`，或改用 calendar/every）；
+3. 重复 create 同一 itemId（同 Task） → **拒**并指向已有的那条。
+
+**P1 边界·跨 project 不支持**（2026-12-16 补，T4 交付时暴露）：`create` **与** `update{task}` 时 `task.projectId !== 当前会话的 projectId` → **拒**；
+**会话侧同样判**——`pinned` 会话所属 project（`projectIdOfSession`）或 `new.projectId` 与 `task.projectId` 不一致 → **拒**（同一文案口径）。
+文案给出口（「请在目标 project 的会话里操作」）。原因：`schedules.md` 的读根 `taskDocRootOf(taskDir, scope, dirName)` 的 scope 带的是
+**会话的 project**（写守卫/装配的读点）；task 在别的 project 时，到点那轮的写守卫按会话 project 找文档根 → 找不到 → 拒写。
+同一不变量在**每一处入口都判**（create / update{task} / 会话三处，任何一条都不能被旁路）。
+工具侧现拦不到的形状（老数据里已存的违例）由 runner 的 `failed_launch` + `pause` 兜底（T4）。
+
+**权限**：7 个自用工具 `access:"all"`、schema 里**没有 `agent` 参数**（Pi 只按 schema 校验、不剥离未声明属性）；跨 Agent 只有 `lifeos_schedule_other`。判据单点在 `src/schedule-permission.ts` 的 `assertCanSchedule`（现在：自己恒可；跨 Agent = 持有 `lifeos_schedule_other`）。
+
+**`run` 的接缝**：投递的唯一实现在 runner。`src/schedule-fire.ts` 是唯一桥：runner 启动时 `registerManualScheduleFire(fireNow)`，工具调 `fireManualSchedule({agentId, scheduleId})`。参数带 `agentId` 是因为 id 不含 agent，而同一 feature 下两个 Agent 可以有同号 Task。
