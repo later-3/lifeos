@@ -8,7 +8,7 @@
  * 设计依据：`0003/25-single-shell-design.md` §5（B4 删旧门户登录后页面）、`32-demo1-plan-and-dispatch.md` §7。
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import {
+import { type GuestInvitePublic,
   emailProblem, guestAuth, guestErrorCode, guestErrorText, guestModeNow, isEmail,
   oneTimeCodeProblem, usernameProblem,
   type GuestMe,
@@ -17,7 +17,7 @@ import { AppIcon } from "../design/icons";
 import { Button, Field, Spinner, Tabs, controlClass } from "../design/ui";
 import { useToast } from "../design/toast";
 
-type Phase = "loading" | "invalid" | "form" | "pending" | "disabled" | "entering";
+type Phase = "loading" | "invalid" | "form" | "pending" | "disabled" | "entering" | "join";
 type Tab = "register" | "login";
 
 /** 一屏的居中容器（入口卡）；`max-w-bubble` = min(90%, 56ch)。 */
@@ -49,6 +49,8 @@ export default function GuestPortal({ code, onEntered }: {
   };
 
   const [phase, setPhase] = useState<Phase>("loading");
+  /** 探测结果（0034）：落地页清单与加入判据都读它（rooms/agents/alreadyMember）。 */
+  const [invitePublic, setInvitePublic] = useState<GuestInvitePublic>();
   const [tab, setTab] = useState<Tab>("register");
   const [me, setMe] = useState<GuestMe>();
   const [error, setError] = useState<string>();
@@ -80,7 +82,13 @@ export default function GuestPortal({ code, onEntered }: {
       setMock(guestModeNow() === "mock");
       setMe(profile);
       if (profile.user.status === "pending") { setPhase("pending"); return; }
-      // 已登录（active）→ 入口页的使命结束：切到 App 壳（重载由 notifyEntered 负责）。
+      // 已登录 → 带 cookie 探测（0057）：码里有我没加入的房间 → 先给「加入」确认，不许静默入房（Q2）。
+      try {
+        const probe = await guestAuth.invite(code);
+        if (!alive.current) return;
+        setInvitePublic(probe);
+        if (probe.alreadyMember !== true && (probe.rooms?.length ?? 0) > 0) { setPhase("join"); return; }
+      } catch { /* 探测失败不拦登录态：按原路径进壳（rooms 归档等极端场景，壳内仍有列表） */ }
       setPhase("entering");
       notifyEntered();
     } catch (cause) {
@@ -88,8 +96,9 @@ export default function GuestPortal({ code, onEntered }: {
       setMock(guestModeNow() === "mock");
       if (guestErrorCode(cause) === "user_disabled") { setPhase("disabled"); return; }
       try {
-        await guestAuth.invite(code);
+        const probe = await guestAuth.invite(code);
         if (!alive.current) return;
+        setInvitePublic(probe);
         setPhase("form");
       } catch (inviteCause) {
         if (!alive.current) return;
@@ -134,6 +143,24 @@ export default function GuestPortal({ code, onEntered }: {
     }
   }, [code, email, loginCode, tab, username]);
 
+  /** 已登录补加入（0057 · 0034）：POST /join 后重载身份进壳（与注册/登录同一出口）。 */
+  const join = useCallback(async () => {
+    setError(undefined);
+    setBusy(true);
+    try {
+      await guestAuth.join(code);
+      if (!alive.current) return;
+      setPhase("entering");
+      notifyEntered();
+    } catch (cause) {
+      if (!alive.current) return;
+      if (guestErrorCode(cause) === "user_disabled") { setPhase("disabled"); return; }
+      setError(guestErrorText(cause));
+    } finally {
+      if (alive.current) setBusy(false);
+    }
+  }, [code]);
+
   const logout = useCallback(async () => {
     setBusy(true);
     try {
@@ -174,6 +201,39 @@ export default function GuestPortal({ code, onEntered }: {
     );
   }
 
+  if (phase === "join") {
+    // 已登录但码里还有没加入的房间（0034 · 0057）：列出来让访客确认，**不许静默入房**（Q2）。
+    const rooms = invitePublic?.rooms ?? [];
+    const roomNames = rooms.map((room) => room.title).join("、");
+    const agents = invitePublic?.agents ?? [];
+    return (
+      <Centered>
+        <div data-testid="guest-join" className="flex flex-col gap-2">
+          <h1 className="text-title font-semibold text-ink-900">加入房间</h1>
+          <p className="text-meta text-ink-700" data-testid="guest-join-hint">
+            你已登录为 {me?.user.username ?? "访客"}。这个邀请码还可以加入：{roomNames === "" ? "（房间列表为空）" : roomNames}
+          </p>
+          {agents.length > 0 && (
+            <p className="text-meta text-ink-500">加入后可与这些 Agent 对话：{agents.map((agent) => agent.name).join("、")}</p>
+          )}
+          {error !== undefined && (
+            <div role="alert" data-testid="guest-join-error"
+              className="flex items-start gap-2 rounded-control bg-danger-soft p-2.5 text-meta text-danger ring-1 ring-danger/20">
+              <AppIcon name="alert" size={16} className="mt-0.5 shrink-0" />
+              <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{error}</span>
+            </div>
+          )}
+          <div className="mt-2 flex items-center gap-2">
+            <Button variant="primary" data-testid="guest-join-confirm" onClick={() => { void join(); }} disabled={busy}>
+              {busy ? "正在加入…" : "加入"}
+            </Button>
+            <Button onClick={() => { void logout(); }} disabled={busy}>换个账号</Button>
+          </div>
+        </div>
+      </Centered>
+    );
+  }
+
   if (phase === "pending") {
     return (
       <Centered>
@@ -208,10 +268,36 @@ export default function GuestPortal({ code, onEntered }: {
       <div className="w-full max-w-bubble rounded-panel bg-surface p-5 ring-1 ring-line" style={{ boxShadow: "var(--surface-card)" }}>
         <header className="mb-4">
           <p className="text-micro text-ink-500">Life OS · 访客</p>
-          <h1 className="mt-1 text-title font-semibold text-ink-900">进入对话空间</h1>
-          <p className="mt-1 text-meta text-ink-500">
-            {loginTab ? "用注册时的用户名和邮箱，加上主人给的登录码。" : "第一次来：填用户名和邮箱就能进。"}
-          </p>
+          {(() => {
+            // 0034：落地页按探测清单给三种形态（rooms 优先；旧 roomId/roomTitle 只作兜底一版）。
+            const rooms = invitePublic?.rooms ?? (invitePublic?.roomId !== undefined && invitePublic.roomId !== null
+              ? [{ id: invitePublic.roomId, title: invitePublic.roomTitle ?? "房间" }] : []);
+            const agents = invitePublic?.agents ?? [];
+            const hasRooms = rooms.length > 0;
+            return (
+              <>
+                <h1 className="mt-1 text-title font-semibold text-ink-900" data-testid="guest-landing-title">
+                  {hasRooms ? "加入房间" : "进入对话空间"}
+                </h1>
+                {hasRooms && (
+                  <p className="mt-1 text-meta text-ink-700" data-testid="guest-landing-rooms">
+                    房间：{rooms.map((room) => room.title).join("、")}
+                  </p>
+                )}
+                {agents.length > 0 && (
+                  <p className="mt-1 text-meta text-ink-700" data-testid="guest-landing-agents">
+                    Agent：{agents.map((agent) => agent.name).join("、")}
+                  </p>
+                )}
+                {!hasRooms && agents.length === 0 && (
+                  <p className="mt-1 text-meta text-ink-500">加入后可以在这里与助手的 Agent 对话。</p>
+                )}
+                <p className="mt-1 text-meta text-ink-500">
+                  {loginTab ? "用注册时的用户名和邮箱，加上主人给的登录码。" : hasRooms ? "第一次来：填用户名和邮箱，注册后直接进房。" : "第一次来：填用户名和邮箱就能进。"}
+                </p>
+              </>
+            );
+          })()}
         </header>
 
         <Tabs<Tab> value={tab} options={[{ value: "register", label: "注册" }, { value: "login", label: "登录" }]}

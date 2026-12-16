@@ -208,16 +208,38 @@ export type RoomShare = {
  * 无链接/已撤销/过期/用尽 → `{ share: null }`（0033 语义）；前端据此显示“未开放”，
  * 刷新后的回显也走这条（这就是 GET 存在的理由）。
  */
-export async function fetchRoomShare(roomId: string): Promise<LoadResult<RoomShare | null>> {
+/** 0056 契约条目（0034 照抄 `src/rooms/share.ts` 的 `RoomShareItem`，别猜名）。 */
+export type RoomShareItem = {
+  inviteId: string;
+  code: string;
+  url: string;
+  expiresAt: string;
+  maxUses?: number;
+  uses: number;
+  /** 该邀请码顺带分享的 Agent（房主知道"这条码还能进哪些 Agent"）。 */
+  agents: Array<{ agentId: string; projectId: string }>;
+};
+
+/**
+ * 当前有效链接（0056 起多条）：`GET /api/rooms/:id/share` → `{ items, share }`。
+ * 本函数返回 **items**（可能为空 = 无有效链接）；旧 `{ share }` 兼容层在这里吸收
+ * （老后端没有 items 时用 share 包一层数组），调用方不再见到旧形状。
+ */
+export async function fetchRoomShare(roomId: string): Promise<LoadResult<RoomShareItem[]>> {
   const path = `/api/rooms/${encodeURIComponent(roomId)}/share`;
-  const listed = await fetchJsonWithTimeout<{ share?: RoomShare | null }>(path, ROOMS_LOAD_TIMEOUT_MS, "room-share");
+  const listed = await fetchJsonWithTimeout<{ items?: RoomShareItem[]; share?: RoomShareItem | null }>(
+    path, ROOMS_LOAD_TIMEOUT_MS, "room-share");
   if (!listed.ok) return listed;
-  const share = listed.value.share;
-  if (share === null || share === undefined) return { ok: true, value: null };
-  if (typeof share.code !== "string" || typeof share.url !== "string" || typeof share.expiresAt !== "string") {
-    return { ok: false, failure: { kind: "http", status: 200, label: "room-share", ms: 0, detail: "响应缺少 share 字段" } };
+  const raw = listed.value;
+  const items = Array.isArray(raw.items) ? raw.items
+    : raw.share !== null && raw.share !== undefined ? [raw.share] : [];
+  for (const item of items) {
+    if (typeof item.inviteId !== "string" || typeof item.code !== "string"
+      || typeof item.url !== "string" || typeof item.expiresAt !== "string") {
+      return { ok: false, failure: { kind: "http", status: 200, label: "room-share", ms: 0, detail: "响应缺少 items 字段" } };
+    }
   }
-  return { ok: true, value: { ...share, uses: typeof share.uses === "number" ? share.uses : 0 } };
+  return { ok: true, value: items.map((item) => ({ ...item, uses: typeof item.uses === "number" ? item.uses : 0 })) };
 }
 
 /**
@@ -270,8 +292,11 @@ export async function upsertRoomShare(
  * 撤销（R2·W3 · 0018）：`DELETE /api/rooms/:id/share`，幂等（重复 DELETE 也 ok）。
  * 已入房成员不受影响（0033 P0-2 只拦新注册/凭码登录）。
  */
-export async function deleteRoomShare(roomId: string): Promise<LoadResult<{ ok: true }>> {
-  const path = `/api/rooms/${encodeURIComponent(roomId)}/share`;
+export async function deleteRoomShare(
+  roomId: string, /** 0056：带 inviteId = 只把本房移出该码；不带 = 撤销所有包含本房的码（旧语义）。 */
+  inviteId?: string,
+): Promise<LoadResult<{ ok: true }>> {
+  const path = `/api/rooms/${encodeURIComponent(roomId)}/share${inviteId !== undefined ? `?inviteId=${encodeURIComponent(inviteId)}` : ""}`;
   const started = Date.now();
   const result = await withTimeout(
     (signal) => fetch(path, { method: "DELETE", signal }),
