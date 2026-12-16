@@ -140,3 +140,14 @@
 > → 设置页整页「连不上服务器」。**新增管理接口时，除了实现它，还要检查前端已经在调它**；
 > 反过来，前端调一个不存在的 `/api/*` 表现为"连不上"，不是 404。
 
+## 11 外部接入：`/help` 与访客会话三态（0058 · 2026-12-16）
+
+- **`GET /help`（公开）**：外部用户/Agent 的接入说明。`/help` 不在 `/api/*` 下，不经过 `identityGate`；
+  `text/plain; charset=utf-8`；正文**唯一来源**是 `src/help.md`，运行时把 `{{BASE}}` 换成请求 origin；
+  构建把 `src/help.md` 复制到 `dist/help.md`（bundle 不带非 TS 资源）；缺正文返回 503 `help_unavailable`。
+  外部 Agent 只凭「一个链接 + 邀请码」接入的实测见 architect/0010 `10-外部接入实测.md`。
+- **`GET /api/guest/sessions/:id` 的 `pendingReply`（加法字段）**：`true` = Agent 已回、回复在
+  `guest_replies` 里等主人批准；`activity.state === "running"` = Agent 还在跑；两者皆非 = 已回可读（或还没问过）。
+  判据 `hasPendingReply()`（`guest_replies` 投影的 `pending` 行，复用 `listReplies`）。只加在访客详情，
+  不改共享 `SessionRow`/列表端点；三态用例 `test/guest-pending-reply.test.mjs`。
+- 房间消息 `?since` 与成员名单放行见 `rooms.md` §15。

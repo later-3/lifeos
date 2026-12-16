@@ -52,6 +52,8 @@ export const PRINCIPAL_SCOPED: ReadonlyArray<{ method: string; pattern: RegExp; 
   // 建房 `POST /api/rooms` **不在**这里：能力表 §9.5 建房只 owner，保持默认拒绝。
   { method: "GET", pattern: /^\/api\/rooms$/, why: "列表按 canSeeRoom(room, principal) 过滤（R2-1：成员可见自己加入的房间）" },
   { method: "GET", pattern: /^\/api\/rooms\/[^/]+$/, why: "canSeeRoom(room, principal)；非成员 404" },
+  // 0058 · G1：成员名单对成员放行 —— 处理器内 roomFor → canSeeRoom（唯一判据）；非成员 404。
+  { method: "GET", pattern: /^\/api\/rooms\/[^/]+\/members$/, why: "canSeeRoom(room, principal)；成员可见名单，非成员 404" },
   { method: "POST", pattern: /^\/api\/rooms\/[^/]+\/messages$/, why: "canSeeRoom 收窄；作者署当前 principal（R2-7）" },
   // R3-P2（Task 0050）：建私聊——canSeeRoom（房主或成员）+ 处理器内校验 agent ∈ room_members。
   // 不加这一行就默认 owner-only，房间码访客无法给自己建私聊（V15 / §12.8 的登记要求）。

@@ -111,3 +111,16 @@
 - 依据：Task 0035。机器检查：`test/guest-bearer.test.mjs`（等价/负例/真实链路 10 条）；
   `grep -rn authorization src/ --include=*.ts -i` 的凭据读取只在 `src/guest/auth.ts`。
 - 边界：WebSocket upgrade 只认 cookie（`identity.principalFromCookieHeader`），无头场景用 REST。
+
+### 2.13 增量游标（`since`）必须返回游标之后的**最早**一页，并按消费方向升序（必须）
+
+- 场景：列表接口提供增量读（`?since=<seq>`），与"往前翻"（`?before=<seq>`）并存。
+- 规则：`since` 只返回 `seq > since` 的**最早** `limit` 条，按 `seq` **升序**；**不得**实现成
+  "取最新一页再反序"——剩余条数大于 `limit` 时它会跳过中间项，客户端从返回的末条继续就**漏读**。
+- 规则：`since` 与 `before` 语义相反，同时给必须 400（错误码与单个参数非法时一致），不得静默选一个。
+- 规则：`since` 的边界值要写清（本项目 `0` 合法 = 从头；负数/小数/空串 400），非法入参不留"静默当 0"的坑。
+- 为什么：翻页与增量是两种**方向**。方向写反时，整页数据看起来仍然"升序、有结果"，只有
+  "剩余条数 > limit" 的用例才抓得住——单测必须专门构造这个形态（`limit=2&since=2 → 3,4`）。
+- 依据：0058 · `GET /api/rooms/:id/messages`（`src/rooms/store.ts listRoomMessages`）；
+  机器检查 `test/rooms-since-members.test.mjs`——把 since 分支改成 `DESC+LIMIT` 反序，该用例必红（已实测）。
+- 边界：本条适用于单调序号游标；若改用时间戳游标，需先定义同刻多条时的稳定次序（另议）。
