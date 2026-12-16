@@ -1,85 +1,88 @@
-// 房间分享链接（R2-2 · 0033）：复用/轮换/撤销/读取的业务动作在这一个文件，
-// rooms/routes.ts 只做入参校验与状态码（backend 2.6：业务在共享模块，HTTP 是外壳）。
+// 房间分享链接（R3 · Task 0056）：房间分享从"为一间房造一条专用房码"改成
+// 「**把房间放进某个邀请码**」——一个邀请码可同时携带 Agent 与房间（0055 的容器模型，Q1）。
 //
-// 语义（02-design §接口 + architect 2026-12-14 两轮拍板）：
-// - 「当前有效链接」**没有指针列**：曾设计 rooms 表指针，但它是第二份状态——
-//   与 `guest_invites.room_id + revoked_at` 描述同一件事，unrevoke 这类旁路会漏同步（双事实源缺陷）。
-//   现在唯一事实源是 `latestRoomInvite()`（guest_invites 的 room_id + revoked_at 派生查询），
-//   有效期/名额判定走 inviteProblem；
-// - 一房同时只有一条**未撤销**房码（不变量）：POST 轮换时 revokeAllRoomInvites 全撤再建新——
-//   即使 unrevoke 复活过旧码也不并存；
-// - POST：当前有效链接**有效**且**显式给出的设置相同**（expiresAt/maxUses）→ 复用同一条；
-//   给了字段且与现链接不同 → **轮换**（全撤 + 建新）。没给的字段不参与比较：
-//   房主重复点"生成链接"（缺省参数）恒复用，不会因缺省值滚动而误轮换；
-// - 轮换 = 撤销旧的 + 建新的（知识卡口径，不是改旧码的 code——旧 code 必须立刻失效）；
-// - GET：有效链接摘要；无链接 / 撤销 / 过期 / 用尽 → null（前端据此显示"未开放"）；
-// - DELETE：撤销全部未撤销房码；重复 DELETE 幂等。
-// - 撤销只停"新注册/凭码登录"；已入房成员的登录放行见 guest/users.ts `findRoomMemberForRelogin`（P0-2）。
-import { createInvite, inviteProblem, latestRoomInvite, revokeAllRoomInvites, type Invite } from "../guest/invites.ts";
+// 语义（用户 2026-12-16 拍板）：
+// - **GET**：列出包含本房、未撤销、仍有效的邀请码（可多条）；每条带 inviteId + 它顺带分享的 Agent；
+//   旧前端读 `{share:{...}}` → 路由层保留 `share` 兼容层（= items[0]），一个版本。
+// - **POST 带 inviteId**：把本房加入该码（`addRoomToInvite`，幂等）；码必须存在（路由 404）。
+// - **POST 不带**：在「**只含本房**」的码里找（allowed 空 且 rooms 只含本房）：
+//   有效且参数相同 → 复用最新那条；否则**新建一条**，`rooms=[本房], allowed=[]`。
+//   **绝不撤销任何码** —— 一个房可以同时挂在多个邀请码里（Q1），撤掉会误伤还分享着 Agent 的码。
+// - **DELETE 带 inviteId**：把本房从该码移出；移出后 allowed 与 rooms 都空 → 整条撤销
+//   （该码本来就只为这间房）；否则只移出，码与其 Agent 分享不受影响（`removeRoomFromInvite`）。
+// - **DELETE 不带**：撤销**所有**包含本房的码（旧语义）；已入房成员不受影响（撤销只停新注册，
+//   见 guest/users.ts `findMemberForRelogin`）。
+import {
+  createInvite, inviteProblem, invitesOfRoom, revokeAllRoomInvites, type Invite,
+} from "../guest/invites.ts";
 import { isGuestError } from "../guest/errors.ts";
 
-/** 房主视角的链接摘要。`code` 是口令本体，只对 owner 下发；`url` 是落地页路径（前端拼 origin）。 */
-export type RoomShare = {
+/** 房主视角的一条链接（契约形状，前端 0034 照此消费）。`code` 只对 owner 下发。 */
+export type RoomShareItem = {
+  inviteId: string;
   code: string;
   url: string;
   expiresAt: string;
   maxUses?: number;
   uses: number;
+  /** 该邀请码顺带分享的 Agent（让房主知道"这条码还能进哪些 Agent"）。 */
+  agents: Array<{ agentId: string; projectId: string }>;
 };
 
-/** Invite → 摘要（唯一映射，复用/新建/GET 三处共用，不另写第二份）。 */
-export function shareOf(invite: Invite): RoomShare {
+/** Invite → 契约条目（唯一映射；GET / POST / DELETE 三处共用）。 */
+export function shareItemOf(invite: Invite): RoomShareItem {
   return {
+    inviteId: invite.id,
     code: invite.code,
     url: `/g/${invite.code}`,
     expiresAt: invite.expiresAt,
     ...(invite.maxUses !== undefined ? { maxUses: invite.maxUses } : {}),
     uses: invite.uses,
+    agents: invite.allowed.map((scope) => ({ agentId: scope.agentId, projectId: scope.projectId })),
   };
 }
 
 /**
- * 房间当前**有效**链接；无链接 / 撤销 / 过期 / 用尽 → undefined。
- * GET share 与 POST 的复用判定都走它：判定只留一处（backend 2.7）。
+ * 包含本房、且**仍有效**的邀请码（未撤销 + 未过期 + 未用尽），按 created_at 倒序
+ * （`invitesOfRoom` 已按倒序返回，这里只过滤有效性）。
  */
-export function readActiveRoomShare(roomId: string): RoomShare | undefined {
-  const invite = latestRoomInvite(roomId);
-  if (invite === undefined) return undefined;
-  if (inviteProblem(invite) !== undefined) return undefined;
-  return shareOf(invite);
+export function activeSharesOfRoom(roomId: string): RoomShareItem[] {
+  return invitesOfRoom(roomId)
+    .filter((invite) => inviteProblem(invite) === undefined)
+    .map(shareItemOf);
 }
 
 export type UpsertShareInput = { expiresAt?: string; maxUses?: number };
 
 /**
- * 生成或轮换房间链接（POST share 的业务动作）。
- * 复用判据见文件头；房间存在性由路由先拦（readRoom 404）。
- * createInvite 在本路径不可能返回 GuestError（allowed=[] + 参数已由路由预校验），
- * 真出现说明不变量被破坏 —— 抛出让 500 可见，不静默（backend 2.9）。
+ * POST **不带 inviteId**：只含本房的码复用/新建（Q4「一键生成链接」保留）。
+ *
+ * 只接受「allowed 空 且 rooms 恰好只有本房」的码参与复用：含 Agent 的码不属于"一键生成"语义，
+ * 也**绝不撤销**任何码（Q1：一房可被多码包含，撤掉会误伤别的邀请）。
  */
-export function upsertRoomShare(roomId: string, input: UpsertShareInput): RoomShare {
-  const current = latestRoomInvite(roomId);
-  if (current !== undefined && inviteProblem(current) === undefined) {
+export function upsertRoomShare(roomId: string, input: UpsertShareInput): RoomShareItem {
+  const roomOnly = invitesOfRoom(roomId).filter((invite) =>
+    inviteProblem(invite) === undefined
+    && invite.allowed.length === 0
+    && invite.rooms.length === 1
+    && invite.rooms[0]?.roomId === roomId);
+  const current = roomOnly[0];
+  if (current !== undefined) {
     const sameExpires = input.expiresAt === undefined || input.expiresAt === current.expiresAt;
     const sameMaxUses = input.maxUses === undefined || input.maxUses === current.maxUses;
-    if (sameExpires && sameMaxUses) return shareOf(current);
+    if (sameExpires && sameMaxUses) return shareItemOf(current);
   }
-  // 轮换（或当前链接已失效/不存在）：撤销**全部**未撤销房码再建新 —— 保持"一房一条未撤销房码"，
-  // unrevoke 复活的旧码也不会与新码并存。已失效的旧码顺手落 revoked_at（事实一致，无行为差异）。
-  revokeAllRoomInvites(roomId);
   const created = createInvite({
-    roomId,
     allowed: [],
+    rooms: [{ roomId }],
     ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
     ...(input.maxUses !== undefined ? { maxUses: input.maxUses } : {}),
   });
-  if (isGuestError(created)) {
-    throw new Error(`房间链接创建被拒（不应发生，互斥已在调用链保证）：${JSON.stringify(created)}`);
-  }
-  return shareOf(created);
+  if (isGuestError(created)) throw new Error(`房间链接创建被拒（不应发生，路由已校验参数）：${JSON.stringify(created)}`);
+  return shareItemOf(created);
 }
 
-/** 撤销房间链接（DELETE share 的业务动作）：撤全部未撤销房码；无未撤销码时幂等 no-op。 */
-export function revokeRoomShare(roomId: string): void {
-  revokeAllRoomInvites(roomId);
+/** DELETE **不带 inviteId**：撤销**所有**包含本房的码（旧语义）；返回撤销条数。 */
+export function revokeRoomShares(roomId: string): number {
+  return revokeAllRoomInvites(roomId);
 }

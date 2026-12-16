@@ -26,7 +26,9 @@ import {
   type RoomMessageVia,
   type RoomRecord,
 } from "./store.ts";
-import { readActiveRoomShare, revokeRoomShare, upsertRoomShare } from "./share.ts";
+import { activeSharesOfRoom, revokeRoomShares, shareItemOf, upsertRoomShare } from "./share.ts";
+import { addRoomToInvite, removeRoomFromInvite, readInvite } from "../guest/invites.ts";
+import { isGuestError } from "../guest/errors.ts";
 import { publish } from "../events.ts";
 
 /**
@@ -40,6 +42,19 @@ function viewerOf(c: Context): { userId: string; principal: Principal } | undefi
   if (key !== undefined) return { userId: key.principalId, principal };
   if (isOwnerPrincipal(principal)) return { userId: ensureOwnerUser().id, principal };
   return undefined;
+}
+
+/**
+ * GuestStatus → problem() 能接受的 ProblemStatus（Task 0056）：guest 域有 401/429/503 等，
+ * problem() 的联合类型较窄；这里做**显式**映射（不认识的原样保留会编译不过，不会被静默吞）。
+ */
+function guestStatusOf(status: number): 400 | 401 | 403 | 404 | 409 | 413 | 422 | 503 {
+  switch (status) {
+    case 400: case 401: case 403: case 404: case 409: case 413: case 422: case 503:
+      return status;
+    default:
+      return 400;
+  }
 }
 
 /** owner-only 端点（建房）的房主身份：非 owner → undefined（回 403）。 */
@@ -295,7 +310,16 @@ export function registerRoomRoutes(app: Hono): void {
     if (room.ownerUserId !== owner.userId) {
       return c.json(problem("forbidden", "只有房主能管理这个房间的链接", 403).body, 403);
     }
-    const body = (await c.req.json().catch(() => undefined)) as { expiresAt?: unknown; maxUses?: unknown } | undefined;
+    const body = (await c.req.json().catch(() => undefined)) as { inviteId?: unknown; expiresAt?: unknown; maxUses?: unknown } | undefined;
+    /*
+     * POST 带 inviteId（Task 0056）：把本房**加入**该邀请码（幂等）；不带 = 一键生成只含本房的码。
+     * 归属口径：本端点 owner-only + 码存在（`guest_invites` 没有 owner 列，单 owner 实例下等价）。
+     */
+    let inviteId: string | undefined;
+    if (body?.inviteId !== undefined && body.inviteId !== null) {
+      if (typeof body.inviteId !== "string" || body.inviteId.trim() === "") return invalid(c, "inviteId 需要非空字符串");
+      inviteId = body.inviteId.trim();
+    }
     let expiresAt: string | undefined;
     if (body?.expiresAt !== undefined && body.expiresAt !== null) {
       if (typeof body.expiresAt !== "string" || Number.isNaN(Date.parse(body.expiresAt))) {
@@ -310,6 +334,12 @@ export function registerRoomRoutes(app: Hono): void {
       }
       maxUses = body.maxUses;
     }
+    if (inviteId !== undefined) {
+      if (readInvite(inviteId) === undefined) return c.json(problem("invite_not_found", "找不到这个邀请码", 404).body, 404);
+      const updated = addRoomToInvite(inviteId, room.id);
+      if (isGuestError(updated)) return c.json(problem(updated.code, updated.message, guestStatusOf(updated.status)).body, guestStatusOf(updated.status));
+      return c.json({ share: shareItemOf(updated) });
+    }
     return c.json({ share: upsertRoomShare(room.id, { ...(expiresAt !== undefined ? { expiresAt } : {}), ...(maxUses !== undefined ? { maxUses } : {}) }) });
   });
 
@@ -322,7 +352,9 @@ export function registerRoomRoutes(app: Hono): void {
     if (room.ownerUserId !== owner.userId) {
       return c.json(problem("forbidden", "只有房主能管理这个房间的链接", 403).body, 403);
     }
-    return c.json({ share: readActiveRoomShare(room.id) ?? null });
+    // 契约（前端 0034）：items = 包含本房的有效邀请码（可多条）；share = items[0]，旧前端兼容一个版本。
+    const items = activeSharesOfRoom(room.id);
+    return c.json({ items, share: items[0] ?? null });
   });
 
   // 撤销：撤码 + 清指针；幂等（重复 DELETE 也 ok）。已入房成员不受影响（P0-2 只放登录，不延长码）。
@@ -334,7 +366,21 @@ export function registerRoomRoutes(app: Hono): void {
     if (room.ownerUserId !== owner.userId) {
       return c.json(problem("forbidden", "只有房主能管理这个房间的链接", 403).body, 403);
     }
-    revokeRoomShare(room.id);
-    return c.json({ ok: true });
+    /*
+     * DELETE（Task 0056，用户拍板）：
+     * - 带 inviteId = 把本房从该码**移出**；移出后 allowed 与 rooms 都空 → 整条撤销，
+     *   否则只移出（码还分享着 Agent 时**不能**整条撤——那会连带停掉 Agent 邀请）；
+     * - 不带 = 撤销**所有**包含本房的码（旧语义）。
+     */
+    const inviteIdRaw = c.req.query("inviteId");
+    if (inviteIdRaw !== undefined && inviteIdRaw.trim() !== "") {
+      const inviteId = inviteIdRaw.trim();
+      if (readInvite(inviteId) === undefined) return c.json(problem("invite_not_found", "找不到这个邀请码", 404).body, 404);
+      const removed = removeRoomFromInvite(inviteId, room.id);
+      if (isGuestError(removed)) return c.json(problem(removed.code, removed.message, guestStatusOf(removed.status)).body, guestStatusOf(removed.status));
+      return c.json({ ok: true, revokedInvite: removed.revoked });
+    }
+    revokeRoomShares(room.id);
+    return c.json({ ok: true, revokedInvite: false });
   });
 }

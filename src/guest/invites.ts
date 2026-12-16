@@ -6,7 +6,7 @@
 // - `rotate` = 换 code（旧 code 立刻查不到）；`revoke` = 写 `revokedAt`（旧 token 保留，契约 §1）；
 // - `uses` 只在注册成功时 +1，且与建用户同一个事务（见 `users.ts` 的 `registerGuestUser`）。
 import { randomInt, randomUUID } from "node:crypto";
-import { guestError, type GuestError } from "./errors.ts";
+import { guestError, isGuestError, type GuestError } from "./errors.ts";
 import { nowIso, num, openGuestDb, text } from "./db.ts";
 import type { Role } from "../grants.ts";
 import { parseScopes, type InviteScope } from "./scope.ts";
@@ -401,6 +401,45 @@ export function countUsersOfInvite(inviteId: string): number {
  * unrevoke 这类旁路会漏同步）。
  * 有效期/名额判定不在本函数（调用方走 inviteProblem）。
  */
+/**
+ * 把某个房间**加入**邀请码（Task 0056，唯一实现；routes 只调用它）。
+ * 幂等：已经在 rooms 里就原样返回，不重复写、不改动其他房间/ allowed。
+ */
+export function addRoomToInvite(inviteId: string, roomId: string): Invite | GuestError {
+  const current = readInvite(inviteId);
+  if (current === undefined) return guestError("invite_not_found", "找不到这个邀请码", 404);
+  const room = roomId.trim();
+  if (room === "") return guestError("invalid_request", "roomId 不能为空", 400);
+  if (current.rooms.some((item) => item.roomId === room)) return current;
+  return updateInvite(inviteId, { rooms: [...current.rooms, { roomId: room }] });
+}
+
+/**
+ * 把某个房间**从邀请码移出**（Task 0056，唯一实现）。
+ *
+ * 语义（用户 2026-12-16 拍板）：移出后若 `allowed` 也为空、且 rooms 也空 → **整条撤销**
+ * （这条码本来就只为这间房存在）；否则**只移出**——码继续有效，它分享的 Agent 不受影响。
+ * 不含本房 → 幂等 no-op（返回 revoked:false）。
+ */
+export function removeRoomFromInvite(
+  inviteId: string,
+  roomId: string,
+): { invite: Invite; revoked: boolean } | GuestError {
+  const current = readInvite(inviteId);
+  if (current === undefined) return guestError("invite_not_found", "找不到这个邀请码", 404);
+  const room = roomId.trim();
+  const remaining = current.rooms.filter((item) => item.roomId !== room);
+  if (remaining.length === current.rooms.length) return { invite: current, revoked: false };
+  if (remaining.length === 0 && current.allowed.length === 0) {
+    const revoked = revokeInvite(inviteId);
+    if (isGuestError(revoked)) return revoked;
+    return { invite: revoked, revoked: true };
+  }
+  const updated = updateInvite(inviteId, { rooms: remaining });
+  if (isGuestError(updated)) return updated;
+  return { invite: updated, revoked: false };
+}
+
 /**
  * 包含这个房间的**全部**邀请码（未撤销；Task 0055，Q1：一房可被多个码包含）。
  *
