@@ -306,3 +306,15 @@
   ② 保留落盘副本，加一条 `update{refreshTitle:true}` 或让 `list` 旁注文档标题与定义标题不一致（`⚠`）。
   **判据**：改文档标题 → 下一次 `list`（或唤醒文案）能看到新标题，或明确标出不一致。
   **状态**：已登记；等 architect 选口径（①/② 都改不动数据形状，① 更简单）。
+
+- [ ] #157（2026-12-16 · 用户：「先登记吧，这里有点混乱了，后面我们再来优化」）**邀请码与用户权限模型：权限从「码」搬到「人」**
+  讨论稿：`agents/architect/.../tasks/0010-.../08-邀请码与用户权限模型.md`（含现状坐标、目标模型、影响面、Q1–Q5）。
+  **现状（代码事实）是混合口径**：
+  - **跟人（快照）**：`grants`（注册时从 `invite.allowed` 复制）、`room_members`、会话 `owner_principal`、`guest_users.status`；
+  - **跟码（实时）**：建/读会话的 scope 判据 `isScopeAllowed(invite.allowed)`（`guest/sessions.ts:104-133`）、
+    工具角色 `inviteRoleOf(inviteId)`、`/api/guest/scopes` 列表（`guest/routes.ts:354-358`）。
+  ⇒ 后果：**同一个码下的用户无法单独配权限**；改码时"列表/会话变了，但 agentPolicy 没变"（或反之）；角色只能整码改。
+  **目标**：邀请码 = 入场券 + 注册默认值；用户 = 权限真身（grants + room_members + 角色）；**改码不回溯已注册**。
+  **要改**：① `/api/guest/scopes` 改读 grants，并加「scopes == grants」断言；② 角色下沉到用户（tool 守卫改用 userRoleOf）；
+  ③ 新增 owner-only 用户管理端点（scopes / rooms / role）；④ 前端"用户行展开配置"；⑤ 房间分享双语义（默认房 / 给某人开房）。
+  **待拍板**：Q1 默认值还是手工；Q2 是否回溯（建议不回溯）；Q3 房间双语义；Q4 角色粒度（建议每用户一个）；Q5 邀请码可编辑（只改默认值）。
