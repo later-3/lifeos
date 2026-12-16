@@ -420,6 +420,32 @@ test("S-20 会话被钉到别的 project（pinned / new.projectId 给错）→ �
   }
 });
 
+// ── 先校验、后提交（P1-1）────────────────────────────────────────────────
+
+test("S-21 update 校验失败（everyMs=0）→ 报错，且内存/盘上 Schedule 一字未变、在途项还在（P1-1）", async () => {
+  const created = await runTool("lifeos_schedule_create", { itemId: "S27", trigger: everyTrigger() });
+  const id = created.details.id;
+  const beforeMemory = await readSchedule("lifeosagent", id);
+  const beforeSnapshot = JSON.parse(JSON.stringify(beforeMemory));
+  const beforeFile = await readFile(scheduleFileOf("lifeosagent", id), "utf8");
+  const origin = { kind: "schedule", agentId: "lifeosagent", scheduleId: id, itemId: "S27", task: DEFAULT_TASK, seq: 1 };
+  await enqueue("lifeosagent", "sess-test", { text: "wake", from: origin });
+  try {
+    // everyMs=0 能过 schema（Integer），由数据层的 coerceSchedule 拒（trigger 形状不合法）
+    await assert.rejects(
+      runTool("lifeos_schedule_update", { id, trigger: { kind: "every", everyMs: 0, anchorAt: new Date().toISOString() } }),
+      /invalid_request: trigger 形状不合法/,
+    );
+
+    const afterMemory = await readSchedule("lifeosagent", id);
+    assert.deepEqual(afterMemory, beforeSnapshot, "内存对象一字未变（校验失败的 update 不留任何副作用）");
+    assert.equal(await readFile(scheduleFileOf("lifeosagent", id), "utf8"), beforeFile, "盘上文件一字未变");
+    assert.equal((await readQueue("lifeosagent", "sess-test")).items.length, 1, "在途项没被提前撤掉（校验成功后才撤）");
+  } finally {
+    await runTool("lifeos_schedule_delete", { id });
+  }
+});
+
 // ── other（跨 Agent）──────────────────────────────────────────────────────────
 
 test("S-17 schedule_other：不能指向自己；未知 Agent 拒绝；能给目标建/查/删；create 必须带 task", async () => {
