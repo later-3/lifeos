@@ -36,8 +36,8 @@ import { resolvePrincipal, type Principal } from "../identity.ts";
 import { canSee, isOwnerPrincipal } from "../authorize/index.ts";
 import { grantsOf } from "../grants.ts";
 import {
-  approveUser, findRoomMemberForRelogin, findUserByLogin, listGuestUsers, listUsersOfInvite, readUser, registerGuestUser,
-  setUserStatus, updateUserEmail, type GuestUser,
+  approveUser, findRoomMemberForRelogin, findUserByLogin, joinByCode, listGuestUsers, listUsersOfInvite, readUser,
+  registerGuestUser, setUserStatus, updateUserEmail, type GuestUser,
 } from "./users.ts";
 import { isMember, readRoom, roomRegisteredSessionIds } from "../rooms/store.ts";
 
@@ -326,6 +326,29 @@ export function registerGuestRoutes(app: Hono): void {
     if (isGuestError(updated)) { const error = json(updated); return c.json(error.body, error.status); }
     recordAudit({ action: "email_updated", userId: updated.id, inviteId: updated.inviteId });
     return c.json({ user: publicUser(updated) });
+  });
+
+  /*
+   * 已登录访客凭码**补加入**（R3 · Task 0057，设计 0010/07 Q2）：显式动作，不静默扩权。
+   *
+   * 鉴权口径：本路径由 `/api/guest/` 前缀规则判定为 `guest-scoped`（`authorize/routes.ts:73`），
+   * **不进** `PRINCIPAL_SCOPED`（那条判断在其后，加了是永不命中的死条目——死条目会骗后来的人）。
+   *
+   * 语义：不 INSERT 用户、不改写 `invite_id`、不消耗名额；rooms 逐个入房（同名闸全过才写），
+   * `allowed` 里我还没有的授权补上；失败即一行未写。
+   */
+  app.post("/api/guest/join", async (c) => {
+    const session = authenticate(c);
+    if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
+    const body = await readJsonBody(c);
+    const code = typeof body?.code === "string" ? body.code.trim() : "";
+    if (code === "") {
+      const error = json(guestError("invalid_request", "需要 code 字段（邀请码）", 400));
+      return c.json(error.body, error.status);
+    }
+    const joined = await joinByCode(session.user, code);
+    if (isGuestError(joined)) { const error = json(joined); return c.json(error.body, error.status); }
+    return c.json({ joined: { rooms: joined.rooms, agents: joined.agents }, alreadyMember: joined.alreadyMember });
   });
 
   app.get("/api/guest/scopes", async (c) => {
