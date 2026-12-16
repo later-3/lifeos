@@ -232,6 +232,24 @@ export function applyColumnMigrations(db: DatabaseSync): void {
   // 消息来源标签（0039）：{kind:"api",client?} 或 NULL（界面通道）。铁律：纯标签，永不参与授权 ——
   // 这里只加列，不含任何判定；写入口唯一在 rooms/store.ts 的 appendRoomMessage。
   ensureColumn(db, "room_messages", "via_json", "TEXT");
+  /*
+   * 邀请码容器（R3 · Task 0055，设计 0010/07 §3 方案 A）：`rooms_json` 与 `allowed_json` 同形，
+   * 一个邀请码可同时携带 Agent 与房间（**不再互斥**）。
+   * - 新写只写 `rooms_json`；`room_id` 列保留**只读**（老行兼容 + 回滚用）；
+   * - 回填：`room_id` 非空的存量行 → `rooms_json = [{"roomId": room_id}]`；
+   * - 幂等：只处理 `rooms_json IS NULL` 的行，第二次跑 0 行（不重复、不报错）。
+   */
+  ensureColumn(db, "guest_invites", "rooms_json", "TEXT");
+  const legacyRooms = db
+    .prepare("SELECT id, room_id FROM guest_invites WHERE rooms_json IS NULL AND room_id IS NOT NULL AND room_id <> ''")
+    .all() as Array<Record<string, unknown>>;
+  const writeRooms = db.prepare("UPDATE guest_invites SET rooms_json = ? WHERE id = ?");
+  for (const row of legacyRooms) {
+    const inviteId = String(row.id);
+    const roomId = String(row.room_id);
+    // JS 侧拼 JSON（不依赖 SQLite JSON1）；roomId 是我们自己的 `room-<uuid>` 形状。
+    writeRooms.run(JSON.stringify([{ roomId }]), inviteId);
+  }
   // 索引在 ensureColumn **之后**建：SCHEMA 的 CREATE INDEX IF NOT EXISTS 对存量库会因列缺失而失败
   // （CREATE TABLE IF NOT EXISTS 对已存在的表什么都不做，列只能靠上面的 ALTER 补）。
   db.exec("CREATE INDEX IF NOT EXISTS idx_guest_invites_room ON guest_invites(room_id)");

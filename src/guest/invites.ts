@@ -39,8 +39,15 @@ export type Invite = {
    */
   role: Role;
   /**
-   * 房间邀请（R2-2 · 0033）：非空 = 房间码，此时 `allowed` 恒为 `[]`（互斥，创建时校验）——
-   * 访客入房资格由 `room_members` 决定（注册即入房），不走 grants。普通码此字段不存在。
+   * 邀请码携带的**房间**（R3 · Task 0055，设计 0010/07 §3）：与 `allowed` **不再互斥**，
+   * 一个邀请码可同时携带 Agent 与房间（0..N）。注册时逐个入房（`room_members`，不走 grants）。
+   * 读侧：`rooms_json` 优先，缺失时回落老的 `room_id` 列（只读兼容）。
+   */
+  rooms: Array<{ roomId: string }>;
+  /**
+   * **派生字段**（兼容旧代码）：`rooms[0]?.roomId`。新写不产生 `room_id` 列；
+   * 只在读侧把老行折叠成这个形状（publicInvite 旧字段、rotate 的房间码拦截、既有测试用它）。
+   * 0056 重写分享入口后，调用方应改用 `rooms` / `invitesOfRoom()`。
    */
   roomId?: string;
   autoReply: boolean;
@@ -56,6 +63,40 @@ export type Invite = {
 export type InviteProblem = "revoked" | "expired" | "exhausted";
 
 const boolOf = (value: number | undefined): boolean => value === 1;
+
+/** `rooms_json` → `[{roomId}]`；形状不合法 → `undefined`（调用方回落老列，不猜）。 */
+export function parseRooms(raw: string | undefined): Array<{ roomId: string }> | undefined {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return undefined;
+    const rooms: Array<{ roomId: string }> = [];
+    for (const item of parsed) {
+      const roomId = typeof item === "object" && item !== null ? (item as { roomId?: unknown }).roomId : undefined;
+      if (typeof roomId !== "string" || roomId.trim() === "") return undefined;
+      if (!rooms.some((room) => room.roomId === roomId.trim())) rooms.push({ roomId: roomId.trim() });
+    }
+    return rooms;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 合并两路房间输入（`rooms` 与兼容的 `roomId`），按 roomId 去重保序。 */
+function mergeRooms(rooms: Array<{ roomId: string }> | undefined, legacyRoomId: string | undefined): Array<{ roomId: string }> {
+  const out: Array<{ roomId: string }> = [];
+  for (const room of [...(rooms ?? []), ...(legacyRoomId !== undefined ? [{ roomId: legacyRoomId }] : [])]) {
+    const roomId = typeof room?.roomId === "string" ? room.roomId.trim() : "";
+    if (roomId === "" || out.some((item) => item.roomId === roomId)) continue;
+    out.push({ roomId });
+  }
+  return out;
+}
+
+/** 老 `room_id` 列 → `[{roomId}]`（只读兼容；新写不再产生这一列）。 */
+function roomsFromLegacy(roomId: string | undefined): Array<{ roomId: string }> {
+  return roomId !== undefined && roomId.trim() !== "" ? [{ roomId: roomId.trim() }] : [];
+}
 
 /** 存量行没有 `role`（迁移前建的码）→ 按 `viewer` 对待（默认只读，最保守）。 */
 const roleOf = (value: string | undefined): Role =>
@@ -79,7 +120,11 @@ export function inviteFromRow(row: Record<string, unknown>): Invite | undefined 
   }
   const note = text(row, "note");
   const maxUses = num(row, "max_uses");
-  const roomId = text(row, "room_id");
+  /*
+   * 房间容器（Task 0055）：`rooms_json` 优先；老行没有它 → 回落 `room_id`。
+   * 解析失败/形状不对 → 回落到 room_id（不猜、不编，与 parseScopes 同口径）。
+   */
+  const rooms = parseRooms(text(row, "rooms_json")) ?? roomsFromLegacy(text(row, "room_id"));
   const rotatedAt = text(row, "rotated_at");
   const revokedAt = text(row, "revoked_at");
   return {
@@ -89,7 +134,8 @@ export function inviteFromRow(row: Record<string, unknown>): Invite | undefined 
     allowed,
     readOnly: true,
     role: roleOf(text(row, "role")),
-    ...(roomId !== undefined ? { roomId } : {}),
+    rooms,
+    ...(rooms.length > 0 ? { roomId: rooms[0]!.roomId } : {}),
     autoReply: boolOf(num(row, "auto_reply")),
     requireApproval: boolOf(num(row, "require_approval")),
     expiresAt,
@@ -115,8 +161,13 @@ export type CreateInviteInput = {
   maxUses?: number;
   allowed: InviteScope[];
   /**
-   * 房间邀请（0033）：给了就要求 `allowed` 为空（互斥）。房间存在性由调用方负责
+   * 邀请码携带的房间（Task 0055）：可 0..N，与 `allowed` 并存。房间存在性由调用方负责
    * （share 接口先 readRoom；本模块不反向依赖 rooms/store，避免依赖环）。
+   */
+  rooms?: Array<{ roomId: string }>;
+  /**
+   * **兼容输入**（老 share 入口用它）：等价于 `rooms: [{ roomId }]`；与 `rooms` 同给时合并去重。
+   * 0056 重写分享入口后会删掉这个输入。
    */
   roomId?: string;
   autoReply?: boolean;
@@ -136,12 +187,13 @@ export function createInvite(input: CreateInviteInput): Invite | GuestError {
   if (input.maxUses !== undefined && (!Number.isInteger(input.maxUses) || input.maxUses < 1)) {
     return guestError("invalid_request", "maxUses 需为 >=1 的整数（不给 = 不限）", 400);
   }
-  // 房间码与普通码互斥（0033）：room_id 非空 ⇒ allowed 必须为空（入房资格走 room_members，不走 grants）；
-  // 普通码仍要求 allowed 至少一条。两个分支分开报错，信息可行动。
-  if (input.roomId !== undefined) {
-    if (input.allowed.length > 0) return guestError("invalid_request", "房间邀请码不允许带 allowed（两者互斥）", 400);
-  } else if (input.allowed.length === 0) {
-    return guestError("invalid_request", "allowed 至少要有一条", 400);
+  /*
+   * 容器校验（Task 0055，设计 0010/07 §3）：`allowed` 与 `rooms` **不再互斥**，可同时非空；
+   * 但一个邀请码至少要携带一样东西（Agent 或房间）——否则它只是"空券"，注册/登录都无处可去。
+   */
+  const rooms = mergeRooms(input.rooms, input.roomId);
+  if (input.allowed.length === 0 && rooms.length === 0) {
+    return guestError("invalid_request", "邀请码至少要包含一个 Agent（allowed）或一个房间（rooms）", 400);
   }
 
   const db = openGuestDb();
@@ -154,7 +206,8 @@ export function createInvite(input: CreateInviteInput): Invite | GuestError {
       allowed: input.allowed,
       readOnly: true,
       role: input.role ?? "viewer",
-      ...(input.roomId !== undefined ? { roomId: input.roomId } : {}),
+      rooms,
+      ...(rooms.length > 0 ? { roomId: rooms[0]!.roomId } : {}),
       autoReply: input.autoReply === true,
       requireApproval: input.requireApproval === true,
       expiresAt,
@@ -165,12 +218,12 @@ export function createInvite(input: CreateInviteInput): Invite | GuestError {
     try {
       db.prepare(
         `INSERT INTO guest_invites(id, code, note, allowed_json, read_only, auto_reply, require_approval,
-           expires_at, max_uses, uses, rotated_at, revoked_at, created_at, role, room_id)
+           expires_at, max_uses, uses, rotated_at, revoked_at, created_at, role, rooms_json)
          VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)`,
       ).run(
         invite.id, invite.code, invite.note ?? null, JSON.stringify(invite.allowed), 1,
         invite.autoReply ? 1 : 0, invite.requireApproval ? 1 : 0, invite.expiresAt,
-        invite.maxUses ?? null, invite.uses, invite.createdAt, invite.role, invite.roomId ?? null,
+        invite.maxUses ?? null, invite.uses, invite.createdAt, invite.role, JSON.stringify(invite.rooms),
       );
       return invite;
     } catch (error) {
@@ -205,6 +258,11 @@ export type UpdateInviteInput = {
   expiresAt?: string;
   maxUses?: number | null;
   allowed?: InviteScope[];
+  /**
+   * 房间容器（Task 0055，Q5）：**整体替换**（可增可减）。减房间 = 停新注册，
+   * 既有成员保留（不踢人；成员关系在 `room_members`，与本表无关）。
+   */
+  rooms?: Array<{ roomId: string }>;
   autoReply?: boolean;
   requireApproval?: boolean;
   role?: Role;
@@ -229,21 +287,33 @@ export function updateInvite(id: string, patch: UpdateInviteInput): Invite | Gue
     else if (!Number.isInteger(patch.maxUses) || patch.maxUses < 1) return guestError("invalid_request", "maxUses 需为 >=1 的整数", 400);
     else next.maxUses = patch.maxUses;
   }
-  if (patch.allowed !== undefined) {
-    // 房间码的 allowed 恒为 []（互斥，0033）：不允许借 PATCH 改出第二种形状。
-    if (current.roomId !== undefined) return guestError("invalid_request", "房间邀请码不允许改 allowed（两者互斥）", 400);
-    if (patch.allowed.length === 0) return guestError("invalid_request", "allowed 至少要有一条", 400);
-    next.allowed = patch.allowed;
+  /*
+   * 容器（Task 0055）：`allowed` 与 `rooms` 都可改，**不再有互斥**；
+   * 但改完后仍要求「至少一个容器」（否则是空券）。`rooms` 是**整体替换**：可增可减。
+   */
+  if (patch.allowed !== undefined) next.allowed = patch.allowed;
+  if (patch.rooms !== undefined) {
+    const rooms: Array<{ roomId: string }> = [];
+    for (const room of patch.rooms) {
+      const roomId = typeof room?.roomId === "string" ? room.roomId.trim() : "";
+      if (roomId === "") return guestError("invalid_request", "rooms 里每项都需要非空 roomId", 400);
+      if (!rooms.some((item) => item.roomId === roomId)) rooms.push({ roomId });
+    }
+    next.rooms = rooms;
   }
+  if (next.allowed.length === 0 && next.rooms.length === 0) {
+    return guestError("invalid_request", "邀请码至少要包含一个 Agent（allowed）或一个房间（rooms）", 400);
+  }
+  if (next.rooms.length > 0) next.roomId = next.rooms[0]!.roomId; else delete next.roomId;
   if (patch.autoReply !== undefined) next.autoReply = patch.autoReply;
   if (patch.role !== undefined) next.role = patch.role;
   if (patch.requireApproval !== undefined) next.requireApproval = patch.requireApproval;
   openGuestDb().prepare(
     `UPDATE guest_invites SET note = ?, allowed_json = ?, auto_reply = ?, require_approval = ?,
-       expires_at = ?, max_uses = ?, role = ? WHERE id = ?`,
+       expires_at = ?, max_uses = ?, role = ?, rooms_json = ? WHERE id = ?`,
   ).run(
     next.note ?? null, JSON.stringify(next.allowed), next.autoReply ? 1 : 0, next.requireApproval ? 1 : 0,
-    next.expiresAt, next.maxUses ?? null, next.role, next.id,
+    next.expiresAt, next.maxUses ?? null, next.role, JSON.stringify(next.rooms), next.id,
   );
   return next;
 }
@@ -296,6 +366,7 @@ export function unrevokeInvite(id: string): Invite | GuestError {
     allowed: current.allowed,
     readOnly: true,
     role: current.role,
+    rooms: current.rooms,
     ...(current.roomId !== undefined ? { roomId: current.roomId } : {}),
     autoReply: current.autoReply,
     requireApproval: current.requireApproval,
@@ -330,15 +401,32 @@ export function countUsersOfInvite(inviteId: string): number {
  * unrevoke 这类旁路会漏同步）。
  * 有效期/名额判定不在本函数（调用方走 inviteProblem）。
  */
-export function latestRoomInvite(roomId: string): Invite | undefined {
+/**
+ * 包含这个房间的**全部**邀请码（未撤销；Task 0055，Q1：一房可被多个码包含）。
+ *
+ * 判据走 `invite.rooms`（读侧已把老 `room_id` 列折叠进 rooms），**不再依赖 `room_id` 列**——
+ * 新写只写 `rooms_json`，按列查会漏。量小（主人视角），一次性扫描可接受（设计 §3 方案 A）。
+ */
+export function invitesOfRoom(roomId: string): Invite[] {
   const rows = openGuestDb()
-    .prepare("SELECT * FROM guest_invites WHERE room_id = ? AND revoked_at IS NULL ORDER BY created_at DESC, id DESC LIMIT 1")
-    .all(roomId);
+    .prepare("SELECT * FROM guest_invites WHERE revoked_at IS NULL ORDER BY created_at DESC, id DESC")
+    .all();
+  const out: Invite[] = [];
   for (const row of rows) {
     const invite = inviteFromRow(row);
-    if (invite !== undefined) return invite;
+    if (invite !== undefined && invite.rooms.some((room) => room.roomId === roomId)) out.push(invite);
   }
-  return undefined;
+  return out;
+}
+
+/**
+ * 该房**最新一条**未撤销邀请码。
+ *
+ * **0056 会把调用方切到 `invitesOfRoom()`（列表）**——那时"一房一条未撤销房码"的不变量作废；
+ * 本函数只为 0055 之前的调用方（房间分享卡片）保留，语义=列表里的第一条。
+ */
+export function latestRoomInvite(roomId: string): Invite | undefined {
+  return invitesOfRoom(roomId)[0];
 }
 
 /**
@@ -346,10 +434,13 @@ export function latestRoomInvite(roomId: string): Invite | undefined {
  * 轮换时全撤再建新，即使 unrevoke 复活过旧码也不会并存。返回撤销的行数（幂等：无未撤销码 → 0）。
  */
 export function revokeAllRoomInvites(roomId: string, at: string = nowIso()): number {
-  const result = openGuestDb()
-    .prepare("UPDATE guest_invites SET revoked_at = ? WHERE room_id = ? AND revoked_at IS NULL")
-    .run(at, roomId);
-  return Number(result.changes);
+  const ids = invitesOfRoom(roomId).map((invite) => invite.id);
+  if (ids.length === 0) return 0;
+  const db = openGuestDb();
+  const statement = db.prepare("UPDATE guest_invites SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL");
+  let changed = 0;
+  for (const id of ids) changed += Number(statement.run(at, id).changes);
+  return changed;
 }
 
 function isUniqueViolation(error: unknown): boolean {

@@ -286,29 +286,38 @@ test("库：0600、state/AGENTS.md 存在、表齐全、同路径复用连接", 
 
 // —— 房间邀请码（R2-2 · 0033）——
 
-test("房间码：互斥（room_id+allowed 同给 → 400）；房间码 allowed=[] 建成功且能读回；普通码空 allowed 仍 400", async () => {
-  // 普通码：空 allowed 仍是 400（既有语义不松动）
+test("容器（Task 0055）：allowed+rooms 可并存；只 rooms / 只 allowed 都可；都空 → 400", async () => {
+  // 都空：拒绝（空券无处可去）
   const plainEmpty = createInvite({ allowed: [] });
-  assert.equal(plainEmpty.code, "invalid_request", "普通码空 allowed 仍拒绝");
-  // 互斥：roomId + allowed 同给 → 400
+  assert.equal(plainEmpty.code, "invalid_request", "都空仍是 400");
+  // 互斥**已取消**：roomId + allowed 同给 → 建成功，两者都保留
   const both = createInvite({ allowed: [scope], roomId: "room-x" });
-  assert.equal(both.code, "invalid_request", "房间码带 allowed 必须拒绝");
-  assert.equal(both.status, 400);
-  // 房间码：allowed=[] 合法
+  assert.equal(typeof both.code, "string", `allowed+roomId 应建成功：${JSON.stringify(both)}`);
+  assert.deepEqual(both.allowed, [scope], "allowed 保留");
+  assert.deepEqual(both.rooms, [{ roomId: "room-x" }], "roomId 折进 rooms");
+  // 只 rooms（allowed=[]）合法；读回 rooms + 派生 roomId
   const roomInvite = createInvite({ allowed: [], roomId: "room-x" });
   assert.equal(typeof roomInvite.code, "string", `房间码应建成功：${JSON.stringify(roomInvite)}`);
   assert.equal(roomInvite.roomId, "room-x");
   assert.deepEqual(roomInvite.allowed, []);
   const reread = readInviteByCode(roomInvite.code);
-  assert.equal(reread?.roomId, "room-x", "room_id 能从库里读回（唯一映射）");
+  assert.deepEqual(reread?.rooms, [{ roomId: "room-x" }], "rooms 能从库里读回");
+  assert.equal(reread?.roomId, "room-x", "派生 roomId 与 rooms[0] 一致");
 });
 
-test("房间码：PATCH 拒改 allowed（互斥不被借道改出第二种形状）", async () => {
+test("容器：PATCH 可改 allowed（不再互斥），且 rooms 并存时 allowed=[] 仍合法", async () => {
   const roomInvite = createInvite({ allowed: [], roomId: "room-y" });
   const patched = updateInvite(roomInvite.id, { allowed: [scope] });
-  assert.equal(patched.code, "invalid_request", "房间码不允许改 allowed");
-  const patchedEmpty = updateInvite(roomInvite.id, { allowed: [] });
-  assert.equal(patchedEmpty.code, "invalid_request", "房间码一律拒改 allowed（改 allowed 动作本身对房间码无意义）");
+  assert.ok(!("code" in patched && typeof patched.code === "string" && patched.status !== undefined), "PATCH allowed 应成功");
+  assert.deepEqual(patched.allowed, [scope], "allowed 已改");
+  assert.deepEqual(patched.rooms, [{ roomId: "room-y" }], "rooms 不被 PATCH allowed 清掉");
+  // 改回空 allowed 也合法（rooms 还在 → 仍是有效容器）
+  const back = updateInvite(roomInvite.id, { allowed: [] });
+  assert.deepEqual(back.allowed, []);
+  assert.deepEqual(back.rooms, [{ roomId: "room-y" }]);
+  // 但把最后一个容器也清掉 → 400（空券）
+  const emptied = updateInvite(roomInvite.id, { allowed: [], rooms: [] });
+  assert.equal(emptied.code, "invalid_request", "都清空必须拒绝");
 });
 
 test("房间码：unrevoke 保留 roomId（行映射一致）", async () => {
