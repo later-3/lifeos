@@ -3538,10 +3538,59 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   const [guestRoomDetected, setGuestRoomDetected] = useState<{ id: string; title: string }>();
   const [guestRoomActive, setGuestRoomActive] = useState(false);
   const guestRoomDismissed = useRef(false);
+  /*
+   * 0035 · E2 断路修复：已登录访客打开**另一张房间链接**时，resolvePrincipal 直挂访客壳、
+   * 带「加入」的 GuestPortal 只在未登录时挂载 → 老用户无路可走。修法沿用 0025 的流内横幅
+   * （不动 resolvePrincipal 分流、不做 Modal）：URL 是 /g/<code> 且探测出「有我没加入的房」
+   * （alreadyMember !== true，后端 0057 权威）→ 顶部横幅「你在打开房间「X」，还没有加入 [加入]」；
+   * 点击 POST /api/guest/join → refreshGuestWorkspace（左栏出现房间）→ 自动进房。
+   * alreadyMember:true / 非房间码 / 探测失败 / 用户关闭（本页生命周期）→ 都不显示。
+   */
+  const [guestJoinRoom, setGuestJoinRoom] = useState<{ code: string; roomId: string; title: string }>();
+  const [guestJoinBusy, setGuestJoinBusy] = useState(false);
+  const [guestJoinError, setGuestJoinError] = useState<string>();
+  const [guestJoinDismissed, setGuestJoinDismissed] = useState(false);
   /**
    * 访客对账一次左栏（W9）：只走 guest 端点，主人端点（`/groups` 等）对访客是 403。
    * 与首屏那段同一套应用逻辑：更新助手/分组，保留当前选中的助手与会话。
    */
+  // 0035：/g/<code> 探测 → 有未加入的房 → 显示「加入」横幅（只探测一次；失败静默不拦壳）。
+  useEffect(() => {
+    if (principal.kind !== "guest") return;
+    const urlCode = guestCodeFromPath(window.location.pathname);
+    if (urlCode === undefined) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const probe = await guestAuth.invite(urlCode);
+        if (cancelled || probe.alreadyMember === true) return;
+        const room = probe.rooms?.[0];
+        if (room === undefined) return;
+        setGuestJoinRoom({ code: urlCode, roomId: room.id, title: room.title });
+      } catch { /* 探测失败（码不可用/网络）：不显示横幅，壳照常 */ }
+    })();
+    return () => { cancelled = true; };
+  }, [principal]);
+
+  /** 0035：横幅「加入」→ POST /join → 刷新访客左栏 → 自动进房（workspace.room 同款逻辑）。 */
+  const joinGuestRoomFromBanner = useCallback(async () => {
+    if (guestJoinRoom === undefined) return;
+    setGuestJoinBusy(true);
+    setGuestJoinError(undefined);
+    try {
+      await guestAuth.join(guestJoinRoom.code);
+      await refreshGuestWorkspace();
+      setGuestRoomDetected({ id: guestJoinRoom.roomId, title: guestJoinRoom.title });
+      guestRoomDismissed.current = false;
+      setGuestRoomActive(true);
+      setGuestJoinRoom(undefined);
+    } catch (cause) {
+      setGuestJoinError(guestErrorText(cause));
+    } finally {
+      setGuestJoinBusy(false);
+    }
+  }, [guestJoinRoom]);
+
   async function refreshGuestWorkspace(): Promise<void> {
     try {
       const workspace = await loadGuestWorkspace(principal);
@@ -6477,6 +6526,32 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       {/* 主区 · 聊天（历史作为右侧并列列，不覆盖） */}
       {/* `data-chat-column` + `relative`：房间视图（F2）的 portal 挂点（覆盖 header/main/footer）。 */}
       <div className="relative flex h-full min-w-0 flex-1 flex-col bg-surface" data-chat-column>
+        {/*
+         * 0035 · E2 断路修复：已登录访客打开另一张房间链接 → 顶部流内横幅给「加入」入口
+         * （0025 同形态：不遮顶栏、不弹 toast、role=alert；关闭只活本页生命周期）。
+         * 放在容器最顶（owner/guest 条件块之前的中性位置）：owner 块不渲染访客分支。
+         * alreadyMember:true / 非房间码 / 探测失败 / 用户关闭 → 都不渲染（结构性不存在）。
+         */}
+        {guestTransport && guestJoinRoom !== undefined && !guestJoinDismissed && (
+          <div role="alert" data-testid="guest-join-banner"
+            className="flex shrink-0 items-center gap-2 border-b border-line bg-sunken px-4 py-2 text-meta text-ink-700">
+            <AppIcon name="info" size={14} className="shrink-0" aria-hidden="true" />
+            <span className="min-w-0 flex-1">
+              你在打开房间「{guestJoinRoom.title}」，还没有加入
+              {guestJoinError !== undefined && <span className="text-danger">（{guestJoinError}）</span>}
+            </span>
+            <Button size="sm" variant="primary" className="shrink-0" data-testid="guest-join-banner-confirm"
+              disabled={guestJoinBusy} onClick={() => { void joinGuestRoomFromBanner(); }}>
+              {guestJoinBusy ? "正在加入…" : "加入"}
+            </Button>
+            {guestJoinError !== undefined && (
+              <Button size="sm" className="shrink-0" data-testid="guest-join-banner-retry"
+                disabled={guestJoinBusy} onClick={() => { void joinGuestRoomFromBanner(); }}>重试</Button>
+            )}
+            <Button size="sm" className="shrink-0" data-testid="guest-join-banner-dismiss"
+              disabled={guestJoinBusy} onClick={() => setGuestJoinDismissed(true)}>关闭</Button>
+          </div>
+        )}
         {/* 0020：访客在房间 → 房间视图（lazy，主 chunk 只多一个 lazy 引用 + 本处分派）。 */}
         {guestTransport && guestRoomActive && guestRoomDetected !== undefined && (
           <LazyPanel loading={<div className="flex h-full items-center justify-center"><Spinner size={16} /></div>}>
