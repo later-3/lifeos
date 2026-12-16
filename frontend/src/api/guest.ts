@@ -56,6 +56,8 @@ export type GuestInvite = {
   code: string;
   note?: string;
   allowed: GuestScope[];
+  /** 0055：邀请码包含的房（[{roomId}]；主人视角只有 id，名字由前端用 /api/rooms 映射）。 */
+  rooms?: Array<{ roomId: string }>;
   readOnly: boolean;
   autoReply: boolean;
   requireApproval: boolean;
@@ -195,6 +197,8 @@ export type CreateInviteInput = {
   note?: string;
   role?: GuestInviteRole;
   allowed: GuestScope[];
+  /** 0055/0034：邀请码包含的房（PATCH 可增删；后端 mergeRooms 兼容旧 roomId）。 */
+  rooms?: Array<{ roomId: string }>;
   /** ISO 时间串；空 = 30 天后（契约 §11）。 */
   expiresAt?: string;
   maxUses?: number;
@@ -627,11 +631,15 @@ export type GuestInvitePublic = {
   /**
    * 0033 房间邀请：带 cookie 探测时，已是本房成员 → true。
    * 公开探测（无 cookie）不返回；是否成员**只由后端判**，前端不自己推。
+   * 0055 起多房间：任一间已加入即 true。
    */
   alreadyMember?: boolean;
-  /** 0033：房间邀请 → 该房 id（null/缺省 = 普通码或房已不在）。前端据此决定要不要进房间视图。 */
+  /** 0055：邀请码可用的 Agent（名字已查注册表；查不到给 id）。落地页清单用。 */
+  agents?: Array<{ id: string; name: string; projectId: string }>;
+  /** 0055：邀请码包含的房间（房被归档的条目后端已省略）。落地页清单用；空 = 纯 Agent 码。 */
+  rooms?: Array<{ id: string; title: string }>;
+  /** 0055 前的旧字段（= rooms[0]），只作兑底一版，不再作为判据。 */
   roomId?: string | null;
-  /** 0033：房间名展示用（房被归档时 null；那时前端按 roomTitle ?? "房间" 处理）。 */
   roomTitle?: string | null;
 };
 
@@ -657,6 +665,10 @@ export const guestAuth = {
     request<GuestMe>("/api/guest/login", json({
       code, username: username.trim(), email: email.trim(), oneTimeCode: oneTimeCode.replace(/\s+/g, ""),
     })),
+
+  /** 已登录访客凭码补加入（0057 · 0034）：POST /api/guest/join {code}，后端幂等；成功后宿主重载身份。 */
+  join: async (code: string): Promise<{ joined: { rooms: string[]; agents: string[] }; alreadyMember: boolean }> =>
+    request("/api/guest/join", json({ code })),
 
   logout: async (): Promise<void> => {
     await request<unknown>("/api/guest/logout", { method: "POST" });
