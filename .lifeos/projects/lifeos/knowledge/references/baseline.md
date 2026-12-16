@@ -201,6 +201,12 @@
 |---|---|---|---|
 | 公网访问本机服务（不开入站端口） | 我们的 Chat `pi-011` 任务：`~/.chat/long-agents/pi-agent/projects/chat/tasks/pi-011-remote-access-foundation/`（`02-design.md` §2/§6、`04-execution-log.md` 18:17、`05-access-runbook.md` §4/§6）；Cloudflare 官方 Tunnel + Access（self-hosted app + One-time PIN） | 出站隧道（cloudflared 主动连 CF 边缘，无公网 IP/DDNS/路由器改动）；一条隧道多 ingress；LaunchAgent/systemd 常驻；Access 在边缘做身份门；`502 = 隧道通、源端未起` 的判读 | 不借 Chat 的无登录公网入口（Life OS 有 bash/文件工具）；不借入站端口/路由器放行；不复用 Chat 的隧道与配置（独立生命周期） |
 
+### 访客访问（2026-12-08 补，场景一调研）
+
+| 场景 | 参照点 | 借什么 | 不借什么 |
+|---|---|---|---|
+| 访客通过邀请链接使用 Agent | **dify @ 9949cc6c** `openspec/specs/webapp-auth-and-passport/spec.md`（site access code/轮换/access modes/passport）、`api/services/webapp_auth_service.py`；**chatwoot @ 2a1dd48** `app/models/contact.rb:13-20,51-52`、`app/models/conversation.rb:112-116`；**Rocket.Chat @ 034260e** `packages/core-typings/src/IInvite.ts:3-12`、`packages/authorization/src/Authorization.ts:40-56`；**open-webui @ c38885a** `backend/open_webui/models/users.py:140-147`、`backend/open_webui/models/groups.py:36-77`；**lobe-chat @ 867a15a** `src/features/Portal/components/PortalMoreMenu/shareUrl.ts:1-25` | 邀请码=可轮换 access code + 有效期/次数；访客=end user/contact（用户名/邮箱）；会话归属每条 API 检查；主人按用户→日期看会话；guest 角色只读白名单；用户状态 pending/active/disabled；组权限留可见性 | 不借 Dify 的 passport/PKCE/账户迁移与 workspace RBAC；不借 Chatwoot 多渠道/坐席；不借 Rocket.Chat 频道/IM；不借 Open WebUI 多模型；分享/可见性后置 |
+
 ### 多 Agent 交互（2026-10-27 补，Task 0013 调研）
 
 | 场景 | 参照点 | 借什么 | 不借什么 |
