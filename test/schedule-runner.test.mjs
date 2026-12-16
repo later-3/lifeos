@@ -692,8 +692,14 @@ test("手动触发：未注册 → schedule_runner_not_running；注册后到期
   assert.equal(freshFuture.nextRunAt, before, "未到期的手动执行不推进 nextRunAt");
 
   // 到期：按最后一个 ≤ now 的计划时刻执行，并推进（消费掉这个计划时刻）
-  const due = await seed(def({ itemId: "S2", nextRunAt: new Date(Date.now() - 5_000).toISOString() }));
-  const planned = due.nextRunAt;
+  // 锚点与 nextRunAt **对齐**：`every` 的计划时刻按锚点网格算，非对齐的 nextRunAt 在跨整分钟时
+  // 会取到网格点而不是它自己（测试自身的 flake，2026-12-16 复现过一次）。
+  const planned = new Date(Date.now() - 5_000).toISOString();
+  const due = await seed(def({
+    itemId: "S2",
+    trigger: { kind: "every", everyMs: 60_000, anchorAt: planned },
+    nextRunAt: planned,
+  }));
   const second = await runner.fireNowForTest({ agentId: due.agentId, scheduleId: due.id });
   assert.equal(second.ok, false);
   const rawDue = (await readRuns(due)).find((row) => row.state === "dispatched" && row.dueReason === "manual");
