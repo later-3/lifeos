@@ -3292,69 +3292,74 @@ export function createAgentTools(ctx: ToolContext) {
       return { ok: false, code: "invalid_request", message: "update 至少给一个可变字段：trigger / catchUp / session / task / paused" };
     }
 
-    // ── 撤销在途项：在途项只存在于 pinned 会话 ─────────────────────────────
+    // ── 先校验、后提交（P1-1，2026-12-16 检视）：改动只在**候选副本**上应用；
+    //    `writeSchedule` 是数据层的唯一写入口，校验（coerceSchedule）抛错时缓存里的旧对象
+    //    **一字未动**。上一版直接改缓存对象再调 writeSchedule，校验失败会留下
+    //    nextRunAt=null / seq+1 / 非法 trigger 的坏缓存，下一次 tick 就会用坏值。
+    const oldNextRunAt = schedule.nextRunAt;
+    const nextNextRunAt = input.trigger !== undefined
+      ? (nextTrigger.kind === "once" ? nextTrigger.at : nextAfter(nextTrigger, now, now))
+      : schedule.nextRunAt;
+    if (input.paused === false && nextNextRunAt === null) {
+      warnings.push("nextRunAt 是 null（once 已跑完）：恢复不会让它再跑；要再跑请改 trigger 或 lifeos_schedule_run");
+    }
+    const nextSeq = configChanged.length > 0 ? schedule.seq + 1 : schedule.seq;
+    const candidate: Schedule = {
+      ...schedule,
+      trigger: nextTrigger,
+      catchUp: nextCatchUp,
+      task: nextTask,
+      session: nextSession,
+      seq: nextSeq,
+      nextRunAt: nextNextRunAt,
+      updatedAt: now,
+      ...(input.paused !== undefined ? { paused: input.paused } : {}),
+    };
+    if (input.task !== undefined) {
+      if (titleAfter !== undefined) candidate.title = titleAfter;
+      else delete candidate.title;
+    }
+
+    // 校验 + 落盘 + 换进缓存是同一个动作（schedules.ts 的唯一写入口）。
+    await writeSchedule(candidate);
+
+    // ── 校验已通过，才撤在途项（校验失败不能撤掉用户的在途消息）──────────────
     const oldPinned = beforeSession.kind === "pinned" ? beforeSession.sessionId : undefined;
     const newPinned = nextSession.kind === "pinned" ? nextSession.sessionId : undefined;
     let cancelled = 0;
     if (input.session !== undefined && oldPinned !== undefined && oldPinned !== newPinned) {
-      cancelled += await cancelInFlightOf(schedule, oldPinned);
+      cancelled += await cancelInFlightOf(candidate, oldPinned);
     }
-    if (input.paused === true) cancelled += await cancelInFlightOf(schedule, newPinned);
-
-    const oldNextRunAt = schedule.nextRunAt;
-
-    // ── 落值（只改自己负责的字段）─────────────────────────────────────────
-    if (input.trigger !== undefined) {
-      schedule.trigger = nextTrigger;
-      // once → 保留 at（哪怕已过：tick 的 dueAt = lastPlannedAtOrBefore(trigger, at, now) 取到 at，下一 tick 即到期）；
-      // every/calendar → 严格未来的下一个网格点（改期不补跑）。2026-12-16 architect 拍板。
-      schedule.nextRunAt = nextTrigger.kind === "once" ? nextTrigger.at : nextAfter(nextTrigger, now, now);
-    }
-    schedule.catchUp = nextCatchUp;
-    if (input.task !== undefined) {
-      schedule.task = nextTask;
-      if (titleAfter !== undefined) schedule.title = titleAfter;
-      else delete schedule.title;
-    }
-    if (input.session !== undefined) schedule.session = nextSession;
-    if (input.paused !== undefined) schedule.paused = input.paused;
-    if (input.paused === false && schedule.nextRunAt === null) {
-      warnings.push("nextRunAt 是 null（once 已跑完）：恢复不会让它再跑；要再跑请改 trigger 或 lifeos_schedule_run");
-    }
-    schedule.updatedAt = now;
+    if (input.paused === true) cancelled += await cancelInFlightOf(candidate, newPinned);
 
     if (configChanged.length > 0) {
-      // 新开 seq（T2 §5：config_changed 不复用已有号，否则会覆盖那条 run 的状态）。
-      schedule.seq += 1;
+      // 新开 seq 已写进 candidate（T2 §5：config_changed 不复用已有号，否则会覆盖那条 run 的状态）。
       const before: Record<string, unknown> = {};
       const after: Record<string, unknown> = {};
       if (configChanged.includes("trigger")) {
         before.trigger = beforeTrigger;
-        after.trigger = schedule.trigger;
+        after.trigger = candidate.trigger;
       }
       if (configChanged.includes("session")) {
         before.session = beforeSession;
-        after.session = schedule.session;
+        after.session = candidate.session;
       }
       if (configChanged.includes("task")) {
         before.task = beforeTask;
-        after.task = schedule.task;
+        after.task = candidate.task;
       }
-      await writeSchedule(schedule);
-      await appendRun(schedule, {
-        seq: schedule.seq,
+      await appendRun(candidate, {
+        seq: nextSeq,
         plannedAt: oldNextRunAt ?? now,
         firedAt: now,
         state: "config_changed",
         before,
         after,
       });
-    } else {
-      await writeSchedule(schedule);
     }
     return {
       ok: true,
-      schedule,
+      schedule: candidate,
       changed,
       cancelled,
       ...(warnings.length > 0 ? { warning: warnings.join("\n") } : {}),
