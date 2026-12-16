@@ -290,13 +290,11 @@
   `icon-sets.tsx` 两张表补 lucide/phosphor 映射，`pnpm gen:icons`，`pnpm lint:icons`。
   **判据**：消息头显示图标而不是 emoji；48 张视觉矩阵无漂移或已确认。
   **状态**：已登记（emoji 在三个图标集之外，换主题时不跟）。
-
 - [ ] #150（2026-12-16 · T3 收尾）**首屏余量只剩 243 B：下一件前端功能前先做一次「首屏下沉」**
   T3 为进 230000 B 把 `SelectionToolbar`（5.8 KB）下沉成 lazy chunk（省 360 B），余量 131 → 243 B。
   **要做什么**：盘一次入口还有哪些“点了才会打开”的模块（`DisplayPrefsPanel` 5.5 KB、`NoticesPanel` 4.9 KB 仍是静态 import），
   一次下沉 ≥1 KB，把余量拉到 ~1.5 KB。**判据**：`pnpm check:size` 余量 ≥1 KB；`test:ui`/`test:visual` 绿。
   **状态**：已登记（不是 T3 的范围）。
-
 - [x] #151（2026-12-16 · T2 实现时发现；原记 #148，reviewer 发现与 T3 撞号后重编号；**T5 已实现**）`config_changed` 行新开 seq —— `updateScheduleOp` 写 `config_changed` 前 `schedule.seq += 1`（`plannedAt` = 旧 nextRunAt、`firedAt` = now、带 before/after）；`test/schedule-tools.test.mjs` S-12 锁住。
 - [ ] #152（2026-12-16 · T5 实现时发现，登记在 #151 之后；main 最新为 #147，T4 已用到 #151）**`Schedule.title` 与文档标题会漂移**
   **是什么**：`title` 只在 `create` 与 `update{task}` 时从 `schedules.md` 的 `## S1 <标题>` 抓一次并落盘。
@@ -306,7 +304,6 @@
   ② 保留落盘副本，加一条 `update{refreshTitle:true}` 或让 `list` 旁注文档标题与定义标题不一致（`⚠`）。
   **判据**：改文档标题 → 下一次 `list`（或唤醒文案）能看到新标题，或明确标出不一致。
   **状态**：已登记；等 architect 选口径（①/② 都改不动数据形状，① 更简单）。
-
 - [ ] #157（2026-12-16 · 用户：「先登记吧，这里有点混乱了，后面我们再来优化」）**邀请码与用户权限模型：权限从「码」搬到「人」**
   讨论稿：`agents/architect/.../tasks/0010-.../08-邀请码与用户权限模型.md`（含现状坐标、目标模型、影响面、Q1–Q5）。
   **现状（代码事实）是混合口径**：
@@ -318,9 +315,123 @@
   **要改**：① `/api/guest/scopes` 改读 grants，并加「scopes == grants」断言；② 角色下沉到用户（tool 守卫改用 userRoleOf）；
   ③ 新增 owner-only 用户管理端点（scopes / rooms / role）；④ 前端"用户行展开配置"；⑤ 房间分享双语义（默认房 / 给某人开房）。
   **待拍板**：Q1 默认值还是手工；Q2 是否回溯（建议不回溯）；Q3 房间双语义；Q4 角色粒度（建议每用户一个）；Q5 邀请码可编辑（只改默认值）。
-
 - [ ] #158（2026-12-16 · 0035 自报，未进验收清单）**「join 失败恢复后再点加入 → 自动进房」时序不稳**
   现象：`refreshGuestWorkspace()` 与 `setGuestRoomActive()` 的时序 —— 加强断言稳定红；正常路径（首次点加入）是绿的。
   位置：`frontend/src/App.tsx`（0035 的加入横幅分支）+ `guest-join-banner.mjs` 的 4b 断言。
   **要做什么**：把「加入成功 → 刷新 workspace → 进房」收成一个顺序明确的函数（先刷新完再置 active），并让 4b 转绿。
   **判据**：4b 连跑 3 次绿；正常路径不回归。
+- [ ] #148（2026-12-15 · 用户问"完整历史里 prompt 分几个区"时发现）**`PROMPT_REGIONS` 漏登记两个区 → 完整历史显示「未登记区域」**
+  事实（会话文件 290 条 system 消息累计出的 section 集合）：实际有 8 个 section
+  （`preamble / skills / cwd / tools / rules / lifeos_interaction_harness / lifeos_current_speaker / docs`），
+  而 `frontend/src/api/prompt-regions.ts` 的 `PROMPT_REGIONS` 只登记 6 个 →
+  **`lifeos_current_speaker`（本轮谁在说话）** 与 **`docs`（Pi 文档索引）** 落到「未登记区域」红标。
+  代码注释自己写了「P1 会补：未登记区红标 + 测试（payload 出现未登记 section 就失败）」——**测试没写**。
+  **要做什么**：① 补登记两个区（label + owner + assembledBy + code）；
+  ② **门禁测试**：`buildPromptParts` 产出的 section key 必须全在 `PROMPT_REGIONS`（反则红）。
+  **判据**：删掉登记里一条 → 测试红；完整历史不再出现「未登记区域」。
+- [ ] #149（2026-12-15 · architect 复跑 e2e:r2 时发现）**`e2e:r2` 条5a 不稳定（约 1/3 概率红），main 上就有**
+  症状：`条5a fail` → `locator('[role="dialog"][aria-label="房间成员"]').getByRole('button', { name: '关闭' })
+  resolved to 2 elements`；随后 `条4 fail`（上一步的覆盖层未清）。
+  实测：**主分支（2a4f805）3 次里 1 次 FAIL；0029 分支 6 次里 2–3 次 FAIL** → **不是 0029 引入的**，是存量 flake。
+  已知：report 把 playwright 报错截到 300 字符，第二元素是什么看不清。
+  **要做什么**：① 失败时打全错误（或截图 + dump DOM），看第二个 `房间成员` 对话框从哪来；
+  ② 修根因（重复挂载 / 双重打开）或修测试；**不许**用 `.first()` 盖掉。
+  **判据**：连跑 10 次 `pnpm e2e:r2` 全 6/0/0。
+- [ ] #150（2026-12-15 · 用户：「加了 feature 之后，prompt 组装 + 相关文档说明需要联合审查一遍」）**「Prompt 组装及其相关文档」刷新**
+  起因：feature 层是后加的；prompt 组装（`src/assembly.ts`）与协议 §9 / §4.3、`prompt-regions.ts`、
+  AGENTS.md 的「场景入口地图」、knowledge 的路径说明——**这几处是一年多里分别长出来的，没有一起对过账**。
+  本次只登记（与 #147 刷文档同族，但它只刷内容；这条是**组装本身 + 它的说明**）。
+  **已知问题（今天查出来的，全部带坐标）**：
+  1. **`PROMPT_REGIONS` 漏登记 2 个区**（= #148）：实际 8 个 section（`preamble / skills / cwd / tools /
+     rules / lifeos_interaction_harness / lifeos_current_speaker / docs`），注册表只有 6 个 →
+     后两个在「完整历史」里显示「未登记区域」；注释里说好的门禁测试没写。
+  2. **加载顺序与协议不一致**：协议 §4.3 写 `Agent 本身 → 共享 workspace → 共享 project → feature →
+     Agent × project → Task`；`src/assembly.ts:194-205` 实际是
+     `共享 workspace → 共享项目 → Agent×项目 → **feature** → Task`（代码注释还写「按协议 §4.3 插在 Agent×项目之后」）。
+     **两者必有一错；先定谁对，再改另一处。**
+  3. **知识路径说明过期**：`projects/workspace/knowledge/reference-projects.md` 仍写「唯一根 `~/Code/reference/`」；
+     现行登记层是 `projects/lifeos/knowledge/references/index.md`（唯一根 `~/.lifeos/reference/`，122 项）。
+     两份文件对同一件事说两个答案。
+  4. **悬空引用**：skill `reference-digest`（`agents/architect/skills/`）第一步说「从 `matrix.md` 找到功能格」——
+     **全仓没有 matrix.md**（同 `lifeos_session_list` 一类，见 #146）。
+  5. **architect 自己的层是空的**：`agents/architect/projects/lifeos/specs/index.json` = `{"specs": []}`，
+     `knowledge/` 只有 AGENTS.md；skills 2 个（reference-digest / task-brief）、tools 只有 AGENTS.md。
+     Task 0007（f-default）设计的「四区」（identity / skills / specs L3 / tools）只落了两区。
+  6. **装配体积与分级**：实测 harness 区 **50,606 字符/轮**（protocol 20,927 + workspace 规范 15,798
+     + project 规范一索引 1,785 + 项目 AGENTS 5,667 + 类型规则 3,016 + Task 1,709 + 说明索引 1,197 + …）。
+     project 16 份规范**全部按需**（只给索引行）；`knowledge/cases/flywheel/concept-space/memory/tools`
+     **只有目录名**（正文不注入）。→ 要不要瘦身/加必读，一起定。
+  7. **文档没说清「历史只记变化的段」**：会话文件 290 条 system 消息里，完整 `lifeos_interaction_harness`
+     只在第 1 条出现（135,690 字符；现在 50,606）；之后几乎都只有 `lifeos_current_speaker`。
+     翻历史的人会以为「没加载」——应在协议 §9 或说明里写一句。
+  8. 与 **#147（刷文档）/ #146（文档里的工具名门禁）/ #148（PROMPT_REGIONS 门禁）** 互为三块：
+     #146/#148 是门禁（机器查）；#147 是内容（specs/knowledge 对不对）；**#150 是组装机制 + 它的说明**。
+  **要做什么**：
+  1. 画一张「**实际组装**（`src/assembly.ts` 逐步）vs **协议 §9 / §4.3** vs **说明文件**（AGENTS.md 场景入口地图、
+     `prompt-regions.ts`）」三方对照表；不一致的逐条定谁是对、改错的那一方；
+  2. 对上面 8 条逐个给结论（改 / 登记 / 不认）；
+  3. 定几个开放题：protocol 要不要瘦身（占 20.9K/50.6K）；project 规范要不要挑几份升 `required`；
+     `knowledge/` 要不要建 `index.json` + `required`；feature 层文档要不要出现在 prompt；
+  4. 产出：一份审查结论文档（放 `knowledge/architecture/`）+ 改后的条文/代码。
+  **判据**：对照表能逐行指到 `文件:行`；8 条都有结论；改完后 `pnpm test` 里的装配测试仍绿 + 新门禁绿。
+  **状态**：已登记，未派。
+- [ ] #151（2026-12-15 · **用户拍板：先登记、停手**——「基础功能还很多没开发，这是优化级别」）**0029/0030 拆 App.tsx 的收口：check:size 超 3,731 B，三选一待定**
+  **现状（都还没合 main）**：
+  - 0029 分支头 `878ae17`（S1 渲染 4 块 + mobile-nav/review/notices 三域搬走 → **App.tsx 7652 → 6216**；
+    规范 2.43；5 条源码文本断言修复）；typecheck ✅ · 全量 test ✅ 3131/3122 · ui-contract ✅ 259/259
+  - 0030 分支头 `8a49165`（check:size 修：`surfaces.tsx` 去掉 PeerPanel 静态 import → 走 SurfacesCtx；
+    PeerPanel chunk 恢复）——**它基于 339f7a5，不含 878ae17**；若复活要先 merge 0029 头
+  - 0030 部分交付已收口（App.tsx ≤2500 未达成 → 目标变更）
+  **卡在哪**：`check:size` **233,731 > 230,000（超 3,731）**。
+  根因（FD 实测）：`ctx` 传参的固有开销 — 78+69 字段 × 口径（对象字面量 + 顶部解构）× ~20 B ≈ 3.1 KiB；
+  死 import 清理只减源码不减产物（tree-shaking）。
+  **三选项（需用户拍）**：
+  - ① 阈值 230,000 → 235,000（改「已拍板的线上目标」，要用户点头）
+  - ② 在别处挣回 3.7 KiB（首屏找可懒加载的模块；不确定能否凑够）
+  - ③ **回滚 0029/0030**（main 不动，App.tsx 保持 7652；预算保 229,869 / 余 131 B）——**architect 推荐**：
+    懒加载切的是渲染块不是逻辑域，拆分收益有限；而预算只剩 131 B。
+  **恢复条件**：基础功能做完后 / 下次动首屏预算（#118-2）时再回来拍。
+  **别删分支**：`dev/frontend-developer/lifeos/f-bhbk56tf7gmx/0029`（878ae17）与 `.../0030`（8a49165）。
+- [ ] #152（2026-12-15 · 用户：「我怎么看到每个 agent 下面都有访客呢？有些根本就没有被对外的吧？」）**「访客」组没有按当前 Agent 过滤**
+  事实：`frontend/src/views/guest-owner-group.tsx` 的 `load()` 调 `guestOwner.sessions()`**不带任何过滤**
+  → 后端 `GET /api/guest/sessions` 返回**全实例所有 Agent** 的访客会话；
+  而这个组是挂在**当前 Agent 左栏**里的（`App.tsx:6030`），于是**切到哪个 Agent 都看到同一批访客**。
+  数据佐证（2026-12-15 实测，`~/.lifeos/state/guest.db`）：`guest_sessions` 只有 `lifeosagent` 有 9 条，
+  其它 Agent **0 条**；但界面上每个 Agent 都显示「访客」。
+  **要做什么**（用户 2026-12-15 补充）：
+  1. `GuestOwnerGroup` 收 `agentId`（当前 Agent）→ 只列**这个 Agent 被开放给的人**；
+  2. **只列「已注册用户」**（`guest_users`），**即使还没有任何会话也要显示**（当前是按会话分组，没发过消息的人看不见）；
+  3. 归属判据：用户 → `invite_id` → `guest_invites.allowed`（`[{agentId, projectId}]`）里包含当前 Agent；
+     或该用户已有 `guest_sessions` 指向当前 Agent；
+  4. 用户行内展开的会话仍按 project 归属显示（行里已有 `row.project.name`），这样“是哪个 project”不丢。
+  **判据**：切到未开放的 Agent → 看不到「访客」组；切回 `lifeosagent` → 看到它自己的 9 条。
+  **附带确认**：这是**显示层缺陷**（不是越权）——点开行仍走 `onOpen(agentId, sessionId)`，读的还是那条会话的属主。
+- [ ] #153（2026-12-15 · 用户提出，**本人也没想好**，先登记）**左栏改成「联系人」：数字生命 + 用户（用户也是特殊 Agent）**
+  用户原话要点：
+  - 「用户其实是一个特殊的 agent」；现在展示的是「助手」，**名字要换**，希望把 Agent 看作**数字生命**；
+  - 左栏展示**联系人**，分两类：**数字生命** 与 **用户**；**我自己也是一个用户**，注册进来的用户也列在下面；
+  - 用户有身份信息，还能看到**是哪个邀请码注册进来的**；
+  - 点用户 → **直接和用户对话**（纯聊天）——但「这需要双方都是 Life OS 才能实现吧？其实就是社交场景，现在我们还做不了？」
+  - 退一步：能否**显示给该用户开放的 project，以及下面他们的对话**？
+  - 「这样是不是就直接统一了？现在是挂在 agent 下面的。」
+  **为什么值得记**：它把「Agent 列表 / 访客列表 / 会话归属」三件事收到**一个联系人模型**里；
+  但依赖 R5（跨实例 A2A）才能"和人聊天"。**先不动**；R3 之后再看。
+- [ ] #155（2026-12-15 · 用户：「每个 agent 都是独立的，都有自己的能力（知识+工具+规范），要把每个 agent 用好」）**Agent 职业素养提升（架构师为样板）**
+  用户给的样板：**架构师 = 身份定义 + 知识库 + 工具 + 规范 + 案例库**，其中
+  **知识库要分两部分**：① **学院派知识**（架构方法/可靠性/性能等成体系的）② **开源项目学习**（读了哪些项目、学到什么、哪些已验证）。
+  现状（2026-12-15 实测）：architect 的 `agents/architect/projects/lifeos/specs/index.json` = `{"specs": []}`，
+  `knowledge/` 只有 AGENTS.md，`cases/` 只有 AGENTS.md；skills 2 个（reference-digest / task-brief）；
+  开源学习的产出**全在共享层**（`projects/lifeos/knowledge/references/` 105 KB baseline + 122 项目登记）。
+  ⇒ **私有层（L3）几乎是空的**，等于"职业素养"没落地。
+  **要做什么**（每类 agent 一份）：
+  1. 身份（已有）→ 复核；
+  2. **知识库**：学院派（按角色列主题 + 出处）+ 开源学习（按 `references/index.md` 提炼到"这个角色该知道什么"）；
+  3. 工具：角色需要但还没有的（如 architect 的"参考矩阵检索"）；
+  4. 规范（L3）：用到即写，不预先堆；
+  5. 案例库：私有案例（只对我这个角色有意义的）。
+  **先做 architect 一份**当样板，别的 agent 复用格式。
+- [ ] #156（2026-12-15 · 0031 收口时发现）**工作区 git 身份缺失 48/456**
+  `pnpm worktree:identity --check`：**408 正确 / 48 需处理**；0031 的 worktree 是 `user.*` 为空，靠 FD 显式 `-c` 兜底。
+  协议 §3.7 要求"身份由建工作区的动作写进该工作区，不靠 Agent 传参"——**这条没有全量落地**。
+  **要做什么**：① 查建 Task 的路径为什么漏（哪些分支/时机没写 `config.worktree`）；② 补上；③ 存量按 `--fix` 收口一次。
+  **判据**：`pnpm worktree:identity --check` → 0 需处理；新建 Task 后立刻检查为"正确"。
