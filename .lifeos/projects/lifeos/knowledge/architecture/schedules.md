@@ -78,7 +78,7 @@
 
 ## 7 执行器（T4 · `src/schedule-runner.ts`）
 
-> 实现：`src/schedule-runner.ts` + 接缝 `src/schedule-settle.ts`（终态写入注入）+ `src/schedule-fire.ts`（手动触发，T5 的文件）；测试 `test/schedule-runner.test.mjs`（14 条）。
+> 实现：`src/schedule-runner.ts` + 接缝 `src/schedule-settle.ts`（终态写入注入）+ `src/schedule-fire.ts`（手动触发，T5 的文件）；测试 `test/schedule-runner.test.mjs`（18 条）。
 
 ### 7.1 tick（60s 自排，`startScheduleRunner` 由 `main.ts` 一行启动；`LIFEOS_SCHEDULE_RUNNER=off` 时不启动）
 
@@ -88,7 +88,7 @@
 | ② 对账 | 仅首轮 | fold 后**所有** `dispatched` 行，`firedAt < PROCESS_STARTED_AT` → `failed_launch("进程中断")` | `reconcileInterrupted` :214 |
 | ③ 到期 | 每条 due | `dueAt = 最后一个 ≤ now 的计划时刻` → catchUp → coalesced → `fireDue` | `handleDue` :242 |
 | ④ 落盘 | 每轮 | `lastTickAt` → `state/schedules/.runner.json`（停摆检测基准） | `saveRunnerLastTick` |
-| ⑤ 兜底 | 每轮 | 扫盘（`listQueueOwners`）；**队首**是定时项且会话空闲 → `resumeQueue`；非 `session_running` 的失败 → 撤项 + 暂停 + 通知 | `sweepQueueBackstop` :499 |
+| ⑤ 兜底 | 每轮 | 扫盘（`listQueueOwners`）；**队首**是定时项且会话空闲 → `resumeQueue`；**`sent === false`**（不是 `!ok`——`resumeQueue` 只回 `session_running` 或 `{ok,sent}`）→ 撤项 + 暂停 + 通知；`!ok`（竞态）下个 tick 再看 | `sweepQueueBackstop` :499 |
 
 tick 与手动触发共用一把串行闸（`withTickGate`）——并发触发串行处理，不会两条投递同时判同一批调度。
 
@@ -103,7 +103,7 @@ tick 与手动触发共用一把串行闸（`withTickGate`）——并发触发�
 |---|---|---|
 | `dispatched` | tick 到期 / 手动触发，**投递前** | `fireDue` :317 |
 | `completed` / `aborted` / `failed` | 回合 finally（`ending` 三条路） | `agent-host.ts` :1681 → `settleTurn` :545 |
-| `failed_launch` | ①首轮对账 ②`deliver` 的 terminal ③`runTurn` 回报 `{ok:false}`（会话/队列下发）④队列单条下发失败/抛错 | `reconcileInterrupted` / `terminal` / `session-dispatch.ts:156` / `agent-host.ts:3029` / `queue-dispatch.ts:149,173` |
+| `failed_launch` | ①首轮对账 ②`deliver` 的 terminal（`session_not_found` / `cross_project` / `agent_archived` / `agent_not_found` 会同时暂停并通知）③`runTurn` 回报 `{ok:false}`（会话/队列下发）④队列单条下发失败/抛错 | `reconcileInterrupted` / `terminal` / `session-dispatch.ts:156` / `agent-host.ts:3029` / `queue-dispatch.ts:149,173` |
 | `missed` | tick 补账（none 整段 / latest 前面几个）+ 手动触发到期时补前面几个 | `handleDue` :255/:270 |
 | `coalesced` | tick 到期且队列**任意位置**已有本调度的未下发项 | `handleDue` :283 |
 | `cancelled` | `removeQueued` 删掉定时项（用户删 / delete / update 改 session 都走它） | `session-queue.ts:368` |
@@ -118,14 +118,10 @@ tick 与手动触发共用一把串行闸（`withTickGate`）——并发触发�
 
 ### 7.5 边界
 
-- **跨 project 的调度不支持**：读点用 `origin.task.projectId`，但写守卫的 `projectId` 固定在会话所属 project。跨 project 的调度会让守卫看错文档根（登记 todo，等架构师定边界）。
+- **跨 project 的调度 P1 不支持**（架构 2026-12-16 裁决）：`create` 侧由工具拒绝；runner 侧运行期兜底（`crossProjectOf` → `failed_launch(cross_project)` + 暂停 + 通知）。
+- **Agent 被归档 / 不存在**：`deliver` 先判 `readAgent().archivedAt`（读不到也算不可用）→ `failed_launch(agent_archived / agent_not_found)` + 暂停 + 通知（N4）。
 - 暂停通知用 `NoticeKind = "turn_error"`（不新增第五种）。
 - 一次运行超过间隔 = 背靠背（不堆积），与 v10 §12 一致。
-
-## 9 失效条件
-
-- `docs/14` 的 §2/§6 改了形状或时间语义 → 本文与实现一起改；
-- T3/T4 落地后，tick 的写点（`dispatched`/`missed`/`coalesced`）与工具的 `config_changed` 会补进「谁写」的链路。
 
 ## 8 8 个工具（T5，2026-12-16 落地）
 
@@ -158,3 +154,8 @@ tick 与手动触发共用一把串行闸（`withTickGate`）——并发触发�
 **权限**：7 个自用工具 `access:"all"`、schema 里**没有 `agent` 参数**（Pi 只按 schema 校验、不剥离未声明属性）；跨 Agent 只有 `lifeos_schedule_other`。判据单点在 `src/schedule-permission.ts` 的 `assertCanSchedule`（现在：自己恒可；跨 Agent = 持有 `lifeos_schedule_other`）。
 
 **`run` 的接缝**：投递的唯一实现在 runner。`src/schedule-fire.ts` 是唯一桥：runner 启动时 `registerManualScheduleFire(fireNow)`，工具调 `fireManualSchedule({agentId, scheduleId})`。参数带 `agentId` 是因为 id 不含 agent，而同一 feature 下两个 Agent 可以有同号 Task。
+
+## 9 失效条件
+
+- `docs/14` 的 §2/§6 改了形状或时间语义 → 本文与实现一起改；
+- tick 的写点（`dispatched`/`missed`/`coalesced`）与工具的 `config_changed` 已补进 §7.3 的「谁写」表；再改实现要同步改它。

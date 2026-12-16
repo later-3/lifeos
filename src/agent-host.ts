@@ -404,9 +404,11 @@ async function createHostedSession(
         if (origin?.kind === "schedule") return origin.task.taskId;
         return activeTaskIdOf(sessionManager, projectId) ?? activeTaskOf(sessionManager);
       },
-      // 当前 Task 的 feature（定时 T5）：`schedule.task` 是三元组。与 taskId **同一来源**（会话指针），
-      // 不另设第二份读法；它只用于工具内部组装，模型从不传。
+      // 当前 Task 的 feature（定时 T5）：`schedule.task` 是三元组。与 taskId **同一来源**——
+      // 定时轮按 origin（否则同号 Task 消歧会拿到会话指针的 feature，与 taskId 分叉）；其余轮读指针。
       get featureId(): string | undefined {
+        const origin = currentOriginOf(sessionManager);
+        if (origin?.kind === "schedule") return origin.task.featureId;
         return activeScopeOf(sessionManager, projectId).featureId;
       },
       // 本会话的条目写入器（Task 0034 · P1 · P0-1）：ask/send 要用它落 `lifeos_peer_call`，

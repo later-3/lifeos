@@ -25,6 +25,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { writeTextAtomic } from "./atomic-file.ts";
 import { resolveHome } from "./home.ts";
+import { readAgent } from "./agents.ts";
 import { log } from "./logging.ts";
 import { appendNotice } from "./notices.ts";
 import { cwdOfProject } from "./projects.ts";
@@ -349,6 +350,16 @@ type DeliverOutcome = { kind: "dispatched" } | { kind: "queued" } | { kind: "fai
  */
 async function deliver(schedule: Schedule, run: Run): Promise<DeliverOutcome> {
   /*
+   * Agent 已归档 / 已不存在（N4，检视 P1-2）：“Agent 被归档”是 v10 点名要暂停的一种失败，
+   * 而 `session_not_found` 只盖了“会话被删”。归档的 Agent 定时若照旧投递，会话还能装载、工具还能跑——
+   * 等于“删了它但它还在自己醒来”。与 `session_not_found` 同口径：failed_launch + 暂停 + 通知。
+   */
+  const unavailable = await agentUnavailableOf(schedule);
+  if (unavailable !== undefined) {
+    await terminal(schedule, run, unavailable.code, unavailable.detail);
+    return { kind: "failed", reason: unavailable.code };
+  }
+  /*
    * 跨 project 调度的运行期兜底（architect 2026-12-16 裁决：P1 不支持，create 侧由 T5 拒；
    * 这里盖“老数据 / 手改定义”）。写守兵的 `projectId` 固定在会话所属 project，
    * 跨 project 时会按错的文档根放行/拒绝——宁可暂停也不能静默跑错根。
@@ -408,6 +419,23 @@ async function deliver(schedule: Schedule, run: Run): Promise<DeliverOutcome> {
 }
 
 /**
+ * Agent 不可用（归档 / 不存在）的判据（N4）。返回 `{code, detail}`；可用 → undefined。
+ *
+ * “不存在”也算：一个连 agent.json 都读不到的 agentId 一定跑不了（与归档同属“这个主体不在了”），
+ * 但码分开写，排查时能分清“被归档”与“家目录不完整”。
+ */
+async function agentUnavailableOf(schedule: Schedule): Promise<{ code: string; detail: string } | undefined> {
+  const agent = await readAgent(schedule.agentId).catch(() => undefined);
+  if (agent === undefined) {
+    return { code: "agent_not_found", detail: `Agent ${schedule.agentId} 不存在（agent.json 读不到）` };
+  }
+  if (agent.archivedAt !== undefined) {
+    return { code: "agent_archived", detail: `Agent ${schedule.agentId} 已归档（${agent.archivedAt}）` };
+  }
+  return undefined;
+}
+
+/**
  * 跨 project 调度的判据（返回可读的差异描述；同 project / 判不出来 → undefined）。
  *
  * 为什么“判不出来”不拦：会话不存在时要让 `dispatchToSession` 报 `session_not_found`
@@ -444,9 +472,17 @@ async function resolveSession(schedule: Schedule): Promise<{ sessionId: string; 
 }
 
 /**
- * 记终态；**只有** `session_not_found` 与 `cross_project` 额外 paused（否则每 tick 报一次），且必须写通知（N4）。
- * `cross_project`：P1 不支持跨 project 调度（architect 2026-12-16 裁决）——运行期兜底，写明差在哪。
+ * 记终态；**只有** `session_not_found` / `cross_project` / `agent_archived` / `agent_not_found` 额外 paused
+ *（否则每 tick 报一次），且必须写通知（N4）。它们都是“这个实体不在了 / 不能在这里跑”，重试不会变好。
+ * `backend_draining` 等罕见竞态：只记终态，**不暂停**（下一轮照常触发）。
  */
+const PAUSING_CODES: ReadonlySet<string> = new Set([
+  "session_not_found",
+  "cross_project",
+  "agent_archived",
+  "agent_not_found",
+]);
+
 async function terminal(schedule: Schedule, run: Run, code: string, detail?: string): Promise<void> {
   const error = detail === undefined ? code : `${code}: ${detail}`;
   await appendRun(schedule, {
@@ -460,7 +496,7 @@ async function terminal(schedule: Schedule, run: Run, code: string, detail?: str
   void log.warn("schedule", "deliver", "定时唤醒没有发出去", {
     details: { id: schedule.id, agentId: schedule.agentId, seq: run.seq, code },
   });
-  if (code === "session_not_found" || code === "cross_project") {
+  if (PAUSING_CODES.has(code)) {
     if (!schedule.paused) {
       schedule.paused = true;
       await writeSchedule(schedule);
@@ -470,7 +506,6 @@ async function terminal(schedule: Schedule, run: Run, code: string, detail?: str
       text: `定时任务「${schedule.title ?? schedule.itemId}」已暂停：${error}`,
     });
   }
-  // backend_draining 等罕见竞态：只记终态，**不暂停**（下一轮照常触发）。
 }
 
 // ── 唤醒文案（v10 §4.1） ────────────────────────────────────────────────────
@@ -535,15 +570,26 @@ async function sweepQueueBackstop(): Promise<void> {
       const head = queue?.items[0];
       if (head === undefined || head.from.kind !== "schedule") continue;
       const result = await resumeQueue(agentId, sessionId);
-      if (result.ok) continue;
-      if (result.code === "session_running") continue;
-      // session_not_found / 其它：撤项（removeQueued 自己会记 cancelled）+ 暂停 + 一条用户可见通知。
+      /*
+       * `resumeQueue` 的真实返回形状（检视 P1-3）：只有 `{ok:false, code:"session_running"}` 与 `{ok:true, sent}`
+       * —— **不会**返回 `!ok` 的 `session_not_found`。下发失败（会话装载不到 / 占位失败）的信号是
+       * `sent === false`：`dispatchPendingAfterTurn` 返回 0，队列项已被 `dispatchWithFallback` 放回队首。
+       * 旧写法判 `!result.ok` 是**死代码**：孤儿队列每 60s 重试一次，同一 seq 的 failed_launch 无止境累积、
+       * 通知中心每 tick 多一条、调度永不暂停。
+       */
+      if (!result.ok) continue;   // 只有 session_running（竞态）→ 下个 tick 再看
+      if (result.sent) continue;  // 真的发出去了
+      // sent === false：这一条没发出去。先排除“下发瞬间被占”的竞态，再确认队首仍是它（不撤别人的项）。
+      if (sessionBusyOf(agentId, sessionId)) continue;
+      const current = (await readQueue(agentId, sessionId).catch(() => undefined))?.items[0];
+      if (current === undefined || current.id !== head.id) continue;
+      // 会话真的不可用：撤项（removeQueued 自己会记 cancelled）+ 暂停 + 一条用户可见通知。
       await removeQueued(agentId, sessionId, head.id).catch(() => undefined);
-      await pauseScheduleOf(head.from, result.code);
+      await pauseScheduleOf(head.from, "launch_failed");
       await appendNotice(agentId, {
         kind: "turn_error",
         sessionId,
-        text: `定时唤醒发不出去（${result.code}）：${head.text.slice(0, 60)}`,
+        text: `定时唤醒发不出去（会话不可用）：${head.text.slice(0, 60)}`,
       });
     } catch (error) {
       void log.warn("schedule", "backstop", "兜底下发失败，跳过这个会话", {
@@ -644,8 +690,12 @@ async function cancelled(origin: ScheduledOrigin, reason: string): Promise<void>
   if (schedule === undefined) return;
   const folded = foldRuns(await readRuns(schedule));
   const existing = folded.find((row) => row.seq === origin.seq);
-  // 幂等：T5 的 delete/update 也会按 seq 补记；先到者落盘，后到者跳过（不出两行同 seq 的 cancelled）。
-  if (existing !== undefined && existing.state !== "dispatched") return;
+  /*
+   * 幂等：T5 的 delete/update 也会按 seq 补记；先到者落盘，后到者跳过。
+   * `failed_launch` 允许被覆盖：撤项发生在一次失败的下发之后（`dispatchWithFallback` 先记了 failed_launch），
+   * “取消”是更晚、更终局的结局——否则 folded 会永远停在 failed_launch（检视 P1-3 的孤儿队列场景）。
+   */
+  if (existing !== undefined && existing.state !== "dispatched" && existing.state !== "failed_launch") return;
   const now = new Date().toISOString();
   await appendRun(schedule, {
     seq: origin.seq,

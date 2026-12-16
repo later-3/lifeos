@@ -46,6 +46,11 @@ async function freshHome(prefix) {
   home = await mkdtemp(join(tmpdir(), prefix));
   await installHome(process.cwd(), home);
   process.env.LIFEOS_HOME = home;
+  // 生产里每个 agentId 都有 agent.json（新判据 agentUnavailableOf 会读它）；纯账本用例也造一份，
+  // 否则所有 deliver 都会先命中 agent_not_found，测不到原本想测的分支。
+  const { writeAgent } = await import("../src/agents.ts");
+  await mkdir(join(home, "agents", "agentA"), { recursive: true });
+  await writeAgent({ id: "agentA", name: "Agent A" });
   return home;
 }
 
@@ -450,6 +455,84 @@ test("跨 project 调度（P1 不支持）：运行期兜底 failed_launch(cross
   const { readNotices } = await import("../src/notices.ts");
   const notices = (await readNotices(agentId)).items;
   assert.ok(notices.filter((notice) => notice.text.includes("cross_project")).length >= 2, "两条都写了用户可见通知");
+});
+
+test("P1-2 Agent 被归档：到点不投递，failed_launch(agent_archived) + 暂停 + 通知（N4）", async () => {
+  const { agentId, sid, prompts } = await setupServer("lifeos-runner-archived-");
+  const { readAgent, writeAgent } = await import("../src/agents.ts");
+  const record = await readAgent(agentId);
+  assert.ok(record !== undefined);
+  await writeAgent({ ...record, archivedAt: new Date().toISOString() });
+
+  const schedule = await seed(def({
+    agentId,
+    task: TASK,
+    session: { kind: "pinned", sessionId: sid },
+    nextRunAt: new Date(Date.now() - 1_000).toISOString(),
+  }));
+  const runner = await import("../src/schedule-runner.ts");
+  runner.resetScheduleRunnerForTest();
+  await runner.tickOnceForTest();
+
+  await waitFor(async () => (await foldedRuns(schedule)).some((row) => row.state === "failed_launch"), "failed_launch");
+  const row = (await foldedRuns(schedule)).find((r) => r.state === "failed_launch");
+  assert.match(row.error, /^agent_archived:/, "码要能分辨「归档」而不是泛化失败");
+  const state = (await lib()).cachedSchedule(agentId, schedule.id);
+  assert.equal(state.paused, true, "归档的 Agent 定时必须暂停（不能每 tick 报一次）");
+  assert.equal(prompts.length, 0, "归档的 Agent 不该再被唤醒");
+  const { readNotices } = await import("../src/notices.ts");
+  assert.ok((await readNotices(agentId)).items.some((notice) => notice.text.includes("agent_archived")), "必须写用户可见通知");
+});
+
+test("P1-2b Agent 不存在（agent.json 读不到）：同样不投递，failed_launch(agent_not_found) + 暂停", async () => {
+  await freshHome("lifeos-runner-noagent-");
+  const schedule = await seed(def({
+    agentId: "agent-gone",
+    session: { kind: "pinned", sessionId: "sess-missing" },
+    nextRunAt: new Date(Date.now() - 1_000).toISOString(),
+  }));
+  const runner = await import("../src/schedule-runner.ts");
+  runner.resetScheduleRunnerForTest();
+  await runner.tickOnceForTest();
+  const row = (await foldedRuns(schedule)).find((r) => r.state === "failed_launch");
+  assert.match(row.error, /^agent_not_found:/);
+  assert.equal((await lib()).cachedSchedule("agent-gone", schedule.id).paused, true);
+});
+
+test("P1-3 孤儿队列（会话已不存在）：1 tick 撤项 + cancelled + paused + 通知；再跑一 tick 不新增", async () => {
+  await freshHome("lifeos-runner-orphan-");
+  const schedule = await seed(def({
+    session: { kind: "pinned", sessionId: "sess-orphan" },
+    nextRunAt: new Date(Date.now() + 3_600_000).toISOString(), // 不到期：只走兜底
+  }));
+  const { appendRun } = await lib();
+  const plannedAt = new Date(Date.now() - 3_000).toISOString();
+  await appendRun(schedule, { seq: 1, state: "dispatched", plannedAt, firedAt: plannedAt, dueReason: "timer" });
+
+  const sq = await import("../src/session-queue.ts");
+  await sq.enqueue("agentA", "sess-orphan", { text: "wake", from: scheduleOrigin(schedule, 1) });
+
+  const runner = await import("../src/schedule-runner.ts");
+  runner.resetScheduleRunnerForTest();
+  await runner.tickOnceForTest();
+
+  assert.equal((await sq.readQueue("agentA", "sess-orphan")).items.length, 0, "孤儿队列项必须被撤掉");
+  const rows = await foldedRuns(schedule);
+  const cancelled = rows.filter((row) => row.state === "cancelled");
+  assert.equal(cancelled.length, 1, "该 seq 落一行 cancelled");
+  assert.equal(cancelled[0].seq, 1);
+  assert.equal((await lib()).cachedSchedule("agentA", schedule.id).paused, true, "调度必须暂停（不能每 tick 重试）");
+
+  const { readNotices } = await import("../src/notices.ts");
+  const firstNotices = (await readNotices("agentA")).items;
+  assert.equal(firstNotices.filter((notice) => notice.text.startsWith("定时唤醒发不出去")).length, 1, "兜底写一条明确的用户可见通知");
+
+  // 第二个 tick：不再新增（旧实现会每 60s 重复一次）
+  const rawBefore = await (await lib()).readRuns(schedule);
+  await runner.tickOnceForTest();
+  const rawAfter = await (await lib()).readRuns(schedule);
+  assert.equal(rawAfter.length, rawBefore.length, "运行记录不再增长（failed_launch / cancelled 都不重复写）");
+  assert.equal((await readNotices("agentA")).items.length, firstNotices.length, "通知不再增加");
 });
 
 // ─────────────────────────────────────────────────────────────
