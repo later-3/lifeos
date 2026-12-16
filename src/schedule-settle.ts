@@ -34,6 +34,11 @@ export type ScheduleSettleHooks = {
   launchFailed: (origin: ScheduledOrigin, reason: string) => Promise<void>;
   /** 排队中的定时项被撤销（用户删除 / delete / update 改 session）：记 cancelled。 */
   cancelled: (origin: ScheduledOrigin, reason: string) => Promise<void>;
+  /**
+   * 让它停：paused + 一条用户可见通知（N4）。
+   * 用在“已入队的唤醒又赶上 Agent 被归档” —— 那条还没起轮，不能只丢消息不解释。
+   */
+  pause: (origin: ScheduledOrigin, code: string) => Promise<void>;
 };
 
 let hooks: ScheduleSettleHooks | undefined;
@@ -70,4 +75,8 @@ export async function settleScheduleLaunchFailed(origin: ScheduledOrigin, reason
 
 export async function settleScheduleCancelled(origin: ScheduledOrigin, reason: string): Promise<void> {
   await guarded("cancelled", (h) => h.cancelled(origin, reason));
+}
+
+export async function pauseScheduleWake(origin: ScheduledOrigin, code: string): Promise<void> {
+  await guarded("pause", (h) => h.pause(origin, code));
 }

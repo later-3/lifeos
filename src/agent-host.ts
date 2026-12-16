@@ -52,7 +52,7 @@ export type { AgentEvent } from "./events.ts";
 export type { RunSnapshot } from "./session-runtime.ts";
 
 import { activeScopeOf, activeTaskIdOf, setSessionScope, type SessionScope } from "./session-scope.ts";
-import { settleScheduleLaunchFailed, settleScheduleTurn } from "./schedule-settle.ts";
+import { pauseScheduleWake, settleScheduleLaunchFailed, settleScheduleTurn } from "./schedule-settle.ts";
 import { readInvite as readGuestInvite } from "./guest/invites.ts";
 import { DEFAULT_FEATURE_ID, readFeatureTitle } from "./feature.ts";
 
@@ -2993,6 +2993,26 @@ function textOf(message: unknown): string {
  */
 setQueueDispatcher(
   async ({ agentId, sessionId, text, from, images, receiptTargets, delegateTargets, batchSize }) => {
+    /*
+     * 已入队又赶上 Agent 被归档 / 不存在（Wave 2 P2-③）：队列项不是“已经发出去的消息”，
+     * 它是**尚未起轮的待办**——对归档的 Agent 起一轮 = “删了它但它还在自己醒来”。
+     * 队列下发器是入队消息起轮的**唯一入口**（api 2.7），所以拦在这里：
+     * 记 failed_launch（run 不能停在 dispatched）+ 暂停 + 通知，然后**消费掉这一条**
+     * （返回 "dropped"：不恢复、不重试、不记投递；不选“已入队的轮不撤”——那会让归档后的
+     * 一次真实模型调用仍然发生，与 N4 的目的相反）。
+     */
+    if (from.kind === "schedule") {
+      const agent = await readAgent(from.agentId).catch(() => undefined);
+      if (agent === undefined || agent.archivedAt !== undefined) {
+        const code = agent === undefined ? "agent_not_found" : "agent_archived";
+        await settleScheduleLaunchFailed(from, code);
+        await pauseScheduleWake(from, code);
+        void log.warn("agent-host", "queueDispatch", "定时唤醒的目标 Agent 已不可用，丢弃这一条", {
+          agentId, sessionId, details: { code, scheduleId: from.scheduleId },
+        });
+        return "dropped";
+      }
+    }
     /*
      * 先把会话**装载进内存**再占位：`reserveTurn` 只查内存忙标记，
      * 而一条"上次进程建的、本进程还没读过"的会话对它来说永远是空闲的 ——

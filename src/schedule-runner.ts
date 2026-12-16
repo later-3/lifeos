@@ -132,6 +132,11 @@ export async function tickOnceForTest(): Promise<void> {
   await withTickGate(() => tickBody());
 }
 
+/** 仅测试用：只跑第 ⑤ 段兜底（不重排），用于验证冻结闸与孤儿队列的判定。 */
+export async function sweepQueueBackstopForTest(): Promise<void> {
+  await sweepQueueBackstop();
+}
+
 /** 仅测试用：把 runner 的进程内状态归零（模拟重启；不重排、不卸载手动入口）。 */
 export function resetScheduleRunnerForTest(): void {
   firstTick = true;
@@ -180,15 +185,22 @@ async function tickBody(): Promise<void> {
   }
 
   // ③ 到期（统一一处）。单条抛错不能中断整轮。
-  for (const schedule of all) {
+  for (const snapshot of all) {
     try {
-      if (cachedSchedule(schedule.agentId, schedule.id) === undefined) continue; // 迭代期间被工具删掉
+      /*
+       * ★ 取 Map 里的**当前对象**，不用 listSchedules() 的快照（Wave 2 P2-①）：
+       * 工具 update 可能已整体替换对象（新对象写回 Map）——这时快照是旧对象，
+       * 拿它推进 seq/nextRunAt 会把 update 的字段覆盖回旧值（竞态下静默丢一次修改）。
+       * 删除也在这里一并判（迭代期间被工具删掉 → undefined）。
+       */
+      const schedule = cachedSchedule(snapshot.agentId, snapshot.id);
+      if (schedule === undefined) continue;
       if (schedule.paused || schedule.nextRunAt === null) continue;
       if (Date.parse(schedule.nextRunAt) > now) continue;
       await handleDue(schedule, now);
     } catch (error) {
       void log.warn("schedule", "tick", "单条处理失败，跳过（不影响其它调度）", {
-        details: { id: schedule.id, agentId: schedule.agentId, message: error instanceof Error ? error.message : String(error) },
+        details: { id: snapshot.id, agentId: snapshot.agentId, message: error instanceof Error ? error.message : String(error) },
       });
     }
   }
@@ -562,6 +574,8 @@ function formatLocal(iso: string): string {
  * `session_not_found` → 撤项 + 暂停 + 通知；`session_running` → 竞态，下个 tick 再看。
  */
 async function sweepQueueBackstop(): Promise<void> {
+  // 冻结（重启中）：不记账不推进（N11）。tick 开头判过一次，但扫盘前可能刚开始冻结。
+  if (isFrozen()) return;
   const owners = await listQueueOwners().catch(() => []);
   for (const { agentId, sessionId } of owners) {
     try {
@@ -581,6 +595,11 @@ async function sweepQueueBackstop(): Promise<void> {
       if (result.sent) continue;  // 真的发出去了
       // sent === false：这一条没发出去。先排除“下发瞬间被占”的竞态，再确认队首仍是它（不撤别人的项）。
       if (sessionBusyOf(agentId, sessionId)) continue;
+      /*
+       * ★ 冻结闸（Wave 2 P2-②）：`sent===false` 也可能是“下发时后端已开始重启”（reserveTurn 被冻结闸拒）。
+       * 那不是会话不可用——撤项 + 暂停会把一次正常重启误诊成孤儿队列（违 N11）。
+       */
+      if (isFrozen()) continue;
       const current = (await readQueue(agentId, sessionId).catch(() => undefined))?.items[0];
       if (current === undefined || current.id !== head.id) continue;
       // 会话真的不可用：撤项（removeQueued 自己会记 cancelled）+ 暂停 + 一条用户可见通知。
@@ -597,6 +616,23 @@ async function sweepQueueBackstop(): Promise<void> {
       });
     }
   }
+}
+
+/**
+ * 暂停并写一条用户可见通知（N4）。队列下发器在“已入队又赶上 Agent 归档”时用它
+ * —— 与 `terminal` 的暂停同口径，但对象是“还没起轮的那条”。
+ */
+async function pauseFor(origin: ScheduledOrigin, code: string): Promise<void> {
+  const schedule = await readSchedule(origin.agentId, origin.scheduleId).catch(() => undefined);
+  if (schedule === undefined) return;
+  if (!schedule.paused) {
+    schedule.paused = true;
+    await writeSchedule(schedule);
+  }
+  await appendNotice(schedule.agentId, {
+    kind: "turn_error",
+    text: `定时任务「${schedule.title ?? schedule.itemId}」已暂停：${code}`,
+  });
 }
 
 async function pauseScheduleOf(origin: ScheduledOrigin, reason: string): Promise<void> {
@@ -730,11 +766,14 @@ async function baseOfSeq(schedule: Schedule, seq: number): Promise<{ plannedAt: 
  * 与 tick 共用 `ticking` 闸：并发触发串行处理，不会两条投递同时判同一个调度。
  */
 async function fireNow(input: ManualScheduleFireInput): Promise<ManualFireResult> {
-  const resolved = await resolveManualInput(input);
-  if ("error" in resolved) return resolved.error;
-  const schedule = resolved.schedule;
-
   return await withTickGate(async (): Promise<ManualFireResult> => {
+    /*
+     * ★ 闸内重读（Wave 2 P2-①）：等闸期间工具可能 update 过这个调度（对象会被整体替换）——
+     * 闸外读到的旧对象会让这次手动执行把旧字段写回。
+     */
+    const resolved = await resolveManualInput(input);
+    if ("error" in resolved) return resolved.error;
+    const schedule = resolved.schedule;
     if (isFrozen()) {
       return { ok: false, code: "backend_draining", message: "后端正在重启，稍后再试" };
     }
@@ -818,7 +857,7 @@ export function startScheduleRunner(): void {
 }
 
 // 终态写者的注入（模块加载即生效：settle 只写已有调度的运行记录，不依赖 runner 是否启动）。
-setScheduleSettleHooks({ settleTurn, launchFailed, cancelled });
+setScheduleSettleHooks({ settleTurn, launchFailed, cancelled, pause: pauseFor });
 
 /** 仅测试用：手动触发的实现本体（不经过 `schedule-fire` 的注册/未注册分支）。 */
 export const fireNowForTest = fireNow;

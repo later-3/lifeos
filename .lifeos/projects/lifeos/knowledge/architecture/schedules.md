@@ -78,35 +78,36 @@
 
 ## 7 执行器（T4 · `src/schedule-runner.ts`）
 
-> 实现：`src/schedule-runner.ts` + 接缝 `src/schedule-settle.ts`（终态写入注入）+ `src/schedule-fire.ts`（手动触发，T5 的文件）；测试 `test/schedule-runner.test.mjs`（18 条）。
+> 实现：`src/schedule-runner.ts` + 接缝 `src/schedule-settle.ts`（终态写入注入）+ `src/schedule-fire.ts`（手动触发，T5 的文件）；测试 `test/schedule-runner.test.mjs`（20 条）。
 
 ### 7.1 tick（60s 自排，`startScheduleRunner` 由 `main.ts` 一行启动；`LIFEOS_SCHEDULE_RUNNER=off` 时不启动）
 
 | 段 | 时机 | 动作 | 位置 |
 |---|---|---|---|
-| ① 冻结闸 | 每轮开头 | `isFrozen()` → 整轮跳过，不记账不推进（N11） | `tickBody` :169 |
-| ② 对账 | 仅首轮 | fold 后**所有** `dispatched` 行，`firedAt < PROCESS_STARTED_AT` → `failed_launch("进程中断")` | `reconcileInterrupted` :214 |
-| ③ 到期 | 每条 due | `dueAt = 最后一个 ≤ now 的计划时刻` → catchUp → coalesced → `fireDue` | `handleDue` :242 |
+| ① 冻结闸 | 每轮开头 | `isFrozen()` → 整轮跳过，不记账不推进（N11） | `tickBody` :170 |
+| ② 对账 | 仅首轮 | fold 后**所有** `dispatched` 行，`firedAt < PROCESS_STARTED_AT` → `failed_launch("进程中断")` | `reconcileInterrupted` :227 |
+| ③ 到期 | 每条 due | `dueAt = 最后一个 ≤ now 的计划时刻` → catchUp → coalesced → `fireDue` | `handleDue` :255 |
 | ④ 落盘 | 每轮 | `lastTickAt` → `state/schedules/.runner.json`（停摆检测基准） | `saveRunnerLastTick` |
-| ⑤ 兜底 | 每轮 | 扫盘（`listQueueOwners`）；**队首**是定时项且会话空闲 → `resumeQueue`；**`sent === false`**（不是 `!ok`——`resumeQueue` 只回 `session_running` 或 `{ok,sent}`）→ 撤项 + 暂停 + 通知；`!ok`（竞态）下个 tick 再看 | `sweepQueueBackstop` :499 |
+| ⑤ 兜底 | 每轮 | 扫盘（`listQueueOwners`）；**队首**是定时项且会话空闲 → `resumeQueue`；**`sent === false`**（不是 `!ok`——`resumeQueue` 只回 `session_running` 或 `{ok,sent}`）→ 撤项 + 暂停 + 通知；`!ok`（竞态）与 `isFrozen()`（重启中）都下个 tick 再看 | `sweepQueueBackstop` :576 |
 
 tick 与手动触发共用一把串行闸（`withTickGate`）——并发触发串行处理，不会两条投递同时判同一批调度。
 
 ### 7.2 两条实现级事实（容易改错）
 
-1. **推进 `nextRunAt` 在投递之前**：`dispatchToSession` 不等整轮结束，失败结算可能先于 tick 写盘；先推进后，`settleTurn` 的 `min(现有, now+backoff)` 才有效（`fireDue` :317）。
+1. **推进 `nextRunAt` 在投递之前**：`dispatchToSession` 不等整轮结束，失败结算可能先于 tick 写盘；先推进后，`settleTurn` 的 `min(现有, now+backoff)` 才有效（`fireDue` :330）。
 2. **终态行保留 `plannedAt`/`firedAt`**（取同 seq 的 `dispatched` 行），结束时刻写 `endedAt`：`foldRuns` 同 seq 取最后一行，不保留就把“何时下发”覆成“何时结算”了。
 
 ### 7.3 九个状态的写者（一条一处）
 
 | 状态 | 谁在什么时机写 | 位置 |
 |---|---|---|
-| `dispatched` | tick 到期 / 手动触发，**投递前** | `fireDue` :317 |
-| `completed` / `aborted` / `failed` | 回合 finally（`ending` 三条路） | `agent-host.ts` :1681 → `settleTurn` :545 |
-| `failed_launch` | ①首轮对账 ②`deliver` 的 terminal（`session_not_found` / `cross_project` / `agent_archived` / `agent_not_found` 会同时暂停并通知）③`runTurn` 回报 `{ok:false}`（会话/队列下发）④队列单条下发失败/抛错 | `reconcileInterrupted` / `terminal` / `session-dispatch.ts:156` / `agent-host.ts:3029` / `queue-dispatch.ts:149,173` |
-| `missed` | tick 补账（none 整段 / latest 前面几个）+ 手动触发到期时补前面几个 | `handleDue` :255/:270 |
-| `coalesced` | tick 到期且队列**任意位置**已有本调度的未下发项 | `handleDue` :283 |
+| `dispatched` | tick 到期 / 手动触发，**投递前** | `fireDue` :330 |
+| `completed` / `aborted` / `failed` | 回合 finally（`ending` 三条路） | `agent-host.ts` :1688 → `settleTurn` :657 |
+| `failed_launch` | ①首轮对账 ②`deliver` 的 terminal（`session_not_found` / `cross_project` / `agent_archived` / `agent_not_found` 会同时暂停并通知）③`runTurn` 回报 `{ok:false}`（会话/队列下发）④队列单条下发失败/抛错 | `reconcileInterrupted` / `terminal` / `session-dispatch.ts:156` / `agent-host.ts:3008,3059` / `queue-dispatch.ts:151,185` |
+| `missed` | tick 补账（none 整段 / latest 前面几个）+ 手动触发到期时补前面几个 | `handleDue` :268/:287 |
+| `coalesced` | tick 到期且队列**任意位置**已有本调度的未下发项 | `handleDue` :299 |
 | `cancelled` | `removeQueued` 删掉定时项（用户删 / delete / update 改 session 都走它） | `session-queue.ts:368` |
+| （队列消费） | 已入队的唤醒又赶上 Agent 归档 → 队列下发器记 `failed_launch(agent_archived)` + 暂停 + 通知，返回 `dropped`（不恢复不重试、不起轮） | `agent-host.ts:3008` / `queue-dispatch.ts:151` |
 | `config_changed` | `lifeos_schedule_update`（T5） | — |
 
 `sessionMeta.activeTaskId` 与会话列表**不**按 origin 读（仍读指针）；按 origin 的只有四处：`getParts`、写守卫 `getTaskId`/`getFeatureId`、`customTools.taskId`（`agent-host.ts` :317/:352/:360/:402）。
@@ -125,7 +126,7 @@ tick 与手动触发共用一把串行闸（`withTickGate`）——并发触发�
 
 ## 8 8 个工具（T5，2026-12-16 落地）
 
-实现：`src/agent-tools.ts`（工具定义 + 共用的操作函数）· 测试：`test/schedule-tools.test.mjs`（17 条）。
+实现：`src/agent-tools.ts`（工具定义 + 共用的操作函数）· 测试：`test/schedule-tools.test.mjs`（21 条）。
 
 | 工具 | 作用 | 关键事实 |
 |---|---|---|

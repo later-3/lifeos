@@ -571,6 +571,65 @@ test("#9 createSession(…, scope)：新会话指针落在被调度的 feature/t
   assert.equal(scope.taskId, TASK.taskId);
 });
 
+test("P2-② 冻结时兜底不撤项不暂停（sent===false 不等于会话不可用，N11）", async () => {
+  await freshHome("lifeos-runner-freeze-sweep-");
+  const schedule = await seed(def({
+    session: { kind: "pinned", sessionId: "sess-orphan" },
+    nextRunAt: new Date(Date.now() + 3_600_000).toISOString(),
+  }));
+  const { appendRun } = await lib();
+  await appendRun(schedule, { seq: 1, state: "dispatched", plannedAt: new Date(Date.now() - 3_000).toISOString(), firedAt: new Date(Date.now() - 3_000).toISOString(), dueReason: "timer" });
+  const sq = await import("../src/session-queue.ts");
+  await sq.enqueue("agentA", "sess-orphan", { text: "wake", from: scheduleOrigin(schedule, 1) });
+
+  const runner = await import("../src/schedule-runner.ts");
+  const { setFrozen } = await import("../src/session-runtime.ts");
+  setFrozen(true);
+  try {
+    await runner.sweepQueueBackstopForTest();
+    assert.equal((await sq.readQueue("agentA", "sess-orphan")).items.length, 1, "冻结期不撤项");
+    assert.equal((await lib()).cachedSchedule("agentA", schedule.id).paused, false, "冻结期不暂停");
+  } finally {
+    setFrozen(false);
+  }
+  // 解冻后同一条兜底照常收口（证明上面的“不动”是冻结闸，而不是判断本身失效）
+  await runner.sweepQueueBackstopForTest();
+  assert.equal((await sq.readQueue("agentA", "sess-orphan")).items.length, 0, "解冻后照常撤项");
+});
+
+test("P2-③ 已入队的唤醒又赶上 Agent 归档：队列下发器拦下（dropped），failed_launch + 暂停 + 通知、不起轮", async () => {
+  const { agentId, sid, prompts } = await setupServer("lifeos-runner-queued-archived-");
+  const { readAgent, writeAgent } = await import("../src/agents.ts");
+  const record = await readAgent(agentId);
+  await writeAgent({ ...record, archivedAt: new Date().toISOString() });
+
+  const schedule = await seed(def({
+    agentId,
+    task: TASK,
+    session: { kind: "pinned", sessionId: sid },
+    nextRunAt: new Date(Date.now() + 3_600_000).toISOString(),
+  }));
+  const { appendRun } = await lib();
+  await appendRun(schedule, { seq: 1, state: "dispatched", plannedAt: new Date(Date.now() - 3_000).toISOString(), firedAt: new Date(Date.now() - 3_000).toISOString(), dueReason: "timer" });
+
+  const sq = await import("../src/session-queue.ts");
+  await sq.enqueue(agentId, sid, { text: "wake", from: scheduleOrigin(schedule, 1) });
+
+  const { resumeQueue } = await import("../src/agent-host.ts");
+  const result = await resumeQueue(agentId, sid);
+  assert.equal(result.ok, true);
+  assert.equal(result.sent, false, "没有起轮");
+
+  await waitFor(async () => (await foldedRuns(schedule)).some((row) => row.state === "failed_launch"), "failed_launch 落盘");
+  const row = (await foldedRuns(schedule)).find((r) => r.state === "failed_launch");
+  assert.equal(row.error, "agent_archived", "队列路径的失败码（详细程度由 resolveSession 决定）");
+  assert.equal((await lib()).cachedSchedule(agentId, schedule.id).paused, true, "暂停（后续到点也不再唤醒）");
+  assert.equal(prompts.length, 0, "归档的 Agent 不该起轮");
+  assert.equal((await sq.readQueue(agentId, sid)).items.length, 0, "这一条被消费掉（不恢复、不重试）");
+  const { readNotices } = await import("../src/notices.ts");
+  assert.ok((await readNotices(agentId)).items.some((notice) => notice.text.includes("agent_archived")), "写用户可见通知");
+});
+
 // ─────────────────────────────────────────────────────────────
 // #15 批边界：定时项永不进合成批
 // ─────────────────────────────────────────────────────────────

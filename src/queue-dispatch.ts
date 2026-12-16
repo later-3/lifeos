@@ -80,9 +80,11 @@ export type DispatchPayload = {
 /**
  * 下发实现（由 agent-host 注入）。
  *
- * 返回 `"sent"` 表示这一批/这一条真的开始跑了；`"failed"` 表示下发失败（队列已弹出，不塞回去）。
+ * 返回 `"sent"` 表示这一批/这一条真的开始跑了；`"failed"` 表示下发失败（队列已弹出，不塞回去）；
+ * `"dropped"` 表示**这一条被消费但故意不起轮**（发起方已不可用，如定时唤醒遇上 Agent 被归档）——
+ * 不恢复、不重试、不记投递（那一次没“发出”）。记录与通知由发起方（agent-host 的队列下发器）写。
  */
-export type DispatchImpl = (input: DispatchPayload) => Promise<"sent" | "failed">;
+export type DispatchImpl = (input: DispatchPayload) => Promise<"sent" | "failed" | "dropped">;
 
 let dispatchImpl: DispatchImpl | undefined;
 /** 失败通知的实现（由 agent-host 注入；缺失时只记日志）。 */
@@ -157,6 +159,16 @@ async function dispatchWithFallback(input: {
       });
       return 0;
     }
+    if (outcome === "dropped") {
+      /*
+       * 已消费但不起轮（P2-③）：不算“发出去了”（不写 delivered），也不放回（会每轮重试）。
+       * 为什么不是 `failed`：failed 的语义是“没发出去、放回队列等重试”，而这一条**本来就不该再试**。
+       */
+      void log.info("queue", "dispatchPendingAfterTurn", "队列项已消费但未起轮（发起方不可用）", {
+        agentId, sessionId, details: { itemId: head.id, from: head.from, reason },
+      });
+      return 0;
+    }
     // 投递留痕（0043 · #142）：成功了才写；永不抛（内部 catch），再拉一道防御——
     // 它若抛，外层 catch 会把**已发出**的这条 restore 回队列 → 真正的重复投递。
     await markDelivered(agentId, sessionId, [head]).catch(() => undefined);
@@ -213,6 +225,13 @@ async function dispatchBatchWithFallback(input: {
   };
   try {
     const outcome = await dispatchImpl(payload);
+    if (outcome === "dropped") {
+      // 批里出现 dropped 在当前设计里不可达（定时项永不进合成批）；真出现就整批不重试（记录由发起方写）。
+      void log.warn("queue", "dispatchPendingAfterTurn", "批次被丢弃（不可达路径：定时项不应在批里）", {
+        agentId, sessionId, details: { reason, items: items.length },
+      });
+      return 0;
+    }
     if (outcome === "failed") {
       /*
        * 下发失败 → **整批放回队首**（保持原顺序）。批里的每一条都没发出去，
