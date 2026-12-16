@@ -231,6 +231,19 @@ async function reconcileInterrupted(all: readonly Schedule[], nowIso: string): P
       for (const run of folded) {
         if (run.state !== "dispatched") continue;
         if (!(Date.parse(run.firedAt) < Date.parse(PROCESS_STARTED_AT))) continue;
+        /*
+         * ★ 先看队列（E1 端到端抓到的 P0 · 2026-12-16 架构裁决）：`dispatched` 有两种含义——
+         * (a) 真的起了一轮、进程在中途死了 → 该记 `failed_launch`；
+         * (b) **只是入队了、还没起轮** → 进程死了也**没丢活**，重启后兜底会把队列项投出去。
+         * 旧写法把 (b) 也记成“进程中断”，同一 seq 于是出现两个终态（dispatched → failed_launch → completed 假账）。
+         * 判据：队列里仍有本调度**本 seq** 的未发项 → 不记；否则才记。
+         */
+        if (await queueHasUnsentFor(schedule, run.seq)) {
+          void log.info("schedule", "reconcile", "dispatched 仍有未下发的队列项 → 不记进程中断（兜底会投递）", {
+            details: { id: schedule.id, agentId: schedule.agentId, seq: run.seq },
+          });
+          continue;
+        }
         await appendRun(schedule, {
           seq: run.seq,
           plannedAt: run.plannedAt,
@@ -306,11 +319,17 @@ async function handleDue(schedule: Schedule, now: number): Promise<void> {
   await fireDue(schedule, dueAt, "timer", nowIso);
 }
 
-/** 队列里是否有本调度**未下发的**项（按 scheduleId 判，不看队首、不看位置）。 */
-async function queueHasUnsentFor(schedule: Schedule): Promise<boolean> {
+/**
+ * 队列里是否有本调度**未下发的**项（按 scheduleId 判，不看队首、不看位置）。
+ * 传 `seq` 时精确对位（对账用：同一调度可能有别的 seq 的项，不能拿它给这一条免账）。
+ */
+async function queueHasUnsentFor(schedule: Schedule, seq?: number): Promise<boolean> {
   if (schedule.session.kind !== "pinned") return false; // new 型还没建会话 = 不可能有队列项
   const queue = await readQueue(schedule.agentId, schedule.session.sessionId).catch(() => undefined);
-  return queue?.items.some((item) => item.from.kind === "schedule" && item.from.scheduleId === schedule.id) ?? false;
+  return queue?.items.some((item) =>
+    item.from.kind === "schedule"
+    && item.from.scheduleId === schedule.id
+    && (seq === undefined || item.from.seq === seq)) ?? false;
 }
 
 /**

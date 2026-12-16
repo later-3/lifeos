@@ -78,14 +78,14 @@
 
 ## 7 执行器（T4 · `src/schedule-runner.ts`）
 
-> 实现：`src/schedule-runner.ts` + 接缝 `src/schedule-settle.ts`（终态写入注入）+ `src/schedule-fire.ts`（手动触发，T5 的文件）；测试 `test/schedule-runner.test.mjs`（20 条）。
+> 实现：`src/schedule-runner.ts` + 接缝 `src/schedule-settle.ts`（终态写入注入）+ `src/schedule-fire.ts`（手动触发，T5 的文件）；测试 `test/schedule-runner.test.mjs`（22 条）。
 
 ### 7.1 tick（60s 自排，`startScheduleRunner` 由 `main.ts` 一行启动；`LIFEOS_SCHEDULE_RUNNER=off` 时不启动）
 
 | 段 | 时机 | 动作 | 位置 |
 |---|---|---|---|
 | ① 冻结闸 | 每轮开头 | `isFrozen()` → 整轮跳过，不记账不推进（N11） | `tickBody` :170 |
-| ② 对账 | 仅首轮 | fold 后**所有** `dispatched` 行，`firedAt < PROCESS_STARTED_AT` → `failed_launch("进程中断")` | `reconcileInterrupted` :227 |
+| ② 对账 | 仅首轮 | fold 后**所有** `dispatched` 行，`firedAt < PROCESS_STARTED_AT`：**先看队列**——仍有本调度**本 seq** 的未发项 → 不记（兜底会投递）；否则才 `failed_launch("进程中断")` | `reconcileInterrupted` :227 |
 | ③ 到期 | 每条 due | `dueAt = 最后一个 ≤ now 的计划时刻` → catchUp → coalesced → `fireDue` | `handleDue` :255 |
 | ④ 落盘 | 每轮 | `lastTickAt` → `state/schedules/.runner.json`（停摆检测基准） | `saveRunnerLastTick` |
 | ⑤ 兜底 | 每轮 | 扫盘（`listQueueOwners`）；**队首**是定时项且会话空闲 → `resumeQueue`；**`sent === false`**（不是 `!ok`——`resumeQueue` 只回 `session_running` 或 `{ok,sent}`）→ 撤项 + 暂停 + 通知；`!ok`（竞态）与 `isFrozen()`（重启中）都下个 tick 再看 | `sweepQueueBackstop` :576 |

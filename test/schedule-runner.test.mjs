@@ -316,6 +316,79 @@ test("#5 旧进程留下的 dispatched → failed_launch(进程中断)，不计�
   assert.equal(fresh.paused, false, "进程中断不暂停");
 });
 
+test("P0-对账先看队列：忙入队后重启，不记「进程中断」；同 seq 只有一条终态", async () => {
+  const { base, agentId, sid, prompts, releases } = await setupServer("lifeos-runner-reconcile-queue-");
+  const schedule = await seed(def({
+    agentId,
+    session: { kind: "pinned", sessionId: sid },
+    nextRunAt: new Date(Date.now() + 3_600_000).toISOString(), // 不到期：只走对账 + 兜底
+  }));
+
+  // 忙：用户轮挂起（E1 现场：到点时会话在跑 → 唤醒入队）
+  const sent = await fetch(`${base}/api/agents/${agentId}/sessions/${sid}/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text: "用户先说一句" }),
+  });
+  assert.equal(sent.status, 202);
+  await waitFor(async () => prompts.length === 1, "用户轮开跑");
+
+  // 忙入队那一刻的账：dispatched 行属于**上一个进程**（firedAt 早于本进程启动）+ 队列里同 seq 的未发项
+  const plannedAt = new Date(Date.now() - 60_000).toISOString();
+  const { appendRun } = await lib();
+  await appendRun(schedule, { seq: 1, state: "dispatched", plannedAt, firedAt: "2020-01-01T00:00:00.000Z", dueReason: "timer" });
+  const sq = await import("../src/session-queue.ts");
+  await sq.enqueue(agentId, sid, { text: "wake", from: scheduleOrigin(schedule, 1) });
+
+  const runner = await import("../src/schedule-runner.ts");
+  runner.resetScheduleRunnerForTest();
+  await runner.tickOnceForTest();
+
+  // 首轮：对账看见 dispatched，但队列里仍有本 seq 的未发项 → 不记假账（旧实现会记 failed_launch）
+  let raw = await (await lib()).readRuns(schedule);
+  assert.equal(raw.filter((row) => row.state === "failed_launch").length, 0, "不把入队未起轮记成进程中断");
+  assert.equal(raw.filter((row) => row.state === "dispatched").length, 1);
+
+  // 兜底/队列路径把它投出去：释放用户轮 → 队首这条（origin=schedule）被下发 → 跑完
+  releases.shift()();
+  await waitFor(async () => prompts.length === 2, "定时唤醒被下发");
+  releases.shift()();
+  await waitFor(async () => {
+    const rows = await (await lib()).readRuns(schedule);
+    return rows.some((row) => row.seq === 1 && row.state === "completed");
+  }, "seq1 completed");
+
+  raw = await (await lib()).readRuns(schedule);
+  const terminals = raw.filter((row) => row.state !== "dispatched");
+  assert.equal(terminals.length, 1, "同 seq 只有一条终态（fold 前）");
+  assert.equal(terminals[0].state, "completed");
+  assert.equal(raw.filter((row) => row.state === "failed_launch").length, 0, "全程没有 failed_launch 假账");
+});
+
+test("兜底成功路径（N1）：会话空闲 + 队首是定时项 → 下一 tick 主动下发并 completed", async () => {
+  const { agentId, sid, prompts, releases } = await setupServer("lifeos-runner-backstop-ok-");
+  const schedule = await seed(def({
+    agentId,
+    session: { kind: "pinned", sessionId: sid },
+    nextRunAt: new Date(Date.now() + 3_600_000).toISOString(),
+  }));
+  const plannedAt = new Date(Date.now() - 60_000).toISOString();
+  const { appendRun } = await lib();
+  await appendRun(schedule, { seq: 1, state: "dispatched", plannedAt, firedAt: plannedAt, dueReason: "timer" });
+  const sq = await import("../src/session-queue.ts");
+  await sq.enqueue(agentId, sid, { text: "wake", from: scheduleOrigin(schedule, 1) });
+
+  const runner = await import("../src/schedule-runner.ts");
+  runner.resetScheduleRunnerForTest();
+  await runner.tickOnceForTest(); // 会话空闲 → 兜底 resumeQueue → 起轮
+
+  await waitFor(async () => prompts.length === 1, "兜底把队首投出去");
+  assert.equal(prompts[0], "wake", "投出去的就是队列项原文（正文在入队时已由 deliver 组好）");
+  releases.shift()();
+  await waitFor(async () => (await foldedRuns(schedule)).some((row) => row.seq === 1 && row.state === "completed"), "completed");
+  assert.equal((await sq.readQueue(agentId, sid)).items.length, 0);
+});
+
 test("#6/#17 catchUp=none 跨 3 个日任务：恰 1 条 missed(3)，连跑 2 tick 不重复、seq 不撞", async () => {
   await freshHome("lifeos-runner-missed-");
   const nextRunAt = new Date(Date.now() - 2 * 24 * 3_600_000 - 3_600_000).toISOString();
