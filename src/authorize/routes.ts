@@ -53,6 +53,11 @@ export const PRINCIPAL_SCOPED: ReadonlyArray<{ method: string; pattern: RegExp; 
   { method: "GET", pattern: /^\/api\/rooms$/, why: "列表按 canSeeRoom(room, principal) 过滤（R2-1：成员可见自己加入的房间）" },
   { method: "GET", pattern: /^\/api\/rooms\/[^/]+$/, why: "canSeeRoom(room, principal)；非成员 404" },
   { method: "POST", pattern: /^\/api\/rooms\/[^/]+\/messages$/, why: "canSeeRoom 收窄；作者署当前 principal（R2-7）" },
+  // R3-P2（Task 0050）：建私聊——canSeeRoom（房主或成员）+ 处理器内校验 agent ∈ room_members。
+  // 不加这一行就默认 owner-only，房间码访客无法给自己建私聊（V15 / §12.8 的登记要求）。
+  { method: "POST", pattern: /^\/api\/rooms\/[^/]+\/dm$/, why: "canSeeRoom 收窄；建私聊（agent ∈ 成员），归属随当前 principal" },
+  // R3-P2.1（Task 0051）：房间下会话列表——canSeeRoom 收窄；private 只出 owner 与房主的（处理器内过滤）。
+  { method: "GET", pattern: /^\/api\/rooms\/[^/]+\/sessions$/, why: "canSeeRoom 收窄；公屏全可见、私聊只 owner 与房主" },
   { method: "GET", pattern: /^\/api\/rooms\/[^/]+\/messages$/, why: "canSeeRoom(room, principal)；非成员 404" },
   { method: "GET", pattern: /^\/api\/rooms\/[^/]+\/state$/, why: "canSeeRoom(room, principal)；非成员 404" },
   { method: "POST", pattern: /^\/api\/rooms\/[^/]+\/read$/, why: "canSeeRoom 收窄；游标按当前 principal 推进" },

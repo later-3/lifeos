@@ -19,6 +19,7 @@ import { readProfile } from "../profile.ts";
 import { log } from "../logging.ts";
 import { nowIso, num, openGuestDb, text, tx } from "../guest/db.ts";
 import { parseMentions, type MentionMember, type MentionResult } from "./mentions.ts";
+import { sessionViewsOf } from "../session-views.ts";
 
 export type RoomMember = {
   principalType: "user" | "agent";
@@ -33,6 +34,8 @@ export type RoomRecord = {
   title: string;
   ownerUserId: string;
   speakMode: string;
+  /** 房间绑定的项目（R3-P2 · Task 0050）：DM 的 cwd 取自它；空串 = 未绑定（由迁移回填）。 */
+  projectId: string;
   createdAt: string;
   archivedAt?: string;
   members: RoomMember[];
@@ -270,6 +273,7 @@ export function readRoom(roomId: string): RoomRecord | undefined {
     title: String(row.title),
     ownerUserId: String(row.owner_user_id),
     speakMode: text(row, "speak_mode") ?? "open",
+    projectId: text(row, "project_id") ?? "",
     createdAt: String(row.created_at),
     ...(archivedAt !== undefined ? { archivedAt } : {}),
     members: readMembers(roomId),
@@ -290,7 +294,20 @@ export type RoomListItem = {
   members: Array<RoomMember & { displayName: string }>;
   /** #110a 契约 5 字段 + 0039 起可选 via（加法：旧字段不动，无 via 不落键）。 */
   lastMessage?: Pick<RoomMessage, "seq" | "authorType" | "authorId" | "text" | "createdAt" | "via">;
+  /**
+   * 公屏未读 = **消息条数**（maxSeq − 游标，clamp ≥ 0）。契约冻结，语义不变。
+   *
+   * 与 `dmUnread` 单位不同（条数 vs 会话数）——**不得相加**，也不能互相比大小。
+   */
   unread: number;
+  /**
+   * 私聊未读 = **会话数**（R3-P2 · Task 0050，设计 §6.5）。
+   *
+   * 口径：本房里**归我**的 private 会话（归属只认 `guest_sessions.owner_principal`；房主 = private
+   * 且无 guest 行），其中在未读索引（`session-views`）里还没看过的那几条的**条数**。
+   * 与 `unread` 单位不同（会话数 vs 消息条数）——**不相加**。
+   */
+  dmUnread: number;
   unreadKnown: true;
 };
 
@@ -301,8 +318,13 @@ export type RoomListItem = {
  * 可见性**不在这里判**（R2-1 起 authorize/room.ts 的 canSeeRoom 是唯一判据；本函数返回原始列表，
  * 过滤由唯一 HTTP 入口 rooms/routes.ts 做 —— store 不 import authorize，依赖保持单向）。
  * 末条/游标与 GET /:id/messages、/state 同表同源（同一事实一套规则）。
+ *
+ * 入参是**查看者身份**（R3-P2 · Task 0050）：私聊归属与「我的私聊未读」都要它。
+ * `isOwner` 决定房主口径：房主的私聊 = private 且 `guest_sessions` 无行（P2-1：归属只认
+ * `guest_sessions.owner_principal`）；成员/访客 = `owner_principal` 命中自己。
  */
-export async function listRoomItems(viewerUserId: string): Promise<RoomListItem[]> {
+export async function listRoomItems(viewer: { userId: string; isOwner: boolean }): Promise<RoomListItem[]> {
+  const viewerUserId = viewer.userId;
   const db = openGuestDb();
   const rooms = (
     db.prepare("SELECT * FROM rooms WHERE archived_at IS NULL ORDER BY created_at, id").all() as Array<
@@ -315,6 +337,7 @@ export async function listRoomItems(viewerUserId: string): Promise<RoomListItem[
       title: String(row.title),
       ownerUserId: String(row.owner_user_id),
       speakMode: text(row, "speak_mode") ?? "open",
+      projectId: text(row, "project_id") ?? "",
       createdAt: String(row.created_at),
       ...(archivedAt !== undefined ? { archivedAt } : {}),
     };
@@ -358,6 +381,53 @@ export async function listRoomItems(viewerUserId: string): Promise<RoomListItem[
     readSeqByRoom.set(String(row.room_id), num(row, "read_seq") ?? 0);
   }
 
+  /*
+   * 私聊未读（R3-P2 · Task 0050，设计 §6.5）：**会话数**，不是消息条数。
+   * 取数三份，全是库/索引，不扫会话文件：
+   *   ① room_sessions(kind='private') —— 本房有哪些私聊会话；
+   *   ② guest_sessions —— 这些会话归谁（房主 = 无行；访客 = owner_principal 命中）；
+   *   ③ sessionViewsOf().unread() —— 其中哪几条还没被**它的 owner** 看过。
+   * 未登记但带 lifeos_room 的会话不在这里（登记表是唯一判据，§11 P1-2：不把它当公屏）。
+   */
+  const privateByRoom = new Map<string, string[]>();
+  const privateRows = db.prepare(
+    `SELECT room_id, session_id FROM room_sessions WHERE kind = 'private' AND room_id IN (${placeholders})`,
+  ).all(...ids) as Array<Record<string, unknown>>;
+  for (const row of privateRows) {
+    const roomId = String(row.room_id);
+    const list = privateByRoom.get(roomId) ?? [];
+    list.push(String(row.session_id));
+    privateByRoom.set(roomId, list);
+  }
+  const mineLabel = viewer.isOwner ? "owner:local" : `user:${viewer.userId}`;
+  const guestOwned = new Map<string, { userId: string; ownerPrincipal?: string }>();
+  const dmSessionIds = [...privateByRoom.values()].flat();
+  if (dmSessionIds.length > 0) {
+    const guestRows = db.prepare(
+      `SELECT session_id, user_id, owner_principal FROM guest_sessions WHERE session_id IN (${dmSessionIds.map(() => "?").join(", ")})`,
+    ).all(...dmSessionIds) as Array<Record<string, unknown>>;
+    for (const row of guestRows) {
+      const ownerPrincipal = text(row, "owner_principal");
+      guestOwned.set(String(row.session_id), {
+        userId: String(row.user_id),
+        ...(ownerPrincipal !== undefined ? { ownerPrincipal } : {}),
+      });
+    }
+  }
+  const unreadSessionIds = new Set(sessionViewsOf().unread().map((item) => item.sessionId));
+  const dmUnreadByRoom = new Map<string, number>();
+  for (const [roomId, sessionIds] of privateByRoom) {
+    let count = 0;
+    for (const sessionId of sessionIds) {
+      const guest = guestOwned.get(sessionId);
+      const mine = viewer.isOwner
+        ? guest === undefined
+        : guest !== undefined && (guest.ownerPrincipal !== undefined ? guest.ownerPrincipal === mineLabel : guest.userId === viewer.userId);
+      if (mine && unreadSessionIds.has(sessionId)) count += 1;
+    }
+    dmUnreadByRoom.set(roomId, count);
+  }
+
   // 显示名批查：memberDisplayNames 同一判定（userDisplayNameOfRow），跨房一批。
   const names = await memberDisplayNamesOf(rooms.flatMap((room) => membersByRoom.get(room.id) ?? []));
 
@@ -374,6 +444,7 @@ export async function listRoomItems(viewerUserId: string): Promise<RoomListItem[
         ownerUserId: room.ownerUserId,
         speakMode: room.speakMode,
         createdAt: room.createdAt,
+        projectId: room.projectId,
         ...(room.archivedAt !== undefined ? { archivedAt: room.archivedAt } : {}),
         members,
         ...(last !== undefined
@@ -389,6 +460,7 @@ export async function listRoomItems(viewerUserId: string): Promise<RoomListItem[
             }
           : {}),
         unread: Math.max(0, (last?.seq ?? 0) - (readSeqByRoom.get(room.id) ?? 0)),
+        dmUnread: dmUnreadByRoom.get(room.id) ?? 0,
         unreadKnown: true as const,
       };
     });
@@ -618,6 +690,134 @@ export function listRoomMessages(roomId: string, options: { before?: number; lim
   return rows.map(messageRowOf).reverse(); // 时间线顺序：seq 升序（旧 → 新）
 }
 
+/**
+ * 房间项目默认值（设计 §12.3）：该房**第一个 agent 成员**的 `defaultProjectId`，取不到 → `workspace`。
+ *
+ * “第一个”在存量迁移里 = `room_members` 按 `joined_at, principal_id` 排第一的 agent（与 `readMembers`
+ * 同一排序口径）；建房时 = 传入的 agentIds 顺序里第一个有 defaultProjectId 的。两处都落到本函数。
+ */
+async function defaultProjectIdOf(agentIds: readonly string[]): Promise<string> {
+  for (const agentId of agentIds) {
+    const agent = await readAgent(agentId).catch(() => undefined);
+    const projectId = agent?.defaultProjectId?.trim();
+    if (projectId !== undefined && projectId !== "") return projectId;
+  }
+  return "workspace";
+}
+
+/**
+ * 存量房回填 `rooms.project_id`（幂等；调用点：`main.ts` 启动迁移，与 `backfillOwnerPrincipal` 并列）。
+ * 只处理 NULL/空串；第二次跑自然 0 行。为什么不在 `guest/db.ts` 里做：defaultProjectId 在
+ * `agent.json`（文件），那个模块不能 import `agents.ts`（会成环）。
+ */
+export async function backfillRoomProjects(): Promise<{ updated: number }> {
+  const db = openGuestDb();
+  const rows = db.prepare("SELECT id FROM rooms WHERE project_id IS NULL OR project_id = ''").all() as Array<Record<string, unknown>>;
+  let updated = 0;
+  for (const row of rows) {
+    const roomId = String(row.id);
+    const firstAgent = db.prepare(
+      "SELECT principal_id FROM room_members WHERE room_id = ? AND principal_type = 'agent' ORDER BY joined_at, principal_id LIMIT 1",
+    ).get(roomId) as Record<string, unknown> | undefined;
+    const projectId = firstAgent === undefined
+      ? "workspace"
+      : await defaultProjectIdOf([String(firstAgent.principal_id)]);
+    db.prepare("UPDATE rooms SET project_id = ? WHERE id = ?").run(projectId, roomId);
+    updated += 1;
+  }
+  return { updated };
+}
+
+/* ───────────────────── 房间会话登记表（R3-P2 · Task 0050，设计 §6.1） ─────────────────────
+ * append-only；**公屏/私聊判定一律查它**（不靠 `room_turns.session_id` —— 那个会被 removeMember 清）。
+ * 写入口只此一个（`registerRoomSession`）：建公屏 session、建私聊 session 两处调用。
+ */
+
+export type RoomSessionKind = "public" | "private";
+export type RoomSessionRecord = {
+  roomId: string;
+  sessionId: string;
+  kind: RoomSessionKind;
+  createdBy: string;
+  createdAt: string;
+};
+
+function roomSessionRowOf(row: Record<string, unknown>): RoomSessionRecord {
+  return {
+    roomId: String(row.room_id),
+    sessionId: String(row.session_id),
+    kind: text(row, "kind") === "public" ? "public" : "private",
+    createdBy: String(row.created_by),
+    createdAt: String(row.created_at),
+  };
+}
+
+/** 登记一条房间会话（唯一入口）。同一 session 重复登记幂等（ON CONFLICT DO NOTHING，append-only）。 */
+export function registerRoomSession(input: {
+  roomId: string; sessionId: string; kind: RoomSessionKind; createdBy: string;
+}): void {
+  openGuestDb().prepare(
+    "INSERT INTO room_sessions(room_id, session_id, kind, created_by, created_at) VALUES(?, ?, ?, ?, ?)"
+    + " ON CONFLICT(session_id) DO NOTHING",
+  ).run(input.roomId, input.sessionId, input.kind, input.createdBy, nowIso());
+}
+
+/** 一条会话的登记行（分类的**唯一**读点；未登记 → undefined，调用方按 private 处理，§11 P1-2）。 */
+export function roomSessionOf(sessionId: string): RoomSessionRecord | undefined {
+  const row = openGuestDb().prepare("SELECT * FROM room_sessions WHERE session_id = ?").get(sessionId) as
+    | Record<string, unknown>
+    | undefined;
+  return row === undefined ? undefined : roomSessionRowOf(row);
+}
+
+/**
+ * 一批 session id 里**已在登记表里**的那些（R3-fix · Task 0052）。
+ *
+ * 用途：房主的访客列表要滤掉「房间私聊」（设计 0010 §6.4 / Q3：私聊只在房间入口，不进「访客」组）。
+ * 判据是登记表本身（**不扫会话文件名**——那会把"文件名里带 sessionId"当成分类事实）。
+ * 一次 SQL，调用方按集合过滤。
+ */
+export function roomRegisteredSessionIds(sessionIds: readonly string[]): Set<string> {
+  if (sessionIds.length === 0) return new Set();
+  const rows = openGuestDb().prepare(
+    `SELECT session_id FROM room_sessions WHERE session_id IN (${sessionIds.map(() => "?").join(", ")})`,
+  ).all(...sessionIds) as Array<Record<string, unknown>>;
+  return new Set(rows.map((row) => String(row.session_id)));
+}
+
+/** 某房间的登记行（按 kind 过滤可省略）。 */
+export function listRoomSessions(roomId: string, kind?: RoomSessionKind): RoomSessionRecord[] {
+  const db = openGuestDb();
+  const rows = kind === undefined
+    ? db.prepare("SELECT * FROM room_sessions WHERE room_id = ? ORDER BY created_at, session_id").all(roomId)
+    : db.prepare("SELECT * FROM room_sessions WHERE room_id = ? AND kind = ? ORDER BY created_at, session_id").all(roomId, kind);
+  return (rows as Array<Record<string, unknown>>).map(roomSessionRowOf);
+}
+
+/**
+ * 存量公屏会话回填（幂等）：从 `room_turns.session_id`（**还在的行**）补 `kind=public`。
+ *
+ * 为什么源是它：P2 之前没有登记表，唯一记过「哪个 session 是这个房的公屏」的地方就是它
+ * （被 removeMember 清过的那些回填不到 —— 设计 §6.1 接受：再首跑会重登记）。
+ */
+export function backfillPublicRoomSessions(): { inserted: number } {
+  const db = openGuestDb();
+  const rows = db.prepare(
+    `SELECT t.room_id, t.session_id, r.owner_user_id FROM room_turns t JOIN rooms r ON r.id = t.room_id
+     WHERE t.session_id IS NOT NULL AND t.session_id != ''`,
+  ).all() as Array<Record<string, unknown>>;
+  let inserted = 0;
+  for (const row of rows) {
+    const before = db.prepare("SELECT 1 FROM room_sessions WHERE session_id = ?").get(String(row.session_id));
+    if (before !== undefined) continue;
+    db.prepare("INSERT INTO room_sessions(room_id, session_id, kind, created_by, created_at) VALUES(?, ?, 'public', ?, ?)").run(
+      String(row.room_id), String(row.session_id), `user:${String(row.owner_user_id)}`, nowIso(),
+    );
+    inserted += 1;
+  }
+  return { inserted };
+}
+
 export function readRoomState(roomId: string): RoomState {
   const db = openGuestDb();
   const cursorRows = db
@@ -664,6 +864,14 @@ export async function createRoom(input: {
   title: string;
   agentIds: string[];
   ownerUserId: string;
+  /**
+   * 房间绑定的项目（R3-P2 · Task 0050，设计 §12.3）：DM 的 cwd 取它。
+   *
+   * **HTTP 层必填**（`POST /api/rooms` 缺就 400）；本层可选是为了两条路共用**同一取默认值实现**：
+   * 迁移存量（`backfillRoomProjects`）与既有直调测试都走这里。缺省 = 该房第一个 agent 成员的
+   * `defaultProjectId`，再取不到 → `workspace`（建 DM 时若 cwdOfProject 解析失败会明确报错）。
+   */
+  projectId?: string;
 }): Promise<{ ok: true; room: RoomRecord } | { ok: false; code: string; message: string }> {
   const title = input.title.trim();
   if (title === "") return { ok: false, code: "invalid_request", message: "title 不能为空" };
@@ -686,10 +894,13 @@ export async function createRoom(input: {
 
   const id = `room-${randomUUID()}`;
   const at = nowIso();
+  const projectId = input.projectId?.trim() !== undefined && input.projectId.trim() !== ""
+    ? input.projectId.trim()
+    : await defaultProjectIdOf(input.agentIds);
   const db = openGuestDb();
   tx(db, () => {
-    db.prepare("INSERT INTO rooms(id, title, owner_user_id, speak_mode, created_at) VALUES(?, ?, ?, 'open', ?)").run(
-      id, title, input.ownerUserId, at,
+    db.prepare("INSERT INTO rooms(id, title, owner_user_id, speak_mode, project_id, created_at) VALUES(?, ?, ?, 'open', ?, ?)").run(
+      id, title, input.ownerUserId, projectId, at,
     );
     // 成员写入走唯一入口（0033）：upsertMember 用 DO NOTHING，新建房不可能撞主键，语义不变。
     upsertMember({ roomId: id, principalType: "user", principalId: input.ownerUserId, role: "owner", joinedAt: at });

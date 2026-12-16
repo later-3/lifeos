@@ -45,7 +45,7 @@ import {
   mergeRoomMessages, presenceOf, sendFailureTextOf, sendRoomMessage, type RoomPresence,
 } from "../api/room-view";
 import type { RoomMember, RoomMessage, RoomRecord } from "../api/rooms";
-import { addRoomMember, markRoomRead, removeRoomMember } from "../api/rooms";
+import { addRoomMember, createRoomDm, loadRoomSessions, markRoomRead, removeRoomMember } from "../api/rooms";
 import { Button, EmptyState, IconButton, MicroButton } from "../design/ui";
 import { MessageSkeleton } from "../design/skeleton";
 import { AppIcon } from "../design/icons";
@@ -53,6 +53,7 @@ import { LAYER_CLASS } from "../design/surface";
 import { MessageView } from "./Message";
 import { RoomMembersDrawer } from "./room-members-drawer";
 import { RoomMembersStack } from "./room-members-stack";
+import { RoomSessionsDrawer } from "./room-sessions-drawer";
 import { RoomShareCard } from "./room-share-card";
 import { AgentAvatar, type AgentAvatarSpec } from "./agent-avatar";
 import { UserAvatar, type UserProfile } from "./user-avatar";
@@ -88,6 +89,11 @@ export type RoomViewProps = {
   onRead?: (roomId: string, readSeq: number) => void;
   /** 返回房间列表（清掉选中；列表还在同一列里，不销毁）。 */
   onClose: () => void;
+  /**
+   * 打开一条会话（R3-P3 · 0032）：私聊/房间会话列表点击后宿主复用现有会话视图
+   * （App 的 openSession，切出房间模式），本组件不造第二个会话页。
+   */
+  onOpenSession: (agentId: string, sessionId: string) => void;
 };
 
 /** 房间输入框没有斜杠命令（命令是**会话**的能力，房间 R1 没有）。 */
@@ -117,7 +123,7 @@ export function RoomViewPortal(props: RoomViewProps) {
   return createPortal(<RoomView {...props} />, host);
 }
 
-export function RoomView({ roomId, agents, profile, canAdmin, liveEvents, onRead, onClose }: RoomViewProps) {
+export function RoomView({ roomId, agents, profile, canAdmin, liveEvents, onRead, onClose, onOpenSession }: RoomViewProps) {
   const [room, setRoom] = useState<RoomRecord | undefined>();
   const [messages, setMessages] = useState<RoomMessage[]>([]);
   const [presence, setPresence] = useState<RoomPresence>({ pending: [], errors: {} });
@@ -131,6 +137,20 @@ export function RoomView({ roomId, agents, profile, canAdmin, liveEvents, onRead
   /** 成员面板开关（R2·0017 只读）：点成员条展开，Esc/点遮罩关（Modal 内建）。 */
   const [membersOpen, setMembersOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
+  /** 房间会话列表（R3-P3 · 0032）：成员条旁「会话」入口，次要、不抡主时间线。 */
+  const [sessionsOpen, setSessionsOpen] = useState(false);
+  /** 建私聊失败的行内提示（顶栏下）：只在有错时出现，成功即走 onOpenSession 离开本视图。 */
+  const [dmError, setDmError] = useState<string | undefined>();
+  /**
+   * 点 Agent 行/头像开私聊（R3-P3）：POST /dm（后端建/复用 0 消息那条）→ onOpenSession 打开。
+   * 失败行内报错（403 非成员 / 404 房间没了 / 503 会话文件占用），不弹 toast。
+   */
+  const startDm = useCallback(async (agentId: string) => {
+    setDmError(undefined);
+    const result = await createRoomDm(roomId, agentId);
+    if (result.ok) onOpenSession(agentId, result.value.sessionId);
+    else setDmError(result.failure.message ?? "建私聊失败，稍后再试。");
+  }, [roomId, onOpenSession]);
   const composerRef = useRef<ComposerHandle>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
@@ -386,7 +406,11 @@ export function RoomView({ roomId, agents, profile, canAdmin, liveEvents, onRead
           全量替换 members，无增量拼接；真并发也只是最后写入胜出 + 一次多余 GET）。 */}
       <RoomMembersStack members={members} nameOfMember={nameOfMember} avatarOf={avatarOf}
         testId="room-members"
+        onDmAgent={(agentId) => { void startDm(agentId); }}
         onOpen={() => { setMembersOpen(true); void refreshMembers(); }} />
+      {/* 房间会话列表（R3-P3 · 0032）：成员条之后、分享之前，次要入口不抡主时间线。 */}
+      <MicroButton className="shrink-0" data-testid="room-sessions-entry"
+        aria-label="房间会话列表" onClick={() => setSessionsOpen(true)}>会话</MicroButton>
       {/* 分享入口（0018）：成员条之后，唯一的房间分享入口。 */}
       <MicroButton tone="accent" className="shrink-0" data-testid="room-share-entry"
         aria-label="分享链接" onClick={() => setShareOpen(true)}>分享</MicroButton>
@@ -398,6 +422,14 @@ export function RoomView({ roomId, agents, profile, canAdmin, liveEvents, onRead
       className={`absolute inset-0 ${LAYER_CLASS.drawer} flex flex-col bg-surface`}
       aria-label={room === undefined ? "房间" : `房间 ${room.title}`}>
       {topBar}
+      {dmError !== undefined && (
+        <div role="alert" className="mx-3 mt-2 flex items-start gap-2 rounded-panel bg-danger-soft px-2 py-1.5 text-micro text-danger"
+          data-testid="room-dm-error">
+          <AppIcon name="info" size={12} className="mt-0.5 shrink-0" aria-hidden="true" />
+          <span className="min-w-0 flex-1">{dmError}</span>
+          <MicroButton onClick={() => setDmError(undefined)}>知道</MicroButton>
+        </div>
+      )}
       {/* 即时状态（B2 的 room_turn / state）：在跑呼吸点、排队位次、上一轮失败。 */}
       {(presence.running !== undefined || pending.length > 0 || errors.length > 0) && (
         <div data-testid="room-presence" className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-line px-4 py-1 text-micro text-ink-600">
@@ -496,11 +528,28 @@ export function RoomView({ roomId, agents, profile, canAdmin, liveEvents, onRead
       {membersOpen && room !== undefined && (
         <RoomMembersDrawer members={members} nameOfMember={nameOfMember} avatarOf={avatarOf}
           onClose={() => setMembersOpen(false)}
+          onDmAgent={(agentId) => { setMembersOpen(false); void startDm(agentId); }}
           {...(canAdmin ? {
             agentOptions: agents.map((agent) => ({ id: agent.id, name: agent.name })),
             onAddAgents: addAgents,
             onRemove: removeMemberOf,
           } : {})} />
+      )}
+      {sessionsOpen && (
+        <RoomSessionsDrawer roomId={roomId}
+          load={async (id) => {
+            // 主人调用面：LoadResult 适配成抛错（drawer 统一接 Error）。
+            const result = await loadRoomSessions(id);
+            if (!result.ok) throw new Error(failureTextOf(result.failure));
+            return result.value;
+          }}
+          ownerNameOf={(ownerPrincipal) => {
+            if (ownerPrincipal === undefined || ownerPrincipal === "owner:local") return profile?.name ?? "房主";
+            const [, userId] = ownerPrincipal.split(":");
+            return nameOfPrincipal("user", userId ?? ownerPrincipal);
+          }}
+          onOpen={(agentId, sessionId) => { setSessionsOpen(false); onOpenSession(agentId, sessionId); }}
+          onClose={() => setSessionsOpen(false)} />
       )}
       {/*
        * 分享链接（R2 · W3 · 0018）：入口只在顶栏摆一份，卡片打开才拉 GET。

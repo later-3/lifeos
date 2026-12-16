@@ -27,6 +27,8 @@ import {
   type RoomRecord,
 } from "./store.ts";
 import { readActiveRoomShare, revokeRoomShare, upsertRoomShare } from "./share.ts";
+import { createRoomDm } from "./dm.ts";
+import { listRoomSessionItems } from "./session-list.ts";
 import { publish } from "../events.ts";
 
 /**
@@ -95,15 +97,20 @@ export function registerRoomRoutes(app: Hono): void {
   app.post("/api/rooms", async (c) => {
     const owner = ownerOf(c);
     if (owner === undefined) return c.json(problem("forbidden", "只有主人能建房", 403).body, 403);
-    const body = (await c.req.json().catch(() => undefined)) as { title?: unknown; agentIds?: unknown } | undefined;
+    const body = (await c.req.json().catch(() => undefined)) as { title?: unknown; agentIds?: unknown; projectId?: unknown } | undefined;
     if (body === undefined || typeof body.title !== "string") return invalid(c, "需要 title 字段（非空字符串）");
     if (body.agentIds !== undefined && (!Array.isArray(body.agentIds) || body.agentIds.some((id) => typeof id !== "string"))) {
       return invalid(c, "agentIds 需要字符串数组");
+    }
+    // R3-P2（Task 0050，设计 §12.3）：建房**必须**绑定项目（DM 的 cwd/project 取它）。
+    if (typeof body.projectId !== "string" || body.projectId.trim() === "") {
+      return invalid(c, "需要 projectId 字段（房间绑定的项目；DM 的目录与归属取它）");
     }
     const created = await createRoom({
       title: body.title,
       agentIds: (body.agentIds as string[] | undefined) ?? [],
       ownerUserId: owner.userId,
+      projectId: body.projectId,
     });
     if (!created.ok) return invalid(c, created.message);
     return c.json({ room: created.room }, 201);
@@ -115,8 +122,53 @@ export function registerRoomRoutes(app: Hono): void {
     // R2-1：返回原始列表后按 roomVisibleFilter 过滤（与 canSeeRoom 同文件同判据；ownerId/memberKey
     // 一次解析、全列表内存命中，SQL 条数不随房数增长）—— 房主看到自己建的全部房间（行为零变化），
     // 成员看到自己加入的房间。#110a：列表就地聚合末条/未读/成员显示名 —— 前端不再发 2N 条补充读。
-    const items = await listRoomItems(viewer.userId);
+    const items = await listRoomItems({ userId: viewer.userId, isOwner: isOwnerPrincipal(viewer.principal) });
     return c.json({ items: items.filter(roomVisibleFilter(viewer.principal)) });
+  });
+
+  /*
+   * 建私聊（R3-P2 · Task 0050，设计 §6.3 / §11 P0-c）：房间成员或房主可调，一次完成
+   * 「校验 agent ∈ 房间成员 → 建会话（viewer 工具集）→ 写 room_sessions(private) → 访客登记归属」。
+   * 实现只在 `rooms/dm.ts`（`lifeos_room_dm` 工具同一条链路）；本处理器只做身份、入参与状态码转译。
+   *
+   * 入参 `{ agentId }`（没有 userId：**自己给自己建**——访客只能给自己，房主给“自己”即房主的私聊；
+   * 替别人建是 agent 工具的事，且成员轮只能发自己，P1-10）。
+   */
+  app.post("/api/rooms/:id/dm", async (c) => {
+    const viewer = viewerOf(c);
+    if (viewer === undefined) return c.json(problem("forbidden", "登录后才能建私聊", 403).body, 403);
+    const room = roomFor(c, c.req.param("id"));
+    if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
+    const body = (await c.req.json().catch(() => undefined)) as { agentId?: unknown } | undefined;
+    if (body === undefined || typeof body.agentId !== "string" || body.agentId.trim() === "") {
+      return invalid(c, "需要 agentId 字段（要跟哪个 agent 私聊）");
+    }
+    const requester = viewer.principal.kind === "guest"
+      ? { kind: "guest" as const, userId: viewer.principal.userId, inviteId: viewer.principal.inviteId }
+      : { kind: "owner" as const, userId: viewer.userId };
+    const created = await createRoomDm({ roomId: room.id, agentId: body.agentId.trim(), requester });
+    if (!created.ok) {
+      const status = created.status === 500 ? 503 : created.status;
+      return c.json(problem(created.code, created.message, status).body, status);
+    }
+    return c.json({ sessionId: created.sessionId, reused: created.reused }, 201);
+  });
+
+  /*
+   * 房间下会话列表（R3-P2.1 · Task 0051，设计 §6.4）：公屏（每 agent 一条）+ **我能看到的私聊**。
+   * 可见性与非成员防探测都在这里：`roomFor` = 存在 + `canSeeRoom`，非成员一律 404（与其它房间端点同口径）。
+   * 形状是契约（P3 照此写）：{ items: [{ sessionId, agentId, kind, ownerPrincipal?, title, lastActivityAt?, unread }] }。
+   */
+  app.get("/api/rooms/:id/sessions", async (c) => {
+    const viewer = viewerOf(c);
+    if (viewer === undefined) return c.json(problem("forbidden", "登录后才能看房间会话", 403).body, 403);
+    const room = roomFor(c, c.req.param("id"));
+    if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
+    const items = await listRoomSessionItems({
+      roomId: room.id,
+      viewer: { userId: viewer.userId, isOwner: isOwnerPrincipal(viewer.principal) },
+    });
+    return c.json({ items: items ?? [] });
   });
 
   // 成员下发显示名（R1·B5）：与 @ 解析同一实现（memberDisplayNames）——

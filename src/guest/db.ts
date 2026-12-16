@@ -132,6 +132,16 @@ CREATE TABLE IF NOT EXISTS room_turns(
   created_at TEXT NOT NULL, updated_at TEXT, finished_at TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS room_turns_running
   ON room_turns(room_id) WHERE state = 'running';
+-- 房间会话登记表（R3-P2 · Task 0050，设计 §6.1）：append-only，账号/公屏分类的**唯一判据**。
+-- 为什么不靠 room_turns.session_id：它会被 removeMember 清掉（0034），分类事实因此丢失；
+-- 公屏与私聊同一个 owner（房主），只能靠 kind 区分。未登记但带 lifeos_room 的会话按 private 处理（§11 P1-2）。
+CREATE TABLE IF NOT EXISTS room_sessions(
+  room_id TEXT NOT NULL REFERENCES rooms(id),
+  session_id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,                         -- public | private
+  created_by TEXT NOT NULL,                   -- 审计用：user:… / guest:… / agent:…
+  created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS room_sessions_room ON room_sessions(room_id);
 `;
 
 let opened: { path: string; db: DatabaseSync } | undefined;
@@ -232,6 +242,10 @@ export function applyColumnMigrations(db: DatabaseSync): void {
   // 消息来源标签（0039）：{kind:"api",client?} 或 NULL（界面通道）。铁律：纯标签，永不参与授权 ——
   // 这里只加列，不含任何判定；写入口唯一在 rooms/store.ts 的 appendRoomMessage。
   ensureColumn(db, "room_messages", "via_json", "TEXT");
+  // 房间项目（R3-P2 · Task 0050，设计 §12.3）：DM 的 cwd/project 取它；存量由
+  // `backfillRoomProjects()`（rooms/store，main.ts 启动时）回填 —— 回填要用 `readAgent`
+  //（defaultProjectId 在 agent.json，不在库里），本模块不能 import agents（会成环）。
+  ensureColumn(db, "rooms", "project_id", "TEXT");
   // 索引在 ensureColumn **之后**建：SCHEMA 的 CREATE INDEX IF NOT EXISTS 对存量库会因列缺失而失败
   // （CREATE TABLE IF NOT EXISTS 对已存在的表什么都不做，列只能靠上面的 ALTER 补）。
   db.exec("CREATE INDEX IF NOT EXISTS idx_guest_invites_room ON guest_invites(room_id)");

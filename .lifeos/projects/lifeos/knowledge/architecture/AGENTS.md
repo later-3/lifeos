@@ -9,6 +9,7 @@
 | `conversation.md` | 会话与回合（§13b `row` 补丁事件：发送规则、为什么合并成最后一次状态） |
 | `browser-capability.md` | **浏览器能力**：两个工具（Playwright core 脚本 / agent-browser 眼睛）、场景归属表、端口守卫、依赖归仓库、**七个坑** |
 | `directory-structure.md` | 家目录结构 |
+| `vite-hash-path.md` | **Task worktree 目录名含 `#` 时 Vite dev/build 全挂**（0031 实测）：现象、为什么软链绕不过、rsync 无#副本跑的正确做法 |
 | `guest-access.md` | **访客访问（场景一 M1）**：邀请码/访客用户/token/登录码/限流/审计的事实、HTTP 面、已知边界 |
 | `foundation.md` | 技术底座（含 §11 出站 HTTP 与代理：为什么必须装 undici dispatcher、`NODE_USE_ENV_PROXY` 为什么不够） |
 | `authorization.md` | **授权（D2）**：grants 表、`canSee` 与四份 policy、工具按角色（取代临时全开）、四个列表接口的过滤、会话归属 |

@@ -1,0 +1,297 @@
+// R3-P2 私聊本体（Task 0050）十条验收（01-background）：每条验收一个 test。
+// 起真服务器（server-harness）、真 guest.db（LIFEOS_HOME=mkdtemp），不打桩模型（零模型调用）。
+//
+// 一句话背景：私聊要能建、能读、能被房主看见、别人看不见 —— 判定一律查 `room_sessions` 登记表；
+// 公屏会话首建时必须登记 `kind=public`，否则它会落进「未登记 → 按 private」，房间公屏列表与未读全错。
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { installHome } from "../src/home.ts";
+import { startOn } from "./server-harness.mjs";
+import { closeGuestDb, openGuestDb } from "../src/guest/db.ts";
+import { createAgent } from "../src/agents.ts";
+import { ensureOwnerUser } from "../src/identity.ts";
+import { TOOL_SETS } from "../src/authorize/index.ts";
+import { readdirSync, readFileSync } from "node:fs";
+import {
+  backfillPublicRoomSessions, backfillRoomProjects, listRoomItems, listRoomSessions,
+  readRoom, registerRoomSession, roomSessionOf, setRoomMessageListener,
+  appendRoomMessage, upsertQueuedTurn,
+} from "../src/rooms/store.ts";
+import { onRoomMessage, runNext, setRoomTurnDependencies } from "../src/rooms/scheduler.ts";
+import { sessionViewsOf } from "../src/session-views.ts";
+import { markSessionViewed } from "../src/agent-host.ts";
+
+const AGENT = "lifeosagent";
+let home;
+let server;
+let base;
+
+const api = async (path, init = {}) => {
+  const response = await fetch(`${base}${path}`, {
+    ...init,
+    headers: { "content-type": "application/json", ...(init.headers ?? {}) },
+  });
+  const text = await response.text();
+  let body;
+  try { body = JSON.parse(text); } catch { body = text; }
+  return { status: response.status, body, headers: response.headers };
+};
+const cookieOf = (response) => (response.headers.get("set-cookie") ?? "").split(";")[0];
+
+before(async () => {
+  home = await mkdtemp(join(tmpdir(), "lifeos-room-dm-"));
+  await installHome(process.cwd(), home);
+  ({ server, base } = await startOn(home));
+  await api(`/api/agents/${AGENT}/external`, { method: "PUT", body: JSON.stringify({ enabled: true }) });
+  await createAgent({ id: "other-agent", name: "other-agent" }).catch(() => undefined);
+});
+
+after(async () => {
+  if (server !== undefined) await new Promise((resolve) => server.close(resolve));
+  closeGuestDb();
+});
+
+async function makeRoom(title, agentIds = [AGENT], projectId = "workspace") {
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title, agentIds, projectId }) });
+  assert.equal(created.status, 201, `建房应 201：${JSON.stringify(created.body)}`);
+  return created.body.room;
+}
+
+/** 房间码注册一个访客（同时入房）。 */
+async function joinGuest(room, name) {
+  const share = await api(`/api/rooms/${room.id}/share`, { method: "POST", body: "{}" });
+  assert.equal(share.status, 200, `share 应 200：${JSON.stringify(share.body)}`);
+  const reg = await api("/api/guest/register", {
+    method: "POST",
+    body: JSON.stringify({ code: share.body.share.code, username: name, email: `${encodeURIComponent(name)}@example.com` }),
+  });
+  assert.equal(reg.status, 200, `注册应 200：${JSON.stringify(reg.body)}`);
+  return { user: reg.body.user, cookie: cookieOf(reg) };
+}
+
+// ── 验收 1：建房必须带 projectId ──────────────────────────────────────────
+
+test("验收 1：建房不带 projectId → 400；带 → 201 且落库", async () => {
+  const missing = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "无项目房", agentIds: [AGENT] }) });
+  assert.equal(missing.status, 400, "缺 projectId 必须 400（DM 的目录/归属取它）");
+  assert.match(JSON.stringify(missing.body), /projectId/, "错误要说清缺什么");
+
+  const room = await makeRoom("有项目房", [AGENT], "workspace");
+  assert.equal(room.projectId, "workspace", "建房落库 projectId");
+  assert.equal(readRoom(room.id).projectId, "workspace", "库里读回来一致");
+});
+
+// ── 验收 2 / 6：房主建 DM；工具集 = viewer 四件 ────────────────────────────
+
+test("验收 2+6：房主建 DM → 201、登记 private、房主能读；工具集落盘 = viewer 四件", async () => {
+  const room = await makeRoom("房主 DM 房");
+  const created = await api(`/api/rooms/${room.id}/dm`, { method: "POST", body: JSON.stringify({ agentId: AGENT }) });
+  assert.equal(created.status, 201, `建 DM 应 201：${JSON.stringify(created.body)}`);
+  const sessionId = created.body.sessionId;
+
+  const record = roomSessionOf(sessionId);
+  assert.ok(record !== undefined, "room_sessions 必须有登记行");
+  assert.equal(record.kind, "private", "登记 kind = private");
+  assert.equal(record.roomId, room.id);
+
+  // 房主能读该会话（详情 200）
+  const detail = await api(`/api/agents/${AGENT}/sessions/${sessionId}`);
+  assert.equal(detail.status, 200, `房主应能读 DM 会话：${JSON.stringify(detail.body)}`);
+
+  // 验收 6：工具集 = viewer 四件（落盘在会话里，靠它恢复）
+  const tools = await allowedToolsOfSession(AGENT, "workspace", sessionId);
+  assert.deepEqual([...tools].sort(), [...TOOL_SETS.viewer].sort(), "DM 会话工具集 = viewer 四件");
+});
+
+/** 读会话落盘的工具集条目（直接扫那一份 jsonl 的 custom entry）。 */
+async function allowedToolsOfSession(agentId, projectId, sessionId) {
+  const { getSession } = await import("../src/agent-host.ts");
+  const state = await getSession(agentId, sessionId);
+  // Pi 只在有对话时才落盘：先 append 一条消息把 header+entries 写出去，再读文件（真·落盘断言）。
+  state.session.sessionManager.appendMessage({ role: "user", content: [{ type: "text", text: "seed" }], timestamp: Date.now() });
+  const dir = join(home, "agents", agentId, "projects", projectId, "sessions");
+  const files = readdirSync(dir).filter((file) => file.includes(sessionId));
+  assert.equal(files.length, 1, `会话文件应恰一个：${files.join(",")}`);
+  const lines = readFileSync(join(dir, files[0]), "utf8").split("\n").filter((line) => line.trim() !== "");
+  for (const line of lines.reverse()) {
+    const entry = JSON.parse(line);
+    if (entry.type === "custom" && entry.customType === "lifeos_allowed_tools") return entry.data.tools ?? [];
+  }
+  return [];
+}
+
+// ── 验收 3：访客建 DM（V3 创建闭环） ────────────────────────────────────
+
+test("验收 3：房间码访客 A 建 DM → 201；A 能读自己的（GET /api/guest/sessions/:id 200）", async () => {
+  const room = await makeRoom("访客 DM 房");
+  const guest = await joinGuest(room, "访客A");
+  const created = await api(`/api/rooms/${room.id}/dm`, {
+    method: "POST", headers: { cookie: guest.cookie }, body: JSON.stringify({ agentId: AGENT }),
+  });
+  assert.equal(created.status, 201, `访客建 DM 应 201：${JSON.stringify(created.body)}`);
+  const sessionId = created.body.sessionId;
+
+  const link = openGuestDb().prepare("SELECT * FROM guest_sessions WHERE session_id = ?").get(sessionId);
+  assert.ok(link !== undefined, "访客 DM 必须登记 guest_sessions");
+  assert.equal(link.owner_principal, `user:${guest.user.id}`, "owner_principal = 发起访客");
+
+  const detail = await api(`/api/guest/sessions/${sessionId}`, { headers: { cookie: guest.cookie } });
+  assert.equal(detail.status, 200, `访客应能读自己的 DM：${JSON.stringify(detail.body)}`);
+});
+
+// ── 验收 4：目标校验 ───────────────────────────────────────────────────
+
+test("验收 4：目标不在 room_members → 403；访客触发的轮次给别人建 DM → 拒（工具侧）", async () => {
+  const room = await makeRoom("目标校验房", [AGENT]);
+  const bad = await api(`/api/rooms/${room.id}/dm`, { method: "POST", body: JSON.stringify({ agentId: "other-agent" }) });
+  assert.equal(bad.status, 403, `非成员 agent 应 403：${JSON.stringify(bad.body)}`);
+
+  // 工具侧：访客触发的轮次只能给自己（P1-10）。直接驱动工具（不经模型）。
+  const guest = await joinGuest(room, "访客B");
+  const someoneElse = ensureOwnerUser().id;
+  const { createSession, getSession } = await import("../src/agent-host.ts");
+  const { TURN_ORIGIN_ENTRY } = await import("../src/turn-origin.ts");
+  const readerSid = await createSession(AGENT, process.cwd(), "workspace");
+  const state = await getSession(AGENT, readerSid);
+  const inviteId = String(openGuestDb().prepare("SELECT invite_id FROM guest_users WHERE id = ?").get(guest.user.id).invite_id);
+  state.session.sessionManager.appendCustomEntry(TURN_ORIGIN_ENTRY, {
+    kind: "guest", userId: guest.user.id, inviteId, at: new Date().toISOString(),
+  });
+  const { createAgentTools } = await import("../src/agent-tools.ts");
+  const tool = createAgentTools({
+    agentId: AGENT, projectId: "workspace", sessionId: readerSid, taskId: undefined, onEnterTask: async () => {},
+  }).find((candidate) => candidate.name === "lifeos_room_dm");
+  assert.ok(tool !== undefined, "工具必须注册");
+  await assert.rejects(
+    async () => await tool.execute("dm-1", { roomId: room.id, userId: someoneElse, text: "给别人建" }),
+    /只给自己|访客/,
+    "访客轮不能替别人建私聊",
+  );
+});
+
+// ── 验收 5：端点与工具同一形状 ───────────────────────────────────────────
+
+test("验收 5：lifeos_room_dm 与端点建出的会话同一形状（登记/entry/工具集/归属）", async () => {
+  const room = await makeRoom("同形状房", [AGENT]);
+  const byEndpoint = (await api(`/api/rooms/${room.id}/dm`, { method: "POST", body: JSON.stringify({ agentId: AGENT }) })).body.sessionId;
+
+  // 工具：房主 origin（可发任意成员——目标设为自己所属的房主用户）
+  const { createSession, getSession } = await import("../src/agent-host.ts");
+  const { TURN_ORIGIN_ENTRY } = await import("../src/turn-origin.ts");
+  const readerSid = await createSession(AGENT, process.cwd(), "workspace");
+  (await getSession(AGENT, readerSid)).session.sessionManager.appendCustomEntry(TURN_ORIGIN_ENTRY, {
+    kind: "user", at: new Date().toISOString(),
+  });
+  const { createAgentTools } = await import("../src/agent-tools.ts");
+  const tool = createAgentTools({
+    agentId: AGENT, projectId: "workspace", sessionId: readerSid, taskId: undefined, onEnterTask: async () => {},
+  }).find((candidate) => candidate.name === "lifeos_room_dm");
+  const ownerId = ensureOwnerUser().id;
+  const result = await tool.execute("dm-2", { roomId: room.id, userId: ownerId, text: "私聊一句" });
+  const byTool = result.details.sessionId;
+
+  for (const sessionId of [byEndpoint, byTool]) {
+    const record = roomSessionOf(sessionId);
+    assert.equal(record?.kind, "private", `${sessionId} 登记 kind=private`);
+    assert.deepEqual([...(await allowedToolsOfSession(AGENT, "workspace", sessionId))].sort(), [...TOOL_SETS.viewer].sort(), `${sessionId} 工具集一致`);
+    const branch = (await getSession(AGENT, sessionId)).session.sessionManager.getBranch();
+    assert.ok(branch.some((entry) => entry.type === "custom" && entry.customType === "lifeos_room" && entry.data?.roomId === room.id),
+      `${sessionId} 带 lifeos_room 标记`);
+  }
+  // 工具建的那条已入队一条消息（不等模型）
+  assert.equal(result.details.queued, true, "消息已入队（不阻塞）");
+});
+
+// ── 验收 7：未登记默认按 private（不当公屏） ───────────────────────────────
+
+test("验收 7：有 lifeos_room 但无登记行 → 不当公屏（public 列表与 dmUnread 都不含它）", async () => {
+  const room = await makeRoom("未登记房", [AGENT]);
+  const { createSession, getSession } = await import("../src/agent-host.ts");
+  const sid = await createSession(AGENT, process.cwd(), "workspace");
+  (await getSession(AGENT, sid)).session.sessionManager.appendCustomEntry("lifeos_room", { roomId: room.id });
+
+  assert.equal(roomSessionOf(sid), undefined, "没有登记行");
+  assert.deepEqual(listRoomSessions(room.id, "public").map((row) => row.sessionId), [], "公屏登记里没有它");
+  // 房主视角的 dmUnread：未登记的会话不参与统计（登记表是唯一判据）
+  sessionViewsOf().markCompleted(AGENT, sid, new Date().toISOString(), "workspace", { state: "done" });
+  const items = await listRoomItems({ userId: ensureOwnerUser().id, isOwner: true });
+  assert.equal(items.find((item) => item.id === room.id)?.dmUnread ?? 0, 0, "未登记会话不计私聊未读");
+});
+
+// ── 验收 8 / 9：未读两数 + 写侧收口 ─────────────────────────────────────
+
+test("验收 8+9：房主读 A 的 DM → A 的未读不变；两个数分别返回（条数 vs 会话数）", async () => {
+  const room = await makeRoom("未读房");
+  const guest = await joinGuest(room, "访客C");
+  const dm = (await api(`/api/rooms/${room.id}/dm`, {
+    method: "POST", headers: { cookie: guest.cookie }, body: JSON.stringify({ agentId: AGENT }),
+  })).body.sessionId;
+  // 公屏一条消息（公屏未读 = 消息条数）
+  await appendRoomMessage({ roomId: room.id, authorType: "user", authorId: guest.user.id, text: "公屏一条" });
+  // A 的 DM 完成一次（未读来源）
+  sessionViewsOf().markCompleted(AGENT, dm, new Date().toISOString(), "workspace", { state: "done" });
+
+  const asGuest = await api("/api/rooms", { headers: { cookie: guest.cookie } });
+  const guestItem = asGuest.body.items.find((item) => item.id === room.id);
+  assert.equal(guestItem.dmUnread, 1, "A 看自己的私聊：1 条未读会话");
+  assert.equal(guestItem.unread, 1, "公屏未读 = 消息条数（1 条）");
+
+  const asOwner = await api("/api/rooms");
+  const ownerItem = asOwner.body.items.find((item) => item.id === room.id);
+  assert.equal(ownerItem.dmUnread, 0, "房主不是这条 DM 的 owner → 不计入他的私聊未读");
+
+  // 写侧收口：房主读 A 的私聊什么都不写（A 的未读不变）
+  markSessionViewed(AGENT, dm, new Date().toISOString(), "workspace", "owner:local");
+  const stillUnread = sessionViewsOf().unread().some((item) => item.sessionId === dm);
+  assert.equal(stillUnread, true, "房主看过不能清掉 A 的未读（§13.1）");
+
+  // 正向对照：A 自己读 → 清掉
+  markSessionViewed(AGENT, dm, new Date().toISOString(), "workspace", `user:${guest.user.id}`);
+  const clearedForGuest = sessionViewsOf().unread().some((item) => item.sessionId === dm);
+  assert.equal(clearedForGuest, false, "A 自己读过 → 自己的未读清零");
+});
+
+// ── 验收 10：迁移幂等 + 公屏登记判据 ───────────────────────────────────
+
+test("验收 10a：迁移幂等（project_id 与公屏登记连跑两次不报错，第二次 0 行）", async () => {
+  // 建一个"存量态"：直接 SQL 把 project_id 抹掉（模拟 P2 之前的库）
+  const room = await makeRoom("存量房", [AGENT]);
+  openGuestDb().prepare("UPDATE rooms SET project_id = NULL WHERE id = ?").run(room.id);
+  const first = await backfillRoomProjects();
+  assert.ok(first.updated >= 1, "第一次应补上");
+  const second = await backfillRoomProjects();
+  assert.equal(second.updated, 0, "第二次幂等：0 行");
+  assert.equal(readRoom(room.id).projectId, "workspace", "取该房第一个 agent 成员的默认项目");
+
+  const p1 = backfillPublicRoomSessions();
+  const p2 = backfillPublicRoomSessions();
+  assert.equal(p2.inserted, 0, "公屏登记回填幂等（第二次 0 条）");
+  void p1;
+});
+
+test("验收 10b（公屏登记判据）：建房间 → 被 @ 一次 → room_sessions 恰一条 kind=public，且 = room_turns.session_id", async () => {
+  const room = await makeRoom("公屏登记房", [AGENT]);
+  // 真调度器链路，只把执行面打桩（不跑模型）；**不覆盖 sessionCreator** → 走默认实现（写 kind=public）
+  setRoomTurnDependencies({ executor: async () => ({ ok: true }), replyReader: async () => "", notifier: async () => ({ ok: true }) });
+  setRoomMessageListener(onRoomMessage);
+  try {
+    const message = await appendRoomMessage({ roomId: room.id, authorType: "user", authorId: ensureOwnerUser().id, text: "hi" });
+    assert.ok(message.ok);
+    upsertQueuedTurn({ roomId: room.id, agentId: AGENT, triggerSeq: message.message.seq });
+    runNext(room.id);
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline && listRoomSessions(room.id, "public").length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  } finally {
+    setRoomMessageListener(undefined);
+  }
+  const publics = listRoomSessions(room.id, "public");
+  assert.equal(publics.length, 1, "公屏登记恰一条");
+  const turnSession = openGuestDb().prepare("SELECT session_id FROM room_turns WHERE room_id = ? AND session_id IS NOT NULL").get(room.id);
+  assert.equal(publics[0].sessionId, String(turnSession.session_id), "登记行 = room_turns.session_id");
+  void registerRoomSession;
+});

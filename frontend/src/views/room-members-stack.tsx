@@ -25,9 +25,14 @@ export type RoomMembersStackProps = {
   onOpen: () => void;
   /** 外层按钮 testid（两宿主不同名：room-members / guest-room-members）。 */
   testId: string;
+  /**
+   * 点 Agent 头像直接开私聊（R3-P3 · 0032）：只对 Agent 行给（用户间私聊是 R5）。
+   * 不传 = 不给入口（访客侧宿主暂不传，R5 再接）。stopPropagation：不冒泡到整条的开抽屉行为。
+   */
+  onDmAgent?: (agentId: string) => void;
 };
 
-export function RoomMembersStack({ members, nameOfMember, avatarOf, onOpen, testId }: RoomMembersStackProps) {
+export function RoomMembersStack({ members, nameOfMember, avatarOf, onOpen, testId, onDmAgent }: RoomMembersStackProps) {
   return (
     <button type="button" data-testid={testId}
       onClick={onOpen}
@@ -37,7 +42,11 @@ export function RoomMembersStack({ members, nameOfMember, avatarOf, onOpen, test
         const name = nameOfMember(member);
         return (
           <span key={`${member.principalType}:${member.principalId}`} data-testid={`room-member-${member.principalId}`}
-            className="flex shrink-0 items-center gap-1.5" title={name}>
+            className={`flex shrink-0 items-center gap-1.5${member.principalType === "agent" && onDmAgent !== undefined ? " cursor-pointer" : ""}`}
+            title={member.principalType === "agent" && onDmAgent !== undefined ? `私聊 ${name}` : name}
+            onClick={member.principalType === "agent" && onDmAgent !== undefined
+              ? (event) => { event.stopPropagation(); onDmAgent(member.principalId); }
+              : undefined}>
             {avatarOf(member.principalType, member.principalId, name)}
             <span className="max-w-28 truncate text-micro text-ink-700">{name}</span>
             <span className="rounded-inner bg-wash-chip px-1 py-0.5 text-micro text-ink-500">

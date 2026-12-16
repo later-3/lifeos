@@ -81,6 +81,7 @@ export const TOOL_POLICY: readonly ToolPolicy[] = [
   all("lifeos_session_read"),
   all("lifeos_session_list", "只读：列自己的会话（state+task+大小）——派活前挑空闲会话复用，而不是每次新建（Task 0048）"),
   all("lifeos_session_attach"),
+  all("lifeos_room_dm", "房间私聊：给同房成员建/复用一条私聊并发一句话（与 POST /api/rooms/:id/dm 同一实现，R3-P2）"),
   all("lifeos_media_catalog"),
   all("lifeos_media_avatar_set"),
   // ── feature（需求）：跨 Agent → admin ────────────────────────────────────
