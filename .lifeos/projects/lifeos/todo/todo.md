@@ -318,3 +318,9 @@
   **要改**：① `/api/guest/scopes` 改读 grants，并加「scopes == grants」断言；② 角色下沉到用户（tool 守卫改用 userRoleOf）；
   ③ 新增 owner-only 用户管理端点（scopes / rooms / role）；④ 前端"用户行展开配置"；⑤ 房间分享双语义（默认房 / 给某人开房）。
   **待拍板**：Q1 默认值还是手工；Q2 是否回溯（建议不回溯）；Q3 房间双语义；Q4 角色粒度（建议每用户一个）；Q5 邀请码可编辑（只改默认值）。
+
+- [ ] #158（2026-12-16 · 0035 自报，未进验收清单）**「join 失败恢复后再点加入 → 自动进房」时序不稳**
+  现象：`refreshGuestWorkspace()` 与 `setGuestRoomActive()` 的时序 —— 加强断言稳定红；正常路径（首次点加入）是绿的。
+  位置：`frontend/src/App.tsx`（0035 的加入横幅分支）+ `guest-join-banner.mjs` 的 4b 断言。
+  **要做什么**：把「加入成功 → 刷新 workspace → 进房」收成一个顺序明确的函数（先刷新完再置 active），并让 4b 转绿。
+  **判据**：4b 连跑 3 次绿；正常路径不回归。
