@@ -42,6 +42,7 @@
 //    agent-host 里会让"下发"这段逻辑与"跑一轮"缠在一起，无法单独测。
 //    所以这里只做**决策 + 拼装 + 调注入的下发器**，agent-host 注入实现（与 peer 的工具层同一手法）。
 import { log } from "./logging.ts";
+import { settleScheduleLaunchFailed } from "./schedule-settle.ts";
 import { markDelivered, readQueue, restoreBatch, restoreHead, shiftQueued, takeQueued, takeQueuedBatch, restoreAt } from "./session-queue.ts";
 import { appendNotice } from "./notices.ts";
 import { originLabel } from "./turn-origin.ts";
@@ -79,9 +80,11 @@ export type DispatchPayload = {
 /**
  * 下发实现（由 agent-host 注入）。
  *
- * 返回 `"sent"` 表示这一批/这一条真的开始跑了；`"failed"` 表示下发失败（队列已弹出，不塞回去）。
+ * 返回 `"sent"` 表示这一批/这一条真的开始跑了；`"failed"` 表示下发失败（队列已弹出，不塞回去）；
+ * `"dropped"` 表示**这一条被消费但故意不起轮**（发起方已不可用，如定时唤醒遇上 Agent 被归档）——
+ * 不恢复、不重试、不记投递（那一次没“发出”）。记录与通知由发起方（agent-host 的队列下发器）写。
  */
-export type DispatchImpl = (input: DispatchPayload) => Promise<"sent" | "failed">;
+export type DispatchImpl = (input: DispatchPayload) => Promise<"sent" | "failed" | "dropped">;
 
 let dispatchImpl: DispatchImpl | undefined;
 /** 失败通知的实现（由 agent-host 注入；缺失时只记日志）。 */
@@ -140,6 +143,12 @@ async function dispatchWithFallback(input: {
       void log.error("queue", "dispatchPendingAfterTurn", "队列消息下发失败，已放回队列", {
         agentId, sessionId, details: { itemId: head.id, from: head.from, reason },
       });
+      /*
+       * 定时项的队列下发失败（T4 · v10 §4.3）：那条已放回队列等重试，但这一次尝试**没跑起来**，
+       * 运行记录不能停在 dispatched —— 记 failed_launch（不计失败、不暂停；重试成功后再写 completed，
+       * `foldRuns` 取同一 seq 的最后一行，所以最终的结局仍是 completed）。
+       */
+      if (head.from.kind === "schedule") void settleScheduleLaunchFailed(head.from, `queue_dispatch:${reason}`);
       notifyImpl?.(payload());
       // 通知中心（E2）：排队的那条发不出去，是必须能回查的事（否则用户只记得"我排过一条"）。
       // **await**：`appendNotice` 自己永不抛（内部 catch），而"写完再返回"让调用方与测试
@@ -147,6 +156,16 @@ async function dispatchWithFallback(input: {
       await appendNotice(agentId, {
         kind: "queue_failed", sessionId,
         text: `排队的一条消息没发出去（已放回队列）：${head.text.slice(0, 60)}`,
+      });
+      return 0;
+    }
+    if (outcome === "dropped") {
+      /*
+       * 已消费但不起轮（P2-③）：不算“发出去了”（不写 delivered），也不放回（会每轮重试）。
+       * 为什么不是 `failed`：failed 的语义是“没发出去、放回队列等重试”，而这一条**本来就不该再试**。
+       */
+      void log.info("queue", "dispatchPendingAfterTurn", "队列项已消费但未起轮（发起方不可用）", {
+        agentId, sessionId, details: { itemId: head.id, from: head.from, reason },
       });
       return 0;
     }
@@ -163,6 +182,7 @@ async function dispatchWithFallback(input: {
     void log.error("queue", "dispatchPendingAfterTurn", "下发抛错（已放回队列，不影响收尾）", {
       agentId, sessionId, details: { itemId: head.id, reason, message: error instanceof Error ? error.message : String(error) },
     });
+    if (head.from.kind === "schedule") void settleScheduleLaunchFailed(head.from, `queue_dispatch_throw:${reason}`);
     await appendNotice(agentId, {
       kind: "queue_failed", sessionId,
       text: `排队的一条消息没发出去（已放回队列）：${head.text.slice(0, 60)}`,
@@ -205,6 +225,13 @@ async function dispatchBatchWithFallback(input: {
   };
   try {
     const outcome = await dispatchImpl(payload);
+    if (outcome === "dropped") {
+      // 批里出现 dropped 在当前设计里不可达（定时项永不进合成批）；真出现就整批不重试（记录由发起方写）。
+      void log.warn("queue", "dispatchPendingAfterTurn", "批次被丢弃（不可达路径：定时项不应在批里）", {
+        agentId, sessionId, details: { reason, items: items.length },
+      });
+      return 0;
+    }
     if (outcome === "failed") {
       /*
        * 下发失败 → **整批放回队首**（保持原顺序）。批里的每一条都没发出去，
@@ -393,6 +420,18 @@ export async function dispatchPendingAfterTurn(input: {
       count = k;
     }
   }
+
+  /*
+   * 批边界（T3/T4 · v10 §1 道 4 推论）：**定时唤醒永不进合成批**。
+   *
+   * 合批的 origin 是 `{kind:"batch", origins[]}` → ① 结算判据（`kind === "schedule"`）不成立，
+   * 那条 run 永远停在 dispatched；② 一批里可能有多条 schedule、各自 Task 不同 → Task 归属多义。
+   * 所以遇到定时项就截断：队首是定时项 → 只发它一条（单条路径保留它的 origin）；
+   * 定时项在 k 中间 → 只发它前面那些，定时项留到下一轮（N9：不跳队、不合并）。
+   */
+  const firstSchedule = pending.findIndex((item) => item.from.kind === "schedule");
+  if (firstSchedule === 0) count = 1;
+  else if (firstSchedule > 0 && count > firstSchedule) count = firstSchedule;
 
   if (count === 1) {
     // 单条：旧路径逐字保留（origin = 条目 from，模型照旧自己 back；回执语义与 0019 之前一致）。

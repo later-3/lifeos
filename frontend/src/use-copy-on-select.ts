@@ -31,6 +31,7 @@ import {
 } from "./api/copy-on-select";
 import type { CopyFeedback } from "./views/copy-toast";
 import { copyText } from "./api/clipboard";
+import type { SelectionQuoteSpeaker } from "./api/selection-quote";
 
 /** 一个允许选区的区域：元素 ref + 是否允许功能条。 */
 export type CopyZone = { current: HTMLElement | null; toolbar?: boolean };
@@ -66,10 +67,19 @@ function inStreamingBlockOf(range: Range): boolean {
     || blockHostOf(range.endContainer)?.getAttribute("data-anno-busy") === "1";
 }
 
-/** 说话人（引用前缀用，D15）：向上找消息容器的 `data-role`。 */
-function speakerOf(node: Node): "user" | "assistant" | undefined {
+/**
+ * 说话人（引用前缀用，D15）。
+ *
+ * 两个属性读一个值：消息容器上的 `data-speaker`（非人来源，如定时任务）**优先**，
+ * 其次才是 `data-role`（用户/助手两侧）。定时任务的消息 `data-role` 仍是 `user`（它靠右、
+ * 是用户侧气泡的几何），单看 role 会把它当成本人——所以必须有一个更细的署名属性（Task T3）。
+ */
+function speakerOf(node: Node): SelectionQuoteSpeaker {
   let cur: Element | null = node instanceof Element ? node : node.parentElement;
   while (cur !== null) {
+    // `data-speaker` = 命名来源（目前只有定时任务，值是它的显示名）
+    const named = cur.getAttribute("data-speaker");
+    if (named !== null) return { kind: "schedule", name: named };
     const role = cur.getAttribute("data-role");
     if (role === "user" || role === "assistant") return role;
     cur = cur.parentElement;
@@ -96,8 +106,8 @@ export type SelectionToolbarState = {
   anchor: RectLike;
   /** 选区是否可批注（同一非流式 assistant 文本块）。 */
   annotatable: boolean;
-  /** 说话人（引用前缀）。 */
-  speaker: "user" | "assistant" | undefined;
+  /** 说话人（引用前缀）：两侧角色或命名来源（定时任务）。 */
+  speaker: SelectionQuoteSpeaker;
   /** 批注路由：选区落在哪条消息。 */
   messageId: string | undefined;
   /** 条上按钮（selectionAction 弹出时定死——之后设置变化不影响本条）。 */

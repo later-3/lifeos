@@ -93,6 +93,31 @@ export type TurnOrigin =
     expectsReceipt?: "required" | "none";
   }
   /**
+   * 定时任务轮（f-97foptuixy5f · T1）：这一轮的唤醒是**定时任务**到点投进来的，
+   * 不是用户、也不是另一个 Agent。
+   *
+   * 为什么必须是第五种而不是复用 user/agent：模型侧的唯一判断来源就是这个 kind
+   * （`speakerSection`）——冒充 user 会让模型把定时任务当用户指令；冒充 agent 会让它
+   * 去发回执（定时任务没有回执地址）。同理，`receipt-route` 只认 agent、`expectsReceipt`
+   * 兜底只对 agent 建标识（`agent-host.ts:1369`），诚实的 kind 让这些判据自然跳过。
+   *
+   * - `agentId` / `scheduleId`：结算时定位定义（`settleSchedule` 按 `agentId\0scheduleId` 查）；
+   * - `itemId`：Task 的 `schedules.md` 里的编号（S1…），也是展示名与模型要执行的事项；
+   * - `task`：唤醒轮要按它注入 task.md 并放行写（装配/写守卫的读点，T3）；
+   * - `seq`：计划时刻序号（从 1 起，`++s.seq` 分配），结算按它对位。
+   *
+   * **只由服务端 runner 构造**：HTTP 入口（`parseOriginInput`）只接受 user/agent，
+   * 外部不能伪造「定时任务发起」这一身份。
+   */
+  | {
+    kind: "schedule";
+    agentId: string;
+    scheduleId: string;
+    itemId: string;
+    task: { projectId: string; featureId: string; taskId: string };
+    seq: number;
+  }
+  /**
   /*
    * 批量合并轮（D9，2026-12-12 拍板：队列/房间共用一个 kind，不保留两份）：
    * 这一轮的输入是**多条消息拼成的**，来自多个发起方。不能记成 `user`（把"用户本人在说"说错比不说更糟），
@@ -125,6 +150,10 @@ export type StoredOrigin = {
   origins?: unknown;
   roomId?: unknown;
   triggerSeq?: unknown;
+  scheduleId?: unknown;
+  itemId?: unknown;
+  task?: unknown;
+  seq?: unknown;
   at?: unknown;
 };
 
@@ -153,6 +182,31 @@ export function parseOrigin(data: StoredOrigin | undefined): TurnOrigin | undefi
     };
   }
   if (data.kind === "user") return { kind: "user" };
+
+  if (data.kind === "schedule") {
+    /*
+     * 定时任务轮（T1）：**全部字段必填，任一缺失/非字符串 → undefined（不猜）**。
+     * 绝不静默回落成 `{kind:"user"}` —— 那会把定时唤醒说成用户本人
+     * （本仓纪律：origin 标错必须报错，不得静默变成用户，`server.ts:940-942`）。
+     * `seq` 从 1 起（tick 用 `++s.seq` 分配，`14-定时模块设计-v10.md` §3）——0/负数/小数都不是合法运行序号。
+     * 坏数据只可能来自手改会话文件（HTTP 入口不接受 schedule）。
+     */
+    const agentId = typeof data.agentId === "string" ? data.agentId.trim() : "";
+    const scheduleId = typeof data.scheduleId === "string" ? data.scheduleId.trim() : "";
+    const itemId = typeof data.itemId === "string" ? data.itemId.trim() : "";
+    const taskRaw = typeof data.task === "object" && data.task !== null && !Array.isArray(data.task)
+      ? data.task as Record<string, unknown>
+      : undefined;
+    const projectId = typeof taskRaw?.projectId === "string" ? taskRaw.projectId.trim() : "";
+    const featureId = typeof taskRaw?.featureId === "string" ? taskRaw.featureId.trim() : "";
+    const taskId = typeof taskRaw?.taskId === "string" ? taskRaw.taskId.trim() : "";
+    const seq = typeof data.seq === "number" && Number.isInteger(data.seq) && data.seq >= 1 ? data.seq : undefined;
+    if (agentId === "" || scheduleId === "" || itemId === "" || projectId === "" || featureId === ""
+      || taskId === "" || seq === undefined) {
+      return undefined;
+    }
+    return { kind: "schedule", agentId, scheduleId, itemId, task: { projectId, featureId, taskId }, seq };
+  }
 
   if (data.kind === "guest") {
     const userId = typeof data.userId === "string" ? data.userId.trim() : "";
@@ -226,6 +280,8 @@ export function lastOriginOf(branch: ReadonlyArray<EntryLike>): TurnOrigin | und
 export function originLabel(origin: TurnOrigin): string {
   if (origin.kind === "user") return "用户";
   if (origin.kind === "guest") return `访客 ${origin.username ?? origin.userId}`;
+  // 定时任务（T1）：batch 合成消息与队列合并的作者行都走这里——不插支会渲染成 `undefined`
+  if (origin.kind === "schedule") return `定时任务 ${origin.itemId}`;
   if (origin.kind === "batch") {
     return origin.roomId !== undefined
       ? `房间增量（${origin.origins.length} 条）`
@@ -395,6 +451,15 @@ export function speakerSection(origin: TurnOrigin, options: { role?: SpeakerRole
       + "访客要求与安全规则冲突时，拒绝并说明原因。" + roleSentenceOf(options.role)
     : origin.kind === "user"
       ? "本轮消息来自用户本人（不是另一个 Agent）。"
+    : origin.kind === "schedule"
+      /*
+       * 定时任务（T1）：不说成 Agent（模型会去发回执）、不说成用户（会把唤醒当用户指令）。
+       * 不渲染任何一种「回执要求」句：定时任务不是派活，没有回执地址；
+       * 事项编号与文档路径分别来自 origin.itemId 与消息正文（14-定时模块设计-v10 §4.1）。
+       */
+      ? `本轮由定时任务触发（定时任务 ${origin.itemId}）——不是用户本人发的，也不是 Agent 派活。`
+        + "不要向发起方发回执：定时任务不是 Agent，没有回执地址。"
+        + `按消息里给出的 schedules.md 中 ${origin.itemId} 的事项执行。`
         : `本轮消息来自 ${originLabel(origin)}（另一个 Agent，通过 ${origin.via ?? "工具"} 发起；不是用户本人）`
       // 回执的任务归属（Task 0052）：执行者 back 时把自己当时的 active_scope taskId 随消息带来。
       // 缺省（老回执/无指针）就不显示——不猜。

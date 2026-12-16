@@ -90,7 +90,14 @@ export type NoticePayload = {
 export type QueueItemPayload = {
   id: string;
   text: string;
-  from: { kind: "user" } | { kind: "agent"; agentId: string; name?: string; initiatorSessionId?: string; callId?: string };
+  /**
+   * 来源。`schedule`（T4）是定时任务到点投进来的唤醒：不投成 `user`——
+   * 否则队列里的那条会显示成“我写的”。与前端 `ScheduleSpeaker` 同形。
+   */
+  from:
+    | { kind: "user" }
+    | { kind: "agent"; agentId: string; name?: string; initiatorSessionId?: string; callId?: string }
+    | { kind: "schedule"; scheduleId: string; itemId: string };
   createdAt: string;
   /** 随消息排队的图片（待发送气泡显示缩略；2026-12-02 缺陷修复的一部分）。 */
   images?: Array<{ data: string; mimeType: string }>;

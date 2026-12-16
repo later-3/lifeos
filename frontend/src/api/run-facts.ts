@@ -1,9 +1,19 @@
 // 运行事实 store（协议 P1·1.4 / specs 2.10：呈现层不得直接消费原始事件流）。
 // 纯函数：事件 → 每个会话的 {running, unread, queue, lastTurn}；三态列表、状态条、未来的通知都只是它的消费者。
 // 语义（用户拍板 2026-10-24）：运行中 = 呼吸点；完成未读 = 消失前的绿点（成为焦点即清）；已读 = 时间。
+import { authorOfMessage, type MessageSpeaker } from "./user-message.ts";
 
 export type TurnStateMini = "running" | "done" | "error";
 export type TurnFact = { turnId: string; state: TurnStateMini; at: number };
+/**
+ * 队列项的来源。与后端 `QueueOrigin`（= `TurnOrigin`）的**可存储值**同形
+ * （`user` / `guest` / `agent` / `schedule`，Task T3 · f-97foptuixy5f 补上 schedule）。
+ *
+ * 直接复用 `MessageSpeaker`（消息署名）而不另立联合：两者回答的是同一个问题——“这条是谁说的”；
+ * 两套形状就会两套回落（api 2.7 同一个对象一处实现）。`batch` 不在队列里（下发时才合成）。
+ */
+export type QueueOriginLite = MessageSpeaker;
+
 /**
  * 排队项（E 阶段）：**服务端是唯一事实源**（`state/queued/`）。
  * 前端这里只留"渲染用得到的四个字段"，由 `queue_changed` 整体替换。
@@ -11,7 +21,7 @@ export type TurnFact = { turnId: string; state: TurnStateMini; at: number };
 export type QueueItem = {
   id: string;
   text: string;
-  from: { kind: "user" } | { kind: "agent"; agentId: string; name?: string };
+  from: QueueOriginLite;
   createdAt: string;
   /** 随消息排队的图片（前端用 `data:` URL 直接显示；下发后落盘转引用行）。 */
   images?: Array<{ data: string; mimeType: string }>;
@@ -228,4 +238,23 @@ export function rememberMeta(
   let meta = facts.meta;
   for (const entry of entries) meta = withMeta(meta, entry.sessionId, entry.agentId, entry.projectId);
   return meta === facts.meta ? facts : { ...facts, meta };
+}
+
+/**
+ * 队列项来源的显示名 + 动作规则（Task T3 · f-97foptuixy5f）。
+ *
+ * 显示名**复用 `authorOfMessage`**（消息署名同一条链路）：`user` 显示「我」（以空 id 的查看者
+ * 表示“当前用户”，不读档案）、`agent` 显示名字、`schedule` 显示「定时任务 S1」；未识别 kind
+ * 返回 undefined → 这里显式写「未知来源」，**不回落成「我」**（旧实现正是这样冒充用户的）。
+ *
+ * 定时任务的项不可编辑 / 不可立即发送：那条文字不是用户写的，改它或提前发它都是在伪造来源；
+ * 用户仍可删除（= 取消这条提醒）与调序（= 控制执行顺序）。
+ */
+export function queueOriginLabel(from: MessageSpeaker): string {
+  return authorOfMessage(undefined, from, { id: "", name: "我" }, true)?.name ?? "未知来源";
+}
+
+/** 这条排队项能不能就地编辑 / 立即发送（两个动作同一个判据：来源不是定时任务）。 */
+export function queueItemEditable(from: MessageSpeaker): boolean {
+  return from.kind !== "schedule";
 }

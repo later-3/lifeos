@@ -14,6 +14,7 @@ import { lanAddresses } from "./lan.ts";
 import { ensureOwnerUser } from "./identity.ts";
 import { backfillGuestGrants } from "./grants.ts";
 import { backfillOwnerPrincipal } from "./guest/sessions.ts";
+import { startScheduleRunner } from "./schedule-runner.ts";
 
 const portArg = process.argv.find((arg) => arg.startsWith("--port="));
 const port = portArg === undefined ? 43120 : Number(portArg.slice("--port=".length));
@@ -116,6 +117,12 @@ if (compactionSync.ok) {
  */
 const server = createAdaptorServer({ fetch: createApp().fetch }) as unknown as import("node:http").Server;
 attachEventSocket(server);
+/*
+ * 定时任务执行器（T4）：自排 60s tick；首轮含“上一个进程留下的 dispatched”对账。
+ * **不 await**（与 `backfillChildLinksOnce` 同一范式）：runner 不是启动前提，挂住启动比晚一轮更糟。
+ * `LIFEOS_SCHEDULE_RUNNER=off` 时它自己不启动（测试进程不去 tick 真家目录）。
+ */
+startScheduleRunner();
 server.listen(port, "0.0.0.0", () => {
   const info = server.address() as { port: number };
   console.log(`Life OS 后端已启动: http://127.0.0.1:${info.port}（家目录 ${home}）`);

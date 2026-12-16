@@ -20,7 +20,7 @@ import { createFeature, addFeatureMember, addFeatureTask } from "./features.ts";
 import { readSharedFeature } from "./feature.ts";
 import { setSessionScope, validateScope } from "./session-scope.ts";
 import { readPeerSession } from "./session-read.ts";
-import { createTask, listTasks, locateTaskDir, resolveTaskCandidates, resolveTaskDir } from "./tasks.ts";
+import { createTask, listTasks, locateTaskDir, resolveTaskCandidates, resolveTaskDir, resolveTaskDocDir } from "./tasks.ts";
 import { addReply, pendingFor, readComments, setCommentState, upsertComment } from "./review-comments.ts";
 import { broadcast } from "./events.ts";
 import { formatReviewOverview, reviewOverviewOf } from "./review-overview.ts";
@@ -51,7 +51,7 @@ import {
 } from "./receipt-ledger.ts";
 import { appendNotice, hasNoticeWithCallId } from "./notices.ts";
 import { isOnSession } from "./events.ts";
-import { readQueue } from "./session-queue.ts";
+import { readQueue, removeQueued } from "./session-queue.ts";
 import { dispatchGateOf } from "./dispatch-gate.ts";
 import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
@@ -60,6 +60,15 @@ import { setAgentToolGrants } from "./tool-grants.ts";
 import { mergeTask } from "./task-merge.ts";
 import { findEntry, isMediaId, readCatalog, readMediaBytes, searchEntries, type MediaEntry } from "./media.ts";
 import { setAgentAvatar } from "./avatar.ts";
+import {
+  appendRun, fireCountOf, foldRuns, listSchedules, nextAfter, readRuns, readSchedule,
+  removeSchedule, scheduleIdOf, writeSchedule,
+  type RunState, type Schedule, type ScheduleSession, type ScheduleTask, type ScheduleTrigger,
+} from "./schedules.ts";
+import { itemInDoc, readScheduleDoc } from "./schedule-doc.ts";
+import { assertCanSchedule } from "./schedule-permission.ts";
+import { fireManualSchedule } from "./schedule-fire.ts";
+import { isSafeSegment } from "./safe-segment.ts";
 
 export { LIFEOS_TOOL_NAMES };
 
@@ -78,6 +87,11 @@ export type ToolContext = {
    * 缺失时按"不区分 Task"处理（老调用/测试场景）。
    */
   taskId?: string | undefined;
+  /**
+   * 当前 Task 的 feature（定时模块 T5）：`schedule.task` 是三元组，光有 taskId 定不了 id。
+   * 与 `taskId` **同一来源**（`activeScopeOf`），不另设第二份读法；缺失 = 没有当前 Task。
+   */
+  featureId?: string | undefined;
   /**
    * 进入一个 Task：由宿主把会话指针指向它，下一轮装配生效（建 Task 即进入、接已有 Task 也走这里）。
    */
@@ -2814,6 +2828,1025 @@ export function createAgentTools(ctx: ToolContext) {
     },
   });
 
+  // ── 定时（8 个工具，v10 §7）───────────────────────────────────────────────
+  //
+  // 三条纪律：
+  // 1. 定义与运行记录只经 `schedules.ts`（T2 的唯一实现）——本文件不写第二份落盘逻辑；
+  // 2. 投递只在 runner（T4）——`run` 通过 `schedule-fire` 的注册钩子递票，工具**不 deliver**；
+  // 3. 7 个自用工具的 schema 里**没有 `agent`**（Task 0001：Pi 只按 schema 校验、不剥离未声明
+  //    属性，“参数没声明 ≠ 送不进来”）。跨 Agent 只有 admin 档的 `lifeos_schedule_other`。
+  //
+  // 权限判据只调 `assertCanSchedule`（`schedule-permission.ts` 的纯函数，单点）。
+  type ScheduleTarget = { agentId: string; projectId: string };
+
+  const WEEKDAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const;
+
+  const triggerTextOf = (trigger: ScheduleTrigger): string => {
+    if (trigger.kind === "once") return `once @ ${trigger.at}`;
+    if (trigger.kind === "every") {
+      const size = trigger.everyMs % 60_000 === 0 ? `${trigger.everyMs / 60_000} min` : `${trigger.everyMs} ms`;
+      return `every ${size} (anchor ${trigger.anchorAt})`;
+    }
+    const on = trigger.on !== undefined && trigger.on.length > 0 ? ` on ${trigger.on.join(",")}` : "";
+    return `calendar ${trigger.every} ${trigger.at} ${trigger.timezone}${on}`;
+  };
+
+  const createdByTextOf = (createdBy: Schedule["createdBy"]): string =>
+    createdBy.kind === "user"
+      ? "user"
+      : createdBy.kind === "agent"
+        ? `agent ${createdBy.agentId}`
+        : `schedule ${createdBy.scheduleId}#${createdBy.seq}`;
+
+  const sessionTextOf = (session: ScheduleSession): string =>
+    session.kind === "pinned" ? `pinned ${session.sessionId}` : `new${session.projectId !== undefined ? ` (project ${session.projectId})` : ""}`;
+
+  /** Task 三元组校验：缺省 = 当前 scope；显式 = 必须在目标 Agent 的空间里定位到（同号不猜）。 */
+  const scheduleTaskOf = async (
+    target: ScheduleTarget,
+    explicit: ScheduleTask | undefined,
+    allowCurrent: boolean,
+  ): Promise<{ ok: true; task: ScheduleTask } | { ok: false; code: string; message: string }> => {
+    if (explicit !== undefined) {
+      const { projectId, featureId } = explicit;
+      const taskId = explicit.taskId.trim();
+      if (!isSafeSegment(projectId) || !isSafeSegment(featureId) || !/^\d{4}$/.test(taskId)) {
+        return {
+          ok: false,
+          code: "invalid_request",
+          message: `task 形状不合法：${projectId}/${featureId}/${taskId}（taskId 四位数字；三段都要能当路径片段）`,
+        };
+      }
+      const dir = await resolveTaskDir({ agentId: target.agentId, projectId }, taskId, featureId);
+      if (dir === undefined) {
+        const candidates = await resolveTaskCandidates({ agentId: target.agentId, projectId }, taskId);
+        return {
+          ok: false,
+          code: "task_not_found",
+          message: candidates.length > 1
+            ? `Task ${taskId} 在 ${target.agentId}/${projectId} 下有多个候选（${candidates.join(" / ")}）：请带确切的 featureId`
+            : `在 ${target.agentId}/${projectId} 下找不到 Task ${taskId}（feature ${featureId}）`,
+        };
+      }
+      return { ok: true, task: { projectId, featureId, taskId } };
+    }
+    if (!allowCurrent) {
+      return {
+        ok: false,
+        code: "invalid_request",
+        message: "给别的 Agent 建调度必须显式传 task {projectId, featureId, taskId}——不猜别人的「当前 Task」",
+      };
+    }
+    const taskId = ctx.taskId;
+    const featureId = ctx.featureId;
+    if (taskId === undefined || featureId === undefined) {
+      return {
+        ok: false,
+        code: "invalid_request",
+        message: "这条会话没有当前 Task：请显式传 task {projectId, featureId, taskId}（调度要挂在某个 Task 的 schedules.md 上）",
+      };
+    }
+    const dir = await resolveTaskDir({ agentId: target.agentId, projectId: target.projectId }, taskId, featureId);
+    if (dir === undefined) {
+      return {
+        ok: false,
+        code: "task_not_found",
+        message: `当前 Task ${taskId}（feature ${featureId}）在 ${target.agentId}/${target.projectId} 下定位不到：请显式传 task`,
+      };
+    }
+    return { ok: true, task: { projectId: target.projectId, featureId, taskId } };
+  };
+
+  /** `schedules.md` 的当前状态（读 `taskDocRootOf` 那份：有工作区就是工作区里）。 */
+  const scheduleDocItemOf = async (
+    target: ScheduleTarget,
+    task: ScheduleTask,
+    itemId: string,
+  ): Promise<{ path?: string; docRoot?: string; found: boolean; title?: string; warning?: string }> => {
+    const docRoot = await resolveTaskDocDir(
+      { agentId: target.agentId, projectId: task.projectId },
+      task.taskId,
+      task.featureId,
+    );
+    if (docRoot === undefined) {
+      return {
+        found: false,
+        warning: `⚠ Task ${task.taskId} 的文档目录定位不到（${target.agentId}/${task.projectId}）：itemId ${itemId} 无法核对`,
+      };
+    }
+    const doc = await readScheduleDoc(docRoot);
+    const item = itemInDoc(doc, itemId);
+    if (item === undefined) {
+      return {
+        docRoot,
+        path: doc.path,
+        found: false,
+        warning: `⚠ itemId ${itemId} 不在文档里（${doc.path}）：先写 \`## ${itemId} <标题>\`，否则唤醒轮不知道该做什么`,
+      };
+    }
+    return { docRoot, path: doc.path, found: true, ...(item.title !== undefined ? { title: item.title } : {}) };
+  };
+
+  /** 撤销某个会话里属于本调度的在途队列项（`removeQueued` 是队列的唯一写入口）。 */
+  const cancelInFlightOf = async (schedule: Schedule, sessionId: string | undefined): Promise<number> => {
+    if (sessionId === undefined) return 0;
+    const queue = await readQueue(schedule.agentId, sessionId);
+    const mine = queue.items.filter((item) => item.from.kind === "schedule" && item.from.scheduleId === schedule.id);
+    let removed = 0;
+    for (const item of mine) {
+      const result = await removeQueued(schedule.agentId, sessionId, item.id);
+      if (result.ok) removed += 1;
+    }
+    return removed;
+  };
+
+  /** 跨 project 的拒绝文案：create / update{task} / 会话（pinned・new）三处入口共用一份——同一不变量只有一种说法。 */
+  const crossProjectReason = (taskProject: string, sessionProject: string): string =>
+    `跨 project 的调度 P1 不支持：task 在 project ${taskProject}，当前会话属于 ${sessionProject}。`
+    + "请在目标 project 的会话里操作。";
+
+  /**
+   * 会话侧的同一不变量（第三处入口，2026-12-16 architect 拍板）：**唤醒会话的 project 必须 = task 的 project**。
+   * 为什么工具侧要判：runner 的 `failed_launch` + `pause` 是**到点之后**才发生（用户等几小时才看到停摆）；
+   * 这里当场拒绝并给出口。同一不变量在 create / update{task} / 会话三处都判，不留旁路。
+   *
+   * 返回拒绝文案；`undefined` = 通过。
+   */
+  const sessionProjectReasonOf = async (
+    target: ScheduleTarget,
+    session: ScheduleSession,
+    task: ScheduleTask,
+  ): Promise<string | undefined> => {
+    if (session.kind === "new") {
+      const project = session.projectId ?? task.projectId;
+      return project === task.projectId ? undefined : crossProjectReason(task.projectId, project);
+    }
+    // 当前会话按定义就在 ctx.projectId（自用工具已于 task 校验过它 = task.projectId）；
+    // 新建会话还没落盘时 `projectIdOfSession` 查不到它——用身份短路，不去猜（离线/测试场景也走这条）。
+    if (target.agentId === ctx.agentId && session.sessionId === ctx.sessionId) return undefined;
+    const project = await projectIdOfSession(target.agentId, session.sessionId).catch(() => undefined);
+    if (project === undefined) {
+      return `无法确认会话 ${session.sessionId} 属于哪个 project（会话记录里没有项目信息）：`
+        + "请改用 session:{kind:\"new\"}，或换一个在目标 project 里的会话。";
+    }
+    return project === task.projectId ? undefined : crossProjectReason(task.projectId, project);
+  };
+
+  type CreateScheduleResult =
+    | { ok: true; schedule: Schedule; warning?: string; docPath?: string }
+    | { ok: false; code: string; message: string };
+
+  /** create 的唯一实现（自用与 `schedule_other` 共用；后者只换 target）。 */
+  const createScheduleOp = async (input: {
+    target: ScheduleTarget;
+    itemId: string;
+    trigger: ScheduleTrigger;
+    catchUp?: "none" | "latest" | undefined;
+    session?: ScheduleSession | undefined;
+    task?: ScheduleTask | undefined;
+    /** 会话是显式传的还是缺省（缺省 = 当前会话，构造上有效，不核盘）。 */
+    explicitSession: boolean;
+    /**
+     * 当前**会话**的 project（只有自用工具传）。传了就把「task 必须在同一个 project」当硬边界。
+     * 跨 Agent（`schedule_other`）不传：操作者与目标的 project 本来就可能不同。
+     */
+    sessionProjectId?: string | undefined;
+  }): Promise<CreateScheduleResult> => {
+    const itemId = input.itemId.trim();
+    if (!isSafeSegment(itemId)) {
+      return { ok: false, code: "invalid_request", message: `itemId 必须是 path-safe 的片段（如 S1）：${JSON.stringify(itemId)}` };
+    }
+    const taskVerdict = await scheduleTaskOf(input.target, input.task, input.target.agentId === ctx.agentId);
+    if (!taskVerdict.ok) return taskVerdict;
+    const task = taskVerdict.task;
+    /*
+     * 跨 project 的调度 P1 不支持（2026-12-16 architect 拍板，T4 交付时暴露的边界）：
+     * `schedules.md` 的读根是 `taskDocRootOf(taskDir, scope, dirName)`，而 scope 里的 project
+     * 是**会话的 project**（写守卫/装配的读点）。task 在别的 project 时，到点那一轮的写守卫
+     * 会按会话 project 找文档根 → 找不到 → 拒写。
+     * **每一处入口都判**（create 与 update 各一条；update 不能绕过 create 的边界）。
+     * 钉住的会话 / new 会话的 project 已显式给错的情况仍会产生同一状态——runner 侧 failed_launch + pause 兜底（T4）。
+     */
+    if (input.sessionProjectId !== undefined && task.projectId !== input.sessionProjectId) {
+      return {
+        ok: false,
+        code: "invalid_request",
+        message: crossProjectReason(task.projectId, input.sessionProjectId),
+      };
+    }
+
+    let session: ScheduleSession;
+    if (input.session !== undefined) {
+      session = input.session;
+      if (input.explicitSession && session.kind === "pinned") {
+        const exists = await sessionExists(input.target.agentId, session.sessionId).catch(() => false);
+        if (!exists) {
+          return { ok: false, code: "session_not_found", message: `找不到 ${input.target.agentId} 的会话 ${session.sessionId}` };
+        }
+      }
+    } else if (input.target.agentId === ctx.agentId && ctx.sessionId !== undefined) {
+      session = { kind: "pinned", sessionId: ctx.sessionId };
+    } else {
+      // 跨 Agent 且没指定会话：不往自己的会话里发，也不猜别人的会话——首跑建一条新的。
+      session = { kind: "new", projectId: task.projectId };
+    }
+
+    // 会话侧的同一不变量（第三处入口）：唤醒会话的 project 必须 = task 的 project。
+    const sessionReason = await sessionProjectReasonOf(input.target, session, task);
+    if (sessionReason !== undefined) {
+      return { ok: false, code: "invalid_request", message: sessionReason };
+    }
+
+    if (input.trigger.kind === "once" && input.catchUp === "latest") {
+      return {
+        ok: false,
+        code: "invalid_request",
+        message: "once 不能 catchUp:\"latest\"：补跑一条过期提醒比不跑更糟。改成 catchUp:\"none\"，或改用 calendar/every",
+      };
+    }
+    const catchUp = input.trigger.kind === "once" ? "none" : input.catchUp ?? "latest";
+
+    const id = scheduleIdOf(task, itemId);
+    if (id === undefined) {
+      return { ok: false, code: "invalid_request", message: `task 的三段 id 或 itemId 不能用作路径片段：${JSON.stringify(itemId)}` };
+    }
+    const existing = await readSchedule(input.target.agentId, id);
+    if (existing !== undefined) {
+      return {
+        ok: false,
+        code: "already_exists",
+        message: `同一条已经存在：${id}（nextRunAt ${existing.nextRunAt ?? "—"}，${existing.paused ? "已暂停" : "在跑"}）。`
+          + "改时间用 lifeos_schedule_update，不要重复 create。",
+      };
+    }
+
+    const doc = await scheduleDocItemOf(input.target, task, itemId);
+    const now = new Date().toISOString();
+    const nextRunAt = nextAfter(input.trigger, now, now);
+
+    const sessionId = ctx.sessionId;
+    if (sessionId === undefined) {
+      return { ok: false, code: "invalid_request", message: "这条会话没有 id（createdBy 记不了来源）：请在有会话的上下文里调用" };
+    }
+    const schedule: Schedule = {
+      schemaVersion: 1,
+      id,
+      agentId: input.target.agentId,
+      task,
+      itemId,
+      ...(doc.title !== undefined ? { title: doc.title } : {}),
+      session,
+      trigger: input.trigger,
+      catchUp,
+      paused: false,
+      seq: 0,
+      nextRunAt,
+      createdBy: { kind: "agent", agentId: ctx.agentId, sessionId },
+      createdAt: now,
+      updatedAt: now,
+    };
+    // 形状校验（含非法 trigger）在数据层（T2 的 coerceSchedule）——这里不写第二份。
+    await writeSchedule(schedule);
+
+    const warnings: string[] = [];
+    if (doc.warning !== undefined) warnings.push(doc.warning);
+    if (input.trigger.kind === "once" && nextRunAt === null) {
+      warnings.push(`⚠ once 的时刻已经过去（${input.trigger.at}）：到点不会跑；要跑一次用 lifeos_schedule_run`);
+    }
+    return {
+      ok: true,
+      schedule,
+      ...(warnings.length > 0 ? { warning: warnings.join("\n") } : {}),
+      ...(doc.path !== undefined ? { docPath: doc.path } : {}),
+    };
+  };
+
+  /** list 的一行（自用与 other 共用）。 */
+  type ScheduleRow = {
+    id: string;
+    itemId: string;
+    title?: string;
+    nextRunAt: string | null;
+    paused: boolean;
+    fireCount: number;
+    lastState?: RunState;
+    lastAt?: string;
+    task: ScheduleTask;
+    createdBy: Schedule["createdBy"];
+    itemInDoc: boolean;
+    taskFound: boolean;
+    docPath?: string;
+  };
+
+  const scheduleRowOf = async (schedule: Schedule): Promise<ScheduleRow> => {
+    const runs = foldRuns(await readRuns(schedule));
+    const last = runs[runs.length - 1];
+    const docRoot = await resolveTaskDocDir(
+      { agentId: schedule.agentId, projectId: schedule.task.projectId },
+      schedule.task.taskId,
+      schedule.task.featureId,
+    );
+    const taskFound = docRoot !== undefined;
+    const doc = docRoot !== undefined ? await readScheduleDoc(docRoot) : undefined;
+    return {
+      id: schedule.id,
+      itemId: schedule.itemId,
+      ...(schedule.title !== undefined ? { title: schedule.title } : {}),
+      nextRunAt: schedule.nextRunAt,
+      paused: schedule.paused,
+      fireCount: fireCountOf(runs),
+      ...(last !== undefined ? { lastState: last.state, lastAt: last.firedAt } : {}),
+      task: schedule.task,
+      createdBy: schedule.createdBy,
+      itemInDoc: doc !== undefined && itemInDoc(doc, schedule.itemId) !== undefined,
+      taskFound,
+      ...(doc !== undefined ? { docPath: doc.path } : {}),
+    };
+  };
+
+  const scheduleRowText = (row: ScheduleRow): string => {
+    const title = row.title !== undefined ? `（${row.title}）` : "";
+    const last = row.lastState !== undefined ? `last ${row.lastState}${row.lastAt !== undefined ? ` @ ${row.lastAt}` : ""}` : "last —";
+    const task = `${row.task.projectId}/${row.task.featureId}/${row.task.taskId}`;
+    const marker = !row.taskFound ? " ⚠ Task 找不到" : !row.itemInDoc ? " ⚠ itemId 不在文档里" : "";
+    return `${row.id} · ${row.itemId}${title} · next ${row.nextRunAt ?? "—"} · ${row.paused ? "paused" : "active"}`
+      + ` · fired ${row.fireCount} · ${last} · ${task} · by ${createdByTextOf(row.createdBy)}${marker}`;
+  };
+
+  const listSchedulesOp = async (target: ScheduleTarget): Promise<ScheduleRow[]> => {
+    const all = await listSchedules(target.agentId);
+    const rows: ScheduleRow[] = [];
+    for (const schedule of all) rows.push(await scheduleRowOf(schedule));
+    return rows;
+  };
+
+  /** show/history 共用的「读一条 + 折叠后的 runs」。 */
+  const scheduleWithRunsOf = async (
+    target: ScheduleTarget,
+    id: string,
+    options: { month?: string; limit?: number } = {},
+  ): Promise<{ ok: true; schedule: Schedule; runs: ReturnType<typeof foldRuns> } | { ok: false; code: string; message: string }> => {
+    const schedule = await readSchedule(target.agentId, id.trim());
+    if (schedule === undefined) {
+      return { ok: false, code: "not_found", message: `找不到调度 ${id}（用 lifeos_schedule_list 看现有 id）` };
+    }
+    if (options.month !== undefined && !/^\d{4}-\d{2}$/.test(options.month)) {
+      return { ok: false, code: "invalid_request", message: `month 的形状是 YYYY-MM：${options.month}` };
+    }
+    if (options.limit !== undefined && (!Number.isInteger(options.limit) || options.limit < 0)) {
+      return { ok: false, code: "invalid_request", message: `limit 必须是 ≥ 0 的整数：${options.limit}` };
+    }
+    const raw = await readRuns(schedule, options.month !== undefined ? { month: options.month } : {});
+    return { ok: true, schedule, runs: foldRuns(raw) };
+  };
+
+  const runLineOf = (run: { seq: number; state: RunState; plannedAt: string; firedAt: string; dueReason?: string }): string =>
+    `#${run.seq} ${run.state} · planned ${run.plannedAt} · fired ${run.firedAt}${run.dueReason !== undefined ? ` · ${run.dueReason}` : ""}`;
+
+  type UpdateScheduleResult =
+    | { ok: true; schedule: Schedule; changed: string[]; cancelled: number; warning?: string }
+    | { ok: false; code: string; message: string };
+
+  /** update 的唯一实现。config_changed 的写者：trigger / session / task（v10 §8 的写者表）。 */
+  const updateScheduleOp = async (input: {
+    target: ScheduleTarget;
+    id: string;
+    trigger?: ScheduleTrigger | undefined;
+    catchUp?: "none" | "latest" | undefined;
+    session?: ScheduleSession | undefined;
+    task?: ScheduleTask | undefined;
+    paused?: boolean | undefined;
+    explicitSession: boolean;
+    /** 当前会话的 project（只自用工具传）：task 改到别的 project 时拒绝（与 create 同一条不变量）。 */
+    sessionProjectId?: string | undefined;
+  }): Promise<UpdateScheduleResult> => {
+    const schedule = await readSchedule(input.target.agentId, input.id.trim());
+    if (schedule === undefined) {
+      return { ok: false, code: "not_found", message: `找不到调度 ${input.id}（用 lifeos_schedule_list 看现有 id）` };
+    }
+    const changed: string[] = [];
+    const configChanged: string[] = [];
+    const warnings: string[] = [];
+    const now = new Date().toISOString();
+
+    const beforeTrigger = schedule.trigger;
+    const beforeSession = schedule.session;
+    const beforeTask = schedule.task;
+
+    let nextTrigger = schedule.trigger;
+    if (input.trigger !== undefined) {
+      if (input.trigger.kind === "once" && input.catchUp === "latest") {
+        return { ok: false, code: "invalid_request", message: "once 不能 catchUp:\"latest\"：改成 catchUp:\"none\"，或改用 calendar/every" };
+      }
+      nextTrigger = input.trigger;
+      changed.push("trigger");
+      configChanged.push("trigger");
+    }
+    let nextCatchUp = schedule.catchUp;
+    if (input.catchUp !== undefined) {
+      nextCatchUp = input.catchUp;
+      changed.push("catchUp");
+    }
+    // 新 trigger 是 once → 数据层强制 catchUp:none（coerceSchedule 会拒）；自己先改，别让它撞错。
+    if (nextTrigger.kind === "once" && nextCatchUp !== "none") {
+      nextCatchUp = "none";
+      if (!changed.includes("catchUp")) changed.push("catchUp");
+    }
+    let nextTask = schedule.task;
+    let titleAfter: string | undefined = schedule.title;
+    if (input.task !== undefined) {
+      const verdict = await scheduleTaskOf(input.target, input.task, false);
+      if (!verdict.ok) return verdict;
+      if (input.sessionProjectId !== undefined && verdict.task.projectId !== input.sessionProjectId) {
+        return { ok: false, code: "invalid_request", message: crossProjectReason(verdict.task.projectId, input.sessionProjectId) };
+      }
+      nextTask = verdict.task;
+      changed.push("task");
+      configChanged.push("task");
+      const doc = await scheduleDocItemOf(input.target, nextTask, schedule.itemId);
+      titleAfter = doc.title;
+      if (doc.warning !== undefined) warnings.push(doc.warning);
+    }
+    let nextSession = schedule.session;
+    if (input.session !== undefined) {
+      nextSession = input.session;
+      changed.push("session");
+      configChanged.push("session");
+      if (input.explicitSession && nextSession.kind === "pinned") {
+        const exists = await sessionExists(input.target.agentId, nextSession.sessionId).catch(() => false);
+        if (!exists) {
+          return { ok: false, code: "session_not_found", message: `找不到 ${input.target.agentId} 的会话 ${nextSession.sessionId}` };
+        }
+      }
+    }
+    if (input.paused !== undefined) changed.push("paused");
+    // 会话侧的同一不变量（第三处入口）：只有 task / session 被改时才判（不改就沿用原状，
+    // 不去拦暂停/恢复这类不想扩大违例的操作——否则一条存量坏数据会连停都停不掉）。
+    if (input.task !== undefined || input.session !== undefined) {
+      const sessionReason = await sessionProjectReasonOf(input.target, nextSession, nextTask);
+      if (sessionReason !== undefined) {
+        return { ok: false, code: "invalid_request", message: sessionReason };
+      }
+    }
+    if (changed.length === 0) {
+      return { ok: false, code: "invalid_request", message: "update 至少给一个可变字段：trigger / catchUp / session / task / paused" };
+    }
+
+    // ── 先校验、后提交（P1-1，2026-12-16 检视）：改动只在**候选副本**上应用；
+    //    `writeSchedule` 是数据层的唯一写入口，校验（coerceSchedule）抛错时缓存里的旧对象
+    //    **一字未动**。上一版直接改缓存对象再调 writeSchedule，校验失败会留下
+    //    nextRunAt=null / seq+1 / 非法 trigger 的坏缓存，下一次 tick 就会用坏值。
+    const oldNextRunAt = schedule.nextRunAt;
+    const nextNextRunAt = input.trigger !== undefined
+      ? (nextTrigger.kind === "once" ? nextTrigger.at : nextAfter(nextTrigger, now, now))
+      : schedule.nextRunAt;
+    if (input.paused === false && nextNextRunAt === null) {
+      warnings.push("nextRunAt 是 null（once 已跑完）：恢复不会让它再跑；要再跑请改 trigger 或 lifeos_schedule_run");
+    }
+    const nextSeq = configChanged.length > 0 ? schedule.seq + 1 : schedule.seq;
+    const candidate: Schedule = {
+      ...schedule,
+      trigger: nextTrigger,
+      catchUp: nextCatchUp,
+      task: nextTask,
+      session: nextSession,
+      seq: nextSeq,
+      nextRunAt: nextNextRunAt,
+      updatedAt: now,
+      ...(input.paused !== undefined ? { paused: input.paused } : {}),
+    };
+    if (input.task !== undefined) {
+      if (titleAfter !== undefined) candidate.title = titleAfter;
+      else delete candidate.title;
+    }
+
+    // 校验 + 落盘 + 换进缓存是同一个动作（schedules.ts 的唯一写入口）。
+    await writeSchedule(candidate);
+
+    // ── 校验已通过，才撤在途项（校验失败不能撤掉用户的在途消息）──────────────
+    const oldPinned = beforeSession.kind === "pinned" ? beforeSession.sessionId : undefined;
+    const newPinned = nextSession.kind === "pinned" ? nextSession.sessionId : undefined;
+    let cancelled = 0;
+    if (input.session !== undefined && oldPinned !== undefined && oldPinned !== newPinned) {
+      cancelled += await cancelInFlightOf(candidate, oldPinned);
+    }
+    if (input.paused === true) cancelled += await cancelInFlightOf(candidate, newPinned);
+
+    if (configChanged.length > 0) {
+      // 新开 seq 已写进 candidate（T2 §5：config_changed 不复用已有号，否则会覆盖那条 run 的状态）。
+      const before: Record<string, unknown> = {};
+      const after: Record<string, unknown> = {};
+      if (configChanged.includes("trigger")) {
+        before.trigger = beforeTrigger;
+        after.trigger = candidate.trigger;
+      }
+      if (configChanged.includes("session")) {
+        before.session = beforeSession;
+        after.session = candidate.session;
+      }
+      if (configChanged.includes("task")) {
+        before.task = beforeTask;
+        after.task = candidate.task;
+      }
+      await appendRun(candidate, {
+        seq: nextSeq,
+        plannedAt: oldNextRunAt ?? now,
+        firedAt: now,
+        state: "config_changed",
+        before,
+        after,
+      });
+    }
+    return {
+      ok: true,
+      schedule: candidate,
+      changed,
+      cancelled,
+      ...(warnings.length > 0 ? { warning: warnings.join("\n") } : {}),
+    };
+  };
+
+  const deleteScheduleOp = async (
+    target: ScheduleTarget,
+    id: string,
+  ): Promise<{ ok: true; schedule: Schedule; cancelled: number } | { ok: false; code: string; message: string }> => {
+    const schedule = await readSchedule(target.agentId, id.trim());
+    if (schedule === undefined) {
+      return { ok: false, code: "not_found", message: `找不到调度 ${id}（用 lifeos_schedule_list 看现有 id）` };
+    }
+    // 在途项只在 pinned 会话；`cancelled` 行由 `removeQueued` 的唯一写者记（T4；2026-12-16 拍板）。
+    const cancelled = await cancelInFlightOf(schedule, schedule.session.kind === "pinned" ? schedule.session.sessionId : undefined);
+    await removeSchedule(target.agentId, schedule.id);
+    return { ok: true, schedule, cancelled };
+  };
+
+  const runScheduleOp = async (
+    target: ScheduleTarget,
+    id: string,
+  ): Promise<{ ok: true; schedule: Schedule; seq: number } | { ok: false; code: string; message: string }> => {
+    const schedule = await readSchedule(target.agentId, id.trim());
+    if (schedule === undefined) {
+      return { ok: false, code: "not_found", message: `找不到调度 ${id}（用 lifeos_schedule_list 看现有 id）` };
+    }
+    const fired = await fireManualSchedule({ agentId: target.agentId, scheduleId: schedule.id });
+    if (!fired.ok) return { ok: false, code: fired.code, message: fired.message };
+    return { ok: true, schedule, seq: fired.seq };
+  };
+
+  // 触发条件的三型 schema（判别式 union；模型按 kind 给字段，数据层再校验一次形状）。
+  const triggerSchema = Type.Union([
+    Type.Object({
+      kind: Type.Literal("once"),
+      at: Type.String({ description: "ISO 8601 time, e.g. 2026-12-17T09:00:00+08:00. A time already past will not fire (use lifeos_schedule_run to run once now)." }),
+    }),
+    Type.Object({
+      kind: Type.Literal("every"),
+      everyMs: Type.Integer({ description: "Interval in milliseconds (600000 = 10 minutes). The grid is anchorAt + k*everyMs — never drifts from the last finish." }),
+      anchorAt: Type.String({ description: "ISO 8601 anchor of the interval grid." }),
+    }),
+    Type.Object({
+      kind: Type.Literal("calendar"),
+      every: Type.Union([Type.Literal("day"), Type.Literal("week")], { description: "day = every day; week = only the weekdays given in `on`." }),
+      at: Type.String({ description: "Wall-clock HH:MM, e.g. 09:00." }),
+      timezone: Type.String({ description: "IANA timezone, e.g. Asia/Shanghai (required — never guessed)." }),
+      on: Type.Optional(Type.Array(Type.Union(WEEKDAYS.map((day) => Type.Literal(day))), { description: "Weekdays for every:\"week\" (sun,mon,tue,wed,thu,fri,sat)." })),
+    }),
+  ], { description: "When to wake: once {at} | every {everyMs, anchorAt} | calendar {every, at, timezone, on?}." });
+
+  const sessionSchema = Type.Union([
+    Type.Object({
+      kind: Type.Literal("pinned"),
+      sessionId: Type.String({ description: "Deliver the wake-up into this existing session." }),
+    }),
+    Type.Object({
+      kind: Type.Literal("new"),
+      projectId: Type.Optional(Type.String({ description: "Project of the new session (default: the task's project). Created on the first wake-up, then reused." })),
+    }),
+  ], { description: "Where the wake-up goes. Default: this conversation." });
+
+  const taskSchema = Type.Object({
+    projectId: Type.String({ description: "Project id." }),
+    featureId: Type.String({ description: "Feature id." }),
+    taskId: Type.String({ description: "Four-digit task id." }),
+  }, { description: "Task whose schedules.md holds the item. Default: the task this conversation is in." });
+
+  const scheduleCreate = defineTool({
+    name: "lifeos_schedule_create",
+    label: "Create a Life OS schedule",
+    description:
+      "Create a wake-up for yourself (this agent) at a time or interval — \"到点唤醒我做某件事\". "
+      + "The item must live in the task's `schedules.md` as a heading like `## S1 检查 3000 端口` (itemId = S1); the heading text becomes the title used in the wake-up. "
+      + "If the item is missing from the document the schedule is still created, but the reply carries a ⚠ warning (write the document first — '先把任务准备好再挂'). "
+      + "`once` cannot use catchUp:\"latest\". Creating the same itemId of the same task twice is rejected (use update instead). "
+      + "The task must belong to this conversation's project — cross-project schedules are not supported (P1): create them from a conversation in the target project. "
+      + "Side effects: writes the schedule state file under ~/.lifeos/state/schedules; never writes Task documents. "
+      + "Cross-agent schedules need lifeos_schedule_other.",
+    promptSnippet: "Create a schedule (wake me up at / every …) tied to a schedules.md item",
+    promptGuidelines: [
+      "Use lifeos_schedule_create only after the item is written into the task's schedules.md; report the returned id and nextRunAt to the user.",
+      "The default target task is the task this conversation is in and the default session is this conversation; pass `task`/`session` only to change that.",
+      "If the user asks to change an existing schedule, use lifeos_schedule_update — create rejects a duplicate itemId.",
+    ],
+    parameters: Type.Object({
+      itemId: Type.String({ description: "Item id used in schedules.md, e.g. S1." }),
+      trigger: triggerSchema,
+      catchUp: Type.Optional(Type.Union([Type.Literal("none"), Type.Literal("latest")], { description: "What to do about missed runs: none = record missed only; latest = replay the latest one. Default latest; once forces none." })),
+      session: Type.Optional(sessionSchema),
+      task: Type.Optional(taskSchema),
+    }),
+    async execute(_toolCallId, params) {
+      const result = await createScheduleOp({
+        target: { agentId: ctx.agentId, projectId: ctx.projectId },
+        itemId: params.itemId,
+        trigger: params.trigger as ScheduleTrigger,
+        ...(params.catchUp !== undefined ? { catchUp: params.catchUp } : {}),
+        ...(params.session !== undefined ? { session: params.session as ScheduleSession } : {}),
+        ...(params.task !== undefined ? { task: params.task } : {}),
+        explicitSession: params.session !== undefined,
+        sessionProjectId: ctx.projectId,
+      });
+      if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
+      const s = result.schedule;
+      return {
+        content: [{
+          type: "text" as const,
+          text: `Created schedule ${s.id}\n`
+            + `itemId: ${s.itemId}${s.title !== undefined ? `（${s.title}）` : ""}\n`
+            + `trigger: ${triggerTextOf(s.trigger)}\n`
+            + `nextRunAt: ${s.nextRunAt ?? "—"}\n`
+            + `catchUp: ${s.catchUp} · session: ${sessionTextOf(s.session)}\n`
+            + `task: ${s.task.projectId}/${s.task.featureId}/${s.task.taskId}\n`
+            + `doc: ${result.docPath ?? "—"}\n`
+            + (result.warning !== undefined ? `${result.warning}\n` : ""),
+        }],
+        details: {
+          id: s.id, agentId: s.agentId, itemId: s.itemId, trigger: s.trigger,
+          nextRunAt: s.nextRunAt, catchUp: s.catchUp, session: s.session, task: s.task,
+          ...(s.title !== undefined ? { title: s.title } : {}),
+          ...(result.docPath !== undefined ? { docPath: result.docPath } : {}),
+          ...(result.warning !== undefined ? { warning: result.warning } : {}),
+        },
+      };
+    },
+  });
+
+  const scheduleList = defineTool({
+    name: "lifeos_schedule_list",
+    label: "List my schedules",
+    description:
+      "List every schedule this agent owns: id, itemId (title), nextRunAt, paused, how many times it fired, the last outcome, its task and who created it. "
+      + "A row is marked `⚠ itemId 不在文档里` when the schedule's task has no matching heading in its schedules.md, and `⚠ Task 找不到` when the task itself cannot be resolved. Read-only.",
+    promptSnippet: "List my schedules (next run, fired count, last outcome, ⚠ doc mismatch)",
+    promptGuidelines: ["Call lifeos_schedule_list before updating/deleting: ids are long (project--feature--task--itemId) and must not be guessed."],
+    annotations: { destructiveHint: false, readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    parameters: Type.Object({}),
+    async execute() {
+      const rows = await listSchedulesOp({ agentId: ctx.agentId, projectId: ctx.projectId });
+      return {
+        content: [{
+          type: "text" as const,
+          text: rows.length === 0 ? "没有定时任务。" : rows.map(scheduleRowText).join("\n"),
+        }],
+        details: { schedules: rows },
+      };
+    },
+  });
+
+  const scheduleShow = defineTool({
+    name: "lifeos_schedule_show",
+    label: "Show one schedule",
+    description:
+      "Show one schedule's full definition plus its last 5 runs (folded by seq, newest first). Read-only. Pass the full id from lifeos_schedule_list.",
+    promptSnippet: "Show a schedule definition + its last 5 runs",
+    annotations: { destructiveHint: false, readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    parameters: Type.Object({
+      id: Type.String({ description: "Full schedule id (project--feature--task--itemId)." }),
+    }),
+    async execute(_toolCallId, params) {
+      const found = await scheduleWithRunsOf({ agentId: ctx.agentId, projectId: ctx.projectId }, params.id);
+      if (!found.ok) throw new Error(`${found.code}: ${found.message}`);
+      const s = found.schedule;
+      const recent = found.runs.slice(-5).reverse();
+      return {
+        content: [{
+          type: "text" as const,
+          text: `${s.id} — ${s.itemId}${s.title !== undefined ? `（${s.title}）` : ""}\n`
+            + `trigger: ${triggerTextOf(s.trigger)}\n`
+            + `nextRunAt: ${s.nextRunAt ?? "—"} · paused: ${s.paused} · catchUp: ${s.catchUp} · seq: ${s.seq}\n`
+            + `session: ${sessionTextOf(s.session)}\n`
+            + `task: ${s.task.projectId}/${s.task.featureId}/${s.task.taskId}\n`
+            + `createdBy: ${createdByTextOf(s.createdBy)} · createdAt ${s.createdAt} · updatedAt ${s.updatedAt}\n`
+            + `recent runs (folded, newest first):\n`
+            + (recent.length === 0 ? "  （还没有运行记录）" : recent.map((run) => `  ${runLineOf(run)}`).join("\n")),
+        }],
+        details: { schedule: s, runs: recent },
+      };
+    },
+  });
+
+  const scheduleHistory = defineTool({
+    name: "lifeos_schedule_history",
+    label: "Show a schedule's run history",
+    description:
+      "Run history of one schedule: folded by seq (the terminal row wins), newest first, optionally restricted to one month (YYYY-MM). "
+      + "Default window: the newest two month files; default page size 20 (pass limit for more). Read-only.",
+    promptSnippet: "Run history of a schedule (folded, newest first, month?)",
+    annotations: { destructiveHint: false, readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    parameters: Type.Object({
+      id: Type.String({ description: "Full schedule id." }),
+      month: Type.Optional(Type.String({ description: "Only this month file, YYYY-MM." })),
+      limit: Type.Optional(Type.Integer({ description: "Max folded rows to return (default 20)." })),
+    }),
+    async execute(_toolCallId, params) {
+      const found = await scheduleWithRunsOf(
+        { agentId: ctx.agentId, projectId: ctx.projectId },
+        params.id,
+        { ...(params.month !== undefined ? { month: params.month } : {}), ...(params.limit !== undefined ? { limit: params.limit } : {}) },
+      );
+      if (!found.ok) throw new Error(`${found.code}: ${found.message}`);
+      const limit = params.limit ?? 20;
+      const rows = found.runs.slice().reverse().slice(0, limit);
+      return {
+        content: [{
+          type: "text" as const,
+          text: `${found.schedule.itemId} — ${rows.length} run(s)${params.month !== undefined ? ` in ${params.month}` : ""}（folded, newest first）\n`
+            + (rows.length === 0 ? "（没有运行记录）" : rows.map(runLineOf).join("\n")),
+        }],
+        details: {
+          id: found.schedule.id, runs: rows,
+          ...(params.month !== undefined ? { month: params.month } : {}),
+        },
+      };
+    },
+  });
+
+  const scheduleUpdate = defineTool({
+    name: "lifeos_schedule_update",
+    label: "Update a schedule",
+    description:
+      "Change one of my schedules: trigger / catchUp / session / task / paused. Changing the trigger recomputes nextRunAt (a once trigger already past is kept as-is and becomes due on the next tick; repeating triggers move to the next future grid point). "
+      + "Changing session (or pausing) removes this schedule's still-queued wake-ups from the old session's queue. Changing trigger/session/task writes a config_changed run row with before/after. "
+      + "Changing the owning agent is not supported — delete and create instead.",
+    promptSnippet: "Update a schedule (trigger / session / task / pause)",
+    promptGuidelines: ["Get the id from lifeos_schedule_list; after updating, check nextRunAt in the reply."],
+    parameters: Type.Object({
+      id: Type.String({ description: "Full schedule id." }),
+      trigger: Type.Optional(triggerSchema),
+      catchUp: Type.Optional(Type.Union([Type.Literal("none"), Type.Literal("latest")], { description: "Missed-run policy." })),
+      session: Type.Optional(sessionSchema),
+      task: Type.Optional(taskSchema),
+      paused: Type.Optional(Type.Boolean({ description: "true = pause (and drop queued wake-ups); false = resume." })),
+    }),
+    async execute(_toolCallId, params) {
+      const result = await updateScheduleOp({
+        target: { agentId: ctx.agentId, projectId: ctx.projectId },
+        id: params.id,
+        ...(params.trigger !== undefined ? { trigger: params.trigger as ScheduleTrigger } : {}),
+        ...(params.catchUp !== undefined ? { catchUp: params.catchUp } : {}),
+        ...(params.session !== undefined ? { session: params.session as ScheduleSession } : {}),
+        ...(params.task !== undefined ? { task: params.task } : {}),
+        ...(params.paused !== undefined ? { paused: params.paused } : {}),
+        explicitSession: params.session !== undefined,
+        sessionProjectId: ctx.projectId,
+      });
+      if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
+      const s = result.schedule;
+      return {
+        content: [{
+          type: "text" as const,
+          text: `Updated ${s.id}: ${result.changed.join(", ")}\n`
+            + `trigger: ${triggerTextOf(s.trigger)}\n`
+            + `nextRunAt: ${s.nextRunAt ?? "—"} · paused: ${s.paused} · catchUp: ${s.catchUp}\n`
+            + `session: ${sessionTextOf(s.session)}\n`
+            + (result.cancelled > 0 ? `removed ${result.cancelled} queued wake-up(s)\n` : "")
+            + (result.warning !== undefined ? `${result.warning}\n` : ""),
+        }],
+        details: {
+          id: s.id, changed: result.changed, cancelled: result.cancelled,
+          trigger: s.trigger, nextRunAt: s.nextRunAt, paused: s.paused, catchUp: s.catchUp,
+          session: s.session, task: s.task,
+          ...(result.warning !== undefined ? { warning: result.warning } : {}),
+        },
+      };
+    },
+  });
+
+  const scheduleDelete = defineTool({
+    name: "lifeos_schedule_delete",
+    label: "Delete a schedule",
+    description:
+      "Delete one of my schedules. Run records are kept (history stays queryable). Queued wake-ups of this schedule are removed from the session queue. "
+      + "Deleting is irreversible from the tool's side — recreate with lifeos_schedule_create if needed.",
+    promptSnippet: "Delete a schedule (run records are kept)",
+    promptGuidelines: ["Confirm the id with lifeos_schedule_list first; delete removes the definition but keeps its run history."],
+    annotations: { destructiveHint: true, readOnlyHint: false, idempotentHint: false, openWorldHint: false },
+    parameters: Type.Object({
+      id: Type.String({ description: "Full schedule id." }),
+    }),
+    async execute(_toolCallId, params) {
+      const result = await deleteScheduleOp({ agentId: ctx.agentId, projectId: ctx.projectId }, params.id);
+      if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
+      return {
+        content: [{
+          type: "text" as const,
+          text: `Deleted schedule ${result.schedule.id}（${result.schedule.itemId}）。`
+            + (result.cancelled > 0 ? ` 移除 ${result.cancelled} 条在途队列项。` : " 没有在途队列项。")
+            + " 运行记录保留，history 仍可查。",
+        }],
+        details: { id: result.schedule.id, itemId: result.schedule.itemId, cancelled: result.cancelled },
+      };
+    },
+  });
+
+  const scheduleRun = defineTool({
+    name: "lifeos_schedule_run",
+    label: "Run a schedule now",
+    description:
+      "Fire one of my schedules immediately, as a manual run (dueReason \"manual\"): the runner records a dispatched row and delivers it like a due tick (busy session → queued). "
+      + "Works for paused schedules too. It does NOT move nextRunAt — the planned grid is unchanged. "
+      + "If the schedule runner is not running, this tool reports schedule_runner_not_running instead of pretending it ran.",
+    promptSnippet: "Fire a schedule now (manual run, does not shift nextRunAt)",
+    promptGuidelines: ["Use lifeos_schedule_run to test a schedule right after creating it, or when the user asks 'run it now'."],
+    parameters: Type.Object({
+      id: Type.String({ description: "Full schedule id." }),
+    }),
+    async execute(_toolCallId, params) {
+      const result = await runScheduleOp({ agentId: ctx.agentId, projectId: ctx.projectId }, params.id);
+      if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
+      return {
+        content: [{
+          type: "text" as const,
+          text: `Manual run dispatched: ${result.schedule.id} #${result.seq}（dueReason manual）。`
+            + " 投递沿用 runner 的到点路径：会话忙 → 入队，空闲 → 立刻起一轮；结算按这个 seq 对位。nextRunAt 不变。",
+        }],
+        details: { id: result.schedule.id, seq: result.seq, dueReason: "manual", nextRunAt: result.schedule.nextRunAt },
+      };
+    },
+  });
+
+  // `schedule_other` 的 details 跨 7 个 action：用带索引签名的宽形状（各 action 的字段不同），
+  // 否则 `defineTool` 会拿**第一个 return** 的 details 当 TDetails，后续分支全部不兼容。
+  type ScheduleOtherDetails = { agent: string; action: string; [key: string]: unknown };
+
+  const scheduleOther = defineTool({
+    name: "lifeos_schedule_other",
+    label: "Manage another agent's schedules",
+    description:
+      "Admin tool (grantable): run any of the schedule actions (create/list/show/history/update/delete/run) against ANOTHER agent's schedules. "
+      + "The target agent must exist and must have written the item into its own task's schedules.md — the write guard forbids writing another agent's task documents, so this tool never writes them either. "
+      + "For your own schedules use the seven lifeos_schedule_* tools instead (this tool rejects agent = yourself). "
+      + "`task` is required for action=create; the default session for a foreign schedule is a new session in the task's project.",
+    promptSnippet: "Manage another agent's schedules (admin, grantable)",
+    promptGuidelines: [
+      "Only holders of this tool can call it (the Life Agent by default); agent = yourself is rejected — use the self tools.",
+      "Cross-agent create needs an explicit task; ask the target agent to write the schedules.md item first.",
+    ],
+    parameters: Type.Object({
+      action: Type.Union([
+        Type.Literal("create"), Type.Literal("list"), Type.Literal("show"), Type.Literal("history"),
+        Type.Literal("update"), Type.Literal("delete"), Type.Literal("run"),
+      ], { description: "Which schedule action to perform on the target agent." }),
+      agent: Type.String({ description: "Target agent id (must not be yourself)." }),
+      id: Type.Optional(Type.String({ description: "Full schedule id (show/history/update/delete/run)." })),
+      itemId: Type.Optional(Type.String({ description: "Item id (create)." })),
+      trigger: Type.Optional(triggerSchema),
+      catchUp: Type.Optional(Type.Union([Type.Literal("none"), Type.Literal("latest")], { description: "Missed-run policy (create/update)." })),
+      session: Type.Optional(sessionSchema),
+      task: Type.Optional(taskSchema),
+      paused: Type.Optional(Type.Boolean({ description: "Pause/resume (update)." })),
+      month: Type.Optional(Type.String({ description: "History month, YYYY-MM." })),
+      limit: Type.Optional(Type.Integer({ description: "History page size (default 20)." })),
+    }),
+    async execute(_toolCallId, params) {
+      const targetAgent = params.agent.trim();
+      if (targetAgent === ctx.agentId) {
+        throw new Error("invalid_request: agent 不能是自己——自己的调度用 7 个 lifeos_schedule_* 工具（它们只作用自己）");
+      }
+      const target = await readAgent(targetAgent);
+      if (target === undefined) throw new Error(`unknown_agent: 找不到 Agent "${targetAgent}"（用 lifeos_agent_list 看可用的 id）`);
+      if (target.archivedAt !== undefined) throw new Error(`unknown_agent: Agent "${targetAgent}" 已归档：先恢复它，或换一个目标`);
+      // 唯一权限判据（schedule-permission.ts）；这里只提供"是否持有跨 Agent 工具"这个事实。
+      const verdict = assertCanSchedule({
+        actorAgentId: ctx.agentId,
+        targetAgentId: targetAgent,
+        holdsCrossAgentTool: await holdsTool("lifeos_schedule_other"),
+      });
+      if (!verdict.ok) throw new Error(`${verdict.code}: ${verdict.message}`);
+
+      const targetCtx: ScheduleTarget = { agentId: targetAgent, projectId: params.task?.projectId ?? ctx.projectId };
+      const id = params.id?.trim() ?? "";
+      const needId = (): string => {
+        if (id === "") throw new Error(`invalid_request: action=${params.action} 需要 id（用 lifeos_schedule_other action=list 先看目标的 id）`);
+        return id;
+      };
+      const prefix = `[agent ${targetAgent}] `;
+
+      if (params.action === "list") {
+        const rows = await listSchedulesOp(targetCtx);
+        return {
+          content: [{ type: "text" as const, text: rows.length === 0 ? `${prefix}没有定时任务。` : rows.map((row) => prefix + scheduleRowText(row)).join("\n") }],
+          details: { agent: targetAgent, action: params.action, schedules: rows } as ScheduleOtherDetails,
+        };
+      }
+      if (params.action === "show") {
+        const found = await scheduleWithRunsOf(targetCtx, needId());
+        if (!found.ok) throw new Error(`${found.code}: ${found.message}`);
+        const s = found.schedule;
+        const recent = found.runs.slice(-5).reverse();
+        return {
+          content: [{
+            type: "text" as const,
+            text: `${prefix}${s.id} — ${s.itemId}${s.title !== undefined ? `（${s.title}）` : ""}\n`
+              + `trigger: ${triggerTextOf(s.trigger)} · nextRunAt: ${s.nextRunAt ?? "—"} · paused: ${s.paused} · catchUp: ${s.catchUp}\n`
+              + `session: ${sessionTextOf(s.session)} · task: ${s.task.projectId}/${s.task.featureId}/${s.task.taskId}\n`
+              + (recent.length === 0 ? "（还没有运行记录）" : recent.map((run) => `  ${runLineOf(run)}`).join("\n")),
+          }],
+          details: { agent: targetAgent, action: "show", schedule: s, runs: recent },
+        };
+      }
+      if (params.action === "history") {
+        const found = await scheduleWithRunsOf(targetCtx, needId(), {
+          ...(params.month !== undefined ? { month: params.month } : {}),
+          ...(params.limit !== undefined ? { limit: params.limit } : {}),
+        });
+        if (!found.ok) throw new Error(`${found.code}: ${found.message}`);
+        const limit = params.limit ?? 20;
+        const rows = found.runs.slice().reverse().slice(0, limit);
+        return {
+          content: [{
+            type: "text" as const,
+            text: `${prefix}${found.schedule.itemId} — ${rows.length} run(s)${params.month !== undefined ? ` in ${params.month}` : ""}\n`
+              + (rows.length === 0 ? "（没有运行记录）" : rows.map(runLineOf).join("\n")),
+          }],
+          details: { agent: targetAgent, action: "history", id: found.schedule.id, runs: rows },
+        };
+      }
+      if (params.action === "create") {
+        if (params.itemId === undefined) throw new Error("invalid_request: action=create 需要 itemId");
+        if (params.trigger === undefined) throw new Error("invalid_request: action=create 需要 trigger");
+        const result = await createScheduleOp({
+          target: targetCtx,
+          itemId: params.itemId,
+          trigger: params.trigger as ScheduleTrigger,
+          ...(params.catchUp !== undefined ? { catchUp: params.catchUp } : {}),
+          ...(params.session !== undefined ? { session: params.session as ScheduleSession } : {}),
+          ...(params.task !== undefined ? { task: params.task } : {}),
+          explicitSession: params.session !== undefined,
+        });
+        if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
+        const s = result.schedule;
+        return {
+          content: [{
+            type: "text" as const,
+            text: `${prefix}Created schedule ${s.id}\n`
+              + `itemId: ${s.itemId}${s.title !== undefined ? `（${s.title}）` : ""} · trigger: ${triggerTextOf(s.trigger)}\n`
+              + `nextRunAt: ${s.nextRunAt ?? "—"} · catchUp: ${s.catchUp} · session: ${sessionTextOf(s.session)}\n`
+              + `task: ${s.task.projectId}/${s.task.featureId}/${s.task.taskId}\n`
+              + (result.warning !== undefined ? `${result.warning}\n` : ""),
+          }],
+          details: { agent: targetAgent, action: "create", id: s.id, itemId: s.itemId, title: s.title, trigger: s.trigger, nextRunAt: s.nextRunAt, session: s.session, task: s.task, docPath: result.docPath, warning: result.warning },
+        };
+      }
+      if (params.action === "update") {
+        const result = await updateScheduleOp({
+          target: targetCtx,
+          id: needId(),
+          ...(params.trigger !== undefined ? { trigger: params.trigger as ScheduleTrigger } : {}),
+          ...(params.catchUp !== undefined ? { catchUp: params.catchUp } : {}),
+          ...(params.session !== undefined ? { session: params.session as ScheduleSession } : {}),
+          ...(params.task !== undefined ? { task: params.task } : {}),
+          ...(params.paused !== undefined ? { paused: params.paused } : {}),
+          explicitSession: params.session !== undefined,
+        });
+        if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
+        const s = result.schedule;
+        return {
+          content: [{
+            type: "text" as const,
+            text: `${prefix}Updated ${s.id}: ${result.changed.join(", ")} · nextRunAt ${s.nextRunAt ?? "—"} · paused ${s.paused}`
+              + (result.cancelled > 0 ? ` · removed ${result.cancelled} queued` : "")
+              + (result.warning !== undefined ? `\n${result.warning}` : ""),
+          }],
+          details: { agent: targetAgent, action: "update", id: s.id, changed: result.changed, cancelled: result.cancelled, trigger: s.trigger, nextRunAt: s.nextRunAt, paused: s.paused, session: s.session, warning: result.warning },
+        };
+      }
+      if (params.action === "delete") {
+        const result = await deleteScheduleOp(targetCtx, needId());
+        if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
+        return {
+          content: [{ type: "text" as const, text: `${prefix}Deleted schedule ${result.schedule.id}（${result.schedule.itemId}）· removed ${result.cancelled} queued · runs kept` }],
+          details: { agent: targetAgent, action: "delete", id: result.schedule.id, cancelled: result.cancelled },
+        };
+      }
+      const result = await runScheduleOp(targetCtx, needId());
+      if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
+      return {
+        content: [{ type: "text" as const, text: `${prefix}Manual run dispatched: ${result.schedule.id} #${result.seq}（dueReason manual）` }],
+        details: { agent: targetAgent, action: "run", id: result.schedule.id, seq: result.seq },
+      };
+    },
+  });
+
   const agentGrant = defineTool({
     name: GRANT_TOOL_NAME,
     label: "Grant or revoke tool permissions",
@@ -2846,6 +3879,12 @@ export function createAgentTools(ctx: ToolContext) {
   // active set 决定（`access` + `tools.granted/denied`，见 agent-host.ts:369）。
   // 建 Task 路径同理（Task 0001）：跨 Agent 建 task = 有没有 `lifeos_task_create_other` 这把工具。
   const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, mediaCatalog, mediaAvatarSet, featureCreate];
-  all.push(featureAddMember, featureAddTask, agentGrant);
+  all.push(featureAddMember, featureAddTask);
+  // 定时 8 个：顺序与 `TOOL_POLICY` 一致（`agent-tools.test.mjs` 的「顺序与全集一致」断言会查）。
+  all.push(
+    scheduleCreate, scheduleList, scheduleShow, scheduleHistory,
+    scheduleUpdate, scheduleDelete, scheduleRun, scheduleOther,
+  );
+  all.push(agentGrant);
   return all;
 }
