@@ -108,6 +108,8 @@ export type RoomListItem = {
   members: Array<RoomMember & { displayName: string }>;
   lastMessage?: Pick<RoomMessage, "seq" | "authorType" | "authorId" | "text" | "createdAt">;
   unread: number;
+  /** 我的私聊未读**会话数**（R3-P2 · 0049/0050；与 `unread` 单位不同，**不相加**）。老快照/夹具没有 → 视为 0。 */
+  dmUnread?: number;
   unreadKnown: true;
 };
 
@@ -123,6 +125,8 @@ export type RoomItem = {
   readSeq: number;
   /** 当前 principal 未读条数。`unreadKnown=false` 时这个值不可用（不显示）。 */
   unread: number;
+  /** 我的私聊未读**会话数**（R3-P3）；与 `unread` 单位不同，行上分开显示，不相加。 */
+  dmUnread: number;
   /**
    * 未读数是否可信。#110a 起后端恒 true（真数）；保留字段与 `false` 分支是
    * **为将来后端可能回 false 留的出口**（如游标缺失、按成员可见性改动后）——
@@ -172,6 +176,7 @@ export async function loadRoomList(): Promise<LoadResult<RoomItem[]>> {
       ...(lastMessage !== undefined ? { lastMessage } : {}),
       readSeq: derivedReadSeq({ lastMessage, unread }),
       unread,
+      dmUnread: Math.max(0, room.dmUnread ?? 0),
       /* 契约恒 true；缺字段/非 true 走「不显示数字」的 false 出口 ——
        * 不把「没给」读成「有数」（frontend 2.32 同一纪律）。 */
       unreadKnown: room.unreadKnown === true,
@@ -204,20 +209,96 @@ export type RoomShare = {
 };
 
 /**
+ * 建私聊（R3-P3 · 0050 契约）：`POST /api/rooms/:id/dm { agentId }`。
+ * 后端负责建/复用（0 消息的那条）→ `201 { sessionId, reused }`；前端只转译状态码
+ * （403 非成员/未登录 · 404 房间不存在 · 503 会话文件被占用等）。失败形态与 share 同款。
+ */
+export async function createRoomDm(
+  roomId: string, agentId: string,
+): Promise<LoadResult<{ sessionId: string; reused: boolean }>> {
+  const path = `/api/rooms/${encodeURIComponent(roomId)}/dm`;
+  const started = Date.now();
+  const result = await withTimeout(
+    (signal) => fetch(path, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ agentId }), signal,
+    }),
+    ROOMS_LOAD_TIMEOUT_MS, "room-dm",
+  );
+  if (!result.ok) return result;
+  const response = result.value;
+  const ms = Date.now() - started;
+  if (!response.ok) return { ok: false, failure: await httpFailureOf(response, "room-dm", ms) };
+  try {
+    const body = await response.json() as { sessionId?: unknown; reused?: unknown };
+    if (typeof body.sessionId !== "string" || body.sessionId === "") {
+      return { ok: false, failure: { kind: "http", status: response.status, label: "room-dm", ms, detail: "响应缺少 sessionId" } };
+    }
+    return { ok: true, value: { sessionId: body.sessionId, reused: body.reused === true } };
+  } catch {
+    return { ok: false, failure: { kind: "http", status: response.status, label: "room-dm", ms, detail: "非 JSON 响应" } };
+  }
+}
+
+/** 房间下会话列表的一行（R3-P2.1 · 0051 契约照抄，别猜名）。 */
+export type RoomSessionItem = {
+  sessionId: string;
+  agentId: string;
+  /** public = 公屏（每 agent 一条）；private = 私聊（ownerPrincipal 是会话属主）。 */
+  kind: "public" | "private";
+  /** 仅 private：会话属主（`owner:local` = 房主自己，其他 = guest id）。 */
+  ownerPrincipal?: string;
+  title: string;
+  lastActivityAt?: string;
+  /** 这条会话的未读消息数（列表自带，不用再查）。 */
+  unread: number;
+};
+
+/** 房间下会话列表（R3-P3 · 0051 契约）：公屏 + 我能看到的私聊（房主全部 / 成员只有自己的）。 */
+export async function loadRoomSessions(roomId: string): Promise<LoadResult<RoomSessionItem[]>> {
+  const listed = await fetchJsonWithTimeout<{ items?: RoomSessionItem[] }>(
+    `/api/rooms/${encodeURIComponent(roomId)}/sessions`, ROOMS_LOAD_TIMEOUT_MS, "room-sessions");
+  if (!listed.ok) return listed;
+  return { ok: true, value: Array.isArray(listed.value.items) ? listed.value.items : [] };
+}
+
+/**
  * 当前有效链接（R2·W3 · 0018）：`GET /api/rooms/:id/share`。
  * 无链接/已撤销/过期/用尽 → `{ share: null }`（0033 语义）；前端据此显示“未开放”，
  * 刷新后的回显也走这条（这就是 GET 存在的理由）。
  */
-export async function fetchRoomShare(roomId: string): Promise<LoadResult<RoomShare | null>> {
+/** 0056 契约条目（0034 照抄 `src/rooms/share.ts` 的 `RoomShareItem`，别猜名）。 */
+export type RoomShareItem = {
+  inviteId: string;
+  code: string;
+  url: string;
+  expiresAt: string;
+  maxUses?: number;
+  uses: number;
+  /** 该邀请码顺带分享的 Agent（房主知道"这条码还能进哪些 Agent"）。 */
+  agents: Array<{ agentId: string; projectId: string }>;
+};
+
+/**
+ * 当前有效链接（0056 起多条）：`GET /api/rooms/:id/share` → `{ items, share }`。
+ * 本函数返回 **items**（可能为空 = 无有效链接）；旧 `{ share }` 兼容层在这里吸收
+ * （老后端没有 items 时用 share 包一层数组），调用方不再见到旧形状。
+ */
+export async function fetchRoomShare(roomId: string): Promise<LoadResult<RoomShareItem[]>> {
   const path = `/api/rooms/${encodeURIComponent(roomId)}/share`;
-  const listed = await fetchJsonWithTimeout<{ share?: RoomShare | null }>(path, ROOMS_LOAD_TIMEOUT_MS, "room-share");
+  const listed = await fetchJsonWithTimeout<{ items?: RoomShareItem[]; share?: RoomShareItem | null }>(
+    path, ROOMS_LOAD_TIMEOUT_MS, "room-share");
   if (!listed.ok) return listed;
-  const share = listed.value.share;
-  if (share === null || share === undefined) return { ok: true, value: null };
-  if (typeof share.code !== "string" || typeof share.url !== "string" || typeof share.expiresAt !== "string") {
-    return { ok: false, failure: { kind: "http", status: 200, label: "room-share", ms: 0, detail: "响应缺少 share 字段" } };
+  const raw = listed.value;
+  const items = Array.isArray(raw.items) ? raw.items
+    : raw.share !== null && raw.share !== undefined ? [raw.share] : [];
+  for (const item of items) {
+    if (typeof item.inviteId !== "string" || typeof item.code !== "string"
+      || typeof item.url !== "string" || typeof item.expiresAt !== "string") {
+      return { ok: false, failure: { kind: "http", status: 200, label: "room-share", ms: 0, detail: "响应缺少 items 字段" } };
+    }
   }
-  return { ok: true, value: { ...share, uses: typeof share.uses === "number" ? share.uses : 0 } };
+  return { ok: true, value: items.map((item) => ({ ...item, uses: typeof item.uses === "number" ? item.uses : 0 })) };
 }
 
 /**
@@ -270,8 +351,11 @@ export async function upsertRoomShare(
  * 撤销（R2·W3 · 0018）：`DELETE /api/rooms/:id/share`，幂等（重复 DELETE 也 ok）。
  * 已入房成员不受影响（0033 P0-2 只拦新注册/凭码登录）。
  */
-export async function deleteRoomShare(roomId: string): Promise<LoadResult<{ ok: true }>> {
-  const path = `/api/rooms/${encodeURIComponent(roomId)}/share`;
+export async function deleteRoomShare(
+  roomId: string, /** 0056：带 inviteId = 只把本房移出该码；不带 = 撤销所有包含本房的码（旧语义）。 */
+  inviteId?: string,
+): Promise<LoadResult<{ ok: true }>> {
+  const path = `/api/rooms/${encodeURIComponent(roomId)}/share${inviteId !== undefined ? `?inviteId=${encodeURIComponent(inviteId)}` : ""}`;
   const started = Date.now();
   const result = await withTimeout(
     (signal) => fetch(path, { method: "DELETE", signal }),
@@ -364,7 +448,7 @@ async function httpFailureOf(response: Response, label: string, ms: number): Pro
  * 空标题在前端就拦住（按钮 disabled + submit 守卫，验收 3：不发请求）；
  * 这里仍保留服务端校验的失败通道——400 的原因（空标题/未知 Agent/成员重名）由面板原样展示。
  */
-export async function createRoom(input: { title: string; agentIds: string[] }): Promise<LoadResult<RoomRecord>> {
+export async function createRoom(input: { title: string; agentIds: string[]; /** 0033/0050 起必填：房间挂在哪个项目下（缺了后端 400）。 */ projectId: string }): Promise<LoadResult<RoomRecord>> {
   const started = Date.now();
   const result = await withTimeout(
     (signal) => fetch("/api/rooms", {

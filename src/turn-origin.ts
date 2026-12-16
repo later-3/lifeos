@@ -124,11 +124,14 @@ export type TurnOrigin =
    * 也不能只记第一条的 origin（其余人会被当成它）——所以整批各带一份。
    *
    * - `origins` 是基座（必填，可空数组）：这一批里有谁；队列侧由 `queue-dispatch.ts` 构造，
-   *   房间侧由 `rooms/scheduler.ts` 构造（= 这批消息作者去重，user/agent 各一条）；
+   *   房间侧由 `rooms/scheduler.ts` 构造（= 这批消息作者去重，user/agent/guest 各一条）；
    * - `roomId/triggerSeq` 只是房间增量的可选附加，不改变 kind；
+   * - `hasUnresolvableGuest`（R3-P1 · Task 0049）：这一批里有访客，但 `guest_users` 查不到它的
+   *   `invite_id`（§13.3 的第二道保险）。**归约遇此标记直接取最严（viewer）**——只靠占位 `inviteId`
+   *   会被后续实现"优化"掉，所以标记必须自己活到读侧；
    * - 只由服务端构造（队列下发器 / 房间调度器）；HTTP 入参不收（`parseOriginInput` 只认 user/agent）。
    */
-  | { kind: "batch"; origins: TurnOrigin[]; roomId?: string; triggerSeq?: number };
+  | { kind: "batch"; origins: TurnOrigin[]; roomId?: string; triggerSeq?: number; hasUnresolvableGuest?: true };
 
 export const USER_ORIGIN: TurnOrigin = { kind: "user" };
 
@@ -154,6 +157,7 @@ export type StoredOrigin = {
   itemId?: unknown;
   task?: unknown;
   seq?: unknown;
+  hasUnresolvableGuest?: unknown;
   at?: unknown;
 };
 
@@ -174,11 +178,14 @@ export function parseOrigin(data: StoredOrigin | undefined): TurnOrigin | undefi
     const roomId = typeof data.roomId === "string" && data.roomId.trim() !== "" ? data.roomId.trim() : undefined;
     const triggerSeqRaw = typeof data.triggerSeq === "number" ? data.triggerSeq : NaN;
     const triggerSeq = Number.isInteger(triggerSeqRaw) && triggerSeqRaw > 0 ? triggerSeqRaw : undefined;
+    // §13.3 的第二道保险：白名单重建必须把它读回来，否则重启后标记消失、归约又变回"能解出 guest"。
+    const hasUnresolvableGuest = data.hasUnresolvableGuest === true ? true : undefined;
     return {
       kind: "batch",
       origins,
       ...(roomId !== undefined ? { roomId } : {}),
       ...(triggerSeq !== undefined ? { triggerSeq } : {}),
+      ...(hasUnresolvableGuest !== undefined ? { hasUnresolvableGuest } : {}),
     };
   }
   if (data.kind === "user") return { kind: "user" };

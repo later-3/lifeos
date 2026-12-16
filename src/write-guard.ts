@@ -477,7 +477,7 @@ function quotedPaths(segment: string): string[] {
 }
 
 /** 把 `VAR=value` 的**字面**赋值抽出来，供第二类（变量拼接）解析；值必须是纯路径。 */
-function literalAssignments(segment: string): Map<string, string> {
+export function literalAssignments(segment: string): Map<string, string> {
   const out = new Map<string, string>();
   for (const match of segment.matchAll(/(?:^|[\s;])([A-Za-z_][A-Za-z0-9_]*)=("([^"]*)"|'([^']*)'|([^\s;|&]+))/g)) {
     const name = match[1];
@@ -487,13 +487,13 @@ function literalAssignments(segment: string): Map<string, string> {
   return out;
 }
 
-function expandVariables(text: string, vars: Map<string, string>): string {
+export function expandVariables(text: string, vars: Map<string, string>): string {
   return text.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g,
     (whole, braced: string | undefined, bare: string | undefined) => vars.get(braced ?? bare ?? "") ?? whole);
 }
 
 /** 把命令切成"段"：`&&` `||` `;` 换行 `|`。heredoc 会自然落到同一段里，由下方单独处理。 */
-function segmentsOf(command: string): string[] {
+export function segmentsOf(command: string): string[] {
   return command.split(/&&|\|\||;|\n|\|/).map((part) => part.trim()).filter((part) => part !== "");
 }
 

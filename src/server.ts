@@ -160,7 +160,7 @@ import { finishRoomTurn, setRoomMessageListener, userDisplayNameOf } from "./roo
 import { identityGate, readIdentityUser, resolvePrincipal } from "./identity.ts";
 import { apiAccessOf, routeAllows } from "./authorize/routes.ts";
 import { readUser as readGuestUser } from "./guest/users.ts";
-import { canSee, capabilitiesOf, isOwnerPrincipal } from "./authorize/index.ts";
+import { canSee, capabilitiesOf, isOwnerPrincipal, principalLabel } from "./authorize/index.ts";
 import { fsScopeFor } from "./authorize/fs.ts";
 import { withinRoots } from "./attachment-serve.ts";
 import { realpath } from "node:fs/promises";
@@ -1391,7 +1391,14 @@ app.use(async (c, next) => {
         sessionId: focus.sessionId, agentId: focus.agentId, projectId,
         details: { visible: focus.visible, watching: focus.watching?.length ?? 0 },
       });
-      markSessionViewed(focus.agentId, focus.sessionId, new Date().toISOString(), projectId);
+      /*
+       * 已读写侧收口（R3-P2 · Task 0050，设计 §12.4 / §13.1）：**只有该会话的 owner 才能写**。
+       * 房主读别人的私聊 → canSee 通过（owner 快速通道）但 `owner_principal !== 我` ⇒ 什么都不写，
+       * 否则 A 的未读会被房主看一次就清掉（A 永远不知道有回复）。
+       * 房主会话（`guest_sessions` 无行）维持现状（本机主人/登录主人都是 owner）。
+       */
+      // 写侧收口在 `markSessionViewed` 内部（唯一实现）：这里只把「谁在看的」传进去。
+      markSessionViewed(focus.agentId, focus.sessionId, new Date().toISOString(), projectId, principalLabel(principal));
     }
     return c.json({ ok: true });
   });

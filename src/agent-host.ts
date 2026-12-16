@@ -13,6 +13,7 @@ import { buildPromptParts, createLifeOsImageBudgetExtension, createLifeOsPromptE
 import { ensureDailyShard, ensureDefaultTask, listTasks } from "./tasks.ts";
 import { cwdOfProject, readProjectManifests } from "./projects.ts";
 import { ensureAgentProjectLayer } from "./project-skeleton.ts";
+import { guestOwnerPrincipals } from "./guest/session-ids.ts";
 import { log } from "./logging.ts";
 import { mkdir, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
@@ -20,6 +21,7 @@ import { resolveHome } from "./home.ts";
 import { createAgentTools, deliverBatchReceipts, settleBatchDelegateChildren, flushPendingReceipts, settleMarkersForFanout } from "./agent-tools.ts";
 import { recordPendingReceipt, type PendingReceiptMarker } from "./receipt-ledger.ts";
 import { createLifeOsWriteGuardExtension } from "./write-guard.ts";
+import { createLifeOsToolGuardExtension } from "./tool-guard.ts";
 import { ALL_TOOL_NAMES, effectiveToolsOf, LIFEOS_TOOL_NAMES } from "./tool-policy.ts";
 import { readAgent } from "./agents.ts";
 import { createLifeOsToolLoadoutExtension } from "./tool-loadout.ts";
@@ -53,7 +55,7 @@ export type { RunSnapshot } from "./session-runtime.ts";
 
 import { activeScopeOf, activeTaskIdOf, setSessionScope, type SessionScope } from "./session-scope.ts";
 import { pauseScheduleWake, settleScheduleLaunchFailed, settleScheduleTurn } from "./schedule-settle.ts";
-import { readInvite as readGuestInvite } from "./guest/invites.ts";
+import { inviteRoleOf, readInvite as readGuestInvite } from "./guest/invites.ts";
 import { DEFAULT_FEATURE_ID, readFeatureTitle } from "./feature.ts";
 
 /**
@@ -279,6 +281,10 @@ export async function createHostedResourceLoader(input: {
       // 写入守卫（Task 0004 · P4 · L2）：Agent 的 write/edit/bash 只能落在**当前 Task 的工作区**里。
       // 挂在这里而不是文件系统层：`git merge` 不经过工具层 → "合并写入主区"自动合法，条文才落得下去。
       ...(input.writeGuard !== undefined ? [createLifeOsWriteGuardExtension(input.writeGuard)] : []),
+      // 身份级工具守卫（R3-P1 · Task 0049）：按本会话当前 turn origin 降权 + 会话文件程序专属。
+      // 无条件挂：它不需要任何外部作用域（origin/房标记都从 `ctx.sessionManager` 现读），
+      // 少挂一处就是一次真实的洞（房间公屏会话全工具，`bash cat` 就能读出别人的会话）。
+      createLifeOsToolGuardExtension(input.agentId),
     ],
   });
   await loader.reload();
@@ -998,7 +1004,20 @@ export function turnSnapshotAll(): Array<TurnRecord & { agentId: string }> {
  *   ② 前端行的 `activity.unread` 消失、聚合层的"待查看"数减一。
  * 只做①不做②，行上的绿点会一直留到下次全量重取列表 —— 这是 Task 0005 实测到的缺口。
  */
-export function markSessionViewed(agentId: string, sessionId: string, at: string, projectId: string | undefined): void {
+export function markSessionViewed(
+  agentId: string, sessionId: string, at: string, projectId: string | undefined,
+  /** 当前查看者主体串（`principalLabel`）。缺省 = 没有查看者身份（完成侧）；见下方写侧收口。 */
+  viewer?: string,
+): void {
+  /*
+   * 写侧收口（R3-P2 · Task 0050，设计 §12.4 / §13.1）：**只有该会话的 owner 能清自己的未读**。
+   * - 访客会话：`viewer` 必须等于 `guest_sessions.owner_principal`；房主读别人的私聊
+   *   （canSee 走 owner 快速通道）**什么都不写**，否则 A 的未读被房主看一次就清掉；
+   * - 完成侧（`viewer` 缺省）拿不到 principal → 访客会话不标（房主会话维持现状，见 recordCompletion）。
+   * 判据只读 `guest/session-ids.ts`（只依赖 db，不成环）。
+   */
+  const owner = guestOwnerPrincipals().get(sessionId);
+  if (owner !== undefined && owner !== viewer) return;
   // **没有未读就不要推补丁**（2026-11-05 修）：一个正在跑的会话没有任何未读可清，
   // 原来照样推 `{ unread: null }` —— 前端把它当"清状态"，把 running 槽位一起删了，
   // 于是"行上蓝点在呼吸、项目/助手没有数字"（用户截图报告的 bug）。
@@ -1258,11 +1277,12 @@ export function appendTurnOrigin(
   });
 }
 
-/** 访客的角色（邀请码上的 `role`；读不到按 viewer —— 与工具下发的兜底同一口径）。 */
-function guestRoleOf(inviteId: string): "viewer" | "runner" | "editor" | "owner" {
-  const invite = readGuestInvite(inviteId);
-  return invite?.role ?? "viewer";
-}
+/** 访客的角色（邀请码上的 `role`；读不到按 viewer）。
+ *
+ * R3-P1（Task 0049）：单一来源搬到 `guest/invites.inviteRoleOf`——工具守卫要用同一判据，
+ * 不许两处各写一份（一处改口径、另一处忘改 = 安判据漂移）。
+ */
+const guestRoleOf: (inviteId: string) => "viewer" | "runner" | "editor" | "owner" = inviteRoleOf;
 
 /**
  * 会话落盘的工具集 → 数组；没有条目时返回 `undefined`（= 走 `ALL_TOOL_NAMES`）。

@@ -30,9 +30,10 @@ import {
 } from "../api/guest";
 import { guestMockAgents, guestMockExternal, guestMockScopeProjects, guestMockScopeTasks } from "../api/guest-mock";
 import { readGuestNames } from "../api/guest-names";
+import { loadRoomList } from "../api/rooms";
 import { relativeTime } from "../api/relative-time";
 import { AppIcon } from "../design/icons";
-import { Button, EmptyState, Field, IconButton, Label, Segmented, Skeleton, Switch, controlClass } from "../design/ui";
+import { Button, EmptyState, Field, IconButton, Label, Segmented, Skeleton, Switch, ToggleChip, controlClass } from "../design/ui";
 import { useToast } from "../design/toast";
 
 /* ── 小工具 ───────────────────────────────────────────────────────── */
@@ -110,6 +111,8 @@ type Draft = {
   /** 角色：决定访客注册后能用的工具集（后端默认 viewer）。 */
   role: GuestInviteRole;
   scopes: ScopeDraft[];
+  /** 房间多选（0034 · 0055）：邀请码包含的房（可空 = 纯 Agent 码）。 */
+  roomIds: string[];
 };
 
 let scopeSeq = 0;
@@ -118,7 +121,7 @@ const newScope = (agentId = "", projectId = ""): ScopeDraft => ({ key: `s${++sco
 function draftOf(invite?: GuestInvite): Draft {
   if (invite === undefined) {
     // 契约 v1.4：默认"给码即可聊，回复直接可见"；需要审批的码再把开关关掉（2026-12-09 用户拍板）。
-    return { note: "", days: 30, maxUses: "", autoReply: true, requireApproval: false, role: "viewer", scopes: [newScope()] };
+    return { note: "", days: 30, maxUses: "", autoReply: true, requireApproval: false, role: "viewer", scopes: [newScope()], roomIds: [] };
   }
   const left = Math.max(1, Math.round((new Date(invite.expiresAt).getTime() - Date.now()) / DAY_MS));
   return {
@@ -129,6 +132,7 @@ function draftOf(invite?: GuestInvite): Draft {
     autoReply: invite.autoReply,
     requireApproval: invite.requireApproval,
     role: invite.role ?? "viewer",
+    roomIds: (invite.rooms ?? []).map((room) => room.roomId),
     scopes: invite.allowed.length === 0
       ? [newScope()]
       : invite.allowed.map((scope) => ({
@@ -255,9 +259,11 @@ function ScopeRow({ scope, agents, onChange, onRemove, canRemove }: {
   );
 }
 
-function InviteForm({ draft, agents, saving, onSubmit, onCancel }: {
+function InviteForm({ draft, agents, rooms, saving, onSubmit, onCancel }: {
   draft: Draft;
   agents: Array<{ id: string; name: string }>;
+  /** 房间多选的选项（0034 · 0055）：房主自己的房（id/title）。 */
+  rooms: Array<{ id: string; title: string }>;
   saving: boolean;
   onSubmit: (draft: Draft) => void;
   onCancel: () => void;
@@ -265,6 +271,13 @@ function InviteForm({ draft, agents, saving, onSubmit, onCancel }: {
   const [state, setState] = useState<Draft>(draft);
   const [touched, setTouched] = useState(false);
   useEffect(() => { setState(draft); setTouched(false); }, [draft]);
+  /** 房间多选（0034）：勾选即进 draft.roomIds（toggle）。 */
+  const toggleRoom = (roomId: string) => setState((current) => ({
+    ...current,
+    roomIds: current.roomIds.includes(roomId)
+      ? current.roomIds.filter((id) => id !== roomId)
+      : [...current.roomIds, roomId],
+  }));
 
   const scopes = state.scopes.filter((scope) => scope.agentId !== "" && scope.projectId !== "");
   const scopeProblem = scopes.length === 0 ? "至少选一个 Agent 与项目，访客才有地方提问。" : undefined;
@@ -284,6 +297,17 @@ function InviteForm({ draft, agents, saving, onSubmit, onCancel }: {
           placeholder="例如：小明（前端组）" value={state.note}
           onChange={(event) => patch({ note: event.currentTarget.value })} />
       </Field>
+
+      {rooms.length > 0 && (
+        <Field label="房间（可多选；访客注册后自动入房）">
+          <div className="flex flex-wrap gap-1.5" data-testid="guest-invite-rooms">
+            {rooms.map((room) => (
+              <ToggleChip key={room.id} pressed={state.roomIds.includes(room.id)}
+                onChange={() => toggleRoom(room.id)}>{room.title}</ToggleChip>
+            ))}
+          </div>
+        </Field>
+      )}
 
       <div className="flex flex-col gap-3 sm:flex-row">
         <div className="min-w-0 flex-1">
@@ -374,6 +398,8 @@ function InviteForm({ draft, agents, saving, onSubmit, onCancel }: {
 export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; name: string }> }) {
   const toast = useToast();
   const [invites, setInvites] = useState<GuestInvite[]>();
+  /** 房间多选的选项（0034）：房主自己的房。失败为空数组（多选区显示空，不拦邀请码管理）。 */
+  const [roomOptions, setRoomOptions] = useState<Array<{ id: string; title: string }>>([]);
   const [users, setUsers] = useState<GuestUser[]>();
   const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(true);
@@ -407,6 +433,11 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
       if (!alive.current) return;
       setInvites(inviteList);
       setUsers(userList);
+      // 房间多选（0034）的选项源：房主自己的房（id/title 就够，不带未读聚合）。
+      const rooms = await loadRoomList();
+      if (alive.current && rooms.ok) {
+        setRoomOptions(rooms.value.map((item) => ({ id: item.room.id, title: item.room.title })));
+      } // 失败不拦邀请码管理：多选区显示为空即可
       setMode(guestModeNow());
     } catch (cause) {
       if (alive.current) setError(guestErrorText(cause));
@@ -502,6 +533,8 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
         }));
     const input: CreateInviteInput = {
       ...(value.note.trim() !== "" ? { note: value.note.trim() } : {}),
+      // 房间（0034 · 0055）：勾选的房随码创建/编辑（后端 mergeRooms 兼容旧 roomId 入参）。
+      ...(value.roomIds.length > 0 ? { rooms: value.roomIds.map((roomId) => ({ roomId })) } : {}),
       allowed,
       expiresAt: new Date(Date.now() + value.days * DAY_MS).toISOString(),
       ...(value.maxUses.trim() !== "" ? { maxUses: Number(value.maxUses.trim()) } : {}),
@@ -665,7 +698,7 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
             </header>
             <div className="flex flex-col gap-2 p-3">
               {draft !== undefined && (
-                <InviteForm draft={draft} agents={enabledAgents} saving={saving}
+                <InviteForm draft={draft} agents={enabledAgents} rooms={roomOptions} saving={saving}
                   onSubmit={(value) => { void onSave(value); }} onCancel={() => setDraft(undefined)} />
               )}
               {invites !== undefined && invites.length === 0 && draft === undefined && (
@@ -703,6 +736,10 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
                         `${invite.sessionCount ?? 0} 条对话`,
                       ] : [
                         `范围：${scopeSummary(invite)}`,
+                        // 房间名（0034 · 0055）：码包含的房与 Agent 并列展示；名字用房主自己的房表映射。
+                        ...(invite.rooms !== undefined && invite.rooms.length > 0
+                          ? [`房间：${invite.rooms.map((room) => roomOptions.find((option) => option.id === room.roomId)?.title ?? room.roomId).join("、")}`]
+                          : []),
                         invite.revokedAt !== undefined ? `撤销于 ${relativeTime(invite.revokedAt)}` : `到期 ${relativeTime(invite.expiresAt)}`,
                         `已用 ${invite.uses}/${invite.maxUses === undefined ? "不限" : invite.maxUses}`,
                         `角色：${INVITE_ROLE_INFO[invite.role ?? "viewer"].label}`,

@@ -83,6 +83,11 @@ test("场景一 E2E：用户问 architect → 派活 coder → 排队 → coder 
     const archState = await getSession(architect.id, archSid, home);
     const coderState = await getSession(coderId, coderSid, home);
     assert.ok(archState !== undefined && coderState !== undefined);
+    // R3-P1（Task 0049）：真实会话每轮由 `runTurn` 先写 origin；本测的 architect 轮次是
+    // 脚本驱动的（不经过 runTurn），而 `lifeos_session_read` 现在要鉴权（无 origin = 最严）。
+    // 补一条**用户发起**的 origin（等价于用户点了发送）。
+    const { TURN_ORIGIN_ENTRY } = await import("../src/turn-origin.ts");
+    archState.session.sessionManager.appendCustomEntry(TURN_ORIGIN_ENTRY, { kind: "user", at: new Date().toISOString() });
     Object.defineProperty(archState.session, "model", { value: undefined, configurable: true });
     Object.defineProperty(coderState.session, "model", { value: undefined, configurable: true });
 

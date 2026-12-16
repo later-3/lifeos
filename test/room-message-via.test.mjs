@@ -50,7 +50,7 @@ const api = async (path, init = {}) => {
 
 /** 建房（房主=回环主人）+ 邀一名访客成员（房间分享码链路，0033），返回 {room, token, cookie}。 */
 async function fixture(title) {
-  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title, agentIds: [] }) });
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title, agentIds: [], projectId: "workspace" }) });
   assert.equal(created.status, 201, JSON.stringify(created.body));
   const room = created.body.room;
   const share = await api(`/api/rooms/${room.id}/share`, { method: "POST", body: "{}" });

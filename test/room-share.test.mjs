@@ -45,7 +45,7 @@ after(async () => {
 
 /** 建一间纯人房（owner 段无鉴权，与 rooms.test.mjs 同口径）。 */
 async function makeRoom(title) {
-  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title, agentIds: [] }) });
+  const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title, agentIds: [], projectId: "workspace" }) });
   assert.equal(created.status, 201, `建房应 201：${JSON.stringify(created.body)}`);
   return created.body.room;
 }
@@ -107,7 +107,7 @@ test("验收 2：同一用户再点同一链接 → 幂等（alreadyMember 免�
   assert.equal(count.n, 1, "room_members 无重复行");
 });
 
-test("验收 2b：POST share 同设置复用（同 code）；改设置轮换（撤旧建新，旧码失效）", async () => {
+test("验收 2b（Task 0056 改）：同设置复用（同 code）；改设置**新建**一条，旧码不被撤（Q1：不误伤）", async () => {
   const room = await makeRoom("轮换房");
   const first = await api(`/api/rooms/${room.id}/share`, { method: "POST", body: "{}" });
   const second = await api(`/api/rooms/${room.id}/share`, { method: "POST", body: "{}" });
@@ -118,25 +118,26 @@ test("验收 2b：POST share 同设置复用（同 code）；改设置轮换（�
   assert.equal(got.status, 200);
   assert.equal(got.body.share.code, first.body.share.code, "GET share 有值（刷新回显）");
 
-  // 改设置 → 轮换：新 code，旧 code 立刻失效
+  // 改设置 → 新建一条（Task 0056：**不再轮换/不撤旧码**，Q1 一房可挂多码、各自独立）
   const rotated = await api(`/api/rooms/${room.id}/share`, {
     method: "POST", body: JSON.stringify({ maxUses: 5 }),
   });
   assert.equal(rotated.status, 200);
-  assert.notEqual(rotated.body.share.code, first.body.share.code, "改设置应轮换出新 code");
+  assert.notEqual(rotated.body.share.code, first.body.share.code, "改设置应新建出新 code");
   assert.equal(rotated.body.share.maxUses, 5);
   const gotAfter = await api(`/api/rooms/${room.id}/share`);
-  assert.equal(gotAfter.body.share.code, rotated.body.share.code, "指针指向新码");
+  assert.equal(gotAfter.body.share.code, rotated.body.share.code, "GET 的 share = items[0]（最新那条）");
+  assert.equal(gotAfter.body.items.length, 2, "两条只含本房的码并存（都为有效）");
 
-  // 旧码不能注册（已撤销）；新码可以
+  // 新旧码都还能注册（旧码**不被**撤销——撤销会误伤同一码里的 Agent 分享）
   const oldReg = await api("/api/guest/register", {
     method: "POST", body: JSON.stringify({ code: first.body.share.code, username: "旧码人", email: "old@example.com" }),
   });
-  assert.equal(oldReg.status, 401, "被轮换掉的旧码注册应失败");
+  assert.equal(oldReg.status, 200, "旧码仍有效（不再轮换）");
   const newReg = await api("/api/guest/register", {
     method: "POST", body: JSON.stringify({ code: rotated.body.share.code, username: "新码人", email: "new@example.com" }),
   });
-  assert.equal(newReg.status, 200, "轮换后的新码应可注册");
+  assert.equal(newReg.status, 200, "新码可注册");
 });
 
 test("验收 3：DELETE share 后 GET share 为 null、新用户注册失败", async () => {
@@ -306,11 +307,11 @@ test("验收 2c：撤销 → unrevoke → GET share 仍读回同一条（单一�
     method: "POST", body: JSON.stringify({ code, username: "复活后来人", email: "rev@example.com" }),
   });
   assert.equal(reg.status, 200, "复活后的链接可注册");
-  // 轮换会全撤未撤销房码：复活码也被换掉（不变量：一房一条未撤销房码）
+  // Task 0056：改设置只**新建**，不撤任何码；复活码继续有效（Q1 不误伤）
   const rotated = await api(`/api/rooms/${room.id}/share`, { method: "POST", body: JSON.stringify({ maxUses: 9 }) });
   assert.notEqual(rotated.body.share.code, code);
   const staleReg = await api("/api/guest/register", {
     method: "POST", body: JSON.stringify({ code, username: "复活码再来", email: "rev2@example.com" }),
   });
-  assert.equal(staleReg.status, 401, "轮换后旧（复活）码失效");
+  assert.equal(staleReg.status, 200, "旧（复活）码仍有效（不再轮换撤销）");
 });

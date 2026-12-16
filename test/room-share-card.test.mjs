@@ -70,26 +70,40 @@ function stubFetchHttp(routes) {
   return { calls, restore: () => { globalThis.fetch = original; } };
 }
 
-const SHARE_OK = { code: "abc123", url: "/g/abc123", expiresAt: "2027-01-13T00:00:00.000Z", uses: 2 };
+// 0056/0034 新契约：GET 返回 `{ items, share }`（items 多条；share = items[0] 旧前端兼容层）。
+// 前端 fetchRoomShare 读 items、吸收 share 兼容层——这里照新契约断言（不删旧用例，改形状）。
+const SHARE_ITEM = { inviteId: "gi-1", code: "abc123", url: "/g/abc123", expiresAt: "2027-01-13T00:00:00.000Z", uses: 2, agents: [{ agentId: "lifeosagent", projectId: "workspace" }] };
+const SHARE_ITEM_2 = { inviteId: "gi-2", code: "def456", url: "/g/def456", expiresAt: "2027-02-13T00:00:00.000Z", uses: 0, agents: [] };
 
-test("share·GET：路径与解包，null 原样透传（无链接 ≠ 失败）", async () => {
-  const stub = stubFetchHttp([["/api/rooms/r1/share", { share: SHARE_OK }]]);
+test("share·GET：路径与解包，items 多条透传（0056 契约）", async () => {
+  const stub = stubFetchHttp([["/api/rooms/r1/share", { items: [SHARE_ITEM, SHARE_ITEM_2], share: SHARE_ITEM }]]);
   try {
     const got = await fetchRoomShare("r1");
     assert.equal(got.ok, true);
     assert.equal(stub.calls[0].method, "GET");
-    assert.deepEqual(got.value, SHARE_OK);
+    assert.deepEqual(got.value, [SHARE_ITEM, SHARE_ITEM_2]);
   } finally { stub.restore(); }
-  stubFetchHttp([["/api/rooms/r1/share", { share: null }]]).restore();
-  const empty = stubFetchHttp([["/api/rooms/r1/share", { share: null }]]);
+});
+
+test("share·GET：空 items → 空数组（无链接 ≠ 失败，渲染层据此显示未开放）", async () => {
+  const empty = stubFetchHttp([["/api/rooms/r1/share", { items: [], share: null }]]);
   try {
     const got = await fetchRoomShare("r1");
-    assert.ok(got.ok && got.value === null, "share:null → ok + null（渲染层据此显示未开放）");
+    assert.ok(got.ok && Array.isArray(got.value) && got.value.length === 0,
+      "items:[] → ok + 空数组（渲染层据此显示未开放）");
   } finally { empty.restore(); }
 });
 
+test("share·GET：旧形状（只有 share）→ 兼容成单元素数组（老后端一个版本）", async () => {
+  const legacy = stubFetchHttp([["/api/rooms/r1/share", { share: SHARE_ITEM }]]);
+  try {
+    const got = await fetchRoomShare("r1");
+    assert.deepEqual(got.value, [SHARE_ITEM]);
+  } finally { legacy.restore(); }
+});
+
 test("share·POST：方法/JSON 体/缺省字段不下发；响应缺 share 按失败", async () => {
-  const stub = stubFetchHttp([["/api/rooms/r1/share", { share: SHARE_OK }]]);
+  const stub = stubFetchHttp([["/api/rooms/r1/share", { share: SHARE_ITEM }]]);
   try {
     const posted = await upsertRoomShare("r1", { expiresAt: "2027-01-01T00:00:00.000Z", maxUses: 5 });
     assert.ok(posted.ok);

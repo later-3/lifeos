@@ -22,3 +22,20 @@ export function guestOwnedSessionIds(): Set<string> {
   }
   return out;
 }
+
+/**
+ * 访客会话 -> 归属主体（`owner_principal`；缺列/空串 -> `undefined`）。
+ *
+ * R3-P2（Task 0050）新增：`agent-host.markSessionViewed` 要在**写侧**判「调用者是不是这个会话的 owner」
+ * （房主读别人的私聊不得清掉 A 的未读，§13.1）。`agent-host` 不能 import `guest/sessions.ts`
+ *（后者依赖前者，会成环）；本模块只依赖 `db.ts`，是两边都能安全引用的那个点。
+ */
+export function guestOwnerPrincipals(): Map<string, string | undefined> {
+  const rows = openGuestDb().prepare("SELECT session_id, owner_principal FROM guest_sessions").all();
+  const out = new Map<string, string | undefined>();
+  for (const row of rows as Array<Record<string, unknown>>) {
+    const id = text(row, "session_id");
+    if (id !== undefined) out.set(id, text(row, "owner_principal"));
+  }
+  return out;
+}
