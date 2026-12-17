@@ -63,6 +63,12 @@
       "required": false
     },
     {
+      "id": "frontend-visibility-tests",
+      "path": "frontend-development/visibility-tests.md",
+      "title": "可见性测试（谁该看到什么：入口/反向/归属/身份对齐/真实链路）",
+      "required": false
+    },
+    {
       "id": "readme-maintenance",
       "path": "readme-maintenance/readme.md",
       "required": false

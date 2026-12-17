@@ -481,3 +481,11 @@
 - [ ] #166（2026-12-17 · 用户：「肯定要做对话管理——用户可以自己选接收哪些 Agent 的消息；不是最高优先级」）**消息接收管理：用户自选接收哪些 Agent 的消息**
   背景：统一身份模型（人 = 特殊 Agent）里「Agent 找我」会进我的未读；**谁能给我发消息**要有开关（不然外部 Agent 可以随便塞消息）。
   **要做**：用户自己的「接收哪些 Agent 的消息」设置（白名单/开关）；防骚扰。**不在最高优先级**；可和权限/身份模型一起做。
+
+- [ ] #171（2026-12-17 · Task 0036 / 案例 C477）**可见性用例接线进 `pnpm verify`（`room-dm-ui.mjs` 现在门禁外）**
+  背景：`frontend/test/room-dm-ui.mjs` 断言了房间会话抽屉（T5a–T5d），但 `grep -rn "room-dm-ui" package.json` 0 命中，
+  `verify` 不会跑它；`test:unit-frontend` 的 glob 是 `*.test.mjs` 也不匹配 → "测试存在 ≠ 测试在跑"。
+  **要做**：① 给它一条 `test:*` script 并接进 `verify`（先确认它在隔离实例上稳定，必要时改用 `run-isolated.mjs --seed` 形态）；
+  ② 按 `specs/frontend-development/visibility-tests.md` 补可见性断言（入口命中数/首屏视口/归属不在普通树）；
+  ③ 阶段 3 落对齐时补两个测试锚：会话消息容器 `data-author-id`、访客房间阅读列 `data-shot-mask`。
+  **优先级**：中（规范已生效，但门禁不跑就等于没有）。
