@@ -497,3 +497,11 @@
 - [ ] #170（2026-12-17 · 0062 收尾）**owner lane 的查找是扫文件（按 mtime 新→旧读到 marker 即停）**
   当前 owner 的会话是个位数，成本可忽略；若 T4 之后 owner 会话变多（每 Agent 一条 × 多 Agent），
   再引入 lane 索引（或把 `lifeos_owner_lane` 的 by→session 映射写进 `state/`），判据：单次投递的文件读取数 > 20。
+
+- [ ] #171（2026-12-17 · Task 0036 / 案例 C477）**可见性用例接线进 `pnpm verify`（`room-dm-ui.mjs` 现在门禁外）**
+  背景：`frontend/test/room-dm-ui.mjs` 断言了房间会话抽屉（T5a–T5d），但 `grep -rn "room-dm-ui" package.json` 0 命中，
+  `verify` 不会跑它；`test:unit-frontend` 的 glob 是 `*.test.mjs` 也不匹配 → "测试存在 ≠ 测试在跑"。
+  **要做**：① 给它一条 `test:*` script 并接进 `verify`（先确认它在隔离实例上稳定，必要时改用 `run-isolated.mjs --seed` 形态）；
+  ② 按 `specs/frontend-development/visibility-tests.md` 补可见性断言（入口命中数/首屏视口/归属不在普通树）；
+  ③ 阶段 3 落对齐时补两个测试锚：会话消息容器 `data-author-id`、访客房间阅读列 `data-shot-mask`。
+  **优先级**：中（规范已生效，但门禁不跑就等于没有）。

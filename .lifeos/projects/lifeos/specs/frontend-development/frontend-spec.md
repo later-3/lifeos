@@ -225,6 +225,9 @@ pnpm typecheck && pnpm lint:tokens && pnpm test && pnpm test:ui && pnpm test:mob
 - **基线红先判"是不是用户数据进图"**：助手名/描述/头像/身份/模型清单这类**数据**必须 mock 或遮罩到进不了基线（模态截图走 route mock，见 `ui-contract.mjs` 的 modal 项）；**不得靠 `pnpm test:ui:update` 把漂移推后**——那只是让今天绿、明天又红（2026-10-27 实测：新建一个助手，modal.png 漂 3.27%；昨天刷了基线，今天又红）。
 - 页面自检：没有任意值、没有页面级控件、没有未登记的 `outline-none`。
 - 具体命令与门禁实现见 `AGENTS.md` 与 `frontend/test/ui-contract.mjs`；本文只写规则，不复制脚本。
+- **可见性改动**（入口 / 列表分组 / 权限裁剪 / 消息朝向——谁该看到什么）另见 [`visibility-tests.md`](./visibility-tests.md)：
+  五个维度（入口存在 / 反向不可见 / 归属层级 / 身份对齐 / 真实链路）与各自的断言写法。
+  这类用例**必须**进 `pnpm verify`（测试存在 ≠ 测试在跑，C477）。
 
 ### 9.1 开发检查点（五类，按顺序）
 
