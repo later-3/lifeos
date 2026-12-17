@@ -505,3 +505,14 @@
   ② 按 `specs/frontend-development/visibility-tests.md` 补可见性断言（入口命中数/首屏视口/归属不在普通树）；
   ③ 阶段 3 落对齐时补两个测试锚：会话消息容器 `data-author-id`、访客房间阅读列 `data-shot-mask`。
   **优先级**：中（规范已生效，但门禁不跑就等于没有）。
+
+- [ ] #172（2026-12-17 · 用户：「要从底层开始思考，不能一刀切」；architect 实测 macOS sandbox 可用）**安全架构 L2：进程隔离（sandbox）——bash/powershell 的真边界**
+  **为什么必须有 L2**：自实现的工具（read/grep/find/ls/write/edit）参数由我们解析，没有绕过面，L1（路径策略）就够；
+  但 bash/powershell 是「任意代码执行」——拦得住 cat，拦不住 python -c open(...)。
+  **实测（2026-12-17 · macOS 15.5）**：sandbox-exec 用 allow default + deny file-read 子路径 config：
+  读 config/models.json → Operation not permitted；对照文件（agents/architect/AGENTS.md）可读；
+  同一 profile 下 python3 -c "open(...)" 同样被拒（PermissionError）→ 证明它挡得住语言层绕过。
+  **要做**：① 给 bash/powershell 的 spawn 套 profile（macOS sandbox-exec；Linux bubblewrap/容器）；
+  ② deny 清单与 PATH_RULES（0063）同源（一套表，两个执行层）；③ 跨平台选型（sandbox-exec 已弃用但仍可用，要给替代路径）；
+  ④ 性能与兼容代价实测（每条命令多一次 wrap 的开销、对 git/pnpm 的影响）。
+  **判据**：受限主体在 bash 里用 python/node 读 config/models.json 失败，且项目内正常命令不受影响。
