@@ -97,6 +97,9 @@ export const TOOL_POLICY: readonly ToolPolicy[] = [
   all("lifeos_schedule_delete"),
   all("lifeos_schedule_run"),
   admin("lifeos_schedule_other", "跨 Agent 建/改/停别人的定时任务 → 独立工具（schema 带 agent），默认只有管理员能授予"),
+  // ── 访客运营（0059）：两件**具体场景**工具（不是"审批"；审批卡片 UI 是 todo #161）──
+  all("lifeos_guest_approve_user", "同意访客注册（pending → active）：与 POST /api/guest/users/:id/approve 同一函数；guest 轮由 tool-guard 拦"),
+  all("lifeos_guest_extend_token", "延长访客 token 有效期：与 POST /api/guest/users/:id/extend-token 同一实现（extendUserTokens）；guest 轮由 tool-guard 拦"),
   // ── 分配工具本身（放最后：既有工具的位置索引不变）─────────────────────
   admin(GRANT_TOOL_NAME, "分配工具权限：分配权只属超级管理员，且不可授出"),
 ];

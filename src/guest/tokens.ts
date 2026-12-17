@@ -7,7 +7,7 @@
 // - `last_seen_at` 在每次鉴权成功时更新（用户与 token 各一份）。
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { guestError, type GuestError } from "./errors.ts";
-import { nowIso, openGuestDb, text } from "./db.ts";
+import { nowIso, openGuestDb, text, tx } from "./db.ts";
 import { readInvite, type Invite } from "./invites.ts";
 import { readUser, touchUser, type GuestUser } from "./users.ts";
 
@@ -61,6 +61,84 @@ export function revokeTokensOfUser(userId: string): number {
   const result = openGuestDb().prepare("UPDATE guest_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL")
     .run(nowIso(), userId);
   return Number(result.changes);
+}
+
+/** 一天毫秒数（延长计算用；与 `tokenExpiry` 的 30 天同一口径）。 */
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * 延长结果的完整事实（HTTP 回包与工具回执都用它，api 2.7：一处形状）。
+ *
+ * 时间是"最晚那条 token"的到期——用户的会话视界：明天到期的设备会被延到后天，
+ * 30 天后到期的设备被延到 34 天后；用户实际可用的上限是后者。
+ */
+export type ExtendedTokens = {
+  userId: string;
+  inviteId: string;
+  /** 被延长的 token 条数（≥1；用户可能同时在多台设备/多个客户端上）。 */
+  tokens: number;
+  /** 延长前该用户最晚的有效到期。 */
+  previousExpiresAt: string;
+  /** 延长后该用户最晚的到期。 */
+  expiresAt: string;
+};
+
+/**
+ * 延长某用户**当前有效** token 的有效期（唯一实现：HTTP 路由与 Agent 工具都调它）。
+ *
+ * 规则（0059 · 后台）：`expires_at := max(now, 原 expires_at) + days 天`，逐条；只改未撤销且未过期的
+ * （与 `verifyToken` 同一有效性口径：未撤销 + 未过期）。**不碰邀请码**：`verifyToken` 只看 token 自身
+ * `expires_at`，邀请码到期与 token 校验无关，所以延 token 不需要动邀请码（用户不感知邀请码）。
+ *
+ * `days` 必须正整数；**不设上限**（协议 §3.13：没有参考与实测就不自创约束）。
+ * `days` 取 `unknown`（不是 `number`）：HTTP body 与工具参数是两种来源，校验只放在这一个函数里。
+ * 没有任何有效 token → 409（已过期/已登出要让对方重新登录，不静默签发新 token）。
+ */
+export function extendUserTokens(userId: string, days: unknown, now: Date = new Date()): ExtendedTokens | GuestError {
+  if (typeof days !== "number" || !Number.isInteger(days) || days <= 0) {
+    return guestError("invalid_request", "days 需为正整数（要延长的天数）", 400);
+  }
+  const id = userId.trim();
+  const user = id === "" ? undefined : readUser(id);
+  if (user === undefined) return guestError("user_not_found", "找不到这个访客用户", 404);
+  const at = now.getTime();
+  // 有效 = 未撤销 + 未过期（verifyToken 的同一口径；`expires_at` 解析不出按过期处理，保守）。
+  const rows = openGuestDb()
+    .prepare("SELECT id, expires_at FROM guest_tokens WHERE user_id = ? AND revoked_at IS NULL")
+    .all(id) as Array<Record<string, unknown>>;
+  const valid = rows.flatMap((row) => {
+    const expiresAt = text(row, "expires_at");
+    const ms = expiresAt === undefined ? Number.NaN : Date.parse(expiresAt);
+    const tokenId = text(row, "id");
+    if (tokenId === undefined || !Number.isFinite(ms) || ms <= at) return [];
+    return [{ id: tokenId, ms }];
+  });
+  if (valid.length === 0) {
+    return guestError(
+      "token_not_found",
+      "这个用户没有有效的 token（已过期或已登出）——让他重新登录后再延长",
+      409,
+    );
+  }
+  const db = openGuestDb();
+  const update = db.prepare("UPDATE guest_tokens SET expires_at = ? WHERE id = ?");
+  let latest = 0;
+  let previous = 0;
+  tx(db, () => {
+    for (const token of valid) {
+      const next = Math.max(at, token.ms) + days * DAY_MS;
+      update.run(new Date(next).toISOString(), token.id);
+      latest = Math.max(latest, next);
+      previous = Math.max(previous, token.ms);
+    }
+  });
+  return {
+    userId: user.id,
+    inviteId: user.inviteId,
+    tokens: valid.length,
+    previousExpiresAt: new Date(previous).toISOString(),
+    expiresAt: new Date(latest).toISOString(),
+  };
 }
 
 export type TokenSession = { user: GuestUser; invite: Invite; expiresAt: string; token: string };

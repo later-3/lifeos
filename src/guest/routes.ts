@@ -24,7 +24,7 @@ import {
   AUTH_RATE_LIMIT, LOGIN_CODE_RATE_LIMIT, MESSAGE_RATE_LIMIT, consumeRateLimit, refundRateLimit,
 } from "./rate-limit.ts";
 import { describeScopes, parseScope, parseScopes, validateScopes, type InviteScope } from "./scope.ts";
-import { TOKEN_COOKIE, TOKEN_TTL_DAYS, issueToken, revokeToken } from "./tokens.ts";
+import { TOKEN_COOKIE, TOKEN_TTL_DAYS, extendUserTokens, issueToken, revokeToken } from "./tokens.ts";
 import {
   assertGuestCanAccess, createGuestSession, listGuestSessionLinks, readGuestSessionLink, rowsOfLinks,
   type GuestSessionLink,
@@ -683,6 +683,26 @@ export function registerGuestRoutes(app: Hono): void {
     if (isGuestError(approved)) { const error = json(approved); return c.json(error.body, error.status); }
     recordAudit({ action: "user_approved", userId: approved.id, inviteId: approved.inviteId });
     return c.json(publicUser(approved));
+  });
+
+  /**
+   * 延长访客 token 有效期（0059）：`{days}` 正整数，把该用户**当前有效**的 token 到期改成
+   * `max(now, 原到期) + days 天`（逐条，同一事务）。实现在 `tokens.ts` 的 `extendUserTokens` ——
+   * Agent 工具 `lifeos_guest_extend_token` 调的就是同一个函数（不是第二份）。
+   *
+   * owner-only：本域在授权表里是 `guest-scoped`（处理器自判），所以靠 `requireOwner` 守（访客 Bearer → 403）。
+   * 不改邀请码：`verifyToken` 只看 token 自身到期（tokens.ts 头注）。
+   */
+  app.post("/api/guest/users/:id/extend-token", async (c) => {
+    const owner = requireOwner(c);
+    if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
+    const body = await readJsonBody(c);
+    const result = extendUserTokens(c.req.param("id") ?? "", body?.days);
+    if (isGuestError(result)) { const error = json(result); return c.json(error.body, error.status); }
+    recordAudit({
+      action: "token_extended", userId: result.userId, inviteId: result.inviteId, detail: `days=${String(body?.days)}`,
+    });
+    return c.json({ userId: result.userId, expiresAt: result.expiresAt, tokens: result.tokens });
   });
 
   /** 主人生成一次性登录码：明文**只在这里出现一次**。 */

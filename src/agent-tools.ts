@@ -38,6 +38,10 @@ import { appendChildLink, childLinksFromBranch } from "./child-link.ts";
 import { originsOf, lastOriginOf, type TurnOrigin } from "./turn-origin.ts";
 import { canSee } from "./authorize/index.ts";
 import { readGuestSessionLink } from "./guest/sessions.ts";
+import { approveUser } from "./guest/users.ts";
+import { extendUserTokens } from "./guest/tokens.ts";
+import { recordAudit } from "./guest/audit.ts";
+import { isGuestError } from "./guest/errors.ts";
 import { currentOriginOf as currentOriginFromBranch, reduceTurnOrigin } from "./tool-guard.ts";
 import { createRoomDm, requesterFromOrigin, turnOriginOfRequester, type RoomDmRequester } from "./rooms/dm.ts";
 import { isMember } from "./rooms/store.ts";
@@ -3963,6 +3967,81 @@ export function createAgentTools(ctx: ToolContext) {
     },
   });
 
+  /*
+   * 访客运营两件（0059）：**两件具体场景的工具，不是"审批"**（审批是抽象动作，卡片 UI 在 todo #161）。
+   *
+   * 两个都是薄封装，与 HTTP 路由调同一个函数（backend 2.6）：
+   * - approve → `approveUser`（与 `POST /api/guest/users/:id/approve` 同一函数）；
+   * - extend  → `extendUserTokens`（与 `POST /api/guest/users/:id/extend-token` 同一实现）。
+   *
+   * 权限：guest 轮调不到它们——tool-guard 对 guest 只放 `TOOL_SETS[角色]`（内置文件工具），`lifeos_*` 一律拦；
+   * 有测试锁住（test/guest-tools.test.mjs 的 A5）。
+   */
+  const guestApproveUser = defineTool({
+    name: "lifeos_guest_approve_user",
+    label: "Approve a guest registration",
+    description:
+      "Approve one external user who registered with an invite that requires approval: their status goes pending → active, "
+      + "so their existing token starts working immediately. This is one concrete action (agreeing to a registration), "
+      + "not a generic review flow. It writes the same audit entry (user_approved) as the owner's API.",
+    promptSnippet: "Approve a pending guest user (pending → active)",
+    promptGuidelines: [
+      "Use it when the owner says to let an external user in; the userId starts with 'gu-' (owner's guest user list).",
+      "Replies and sessions are separate: approving a user does not approve any message.",
+    ],
+    annotations: { destructiveHint: false, readOnlyHint: false, idempotentHint: true, openWorldHint: false },
+    parameters: Type.Object({
+      userId: Type.String({ description: "Guest user id (gu-…). Required; unknown id fails with user_not_found." }),
+    }),
+    async execute(_toolCallId, params) {
+      const userId = params.userId.trim();
+      if (userId === "") throw new Error("invalid_request: userId 不能为空");
+      const approved = approveUser(userId);
+      if (isGuestError(approved)) throw new Error(`${approved.code}: ${approved.message}`);
+      recordAudit({ action: "user_approved", userId: approved.id, inviteId: approved.inviteId });
+      return {
+        content: [{ type: "text" as const, text:
+          `Guest user ${approved.id} (${approved.username}) is now ${approved.status}.` }],
+        details: { userId: approved.id, username: approved.username, status: approved.status },
+      };
+    },
+  });
+
+  const guestExtendToken = defineTool({
+    name: "lifeos_guest_extend_token",
+    label: "Extend a guest user's token expiry",
+    description:
+      "Push the expiry of a guest user's still-valid tokens forward by N days: each token's expires_at becomes "
+      + "max(now, current expiry) + days. Use it when the owner says an external user should stay signed in longer. "
+      + "The invite (code) is not touched — users never see invite expiry. "
+      + "Fails with token_not_found when the user has no valid token left (they must log in again first).",
+    promptSnippet: "Extend a guest user's token expiry by N days",
+    promptGuidelines: [
+      "days is a positive integer (e.g. 4 for 'another four days'); there is no upper bound.",
+      "The userId starts with 'gu-'; extending does not create a token — an expired/logged-out user must log in again.",
+    ],
+    annotations: { destructiveHint: false, readOnlyHint: false, idempotentHint: false, openWorldHint: false },
+    parameters: Type.Object({
+      userId: Type.String({ description: "Guest user id (gu-…)." }),
+      days: Type.Integer({ description: "Days to add to each valid token's expiry (positive integer)." }),
+    }),
+    async execute(_toolCallId, params) {
+      const userId = params.userId.trim();
+      if (userId === "") throw new Error("invalid_request: userId 不能为空");
+      const extended = extendUserTokens(userId, params.days);
+      if (isGuestError(extended)) throw new Error(`${extended.code}: ${extended.message}`);
+      recordAudit({
+        action: "token_extended", userId: extended.userId, inviteId: extended.inviteId, detail: `days=${params.days}`,
+      });
+      return {
+        content: [{ type: "text" as const, text:
+          `Token of ${extended.userId} extended by ${params.days} day(s): ${extended.previousExpiresAt} → ${extended.expiresAt} `
+          + `(${extended.tokens} token(s)).` }],
+        details: { ...extended, days: params.days },
+      };
+    },
+  });
+
   const agentGrant = defineTool({
     name: GRANT_TOOL_NAME,
     label: "Grant or revoke tool permissions",
@@ -4001,6 +4080,7 @@ export function createAgentTools(ctx: ToolContext) {
     scheduleCreate, scheduleList, scheduleShow, scheduleHistory,
     scheduleUpdate, scheduleDelete, scheduleRun, scheduleOther,
   );
-  all.push(agentGrant);
+  // 访客运营两件（0059）：插在 grant 之前，与 `TOOL_POLICY` 的顺序一致（agent-tools.test 的「顺序与全集一致」。
+  all.push(guestApproveUser, guestExtendToken, agentGrant);
   return all;
 }

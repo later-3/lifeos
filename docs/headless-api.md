@@ -16,7 +16,7 @@
 - token 明文只在**注册 / 登录的响应体里出现这一次**（`token` + `expiresAt` 字段），之后只存在你手里；
 - 两种方式校验同一条链；`Authorization` 头出现时 cookie 会被忽略（不会"回退再试 cookie"）；
 - `POST /api/guest/logout` 对两种方式同样生效（撤销服务端那条 token，之后 401）；
-- token 有效期 30 天（与邀请码到期取早）；被禁用的账号即使 token 未过期也会 403。
+- token 有效期 30 天（与邀请码到期取早）；主人可以**按用户**延长（0059：`POST /api/guest/users/:id/extend-token`，只改 token 的到期，不碰邀请码）；被禁用的账号即使 token 未过期也会 403。
 
 ## 三段示例
 
