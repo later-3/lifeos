@@ -152,6 +152,14 @@ export function registerRoomRoutes(app: Hono): void {
   app.post("/api/rooms/:id/dm", async (c) => {
     const viewer = viewerOf(c);
     if (viewer === undefined) return c.json(problem("forbidden", "登录后才能建私聊", 403).body, 403);
+    /*
+     * A-5（reviewer 0010）：外部登录用户（`kind==="user" && !isOwner`）**不能**当房主用。
+     * 旧写法 `kind === "guest" ? guest : owner` 把一切非 guest 都当 owner —— 外部用户因此能替房主建私聊。
+     * **必须先于房间解析**：`roomFor` 先按 canSeeRoom 判 404，对外部用户会把"不许建"说成"房间不存在"。
+     */
+    if (viewer.principal.kind === "user" && !isOwnerPrincipal(viewer.principal)) {
+      return c.json(problem("forbidden", "外部用户不能代替房主建私聊", 403).body, 403);
+    }
     const room = roomFor(c, c.req.param("id"));
     if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
     const body = (await c.req.json().catch(() => undefined)) as { agentId?: unknown } | undefined;
@@ -161,7 +169,8 @@ export function registerRoomRoutes(app: Hono): void {
     const requester = viewer.principal.kind === "guest"
       ? { kind: "guest" as const, userId: viewer.principal.userId, inviteId: viewer.principal.inviteId }
       : { kind: "owner" as const, userId: viewer.userId };
-    const created = await createRoomDm({ roomId: room.id, agentId: body.agentId.trim(), requester });
+    const agentId = body.agentId.trim();
+    const created = await createRoomDm({ roomId: room.id, agentId, target: { kind: "agent", agentId }, requester });
     if (!created.ok) {
       const status = created.status === 500 ? 503 : created.status;
       return c.json(problem(created.code, created.message, status).body, status);

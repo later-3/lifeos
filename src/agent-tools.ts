@@ -1289,7 +1289,8 @@ export function createAgentTools(ctx: ToolContext) {
       if (effective.kind === "guest" && effective.userId !== userId) {
         throw new Error("forbidden: 访客触发的轮次只能给自己建私聊（不能替别人建）。");
       }
-      const created = await createRoomDm({ roomId, agentId: ctx.agentId, requester: effective });
+      // 0069：目标与属主分开——`agentId` 是跑 DM 的 agent，`target` 是"这条私聊给谁"。
+      const created = await createRoomDm({ roomId, agentId: ctx.agentId, target: { kind: "user", userId }, requester: effective });
       if (!created.ok) throw new Error(`${created.code}: ${created.message}`);
       // P2-5：显式传 origin（不是 USER_ORIGIN）——访客触发就是 guest，房主就是 user，agent 就是 agent。
       const verdict = await queueSessionInput(
