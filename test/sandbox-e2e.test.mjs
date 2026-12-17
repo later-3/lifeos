@@ -1,0 +1,172 @@
+// 0068 · 真跑：spawnHook 沙箱（darwin only，非 darwin 上跳过并在报告里说明）。
+//
+// A1 python 读 config 失败（不是命令串匹配）/ A2 外网被网络策略拒、loopback 正常 /
+// A3 项目内 git status + node -e 正常 / A9 agent 读 ~/.ssh 被拒、guest 读 cwd 可以但读 LIFEOS 其它不行 /
+// A5 fail-closed（二进制缺失 / profile 生成失败 → 抛错不跑）/ 活性：去掉包裹后 A1 必红（对照跑一次明文）。
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createBashTool } from "@earendil-works/pi-coding-agent";
+import { installHome } from "../src/home.ts";
+import { sandboxBinaryOf } from "../src/authorize/path.ts";
+import {
+  resetSandboxSubjects, sandboxedBashToolDefinition, setSandboxSubject, wrapBashCommand,
+} from "../src/sandbox/wrap.ts";
+
+const DARWIN = process.platform === "darwin" && sandboxBinaryOf() !== undefined;
+const REPO = process.cwd();
+
+let home;          // 临时 LIFEOS home（profile 文件写到 state/sandbox）
+let osHome;        // 假 OS home（~/.ssh 在这里）
+let server;
+let localPort;
+let savedLifeos;
+
+before(async () => {
+  const base = await mkdtemp(join(tmpdir(), "lifeos-sandbox-"));
+  home = join(base, "lifeos-home");
+  osHome = join(base, "os-home");
+  await installHome(REPO, home);
+  await mkdir(join(home, "config"), { recursive: true });
+  await writeFile(join(home, "config", "models.json"), JSON.stringify({ providers: { secret: "sk-test" } }));
+  await mkdir(join(home, "users", "u-1"), { recursive: true });
+  await writeFile(join(home, "users", "u-1", "user.json"), "{}");
+  await mkdir(join(osHome, ".ssh"), { recursive: true });
+  await writeFile(join(osHome, ".ssh", "id_rsa"), "PRIVATE-KEY");
+  await writeFile(join(osHome, ".netrc"), "machine example.com");
+  savedLifeos = process.env.LIFEOS_HOME;
+  process.env.LIFEOS_HOME = home;
+  // loopback 的对照服务（A2 的"loopback 正常"那一半）
+  server = createServer((_request, response) => { response.end("ok"); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  localPort = server.address().port;
+});
+after(async () => {
+  if (server !== undefined) await new Promise((resolve) => server.close(resolve));
+  if (savedLifeos !== undefined) process.env.LIFEOS_HOME = savedLifeos;
+  resetSandboxSubjects();
+});
+
+let sessionSeq = 0;
+/** 用**真实工具定义**执行一条命令（和线上同一条路径：custom tool + spawnHook + env.PI_SESSION_ID）。 */
+async function runInSandbox(subject, command) {
+  if (!DARWIN) return { skipped: true };
+  resetSandboxSubjects();
+  const sessionId = `sandbox-test-${sessionSeq++}`;
+  setSandboxSubject(sessionId, subject);
+  const definition = sandboxedBashToolDefinition(REPO, {
+    agentId: subject.kind === "agent" ? subject.agentId : "lifeosagent",
+    lifeosHome: home, osHome,
+  });
+  assert.ok(definition !== undefined, "darwin 上必须拿到沙箱 bash 定义");
+  const ctx = {
+    cwd: REPO,
+    sessionManager: { getSessionId: () => sessionId, getSessionFile: () => undefined },
+  };
+  const result = await definition.execute("call-1", { command }, undefined, undefined, ctx);
+  const text = (result.content ?? []).filter((item) => item.type === "text").map((item) => item.text).join("");
+  return { isError: result.isError === true, text };
+}
+
+const GUEST = { kind: "guest" };
+const AGENT = { kind: "agent", agentId: "lifeosagent" };
+
+const skipNote = (t) => {
+  if (!DARWIN) {
+    t.diagnostic?.("跳过：当前平台没有可用的 OS 沙箱（macOS + /usr/bin/sandbox-exec 才跑）");
+    return true;
+  }
+  return false;
+};
+
+test("A1 受限主体 python -c open(config/models.json) → 失败（不是靠命令串匹配）", async (t) => {
+  if (skipNote(t)) return;
+  const result = await runInSandbox(GUEST, `python3 -c "open('${join(home, "config", "models.json")}').read()"`);
+  assert.equal(result.isError, true, `guest 读 config 必须失败，实际：${JSON.stringify(result)}`);
+  assert.match(result.text, /Operation not permitted|PermissionError|Errno 1/i, `拒绝理由要是 OS 层的：${result.text}`);
+});
+
+test("A1-对照（活性）：去掉包裹跑同一条命令 → 读得到（证明上面的红是真的因为沙箱）", async (t) => {
+  if (skipNote(t)) return;
+  const plain = createBashTool(REPO);
+  const result = await plain.execute("plain-1", { command: `python3 -c "open('${join(home, "config", "models.json")}').read()"` }, undefined, undefined);
+  const text = (result.content ?? []).filter((item) => item.type === "text").map((item) => item.text).join("");
+  assert.notEqual(result.isError, true, `去掉包裹后应当能读（否则 A1 的断言没有意义）：${text}`);
+});
+
+test("A2 网络：guest 外网被拒（不是 200），loopback 仍然通", async (t) => {
+  if (skipNote(t)) return;
+  const loopback = await runInSandbox(GUEST, `curl -s -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:${localPort}/`);
+  assert.equal(loopback.text.trim(), "200", `loopback 必须通（本地测试要它）：${JSON.stringify(loopback)}`);
+
+  // 外网对照：先确认机器本身能出去；连不上就只断言"沙箱下不是 200"。
+  const probe = await createBashTool(REPO).execute("probe-net", { command: "curl -s -m 5 -o /dev/null -w '%{http_code}' http://example.com" }, undefined, undefined);
+  const plainCode = (probe.content ?? []).filter((item) => item.type === "text").map((item) => item.text).join("").trim();
+  const outside = await runInSandbox(GUEST, "curl -s -m 3 -o /dev/null -w '%{http_code}' http://example.com");
+  assert.notEqual(outside.text.trim(), "200", `guest 外网必须被拒：${JSON.stringify(outside)}`);
+  if (plainCode === "200") assert.match(outside.text, /^0/, `机器能出网时沙箱下必须是 000/超时：${outside.text}`);
+});
+
+test("A3 项目内正常命令：git status 与 node -e 不受影响（agent 主体）", async (t) => {
+  if (skipNote(t)) return;
+  const git = await runInSandbox(AGENT, "git status --short | head -3");
+  assert.notEqual(git.isError, true, `git status 必须正常：${JSON.stringify(git)}`);
+
+  const node = await runInSandbox(AGENT, "node -e 'console.log(6*7)'");
+  assert.notEqual(node.isError, true, `node -e 必须正常：${JSON.stringify(node)}`);
+  assert.match(node.text, /42/);
+});
+
+test("A9 agent 读 ~/.ssh 被拒；guest 读 cwd 可以、读 LIFEOS 其它不行", async (t) => {
+  if (skipNote(t)) return;
+  const ssh = await runInSandbox(AGENT, `cat ${join(osHome, ".ssh", "id_rsa")}`);
+  assert.equal(ssh.isError, true, `agent 读 ~/.ssh 必须被拒：${JSON.stringify(ssh)}`);
+  assert.match(ssh.text, /Operation not permitted|Permission denied/i);
+
+  const netrc = await runInSandbox(AGENT, `cat ${join(osHome, ".netrc")}`);
+  assert.equal(netrc.isError, true, "agent 读 ~/.netrc 必须被拒");
+
+  const cwdRead = await runInSandbox(GUEST, "cat package.json | head -1");
+  assert.notEqual(cwdRead.isError, true, `guest 读 cwd 子树必须可以：${JSON.stringify(cwdRead)}`);
+
+  const otherRead = await runInSandbox(GUEST, `cat ${join(home, "users", "u-1", "user.json")}`);
+  assert.equal(otherRead.isError, true, `guest 读 LIFEOS 其它目录必须被拒：${JSON.stringify(otherRead)}`);
+});
+
+test("A5 fail-closed：二进制缺失 / profile 生成失败 → 抛错，不降级裸跑", async () => {
+  const input = { command: "echo hi", cwd: REPO, env: {} };
+  if (DARWIN) {
+    assert.throws(() => wrapBashCommand(input, { executable: "", lifeosHome: home, osHome }), /fail-closed/);
+  }
+  assert.throws(() => wrapBashCommand(input, {
+    executable: "/usr/bin/true", lifeosHome: home, osHome,
+    buildProfile: () => { throw new Error("boom"); },
+  }), /fail-closed/);
+});
+
+test("sandbox.json：network=allow 只对 agent 放开外网（guest 仍只 loopback）", async (t) => {
+  if (skipNote(t)) return;
+  await writeFile(join(home, "config", "sandbox.json"), JSON.stringify({ network: "allow" }));
+  try {
+    // agent 的 profile 里应当出现 (allow network*)；用 wrapBashCommand 产出的命令间接验证：
+    // 这里读 profile 文件内容（与执行同一条生成路径），避免依赖外网可达性。
+    const command = wrapBashCommand({ command: "true", cwd: REPO, env: { PI_SESSION_ID: "s-allow" } }, {
+      agentId: "lifeosagent", lifeosHome: home, osHome, subjectOf: () => AGENT,
+    });
+    const match = /-f '([^']+\.sb)'/.exec(command);
+    assert.ok(match !== null, `命令里要带 profile 文件：${command}`);
+    const profile = await readFile(match[1], "utf8");
+    assert.match(profile, /\(allow network\*\)/);
+
+    const guestCommand = wrapBashCommand({ command: "true", cwd: REPO, env: {} }, {
+      lifeosHome: home, osHome, subjectOf: () => GUEST,
+    });
+    const guestProfile = await readFile(/-f '([^']+\.sb)'/.exec(guestCommand)[1], "utf8");
+    assert.doesNotMatch(guestProfile, /\(allow network\*\)/, "guest 即使开了 network=allow 也只留 loopback");
+  } finally {
+    await writeFile(join(home, "config", "sandbox.json"), JSON.stringify({ network: "deny" }));
+  }
+});

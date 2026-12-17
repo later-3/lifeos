@@ -33,6 +33,7 @@
 // 每个通道是否真生效**不写在 `Decision` 里**，而是规则自己声明 `channels`（`enforced` / `planned`）；
 // `test/path-channels.test.mjs` 对"规则 × 通道"跑真实入口，声明 enforced 而实测放行 = 红（A3）。
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, resolve, sep } from "node:path";
 import type { Principal } from "../identity.ts";
@@ -63,10 +64,20 @@ export type PathCoverage = "enforced" | "planned";
 /** 全部通道（顺序就是测试遍历顺序；新增通道必须同时给每条规则补一格）。 */
 export const PATH_CHANNELS: readonly PathChannel[] = ["tool-read", "tool-write", "api-fs", "bash-read", "bash-write", "sandbox"];
 
-/** 本轮五条通道都接在 `pathPolicy` 上；`sandbox` 留给 P2。 */
+/**
+ * 进程隔离用的二进制（0068 · P2）：macOS 的 `/usr/bin/sandbox-exec`。
+ * 取不到 = 该平台没有可用的 OS 沙箱（Linux 需要 bubblewrap、Windows 没有）→ `channels.sandbox = "planned"`。
+ * 为什么在**数据层**判：`channels` 是"这条规则在哪层真生效"的声明，不允许在没做的平台上写 enforced。
+ */
+export const sandboxBinaryOf = (): string | undefined =>
+  process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec") ? "/usr/bin/sandbox-exec" : undefined;
+
+export const sandboxCoverage = (): PathCoverage => (sandboxBinaryOf() !== undefined ? "enforced" : "planned");
+
+/** 五条通道接在 `pathPolicy` 上；`sandbox` 在支持的平台上由 `src/sandbox/*` 真执行（0068）。 */
 export const enforcedChannels = (): Record<PathChannel, PathCoverage> => ({
   "tool-read": "enforced", "tool-write": "enforced", "api-fs": "enforced",
-  "bash-read": "enforced", "bash-write": "enforced", sandbox: "planned",
+  "bash-read": "enforced", "bash-write": "enforced", sandbox: sandboxCoverage(),
 });
 
 export type PathRule = {
@@ -295,7 +306,7 @@ const within = (roots: readonly string[], target: string): boolean => {
 };
 
 /** 规则命中后，按主体解出实际访问档（`self` 只有通配段等于自己的 agentId 才算，且只读）。 */
-function accessOf(rule: PathRule, subject: PathSubject, captures: readonly string[]): PathAccess {
+export function pathRuleAccessOf(rule: PathRule, subject: PathSubject, captures: readonly string[]): PathAccess {
   const raw = rule.allow[subject.kind];
   if (raw !== "self") return raw;
   if (subject.kind !== "agent") return "none";
@@ -340,8 +351,8 @@ export function pathPolicy(
   const better = (candidate: { rule: PathRule; captures: string[]; specificity: number }, current: typeof best): boolean => {
     if (current === undefined) return true;
     if (candidate.specificity !== current.specificity) return candidate.specificity > current.specificity;
-    const candidateRank = RANK[accessOf(candidate.rule, subject, candidate.captures)];
-    const currentRank = RANK[accessOf(current.rule, subject, current.captures)];
+    const candidateRank = RANK[pathRuleAccessOf(candidate.rule, subject, candidate.captures)];
+    const currentRank = RANK[pathRuleAccessOf(current.rule, subject, current.captures)];
     if (candidateRank !== currentRank) return candidateRank < currentRank;
     return candidate.rule.id < current.rule.id;
   };
@@ -393,7 +404,7 @@ export function pathPolicy(
     }
     return { allowed: false, reason: `path policy: ${resource.path} 没有规则覆盖，且不在允许的根内（默认拒绝）` };
   }
-  const access = accessOf(best.rule, subject, best.captures);
+  const access = pathRuleAccessOf(best.rule, subject, best.captures);
   if (RANK[access] >= RANK[action === "write" ? "rw" : "read"]) return { allowed: true };
   const mode = access === "none" ? "不可访问" : "只读（不能写）";
   return {
@@ -479,12 +490,12 @@ export function pathRuleBlocksUnder(
     if (!patternCoversPrefix(patternSegments, dirSegments)) continue;                     // 这个根不在规则覆盖范围内（也不是祖先）
     if (dirSegments.length === 0) {
       // 家目录本身：只要规则对"目录里的文件"是拒的，就拦（否则 grep 家目录会递归读进受保护区）。
-      const anyDenied = accessOf(rule, subject, []) === "none";
+      const anyDenied = pathRuleAccessOf(rule, subject, []) === "none";
       if (anyDenied) return { rule };
       continue;
     }
     // 该规则对"搜索根本身"是否可读？可读就不用拦（例如 owner 的 memory）。
-    const ruleDirAccess = accessOf(rule, subject, []);
+    const ruleDirAccess = pathRuleAccessOf(rule, subject, []);
     if (RANK[ruleDirAccess] >= RANK.read) continue;
     return { rule };
   }
@@ -522,6 +533,29 @@ export function rawPatternOf(rule: PathRule, osHome: string = osHomeOf()): RegEx
   const body = bodies.length === 1 ? bodies[0]! : `(?:${bodies.join("|")})`;
   // 允许前缀任意（变量/引号/空格），允许尾部继续（`x/` 之后的内容由 `**` 覆盖）。
   return new RegExp(`(^|[/'"\\s])${body}([/'"\\s]|$)`);
+}
+
+/**
+ * 规则 → seatbelt 正则（0068 · P2）：把同一条 `PATH_RULES` 行翻译成 sandbox profile 里的匹配串。
+ *
+ * 用途只有一个：**进程隔离层用同一张表**（0068 的核心："同一张表，两个执行层"）。
+ * 形态：绝对规则按 `expandAbsolutePattern` 展开（`~` → OS home），相对规则加 LIFEOS home 前缀；
+ * 段通配与 `pathPolicy` 同一套（`**`→`.*`、`*`→`[^/]+`、`{a,b}`→`(a|b)`），结尾要求 `(/|$)`。
+ * 返回的是**正则正文**（调用方拼成 `(regex #"^…")`）。
+ */
+export function sandboxRegexOf(rule: PathRule, opts: { home?: string; osHome?: string } = {}): RegExp {
+  const home = opts.home ?? resolveHome();
+  const osHome = opts.osHome ?? osHomeOf();
+  const absolute = isAbsolutePattern(rule.pattern);
+  const expanded = absolute ? expandAbsolutePattern(rule.pattern, osHome) : `${toPosix(resolve(home))}/${rule.pattern}`;
+  const body = segmentsOfPattern(expanded).map((segment) => {
+    if (segment.kind === "rest") return ".*";
+    if (segment.kind === "star") return "[^/]+";
+    if (segment.kind === "oneOf") return `(${segment.options.map(escapeRegExp).join("|")})`;
+    return escapeRegExp(segment.text);
+  }).join("/");
+  // 绝对路径：`segmentsOfPattern` 会丢掉开头的 `/`（它按 `/` 切段），这里补回来。
+  return new RegExp(`^/${body}(/|$)`);
 }
 
 /** 供诊断/测试：规则表的指纹（改了一行就要能看出来）。 */
