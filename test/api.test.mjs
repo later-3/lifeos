@@ -1,7 +1,7 @@
 // 起真实服务（随机端口）测只读接口与错误路径。
 import { test } from "node:test";
 import { start, startOn } from "./server-harness.mjs";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { installHome } from "../src/home.ts";
 import { join, basename } from "node:path";
@@ -151,8 +151,14 @@ test("project 列表按目录扫描：新增目录即出现（名称=目录名�
     const created = await fetch(`${base}/api/agents/lifeosagent/projects/demo-project/sessions`, { method: "POST" });
     assert.equal(created.status, 200, "私有目录应可直接建会话");
     const { sessionId } = await created.json();
-    const file = await readFile(join(home, "agents", "lifeosagent", "projects", "demo-project", "sessions", `${sessionId}.jsonl`)).catch(() => undefined);
-    assert.ok(file !== undefined || (await import("node:fs/promises")).readdir(join(root, "demo-project", "sessions")).then((list) => list.some((name) => name.includes(sessionId))), "会话应落在该项目目录下");
+    // Pi 1.8+ 起**延迟落盘**：建会话（还没发消息）不会创建 sessions/ 目录，首条消息写入时才建
+    // （SessionManager 构造函数：目录在第一次写会话文件时才创建）。所以这里断言的是"没有半成品文件、
+    // 目录缺失不算错"，落点契约由 `test/pi-api-surface.test.mjs` 锁住（create/open 传 dir → 文件在该 dir）。
+    const sessionsDir = join(home, "agents", "lifeosagent", "projects", "demo-project", "sessions");
+    const listing = await readdir(sessionsDir).catch(() => []);
+    assert.deepEqual(listing.filter((name) => name.includes(sessionId)), [], "草稿不落盘：目录里还不该有它的文件");
+    const listed = await fetch(`${base}/api/agents/lifeosagent/projects/demo-project/sessions`);
+    assert.equal(listed.status, 200, "该项目的会话列表仍可读（目录缺失/为空都不算错）");
   } finally { server.close(); }
 });
 
