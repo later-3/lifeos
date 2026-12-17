@@ -19,7 +19,7 @@ import { guestOwnedSessionIds } from "./guest/session-ids.ts";
 import { classifyFailure, type FailureKind } from "./failure.ts";
 import { readGlobalProject } from "./project-registry.ts";
 import { listTasks, localDateOfIso } from "./tasks.ts";
-import { readAgent } from "./agents.ts";
+import { agentKindOf, readAgent } from "./agents.ts";
 import { runningOf } from "./session-runtime.ts";
 import { sessionViewsOf } from "./session-views.ts";
 import { findSessionFile, pendingSessions, projectIdOfSession } from "./agent-host.ts";
@@ -107,6 +107,14 @@ export type SessionRow = {
   time: RowTime;
   activity: RowActivity;
   isDefault: boolean;
+  /**
+   * 会话属主实体的种类（T2 · 0061）：`ai` = 助手，`human` = 人。
+   *
+   * 为什么在行上而不是让前端自己 join `/api/entities`：列表是按 `agentId` 打开的，
+   * 人实体不在 `listAgents()` 里；没有这个字段，UI 只能靠 id 前缀猜（T4 的可区分标识）。
+   * 恒下发（服务端在读侧从 `agent.json` 的 `kind` 派生，缺省 ai）；类型可选只为兼容旧夹具构造点。
+   */
+  entityKind?: "ai" | "human";
 };
 
 type RawEntry = {
@@ -577,6 +585,8 @@ type RowAssembly = {
   readFeatureTitle: ReturnType<typeof createFeatureTitleReader>;
   running: Map<string, { startedAt: string }>;
   unread: Map<string, { completedAt?: string; state?: string; failureKind?: string; failureDetail?: string }>;
+  /** 属主实体种类（T2 · 0061）：一次组装读一次 agent.json 的 kind（缺省 ai）。 */
+  entityKind: "ai" | "human";
   now: number;
 };
 
@@ -590,13 +600,15 @@ async function assemblyOf(agentId: string, projectId: string, now: number): Prom
   const project = await projectOf(projectId);
   if (project === undefined) return undefined;   // 项目目录异常（manifest 缺失）：不编一个 {id, name:id}
   const tasks = await taskIndexOf(agentId, projectId);
+  // 属主实体种类（T2 · 0061）：读一次 agent.json，缺省 ai（与 `agentKindOf` 同一判据，不在这里再写一份）。
+  const entityKind = agentKindOf(await readAgent(agentId).catch(() => undefined) ?? {});
   const running = new Map(runningOf(agentId).map((entry) => [entry.sessionId, entry] as const));
   const unread = new Map(
     // 未读带 `state`：失败与成功分别判断（Task 0005 · 2026-11-04）。
     // 绝不能只用 `completedAt` —— 一个会话可能失败多次后成功，那样失败会被成功覆盖。
     sessionViewsOf().unread().map((item) => [`${item.agentId}\u0000${item.sessionId}`, item] as const),
   );
-  return { project, tasks, readFeatureTitle: createFeatureTitleReader(), running, unread, now };
+  return { project, tasks, readFeatureTitle: createFeatureTitleReader(), running, unread, entityKind, now };
 }
 
 /**
@@ -647,7 +659,7 @@ async function rowsOfScanned(
   scanned: readonly ScannedSession[],
   options: SessionRowsOptions,
 ): Promise<SessionRow[]> {
-  const { project, tasks, readFeatureTitle, running, unread, now } = assembly;
+  const { project, tasks, readFeatureTitle, running, unread, entityKind, now } = assembly;
   const peerCache = new Map<string, RowPeer>();
   const rows: SessionRow[] = [];
   for (const item of scanned) {
@@ -709,6 +721,7 @@ async function rowsOfScanned(
         now,
       }),
       isDefault: item.sessionId === options.defaultSessionId,
+      entityKind,
     });
   }
   // 排序：最近活动在前（键 = `lastActivityAt`，**不是 mtime**）

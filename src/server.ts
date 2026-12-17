@@ -921,6 +921,12 @@ app.use(async (c, next) => {
     if (!(await sessionExists(agent.id, c.req.param("sessionId")))) {
       const error = problem("session_not_found", "找不到这个会话", 404); return c.json(error.body, error.status);
     }
+    /*
+     * 人的会话没有回合（T2 · 0061）：JSONL 的对账判据（`readTurnVerdict`）把"最后一条 user 后没有
+     * assistant"读成 `lost`——那是 AI 会话的语义。对人的会话，同一份文件只是消息记录，恒回 `{turn:null}`，
+     * 否则界面会把"人自己说的话"渲染成"上一轮失败/可重发"。
+     */
+    if (agentKindOf(agent) === "human") return c.json({ turn: null });
     return c.json(await turnLastOf(agent.id, c.req.param("sessionId")));
   });
 
