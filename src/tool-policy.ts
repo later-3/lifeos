@@ -100,6 +100,8 @@ export const TOOL_POLICY: readonly ToolPolicy[] = [
   // ── 访客运营（0059）：两件**具体场景**工具（不是"审批"；审批卡片 UI 是 todo #161）──
   all("lifeos_guest_approve_user", "同意访客注册（pending → active）：与 POST /api/guest/users/:id/approve 同一函数；guest 轮由 tool-guard 拦"),
   all("lifeos_guest_extend_token", "延长访客 token 有效期：与 POST /api/guest/users/:id/extend-token 同一实现（extendUserTokens）；guest 轮由 tool-guard 拦"),
+  // ── 消息通路（T3 · 0062）：AI → owner 人实体（单向，不跑模型；guest 轮由 tool-guard 拦）──
+  all("lifeos_message_owner", "给主人留消息：落到「该 Agent ↔ owner」的常设线程（只追加、不跑模型、记未读）；与 lifeos_send 分开（人没有回执/lane 参数）"),
   // ── 分配工具本身（放最后：既有工具的位置索引不变）─────────────────────
   admin(GRANT_TOOL_NAME, "分配工具权限：分配权只属超级管理员，且不可授出"),
 ];
