@@ -489,3 +489,7 @@
   流断了既不返回也不报错，`session.prompt` 的 promise 悬着。
   **要做**：① turn 停滞看门狗（流 N 分钟无进展 → 判失败 + 走回执兜底 + 释放 slot）；
   ② 查 provider/SDK 层流断的处理（超时 / AbortSignal）；③ 再想怎么优化。
+
+- [ ] #169（2026-12-17 · 0061 收尾，T2 范围外）**人的会话只有 API，没有 UI**
+  T2 打通了"建人的会话 + 透传发消息 + 读回"（`entityKind` 已在行上），但列表/详情/输入框的界面属 T4；
+  Agent→人投递/未读属 T3。在那之前人的会话只能经 `GET /api/agents/{人的实体 id}/sessions*` 访问。
