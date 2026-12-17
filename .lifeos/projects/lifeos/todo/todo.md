@@ -516,3 +516,10 @@
   ② deny 清单与 PATH_RULES（0063）同源（一套表，两个执行层）；③ 跨平台选型（sandbox-exec 已弃用但仍可用，要给替代路径）；
   ④ 性能与兼容代价实测（每条命令多一次 wrap 的开销、对 git/pnpm 的影响）。
   **判据**：受限主体在 bash 里用 python/node 读 config/models.json 失败，且项目内正常命令不受影响。
+  **参考调研（2026-12-17 实读）**：`architect/0010/14-安全架构-参考调研（沙箱）.md`
+  - `anthropic-experimental/sandbox-runtime`（srt，Apache-2.0，**TypeScript 库+CLI**，npm `@anthropic-ai/sandbox-runtime` 0.0.66 beta）：
+    macOS `sandbox-exec`(Seatbelt) / Linux `bubblewrap` / Windows 专用账号+WFP；**文件+网络双隔离**；**违规监控**（macOS violation log store）；
+    用法 `SandboxManager.initialize(config)` + `await SandboxManager.wrapWithSandbox(cmd)` → `spawn(cmd,{shell:true})`；**per-exec 覆盖不支持**（会话级配置）。
+  - `openai/codex`（★138,855，pushed 2026-12-17，Apache-2.0，Rust）：`sandboxing` crate 有 seatbelt `.sbpl` + bwrap + Windows；
+    **`PermissionProfile` + `AdditionalPermissionProfile`（每次调用附加）+ `policy_transforms`**、`sandbox_integrity`、`violation`。
+  - **修正**：只做文件隔离不够 → **必须加网络维度**（否则能读到的内容可被 `curl` 外传）；读=deny-then-allow，**写=allow-only**。
