@@ -1034,6 +1034,29 @@ export function markSessionViewed(
 }
 
 /**
+ * 一次**送达**给人的会话（T3 · 0062）：记未读事实 + **发终端行补丁**。
+ *
+ * 为什么不能只调 `recordCompletion`：它只写 `session-views` 与日志，**不发事件**；
+ * AI 路径是在 `runTurn` 的完成分支里另发一条 `rowPatches().pushTerminal(... { unread })`
+ * 才有"刷新前就能看到绿点/数字"。送达没有回合，所以这里补上同一条终端补丁
+ * （`unread` + `lastActivityAt`，口径与 runTurn 的完成补丁一致）。
+ *
+ * `onSession`（发送者/主人此刻正停在该会话）= 已完成即为已读 → 补丁发 `unread: null`
+ * （与 runTurn 的"不推假未读"同一理由，2026-11-08）。
+ */
+export function recordDeliveryUnread(
+  agentId: string, sessionId: string, projectId: string | undefined,
+): { onSession: boolean } {
+  const { onSession } = recordCompletion(agentId, sessionId, false, projectId);
+  const at = new Date().toISOString();
+  rowPatches().pushTerminal(agentId, sessionId, projectId, {
+    ...(onSession ? { unread: null } : { unread: { since: at } }),
+    lastActivityAt: at,
+  });
+  return { onSession };
+}
+
+/**
  * 记一次回合终态：未读事实 + 终态索引（Task 0005 · P8-2）。
  *
  * `failureKind` 只有失败时有。**顺手写进这里**而不是让聚合层回扫会话文件 ——
