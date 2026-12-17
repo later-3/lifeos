@@ -38,6 +38,7 @@ import { appendChildLink, childLinksFromBranch } from "./child-link.ts";
 import { originsOf, lastOriginOf, type TurnOrigin } from "./turn-origin.ts";
 import { canSee } from "./authorize/index.ts";
 import { readGuestSessionLink } from "./guest/sessions.ts";
+import { deliverToOwner } from "./human-session.ts";
 import { approveUser } from "./guest/users.ts";
 import { extendUserTokens } from "./guest/tokens.ts";
 import { recordAudit } from "./guest/audit.ts";
@@ -1704,6 +1705,9 @@ export function createAgentTools(ctx: ToolContext) {
       return `Cannot start a conversation with "${target}" in this project: ${detail ?? "the project is not usable"}`;
     }
     if (code === "archived") return `Agent "${target}" is archived; unarchive it first or pick another agent.`;
+    if (code === "human_target") {
+      return `"${target}" is a human (the owner), not an agent. Use lifeos_message_owner to leave them a message — it lands in their thread with you and never runs a model.`;
+    }
     if (code === "session_not_found") {
       return `No peer conversation with session id "${sessionId ?? "(unknown)"}"`
         + `${available !== undefined && available.length > 0 ? `. Known sessions with this agent: ${available.join(", ")}` : " (none with this agent yet)"}.`;
@@ -4042,6 +4046,50 @@ export function createAgentTools(ctx: ToolContext) {
     },
   });
 
+  /*
+   * 给主人留消息（T3 · 0062）：**AI → owner 人实体**的唯一投递口。
+   *
+   * 不复用 `lifeos_send`：它的 session/project/feature/task/receipt 六个参数全是 AI lane 的概念、
+   * 人没有"回执"这回事；改造它会把 send/delegate/回执三条共用路径都拖进来（A4 的"AI↔AI 零变化"风险）。
+   * 本工具只做一件事：落到「这个 Agent ↔ owner」的常设线程（每人一条，坐标固定 owner × workspace），
+   * **只追加、不跑模型**（`deliverToOwner` → `appendHumanMessage`），并记未读（`session-views` + 行补丁）。
+   * guest 轮调不到它：tool-guard 对 guest 只放 `TOOL_SETS[角色]`，`lifeos_*` 一律拦（有测试）。
+   */
+  const messageOwner = defineTool({
+    name: "lifeos_message_owner",
+    label: "Message the owner",
+    description:
+      "Send a message to the owner's personal thread with you (one persistent conversation per agent). "
+      + "It appends only: no model runs, nothing replies automatically, and the message shows up for the owner as unread. "
+      + "Use it for results the owner should read later. Unlike lifeos_send this is one-way (no receipt) and "
+      + "cannot target other agents — guests cannot use it at all.",
+    promptSnippet: "Leave a one-way message for the owner (no model run)",
+    promptGuidelines: [
+      "Repeated calls reuse the same thread with the owner — do not create a new conversation each time.",
+      "Use lifeos_send for other agents; this tool is only for the human owner.",
+    ],
+    annotations: { destructiveHint: false, readOnlyHint: false, idempotentHint: false, openWorldHint: false },
+    parameters: Type.Object({
+      text: Type.String({ description: "Message text for the owner (non-empty)." }),
+    }),
+    async execute(_toolCallId, params) {
+      const text = params.text.trim();
+      if (text === "") throw new Error("invalid_request: text 不能为空");
+      const me = await readAgent(ctx.agentId);
+      const delivered = await deliverToOwner({
+        fromAgentId: ctx.agentId,
+        fromName: me?.name ?? ctx.agentId,
+        text,
+      });
+      if (!delivered.ok) throw new Error(`${delivered.code}: ${delivered.message}`);
+      return {
+        content: [{ type: "text" as const, text:
+          `Delivered to the owner (${delivered.ownerId}) in session ${delivered.sessionId}${delivered.created ? " (new thread)" : ""}; it is unread until they open it.` }],
+        details: { ownerId: delivered.ownerId, sessionId: delivered.sessionId, messageId: delivered.messageId, created: delivered.created },
+      };
+    },
+  });
+
   const agentGrant = defineTool({
     name: GRANT_TOOL_NAME,
     label: "Grant or revoke tool permissions",
@@ -4081,6 +4129,6 @@ export function createAgentTools(ctx: ToolContext) {
     scheduleUpdate, scheduleDelete, scheduleRun, scheduleOther,
   );
   // 访客运营两件（0059）：插在 grant 之前，与 `TOOL_POLICY` 的顺序一致（agent-tools.test 的「顺序与全集一致」。
-  all.push(guestApproveUser, guestExtendToken, agentGrant);
+  all.push(guestApproveUser, guestExtendToken, messageOwner, agentGrant);
   return all;
 }

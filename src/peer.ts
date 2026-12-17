@@ -9,7 +9,7 @@
 // 不做的事：不引入反向调用（B 反问 A）。B 在回答里写清楚问题，A 读到后自行决定。
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { readAgent } from "./agents.ts";
+import { agentKindOf, readAgent } from "./agents.ts";
 import { bindProject, cwdOfProject } from "./projects.ts";
 import { readGlobalProject } from "./project-registry.ts";
 import { ensureAgentProjectLayer } from "./project-skeleton.ts";
@@ -43,7 +43,8 @@ export const SESSION_FILE_ID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
  */
 export const PEER_DONE_ENTRY = "lifeos_peer_done";
 
-export type PeerErrorCode = "self" | "unknown_agent" | "archived" | "project_unusable";
+/** `human_target`（T3 · 0062）：目标是**人实体**（`kind:"human"`），不是可派活的 Agent —— 投递走 `lifeos_message_owner`。 */
+export type PeerErrorCode = "self" | "unknown_agent" | "archived" | "human_target" | "project_unusable";
 /** 会话选择失败（T2/S8）：指定了 sessionId 却不存在或不属于这个 lane。 */
 export type PeerSelectErrorCode = "session_not_found" | "session_not_in_lane";
 
@@ -87,6 +88,12 @@ export async function resolvePeer(
   const agent = await readAgent(targetAgentId);
   if (agent === undefined) return { ok: false, code: "unknown_agent" };
   if (agent.archivedAt !== undefined) return { ok: false, code: "archived" };
+  /*
+   * T3 · 0062：**人不是可派活的 Agent**。只判 archived 时，`lifeos_send`/`lifeos_delegate`
+   * 会把 owner 的人实体当目标 → 给它建 lane 并 `runTurn`（在人的会话上跑模型）。
+   * 判据只认 `agentKindOf`（唯一处）；给主人的消息走 `lifeos_message_owner`。
+   */
+  if (agentKindOf(agent) === "human") return { ok: false, code: "human_target" };
   return { ok: true, name: agent.name };
 }
 
