@@ -466,3 +466,12 @@
 - [ ] #163（2026-12-16 · 用户：「更倾向用 level（1、2、3）——1 是最高权限；数字对应什么字符串可以再设计」）**权限 level 数字方向统一**
   **现状**：`src/grants.ts:19` `ROLE_RANK = { viewer: 1, runner: 2, editor: 3, owner: 4 }`（**越大越强**，`canSee` 用它比较）。
   **要做**：统一成 **1 = 最高**（或明确一个方向并在映射处只有一处定义），字符串↔数字一张表；一起并入「统一身份模型」讨论稿再动。
+
+- [ ] #164（2026-12-17 · architect 0007/0022 回执兜底审计；样本 = 0059 quota 两次失败）**回执兜底的边界：排队项被删 → 原派活方无回执；settle 缺日志**
+  **事实**：sweep 兜底（`flushOnePendingReceipt`）把「**排队 = 送达**」——目标在跑就进队列、照样 settle。
+  两次 quota 兜底时收件方（architect）正是 running → 两条都进了队列。若那条排队项之后被 `DELETE …/queue/:itemId`
+  （`server.ts:1118`，只删、不通知发起方）删掉 → **派活方永远收不到那条回执**。
+  同根：**标记建在 `runTurn`（开跑后）**，不在 `dispatchPeerTurn` → 排队期间被删 = 没标 = 无兜底。
+  另：`settlePendingReceipt` 不写日志 →「清理了没」只能靠"下轮 sweep 没重复"间接推。
+  **要做**：① 取消队列项时给原发起方（origin kind agent）一条通知（或排队时就预建 marker）；② `settlePendingReceipt` 加一行 info 日志。
+  **优先级**：低（"至少一次"语义内的边界，不阻塞功能）。
