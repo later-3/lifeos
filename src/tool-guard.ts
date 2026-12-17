@@ -37,6 +37,7 @@ import { TOOL_SETS } from "./authorize/tool.ts";
 import type { Role } from "./grants.ts";
 import { inviteRoleOf } from "./guest/invites.ts";
 import { segmentsOf, expandVariables, literalAssignments } from "./write-guard.ts";
+import { PATH_RULES, pathPolicy, pathRuleBlocksUnder, rawPatternOf, type PathSubject } from "./authorize/path.ts";
 
 /** 视图类工具（只读）——TOOL_SETS.viewer 的同一份来源。 */
 const VIEWER_TOOLS = TOOL_SETS.viewer;
@@ -47,35 +48,6 @@ const PATH_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const RECURSIVE_TOOLS = new Set(["grep", "find"]);
 /** 命令型工具。 */
 const COMMAND_TOOLS = new Set(["bash", "powershell"]);
-
-/**
- * 会话文件路径的形状（设计 §6.2.1 规则 2）：`agents/<a>/projects/<p>/sessions(/…)`。
- *
- * `<a>`/`<p>` 可以是字面 `*`（bash 通配符）——`[^/]+` 天然接受它；所以同一份判据既过的绝对路径
- * 也过原文里的通配串，不需要为"通配"另写一条。
- */
-const SESSIONS_SEGMENT = /(?:^|[\\/])agents[\\/][^\\/]+[\\/]projects[\\/][^\\/]+[\\/]sessions(?:[\\/]|$)/;
-
-/** 绝对路径是否是会话文件（或会话目录本身），以及在路径里出现的位置（判"祖先根"用）。 */
-function sessionsMatchOf(absolute: string): boolean {
-  return SESSIONS_SEGMENT.test(absolute);
-}
-
-/** `absolute` 是否等于/位于某个 sessions 目录的祖先链上（grep/find 的搜索根用）。 */
-export function isSessionsAncestor(absolute: string, home: string): boolean {
-  // 家目录本身也是祖先（sessions 总在 `<home>/agents/<a>/projects/<p>/sessions` 下），
-  // 其余是 `.../agents`、`.../agents/<a>`、`.../agents/<a>/projects`、`.../agents/<a>/projects/<p>`——
-  // 再深一层就是 sessions 本身（那是 sessionsMatchOf 的活）。
-  if (resolve(absolute) === resolve(home)) return true;
-  const joined = absolute.split(/[\\/]/).filter((part) => part !== "").join("/");
-  const candidates = [
-    /(?:^|\/)agents$/,
-    /(?:^|\/)agents\/[^/]+$/,
-    /(?:^|\/)agents\/[^/]+\/projects$/,
-    /(?:^|\/)agents\/[^/]+\/projects\/[^/]+$/,
-  ];
-  return joined !== "" && candidates.some((regex) => regex.test(joined));
-}
 
 /** 把 `raw` 解析成绝对路径（`~` 展开 + 相对按 cwd），复刻 `write-guard.resolveTarget` 的口径。 */
 export function resolveGuardedPath(raw: string, cwd: string, home: string): string {
@@ -90,65 +62,114 @@ export function resolveGuardedPath(raw: string, cwd: string, home: string): stri
 export type ToolCallInput = { toolName?: unknown; input?: Record<string, unknown> };
 export type ToolVerdict = { block: true; reason: string } | undefined;
 
-/** 给模型的拒绝理由：说清**怎么改**，不只说"拒绝"（review.md §4 交付四问）。 */
-const sessionFileReason = (target: string, toolName: string): string =>
-  `拒绝执行：${toolName} 指向会话文件（${target}）。会话文件是**程序专属**：读会话请用 lifeos_session_read 或界面，`
-  + `不要经文件工具直读（里面是别人与你自己的对话原文）。要查目录内容，请把搜索根指到一个具体目录。`;
+/** Actor → 路径判定的主体（0063：`pathPolicy` 的唯一入参形状）。 */
+const pathSubjectOfActor = (actor: Actor): PathSubject => {
+  if (actor.kind === "guest") return { kind: "guest" };
+  if (actor.kind === "agent") return { kind: "agent", agentId: actor.agentId };
+  if (actor.kind === "owner") return { kind: "owner" };
+  return { kind: "none" };
+};
+
+/** 原文兜底：把 `$HOME/config/x`、通配串这类"解析不出绝对路径"的文本按规则表判（最严方向）。 */
+function rawPathRuleBlock(
+  raw: string | undefined, subject: PathSubject, toolName: string, home: string,
+): ToolVerdict {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  for (const rule of PATH_RULES) {
+    if (!rawPatternOf(rule).test(raw) && !rawPatternOf(rule).test(raw.replace(/\\/g, "/"))) continue;
+    // 文本命中只说明"提到这个受保护路径"：按主体对**其中段**做一次判定（用合成路径保持单一判据）。
+    const probe = resolve(home, "__raw__", "x");
+    const decision = pathPolicy(subject, "read", { path: probe, roots: [] }, {
+      home,
+      rules: [{
+        id: rule.id, pattern: "__raw__/**",
+        allow: rule.allow, why: rule.why,
+      }],
+    });
+    if (!decision.allowed) {
+      return {
+        block: true,
+        reason: `拒绝执行：${toolName} 的路径里出现受保护路径（${raw.trim()}）。${decision.reason.split("——").at(-1)?.trim() ?? rule.why}`,
+      };
+    }
+  }
+  return undefined;
+}
+
+/** 拒绝理由：与 `pathPolicy` 的 reason 同源（带 rule id），再补一句"怎么改"。 */
+const pathDeniedReason = (target: string, toolName: string, reason: string): string =>
+  `拒绝执行：${toolName} 指向 ${target}。${reason}`
+  + "\n要查目录内容，请把路径指到一个具体目录，或改用对应的读接口。";
 
 /**
- * 规则 2（读侧）：`read/grep/find/ls` 的路径判据。
+ * 规则 2（读侧）：`read/grep/find/ls` 的路径判据 —— **判定走 `pathPolicy`（唯一判据）**，
+ * 这里只保留"解析"（`\~` 展开、相对路径按 cwd）与"递归根"两件机械事。
  *
- * - 解析后的绝对路径命中 sessions → block；
- * - `grep`/`find` 的搜索根是 sessions 的祖先 → block（缺省根 = cwd；房间会话 cwd = 家目录）；
- * - **原文兜底**：raw 参数里出现 `agents/…/projects/…/sessions`（`$HOME`、通配、变量）→ block。
+ * - 解析后的绝对路径走 `pathPolicy(subject, "read", {path, roots})`；guest 的 roots = 会话 cwd；
+ * - `grep`/`find` 的搜索根：`pathRuleBlocksUnder` 判"根之下有没有该主体不可读的规则"（递归会读到）；
+ * - **原文兜底**：raw 参数里出现受保护路径的形状（`$HOME`、通配、变量）→ 按规则表的派生正则命中即拒。
  */
-export function sessionPathVerdict(input: {
-  home: string; cwd: string; toolName: string; raw: string | undefined;
+export function readPathVerdict(input: {
+  home: string; cwd: string; toolName: string; raw: string | undefined; subject: PathSubject;
 }): ToolVerdict {
-  const { home, cwd, toolName, raw } = input;
-  if (raw !== undefined && (SESSIONS_SEGMENT.test(raw) || SESSIONS_SEGMENT.test(raw.replace(/\\/g, "/")))) {
-    return { block: true, reason: sessionFileReason(raw, toolName) };
-  }
+  const { home, cwd, toolName, raw, subject } = input;
+  const rawBlocked = rawPathRuleBlock(raw, subject, toolName, home);
+  if (rawBlocked !== undefined) return rawBlocked;
   const target = raw === undefined || raw.trim() === "" ? cwd : resolveGuardedPath(raw, cwd, home);
-  if (sessionsMatchOf(target)) return { block: true, reason: sessionFileReason(target, toolName) };
-  if (RECURSIVE_TOOLS.has(toolName) && isSessionsAncestor(target, home)) {
-    return {
-      block: true,
-      reason: `拒绝执行：${toolName} 的搜索根是 ${target}——它会递归进 agents/*/projects/*/sessions（会话文件是程序专属）。`
-        + `请把搜索根指到一个具体目录（例如这个项目的源码目录），不要从家目录/agents 层递归。`,
-    };
+  const roots = subject.kind === "guest" ? [cwd] : undefined;
+  const decision = pathPolicy(subject, "read", { path: target, ...(roots !== undefined ? { roots } : {}) }, { home });
+  if (!decision.allowed) return { block: true, reason: pathDeniedReason(target, toolName, decision.reason) };
+  if (RECURSIVE_TOOLS.has(toolName)) {
+    const blocked = pathRuleBlocksUnder(subject, target, { home });
+    if (blocked !== undefined) {
+      return {
+        block: true,
+        reason: `拒绝执行：${toolName} 的搜索根是 ${target}——它之下有受保护路径（规则 ${blocked.rule.id}：${blocked.rule.why}），`
+          + "递归会读到那里。请把搜索根指到一个具体目录。",
+      };
+    }
   }
   return undefined;
 }
 
 /**
- * 规则 2（命令侧）：`bash/powershell`。与 `write-guard.decideBash` 同款段解析：
- * 切段 → 变量展开 → 跟 `cd` → 逐 token 解析；**解析不出的段按原文命中处理**（最严，§12.7）。
+ * 规则 2（命令侧）：`bash/powershell` 的**读方向**。与 `write-guard.decideBash` 同款段解析
+ * （切段 → 变量展开 → 跟 `cd` → 逐 token 解析），判定走 `pathPolicy`；**解析不出的段按原文命中处理**（最严）。
+ *
+ * 为什么需要：`gain-runner` 角色的访客有 `bash`，`cat ~/.lifeos/config/models.json` 就能拿到明文 key ——
+ * 关掉 `read` 的洞而开着 `bash` 的后门等于没关。诚实边界：**shell 不是安全边界**（`python -c "open(…)"`
+ * 这类评估型命令挡不住；guest 要不要收回 bash 是产品决策，另行登记）。
  */
-export function bashSessionVerdict(input: { home: string; cwd: string; command: string; toolName?: string }): ToolVerdict {
+export function bashReadVerdict(input: {
+  home: string; cwd: string; command: string; toolName?: string; subject: PathSubject;
+}): ToolVerdict {
   const toolName = input.toolName ?? "bash";
   const vars = new Map<string, string>();
   let cwd = input.cwd;
+  const roots = input.subject.kind === "guest" ? [input.cwd] : undefined;
+  const judge = (path: string): ToolVerdict => {
+    const decision = pathPolicy(input.subject, "read", { path, ...(roots !== undefined ? { roots } : {}) }, { home: input.home });
+    return decision.allowed ? undefined : { block: true, reason: pathDeniedReason(path, toolName, decision.reason) };
+  };
   for (const rawSegment of segmentsOf(input.command)) {
     const segment = expandVariables(rawSegment, vars);
     for (const [name, value] of literalAssignments(segment)) vars.set(name, value);
-    // 原文判一次：`$HOME/agents/...`、`agents/*/projects/*/sessions/*.jsonl`、`cd .../sessions`
-    if (SESSIONS_SEGMENT.test(segment)) {
-      return { block: true, reason: sessionFileReason(segment.trim(), toolName) };
-    }
+    // 原文判一次：`$HOME/config/...`、通配、被引号包住的路径（解析不出的段按原文命中处理）
+    const rawBlocked = rawPathRuleBlock(segment, input.subject, toolName, input.home);
+    if (rawBlocked !== undefined) return rawBlocked;
     const cd = /^cd\s+("[^"]+"|'[^']+'|\S+)\s*$/.exec(segment);
     if (cd !== null) {
       cwd = resolveGuardedPath((cd[1] ?? "").replace(/^["']|["']$/g, ""), cwd, input.home);
-      if (sessionsMatchOf(cwd)) return { block: true, reason: sessionFileReason(cwd, toolName) };
+      const verdict = judge(cwd);
+      if (verdict !== undefined) return verdict;
       continue;
     }
-    // 逐 token：以 / 或 ~ 开头的，或与 `.jsonl` 结尾的，都解析后判（`cat x.jsonl` 在 sessions 目录里时靠 cwd）
     for (const token of segment.split(/\s+/).slice(1)) {
       const cleaned = token.replace(/^["']|["']$/g, "");
       if (cleaned === "" || cleaned.startsWith("-")) continue;
-      if (!cleaned.includes("/") && !cleaned.startsWith("~") && !cleaned.endsWith(".jsonl")) continue;
-      const target = resolveGuardedPath(cleaned, cwd, input.home);
-      if (sessionsMatchOf(target)) return { block: true, reason: sessionFileReason(target, toolName) };
+      if (!cleaned.includes("/") && !cleaned.startsWith("~") && !cleaned.includes("*") && !cleaned.endsWith(".jsonl")) continue;
+      const verdict = judge(resolveGuardedPath(cleaned, cwd, input.home));
+      if (verdict !== undefined) return verdict;
     }
   }
   return undefined;
@@ -250,17 +271,19 @@ export function decideToolCall(input: {
       reason: `拒绝执行：${who} 这一轮不允许工具 ${input.toolName}（可用：${allowed.join(", ")}）。`,
     };
   }
+  const subject = pathSubjectOfActor(actor);
   if (PATH_TOOLS.has(input.toolName)) {
     const raw = input.params.path;
-    return sessionPathVerdict({
+    return readPathVerdict({
       home: input.home, cwd: input.cwd, toolName: input.toolName,
       raw: typeof raw === "string" ? raw : undefined,
+      subject,
     });
   }
   if (COMMAND_TOOLS.has(input.toolName)) {
     const command = input.params.command;
     if (typeof command !== "string" || command.trim() === "") return undefined;  // 参数不合法交给工具自己报
-    return bashSessionVerdict({ home: input.home, cwd: input.cwd, command, toolName: input.toolName });
+    return bashReadVerdict({ home: input.home, cwd: input.cwd, command, toolName: input.toolName, subject });
   }
   return undefined;
 }

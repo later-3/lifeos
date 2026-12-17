@@ -1,0 +1,395 @@
+// 路径权限的**唯一判据**（0063）：哪个身份能对哪个路径做什么。
+//
+// ## 为什么是"声明表 + 一个函数"而不是散落的正则
+//
+// 此前同一件事有两套答案：`tool-guard` 只拦 `sessions/`、`/api/fs` 自己判"非主人不许碰家目录"、
+// `write-guard` 另有一张 `PROGRAM_ONLY` 清单 —— 加一个受保护目录要改三处，漏一处就是洞
+// （2026-12-17 实测：访客 `read ~/.lifeos/config/models.json` 能拿到明文 API key）。
+// 现在：**受保护目录只在 `PATH_RULES` 里出现一次**；工具读、工具写、`/api/fs` 三个调用点都只调
+// `pathPolicy()`，`canSee()` 的 `{type:"path"}` 也分发到它。
+//
+// ## 威胁模型（必须写清，别把"纵深"当"硬边界"）
+//
+// - **guest / 外部用户 = 不可信**：严格受限 —— 表内规则 + 可访问根（roots）之外一律拒；
+// - **owner / agent（我们自己的 AI）= 可信**：默认放行（agent 有 `bash`，只收窄 read 不收窄 shell
+//   是假防护）。表内对 agent 的 `none` 仍生效——那是**纵深**，不是硬边界；
+//   agent 的 shell 边界是独立问题（todo #170），本机制不宣称封住它。
+//
+// ## 默认与失败方向
+//
+// - 命中规则 → 按表：`rw` 读写、`read` 只读、`none` 全拒；同一条路径命中多条时取**最具体**的那条
+//   （见 `specificityOf`：`memory-runtime` 必须先于 `memory`）；
+// - 不命中：owner `rw`；agent 放行；guest 仅当落在 `roots` 内；`none` 拒；
+// - **fail-closed**：路径不是绝对路径、主体认不出、规则表坏了 → **拒**（并记 warn，不静默放行）。
+import { createHash } from "node:crypto";
+import { isAbsolute, resolve, sep } from "node:path";
+import type { Principal } from "../identity.ts";
+import { resolveHome } from "../home.ts";
+import { log } from "../logging.ts";
+import type { Action, Decision } from "./types.ts";
+
+export type PathAccess = "rw" | "read" | "none";
+
+/** 主体（与 `tool-guard` 的 Actor 同构；`pathSubjectOf` 从 Principal 转）。 */
+export type PathSubject =
+  | { kind: "owner" }
+  | { kind: "agent"; agentId: string }
+  | { kind: "guest" }
+  | { kind: "none" };
+
+/** agent 的取值里 `self` = 通配段等于 `subject.agentId` 时按**只读**。 */
+export type PathRuleAllow = PathAccess | "self";
+
+export type PathRule = {
+  /** 命中后进拒绝理由（"path rule <id>"）；测试按它断言"被哪条规则拒的"。 */
+  id: string;
+  /** 相对家目录的 POSIX 通配（`**` = 任意尾、`*` = 一段、`{a,b}` = 枚举，见 PATH_RULES 的取值）。 */
+  pattern: string;
+  allow: {
+    owner: PathRuleAllow;
+    agent: PathRuleAllow;
+    guest: PathRuleAllow;
+    none: PathRuleAllow;
+  };
+  /** 人话理由（进拒绝原因）。 */
+  why: string;
+};
+
+/**
+ * 声明表 —— **受保护路径只在这里出现一次**。加一个受保护目录 = 加一行（`test/path-policy.test.mjs`
+ * 的"加一行即生效"就是这条的机器判据：`pathPolicy(..., { rules })` 注入后判定变化，不改任何分支）。
+ *
+ * 每行与既有实现的对应关系（迁移来源，避免"顺手改语义"）：
+ * - `config/state/users`：`/api/fs` 原来的"非主人不许碰家目录"与 `write-guard` 的 PROGRAM_ONLY；
+ * - `sessions`：`tool-guard` 原来的 `SESSIONS_SEGMENT`（**含主人**，程序专属）；
+ * - `memory-runtime`：write-guard 的 PROGRAM_ONLY 四条（写坏 = 记忆丢失）；
+ * - `memory`：新增只读行（agent 读自己的记忆），`self` = 该 `*` 等于自己的 agentId；
+ * - `worktree-marker`：write-guard 的 PROGRAM_ONLY 最后一条（伪造工作区的第一步）。
+ */
+export const PATH_RULES: readonly PathRule[] = [
+  {
+    id: "config", pattern: "config/**",
+    allow: { owner: "rw", agent: "none", guest: "none", none: "none" },
+    why: "配置目录（models.json 含明文 API key、认证配置）：只有主人可读写，配模型请用 PUT /api/agents/<id>/config",
+  },
+  {
+    id: "state", pattern: "state/**",
+    allow: { owner: "rw", agent: "none", guest: "none", none: "none" },
+    why: "运行状态目录（数据库、索引、审计）：程序专属",
+  },
+  {
+    id: "users", pattern: "users/**",
+    allow: { owner: "rw", agent: "none", guest: "none", none: "none" },
+    why: "用户层（每用户的知识/日记/待办）：只有主人可读写",
+  },
+  {
+    id: "sessions", pattern: "agents/*/projects/*/sessions/**",
+    allow: { owner: "none", agent: "none", guest: "none", none: "none" },
+    why: "会话文件是**程序专属**（含主人）：里面是对话原文，读会话请用 lifeos_session_read 或界面",
+  },
+  {
+    id: "memory-runtime-shared", pattern: "projects/*/memory/**/{data,daemon,skills,logs}/**",
+    allow: { owner: "rw", agent: "none", guest: "none", none: "none" },
+    why: "共享项目记忆库的运行时存储（sqlite 同族）：写坏 = 记忆丢失",
+  },
+  {
+    id: "memory-runtime-project", pattern: "agents/*/projects/*/memory/**/{data,daemon,skills,logs}/**",
+    allow: { owner: "rw", agent: "none", guest: "none", none: "none" },
+    why: "项目记忆库的运行时存储（sqlite 同族）：写坏 = 记忆丢失",
+  },
+  {
+    id: "memory-runtime-user", pattern: "memory/**/{data,daemon,skills,logs}/**",
+    allow: { owner: "rw", agent: "none", guest: "none", none: "none" },
+    why: "用户记忆库的运行时存储（memory/…/data 等，sqlite 同族）：写坏 = 记忆丢失",
+  },
+  {
+    id: "memory-runtime", pattern: "agents/*/memory/**/{data,daemon,skills,logs}/**",
+    allow: { owner: "rw", agent: "none", guest: "none", none: "none" },
+    why: "记忆库的运行时存储（data/daemon/skills/logs）：写坏 = 记忆丢失",
+  },
+  {
+    id: "memory", pattern: "agents/*/memory/**",
+    allow: { owner: "rw", agent: "self", guest: "none", none: "none" },
+    why: "Agent 私有记忆：只有该 Agent 自己（只读）与主人可访问",
+  },
+  {
+    id: "worktree-marker", pattern: ".lifeos-worktree.json",
+    allow: { owner: "rw", agent: "none", guest: "none", none: "none" },
+    why: "工作区注册标记，只由建工作区的动作写（伪造它 = 造一份绕过检视的假工作区）",
+  },
+];
+
+/* ───────────────────────── 模式匹配（唯一的实现） ───────────────────────── */
+
+type PatternSegment = { kind: "literal"; text: string } | { kind: "star" } | { kind: "rest" }
+  | { kind: "oneOf"; options: string[] };
+
+function parsePattern(pattern: string): PatternSegment[] {
+  return pattern.split("/").filter((part) => part !== "").flatMap((part): PatternSegment[] => {
+    if (part === "**") return [{ kind: "rest" }];
+    if (part === "*") return [{ kind: "star" }];
+    if (part.startsWith("{") && part.endsWith("}")) {
+      return [{ kind: "oneOf", options: part.slice(1, -1).split(",").map((item) => item.trim()) }];
+    }
+    return [{ kind: "literal", text: part }];
+  });
+}
+
+const parsedCache = new Map<string, PatternSegment[]>();
+function segmentsOfPattern(pattern: string): PatternSegment[] {
+  const cached = parsedCache.get(pattern);
+  if (cached !== undefined) return cached;
+  const parsed = parsePattern(pattern);
+  parsedCache.set(pattern, parsed);
+  return parsed;
+}
+
+/** 模式匹配：返回 `undefined` = 不命中；命中返回 `*` 捕获序列（`self` 判定用）。 */
+function matchPattern(pattern: string, pathSegments: readonly string[]): string[] | undefined {
+  const segments = segmentsOfPattern(pattern);
+  const captures: string[] = [];
+  const walk = (pi: number, si: number): boolean => {
+    if (pi === segments.length) return si === pathSegments.length;
+    const segment = segments[pi]!;
+    if (segment.kind === "rest") {
+      for (let take = 0; si + take <= pathSegments.length; take += 1) {
+        const mark = captures.length;
+        if (walk(pi + 1, si + take)) return true;
+        captures.length = mark;
+      }
+      return false;
+    }
+    if (si >= pathSegments.length) return false;
+    const value = pathSegments[si]!;
+    if (segment.kind === "literal" && value !== segment.text) return false;
+    if (segment.kind === "oneOf" && !segment.options.includes(value)) return false;
+    if (segment.kind === "star") captures.push(value);
+    return walk(pi + 1, si + 1);
+  };
+  return walk(0, 0) ? captures : undefined;
+}
+
+/**
+ * 具体程度：谁更应该在多规则命中时胜出。
+ * 1) 第一个 `**` 之前的段越多越具体；2) 字面段越多越具体；3) 表里越靠前越具体。
+ */
+function specificityOf(pattern: string): number {
+  const segments = segmentsOfPattern(pattern);
+  const firstRest = segments.findIndex((segment) => segment.kind === "rest");
+  const beforeRest = firstRest === -1 ? segments.length : firstRest;
+  const literals = segments.filter((segment) => segment.kind === "literal").length;
+  return beforeRest * 100 + literals * 10;
+}
+
+/** 规则"开始受保护"的那一层（第一个通配之前的字面前缀，POSIX 相对路径，带尾 `/`）。 */
+export function rulePrefixOf(pattern: string): string {
+  const parts: string[] = [];
+  for (const segment of segmentsOfPattern(pattern)) {
+    if (segment.kind !== "literal") break;
+    parts.push(segment.text);
+  }
+  return parts.length === 0 ? "" : `${parts.join("/")}/`;
+}
+
+/* ───────────────────────── 判定 ───────────────────────── */
+
+const toPosix = (path: string): string => path.split(sep).join("/");
+
+/** 家目录下的相对路径（POSIX，无尾斜杠）；不在家目录下 → undefined。 */
+function homeRelative(path: string, home: string): string | undefined {
+  const target = resolve(path);
+  const root = resolve(home);
+  if (target === root) return "";
+  const withSep = root.endsWith(sep) ? root : `${root}${sep}`;
+  if (!target.startsWith(withSep)) return undefined;
+  return toPosix(target.slice(withSep.length));
+}
+
+const within = (roots: readonly string[], target: string): boolean => {
+  const resolvedTarget = resolve(target);
+  return roots.some((root) => {
+    const base = resolve(root);
+    return resolvedTarget === base || resolvedTarget.startsWith(base.endsWith(sep) ? base : `${base}${sep}`);
+  });
+};
+
+/** 规则命中后，按主体解出实际访问档（`self` 只有通配段等于自己的 agentId 才算，且只读）。 */
+function accessOf(rule: PathRule, subject: PathSubject, captures: readonly string[]): PathAccess {
+  const raw = rule.allow[subject.kind];
+  if (raw !== "self") return raw;
+  if (subject.kind !== "agent") return "none";
+  return captures.includes(subject.agentId) ? "read" : "none";
+}
+
+const RANK: Record<PathAccess, number> = { none: 0, read: 1, rw: 2 };
+
+/**
+ * 路径判定（**唯一入口**；工具读、工具写、`/api/fs`、`canSee` 都调它）。
+ *
+ * `resource.path` 必须是**绝对路径**（解析是调用方的事：工具侧有 `resolveGuardedPath`/`resolveTarget`，
+ * `/api/fs` 有 `resolve`）；不是绝对路径 = 调用方 bug → fail-closed（拒 + warn）。
+ * `opts.rules` 只为测试注入（"加一行即生效"的判据）；生产永远用 `PATH_RULES`。
+ */
+export function pathPolicy(
+  subject: PathSubject,
+  action: "read" | "write",
+  resource: { path: string; roots?: readonly string[] },
+  opts: { rules?: readonly PathRule[]; home?: string } = {},
+): Decision {
+  const rules = opts.rules ?? PATH_RULES;
+  const home = opts.home ?? resolveHome();
+  if (subject.kind !== "owner" && subject.kind !== "agent" && subject.kind !== "guest" && subject.kind !== "none") {
+    void log.warn("authorize", "pathPolicy", "主体认不出，按 fail-closed 拒绝", { details: { subject: String(subject) } });
+    return { allowed: false, reason: "path policy: 无法识别的主体（fail-closed）" };
+  }
+  if (!isAbsolute(resource.path)) {
+    void log.warn("authorize", "pathPolicy", "路径不是绝对路径，按 fail-closed 拒绝", {
+      details: { path: resource.path, subject: subject.kind },
+    });
+    return { allowed: false, reason: "path policy: 路径未被解析成绝对路径（fail-closed）" };
+  }
+  const relative = homeRelative(resource.path, home);
+  if (relative === undefined) {
+    // 家目录之外：owner/agent 放行；guest 必须在 roots 内；无 origin 只读放行（与家目录内同一口径）。
+    if (subject.kind === "owner" || subject.kind === "agent") return { allowed: true };
+    if (subject.kind === "none") {
+      return action === "read"
+        ? { allowed: true }
+        : { allowed: false, reason: "path policy: 无 origin 的身份不能写文件（默认拒绝）" };
+    }
+    if (subject.kind === "guest" && resource.roots !== undefined && within(resource.roots, resource.path)) {
+      return { allowed: true };
+    }
+    return { allowed: false, reason: `path policy: ${resource.path} 不在允许的根内（guest 只能访问被授权的项目目录）` };
+  }
+  const segments = relative === "" ? [] : relative.split("/");
+  let best: { rule: PathRule; captures: string[] } | undefined;
+  for (const rule of rules) {
+    let captures: string[] | undefined;
+    try {
+      captures = matchPattern(rule.pattern, segments);
+    } catch (error) {
+      void log.warn("authorize", "pathPolicy", "规则匹配抛错，按 fail-closed 拒绝", {
+        details: { rule: rule.id, message: error instanceof Error ? error.message : String(error) },
+      });
+      return { allowed: false, reason: `path policy: 规则 ${rule.id} 匹配失败（fail-closed）` };
+    }
+    if (captures === undefined) continue;
+    if (best === undefined || specificityOf(rule.pattern) > specificityOf(best.rule.pattern)) best = { rule, captures };
+  }
+  if (best === undefined) {
+    // 家目录下、未命中任何规则 → 默认（owner rw / agent 放行 / 无 origin 只读 / guest 按 roots）。
+    // `none` 的**读**保持放行：它的工具集已经被收成 viewer 四件（tool-guard 规则 1），
+    // 这里再拒会改变既有行为（G6）；但**写**一律拒（纵深，写路径本来也到不了它）。
+    if (subject.kind === "owner" || subject.kind === "agent") return { allowed: true };
+    if (subject.kind === "none") {
+      return action === "read"
+        ? { allowed: true }
+        : { allowed: false, reason: "path policy: 无 origin 的身份不能写文件（默认拒绝）" };
+    }
+    if (subject.kind === "guest" && resource.roots !== undefined && relative !== "" && within(resource.roots, resource.path)) {
+      return { allowed: true };
+    }
+    return { allowed: false, reason: `path policy: ${resource.path} 没有规则覆盖，且不在允许的根内（默认拒绝）` };
+  }
+  const access = accessOf(best.rule, subject, best.captures);
+  if (RANK[access] >= RANK[action === "write" ? "rw" : "read"]) return { allowed: true };
+  const mode = access === "none" ? "不可访问" : "只读（不能写）";
+  return {
+    allowed: false,
+    reason: `path policy: ${resource.path} 命中规则 ${best.rule.id}（${mode}）—— ${best.rule.why}`,
+  };
+}
+
+/** Principal → 主体（`canSee` 与 `/api/fs` 用）。 */
+export function pathSubjectOf(principal: Principal): PathSubject {
+  if (principal.kind === "anonymous-local") return { kind: "owner" };
+  if (principal.kind === "user") return principal.isOwner ? { kind: "owner" } : { kind: "guest" };
+  if (principal.kind === "guest") return { kind: "guest" };
+  return { kind: "none" };
+}
+
+export type PathResource = { type: "path"; path: string; roots?: readonly string[] };
+
+/** `canSee()` 的分发入口（与工具/`/api/fs` 同一个 `pathPolicy`）。 */
+export function pathPolicyFor(principal: Principal, action: Action, resource: { path: string; roots?: readonly string[] }): Decision {
+  if (action !== "read" && action !== "write") {
+    return { allowed: false, reason: `path policy: 路径资源只支持 read/write（收到 ${action}）` };
+  }
+  return pathPolicy(pathSubjectOf(principal), action, resource);
+}
+
+/**
+ * `dirSegments` 是否是"规则模式能覆盖的某条路径"的前缀（含通配段内部、`**` 任意尾）。
+ * 例：sessions 规则的通配串，搜索根 `agents/coder/projects` → true（它的子树里有 sessions）。
+ */
+function patternCoversPrefix(pattern: readonly PatternSegment[], dir: readonly string[]): boolean {
+  const walk = (pi: number, di: number): boolean => {
+    if (di === dir.length) return true;                    // dir 已全部消费：模式剩余部分都在 dir 之下
+    if (pi === pattern.length) return false;
+    const segment = pattern[pi]!;
+    if (segment.kind === "rest") return true;              // `**` 吞掉 dir 的剩余部分
+    const value = dir[di]!;
+    const ok = segment.kind === "star"
+      || (segment.kind === "literal" && segment.text === value)
+      || (segment.kind === "oneOf" && segment.options.includes(value));
+    return ok && walk(pi + 1, di + 1);
+  };
+  return walk(0, 0);
+}
+
+/**
+ * 递归工具（`grep`/`find`）的搜索根判据：`dir` 之下是否有"该主体不可读"的规则前缀。
+ * 有 → 返回该规则（调用方拒并给理由）；没有 → undefined。
+ *
+ * 为什么需要：`grep -r ~/.lifeos` 的搜索根本身不命中 `sessions/**`（它是祖先），
+ * 但会递归读到里面——只判"根路径"会放它过去。
+ */
+export function pathRuleBlocksUnder(
+  subject: PathSubject,
+  dir: string,
+  opts: { rules?: readonly PathRule[]; home?: string } = {},
+): { rule: PathRule } | undefined {
+  const rules = opts.rules ?? PATH_RULES;
+  const home = opts.home ?? resolveHome();
+  const relative = homeRelative(dir, home);
+  if (relative === undefined) return undefined;
+  const dirSegments = relative === "" ? [] : relative.split("/");
+  for (const rule of rules) {
+    const patternSegments = segmentsOfPattern(rule.pattern);
+    if (patternSegments.length === 1 && patternSegments[0]?.kind === "literal") continue; // 根级单文件规则：不构成"递归前缀"
+    if (!patternCoversPrefix(patternSegments, dirSegments)) continue;                     // 这个根不在规则覆盖范围内（也不是祖先）
+    if (dirSegments.length === 0) {
+      // 家目录本身：只要规则对"目录里的文件"是拒的，就拦（否则 grep 家目录会递归读进受保护区）。
+      const anyDenied = accessOf(rule, subject, []) === "none";
+      if (anyDenied) return { rule };
+      continue;
+    }
+    // 该规则对"搜索根本身"是否可读？可读就不用拦（例如 owner 的 memory）。
+    const ruleDirAccess = accessOf(rule, subject, []);
+    if (RANK[ruleDirAccess] >= RANK.read) continue;
+    return { rule };
+  }
+  return undefined;
+}
+
+/**
+ * 从规则表派生"原文兜底"文本匹配（bash 命令串里的 `$HOME/config/...`、通配、变量）。
+ *
+ * 为什么不用另写一份正则清单：那正是本 Task 要消灭的"同一件事两处实现"。这里由 `PATH_RULES`
+ * 的 pattern 生成等价正则（`**`→`.*`、`*`→`[^/]+`、`{a,b}`→`(a|b)`），只用于**未解析出绝对路径**的段。
+ */
+export function rawPatternOf(rule: PathRule): RegExp {
+  const parts = segmentsOfPattern(rule.pattern).map((segment) => {
+    if (segment.kind === "rest") return ".*";
+    if (segment.kind === "star") return "[^/]+";
+    if (segment.kind === "oneOf") return `(${segment.options.map((item) => item.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`;
+    return segment.text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  });
+  // 允许前缀任意（变量/引号/空格），允许尾部继续（`x/` 之后的内容由 `**` 覆盖）。
+  return new RegExp(`(^|[/'"\\s])${parts.join("/")}([/'"\\s]|$)`);
+}
+
+/** 供诊断/测试：规则表的指纹（改了一行就要能看出来）。 */
+export const pathRulesFingerprint = (rules: readonly PathRule[] = PATH_RULES): string =>
+  createHash("sha256").update(rules.map((rule) => `${rule.id}:${rule.pattern}`).join("\n")).digest("hex").slice(0, 12);

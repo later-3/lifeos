@@ -18,7 +18,12 @@ export type Resource =
   | { type: "session"; sessionId: string; agentId?: string; ownerPrincipal?: string }
   | { type: "project"; projectId: string; agentId?: string }
   | { type: "tool"; name: string }
-  | { type: "room"; roomId: string };
+  | { type: "room"; roomId: string }
+  /**
+   * 路径/文件（0063）：唯一判据是 `authorize/path.ts` 的 `pathPolicy`（工具读、工具写、`/api/fs`
+   * 三个调用点也直接调它——`canSee` 这条分发只是让它同样能被"资源式"判定）。
+   */
+  | { type: "path"; path: string; roots?: readonly string[] };
 
 /** 主体在 grants 表里的坐标：访客与普通用户都写 `user` + 用户 id。 */
 export function principalKey(principal: Principal): { principalType: "user"; principalId: string } | undefined {
