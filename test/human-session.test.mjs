@@ -82,7 +82,13 @@ test("A0：人实体建会话只长出既有骨架（projects/workspace 与 AI �
   await createSessionFor(ownerId);
 
   const humanDir = join(home, "agents", ownerId);
-  assert.deepEqual((await readdir(humanDir)).sort(), ["agent.json", "projects"], "顶层只多出 projects/（T1 的 agent.json 之外）");
+  // 0064：人实体骨架（identity/flywheel/specs/cases/memory）在 T1 的 agent.json 之外是既有事实；
+  // 建会话只多出 projects/，不得再长出别的东西。
+  assert.deepEqual(
+    (await readdir(humanDir)).sort(),
+    ["agent.json", "cases", "flywheel.md", "identity.md", "memory", "projects", "specs"],
+    "顶层 = 人版骨架 + projects/（没有多出来的东西）",
+  );
   assert.deepEqual(await readdir(join(humanDir, "projects")), ["workspace"], "只有 workspace 一个项目");
 
   const humanTree = await treeOf(join(humanDir, "projects", "workspace"));

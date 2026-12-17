@@ -20,6 +20,7 @@ import { LIFE_AGENT_ID } from "./tool-policy.ts";
 import { ensureAgentLayer, ensureAgentProjectLayer } from "./project-skeleton.ts";
 import { ensureDefaultTask } from "./tasks.ts";
 import { ensureOwnerUser } from "./identity.ts";
+import { ensureHumanSkeleton } from "./human-skeleton.ts";
 
 /**
  * 实体种类（T1 · 0060）：`ai` = 助手（缺省），`human` = 人（owner / 将来的人用户）。
@@ -158,13 +159,26 @@ export async function listEntities(): Promise<AgentDefinition[]> {
 export async function ensureOwnerEntity(): Promise<{ id: string; name: string; created: boolean }> {
   const owner = ensureOwnerUser();
   const existing = await readAgent(owner.id);
-  if (existing !== undefined) return { id: existing.id, name: existing.name, created: false };
-  await mkdir(agentDir(owner.id), { recursive: true, mode: 0o700 });
-  const record: AgentDefinition = { schemaVersion: 1, id: owner.id, name: owner.username, kind: "human" };
-  await writeAgent(record);
-  // 写操作闭环：名册 / 前端订阅走同一条广播（backend 2.1）。
-  broadcast({ type: "agents_changed" });
-  return { id: record.id, name: record.name, created: true };
+  let record: AgentDefinition;
+  let created = false;
+  if (existing !== undefined) {
+    // T1 建过的"老的人实体"：agent.json 原样保留（不覆盖用户改过的 name/avatar），
+    // 但骨架还要补齐（0064：同构只做了一半）。
+    record = existing;
+  } else {
+    await mkdir(agentDir(owner.id), { recursive: true, mode: 0o700 });
+    record = { schemaVersion: 1, id: owner.id, name: owner.username, kind: "human" };
+    await writeAgent(record);
+    created = true;
+  }
+  // 骨架（0064）：identity / specs / cases / flywheel / memory —— 幂等、create-only，
+  // 已存在的一律不覆盖（用户改过的内容一个字都不动）。
+  await ensureHumanSkeleton(agentDir(owner.id), record.name);
+  if (created) {
+    // 写操作闭环：名册 / 前端订阅走同一条广播（backend 2.1）。
+    broadcast({ type: "agents_changed" });
+  }
+  return { id: record.id, name: record.name, created };
 }
 
 export type CreateAgentInput = { name: string; description?: string };

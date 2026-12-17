@@ -45,11 +45,13 @@ test("A1：无 token GET /help → 200 text/plain，正文含当前 base、不�
   }
 });
 
-test("A1 单一来源：HTTP 正文 = src/help.md + renderHelp（不另抄一份）", async () => {
-  const template = await readFile(join(process.cwd(), "src", "help.md"), "utf8");
-  assert.equal(helpTemplate(), template, "helpTemplate 读的就是 src/help.md");
+test("A1 单一来源：HTTP 正文 = 用户使用规范 + 接入说明（两份源文件拼接，不另抄一份）", async () => {
+  // 0064：正文由两个单一来源拼成——`src/user-norms.md` 在前、`src/help.md` 在后。
+  const norms = await readFile(join(process.cwd(), "src", "user-norms.md"), "utf8");
+  const help = await readFile(join(process.cwd(), "src", "help.md"), "utf8");
+  assert.equal(helpTemplate(), `${norms.trimEnd()}\n\n---\n\n${help}`, "helpTemplate 读的就是这两份源文件");
   const response = await fetch(`${base}/help`);
-  assert.equal(await response.text(), renderHelp(template, base));
+  assert.equal(await response.text(), renderHelp(`${norms.trimEnd()}\n\n---\n\n${help}`, base));
 });
 
 test("A1 失败路径：正文缺失 → 503 help_unavailable（不静默给占位）", async () => {

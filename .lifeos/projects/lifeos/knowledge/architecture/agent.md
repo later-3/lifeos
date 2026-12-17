@@ -58,9 +58,14 @@
 - **`kind` 只在读侧缺省**：老文件没有这个字段，读时按 `ai`（`agentKindOf` 是唯一判据，只认字面 `"human"`）；**不向老文件补写**。
 - **`listAgents()` 仍只返回 AI**：`GET /api/agents`、工作台、邀请码 scope、房间显示名等 8 个调用点行为不变；
   `listEntities()` 才是名册口径（ai + human）。
-- **owner 的人实体**：`ensureOwnerEntity()`（幂等，放 `src/agents.ts`）——目录 `agents/<owner用户id>/`，
-  `agent.json` = `{schemaVersion:1, id, name: ownerUsername, kind:"human"}`；**只建目录 + agent.json**
-  （不建 `identity.md` / `projects/` / 默认 Task——人的会话骨架归 T2）。已存在时原样返回（不覆盖用户改过的 name/avatar）。
+- **owner 的人实体**：`ensureOwnerEntity()`（幂等，放 `src/agents.ts`）——目录 `agents/{ownerId}/`，
+  `agent.json` = `{schemaVersion:1, id, name: ownerUsername, kind:"human"}`。
+  **0064 起补全与人同构的骨架**（`src/human-skeleton.ts`，**create-only**、不覆盖用户改动）：
+  `identity.md`（**人版**：我是谁 + 我怎么用这个系统 + 我的责任——不是 AI 的"人格/协作边界"模板）、
+  `flywheel.md`（"我用这个系统的经验"）、`specs/{AGENTS.md,index.json}`、`cases/AGENTS.md`、`memory/AGENTS.md`。
+  `projects/` / 默认 Task 仍只在建会话时由 `createSession` 建（T2）；AI 实体的创建路径（`createAgent`）不变。
+- **用户使用规范**：正文唯一来源 `src/user-norms.md`；`GET /help` 顶部一节 = 它（`src/help.ts` 把
+  `user-norms.md` 与 `help.md` 拼接，**不复制正文**；构建复制两份到产物旁）。人版 `identity.md` 只做提要并指回 `/help`。
 - **`GET /api/entities`**（owner-only，不进 `PRINCIPAL_SCOPED`）：调前 `ensureOwnerEntity()`，返回 `{items}`，
   每项与 `GET /api/agents` 同形状 + `kind`。`GET /api/agents` **一个字段都不改**（无 `kind`）。
 - **人不能当 AI 用**：`validateScopes`（邀请码 `allowed`）与 `/api/guest/scopes` 走 `listAgents()` → 人的 id 查不到

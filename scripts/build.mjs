@@ -48,7 +48,9 @@ async function buildBackend(plan) {
    * 所以构建时把它复制到后端产物旁（默认 `dist/help.md`；暂存构建 `<out>/dist/help.md`）。
    * 复制失败直接让构建失败 —— 产物缺正文时 `/help` 会 503，那是部署期就该拦住的事。
    */
+  // 0064：`/help` 由两份单一来源拼成（用户使用规范 + 接入说明），两份都要随产物走。
   copyFileSync(join(REPO_ROOT, "src", "help.md"), join(dirname(plan.targets.backendFile), "help.md"));
+  copyFileSync(join(REPO_ROOT, "src", "user-norms.md"), join(dirname(plan.targets.backendFile), "user-norms.md"));
 }
 
 /** 前端：按仓内路径调起 vite（cwd = frontend，与 `pnpm --dir frontend build` 相同）。 */

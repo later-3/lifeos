@@ -117,8 +117,13 @@ test("A2：ensureOwnerEntity 幂等（连调两次一份目录），只建目录
   assert.equal(first.name, owner.username);
 
   const dir = join(home, "agents", owner.id);
-  assert.deepEqual((await readdir(dir)).sort(), ["agent.json"], "只建目录 + agent.json（无 identity.md / projects/）");
-  assert.equal(await exists(join(dir, "identity.md")), false, "不生成 identity.md（AI 模板）");
+  // 0064：人实体有**自己的**骨架（identity/flywheel/specs/cases/memory），不再只有 agent.json；
+  // 但仍不建 AI 的 projects 骨架（那是会话/web 那一侧的事）。
+  assert.deepEqual(
+    (await readdir(dir)).sort(),
+    ["agent.json", "cases", "flywheel.md", "identity.md", "memory", "specs"],
+    "人实体 = agent.json + 与人版骨架（无 projects/）",
+  );
   assert.equal(await exists(join(dir, "projects")), false, "不生成 projects/ 骨架（T2 的事）");
 
   const record = await agentJson(owner.id);
