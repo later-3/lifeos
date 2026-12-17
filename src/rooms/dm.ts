@@ -14,7 +14,8 @@ import { readGuestSessionLink, touchGuestSession } from "../guest/sessions.ts";
 import type { TurnOrigin } from "../turn-origin.ts";
 import { openGuestDb } from "../guest/db.ts";
 import { createSession, getSession } from "../agent-host.ts";
-import { toolNamesForRole } from "../authorize/index.ts";
+import { effectiveToolsOf } from "../tool-policy.ts";
+import { readAgent } from "../agents.ts";
 import { cwdOfProject } from "../projects.ts";
 import { sessionRowsOf, clearSessionScanCache } from "../session-rows.ts";
 import { reduceTurnOrigin } from "../tool-guard.ts";
@@ -84,8 +85,13 @@ export async function createRoomDm(input: {
       status: 409,
     };
   }
-  // P1-7 / §12.8：DM 封顶 viewer（工具集随会话落盘；它是"这个会话能用什么工具"的事实）。
-  const sessionId = await createSession(input.agentId, cwd.cwd, projectId, toolNamesForRole("viewer"));
+  /*
+   * 工具（0065 · F2）：**建超集**，由 tool-loadout 钩子按**本轮身份**收窄（与 visitor 会话同一口径）。
+   * 之前在这里写死 viewer 四件，等于把"这个会话只有只读"钉进 registry —— 房主在私聊里也用不了 shell；
+   * 而权限的真实来源应是"这一轮是谁发的"，不是"这条会话当初为谁建的"。
+   */
+  const dmAgent = await readAgent(input.agentId).catch(() => undefined);
+  const sessionId = await createSession(input.agentId, cwd.cwd, projectId, effectiveToolsOf(dmAgent ?? { id: input.agentId }));
   const state = await getSession(input.agentId, sessionId);
   if (state === undefined) {
     return { ok: false, code: "session_create_failed", message: "会话创建后读不到（已记录日志）", status: 500 };

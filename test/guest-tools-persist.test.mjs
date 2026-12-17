@@ -1,7 +1,7 @@
-// C3（reviewer 实测算）：访客会话的工具集必须**持久化**，重启后仍是只读四件。
-//
-// 之前：`createHostedSession(..., toolNames)` 只在创建时生效；恢复路径不传 → 缺省 `ALL_TOOL_NAMES`
-// → 访客会话一重启就有 bash/write。
+// C3（reviewer 实测算）/ 0065：会话里的工具集必须**持久化**——但语义已变为两层：
+//   - registry（能力上限）= 该 Agent 的策略**超集**（持久化在 `lifeos_allowed_tools`）；
+//   - 每轮 active set = 身份角色 ∩ registry（tool-loadout 钩子，见 tool-loadout-identity.test.mjs）。
+// 重启后 registry 仍是超集；**同一份 branch 的 guest 轮**算出来仍只有 viewer 四件（不回落全集）。
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
@@ -56,7 +56,9 @@ test("C3：viewer 访客会话 —— 重启（关掉服务再起同一个 HOME�
 
   const { getSession, forgetSessionForRestartTest } = await import("../src/agent-host.ts");
   const live = await getSession(AGENT, sessionId);
-  assert.deepEqual([...live.session.getActiveToolNames()].sort(), ["find", "grep", "ls", "read"], "创建时就该是四件");
+  const createdRegistry = [...live.session.getActiveToolNames()];
+  assert.ok(createdRegistry.includes("bash"), `创建时 registry 应为超集（含 bash）：${createdRegistry.join(",")}`);
+  assert.ok(createdRegistry.includes("lifeos_send"), `超集应含 lifeos_*：${createdRegistry.join(",")}`);
 
   // 让会话**落盘**（Pi 要到第一条用户消息才写文件）：打桩 prompt，发一条
   live.session.prompt = async (text) => {
@@ -78,11 +80,18 @@ test("C3：viewer 访客会话 —— 重启（关掉服务再起同一个 HOME�
   forgetSessionForRestartTest(AGENT, sessionId);
 
   const restored = await getSession(AGENT, sessionId);
-  const tools = [...restored.session.getActiveToolNames()].sort();
-  assert.deepEqual(tools, ["find", "grep", "ls", "read"], `恢复后仍应是四件，实际：${tools.join(",")}`);
-  for (const forbidden of ["bash", "write", "edit"]) {
-    assert.ok(!tools.includes(forbidden), `恢复后不许有 ${forbidden}`);
-  }
+  const registry = [...restored.session.getActiveToolNames()];
+  assert.ok(registry.includes("bash"), `恢复后 registry 仍是超集：${registry.join(",")}`);
+  // 关键（0065 · #9）：重启只丢内存，不丢"这一轮是谁发的"——同一份 branch 再算，仍是 viewer 四件。
+  const { currentOriginOf } = await import("../src/tool-guard.ts");
+  const { turnToolSet } = await import("../src/tool-loadout.ts");
+  const branch = restored.session.sessionManager.getBranch();
+  const { role, active } = turnToolSet({
+    origin: currentOriginOf(branch), roomContext: false,
+    agentTools: registry, registered: new Set(registry),
+  });
+  assert.equal(role, "viewer", "guest 轮的角色不因重启改变");
+  assert.deepEqual([...active].sort(), ["find", "grep", "ls", "read"], `恢复后 guest 轮仍是四件：${active.join(",")}`);
 });
 
 test("C3：主人会话不受影响（没有落盘条目 → 全集）", async () => {

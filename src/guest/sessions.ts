@@ -15,7 +15,8 @@ import { setSessionScope } from "../session-scope.ts";
 import { nowIso, openGuestDb, text } from "./db.ts";
 import { guestError, type GuestError } from "./errors.ts";
 import { agentIsExternal, isScopeAllowed, type InviteScope } from "./scope.ts";
-import { canSee, toolNamesForRole } from "../authorize/index.ts";
+import { canSee } from "../authorize/index.ts";
+import { effectiveToolsOf } from "../tool-policy.ts";
 import { isMember, roomSessionOf } from "../rooms/store.ts";
 import type { TokenSession } from "./tokens.ts";
 
@@ -186,11 +187,15 @@ export async function createGuestSession(
    * 原来这里传 `GUEST_TOOL_NAMES`（只读四件）；收回时把第 4 个参数加回来即可，常量与说明都还在。
    */
   /*
-   * 工具：**按角色**下发（D2）。`viewer` = 只读四件，`editor` = +write/edit。
-   * 这取代了 #96 的临时全开 —— "默认只读、按码开放写" 才是正确做法。
+   * 工具（0065 · F2）：**会话建超集**（= 该 Agent 的策略全集），能力上限由 tool-loadout 钩子**按本轮身份**收窄。
+   *
+   * 为什么不再在这里传 `toolNamesForRole(role)`：会话创建传的名单决定 Pi 的 **registry**（能力上限），
+   * 而"这一轮是谁发的"每轮都可能变（同一会话 owner 与访客都发言）。registry 若是按码的 4 件，
+   * owner 在访客会话里发言也永远拿不到 bash —— 那不是权限，是**能力被会话钉死**。
+   * 真正的收窄点是每轮钩子（与 tool-guard 同源）；这里只保证"上限足够高"。
+   * 超集落进 `lifeos_allowed_tools` 条目，重启恢复同一份。
    */
-  const role = session.invite.role;
-  const sessionId = await createSession(want.agentId, cwd.cwd, want.projectId, toolNamesForRole(role));
+  const sessionId = await createSession(want.agentId, cwd.cwd, want.projectId, effectiveToolsOf(agent));
   const state = await getSession(want.agentId, sessionId);
   if (state === undefined) return guestError("session_create_failed", "会话创建后读不到（已记录日志）", 500);
 
