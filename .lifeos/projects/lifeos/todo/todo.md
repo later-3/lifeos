@@ -494,6 +494,6 @@
   T2 打通了"建人的会话 + 透传发消息 + 读回"（`entityKind` 已在行上），但列表/详情/输入框的界面属 T4；
   Agent→人投递/未读属 T3。在那之前人的会话只能经 `GET /api/agents/{人的实体 id}/sessions*` 访问。
 
-- [ ] #169（2026-12-17 · 0062 收尾）**owner lane 的查找是扫文件（按 mtime 新→旧读到 marker 即停）**
+- [ ] #170（2026-12-17 · 0062 收尾）**owner lane 的查找是扫文件（按 mtime 新→旧读到 marker 即停）**
   当前 owner 的会话是个位数，成本可忽略；若 T4 之后 owner 会话变多（每 Agent 一条 × 多 Agent），
   再引入 lane 索引（或把 `lifeos_owner_lane` 的 by→session 映射写进 `state/`），判据：单次投递的文件读取数 > 20。
