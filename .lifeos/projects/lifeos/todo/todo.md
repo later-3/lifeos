@@ -562,3 +562,16 @@
   `~/.docker/config.json`、`~/.kube/config`。
   **判据**：拿到 A 级来源（参考实现的默认 deny 清单，或本机实测证明必须拦）→ 在 `PATH_RULES` 加一行
   （pattern 用绝对形态）+ `test/path-channels.test.mjs` 的 samples 加一条。协议 §3.13：没有依据不加约束。
+
+- [ ] #188（2026-12-18 · 0068 收尾）**沙箱的 Linux / Windows 分支：只有声明，没有实现**
+  现状：`channels.sandbox` 在非 darwin 平台是 `planned`；`src/sandbox/wrap.ts` 走"不包裹 + 启动 warn 一次"。
+  要做（Linux）：依赖 `bubblewrap`（本机 `command -v bwrap` 为空 → 未验证），参数形状 `--ro-bind / /` +
+  `--bind <cwd> <cwd>` + `--unshare-net`（loopback 需要 `--unshare-net` 之后自建 lo，或换别的隔离手段）。
+  Windows：`powershell` 不支持，明确写"无 OS 沙箱"。
+  **判据**：任一平台上 `channels.sandbox=enforced` 之前，必须有该平台的端到端实测（A1/A2/A3/A9 全跑通）。
+
+- [ ] #189（2026-12-18 · 0068 收尾）**网络只做了"全拒/全放"两档；没有域名白名单与违规事件流**
+  现状：默认拒外网 + loopback；`config/sandbox.json {"network":"allow"}` 是 owner 的全开开关。
+  seatbelt 不能按域名过滤——要域名级要 **本地代理**（srt 的做法：HTTP/SOCKS 代理 + `HTTP_PROXY` 注入 +
+  只放行代理端口）。违规事件：现在只有 profile message 进 macOS 统一日志（`log show` 可查），没有面板/推送。
+  **判据**：先有"代理 + 域名清单"的最小实现与一条 e2e（`curl allowed.example` 200 / `curl denied 000`），再谈面板。

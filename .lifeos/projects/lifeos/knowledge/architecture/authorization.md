@@ -166,6 +166,36 @@ node --experimental-strip-types <task>/evidence/d2-browser.mjs      # 8 条：�
 （删掉了原来"非主人不许碰家目录"的特判——它被表覆盖）。主人 → 全部根；访客/外部用户 → 只有 project grant
 解析出的目录；内置 workspace 没有路径 → 不给根。
 
+### 6c.2 进程隔离：bash 的 OS 沙箱（0068 · P2）
+
+**分界线变了**：P1 之后 agent 的 shell 仍"没有边界"（`python -c "open(config)"` 拦不住，见 6c 威胁模型）；
+P2 起 **macOS 上这条道被 OS 沙箱封住**：`bash` 的命令在 `sandbox-exec` 里跑，
+profile **由同一张 `PATH_RULES` 生成**（`src/sandbox/profile.ts`）——同一张表，两个执行层。
+不支持沙箱的平台（Linux 需 `bubblewrap`、Windows 没有）明确**没有**这层边界（`channels.sandbox = "planned"`）。
+
+- **注入点**：`agent-host` 把 `createBashToolDefinition(cwd, { spawnHook })` 作为**同名 custom tool** 交给
+  `createAgentSession`（Pi 的 `customTools` 按名字覆盖内置定义）。`spawnHook` 只拿到 `{command,cwd,env}`，
+  所以**每轮主体**由 `tool-loadout` 的 `before_agent_start` 写入（与工具集**同一归约**：
+  `reduceTurnOrigin` + `pathSubjectOfActor`），spawnHook 用 `env.PI_SESSION_ID` 取回；取不到 = guest（最严）。
+- **profile 形状**：`(deny default)` → essentials（`process*`/`signal`/`file-read*`/`sysctl-read`/
+  `mach-lookup`/`ipc-posix*`/`system-socket`/`/dev/null`）→ 规则 deny → 写 allow-only → 网络。
+  **顺序即语义**：宽 `(allow file-read*)` 在该层所有 `(deny file-read*)` 之前（seatbelt 后匹配者胜）。
+- **路径必须 realpath**：macOS 的 `/var` → `/private/var` 是符号链接，`(subpath "/var/…")` 匹配不到实际访问
+  （实测：不 realpath 时 deny 整块失效——guest 能读 `config`、agent 能读 `~/.ssh`）。
+- **主体差异**：guest/none → 读=只 cwd（先整块 deny LIFEOS 再 allow cwd）、写=只 cwd；
+  agent/owner → 读=按规则 deny 集、写=cwd + `agents/<自己>/**` + TMPDIR + `/dev/null`（write-guard 仍是第一层）。
+- **网络**：默认 **拒外网、放行 loopback**（本地测试/开发服务器要它）。
+  `config/sandbox.json` 的 `{"network":"allow"}`（**owner-only 写**；坏值/坏 JSON → deny + warn）放开外网，
+  但**仅对 agent/owner**；guest/none 永远只有 loopback。**没有域名白名单**——seatbelt 不能按域名过滤，
+  要做就得引入本地代理（srt 的做法），登记 todo。
+  代价（要说清）：默认 deny 下 agent 的 `pnpm install` / `git push` / `curl` 外网**失败**。
+- **fail-closed**：profile 生成抛错或 darwin 上 `sandbox-exec` 不存在 → spawnHook 抛错、该次 bash 直接失败，
+  **不降级裸跑**。Linux/Windows → 不包裹 + 启动 warn 一次。
+- **覆盖与测试**：`channels.sandbox` 平台化（darwin → `enforced`，其它 → `planned`）；
+  `test/sandbox-profile.test.mjs` 断言"每条规则的 deny 都进了 profile、加一行规则就多一条 deny、顺序正确"；
+  `test/sandbox-e2e.test.mjs` 真跑 A1（python 读 config 失败）、A2（外网被拒/loopback 通）、
+  A3（`git status`/`node -e` 正常）、A9（agent 读 `~/.ssh` 拒；guest 读 cwd 可以、读 LIFEOS 其它拒）。
+
 ## 6d 生效性（D3）
 
 - **禁用用户**：`status=disabled` 与"吊销该用户全部 `guest_tokens` / `user_sessions`"在**同一事务**；

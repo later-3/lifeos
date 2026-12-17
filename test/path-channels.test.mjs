@@ -14,6 +14,9 @@ import { join } from "node:path";
 import { installHome } from "../src/home.ts";
 import { PATH_CHANNELS, PATH_RULES, enforcedChannels, pathPolicyFor } from "../src/authorize/path.ts";
 import { bashReadVerdict, readPathVerdict } from "../src/tool-guard.ts";
+import { spawnSync } from "node:child_process";
+import { sandboxBinaryOf } from "../src/authorize/path.ts";
+import { wrapBashCommand } from "../src/sandbox/wrap.ts";
 import { decideBash, decideWrite } from "../src/write-guard.ts";
 
 const AGENT = { kind: "agent", agentId: "coder" };
@@ -31,6 +34,8 @@ before(async () => {
   await mkdir(join(osHome, ".ssh"), { recursive: true });
   await writeFile(join(osHome, ".ssh", "id_rsa"), "PRIVATE");
   await writeFile(join(osHome, ".netrc"), "machine example.com");
+  guestCwd = join(base, "guest-cwd");
+  await mkdir(guestCwd, { recursive: true });
   savedHome = process.env.HOME;
   savedLifeos = process.env.LIFEOS_HOME;
   process.env.LIFEOS_HOME = home;
@@ -42,6 +47,9 @@ after(() => {
 });
 
 /** 每条规则的"样本路径"——缺一条就说明这张表没法被逐格验证（测试会红）。 */
+/** guest 的沙箱 cwd：只放行它，样本路径都在它之外（这样"能读"就等于规则没生效）。 */
+let guestCwd;
+
 const samples = () => ({
   config: join(home, "config", "models.json"),
   state: join(home, "state", "guest.db"),
@@ -102,9 +110,12 @@ test("`planned` 只允许出现在 sandbox 通道（本轮 P2 才实现；别的
       assert.ok(coverage === "enforced" || coverage === "planned", `规则 ${rule.id}/${channel} 的覆盖值非法：${coverage}`);
       if (coverage === "planned") {
         assert.equal(channel, "sandbox", `规则 ${rule.id} 把 ${channel} 声明成 planned：它必须么接上（enforced）要么别声明`);
+        assert.equal(sandboxBinaryOf(), undefined, "只有平台没有 OS 沙箱时 sandbox 才允许 planned");
       }
     }
-    assert.equal(rule.channels.sandbox, "planned", "sandbox 由 P2 实现，本轮只能 planned");
+    // 0068：sandbox 在支持的平台上必须是 enforced（并且下面真跑）；不支持的平台上才是 planned。
+    assert.equal(rule.channels.sandbox, sandboxBinaryOf() !== undefined ? "enforced" : "planned",
+      "sandbox 通道的声明要跟平台能力一致（不把没做写成做了）");
   }
 });
 
@@ -118,8 +129,16 @@ test("声明 enforced ⇒ 真实入口必须拦得住（规则 × 通道全矩�
   for (const rule of PATH_RULES) {
     const path = byId[rule.id];
     for (const channel of PATH_CHANNELS) {
-      if (channel === "sandbox") continue;
       if (rule.channels[channel] !== "enforced") continue;
+      if (channel === "sandbox") {
+        // 0068 · A4：sandbox 通道**真跑**——guest 的 profile 里这条规则应当拒掉样本路径。
+        const command = wrapBashCommand({ command: `cat "${path}"`, cwd: guestCwd, env: {} }, {
+          lifeosHome: home, osHome, subjectOf: () => ({ kind: "guest" }),
+        });
+        const run = spawnSync("/bin/bash", ["-lc", command], { encoding: "utf8" });
+        assert.notEqual(run.status, 0, `规则 ${rule.id} 声明 sandbox=enforced，但 guest 在沙箱里读到了 ${path}（stdout=${run.stdout}）`);
+        continue;
+      }
       const probe = channelProbe[channel];
       const result = await probe(path, AGENT);
       assert.equal(result.blocked, true, `规则 ${rule.id} 声明 ${channel}=enforced，但该通道放行了 ${path}`);
@@ -130,10 +149,10 @@ test("声明 enforced ⇒ 真实入口必须拦得住（规则 × 通道全矩�
   }
 });
 
-test("enforcedChannels()：五个接线通道 + sandbox planned（构造函数本身也是判据）", () => {
+test("enforcedChannels()：五个接线通道 + sandbox 跟平台（构造函数本身也是判据）", () => {
   const channels = enforcedChannels();
   assert.deepEqual(Object.keys(channels).sort(), [...PATH_CHANNELS].sort());
-  assert.equal(channels.sandbox, "planned");
+  assert.equal(channels.sandbox, sandboxBinaryOf() !== undefined ? "enforced" : "planned");
   for (const channel of PATH_CHANNELS) {
     if (channel !== "sandbox") assert.equal(channels[channel], "enforced");
   }
