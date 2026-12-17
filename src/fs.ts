@@ -5,6 +5,7 @@
 import { readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { resolveHome } from "./home.ts";
+import { pathPolicy, type PathSubject } from "./authorize/path.ts";
 
 /** 树/内容读取的最大尺寸：超过则截断并标记（性能红线，P1.3）。 */
 export const MAX_CONTENT_BYTES = 2 * 1024 * 1024;
@@ -44,22 +45,19 @@ export async function registerRoot(path: string): Promise<{ roots: string[] } | 
 }
 
 /** 读/列/集的授权范围（由 `src/authorize/fs.ts` 按 principal 算出来）。 */
-export type FsScope = { owner: boolean; roots: string[] };
+export type FsScope = { owner: boolean; roots: string[]; subject: PathSubject };
 
 /**
- * 越权检查（唯一入口）：先判"非主人不许碰 LIFEOS_HOME"，再判"落在某个根内"。
+ * 越权检查（唯一入口）：**路径判据**走 `authorize/path.ts` 的 `pathPolicy`（0063，与工具读/写同源），
+ * 再判"落在某个根内"（根是输入：`fsScopeFor` 算出来的可访问目录）。
  *
- * 为什么家目录要单列一条：默认根就是家目录，如果不硬拒，`guardWithinRoots` 会理所当然地放行 ——
- * 那正是 2026-12-10 那个洞（访客能列 `agents/`、`state/`）。这条与"根"无关，只与"你是谁"有关。
+ * 删掉的是原来那条"非主人不许碰 LIFEOS_HOME"特判——它现在由声明表覆盖（config/state/users/… 对
+ * guest 一律 none）；"根"这一层仍保留：它是 guest 的**授权范围**，不是第二份判据。
  */
 function guardPath(path: string, scope: FsScope): string | FsError {
   const target = resolve(path);
-  if (!scope.owner) {
-    const home = resolve(resolveHome());
-    if (target === home || target.startsWith(home.endsWith(sep) ? home : home + sep)) {
-      return { code: "forbidden", message: "不能访问 Life OS 家目录", status: 403 };
-    }
-  }
+  const decision = pathPolicy(scope.subject, "read", { path: target, roots: scope.roots });
+  if (!decision.allowed) return { code: "forbidden", message: decision.reason, status: 403 };
   return guardWithinRoots(target, scope.roots);
 }
 
@@ -75,9 +73,9 @@ function guardWithinRoots(path: string, roots: string[]): string | FsError {
 /** 列目录（树用）：目录优先、字母序、含点文件。 */
 export async function listTree(
   path: string,
-  scope: FsScope = { owner: true, roots: [] },
+  scope: FsScope = { owner: true, roots: [], subject: { kind: "owner" } },
 ): Promise<{ path: string; entries: TreeEntry[] } | FsError> {
-  const effective = scope.owner ? { owner: true, roots: await readRoots() } : scope;
+  const effective = scope.owner ? { ...scope, owner: true, roots: await readRoots() } : scope;
   const target = guardPath(path, effective);
   if (typeof target !== "string") return target;
   const info = await stat(target).catch(() => undefined);
@@ -96,9 +94,9 @@ export async function listTree(
 /** 读文件（查看器用）：截断 / 二进制检测（P1.3）。 */
 export async function readContent(
   path: string,
-  scope: FsScope = { owner: true, roots: [] },
+  scope: FsScope = { owner: true, roots: [], subject: { kind: "owner" } },
 ): Promise<{ path: string; fileName: string; content: string; size: number; truncated: boolean; isBinary: boolean } | FsError> {
-  const effective = scope.owner ? { owner: true, roots: await readRoots() } : scope;
+  const effective = scope.owner ? { ...scope, owner: true, roots: await readRoots() } : scope;
   const target = guardPath(path, effective);
   if (typeof target !== "string") return target;
   const info = await stat(target).catch(() => undefined);
@@ -122,7 +120,7 @@ export async function readContent(
 /** 选择器专用：任意路径只列**子目录名**（不读文件、不校验根——它是注册根的入口）。 */
 export async function browse(
   path?: string,
-  scope: FsScope = { owner: true, roots: [] },
+  scope: FsScope = { owner: true, roots: [], subject: { kind: "owner" } },
 ): Promise<{ path: string; parent: string | null; dirs: string[] } | FsError> {
   // 非主人的选择器只能在自己被授权的根里走（否则它就成了"列全盘"的入口）。
   const raw = (path ?? "").trim() === "" ? resolveHome() : path!;

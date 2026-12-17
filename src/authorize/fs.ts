@@ -8,8 +8,10 @@ import type { Principal } from "../identity.ts";
 import { grantsOf } from "../grants.ts";
 import { resolveProjectTarget } from "../projects.ts";
 import { isOwnerPrincipal, principalKey } from "./types.ts";
+import { pathSubjectOf, type PathSubject } from "./path.ts";
 
-export type FsScope = { owner: boolean; roots: string[] };
+/** 路径判定的主体（0063）：`fs.ts` 的 guardPath 调 `pathPolicy(subject, "read", …)`。 */
+export type FsScope = { owner: boolean; roots: string[]; subject: PathSubject };
 
 /**
  * 根列表：
@@ -20,9 +22,9 @@ export type FsScope = { owner: boolean; roots: string[] };
  * 所以"只授了 workspace"的访客拿到的是**空数组** —— 这是正确结果：他没有可浏览的目录。
  */
 export async function fsScopeFor(principal: Principal): Promise<FsScope> {
-  if (isOwnerPrincipal(principal)) return { owner: true, roots: [] };   // roots 由调用方用 readRoots() 填
+  if (isOwnerPrincipal(principal)) return { owner: true, roots: [], subject: { kind: "owner" } };   // roots 由调用方用 readRoots() 填
   const key = principalKey(principal);
-  if (key === undefined) return { owner: false, roots: [] };
+  if (key === undefined) return { owner: false, roots: [], subject: pathSubjectOf(principal) };
   const roots = new Set<string>();
   for (const grant of grantsOf(key.principalType, key.principalId)) {
     if (grant.resourceType !== "project") continue;
@@ -32,5 +34,5 @@ export async function fsScopeFor(principal: Principal): Promise<FsScope> {
     if (target?.path === undefined) continue;     // 内置 workspace 没有路径：不给
     roots.add(resolve(target.path));
   }
-  return { owner: false, roots: [...roots] };
+  return { owner: false, roots: [...roots], subject: pathSubjectOf(principal) };
 }

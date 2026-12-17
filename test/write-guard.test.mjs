@@ -175,13 +175,15 @@ test("G6 相对路径按 cwd 解析（不能靠相对路径绕过）", async () 
   assert.equal(verdict.allow, false, `相对路径也必须被解析出来：${JSON.stringify(verdict)}`);
 });
 
-test("G7 守卫不误伤：程序写 logs/ state/ 不经过工具层（只断言判据对它们也不拦）", async () => {
+test("G7 路径机制：logs/（未受保护）仍放行；state/ 归声明表 → 拒（0063 的行为变更，理由带 rule id）", async () => {
   const home = await gitHome();
   const task = await taskWithWorktrees(home);
-  // logs/ state/ 在 .gitignore 里且未 tracked → git 看不见 → 允许
-  for (const target of [join(home, "logs", "backend-2026-11-20.jsonl"), join(home, "state", "session-views.json")]) {
-    assert.deepEqual(await decide(home, task.id, target), { allow: true }, target);
-  }
+  // logs/ 不在 PATH_RULES 里、且在 .gitignore 中未 tracked → 判据④ 放行（程序/工具写的结果）
+  assert.deepEqual(await decide(home, task.id, join(home, "logs", "backend-2026-11-20.jsonl")), { allow: true });
+  // state/ 进表（0063 拍板：agent none）→ 拒，理由必须能看出是哪条规则
+  const denied = await decide(home, task.id, join(home, "state", "session-views.json"));
+  assert.equal(denied.allow, false, JSON.stringify(denied));
+  assert.match(denied.reason, /state/, "拒绝理由带 rule id（可查）");
 });
 
 // ── bash 8 类漏（02-design §2.4 的表，逐条红测）──────────────────────────
@@ -748,7 +750,7 @@ test("R5 memory/user/default/data/memos.db-wal → 拒（真实布局，中间�
   }
 });
 
-test("R6 memory/user/default/daemon/x → 拒（**且必须是 PROGRAM_ONLY 拒的，不是判据⑤兜底**）", async () => {
+test("R6 memory/user/default/daemon/x → 拒（**且必须是声明表 memory-runtime 拒的，不是判据⑤兜底**）", async () => {
   const home = await gitHome();
   const task = await taskWithWorktrees(home);
   for (const rel of ["memory/user/default/daemon/x", `agents/${ctx.agentId}/memory/user/default/skills/s.md`]) {
@@ -757,13 +759,13 @@ test("R6 memory/user/default/daemon/x → 拒（**且必须是 PROGRAM_ONLY 拒�
     // 说清这条为什么要断言**理由**：实测 `memory/user/default/daemon/x` 在 `.gitignore` 里
     // **没有**对应条目（`**/memory/daemon/` 要求 daemon 紧邻 memory，`git check-ignore` 返回 not ignored），
     // 所以修好之前它也是"被拒"的——但拒它的是**判据⑤兜底**（落主区一律拒），不是程序专属目录那条。
-    // 绿得对、理由不对 = 换一个"在 .gitignore 里"的路径就会漏。断言理由把它钉在 PROGRAM_ONLY 上。
+    // 绿得对、理由不对 = 换一个"在 .gitignore 里"的路径就会漏。断言理由把它钉在声明表上。
     //
     // 而真实布局确实是 `memory/user/default/daemon`（`~/.lifeos` 实测存在，见
     // `evidence/p5-coexist-probe.md`），所以放宽正则让四条都允许中间层：与真实布局一致，
     // 且比 `.gitignore` 严一档（少漏比多漏好）。
     // 活性：去掉正则的中间层 → 这条红；去掉整条 memory 规则 → 这条也红。
-    assert.match(verdict.reason, /记忆库/, `必须是 PROGRAM_ONLY 拒的（理由要提记忆库），实际：${verdict.reason}`);
+    assert.match(verdict.reason, /记忆库/, `必须是声明表拒的（理由要提记忆库），实际：${verdict.reason}`);
   }
 });
 

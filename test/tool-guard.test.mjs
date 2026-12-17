@@ -24,10 +24,13 @@ import { createHostedResourceLoader } from "../src/agent-host.ts";
 import { buildPromptParts } from "../src/assembly.ts";
 import { parseOrigin, TURN_ORIGIN_ENTRY } from "../src/turn-origin.ts";
 import {
-  bashSessionVerdict, decideToolCall, reduceTurnOrigin, sessionPathVerdict,
+  bashReadVerdict, decideToolCall, readPathVerdict, reduceTurnOrigin,
 } from "../src/tool-guard.ts";
 
 const HOME = "/tmp/lifeos-guard-home";
+/** 直调低层 helper 时用的主体（与 decideToolCall 的 actor 同形；0063 起判定要主体）。 */
+const OWNER = { kind: "owner" };
+const GUEST = { kind: "guest" };
 const CWD = "/tmp/lifeos-guard-home";
 const SESSION_FILE = `${HOME}/agents/coder/projects/lifeos/sessions/2026-12-15_x.jsonl`;
 
@@ -109,22 +112,22 @@ test("G3 bash：cat 绝对路径 / cd 进 sessions / 变量与通配都 block", 
     assert.equal(verdict?.block, true, `应拦：${command}`);
   }
   // 普通命令放行
-  assert.equal(bashSessionVerdict({ home: HOME, cwd: CWD, command: "git status && pnpm test" }), undefined);
+  assert.equal(bashReadVerdict({ home: HOME, cwd: CWD, command: "git status && pnpm test", subject: OWNER }), undefined);
 });
 
 // ── G4 祖先根 ──────────────────────────────────────────────────────────
 
 test("G4 grep/find 的根是 sessions 祖先也 block；ls 不拦祖先（它不递归）", () => {
-  assert.equal(sessionPathVerdict({ home: HOME, cwd: CWD, toolName: "grep", raw: HOME })?.block, true,
+  assert.equal(readPathVerdict({ home: HOME, cwd: CWD, subject: OWNER, toolName: "grep", raw: HOME })?.block, true,
     "grep 缺省根 = cwd = 家目录 → 会递归读进 sessions");
-  assert.equal(sessionPathVerdict({ home: HOME, cwd: CWD, toolName: "grep", raw: `${HOME}/agents` })?.block, true);
-  assert.equal(sessionPathVerdict({ home: HOME, cwd: CWD, toolName: "find", raw: `${HOME}/agents/coder/projects` })?.block, true);
-  assert.equal(sessionPathVerdict({ home: HOME, cwd: CWD, toolName: "ls", raw: HOME }), undefined,
+  assert.equal(readPathVerdict({ home: HOME, cwd: CWD, subject: OWNER, toolName: "grep", raw: `${HOME}/agents` })?.block, true);
+  assert.equal(readPathVerdict({ home: HOME, cwd: CWD, subject: OWNER, toolName: "find", raw: `${HOME}/agents/coder/projects` })?.block, true);
+  assert.equal(readPathVerdict({ home: HOME, cwd: CWD, subject: OWNER, toolName: "ls", raw: HOME }), undefined,
     "ls 只按字面：它只列一层名字，不递归");
-  assert.equal(sessionPathVerdict({ home: HOME, cwd: CWD, toolName: "ls", raw: `${HOME}/agents/coder/projects/lifeos/sessions` })?.block, true,
+  assert.equal(readPathVerdict({ home: HOME, cwd: CWD, subject: OWNER, toolName: "ls", raw: `${HOME}/agents/coder/projects/lifeos/sessions` })?.block, true,
     "直接指到 sessions 目录本身仍拦");
   // 理由可行动：说清把搜索根指到具体目录
-  assert.match(sessionPathVerdict({ home: HOME, cwd: CWD, toolName: "grep", raw: HOME }).reason, /具体目录/);
+  assert.match(readPathVerdict({ home: HOME, cwd: CWD, subject: OWNER, toolName: "grep", raw: HOME }).reason, /具体目录/);
 });
 
 // ── G5 身份降权 ────────────────────────────────────────────────────────

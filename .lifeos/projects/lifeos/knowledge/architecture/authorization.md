@@ -26,6 +26,7 @@ grants(id, resource_type, resource_id, principal_type, principal_id, role, expir
 | session | `session.ts` | **看会话自己的 `owner_principal`**；别人一律拒（有 agent 级 grant 也不放行） |
 | project | `project.ts` | 项目 grant 或所属 Agent 的 grant；`write/run` 要 editor 起 |
 | tool | `tool.ts` | 按**角色**下发工具集；显式 tool grant 覆盖 |
+| path | `path.ts` | **声明表 `PATH_RULES` + `pathPolicy`**（0063）：工具读、工具写、`/api/fs` 共用；见 §6c |
 
 主人 = `anonymous-local`（回环 + 未开登录）或 `user.isOwner`（`users.kind === "owner"`）。
 
@@ -80,15 +81,40 @@ node --experimental-strip-types <task>/evidence/d2-browser.mjs      # 8 条：�
 取"最高角色"的原因：capabilities 是界面级开关（顶部菜单/写按钮），不是某个资源上的判定；
 具体资源仍由 `canSee()` 逐次判。
 
-## 6c 文件浏览（`/api/fs/*`）：按 principal 过滤
+## 6c 路径 / 文件权限：声明表 + 单一判据（0063）
 
-- **主人**（本机 / 登录主人）→ 全部根（`readRoots()`：家目录 + 用户加过的根），行为与从前一致。
-- **访客 / 外部用户** → 只有 `grant(project)` 覆盖的项目目录（`resource_id = agent/project` 解析成真实路径）；
-  内置 `workspace` 没有文件系统路径 → **不给**；没有 project grant → `roots: []`。
-- **硬拒绝**：非主人访问 `LIFEOS_HOME` 内任何路径（`config/`、`state/`、`agents/`、`sessions/`）→ **403 `forbidden`**，
-  **不因为"它在某个根里面"就放行**（洞就出在这里：默认根 = 家目录）。
-- `POST /api/fs/roots`（加根）非主人 → 403；`browse`（目录选择器）也必须落在自己的根内。
-- 实现：`src/authorize/fs.ts` 的 `fsScopeFor()` + `src/fs.ts` 的 `guardPath()`（唯一硬判据）+ `server.ts` 五条路由。
+**唯一判据**：`src/authorize/path.ts` 的 `pathPolicy(subject, action, {path, roots?})`。
+工具读（`read/grep/find/ls`，以及 `bash/powershell` 的**读方向**）、工具写（`write-guard` 的判据③）、`/api/fs`
+三个调用点都只调它；`canSee(principal, action, {type:"path", path})` 也分发到同一函数。
+
+**声明表 `PATH_RULES`**（受保护路径只在这里出现一次；加一行 = 加一个受保护目录）：
+
+| id | 对应路径（相对家目录） | owner | agent | guest | none |
+|---|---|---|---|---|---|
+| config | `config/` 下 | rw | none | none | none |
+| state | `state/` 下 | rw | none | none | none |
+| users | `users/` 下 | rw | none | none | none |
+| sessions | 会话目录（agents → projects → sessions） | **none** | **none** | **none** | **none** |
+| memory-runtime（三行：agents / projects / 全局 memory 的 data·daemon·skills·logs） | 各处记忆库运行时 | rw | none | none | none |
+| memory | `agents/<id>/memory/` 下（除运行时） | rw | self：read | none | none |
+| worktree-marker | `.lifeos-worktree.json` | rw | none | none | none |
+
+判定：解析成绝对路径 → 家目录内按**最具体**命中的规则（`memory-runtime` 先于 `memory`）；命中即按 `allow`；
+不命中时 owner/agent 放行、guest 仅在其**可访问根**内（`/api/fs` 的 roots 来自 `fsScopeFor`，工具侧是会话 cwd）、
+无 origin 只读放行；**fail-closed**：路径非绝对 / 主体认不出 / 规则匹配抛错 → 拒 + warn。
+拒绝理由一律带 `path policy: … 命中规则 <id>（…）—— <why>`（可查"被哪条规则拒的"）。
+
+**威胁模型（不要把它当比它更强的东西）**：
+- **guest / 外部用户 = 不可信**：表内规则 + 可访问根之外一律拒（工具与 `/api/fs` 两条路都测）。
+- **owner / agent（我们自己的 AI）= 可信**：默认放行；表内对 agent 的 none 是**纵深**，不是 agent 的硬边界
+  —— agent 有 `bash`，shell 边界是独立问题（todo #170；`python -c "open(...)"` 这类评估型命令挡不住）。
+  **不得**在文档/回执里把"agent 被表拦"说成"agent 被制度性限权"。
+- **shell 读方向**：`bash/powershell` 的命令串也过表（段解析 + 变量展开 + 原文兜底）；"解析不出"按原文命中处理。
+- **sessions/ 对所有人 none（含主人）**：读会话用 `lifeos_session_read` 或界面。
+
+**`/api/fs`**：roots 仍由 `fsScopeFor(principal)` 提供（输入），路径判定改用 `pathPolicy`
+（删掉了原来"非主人不许碰家目录"的特判——它被表覆盖）。主人 → 全部根；访客/外部用户 → 只有 project grant
+解析出的目录；内置 workspace 没有路径 → 不给根。
 
 ## 6d 生效性（D3）
 

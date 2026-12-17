@@ -2340,7 +2340,7 @@ app.use(async (c, next) => {
   const fsScope = async (c: Context) => {
     const principal = resolvePrincipal(c);
     const scope = await fsScopeFor(principal);
-    return scope.owner ? { owner: true, roots: await readRoots() } : scope;
+    return scope.owner ? { ...scope, owner: true, roots: await readRoots() } : scope;
   };
 
   app.get("/api/fs/roots", async (c) => c.json({ roots: (await fsScope(c)).roots }));

@@ -523,3 +523,7 @@
   - `openai/codex`（★138,855，pushed 2026-12-17，Apache-2.0，Rust）：`sandboxing` crate 有 seatbelt `.sbpl` + bwrap + Windows；
     **`PermissionProfile` + `AdditionalPermissionProfile`（每次调用附加）+ `policy_transforms`**、`sandbox_integrity`、`violation`。
   - **修正**：只做文件隔离不够 → **必须加网络维度**（否则能读到的内容可被 `curl` 外传）；读=deny-then-allow，**写=allow-only**。
+
+- [ ] #170（2026-12-17 · 0063 收尾，明说的边界）**agent 的 shell 边界是独立问题**
+  路径声明表对 `bash/powershell` 只做**可枚举的**读方向拦截（段解析 + 原文兜底）；解释器内联代码（如 `python -c`）等评估型命令挡不住。
+  即：agent（含 owner 的 AI）的 shell **不是**被本机制封住的。要不要收 shell 或沙箱化是独立的产品/安全决策，本 Task 不声称已封。

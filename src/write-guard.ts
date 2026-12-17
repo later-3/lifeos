@@ -20,6 +20,7 @@ import { taskDocRootOf } from "./task-doc-path.ts";
 import { HOME_DIR, isRegisteredWorktree, REPO_DIR } from "./task-worktree.ts";
 import { worktreeMountOf } from "./worktree-mount.ts";
 import { resolveTaskDir } from "./tasks.ts";
+import { pathPolicy } from "./authorize/path.ts";
 
 const run = promisify(execFile);
 
@@ -30,44 +31,10 @@ export type GuardScope = { agentId: string; projectId: string;
    */
   featureId?: string };
 
-/**
- * 程序专属目录：**只有程序写**，Agent 一律拒（判据 ③，在「git 看不见就放行」之前）。
- *
- * 这份清单**逐条对着 `.lifeos/.gitignore` 抄**，不自己发明（reviewer 2026-11-19 要求）：
- *
- * | .gitignore 行 | 条目 | 为什么必须拒 |
- * |---|---|---|
- * | 5  | `config/` | `models.json` 有 9 个 provider 的明文 apiKey；写坏 = 全部 Agent 无法调模型 |
- * | 10 | `** /projects/<pid>/sessions/` | Agent 若写这个，能造假的会话 JSONL，**污染会话原始记录** |
- * | 11 | `** /memory/(…)/data/` | 记忆库二进制（sqlite 同族），写坏 = 记忆丢失 |
- * | 12 | `** /memory/daemon/` | 记忆守护进程的运行时目录 |
- * | 13 | `** /memory/skills/` | 同上 |
- * | 14 | `** /memory/logs/` | 同上 |
- *
- * 不在这份清单里的 ignored 目录（`logs/` `state/` `tmp/` `attachments/` `reference/`
- * `tasks/<NNNN>/evidence/` …）走判据 ④ 放行——那些是程序/工具写的结果，Agent 写它们不算绕过检视。
- */
-const PROGRAM_ONLY: Array<{ pattern: RegExp; why: string }> = [
-  { pattern: /^config(\/|$)/, why: "config/ 只由程序写：models.json 含明文 apiKey，写坏会让所有 Agent 无法调模型（配模型走 PUT /api/agents/<id>/config）" },
-  { pattern: /projects\/[^/]+\/sessions(\/|$)/, why: "sessions/ 是会话原始记录（JSONL），Agent 写它会污染对话正文" },
-  // **中间层必须允许**（e2e 2026-11-19 抓出）：`.gitignore:23` 是 `**/memory/**/data/` 形态，
-  // 真实布局是 `memory/user/default/data/memos.db-wal`——写成 `memory/(data|daemon|...)` 只匹配紧邻层，
-  // 会把真实布局漏掉（第一版就是这么错的）。四个名字统一放宽，与 .gitignore 的 `**` 语义对齐。
-  { pattern: /memory\/(.*\/)?(data|daemon|skills|logs)(\/|$)/, why: "memory 的 data/daemon/skills/logs 是记忆库的运行时存储，写坏 = 记忆丢失" },
-  // `.gitignore:43` 根级 `.lifeos-worktree.json`：工作区的**注册标记**，只由建工作区的动作写。
-  // 它本身不构成 mount（`worktreeMountOf` 只看目录名），所以"不加固也无害"；
-  // 但它正好是"伪造工作区"那条路的**第一步**——守卫在工具执行前跑，拒掉这一次就等于
-  // 让"先造 marker 再写假树"永远走不通（鸡生不出蛋）。
-  { pattern: /^\.lifeos-worktree\.json$/, why: "工作区注册标记，只由建工作区的动作写" },
-];
-
-/** 命中程序专属目录？返回原因，否则 undefined。`relative` 是相对家目录仓根的路径（POSIX 分隔符）。
- *  导出给测试与探针用：要能断言"这条路径命中的是 PROGRAM_ONLY，不是判据⑤兜底"（`R6`）。 */
-export function programOnlyOf(relative: string | undefined): string | undefined {
-  if (relative === undefined) return undefined;
-  for (const entry of PROGRAM_ONLY) if (entry.pattern.test(relative)) return entry.why;
-  return undefined;
-}
+/** 路径维度（0063）：受保护目录**只在 `authorize/path.ts` 的 `PATH_RULES` 出现一次**。
+ *  本文件不再维护第二张清单：判据③直接问 `pathPolicy`（与工具读、`/api/fs` 同源）。
+ *  原 `PROGRAM_ONLY` 的四类（config / sessions / memory 运行时 / worktree marker）已逐条搬进声明表；
+ *  迁移时的语义保持：`memory` 运行时仍是"写也拒"（表里 `memory-runtime` 对 agent 是 none）。 */
 
 export type WriteVerdict = { allow: true } | { allow: false; reason: string };
 
@@ -367,18 +334,12 @@ export async function decideWrite(input: {
     }
   }
 
-  // ③ 程序专属目录：`config/`、`sessions/`、`memory/{data,daemon,skills,logs}/` —— 一律拒。
-  //    清单逐条对着 `.lifeos/.gitignore` 抄（见 `PROGRAM_ONLY`），**必须先于**判据 ④：
-  //    这些坑全在 `.gitignore` 里，靠 ④ 拦不住（`G9`/`N3`/`N4` 锁住这个顺序）。
-  const relative = repoRelative(home, target);
-  const programOnly = programOnlyOf(relative);
-  if (programOnly !== undefined) {
-    const isConfig = /^config(\/|$)/.test(relative ?? "");
-    return {
-      allow: false,
-      reason: `拒绝写入 ${target}\n原因：${programOnly}。`
-        + (isConfig ? "\n配模型请用 PUT /api/agents/<id>/config。" : ""),
-    };
+  // ③ 路径维度（0063）：**判据只有 `pathPolicy`**（`authorize/path.ts` 的声明表）。
+  //    受保护目录只在那里出现一次；本判据**必须先于**判据 ④：这些坑全在 `.gitignore` 里，
+  //    靠 ④ 拦不住（`G9`/`N3`/`N4` 锁住这个顺序）。主体固定是"该 Agent"——write-guard 只跑在 Agent 的 tool_call 上。
+  const pathDecision = pathPolicy({ kind: "agent", agentId: scope.agentId }, "write", { path: target });
+  if (!pathDecision.allowed) {
+    return { allow: false, reason: `拒绝写入 ${target}\n原因：${pathDecision.reason}。` };
   }
 
   // ④ git 完全看不见（ignored 且未 tracked）→ 允许：外部克隆与运行数据。
