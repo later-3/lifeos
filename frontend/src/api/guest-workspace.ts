@@ -65,6 +65,8 @@ export function sessionRowOf(row: GuestOwnerSessionRow): SessionRow {
     },
     activity: (row.activity ?? { state: "idle" }) as RowActivity,
     isDefault: row.isDefault === true,
+    // T2 · 0061：访客会话的属主都是 AI（人的实体先只做 owner），这里显式给 ai。
+    entityKind: "ai",
   };
 }
 

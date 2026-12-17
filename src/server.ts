@@ -31,7 +31,7 @@ import { referencedImagePaths, referencedImagePathsOfFiles } from "./attachment-
 import { railTicksOf } from "./rail-ticks.ts";
 import { pageSlice } from "./session-page.ts";
 import { bindProject, cwdOfProject, listAgentProjects, projectOverview, readProjectManifest, readProjectManifests, resolveProjectTarget, unbindProject, type ProjectTarget } from "./projects.ts";
-import { archiveAgent, createAgent, listAgents, readAgent, writeAgent, type AgentDefinition } from "./agents.ts";
+import { agentKindOf, archiveAgent, createAgent, ensureOwnerEntity, listAgents, listEntities, readAgent, writeAgent, type AgentDefinition } from "./agents.ts";
 import {
   MAX_AVATAR_BYTES, avatarExists, normalizeName, readProfile, readProfileAvatar, storeProfileAvatar, writeProfile,
 } from "./profile.ts";
@@ -149,6 +149,7 @@ const agentConfigPath = (id: string) => join(agentsRoot(), id, "projects", "work
 
 import { problem } from "./problem.ts";
 import { dispatchToSession } from "./session-dispatch.ts";
+import { appendHumanMessage } from "./human-session.ts";
 import { clearQueued, moveQueued, readQueue, removeQueued, updateQueued } from "./session-queue.ts";
 import { markNoticesRead, readNotices, unreadCountOf } from "./notices.ts";
 import { isSafeSegment } from "./safe-segment.ts";
@@ -297,6 +298,24 @@ app.use(async (c, next) => {
     const agent = await readAgent(c.req.param("id"));
     if (agent === undefined || agent.archivedAt !== undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
     return c.json(agent);
+  });
+
+  /*
+   * 实体名册（T1 · 0060）：ai + human，每项与 `GET /api/agents` **同形状** + `kind`。
+   *
+   * - `GET /api/agents` 一个字不改（仍只 ai、仍无 `kind` 字段）；这名册是新端点（T4 的 UI 以后消费它）；
+   * - 调前 `ensureOwnerEntity()`（幂等）：保证 owner 恒在名册里；
+   * - **owner-only**：不进 `PRINCIPAL_SCOPED`（默认 owner 闸就 403），处理器再判一次（第二刀，与写接口同款）。
+   */
+  app.get("/api/entities", async (c) => {
+    const principal = resolvePrincipal(c);
+    if (!isOwnerPrincipal(principal)) {
+      const error = problem("forbidden", "这个接口只允许主人使用", 403);
+      return c.json(error.body, error.status);
+    }
+    await ensureOwnerEntity();
+    const items = (await listEntities()).map((record) => ({ ...record, kind: agentKindOf(record) }));
+    return c.json({ items });
   });
 
   // —— 全局工作台（S1）：三条只读查询 ——
@@ -902,6 +921,12 @@ app.use(async (c, next) => {
     if (!(await sessionExists(agent.id, c.req.param("sessionId")))) {
       const error = problem("session_not_found", "找不到这个会话", 404); return c.json(error.body, error.status);
     }
+    /*
+     * 人的会话没有回合（T2 · 0061）：JSONL 的对账判据（`readTurnVerdict`）把"最后一条 user 后没有
+     * assistant"读成 `lost`——那是 AI 会话的语义。对人的会话，同一份文件只是消息记录，恒回 `{turn:null}`，
+     * 否则界面会把"人自己说的话"渲染成"上一轮失败/可重发"。
+     */
+    if (agentKindOf(agent) === "human") return c.json({ turn: null });
     return c.json(await turnLastOf(agent.id, c.req.param("sessionId")));
   });
 
@@ -975,6 +1000,28 @@ app.use(async (c, next) => {
     const state = await getSession(agent.id, sessionId, await cwdOfSession(agent, sessionId));
     if (state === undefined) {
       const error = problem("session_not_found", "找不到这个会话", 404); return c.json(error.body, error.status);
+    }
+    /*
+     * 人的会话 = **透传**（T2 · 0061）：只追加、不跑模型。
+     *
+     * 判据只认 `agentKindOf`（`src/agents.ts` 的唯一判据；本文件不写 `kind === "human"`——A4 有结构测试）。
+     * 透传分支**不进** `dispatchToSession`：没有回合事件 / running / assistant / 未读（A2 的判据）；
+     * 业务动作在 `src/human-session.ts` 的 `appendHumanMessage()`（唯一实现）。
+     *
+     * T2 只做文本：`behavior`（人的会话没有队列可 drain）/ `images` / 非 user 的 `origin`（T2 不做代发）
+     * 一律 400 —— 静默忽略会让调用方以为排了队 / 发了图 / 别人代说了话。
+     */
+    if (agentKindOf(agent) === "human") {
+      if (body.behavior !== undefined || (Array.isArray(body.images) && body.images.length > 0)) {
+        const error = problem("invalid_request", "人的会话目前只支持文本：不支持 behavior（无队列）与 images", 400);
+        return c.json(error.body, error.status);
+      }
+      if (body.origin !== undefined) {
+        const error = problem("invalid_request", "人的会话目前只接受本人发言（不支持 origin 代发）", 400);
+        return c.json(error.body, error.status);
+      }
+      const appended = appendHumanMessage({ agentId: agent.id, sessionId, text: body.text, session: state });
+      return c.json({ accepted: true, transport: "human", messageId: appended.messageId, turnId: appended.turnId }, 201);
     }
     // 发言权：**只看“这一轮是否在跑”**，不看会话来源（Task 0014 · D4/D6）。
     // 旧实现在这里无条件拒绝对话会话（`peer_conversation_readonly`），

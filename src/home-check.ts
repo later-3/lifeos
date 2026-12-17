@@ -17,6 +17,7 @@ import { scanConflictMarkers } from "./conflict-markers.ts";
 import { isWorktreeMount } from "./worktree-mount.ts";
 import { taskDocRootOf, type TaskScope } from "./task-doc-path.ts";
 import { planHomeSync } from "./home-sync.ts";
+import { agentKindOf } from "./agents.ts";
 import { TEMPLATE_DIR } from "./home.ts";
 
 /** git 子进程封装：失败（非仓/无 git）返回空串，由调用方降级处理。 */
@@ -328,6 +329,12 @@ export async function checkHome(home: string, options: { templateRoot?: string }
     const agent = await readJsonFile(join(agentDir, "agent.json"));
     if (agent === undefined) { errors.push(`Agent 缺少 agent.json：agents/${id}/`); continue; }
     if (agent.id !== id) errors.push(`agent.json 的 id（${String(agent.id)}）与目录（${id}）不一致`);
+    /*
+     * 人实体（T1 · 0060，`kind:"human"`）**不按 AI 模板查**：它只有 agent.json（T1 的边界；
+     * `identity.md` / `AGENTS.md` / `tools` / `memory` / `projects` 都是 AI 的骨架，人的会话骨架归 T2）。
+     * 未知 kind 值仍按 AI 查（`agentKindOf` 只认字面 human）——写错了会在这里暴露。
+     */
+    if (agentKindOf(agent) !== "ai") { counter.n += 1; continue; }
     if (!await isFile(join(agentDir, "identity.md"))) errors.push(`Agent 缺少 identity.md：agents/${id}/`);
     if (await isFile(join(agentDir, "project.json"))) errors.push(`Agent 本身不应有 project.json：agents/${id}/`);
     if (await isDir(join(agentDir, "daily"))) errors.push(`Agent 本身不应有 daily/：agents/${id}/daily`);
