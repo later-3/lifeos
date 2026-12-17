@@ -435,3 +435,13 @@
   协议 §3.7 要求"身份由建工作区的动作写进该工作区，不靠 Agent 传参"——**这条没有全量落地**。
   **要做什么**：① 查建 Task 的路径为什么漏（哪些分支/时机没写 `config.worktree`）；② 补上；③ 存量按 `--fix` 收口一次。
   **判据**：`pnpm worktree:identity --check` → 0 需处理；新建 Task 后立刻检查为"正确"。
+- [ ] #159（2026-12-16 · **用户拍板：A2A 后置**——「他注册进来就是一个用户，用人手发还是他的 Agent 代发我们都不管」）**A2A 双向多轮（对外协议）后置**
+  设计已到 v3（`architect/0010/09-r5-basic-design.md`），被 reviewer 判"改后再审"：5 个 P0 里最重的是
+  `pathPolicy` 撞上现有三套主体（`Principal`/`Actor`/`GuardScope`）+ `write-guard` 五条防线，**等于重做路径权限层**。
+  **为什么后置**：2026-12-16 实测证明「外部用户拿 Bearer 就能进房/单聊」已经满足场景（`architect/0010/10-外部接入实测.md`），
+  A2A 只在"接任意第三方 A2A 生态"时才有额外价值。
+  **重开的触发条件**（满足任一）：① 有真实第三方（非我们教它用 REST 的）要求按 A2A 接入；② 我们要主动接别人的 A2A Agent；
+  ③ 对外要挂 AgentCard 做生态分发。
+  **重开时先读**：v3 的 5 个 P0 + `reviewer/0007/01-background.md` 的「v3 复看」节，别从 v2 重来。
+  参考实现登记：`~/.lifeos/reference/a2a-js`、`a2a-samples`、`a2a`（规范）；DSH 侧插件对比见 09 文档 §9
+  （`@ryubyte/dsh-a2a` 唯一带 client 但 contextId 不持久；`@amaster.ai/dsh-a2a` 有持久 TaskStore + 重启恢复但**只有 server**）。
