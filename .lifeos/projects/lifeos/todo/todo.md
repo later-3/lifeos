@@ -554,3 +554,11 @@
   现状：`test/pi-api-surface.test.mjs` 钉住导出/钩子/spawnHook/会话 API/默认工具（8 内置）与 `SessionManager.open` 落点。
   约束：**新用到一处 Pi 能力（新钩子、新构造器、新默认值）就在该文件加一条**——探针落后于用法的部分，升级时不会红。
   另外：`codemode` / MCP 仍不启用（本轮确认它们是可选扩展工厂）；要启用时先扩探针、再改 `TOOL_SETS`/registry。
+
+- [ ] #187（2026-12-17 · 0067 收尾；架构师拍板"只留有 A 级来源的两条"）**凭据路径候补清单：拿到 A 级来源再加一行**
+  现状：`PATH_RULES` 只有 `credentials-ssh`（`~/.ssh/**`）与 `credentials-netrc`（`~/.netrc`），两条都是 A 级
+  （srt README 的 `denyRead: ['~/.ssh']`、srt `credential-deny.test.ts:108` 的 `~/.netrc`）。
+  **候补（B 推断，未进表）**：`~/.aws/**`、`~/.gnupg/**`、`~/.config/gcloud/**`、`~/.npmrc`、`~/.git-credentials`、
+  `~/.docker/config.json`、`~/.kube/config`。
+  **判据**：拿到 A 级来源（参考实现的默认 deny 清单，或本机实测证明必须拦）→ 在 `PATH_RULES` 加一行
+  （pattern 用绝对形态）+ `test/path-channels.test.mjs` 的 samples 加一条。协议 §3.13：没有依据不加约束。

@@ -108,20 +108,51 @@ node --experimental-strip-types <task>/evidence/d2-browser.mjs      # 8 条：�
 
 **声明表 `PATH_RULES`**（受保护路径只在这里出现一次；加一行 = 加一个受保护目录）：
 
-| id | 对应路径（相对家目录） | owner | agent | guest | none |
+**pattern 两种形态（0067）**：不带前缀 → **相对 LIFEOS home**（`resolveHome()`，既有规则全部如此）；
+`~` / `$HOME` / `${HOME}` / `/` 开头 → **绝对路径**，前三种展开成 **OS home**（`os.homedir()`）。
+绝对形态是为了家目录之外的凭据路径（否则 `homeRelative()` 返回 undefined 就走"owner/agent 一律放行"）。
+
+| id | 对应路径 | owner | agent | guest | none |
 |---|---|---|---|---|---|
-| config | `config/` 下 | rw | none | none | none |
+| config | `config/` 下（LIFEOS home） | rw | none | none | none |
 | state | `state/` 下 | rw | none | none | none |
 | users | `users/` 下 | rw | none | none | none |
 | sessions | 会话目录（agents → projects → sessions） | **none** | **none** | **none** | **none** |
-| memory-runtime（三行：agents / projects / 全局 memory 的 data·daemon·skills·logs） | 各处记忆库运行时 | rw | none | none | none |
+| memory-runtime（四行：agents / projects / 共享 projects / 全局 memory 的 data·daemon·skills·logs） | 各处记忆库运行时 | rw | none | none | none |
 | memory | `agents/<id>/memory/` 下（除运行时） | rw | self：read | none | none |
 | worktree-marker | `.lifeos-worktree.json` | rw | none | none | none |
+| credentials-ssh | `~/.ssh/` 下（OS home） | rw | none | none | none |
+| credentials-netrc | `~/.netrc`（OS home） | rw | none | none | none |
 
-判定：解析成绝对路径 → 家目录内按**最具体**命中的规则（`memory-runtime` 先于 `memory`）；命中即按 `allow`；
-不命中时 owner/agent 放行、guest 仅在其**可访问根**内（`/api/fs` 的 roots 来自 `fsScopeFor`，工具侧是会话 cwd）、
-无 origin 只读放行；**fail-closed**：路径非绝对 / 主体认不出 / 规则匹配抛错 → 拒 + warn。
-拒绝理由一律带 `path policy: … 命中规则 <id>（…）—— <why>`（可查"被哪条规则拒的"）。
+**凭据两行的证据级别**（写清，别把推断写成"参考实现如此"）：
+- `~/.ssh`：**A** —— srt README:193/268/353/362 的 `denyRead: ['~/.ssh']`「Deny read to SSH directory」；
+- `~/.netrc`：**A** —— srt `test/sandbox/credential-deny.test.ts:108` 把 `~/.netrc` 当凭据文件 feed 进 deny 规则；
+- **候补（B 推断，未进默认表）**：`~/.aws/**`、`~/.gnupg/**`、`~/.config/gcloud/**`、`~/.npmrc`、
+  `~/.git-credentials`、`~/.docker/config.json`、`~/.kube/config`。**判据：拿到 A 级来源（参考实现/实测）再加一行**
+  ——协议 §3.13 不许自创约束；机制已支持（加 pattern 即可）。登记在 `todo`。
+
+判定：解析成绝对路径 → 按**最具体**命中的规则（`patternSpecificity`：第一个 `**` 之前的段数 → 确定段数，
+枚举 `{a,b}` 也算确定段，所以 `memory-runtime` 压过 `memory`）；**同具体度**依次按
+**更严者胜**（none < read < rw，按该主体解出的实际 access）与 **rule id 字典序**定 → **结果与规则在表里的顺序无关**。
+命中即按 `allow`；不命中时 owner/agent 放行、guest 仅在其**可访问根**内（`/api/fs` 的 roots 来自 `fsScopeFor`，
+工具侧是会话 cwd）、无 origin 只读放行；**fail-closed**：路径非绝对 / 主体认不出 / 规则匹配抛错 → 拒 + warn。
+拒绝理由一律带 `path policy: … 命中规则 <id>（…）—— <why>`（可查"被哪条规则拒的"；原文兜底同口径带 rule id）。
+
+**写方向的路径主体 = 这一轮的真实主体（0067 修的真洞）**：`write-guard` 曾写死 `{kind:"agent"}`，
+导致 guest 列在写方向从未生效（访客能往 `config/` 写）。现在 `decideWrite` / `decideBash` 的 `subject` 必填，
+由扩展从会话分支归约：`currentOriginOf → reduceTurnOrigin → pathSubjectOfActor`
+（`reduceTurnOrigin` 在 `src/turn-actor.ts` 一处；`Actor→subject` 只有 `pathSubjectOfActor` 一处）。
+带来的语义恢复：**owner 写 `config/**` 按表放行**（表里就是 owner rw）。
+
+### 6c.1 规则 × 通道覆盖表（0067 · 覆盖诚实）
+
+每条规则自带 `channels: Record<通道, "enforced" | "planned">`（**数据**，不是文档段落；也**不进 `Decision`**）。
+通道：`tool-read` / `tool-write` / `api-fs` / `bash-read` / `bash-write` / `sandbox`。
+本轮前五个 `enforced`、`sandbox: "planned"`（P2 用它生成 sandbox profile）。
+
+**声明 = 实现**由 `test/path-channels.test.mjs` 机器校验：规则 × 通道跑**该通道的真实入口**
+（`readPathVerdict` / `decideWrite` / `pathPolicyFor` / `bashReadVerdict` / `decideBash`），
+声明 enforced 而实测放行 = 红；`planned` 只允许出现在 `sandbox`（别处声明 planned = 藏了一个没接的层）。
 
 **威胁模型（不要把它当比它更强的东西）**：
 - **guest / 外部用户 = 不可信**：表内规则 + 可访问根之外一律拒（工具与 `/api/fs` 两条路都测）。

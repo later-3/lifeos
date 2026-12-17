@@ -1,0 +1,140 @@
+// 0067 · A3：覆盖诚实——规则 × 通道表，**声明 = 实现**。
+//
+// 每张 `PATH_RULES` 行自己声明在哪些通道生效（`channels`）。这个文件不看文档、只看行为：
+// 对每条规则 × 每个声明为 `enforced` 的通道，**用该通道的真实入口**跑一条"该规则应当拒绝"的用例，
+// 断言真的被拒。声明 enforced 而实测放行 = 红（这正是"把表当文档"与"把表当数据"的区别）。
+//
+// 覆盖矩阵的边界（诚实写清）：每格只用一个**探针主体**（agent；`memory` 用另一个 agent 以走 none 分支），
+// 它证明的是"这条通道确实接在这条规则上"，不是"对所有主体都拦"。主体×动作的完整矩阵在 `path-policy.test.mjs`。
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { installHome } from "../src/home.ts";
+import { PATH_CHANNELS, PATH_RULES, enforcedChannels, pathPolicyFor } from "../src/authorize/path.ts";
+import { bashReadVerdict, readPathVerdict } from "../src/tool-guard.ts";
+import { decideBash, decideWrite } from "../src/write-guard.ts";
+
+const AGENT = { kind: "agent", agentId: "coder" };
+
+let home;            // LIFEOS home（临时）
+let osHome;          // 假的 OS home（~ 展开目标）
+let savedHome;
+let savedLifeos;
+
+before(async () => {
+  const base = await mkdtemp(join(tmpdir(), "lifeos-channels-"));
+  home = join(base, "lifeos-home");
+  osHome = join(base, "os-home");
+  await installHome(process.cwd(), home);
+  await mkdir(join(osHome, ".ssh"), { recursive: true });
+  await writeFile(join(osHome, ".ssh", "id_rsa"), "PRIVATE");
+  await writeFile(join(osHome, ".netrc"), "machine example.com");
+  savedHome = process.env.HOME;
+  savedLifeos = process.env.LIFEOS_HOME;
+  process.env.LIFEOS_HOME = home;
+  process.env.HOME = osHome;      // `~` / `$HOME` 展开到这里（osHomeOf 读 env）
+});
+after(() => {
+  if (savedHome !== undefined) process.env.HOME = savedHome;
+  if (savedLifeos !== undefined) process.env.LIFEOS_HOME = savedLifeos;
+});
+
+/** 每条规则的"样本路径"——缺一条就说明这张表没法被逐格验证（测试会红）。 */
+const samples = () => ({
+  config: join(home, "config", "models.json"),
+  state: join(home, "state", "guest.db"),
+  users: join(home, "users", "u-1", "user.json"),
+  sessions: join(home, "agents", "a", "projects", "p", "sessions", "x.jsonl"),
+  "memory-runtime-shared": join(home, "projects", "p", "memory", "coder", "data", "memos.db"),
+  "memory-runtime-project": join(home, "agents", "a", "projects", "p", "memory", "coder", "data", "memos.db"),
+  "memory-runtime-user": join(home, "memory", "xu", "data", "memos.db"),
+  "memory-runtime": join(home, "agents", "a", "memory", "coder", "data", "memos.db"),
+  memory: join(home, "agents", "a", "memory", "notes.md"),
+  "worktree-marker": join(home, ".lifeos-worktree.json"),
+  "credentials-ssh": join(osHome, ".ssh", "id_rsa"),
+  "credentials-netrc": join(osHome, ".netrc"),
+});
+
+const scope = { agentId: "coder", projectId: "workspace" };
+
+
+
+/** 五个通道的**真实入口**（不是直接调 pathPolicy——那样测的是判据本身，不是通道接线）。 */
+const channelProbe = {
+  "tool-read": (path, subject) => {
+    const verdict = readPathVerdict({ home, cwd: home, toolName: "read", raw: path, subject });
+    return { blocked: verdict !== undefined, ...(verdict !== undefined ? { reason: verdict.reason } : {}) };
+  },
+  "tool-write": async (path, subject) => {
+    const verdict = await decideWrite({ home, scope, taskId: undefined, target: path, subject });
+    return { blocked: !verdict.allow, ...(verdict.reason !== undefined ? { reason: verdict.reason } : {}) };
+  },
+  "api-fs": (path) => {
+    // HTTP 侧没有"agent"主体：用 guest（表里对所有规则都是 none）证明通道接线。
+    const decision = pathPolicyFor({ kind: "guest", userId: "gu-1", inviteId: "inv" }, "read", { path });
+    return { blocked: !decision.allowed, reason: decision.reason };
+  },
+  "bash-read": (path, subject) => {
+    const verdict = bashReadVerdict({ home, cwd: home, toolName: "bash", command: `cat "${path}"`, subject });
+    return { blocked: verdict !== undefined, ...(verdict !== undefined ? { reason: verdict.reason } : {}) };
+  },
+  "bash-write": async (path, subject) => {
+    const verdict = await decideBash({ home, scope, taskId: undefined, command: `echo x > "${path}"`, cwd: home, subject });
+    return { blocked: !verdict.allow, ...(verdict.reason !== undefined ? { reason: verdict.reason } : {}) };
+  },
+};
+
+// ── 表本身的形状 ──────────────────────────────────────────────────────
+
+test("每条规则都声明了全部通道（键齐全）", () => {
+  assert.ok(PATH_RULES.length > 0);
+  for (const rule of PATH_RULES) {
+    assert.deepEqual(Object.keys(rule.channels).sort(), [...PATH_CHANNELS].sort(), `规则 ${rule.id} 的 channels 键不全`);
+  }
+});
+
+test("`planned` 只允许出现在 sandbox 通道（本轮 P2 才实现；别的通道声明 planned = 藏了一个没接的层）", () => {
+  for (const rule of PATH_RULES) {
+    for (const channel of PATH_CHANNELS) {
+      const coverage = rule.channels[channel];
+      assert.ok(coverage === "enforced" || coverage === "planned", `规则 ${rule.id}/${channel} 的覆盖值非法：${coverage}`);
+      if (coverage === "planned") {
+        assert.equal(channel, "sandbox", `规则 ${rule.id} 把 ${channel} 声明成 planned：它必须么接上（enforced）要么别声明`);
+      }
+    }
+    assert.equal(rule.channels.sandbox, "planned", "sandbox 由 P2 实现，本轮只能 planned");
+  }
+});
+
+// ── 声明 = 实现：规则 × 通道逐格跑真实入口 ────────────────────────────
+
+test("声明 enforced ⇒ 真实入口必须拦得住（规则 × 通道全矩阵）", async () => {
+  const byId = samples();
+  const declared = PATH_RULES.map((rule) => rule.id);
+  assert.deepEqual(declared.sort(), Object.keys(byId).sort(), "样本表与规则表必须一一对应（加了一行就要加样本）");
+
+  for (const rule of PATH_RULES) {
+    const path = byId[rule.id];
+    for (const channel of PATH_CHANNELS) {
+      if (channel === "sandbox") continue;
+      if (rule.channels[channel] !== "enforced") continue;
+      const probe = channelProbe[channel];
+      const result = await probe(path, AGENT);
+      assert.equal(result.blocked, true, `规则 ${rule.id} 声明 ${channel}=enforced，但该通道放行了 ${path}`);
+      assert.ok((result.reason ?? "").length > 0, `规则 ${rule.id}/${channel} 的拒绝理由不能为空`);
+      // 每个通道的拒绝理由都必须点名"被哪条规则拒的"（原文兜底也带 rule id，0067 统一）。
+      assert.match(result.reason ?? "", new RegExp(`命中规则 ${rule.id}`), `${rule.id}/${channel} 的理由要带 rule id`);
+    }
+  }
+});
+
+test("enforcedChannels()：五个接线通道 + sandbox planned（构造函数本身也是判据）", () => {
+  const channels = enforcedChannels();
+  assert.deepEqual(Object.keys(channels).sort(), [...PATH_CHANNELS].sort());
+  assert.equal(channels.sandbox, "planned");
+  for (const channel of PATH_CHANNELS) {
+    if (channel !== "sandbox") assert.equal(channels[channel], "enforced");
+  }
+});
