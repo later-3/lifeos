@@ -550,3 +550,7 @@
   「进行中（已交付，待检视）」，而对应改动早已合并。**谁的 Task 谁维护**（架构师不代改）。
   要做：由 life agent 或用户逐条核对 → 已合并的标「已完成」；未合并的写清卡在哪。
   判据：`grep -rn "待检视" ~/.lifeos/agents/*/projects/lifeos/features/*/tasks/*/task.md` 的结果逐条有结论。
+- [ ] #186（2026-12-17 · 0066 收尾）**依赖面探针要跟着"我们实际用到的 Pi 面"一起长**
+  现状：`test/pi-api-surface.test.mjs` 钉住导出/钩子/spawnHook/会话 API/默认工具（8 内置）与 `SessionManager.open` 落点。
+  约束：**新用到一处 Pi 能力（新钩子、新构造器、新默认值）就在该文件加一条**——探针落后于用法的部分，升级时不会红。
+  另外：`codemode` / MCP 仍不启用（本轮确认它们是可选扩展工厂）；要启用时先扩探针、再改 `TOOL_SETS`/registry。

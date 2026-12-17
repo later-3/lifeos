@@ -216,6 +216,28 @@
 
 注意（事实）：注入发生在**每次 run 开始时**；run 结束后 `session.systemPrompt` getter 回落到默认基准——要查"那一轮到底注入了什么"，看会话 JSONL 的 system 条目。
 
+## 5.5 Pi SDK 版本与依赖面（0066 · 2026-12-17）
+
+- **版本**：`@earendil-works/pi-{ai,agent-core,coding-agent}` 都是 **1.10.0**（1.6.0 → 1.10.0）。
+  Pi 以 npm 依赖引入，不是 submodule、没有 fork；需要的行为差异由我们自己的包装层实现。
+- **依赖面探针**：`test/pi-api-surface.test.mjs` 把我们用到的 Pi 面逐条断言存在——
+  导出（`createAgentSession` / `SessionManager` / `SettingsManager` / `ModelRuntime` / `DefaultResourceLoader` /
+  `sessionEntryToContextMessages` / `defineTool`）、扩展钩子（`tool_call` / `before_agent_start` /
+  `setActiveTools` / `getAllTools`，d.ts 文本 + 我们的扩展能在假 pi 上注册）、会话 API
+  （`appendCustomEntry` / `getBranch` / `appendMessage` / `open`）、**`createBashTool` + `spawnHook` 真被执行**
+  （按上游 `examples/extensions/bash-spawn-hook.ts` 的用法），以及**默认工具仍是 8 个内置**
+  （`ToolName` 联合 + 8 个构造器；`codemode` / MCP 是可选扩展工厂，不是默认工具）。
+  **下次升级断了会先在这里红**，而不是运行时静默失去能力。
+- **`SessionManager.open` 的落点（1.8.0 breaking 已核）**：1.8.0 起不传 `sessionDir` 时新会话落到会话 cwd 的默认目录；
+  我们的三个调用点（`agent-host.ts` 的恢复/改名、`child-link-backfill.ts`）**都显式传 `found.dir`**，
+  所以落点与升级前一致（探针用"open(file, dirA, cwdB) 后 newSession 落在 dirA"锁住）。
+- **spawnHook 仍在**：`BashToolOptions.spawnHook`（`BashSpawnContext → BashSpawnContext`）+ `commandPrefix`；
+  被删的只是上游 `examples/extensions/sandbox/` 示例，不是 API——P2 的沙箱方案仍可建在它上面。
+- **接受的行为变化（1.8+，2026-12-17 登记）**：`sessions/` 目录**延迟创建**——建会话（还没发消息）时不再建目录，
+  首条消息写入会话文件时才创建。我们所有「扫目录」的读路径都 `.catch(() => [])`（`scanProject` / `findSessionFile` /
+  `attachment-references` / `child-link-backfill`），所以列表与详情不受影响；草稿本来就在内存里（`pendingSessions`）。
+  影响面只有一处测试假设（`test/api.test.mjs` 曾把「目录必然存在」写进断言），已改为断言「草稿不落盘 + 列表仍可读」。
+
 ## 6 配置（现状）
 
 - **模型清单与 Pi CLI 共用同一份**（2026-10-19 用户定）：`config/models.json` 内容与 `~/.pi/agent/models.json` 保持一致（当前 6 个 provider / 20 个模型）。**同步用复制，不要用软链**——实测软链会让 Pi 的 `ModelRuntime` 读不到 provider（`getModel` 落空）。
