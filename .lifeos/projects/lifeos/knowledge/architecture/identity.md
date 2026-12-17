@@ -88,6 +88,10 @@ Hono 按注册顺序匹配：晚于路由注册的 `use`，对已经返回响应
 - 反转条件：R3+ 多用户/多房主后，`canAdmin` 变粗（owner 对所有房 true），届时换房间级判据
   （房间响应带 viewer 视角，或 room-scoped capability），不是回退到比 id。
 
+**第三个 id 出现（T1 · 0060）**：identity 用户 id 还是**人实体的目录名**（`agents/{u-…}/agent.json`，`kind:"human"`）。
+它仍属 identity 空间：与 `profile.id` 比较依旧恒 false；与 `agentId` 并列时要先看 `kind`
+（人实体不是可派活的 AI，`listAgents()` 不含它）。事实见 `agent.md` §1.3。
+
 ## 8 怎么验
 
 ```bash

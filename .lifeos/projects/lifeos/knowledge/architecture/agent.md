@@ -51,6 +51,26 @@
   - 类别由类型的模板声明；类别与类型不匹配时直接拒绝。新类型 = 在 `task-types/` 下新建模板，不改代码。
 - **列举 = 扫描 `tasks/` 读 `task.md`**（不维护索引文件）。
 
+## 1.3 实体名册：`kind`（ai / human）（T1 · 0060）
+
+`agents/<id>/agent.json` 里的**实体**分两类：`kind: "ai"`（助手，**缺省**）与 `kind: "human"`（人）。
+
+- **`kind` 只在读侧缺省**：老文件没有这个字段，读时按 `ai`（`agentKindOf` 是唯一判据，只认字面 `"human"`）；**不向老文件补写**。
+- **`listAgents()` 仍只返回 AI**：`GET /api/agents`、工作台、邀请码 scope、房间显示名等 8 个调用点行为不变；
+  `listEntities()` 才是名册口径（ai + human）。
+- **owner 的人实体**：`ensureOwnerEntity()`（幂等，放 `src/agents.ts`）——目录 `agents/<owner用户id>/`，
+  `agent.json` = `{schemaVersion:1, id, name: ownerUsername, kind:"human"}`；**只建目录 + agent.json**
+  （不建 `identity.md` / `projects/` / 默认 Task——人的会话骨架归 T2）。已存在时原样返回（不覆盖用户改过的 name/avatar）。
+- **`GET /api/entities`**（owner-only，不进 `PRINCIPAL_SCOPED`）：调前 `ensureOwnerEntity()`，返回 `{items}`，
+  每项与 `GET /api/agents` 同形状 + `kind`。`GET /api/agents` **一个字段都不改**（无 `kind`）。
+- **人不能当 AI 用**：`validateScopes`（邀请码 `allowed`）与 `/api/guest/scopes` 走 `listAgents()` → 人的 id 查不到
+  → 400 `invalid_request`（"Agent 不存在"）；`createGuestSession` 另有 `agentIsExternal` 双保险（人没有 `external` 字段）。
+- **人实体不参与 AI 的生命周期判据**（同一 commit 收窄的三处自用点，绕过 `listAgents` 直读目录）：
+  create 的"同名幂等"只比 AI；archive 的"只剩一个"只数 AI；归档 human 实体 → 400 `human_entity`。
+  用例：`test/entities.test.mjs`（A1/A2/A3/A4/A5 + 影响面①②③）。
+- **结构门禁**：`home:check`（`src/home-check.ts`）对 `kind:"human"` 的实体只查 `agent.json`（存在 + id 与目录一致），
+  不再要求 `identity.md` / `AGENTS.md` / `tools/` / `memory/` / `projects/`（那些是 AI 模板；T2 再定人的形状）。
+
 ## 2 目录与文件（现状）
 
 ```
