@@ -203,11 +203,17 @@ export function reduceTurnOrigin(origin: TurnOrigin | undefined, roleOf: (invite
    * 而 `/api/schedules` 是 owner-only（未进 `PRINCIPAL_SCOPED`）→ 等价房主自己的自动化。
    */
   if (origin.kind === "schedule") return { kind: "owner" };
+  /*
+   * 形状损坏（kind 不认识、batch 的 `origins` 不是数组）→ **最严**（none，落 viewer）。
+   * 0065：这条是 fail-closed 的一部分——会话文件可被手工改坏，损坏值绝不能抛错、也不能放行。
+   */
+  const batchOrigins = Array.isArray(origin.origins) ? origin.origins : undefined;
+  if (batchOrigins === undefined) return { kind: "none" };
   if (origin.hasUnresolvableGuest === true) {
-    const guest = origin.origins.find((inner): inner is Extract<TurnOrigin, { kind: "guest" }> => inner.kind === "guest");
+    const guest = batchOrigins.find((inner): inner is Extract<TurnOrigin, { kind: "guest" }> => inner.kind === "guest");
     return { kind: "guest", userId: guest?.userId ?? "unknown", inviteId: guest?.inviteId ?? "unknown" };
   }
-  const guests = origin.origins.filter((inner): inner is Extract<TurnOrigin, { kind: "guest" }> => inner.kind === "guest");
+  const guests = batchOrigins.filter((inner): inner is Extract<TurnOrigin, { kind: "guest" }> => inner.kind === "guest");
   if (guests.length > 0) {
     let weakest = guests[0]!;
     for (const guest of guests.slice(1)) {
@@ -215,7 +221,7 @@ export function reduceTurnOrigin(origin: TurnOrigin | undefined, roleOf: (invite
     }
     return { kind: "guest", userId: weakest.userId, inviteId: weakest.inviteId };
   }
-  const agent = origin.origins.find((inner): inner is Extract<TurnOrigin, { kind: "agent" }> => inner.kind === "agent");
+  const agent = batchOrigins.find((inner): inner is Extract<TurnOrigin, { kind: "agent" }> => inner.kind === "agent");
   if (agent !== undefined) return { kind: "agent", agentId: agent.agentId };
   return { kind: "owner" };
 }
@@ -239,7 +245,40 @@ export function isRoomSession(branch: ReadonlyArray<BranchEntry>): boolean {
 }
 
 /**
- * 身份 → 允许的工具名集合（`undefined` = 不按工具集限制）。
+ * 本轮身份的**角色**（0065 · F2 的唯一角色映射；guard 的 `allowedToolsOf` 与 tool-loadout 钩子共用）。
+ *
+ * `"unrestricted"` = owner / agent（不查 `TOOL_SETS`，只用 Agent 的策略集）；
+ * 其余是 `TOOL_SETS` 的角色。**fail-closed**：`none`（无 origin/损坏）→ `viewer`。
+ */
+export type TurnRole = "unrestricted" | Role;
+
+export function roleOfActor(actor: Actor, roomContext: boolean, roleOf: (inviteId: string) => Role = inviteRoleOf): TurnRole {
+  if (actor.kind === "owner" || actor.kind === "agent") return "unrestricted";
+  if (actor.kind === "none") return "viewer";   // 无 origin / 损坏 = 最严（fail-closed）
+  return roomContext ? "viewer" : roleOf(actor.inviteId);
+}
+
+/**
+ * 一轮 origin → 角色（**唯一入口**：tool-guard 的判定与 tool-loadout 的每轮工具集都从这里取）。
+ *
+ * 归约复用 `reduceTurnOrigin`（batch 取最弱、`schedule → owner`），角色复用 `roleOfActor`——
+ * 钩子与 guard 不各写一套，这是 0065 的核心纪律（A2）。
+ *
+ * `schedule → owner` 的理由（**写死在这里，别在 #174 加 sessionTrustFloor 时被质疑掉**）：
+ * 定时任务是**主人自己排的**（`/api/schedules` owner-only；origin 只由服务端 runner 构造，
+ * HTTP 入口造不出 `kind:"schedule"`，`turn-origin.ts:109-110`）——它不是外部来源，等价房主本人的自动化。
+ * 将来 `min(本轮, 会话历史最低)` 只应作用于 **guest 来源**的轮次；schedule/owner 不是"低信任"，
+ * 若把它算进历史最低，主人给自己排的定时任务会被一次访客发言永久降权。
+ */
+export function roleForTurn(
+  origin: TurnOrigin | undefined, roomContext: boolean,
+  roleOf: (inviteId: string) => Role = inviteRoleOf,
+): TurnRole {
+  return roleOfActor(reduceTurnOrigin(origin, roleOf), roomContext, roleOf);
+}
+
+/**
+ * 身份 → 允许的工具名集合（`undefined` = 不按工具集限制）。**判定走 `roleOfActor`（同一处）**。
  *
  * - guest：`TOOL_SETS[role]`；**房间上下文封顶 viewer**（§12.6/§13.2：封顶只对房间会话）；
  * - agent：`undefined`（§11 P0-b：不查表）；
@@ -247,10 +286,8 @@ export function isRoomSession(branch: ReadonlyArray<BranchEntry>): boolean {
  * - none（无 origin，最严）：viewer 四件。
  */
 export function allowedToolsOf(actor: Actor, roomContext: boolean, roleOf: (inviteId: string) => Role = inviteRoleOf): readonly string[] | undefined {
-  if (actor.kind === "owner" || actor.kind === "agent") return undefined;
-  if (actor.kind === "none") return VIEWER_TOOLS;
-  const role = roomContext ? "viewer" : roleOf(actor.inviteId);
-  return TOOL_SETS[role];
+  const role = roleOfActor(actor, roomContext, roleOf);
+  return role === "unrestricted" ? undefined : TOOL_SETS[role];
 }
 
 /**

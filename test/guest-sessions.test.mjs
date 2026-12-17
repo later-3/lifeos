@@ -256,16 +256,22 @@ test("GUEST_TOOL_NAMES 常量仍在（收回白名单时要靠它，别被误删
   assert.deepEqual([...GUEST_TOOL_NAMES].sort(), ["find", "grep", "ls", "read"], "契约 §5 的只读白名单（收回时用）");
 });
 
-test("D2：访客会话工具 = viewer 集合（只读四件），写工具与 lifeos_* 一律没有", async () => {
+test("D2：访客会话 registry = 超集；**本轮**按 viewer 收窄到只读四件", async () => {
   const invite = await setupInvite();
   const a = await registerUser(invite, "甲", "a@example.com");
   const created = await api("/api/guest/sessions", { method: "POST", body: JSON.stringify(SCOPE), headers: { cookie: a.cookie } });
   const state = await getSession(AGENT, created.body.sessionId);
   assert.ok(state !== undefined);
-  const tools = [...state.session.getActiveToolNames()].sort();
-  assert.deepEqual(tools, ["find", "grep", "ls", "read"], `viewer 码的会话工具应恰好是只读四件，实际：${tools.join(",")}`);
-  for (const forbidden of ["bash", "write", "edit", "powershell"]) assert.ok(!tools.includes(forbidden), `不许有 ${forbidden}`);
-  assert.ok(!tools.some((name) => name.startsWith("lifeos_")), "不许有 lifeos_* 工具");
+  // 0065：会话建超集（能力上限），收窄在每轮钩子；这里用同一个算法（turnToolSet）断言本轮结论。
+  const registry = [...state.session.getActiveToolNames()];
+  assert.ok(registry.includes("bash") && registry.some((name) => name.startsWith("lifeos_")),
+    `registry 应为超集：${registry.join(",")}`);
+  const { turnToolSet } = await import("../src/tool-loadout.ts");
+  const { active } = turnToolSet({
+    origin: { kind: "guest", userId: a.user.id, inviteId: invite.id }, roomContext: false,
+    agentTools: registry, registered: new Set(registry), roleOf: () => "viewer",
+  });
+  assert.deepEqual([...active].sort(), ["find", "grep", "ls", "read"], `viewer 轮应恰好只读四件，实际：${active.join(",")}`);
 });
 
 test("D2：editor 码的会话多两个写工具（write/edit），仍不给 bash", async () => {
@@ -280,9 +286,14 @@ test("D2：editor 码的会话多两个写工具（write/edit），仍不给 bas
   const cookie = (registered.headers.get("set-cookie") ?? "").split(";")[0];
   const created = await api("/api/guest/sessions", { method: "POST", body: JSON.stringify(SCOPE), headers: { cookie } });
   const state = await getSession(AGENT, created.body.sessionId);
-  const tools = [...state.session.getActiveToolNames()].sort();
-  assert.deepEqual(tools, ["edit", "find", "grep", "ls", "read", "write"], `editor 码实际：${tools.join(",")}`);
-  assert.ok(!tools.includes("bash"), "editor 仍不给 bash（那是 runner 档）");
+  const registry = [...state.session.getActiveToolNames()];
+  const { turnToolSet } = await import("../src/tool-loadout.ts");
+  const { active } = turnToolSet({
+    origin: { kind: "guest", userId: registered.body.user.id, inviteId: invite.id }, roomContext: false,
+    agentTools: registry, registered: new Set(registry), roleOf: () => "editor",
+  });
+  assert.deepEqual([...active].sort(), ["edit", "find", "grep", "ls", "read", "write"], `editor 轮实际：${active.join(",")}`);
+  assert.ok(!active.includes("bash"), "editor 仍不给 bash（那是 runner 档）");
 });
 
 test("主人会话的工具不受影响（收窄只在会话级）", async () => {

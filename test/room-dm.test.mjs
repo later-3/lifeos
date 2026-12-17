@@ -101,9 +101,11 @@ test("验收 2+6：房主建 DM → 201、登记 private、房主能读；工具
   const detail = await api(`/api/agents/${AGENT}/sessions/${sessionId}`);
   assert.equal(detail.status, 200, `房主应能读 DM 会话：${JSON.stringify(detail.body)}`);
 
-  // 验收 6：工具集 = viewer 四件（落盘在会话里，靠它恢复）
+  // 验收 6（0065 起）：DM 会话落盘的是**超集**（能力上限），按身份的收窄由 tool-loadout 钩子每轮做。
   const tools = await allowedToolsOfSession(AGENT, "workspace", sessionId);
-  assert.deepEqual([...tools].sort(), [...TOOL_SETS.viewer].sort(), "DM 会话工具集 = viewer 四件");
+  assert.ok(tools.includes("bash"), `DM 会话 registry 应为超集（含 bash）：${[...tools].join(",")}`);
+  assert.ok(tools.includes("lifeos_send"), `DM 会话 registry 应含 lifeos_*：${[...tools].join(",")}`);
+  assert.notDeepEqual([...tools].sort(), [...TOOL_SETS.viewer].sort(), "不再是写死 viewer 四件");
 });
 
 /** 读会话落盘的工具集条目（直接扫那一份 jsonl 的 custom entry）。 */
@@ -192,11 +194,15 @@ test("验收 5：lifeos_room_dm 与端点建出的会话同一形状（登记/en
   const ownerId = ensureOwnerUser().id;
   const result = await tool.execute("dm-2", { roomId: room.id, userId: ownerId, text: "私聊一句" });
   const byTool = result.details.sessionId;
+  const TWIN_TOOLS = await allowedToolsOfSession(AGENT, "workspace", byEndpoint);
 
   for (const sessionId of [byEndpoint, byTool]) {
     const record = roomSessionOf(sessionId);
     assert.equal(record?.kind, "private", `${sessionId} 登记 kind=private`);
-    assert.deepEqual([...(await allowedToolsOfSession(AGENT, "workspace", sessionId))].sort(), [...TOOL_SETS.viewer].sort(), `${sessionId} 工具集一致`);
+    // 0065：两条路径都落**超集**（按码收窄改到每轮钩子做）；这里只断言两条路径一致。
+    const tools = [...(await allowedToolsOfSession(AGENT, "workspace", sessionId))].sort();
+    assert.ok(tools.includes("bash"), `${sessionId} 工具集应为超集（含 bash）`);
+    assert.deepEqual(tools, [...TWIN_TOOLS].sort(), `${sessionId} 两条路径工具集一致`);
     const branch = (await getSession(AGENT, sessionId)).session.sessionManager.getBranch();
     assert.ok(branch.some((entry) => entry.type === "custom" && entry.customType === "lifeos_room" && entry.data?.roomId === room.id),
       `${sessionId} 带 lifeos_room 标记`);

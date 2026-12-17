@@ -506,6 +506,13 @@
   ③ 阶段 3 落对齐时补两个测试锚：会话消息容器 `data-author-id`、访客房间阅读列 `data-shot-mask`。
   **优先级**：中（规范已生效，但门禁不跑就等于没有）。
 
+- [ ] #176（2026-12-17 · 0065 收尾）**旧访客会话的 registry 仍是窄集（不迁移）**
+  0065 把"会话创建传超集、每轮按身份收窄"落地；**存量会话**（0065 之前建的访客会话 / 房间私聊）落盘的
+  `lifeos_allowed_tools` 仍是 4 件 → owner 在这些旧会话里发言也会被 registry 限住（fail-closed 方向，可接受）。
+  **不写会话文件做迁移**（迁移风险 > 收益）。重新建会话即恢复全集。
+  判据（任一成立再考虑一次性迁移）：① 真实用户报障（"我在和访客相同的会话里用不了 shell"类）；
+  ② `grep -rl lifeos_allowed_tools` 统计出的旧会话数 > 50；③ 出现按会话共享的"公共会话"产品形态。
+
 - [ ] #172（2026-12-17 · 用户：「要从底层开始思考，不能一刀切」；architect 实测 macOS sandbox 可用）**安全架构 L2：进程隔离（sandbox）——bash/powershell 的真边界**
   **为什么必须有 L2**：自实现的工具（read/grep/find/ls/write/edit）参数由我们解析，没有绕过面，L1（路径策略）就够；
   但 bash/powershell 是「任意代码执行」——拦得住 cat，拦不住 python -c open(...)。
@@ -524,7 +531,7 @@
     **`PermissionProfile` + `AdditionalPermissionProfile`（每次调用附加）+ `policy_transforms`**、`sandbox_integrity`、`violation`。
   - **修正**：只做文件隔离不够 → **必须加网络维度**（否则能读到的内容可被 `curl` 外传）；读=deny-then-allow，**写=allow-only**。
 
-- [ ] #170（2026-12-17 · 0063 收尾，明说的边界）**agent 的 shell 边界是独立问题**
+- [ ] #175（2026-12-17 · 0063 收尾；原误用 #170，与 0062 的 owner-lane 条目撞号，改号）**agent 的 shell 边界是独立问题**
   路径声明表对 `bash/powershell` 只做**可枚举的**读方向拦截（段解析 + 原文兜底）；解释器内联代码（如 `python -c`）等评估型命令挡不住。
   即：agent（含 owner 的 AI）的 shell **不是**被本机制封住的。要不要收 shell 或沙箱化是独立的产品/安全决策，本 Task 不声称已封。
 

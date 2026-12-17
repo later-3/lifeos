@@ -41,6 +41,25 @@ grants(id, resource_type, resource_id, principal_type, principal_id, role, expir
 
 会话创建时 `createSession(..., toolNamesForRole(role))` —— 会话级白名单，主人会话不受影响。
 
+## 3b 每轮工具集按身份（0065 · F2）
+
+**这一轮是谁发的 → 这一轮能用什么工具。** 两层概念，别混：
+
+| 层 | 是什么 | 在哪 |
+|---|---|---|
+| **registry（能力上限）** | 这条会话的工具**注册表**（Pi `createAgentSession({tools})`）；建超集 = 该 Agent 的策略全集 `effectiveToolsOf(agent)` | 会话创建：访客会话 / 房间私聊（0065 起）；其余会话本来就是全集 |
+| **active set（本轮可用）** | 钩子每轮算：`roleForTurn(origin, roomContext)` → `TOOL_SETS[role]`（unrestricted 时用策略集）∩ `effectiveToolsOf` ∩ `registered` | `src/tool-loadout.ts` 的 `before_agent_start`（**唯一 `setActiveTools` 写入口**） |
+
+- **角色单一来源**：`tool-guard.ts` 的 `roleForTurn`（内部 `reduceTurnOrigin` + `roleOfActor`）；tool-guard 的判定与
+  tool-loadout 的每轮工具集都从它取，不各写一套。
+- **fail-closed**：无 origin / 损坏 origin → `viewer`（并记 warn；`reduceTurnOrigin` 对 batch 缺 `origins` 也回 `none`）。
+- **房间上下文封顶 viewer**；`agent` 轮不查 `TOOL_SETS`（unrestricted）；`schedule → owner` 的理由写死在 `roleForTurn` 注释里
+  （定时任务是主人自己排的自动化，不是外部来源——#174 加 `sessionTrustFloor` 时**不得**把它算成低信任）。
+- **`TOOL_SETS` 不含 `lifeos_*`**：guest 分支天然拿不到系统工具；unrestricted 分支直接用策略集，不会被表砍掉。
+- **旧会话不迁移**：0065 之前建的会话 registry 仍是窄集（如访客会话 4 件）→ owner 在这些旧会话里也受 registry 限制
+  （fail-closed 方向）。不写会话文件做迁移；重建会话即恢复（todo #176 有再评估判据）。
+- 用例：`test/tool-loadout-identity.test.mjs`（12 条矩阵 + 两条集成 + A1 结构 + 三条活性）。
+
 ## 4 四个列表接口的过滤方式
 
 | 接口 | 主人 | 访客/外部用户 |
