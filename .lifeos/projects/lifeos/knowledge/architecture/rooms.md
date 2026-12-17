@@ -208,7 +208,8 @@
 
 ## 11 成员管理（0034 · R2-3，2026-12-14）
 
-三接口全 **owner-only**（不进 `PRINCIPAL_SCOPED`，默认 owner 闸 + 处理器内 `ownerOf` + 房主比对；
+三条**写/管理**接口全 **owner-only**（不进 `PRINCIPAL_SCOPED`，默认 owner 闸 + 处理器内 `ownerOf` + 房主比对；
+读名单 `GET /api/rooms/:id/members` 自 0058 起放行到房间成员（进 `PRINCIPAL_SCOPED`，判据仍是 `canSeeRoom`）；
 路径 `/api/rooms/:id/members` 与 `/:type/:pid` —— 成员段参数名必须叫 `:pid`，**不能与房间段同名**：
 Hono 同名参数取值不按段，实测四个用例同红一个根因）。用例：`test/room-members.test.mjs` 九条
 （含「A 挂起占 running 槽 + B 排队中移除」稳定抓 queued 态）。
@@ -322,3 +323,25 @@ Hono 同名参数取值不按段，实测四个用例同红一个根因）。用
 **结构边界（别把它当"结构保证"）**：`room_members` 全仓 **1 处 INSERT**（`store.ts:387`）、
 `upsertMember` **3 个调用点**（createRoom / addRoomMember / 注册）——这是**约定 + 可 grep 的约束**，
 不是类型或事务层的结构保证。改这三个调用点里的任何一个时，**必须回来读这一节**。
+
+## 15 外部接入三小件（0058 · 2026-12-16）
+
+- **增量读 `?since=<seq>`**（`GET /api/rooms/:id/messages`，与 `?before` 并列）：取 `seq > since` 的**最早**
+  `limit` 条、升序；`since=0` 合法（从头）；非整数/负数/空串 400 `invalid_request`（与 `before` 同码）；
+  `before` 与 `since` 同时给 400（可见错误，不静默选一个）。
+  实现 `store.ts listRoomMessages` 的 since 分支是 **`ASC + LIMIT`**——**不能**复用 before 的 `DESC + LIMIT` 再反序：
+  剩余条数大于 limit 时会跳过中间消息（增量漏读）。用例 `test/rooms-since-members.test.mjs` 用
+  `limit=2&since=2 → 3,4` 钉住；把 since 分支改成 DESC 后该用例与 `since=2 → 3,4,5` 两条必红（已实测）。
+- **成员名单 `GET /api/rooms/:id/members`**：自 0058 起进 `PRINCIPAL_SCOPED`，处理器 `roomFor` → `canSeeRoom`
+  （唯一判据）；房主/房间成员 200，非成员仍 **404**（防探测，与「房间不存在」同一响应）。响应按 api 2.1 用
+  `{items: [RoomMember & {displayName}]}`；成员对象与 `GET /api/rooms/:id` 的 `room.members` 共用
+  `store.ts memberRowsOf()`（同一份事实，替换了路由内自拼 displayName 的旧实现）。成员管理三条（POST/DELETE/PUT）仍 owner-only。
+- **`GET /help`**：公开纯文本（`/help` 不在 `/api/*`，不走 `identityGate`），正文唯一来源 `src/help.md`，
+  运行时把 `{{BASE}}` 替换成请求 origin；构建把 `src/help.md` 复制到后端产物旁（`dist/help.md`，
+  `scripts/build.mjs`）；缺正文 503 `help_unavailable`（不静默给占位）。用例 `test/help.test.mjs`
+  （无 token / content-type / 动态 base / 与 `src/help.md` 逐字一致 / 503 失败路径）。
+- **访客会话详情 `pendingReply`**：`GET /api/guest/sessions/:id` 返回 `{...SessionRow, pendingReply: boolean}`
+  （只加在访客详情，不改共享 `SessionRow` 与列表端点）。三态：`activity.state === "running"`（Agent 在跑）/
+  `pendingReply === true`（已回、等主人批准）/ 两者皆非（已回可读或还没问过）。判据
+  `guest/messages.ts hasPendingReply()` = 投影里有 `pending` 行（复用 `listReplies`）。
+  用例 `test/guest-pending-reply.test.mjs`（挂起/释放 `prompt` 打桩：三态 + 批准翻转 + autoReply）。

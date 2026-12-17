@@ -17,7 +17,7 @@ import {
   createRoom,
   listRoomMessages,
   listRoomItems,
-  memberDisplayNames,
+  memberRowsOf,
   readRoom,
   readRoomState,
   removeMember,
@@ -188,15 +188,21 @@ export function registerRoomRoutes(app: Hono): void {
 
   // 成员下发显示名（R1·B5）：与 @ 解析同一实现（memberDisplayNames）——
   // 前端 @补全/成员条/@人消息直接用它，不再拿 username 猜。
+  // 0058：成员行形状抽到 store 的 memberRowsOf，与 GET /api/rooms/:id/members 同源（api 2.7）。
   app.get("/api/rooms/:id", async (c) => {
     const room = roomFor(c, c.req.param("id"));
     if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
-    const names = await memberDisplayNames(room.id);
-    const members = room.members.map((member) => ({
-      ...member,
-      displayName: names.get(`${member.principalType}:${member.principalId}`) ?? member.principalId,
-    }));
-    return c.json({ room: { ...room, members } });
+    return c.json({ room: { ...room, members: await memberRowsOf(room.members) } });
+  });
+
+  // 成员名单（0058 · G1）：放行到"房间成员"——**判据复用 roomFor → canSeeRoom**（唯一判据，
+  // 不新增第二处成员比较）；非成员仍 404（防探测，不泄漏房间存在性）。
+  // 形状按 api 2.1 用 { items }；成员对象与 GET /api/rooms/:id 的 room.members 同一个
+  // memberRowsOf —— 两处只有一份事实。
+  app.get("/api/rooms/:id/members", async (c) => {
+    const room = roomFor(c, c.req.param("id"));
+    if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
+    return c.json({ items: await memberRowsOf(room.members) });
   });
 
   // ---- 成员管理（R2-3 · 0034）：owner-only。三接口**不进** PRINCIPAL_SCOPED（默认 owner 闸），
@@ -304,22 +310,39 @@ export function registerRoomRoutes(app: Hono): void {
   });
 
   // 分页读：?before=<seq>&limit=<n>（默认 50）—— 取 seq < before 的最新 limit 条，按 seq 升序返回。
+  // 增量读（0058）：?since=<seq> 与 before 并列 —— 取 seq > since 的最早 limit 条，按 seq 升序返回
+  // （方向语义见 store.listRoomMessages 头注；两者同时给 = 400，不静默选一个）。
   app.get("/api/rooms/:id/messages", (c) => {
     const room = roomFor(c, c.req.param("id"));
     if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
     const beforeRaw = c.req.query("before");
+    const sinceRaw = c.req.query("since");
     const limitRaw = c.req.query("limit");
     let before: number | undefined;
     if (beforeRaw !== undefined) {
       before = Number(beforeRaw);
       if (!Number.isInteger(before) || before <= 0) return invalid(c, "before 需要正整数（seq）");
     }
+    let since: number | undefined;
+    if (sinceRaw !== undefined) {
+      // 空串不能被 Number("") 静默当成 0（那会把参数写错变成「从头取」）。
+      if (sinceRaw.trim() === "") return invalid(c, "since 需要非负整数（seq）");
+      since = Number(sinceRaw);
+      // 0 合法（= 从头取）；负数和 NaN/小数都是非法 seq。
+      if (!Number.isInteger(since) || since < 0) return invalid(c, "since 需要非负整数（seq）");
+    }
+    if (before !== undefined && since !== undefined) return invalid(c, "before 与 since 只能二选一");
     let limit = 50;
     if (limitRaw !== undefined) {
       limit = Number(limitRaw);
       if (!Number.isInteger(limit) || limit <= 0) return invalid(c, "limit 需要正整数");
     }
-    return c.json({ items: listRoomMessages(room.id, before === undefined ? { limit } : { before, limit }) });
+    return c.json({
+      items: listRoomMessages(
+        room.id,
+        since !== undefined ? { since, limit } : before === undefined ? { limit } : { before, limit },
+      ),
+    });
   });
 
   // 状态读：members + cursors 真读；running/pending B2 前恒空数组（architect 2026-12-12 拍板）。

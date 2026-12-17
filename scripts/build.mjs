@@ -15,7 +15,7 @@
  * vite 用 `node <仓>/frontend/node_modules/vite/bin/vite.js build` 按路径调起。
  */
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -43,6 +43,12 @@ async function buildBackend(plan) {
     packages: "external",
     outfile: plan.targets.backendFile,
   });
+  /*
+   * `/help` 的正文是 `src/help.md`（运行时读，见 src/help.ts）：bundle 只带 TS，不带非代码资源，
+   * 所以构建时把它复制到后端产物旁（默认 `dist/help.md`；暂存构建 `<out>/dist/help.md`）。
+   * 复制失败直接让构建失败 —— 产物缺正文时 `/help` 会 503，那是部署期就该拦住的事。
+   */
+  copyFileSync(join(REPO_ROOT, "src", "help.md"), join(dirname(plan.targets.backendFile), "help.md"));
 }
 
 /** 前端：按仓内路径调起 vite（cwd = frontend，与 `pnpm --dir frontend build` 相同）。 */

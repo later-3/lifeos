@@ -445,3 +445,7 @@
   **重开时先读**：v3 的 5 个 P0 + `reviewer/0007/01-background.md` 的「v3 复看」节，别从 v2 重来。
   参考实现登记：`~/.lifeos/reference/a2a-js`、`a2a-samples`、`a2a`（规范）；DSH 侧插件对比见 09 文档 §9
   （`@ryubyte/dsh-a2a` 唯一带 client 但 contextId 不持久；`@amaster.ai/dsh-a2a` 有持久 TaskStore + 重启恢复但**只有 server**）。
+- [ ] #160（2026-12-16 · 0058 收尾）**访客房间页仍从房间详情取成员**
+  `GET /api/rooms/:id/members` 自 0058 起对房间成员放行，但前端访客房间视图仍用 `GET /api/rooms/:id` 的
+  `room.members`（结果正确，只是多取一份房间详情）。切换是可选优化，下次动访客房间视图时顺手做；
+  不切换不影响正确性，也不影响本次验收。

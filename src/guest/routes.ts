@@ -30,7 +30,7 @@ import {
   type GuestSessionLink,
 } from "./sessions.ts";
 import type { GuestReply, GuestReplyState } from "./messages.ts";
-import { decideReply, listRepliesForOwner, sendGuestMessage, visibleMessagesOf } from "./messages.ts";
+import { decideReply, hasPendingReply, listRepliesForOwner, sendGuestMessage, visibleMessagesOf } from "./messages.ts";
 import { getSession, markSessionViewed } from "../agent-host.ts";
 import { resolvePrincipal, type Principal } from "../identity.ts";
 import { canSee, isOwnerPrincipal } from "../authorize/index.ts";
@@ -452,7 +452,12 @@ export function registerGuestRoutes(app: Hono): void {
       const error = json(guestError("session_not_found", "找不到这个会话", 404));
       return c.json(error.body, error.status);
     }
-    return c.json(row);
+    /*
+     * 三态（0058 · G3）：`activity.state === "running"` = Agent 还在跑（`SessionRow` 既有字段）；
+     * `pendingReply` = 回复已生成、在 `guest_replies` 里等主人批准；两者都不 = 已回可读（或还没问过）。
+     * 加法字段：只加在访客详情，不改共享 `SessionRow`/列表形状（api 2.7）。
+     */
+    return c.json({ ...row, pendingReply: hasPendingReply(link.sessionId) });
   });
 
   // —— 访客消息（M2b，契约 §4）——

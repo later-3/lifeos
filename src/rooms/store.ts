@@ -262,6 +262,26 @@ export async function memberDisplayNames(roomId: string): Promise<Map<string, st
   return memberDisplayNamesOf(readMembers(roomId));
 }
 
+/**
+ * 成员行（0058 · G1）：`RoomMember` + `displayName`。**唯一下发形状** —— `GET /api/rooms/:id`
+ * 的 `room.members` 与 `GET /api/rooms/:id/members` 的 `items` 都调它（api 2.7：同一对象一处实现）。
+ * 显示名判定仍走 `memberDisplayNamesOf`（#110a 的批查核心），不另写第二份。
+ */
+export async function memberRowsOf(
+  members: readonly RoomMember[],
+): Promise<Array<RoomMember & { displayName: string }>> {
+  const names = await memberDisplayNamesOf([...members]);
+  return members.map((member) => memberWithDisplayName(member, names));
+}
+
+/** 单个成员行（`RoomMember` + `displayName`）：`memberRowsOf` 与列表聚合 `listRoomItems` 共用这一处形状。 */
+function memberWithDisplayName(member: RoomMember, names: ReadonlyMap<string, string>): RoomMember & { displayName: string } {
+  return {
+    ...member,
+    displayName: names.get(`${member.principalType}:${member.principalId}`) ?? member.principalId,
+  };
+}
+
 export function readRoom(roomId: string): RoomRecord | undefined {
   const row = openGuestDb().prepare("SELECT * FROM rooms WHERE id = ? AND archived_at IS NULL").get(roomId) as
     | Record<string, unknown>
@@ -433,10 +453,7 @@ export async function listRoomItems(viewer: { userId: string; isOwner: boolean }
 
   return rooms
     .map((room) => {
-      const members = (membersByRoom.get(room.id) ?? []).map((member) => ({
-        ...member,
-        displayName: names.get(`${member.principalType}:${member.principalId}`) ?? member.principalId,
-      }));
+      const members = (membersByRoom.get(room.id) ?? []).map((member) => memberWithDisplayName(member, names));
       const last = lastByRoom.get(room.id);
       return {
         id: room.id,
@@ -675,9 +692,29 @@ export function removeMember(input: {
   });
 }
 
-export function listRoomMessages(roomId: string, options: { before?: number; limit?: number } = {}): RoomMessage[] {
+/**
+ * 读消息（升序返回）。两种翻页方向（0058）：
+ *
+ * - `before`：往前翻 —— 取 `seq < before` 的**最新** limit 条（DESC+LIMIT 再反序）；
+ * - `since`：增量读 —— 取 `seq > since` 的**最早** limit 条（ASC+LIMIT）。
+ *
+ * 为什么 `since` 不能复用 `before` 的 DESC+LIMIT 再反序：剩余条数大于 limit 时，
+ * DESC 取到的是“最新的 limit 条”，客户端从 since 继续时会**跳过中间消息**（增量漏读）。
+ * 两方向互斥由路由层校验（同时给 = 400），本函数只按传入的那一个执行。
+ */
+export function listRoomMessages(
+  roomId: string,
+  options: { before?: number; since?: number; limit?: number } = {},
+): RoomMessage[] {
   const limit = options.limit ?? 50;
   const before = options.before;
+  const since = options.since;
+  if (since !== undefined) {
+    const rows = openGuestDb()
+      .prepare("SELECT * FROM room_messages WHERE room_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?")
+      .all(roomId, since, limit) as Array<Record<string, unknown>>;
+    return rows.map(messageRowOf);
+  }
   const rows = (
     before === undefined
       ? openGuestDb()

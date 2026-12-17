@@ -213,6 +213,17 @@ export function decideReply(
 export const GUEST_FAILURE_TEXT = "处理失败，请稍后再试";
 
 /**
+ * 会话当前是否有"Agent 已回、待主人批准"的回复（0058 · G3 三态之一的唯一判据）。
+ *
+ * `GET /api/guest/sessions/:id` 的三态：`activity.state === "running"` = Agent 还在跑；
+ * 本函数 true = 回复已生成、在 `guest_replies` 里等审批；两者都不 = 已回可读（或还没问过）。
+ * 判据复用读侧同一个投影（`listReplies`），不新增第二处状态判定。
+ */
+export function hasPendingReply(sessionId: string): boolean {
+  return listReplies(sessionId, ["pending"]).length > 0;
+}
+
+/**
  * 读侧投影（**唯一一处**）：访客自己的 user 消息 + 已批准的回复 + **失败的通用提示**。
  *
  * pending / rejected 不出现（契约 §4：未审批的内容对访客不存在）。
