@@ -47,8 +47,16 @@ async function taskWithWorktrees(home, title = "守卫测试") {
   return created.task;
 }
 
-const decide = (home, taskId, target) => decideWrite({ home, scope: ctx, taskId, target });
-const bash = (home, taskId, command, cwd = home) => decideBash({ home, scope: ctx, taskId, command, cwd });
+// 0067：主体必填。既有用例一律按 "agent 这一轮" 跑（与改动前写死 agent 的语义一致）。
+const AGENT_SUBJECT = { kind: "agent", agentId: ctx.agentId };
+// 0067：扩展每轮从 branch 读主体。真实会话一定有 sessionManager，这里给最小可用桩。
+const originBranch = (kind = "agent") => [{
+  type: "custom", customType: "lifeos_turn_origin",
+  data: kind === "agent" ? { kind: "agent", agentId: ctx.agentId } : { kind },
+}];
+const sessionCtx = (cwd, kind = "agent") => ({ cwd, sessionManager: { getBranch: () => originBranch(kind) } });
+const decide = (home, taskId, target, subject = AGENT_SUBJECT) => decideWrite({ home, scope: ctx, taskId, target, subject });
+const bash = (home, taskId, command, cwd = home, subject = AGENT_SUBJECT) => decideBash({ home, scope: ctx, taskId, command, cwd, subject });
 
 // ── 五条判据 ────────────────────────────────────────────────────────────
 
@@ -170,7 +178,7 @@ test("G6 相对路径按 cwd 解析（不能靠相对路径绕过）", async () 
   const task = await taskWithWorktrees(home);
   // cwd 设为 Task 目录：`task.md` 就是主区挂载点下那份
   const verdict = await decideBash({
-    home, scope: ctx, taskId: task.id, command: "echo x > task.md", cwd: task.path,
+    home, scope: ctx, taskId: task.id, command: "echo x > task.md", cwd: task.path, subject: AGENT_SUBJECT,
   });
   assert.equal(verdict.allow, false, `相对路径也必须被解析出来：${JSON.stringify(verdict)}`);
 });
@@ -321,20 +329,20 @@ test("E1 扩展挂到 tool_call：write 越界被 block，工作区内不 block"
 
   const blocked = await handler(
     { toolName: "write", input: { path: join(task.path, "task.md"), content: "x" } },
-    { cwd: home },
+    sessionCtx(home),
   );
   assert.equal(blocked?.block, true, "主区 Task 文档必须被 block");
   assert.ok(blocked.reason.includes(task.docPath), "理由里要给 docPath");
 
   const allowed = await handler(
     { toolName: "write", input: { path: join(task.docPath, "01-background.md"), content: "x" } },
-    { cwd: home },
+    sessionCtx(home),
   );
   assert.equal(allowed, undefined, "工作区内不该 block");
 
   const editBlocked = await handler(
     { toolName: "edit", input: { path: join(task.path, "task.md"), edits: [] } },
-    { cwd: home },
+    sessionCtx(home),
   );
   assert.equal(editBlocked?.block, true, "edit 也要拦");
 });
@@ -348,9 +356,9 @@ test("E2 扩展：bash 越界被 block；只读命令不 block", async () => {
   });
   extension.factory({ on: (name, fn) => { if (name === "tool_call") handler = fn; } });
 
-  const blocked = await handler({ toolName: "bash", input: { command: `echo x >> "${task.path}/log.md"` } }, { cwd: home });
+  const blocked = await handler({ toolName: "bash", input: { command: `echo x >> "${task.path}/log.md"` } }, sessionCtx(home));
   assert.equal(blocked?.block, true, "越界 bash 必须 block");
-  const allowed = await handler({ toolName: "bash", input: { command: "git status" } }, { cwd: home });
+  const allowed = await handler({ toolName: "bash", input: { command: "git status" } }, sessionCtx(home));
   assert.equal(allowed, undefined, "只读命令不该 block");
 });
 
@@ -361,11 +369,46 @@ test("E3 扩展：没有 Task 指针时不误伤只读操作，但主区文档�
     agentId: ctx.agentId, projectId: ctx.projectId, getTaskId: () => undefined,
   });
   extension.factory({ on: (name, fn) => { if (name === "tool_call") handler = fn; } });
-  const blocked = await handler({ toolName: "write", input: { path: join(home, "agents", "lifeosagent", "agent.json"), content: "x" } }, { cwd: home });
+  const blocked = await handler({ toolName: "write", input: { path: join(home, "agents", "lifeosagent", "agent.json"), content: "x" } }, sessionCtx(home));
   assert.equal(blocked?.block, true, "主区文档（tracked）必须拒");
   assert.match(blocked.reason, /没有 Task 指针/);
-  const ok = await handler({ toolName: "write", input: { path: join(home, "reference", "clone", "a.ts"), content: "x" } }, { cwd: home });
+  const ok = await handler({ toolName: "write", input: { path: join(home, "reference", "clone", "a.ts"), content: "x" } }, sessionCtx(home));
   assert.equal(ok, undefined, "git 看不见的路径不该拦");
+});
+
+// ── 0067 · A1：写方向的路径主体 = 这一轮的真实主体（不再写死 agent）──────────
+
+test("A1 写 config/** 按身份判：guest 拒（rule id=config）、agent 拒、owner 放行", async () => {
+  const home = await gitHome();
+  const target = join(home, "config", "x.json");
+
+  const guest = await decideWrite({ home, scope: ctx, taskId: undefined, target, subject: { kind: "guest" } });
+  assert.equal(guest.allow, false, "访客（含 editor 角色）写 config 必须拒——这是 0067 修的真洞");
+  assert.match(guest.reason ?? "", /命中规则 config/);
+
+  const agent = await decideWrite({ home, scope: ctx, taskId: undefined, target, subject: AGENT_SUBJECT });
+  assert.equal(agent.allow, false, "agent 写 config 仍拒（表里 agent: none）");
+  assert.match(agent.reason ?? "", /命中规则 config/);
+
+  const owner = await decideWrite({ home, scope: ctx, taskId: undefined, target, subject: { kind: "owner" } });
+  assert.equal(owner.allow, true, "主人写 config 按表放行（表里 owner: rw；这是修主体带来的既有语义恢复）");
+});
+
+test("A1 扩展（真入口）：访客这一轮写 config/** → block；主人这一轮 → 放行", async () => {
+  const home = await gitHome();
+  let handler;
+  const extension = createLifeOsWriteGuardExtension({
+    agentId: ctx.agentId, projectId: ctx.projectId, getTaskId: () => undefined,
+  });
+  extension.factory({ on: (name, fn) => { if (name === "tool_call") handler = fn; } });
+  const event = { toolName: "write", input: { path: join(home, "config", "x.json"), content: "x" } };
+
+  const guest = await handler(event, sessionCtx(home, "guest"));
+  assert.equal(guest?.block, true, "访客轮写 config 必须被拦截（主体来自 branch，不是写死 agent）");
+  assert.match(guest.reason, /命中规则 config/);
+
+  const owner = await handler(event, sessionCtx(home, "user"));
+  assert.equal(owner, undefined, "主人轮按表放行（owner: rw）——若主体被写死，这条会变成 block");
 });
 
 // ── 活性：把判据改坏，对应断言必须红 ──────────────────────────────────────
@@ -806,13 +849,13 @@ test("G21 bash 写用户层：本 pid 放行；别的 pid / 别的 uid 拒", asy
   const cwd = join(task.path, "home");
   const userId = "xu";
 
-  const own = await decideBash({ home, scope: ctx, taskId: task.id, command: "cat > users/xu/projects/workspace/note.md", cwd, userId });
+  const own = await decideBash({ home, scope: ctx, taskId: task.id, command: "cat > users/xu/projects/workspace/note.md", cwd, userId, subject: AGENT_SUBJECT });
   assert.equal(own.allow, true, `本 pid（workspace）的 bash 写应放行：${JSON.stringify(own)}`);
 
-  const otherPid = await decideBash({ home, scope: ctx, taskId: task.id, command: "cat > users/xu/projects/ziji/knowledge/x.md", cwd, userId });
+  const otherPid = await decideBash({ home, scope: ctx, taskId: task.id, command: "cat > users/xu/projects/ziji/knowledge/x.md", cwd, userId, subject: AGENT_SUBJECT });
   assert.equal(otherPid.allow, false, `别的 pid 的 bash 写必须拒：${JSON.stringify(otherPid)}`);
   assert.match(otherPid.reason ?? "", /ziji/, "拒绝文案要点名 pid");
 
-  const otherUid = await decideBash({ home, scope: ctx, taskId: task.id, command: "cat > users/zz-other/x.md", cwd, userId });
+  const otherUid = await decideBash({ home, scope: ctx, taskId: task.id, command: "cat > users/zz-other/x.md", cwd, userId, subject: AGENT_SUBJECT });
   assert.equal(otherUid.allow, false, `别的 uid 的 bash 写必须拒：${JSON.stringify(otherUid)}`);
 });
