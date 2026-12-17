@@ -23,6 +23,7 @@ export type AuditAction =
   | "user_approved"
   | "login_code_issued"
   | "email_updated"
+  | "token_extended"
   | "rate_limited"
   | "agent_external_changed"
   | "session_created"
@@ -60,6 +61,7 @@ const ACTIONS: ReadonlySet<string> = new Set<AuditAction>([
   "invite_created", "invite_updated", "invite_rotated", "invite_revoked", "invite_unrevoked",
   "user_register", "user_login", "user_login_failed", "user_logout",
   "user_disabled", "user_enabled", "user_approved", "login_code_issued", "email_updated",
+  "token_extended",
   "rate_limited", "agent_external_changed", "session_created", "reply_approved", "reply_rejected",
 ]);
 

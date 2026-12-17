@@ -151,3 +151,23 @@
   判据 `hasPendingReply()`（`guest_replies` 投影的 `pending` 行，复用 `listReplies`）。只加在访客详情，
   不改共享 `SessionRow`/列表端点；三态用例 `test/guest-pending-reply.test.mjs`。
 - 房间消息 `?since` 与成员名单放行见 `rooms.md` §15。
+
+## 12 延长 token 有效期 + 两件访客工具（0059 · 2026-12-16）
+
+- **`extendUserTokens(userId, days, now?)`（`src/guest/tokens.ts`，唯一实现）**：把该用户**当前有效**
+  （未撤销 + 未过期，与 `verifyToken` 同一口径）的每条 token 的 `expires_at` 改成
+  `max(now, 原 expires_at) + days 天`，同一事务；返回 `{userId, inviteId, tokens, previousExpiresAt, expiresAt}`
+  （时间是**最晚那条**的到期 = 用户的会话视界）。
+  `days` 必须正整数、**不设上限**（协议 §3.13）；无有效 token → 409 `token_not_found`（不静默签发）。
+  **不碰邀请码**：`verifyToken` 只看 token 自身到期，邀请码到期与 token 校验无关。
+- **`POST /api/guest/users/:id/extend-token {days}`**：owner-only（本域是 `guest-scoped`，靠处理器
+  `requireOwner` 守，**不进** `PRINCIPAL_SCOPED`）；200 `{userId, expiresAt, tokens}`；400 `invalid_request` /
+  403 `forbidden` / 404 `user_not_found` / 409 `token_not_found`。审计 `token_extended`（`detail:"days=N"`，不写 token）。
+- **两件 Agent 工具**（`src/agent-tools.ts`，策略表 `access:"all"`）：
+  `lifeos_guest_approve_user {userId}` → `approveUser`（与 approve 路由同一函数，审计 `user_approved`）；
+  `lifeos_guest_extend_token {userId, days}` → `extendUserTokens`（与路由同一实现）。
+  **它们是两件具体场景的工具，不是"审批"**；审批卡片 UI 是 todo #161，与本层无关。
+- **guest 调不到这两个工具**：`tool-guard` 对 guest 轮只放 `TOOL_SETS[角色]`（内置文件工具），`lifeos_*` 一律拦；
+  `test/guest-tools.test.mjs` 的 A5 锁住（guest 轮 block / owner 与 agent 轮放行），
+  并把"任何角色的 `TOOL_SETS` 都不含这两个名字"作为结构判据。
+- 用例：`test/guest-token-extend.test.mjs`（A1/A2/审计/多设备逐条）、`test/guest-tools.test.mjs`（A3/A4/A5）。
