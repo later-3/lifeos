@@ -19,6 +19,15 @@ import { runningOf } from "./session-runtime.ts";
 import { LIFE_AGENT_ID } from "./tool-policy.ts";
 import { ensureAgentLayer, ensureAgentProjectLayer } from "./project-skeleton.ts";
 import { ensureDefaultTask } from "./tasks.ts";
+import { ensureOwnerUser } from "./identity.ts";
+
+/**
+ * 实体种类（T1 · 0060）：`ai` = 助手（缺省），`human` = 人（owner / 将来的人用户）。
+ *
+ * 只做身份地基：`kind` 只加在**读**侧（老 `agent.json` 没有这个字段，读时按 `ai`，**不补写**）；
+ * “什么算 Agent”仍然只有 `listAgents()` 一处判据（移除 human）——“名册”是 `listEntities()`。
+ */
+export type AgentKind = "ai" | "human";
 
 /** agent.json 的唯一形状（读/写共用；已删设计的遗留字段读到就剥、不再写回，清单见 `LEGACY_AGENT_FIELDS`）。 */
 export type AgentDefinition = {
@@ -26,6 +35,11 @@ export type AgentDefinition = {
   id: string;
   name: string;
   description?: string;
+  /**
+   * 实体种类（T1 · 0060）：`ai` = 助手（**缺省**，老文件没有这个字段），`human` = 人。
+   * 读时缺省按 `ai`（`agentKindOf`）；**不向老文件补写**。
+   */
+  kind?: AgentKind;
   defaultProjectId?: string;
   defaultSessionId?: string;
   hiddenProjectIds?: string[];
@@ -100,14 +114,57 @@ async function allAgents(): Promise<Array<{ id: string; record: AgentRecord }>> 
 }
 
 /**
- * 未归档的 Agent（`GET /api/agents` 与全局工作台共用**这一份**口径）。
+ * 实体种类判定（**唯一判据**）：只有字面 `"human"` 是人，其余（缺省 / 未知值）按 `ai`。
+ * 读侧缺省就是这条函数，不在各处写 `record.kind ?? "ai"`。
+ */
+export const agentKindOf = (record: { kind?: unknown }): AgentKind =>
+  record.kind === "human" ? "human" : "ai";
+
+/**
+ * 未归档的 **AI 助手**（`GET /api/agents` 与全局工作台共用**这一份**口径）。
  *
  * 为什么提成导出：`/api/tasks` 与 `/api/projects` 也需要列举 Agent，而
  * `specs/code/api/api.md` 2.7 要求同一个对象只有一处实现——各自 `readdir(agents/)` 再各自判
  * `archivedAt` 就是两份口径，第三个入口（工作台）一定会与列表漂移。
+ *
+ * T1 · 0060：**人的实体（`kind:"human"`）不在这里**——它只在 `listEntities()` 的名册里。
+ * 既有 8 个调用点（工作台 / 邀请码 scope / 房间显示名 / `/api/agents` …）行为因此完全不变。
  */
 export async function listAgents(): Promise<AgentDefinition[]> {
-  return (await allAgents()).filter((entry) => entry.record.archivedAt === undefined).map((entry) => entry.record);
+  return (await allAgents())
+    .filter((entry) => entry.record.archivedAt === undefined && agentKindOf(entry.record) === "ai")
+    .map((entry) => entry.record);
+}
+
+/**
+ * 未归档的**实体名册**（ai + human，T1 · 0060）：给 `GET /api/entities` 用。
+ * 形状与 `listAgents()` 相同（原始 `agent.json` 记录）；human 记录自带 `kind:"human"`。
+ */
+export async function listEntities(): Promise<AgentDefinition[]> {
+  return (await allAgents())
+    .filter((entry) => entry.record.archivedAt === undefined)
+    .map((entry) => entry.record);
+}
+
+/**
+ * 确保 **owner 的人实体**存在（幂等，T1 · 0060）。
+ *
+ * - id = `ensureOwnerUser().id`（`u-…`，天然满足 slug 规则）；name = owner username；`kind:"human"`；
+ * - **只建目录 + agent.json**：不建 identity.md / projects 骨架 / 默认 Task（那是 AI 模板；人的会话骨架归 T2）；
+ * - 已存在则**原样返回**（不覆盖用户改过的 name / avatar）。
+ *
+ * 只在需要时调用（`GET /api/entities` 调前一次）；不在启动流程里建，避免无用到的地方产生副作用。
+ */
+export async function ensureOwnerEntity(): Promise<{ id: string; name: string; created: boolean }> {
+  const owner = ensureOwnerUser();
+  const existing = await readAgent(owner.id);
+  if (existing !== undefined) return { id: existing.id, name: existing.name, created: false };
+  await mkdir(agentDir(owner.id), { recursive: true, mode: 0o700 });
+  const record: AgentDefinition = { schemaVersion: 1, id: owner.id, name: owner.username, kind: "human" };
+  await writeAgent(record);
+  // 写操作闭环：名册 / 前端订阅走同一条广播（backend 2.1）。
+  broadcast({ type: "agents_changed" });
+  return { id: record.id, name: record.name, created: true };
 }
 
 export type CreateAgentInput = { name: string; description?: string };
@@ -138,7 +195,9 @@ export async function createAgent(input: CreateAgentInput): Promise<
   // 按 name 幂等（create-or-return）：同名且未归档 → 直接返回已有的，不再造第二个实体。
   // 参照声明式创建的通行做法（kubectl apply / Terraform：name 是唯一键，重复调用不改结果）——
   // 工具被模型调用时会重试，非幂等就会留下重复 Agent（真实发生过）。
-  const live = (await allAgents()).find((entry) => entry.record.archivedAt === undefined && entry.record.name === name);
+  const live = (await allAgents()).find((entry) => entry.record.archivedAt === undefined
+    && agentKindOf(entry.record) === "ai"   // T1 · 0060：人实体不参与“AI 同名幂等”（否则建 AI 会静默返回人）
+    && entry.record.name === name);
   if (live !== undefined) {
     return { id: live.id, name: live.record.name, dir: agentDir(live.id), created: false };
   }
@@ -222,8 +281,14 @@ export async function archiveAgent(id: string): Promise<{ archived: string } | A
     return { code: "admin_agent", message: `${id} 是超级管理员（唯一能分配工具权限的 Agent），不能归档`, status: 400 };
   }
   if (raw.archivedAt !== undefined) return { code: "not_found", message: "该 Agent 已归档", status: 404 };
+  // T1 · 0060：人实体不按 Agent 归档（否则主人一不小心就把名册里的“人”删没了）。
+  if (agentKindOf(raw as AgentDefinition) === "human") {
+    return { code: "human_entity", message: "这是人的实体，不能按 Agent 归档", status: 400 };
+  }
   if (runningOf(id).length > 0) return { code: "agent_running", message: "该 Agent 有会话正在运行，先等它结束", status: 409 };
-  const alive = (await allAgents()).filter((entry) => entry.record.archivedAt === undefined);
+  // “至少保留一个 Agent”只数 **ai**（人实体不是可派活的 Agent，T1 · 0060）。
+  const alive = (await allAgents()).filter((entry) => entry.record.archivedAt === undefined
+    && agentKindOf(entry.record) === "ai");
   if (alive.length <= 1) return { code: "last_agent", message: "至少保留一个 Agent", status: 400 };
   await writeJson(path, { ...raw, archivedAt: new Date().toISOString() });
   broadcast({ type: "agents_changed" });

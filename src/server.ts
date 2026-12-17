@@ -31,7 +31,7 @@ import { referencedImagePaths, referencedImagePathsOfFiles } from "./attachment-
 import { railTicksOf } from "./rail-ticks.ts";
 import { pageSlice } from "./session-page.ts";
 import { bindProject, cwdOfProject, listAgentProjects, projectOverview, readProjectManifest, readProjectManifests, resolveProjectTarget, unbindProject, type ProjectTarget } from "./projects.ts";
-import { agentKindOf, archiveAgent, createAgent, listAgents, readAgent, writeAgent, type AgentDefinition } from "./agents.ts";
+import { agentKindOf, archiveAgent, createAgent, ensureOwnerEntity, listAgents, listEntities, readAgent, writeAgent, type AgentDefinition } from "./agents.ts";
 import {
   MAX_AVATAR_BYTES, avatarExists, normalizeName, readProfile, readProfileAvatar, storeProfileAvatar, writeProfile,
 } from "./profile.ts";
@@ -298,6 +298,24 @@ app.use(async (c, next) => {
     const agent = await readAgent(c.req.param("id"));
     if (agent === undefined || agent.archivedAt !== undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
     return c.json(agent);
+  });
+
+  /*
+   * 实体名册（T1 · 0060）：ai + human，每项与 `GET /api/agents` **同形状** + `kind`。
+   *
+   * - `GET /api/agents` 一个字不改（仍只 ai、仍无 `kind` 字段）；这名册是新端点（T4 的 UI 以后消费它）；
+   * - 调前 `ensureOwnerEntity()`（幂等）：保证 owner 恒在名册里；
+   * - **owner-only**：不进 `PRINCIPAL_SCOPED`（默认 owner 闸就 403），处理器再判一次（第二刀，与写接口同款）。
+   */
+  app.get("/api/entities", async (c) => {
+    const principal = resolvePrincipal(c);
+    if (!isOwnerPrincipal(principal)) {
+      const error = problem("forbidden", "这个接口只允许主人使用", 403);
+      return c.json(error.body, error.status);
+    }
+    await ensureOwnerEntity();
+    const items = (await listEntities()).map((record) => ({ ...record, kind: agentKindOf(record) }));
+    return c.json({ items });
   });
 
   // —— 全局工作台（S1）：三条只读查询 ——
