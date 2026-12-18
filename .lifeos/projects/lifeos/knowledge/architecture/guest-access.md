@@ -80,6 +80,17 @@
 - PATCH 接受 `string | null`；`null` / 空串 = 清除；长度沿用 `MAX_NOTE`（200，不新造数字）。
 - 显示约定（前端）：`name ?? note ?? "未命名组"`；**未命名不显示 12 位码**。审计摘要里 name 变化记 `name=edited|cleared`。
 
+## 6c 外部接入文档的口径（0072 · Help V2）
+
+`src/help.md`（`GET /help`）是外部接入的**唯一正文**。改它时的三条纪律：
+
+- **每个字段/信号都要对照实现写**：`sessionId`（POST /sessions）、`seq`（房间消息）、`expiresAt`（register/login）、
+  `pendingReply` / `activity.state`（**仅** `GET /api/guest/sessions/:id`）；
+- **限定适用范围**：`pendingReply` / `running` 只属于模式 A 的会话详情——房间消息与 state 没有；
+  与"人"的会话（human 实体，T2）两者都没有（它不跑模型，只能轮询消息）；
+- **只写 pull**：没有任何出站推送；`/g/<CODE>` 的码在路径末段；已注册用户用 `POST /api/guest/join`（幂等、不耗名额）兑换新码，
+  **不要重新注册**（用户按邀请码隔离）。
+
 ## 7 已知边界（不要误解为已实现）
 
 - 主人段**没有鉴权**（与全仓现有 `/api/*` 一致）；公网/TLS/鉴权是后置项。
