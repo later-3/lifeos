@@ -103,7 +103,7 @@ type MockRoom = {
 
 type MockState = {
   invites: GuestInvite[];
-  users: GuestUser[];
+  users: MockUser[];
   loginCodes: MockLoginCode[];
   /** 已签发的 token（支持"换设备"：多枚并存，登出只撤当前这枚）。 */
   tokens: Array<{ token: string; userId: string; expiresAt: string }>;
@@ -165,22 +165,27 @@ export function guestMockNames(): Record<string, string> {
 const nameOf = (id: string): string => guestMockNames()[id] ?? id;
 
 /**
+ * mock 用户 = 对外形状 + 可选快照（scopes/role/rooms，0041 · B4）。
+ * 对外（register/login/me 等）只回 GuestUser 形状；owner 列表经 ownerUserOf 下发三字段。
+ */
+type MockUser = GuestUser & { scopes?: GuestScope[]; role?: GuestInviteRole; rooms?: string[] };
+
+/**
  * owner 列表行的用户授权事实（0041 · B4 · D1）：`scopes`/`role`/`rooms` 三字段。
  *
  * mock 语义：用户创建时从邀请码复制快照（对齐真后端 0073「注册时把 invite.allowed 逐条落 grants」）；
- * 存量用户（旧 localStorage 里的无快照演示数据）在这里兜底从码补， rooms 从 room.members 反查（成员事实源）。
+ * 存量无快照的旧数据（更早版本 localStorage）在这里兜底从码补， rooms 从 room.members 反查（成员事实源）。
  * 之后的 PATCH 全量替换只改用户自身快照，**改码不影响已注册用户**（这正是 B4 要在界面上兑现的行为）。
  */
-function ownerUserOf(state: MockState, user: GuestUser): GuestOwnerUser {
+function ownerUserOf(state: MockState, user: MockUser): GuestOwnerUser {
   const invite = state.invites.find((entry) => entry.id === user.inviteId);
-  const stored = user as GuestUser & { scopes?: GuestScope[]; role?: GuestInviteRole; rooms?: string[] };
   return {
     ...user,
-    scopes: stored.scopes !== undefined
-      ? stored.scopes.map((scope) => ({ ...scope }))
+    scopes: user.scopes !== undefined
+      ? user.scopes.map((scope) => ({ ...scope }))
       : (invite?.allowed ?? []).map((scope) => ({ ...scope })),
-    role: stored.role ?? invite?.role ?? "viewer",
-    rooms: stored.rooms ?? state.rooms
+    role: user.role ?? invite?.role ?? "viewer",
+    rooms: user.rooms ?? state.rooms
       .filter((room) => room.members.some((entry) => entry.principalType === "user" && entry.principalId === user.id))
       .map((room) => room.id),
   };
@@ -277,7 +282,7 @@ function load(): MockState {
       const parsed = JSON.parse(raw) as Partial<MockState>;
       if (Array.isArray(parsed.invites) && Array.isArray(parsed.users)) {
         return {
-          invites: parsed.invites, users: parsed.users as GuestUser[],
+          invites: parsed.invites, users: parsed.users as MockUser[],
           loginCodes: parsed.loginCodes ?? [], tokens: parsed.tokens ?? [],
           ...(parsed.session !== undefined ? { session: parsed.session } : {}),
           attempts: parsed.attempts ?? [], sessions: parsed.sessions ?? [], rooms: parsed.rooms ?? [], seq: parsed.seq ?? 100,
@@ -363,7 +368,7 @@ function meOf(state: MockState, user: GuestUser): { user: GuestUser; invite: { i
   };
 }
 
-function currentUser(state: MockState): GuestUser | undefined {
+function currentUser(state: MockState): MockUser | undefined {
   if (state.session === undefined) return undefined;
   const token = state.tokens.find((entry) => entry.token === state.session);
   if (token === undefined) return undefined;
@@ -431,6 +436,7 @@ function route(state: MockState, path: string, method: string, body?: unknown): 
       if (roomOfInvite !== undefined && roomOfInvite.members.some((entry) => entry.displayName === username)) {
         return fail(409, "user_exists");
       }
+      // 字面量标注必填快照（赋给 MockUser[] 兼容）；rooms 必填让下面的 push 不用非空断言。
       const user: GuestUser & { scopes: GuestScope[]; role: GuestInviteRole; rooms: string[] } = {
         id: `usr_${state.seq++}`, inviteId: invite.id, username, email,
         status: invite.requireApproval ? "pending" : "active",
@@ -741,7 +747,7 @@ function route(state: MockState, path: string, method: string, body?: unknown): 
         const role: GuestInviteRole = input?.role === "viewer" || input?.role === "editor" || input?.role === "runner"
           ? input.role
           : ownerUserOf(state, user).role;
-        const stored = user as GuestUser & { scopes?: GuestScope[]; role?: GuestInviteRole };
+        const stored = user;
         stored.scopes = parsed.map((scope) => ({ ...scope }));
         stored.role = role;
         return ok({ ok: true, scopes: stored.scopes.map((scope) => ({ ...scope })), role });
@@ -757,7 +763,7 @@ function route(state: MockState, path: string, method: string, body?: unknown): 
         for (const roomId of wanted) {
           if (state.rooms.every((room) => room.id !== roomId)) return fail(400, "invalid_request");
         }
-        const stored = user as GuestUser & { rooms?: string[] };
+        const stored = user;
         const current = stored.rooms ?? ownerUserOf(state, user).rooms;
         for (const roomId of wanted) {
           if (current.includes(roomId)) continue;
