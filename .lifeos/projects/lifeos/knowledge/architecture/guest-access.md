@@ -24,7 +24,20 @@
 
 ## 3 访客用户（`users.ts`）
 
-- 唯一性是**码内**的：`(invite_id, username_norm)`、`(invite_id, email_norm)`；归一化 = trim → NFC → 小写。
+- 唯一性是**码内**的：
+### 3b 角色与授权都在用户 grants（0073 · B）
+
+- **角色 = `userRoleOf(userId)`**：该用户 grants（**只数 agent / project 行**）里**最弱**的角色；
+  无 grants → `viewer`。**不存 `guest_users.role` 列**（双源）。
+  `inviteRoleOf` 只在注册时当默认值；改邀请码不再影响已注册用户。
+- **grants 行形状**（注册与 PATCH scopes 共用；`scope.ts scopesOfGrants` 是唯一转换层）：
+  `agent` 行 / `project` 行（`a/p`）/ `feature` 行（`a/p/feature`）/ `task` 行（`a/p/feature/task`，细化行不参与角色推导）；
+  `session` / `tool` 行是会话级绑定（PATCH scopes 替换时**保留**）。
+- **读点统一**：6 处全部经 `userScopesOf(userId)`，不再实时读 `invite.allowed`。
+- **用户级 PATCH**（owner-only）：scopes 全量替换（`[]` = 收回全部，session/tool 保留）+ `tx` 同事务 +
+  diff 审计；rooms 走 `addRoomMember` / `removeMember`。
+
+`(invite_id, username_norm)`、`(invite_id, email_norm)`；归一化 = trim → NFC → 小写。
   不同邀请码下可以有同名同邮箱（两个主人各自开户）。
 - 状态 `active | pending | disabled`：`requireApproval=true` 时注册即 `pending`；主人 `approve` 转 active。
 - **禁用即时生效**不靠删 token，靠每次鉴权重读用户状态 → 禁用/恢复都可逆、都立刻生效。

@@ -131,6 +131,10 @@ node --experimental-strip-types <task>/evidence/d2-browser.mjs      # 8 条：�
   `~/.git-credentials`、`~/.docker/config.json`、`~/.kube/config`。**判据：拿到 A 级来源（参考实现/实测）再加一行**
   ——协议 §3.13 不许自创约束；机制已支持（加 pattern 即可）。登记在 `todo`。
 
+**grants 的资源种类（0073 扩展）**：`agent` / `project` 是授权骨架（`userRoleOf` 只数这两类取最弱）；
+`session` / `tool` 是会话级绑定；`feature` / `task` 是 project 行的**细化**（resourceId = `a/p/feature[.task]`），
+让"用户可见 scopes == grants"精确成立。PATCH 用户 scopes 时只替换前四类、保留 session/tool。
+
 判定：解析成绝对路径 → 按**最具体**命中的规则（`patternSpecificity`：第一个 `**` 之前的段数 → 确定段数，
 枚举 `{a,b}` 也算确定段，所以 `memory-runtime` 压过 `memory`）；**同具体度**依次按
 **更严者胜**（none < read < rw，按该主体解出的实际 access）与 **rule id 字典序**定 → **结果与规则在表里的顺序无关**。
