@@ -137,6 +137,7 @@ async function mockApi(page, calls, options = {}) {
       return json(route, {});
     }
     if (path === "/api/agents") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" }] });
+    if (path === "/api/entities") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" }].map((entry) => ({ ...entry, kind: "ai" })) });
     if (path === "/api/profile") return json(route, { id: "xu", name: "xu" });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [{ id: "workspace", name: "workspace", isDefault: true }] });
     if (/\/groups$/.test(path)) return json(route, { items: [] });
@@ -575,6 +576,7 @@ async function ownerPageWithCaps(canAdmin, canWrite) {
     const path = new URL(route.request().url()).pathname;
     if (path === "/api/me") return json(route, { kind: "user", user: { id: "xu", username: "xu" }, capabilities: { canAdmin, canWrite } });
     if (path === "/api/agents") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" }] });
+    if (path === "/api/entities") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" }].map((entry) => ({ ...entry, kind: "ai" })) });
     if (path === "/api/profile") return json(route, { id: "xu", name: "xu" });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [{ id: "workspace", name: "workspace", isDefault: true }] });
     if (/\/groups$/.test(path)) return json(route, { items: [] });

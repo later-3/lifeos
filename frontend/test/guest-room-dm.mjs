@@ -78,6 +78,7 @@ async function mockApi(page, calls, options = {}) {
     if (path === "/api/rooms/r1") return json(route, { room: roomFixture() });
     if (path === "/api/fs/roots") return json(route, { roots: [] });
     if (path === "/api/agents") return json(route, { items: [] });
+    if (path === "/api/entities") return json(route, { items: [].map((entry) => ({ ...entry, kind: "ai" })) });
     if (path === "/api/profile") return json(route, { id: "xu", name: "xu" });
     return json(route, {});
   });

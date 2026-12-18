@@ -86,7 +86,7 @@ async function slowBoot(page, delayMs) {
     const request = route.request();
     if (request.method() !== "GET") return route.continue();
     const path = new URL(request.url()).pathname;
-    const isBoot = path === "/api/agents" || /\/groups$/.test(path) || /\/sessions\/[^/]+$/.test(path);
+    const isBoot = path === "/api/agents" || path === "/api/entities" || /\/groups$/.test(path) || /\/sessions\/[^/]+$/.test(path); // 0038：entities 也是启动请求
     if (isBoot) await sleep(delayMs);
     return route.continue();
   });
@@ -131,7 +131,7 @@ try {
     page.on("request", (request) => {
       if (/\/sessions\/[^/?]+\?/.test(request.url())) detailUrls.push(request.url());
       const path = new URL(request.url()).pathname;
-      const kind = path === "/api/agents" ? "agents" : /\/groups$/.test(path) ? "groups" : /\/sessions\/[^/]+$/.test(path) && path.includes("/sessions/") ? "session" : undefined;
+      const kind = (path === "/api/agents" || path === "/api/entities") ? "agents" : // 0038 /\/groups$/.test(path) ? "groups" : /\/sessions\/[^/]+$/.test(path) && path.includes("/sessions/") ? "session" : undefined;
       if (kind !== undefined && startedAt[kind] === undefined) {
         startedAt[kind] = Date.now();
         marks.push({ kind, at: Date.now() });

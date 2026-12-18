@@ -58,6 +58,7 @@ async function main() {
     const path = url.pathname;
     const method = route.request().method();
     if (path === "/api/agents") return json(route, { items: [AGENT] });
+    if (path === "/api/entities") return json(route, { items: [AGENT].map((entry) => ({ ...entry, kind: "ai" })) });
     if (path === "/api/profile") return json(route, { id: "xu", name: "xu" });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [PROJECT] });
     if (/\/groups$/.test(path)) return json(route, { items: [] });

@@ -62,11 +62,12 @@ async function openApp({ rows = [row("sess-1")], agent = AGENT, clock = false } 
   // ① 所有 REST 接口打桩
   // 用一个**统一的函数式 route**按 URL 精确分发 —— 多条通配 route 的匹配顺序不可靠
   // （实测：`**/api/agents` 会把 `/api/agents/x/projects` 也吃掉，导致分组永远空）。
-  await page.route(/\/api\/agents.*$/, async (route) => {
+  await page.route(/\/api\/(?:agents|entities).*$/, async (route) => {
     const url = new URL(route.request().url());
     const p = url.pathname;
     const json = (body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
     if (p === "/api/agents") return json({ items: [agent, OTHER] });
+    if (p === "/api/entities") return json({ items: [agent, OTHER].map((entry) => ({ ...entry, kind: "ai" })) });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(p)) {
       const aid = p.split("/")[3];
       return json({ items: aid === OTHER.id ? [OTHER_PROJECT] : [PROJECT] });

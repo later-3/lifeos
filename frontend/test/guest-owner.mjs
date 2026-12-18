@@ -102,6 +102,7 @@ async function bootstrap(page, { ownerFail = false, empty = false } = {}) {
   }, async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === "/api/agents") return json(route, { items: [AGENT, AGENT2] });
+    if (path === "/api/entities") return json(route, { items: [AGENT, AGENT2].map((entry) => ({ ...entry, kind: "ai" })) });
     if (path === "/api/profile") return json(route, { id: "xu", name: "xu" });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [PROJECT] });
     if (/\/groups$/.test(path)) return json(route, { items: [{ project: PROJECT, sessions: [row] }] });
@@ -295,6 +296,7 @@ async function openGuestSection(page, calls) {
     const method = route.request().method();
     if (path === "/api/guest/invite/__probe__") return json(route, { valid: true, reason: null });
     if (path === "/api/agents") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" }] });
+    if (path === "/api/entities") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" }].map((entry) => ({ ...entry, kind: "ai" })) });
     if (path === "/api/profile") return json(route, { id: "xu", name: "xu" });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [{ id: "workspace", name: "workspace", isDefault: true }] });
     if (/\/groups$/.test(path)) return json(route, { items: [] });
@@ -358,6 +360,7 @@ async function openGuestSection(page, calls) {
     const method = route.request().method();
     if (path === "/api/guest/invite/__probe__") return json(route, { valid: true, reason: null });
     if (path === "/api/agents" && method === "GET") return json(route, { items: [{ ...AGENT, external: { enabled } }] });
+    if (path === "/api/entities") return json(route, { items: [{ ...AGENT, external: { enabled } }].map((entry) => ({ ...entry, kind: "ai" })) });
     if (/^\/api\/agents\/[^/]+\/external$/.test(path) && method === "PUT") {
       enabled = JSON.parse(route.request().postData() ?? "{}").enabled === true;
       return json(route, { ...AGENT, external: { enabled } });
