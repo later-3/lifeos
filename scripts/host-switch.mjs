@@ -56,14 +56,31 @@ const DURABLE_FREEZE = { ttlMs: 0 };
  */
 const SYNC_SCRIPT = flag("sync-script") ?? join(dirname(fileURLToPath(import.meta.url)), "host-sync.mjs");
 const HOME_ROOT = flag("sync-home") ?? process.env.LIFEOS_HOME ?? join(homedir(), ".lifeos");
+/**
+ * 同步闸怎么连对端（2026-12-18 LAN 实测教训）：闸调的 host-sync 子进程**默认打公网 7022**，
+ * 而家里公网隧道极慢且断（5MB 65s+reset）→ 闸报「没有同步检查报告」，看似玄学其实是参数没转发。
+ * 所以把可达的远端参数转发给它：`--sync-remote-host/--sync-remote-port`（或直接复用 `--ai-host/--ai-port`）。
+ */
+const SYNC_REMOTE_HOST = flag("sync-remote-host") ?? flag("ai-host");
+const SYNC_REMOTE_PORT = flag("sync-remote-port") ?? flag("ai-port");
 
-/** 跑一次 host-sync 的只读检查，返回 {plainChanges, runtimeChanges, sqliteChanges, raw} 或 undefined。 */
+/** 跑一次 host-sync 的只读检查，返回 {plainChanges, runtimeChanges, sqliteChanges, raw, stderrTail} 或 undefined。 */
 async function runSyncGate() {
-  const res = await run(process.execPath, [SYNC_SCRIPT, "--dry-run", "--state", join(HOME_ROOT, "state", "host-sync-state.json")], { allowFail: true });
+  const args = [SYNC_SCRIPT, "--dry-run", "--state", join(HOME_ROOT, "state", "host-sync-state.json")];
+  // 转发远端可达性参数（LAN 内网直连 vs 公网隧道，由调用方决定）
+  if (SYNC_REMOTE_HOST !== undefined) args.push("--remote-host", SYNC_REMOTE_HOST);
+  if (SYNC_REMOTE_PORT !== undefined) args.push("--remote-port", SYNC_REMOTE_PORT);
+  const res = await run(process.execPath, args, { allowFail: true });
   const line = (res.out + "\n" + res.err).split("\n").find((item) => item.includes("变化合计"));
-  if (line === undefined) return undefined;
+  if (line === undefined) {
+    // 读不到报告时**把子进程 stderr 尾部一并带出**——否则用户看到的只是模糊的「没跑或读不到」
+    const errLines = (res.err || "").trim().split("\n").filter((item) => item.trim() !== "");
+    const errorLine = errLines.find((item) => item.startsWith("Error:")) ?? errLines[0] ?? "";
+    const stderrTail = errorLine.slice(0, 200);
+    return { error: stderrTail === "" ? `子进程 exit ${res.code}，无输出` : stderrTail };
+  }
   const m = /= 普通文件 (\d+) \+ 运行态 (\d+) \+ SQLite 组 (\d+)/.exec(line);
-  if (m === null) return undefined;
+  if (m === null) return { error: `「变化合计」行格式不认识：${line.trim().slice(0, 160)}` };
   return { plainChanges: Number(m[1]), runtimeChanges: Number(m[2]), sqliteChanges: Number(m[3]), raw: line.trim() };
 }
 
@@ -365,6 +382,7 @@ async function switchTo(target) {
   if (report !== undefined && report.raw !== undefined) say("   " + report.raw);
   if (verdict.ok !== true) {
     say("✖ 同步闸拦下：" + verdict.reason);
+    if (report?.error !== undefined) say("   host-sync 尾部输出：" + report.error);
     process.exitCode = 1;
     return;
   }

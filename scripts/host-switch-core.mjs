@@ -148,6 +148,11 @@ export function ingressTargetOf(upstream) {
  * - 报告本身无效 → **拒**（宁可不切，也不能在"不知道同步状态"的情况下切）。
  */
 export function syncGateVerdict(report) {
+  // runSyncGate 失败时返回 {error: "子进程 stderr 尾部"}——把原因原样透传（可诊断），不只说"没跑"
+  const error = report !== null && typeof report === "object" && typeof report.error === "string" ? report.error : undefined;
+  if (error !== undefined) {
+    return { ok: false, reason: `同步检查没跑成（${error}）：先修连通性再跑 host-sync --dry-run` };
+  }
   if (report === undefined || report === null || typeof report !== "object") {
     return { ok: false, reason: "没有同步检查报告（host-sync 没跑或输出读不到）：先跑 host-sync --dry-run" };
   }

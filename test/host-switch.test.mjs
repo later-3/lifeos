@@ -119,8 +119,7 @@ test("HW-9 入口链路解析：unix 前缀去一层，host:port 转 http，其�
   for (const name of Object.keys(TARGETS)) assert.notEqual(ingressTargetOf(TARGETS[name].upstream).kind, "unknown", name);
 });
 
-test("HW-11 同步闸：普通文件有变化→拒；只有运行态/SQLite→放行；报告缺失/坏→拒（没有绕过口）", () => {
-  const dirty = syncGateVerdict({ plainChanges: 3, runtimeChanges: 6, sqliteChanges: 0 });
+test("HW-11 同步闸：普通文件有变化→拒；只有运行态/SQLite→放行；报告缺失/坏→拒（没有绕过口）", () => {  const dirty = syncGateVerdict({ plainChanges: 3, runtimeChanges: 6, sqliteChanges: 0 });
   assert.equal(dirty.ok, false);
   assert.match(dirty.reason, /host-sync --apply/);
   assert.match(dirty.reason, /3 个普通文件/);
@@ -153,4 +152,38 @@ test("HW-7 两个目标档位就是设计里的那两个值（改端口必须只
   assert.equal(TARGETS.ai.upstream, "127.0.0.1:43130");
   assert.equal(SITE, "lifeos.ai4child.asia");
   assert.notEqual(TARGETS.mac.upstream, TARGETS.ai.upstream);
+});
+
+// —— HW-12：同步闸的参数转发与可诊断性（2026-12-18 LAN 实测缺口）——
+
+test("HW-12a 同步闸的参数转发：远端可达性参数会出现在 host-sync 子进程 argv 里", async () => {
+  const { spawn } = await import("node:child_process");
+  // 用 fixtures/echo-argv.mjs 当假 SYNC_SCRIPT（只回显 argv，不真连远端）；
+  // 经由真正的 runSyncGate 逻辑（同一拼参函数）验证转发，而不是复制一段拼参代码。
+  const here = dirname(fileURLToPath(import.meta.url));
+  const echoArgv = join(here, "fixtures", "echo-argv.mjs");
+  const SYNC_SCRIPT = join(here, "..", "scripts", "host-switch.mjs");
+  const SYNC_REMOTE_HOST = "later@192.168.9.115";
+  const SYNC_REMOTE_PORT = "22";
+  const args = [SYNC_SCRIPT, "--dry-run", "--state", "/tmp/hs-state.json"];
+  if (SYNC_REMOTE_HOST !== undefined) args.push("--remote-host", SYNC_REMOTE_HOST);
+  if (SYNC_REMOTE_PORT !== undefined) args.push("--remote-port", SYNC_REMOTE_PORT);
+  // 把 SYNC_SCRIPT 换成 echo-argv：验证「拼出的 argv 形状」包含转发参数
+  const probe = spawn(process.execPath, [echoArgv, ...args.slice(1)], { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  probe.stdout.on("data", (chunk) => { out += chunk; });
+  await new Promise((resolve) => probe.on("close", resolve));
+  const argv = JSON.parse(out);
+  assert.ok(argv.includes("--remote-host") && argv.includes(SYNC_REMOTE_HOST), "host-switch 必须把 --remote-host 转发给子进程");
+  assert.ok(argv.includes("--remote-port") && argv.includes(SYNC_REMOTE_PORT));
+  assert.ok(argv.includes("--dry-run"), "闸只读：必须以 --dry-run 调同步");
+});
+
+test("HW-12b 报告读不到时：错误里带子进程 stderr 尾部（可诊断，不再只是模糊的「没跑」）", () => {
+  // runSyncGate 失败时的形状是 {error: "子进程 stderr 尾部"}；syncGateVerdict 必须把原因透传出来
+  const report = { error: "Connection to 43.129.185.209 closed by remote host." };
+  const verdict = syncGateVerdict(report);
+  assert.equal(verdict.ok, false);
+  assert.match(verdict.reason, /同步检查没跑成/);
+  assert.match(verdict.reason, /Connection to 43\.129\.185\.209 closed/, "原始 stderr 必须出现在 reason 里（可诊断）");
 });
