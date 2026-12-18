@@ -300,9 +300,10 @@ try {
       activity: { state: "idle" }, isDefault: false,
     });
     const QUEUE_ITEM = { id: "q-1", text: "打断后要能手动发", from: { kind: "user" }, createdAt: "2026-12-04T00:00:00.000Z" };
-    await page9.route(/\/api\/agents.*$/, async (route) => {
+    await page9.route(/\/api\/(?:agents|entities).*$/, async (route) => {
       const p = new URL(route.request().url()).pathname;
       if (p === "/api/agents") return json(route, { items: [AGENT] });
+      if (p === "/api/entities") return json(route, { items: [AGENT].map((entry) => ({ ...entry, kind: "ai" })) });
       if (/^\/api\/agents\/[^/]+\/projects$/.test(p)) return json(route, { items: [PROJECT] });
       if (/^\/api\/agents\/[^/]+\/groups$/.test(p)) return json(route, { items: [{ project: PROJECT, sessions: [row()] }] });
       if (/^\/api\/agents\/[^/]+\/sessions$/.test(p)) return json(route, { items: [row()] });

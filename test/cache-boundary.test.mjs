@@ -12,9 +12,13 @@ import { readFileSync } from "node:fs";
 
 const APP = readFileSync(new URL("../frontend/src/App.tsx", import.meta.url), "utf8");
 
-test("agents 缓存键不带作用域时，至少带固定键名（当前实现是全局 agents 列表）", () => {
-  assert.ok(/localStorage\.setItem\("lifeos\.agents"/.test(APP), "agents 缓存写入缺失");
-  assert.ok(/localStorage\.getItem\("lifeos\.agents"\)/.test(APP), "agents 缓存读取缺失");
+test("agents 缓存键不带作用域时，至少带固定键名（0038 起实体名册进 lifeos.entities；App 读侧经 useWorkspace 缓存初值）", () => {
+  // 0038（T4a）：写侧 lifeos.agents → lifeos.entities（含 kind）；读侧离线兜底不再直读 localStorage，
+  // 而是读 useWorkspace 的 entities 初值（同一缓存键）。锁键名存在 + 读侧派生仍在。
+  assert.ok(/localStorage\.setItem\("lifeos\.entities"/.test(APP), "实体名册缓存写入缺失");
+  const WS = readFileSync(new URL("../frontend/src/hooks/useWorkspace.ts", import.meta.url), "utf8");
+  assert.ok(/lifeos\.entities/.test(WS), "useWorkspace 没有读 lifeos.entities 缓存");
+  assert.ok(/entities\.filter\(\(entry\) => entry\.kind === "ai"\)/.test(APP), "离线兜底没有派生 agents");
 });
 
 test("groups 缓存键**必须**带 agentId（跨 Agent 串味是最严重的一类）", () => {
@@ -23,8 +27,8 @@ test("groups 缓存键**必须**带 agentId（跨 Agent 串味是最严重的一
 });
 
 test("API 返回后必须覆盖缓存（不能只读不写）", () => {
-  const writes = (APP.match(/localStorage\.setItem\("lifeos\.agents"/g) ?? []).length;
-  assert.ok(writes >= 1, "agents 缓存从不更新 → 会永久显示旧数据");
+  const writes = (APP.match(/localStorage\.setItem\("lifeos\.entities"/g) ?? []).length;
+  assert.ok(writes >= 1, "实体名册缓存从不更新 → 会永久显示旧数据");
   /*
    * groups 的写入从 2026-12-08（T2 · 乐观插入）起收口到**一个**入口 `applyServerGroups()`：
    * 服务端行先与"乐观插入的行"合并，再写回 state。直接 `setGroups(next)` 的写法已不存在，

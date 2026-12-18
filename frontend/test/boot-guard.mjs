@@ -28,6 +28,7 @@ const mockOwner = async (page) => {
   await page.route((url) => new URL(url).pathname.startsWith("/api/"), async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === "/api/agents") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" }] });
+    if (path === "/api/entities") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" }].map((entry) => ({ ...entry, kind: "ai" })) });
     if (path === "/api/profile") return json(route, { id: "xu", name: "xu" });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [{ id: "workspace", name: "workspace", isDefault: true }] });
     if (/\/groups$/.test(path)) return json(route, { items: [] });

@@ -206,10 +206,11 @@ async function open(opts = {}) {
 {
   const ctx = await browser.newContext({ viewport: { width: 1400, height: 1000 } });
   const page = await ctx.newPage();
-  await page.route(/\/api\/agents.*$/, async (route) => {
+  await page.route(/\/api\/(?:agents|entities).*$/, async (route) => {
     const p = new URL(route.request().url()).pathname;
     const json = (body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
     if (p === "/api/agents") return json({ items: [{ id: "lifeosagent", name: "Life Agent" }] });
+    if (p === "/api/entities") return json({ items: [{ id: "lifeosagent", name: "Life Agent" }].map((entry) => ({ ...entry, kind: "ai" })) });
     if (/\/projects$/.test(p)) return json({ items: [{ id: "workspace", name: "workspace", isDefault: true }] });
     if (/\/sessions$/.test(p)) return json({ items: [{
       sessionId: "sess-live", title: { raw: "流式", display: "流式" },
@@ -283,10 +284,11 @@ async function open(opts = {}) {
 {
   const ctx = await browser.newContext({ viewport: { width: 1400, height: 1000 } });
   const page = await ctx.newPage();
-  await page.route(/\/api\/agents.*$/, async (route) => {
+  await page.route(/\/api\/(?:agents|entities).*$/, async (route) => {
     const p = new URL(route.request().url()).pathname;
     const json = (body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
     if (p === "/api/agents") return json({ items: [{ id: "lifeosagent", name: "Life Agent" }] });
+    if (p === "/api/entities") return json({ items: [{ id: "lifeosagent", name: "Life Agent" }].map((entry) => ({ ...entry, kind: "ai" })) });
     if (/\/projects$/.test(p)) return json({ items: [{ id: "workspace", name: "workspace", isDefault: true }] });
     if (/\/sessions$/.test(p)) return json({ items: [{
       sessionId: "sess-live2", title: { raw: "流式2", display: "流式2" },
@@ -333,10 +335,11 @@ async function open(opts = {}) {
 {
   const ctx = await browser.newContext({ viewport: { width: 1400, height: 1000 } });
   const page = await ctx.newPage();
-  await page.route(/\/api\/agents.*$/, async (route) => {
+  await page.route(/\/api\/(?:agents|entities).*$/, async (route) => {
     const p = new URL(route.request().url()).pathname;
     const json = (body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
     if (p === "/api/agents") return json({ items: [{ id: "lifeosagent", name: "Life Agent" }] });
+    if (p === "/api/entities") return json({ items: [{ id: "lifeosagent", name: "Life Agent" }].map((entry) => ({ ...entry, kind: "ai" })) });
     if (/\/projects$/.test(p)) return json({ items: [{ id: "workspace", name: "workspace", isDefault: true }] });
     if (/\/sessions$/.test(p)) return json({ items: [{
       sessionId: "sess-turn", title: { raw: "回合", display: "回合" },
@@ -416,10 +419,11 @@ async function open(opts = {}) {
   const ctx = await browser.newContext({ viewport: { width: 1400, height: 1000 } });
   const page = await ctx.newPage();
   let running = true;
-  await page.route(/\/api\/agents.*$/, async (route) => {
+  await page.route(/\/api\/(?:agents|entities).*$/, async (route) => {
     const p = new URL(route.request().url()).pathname;
     const json = (body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
     if (p === "/api/agents") return json({ items: [{ id: "lifeosagent", name: "Life Agent" }] });
+    if (p === "/api/entities") return json({ items: [{ id: "lifeosagent", name: "Life Agent" }].map((entry) => ({ ...entry, kind: "ai" })) });
     if (/\/projects$/.test(p)) return json({ items: [{ id: "workspace", name: "workspace", isDefault: true }] });
     if (/\/sessions$/.test(p)) return json({ items: [
       { sessionId: "s-a", title: { raw: "A", display: "A" }, project: { id: "workspace", name: "workspace", isDefault: true }, task: null, peer: null,
