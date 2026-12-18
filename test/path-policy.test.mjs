@@ -187,7 +187,10 @@ test("工具 read/grep：guest 读 config/state/users → block（理由带 rule
     "主人读 config 不受限");
 });
 
-test("工具 bash 的读方向：guest-runner `cat config/models.json` → block；`cat 自己项目源码` → 放行", () => {
+test("工具 bash 的读方向：guest-runner `cat config/models.json` → block；`cat 自己项目源码` → 放行", async () => {
+  // 0073 · B2：角色按 user grants——gu-2 落 runner 的 agent grant（userRoleOf 读它）。
+  const { createGrant } = await import("../src/grants.ts");
+  createGrant({ resourceType: "agent", resourceId: "a", principalType: "user", principalId: "gu-2", role: "runner" });
   const runner = [originEntry({ kind: "guest", userId: "gu-2", inviteId: "inv-runner" })];
   const cwd = "/tmp/external-project";
   const denied = decideToolCall({
