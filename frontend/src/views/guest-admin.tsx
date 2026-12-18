@@ -395,7 +395,12 @@ function InviteForm({ draft, agents, rooms, saving, onSubmit, onCancel }: {
 
 /* ── 主分区 ───────────────────────────────────────────────────────── */
 
-export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; name: string }> }) {
+export function GuestSection({ agents = [], focusInviteId, onFocusConsumed }: {
+  agents?: Array<{ id: string; name: string }>;
+  /** 左栏访客组头「设置」的焦点码（0039 · T4c）：邀请码列表到位后展开该码的编辑表单（一次性）。 */
+  focusInviteId?: string;
+  onFocusConsumed?: () => void;
+}) {
   const toast = useToast();
   const [invites, setInvites] = useState<GuestInvite[]>();
   /** 房间多选的选项（0034）：房主自己的房。失败为空数组（多选区显示空，不拦邀请码管理）。 */
@@ -407,6 +412,13 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
   const [external, setExternal] = useState<Record<string, boolean>>({});
   /** mock 模式且后端没起时，Agent 列表也得有个来源（否则这一屏一个开关都没有）。 */
   const [agentFallback, setAgentFallback] = useState<Array<{ id: string; name: string }>>([]);
+  /** 添加用户（0039 · T4b）：内联表单（访客用户卡头部展开）；邀请码下拉取全量码。 */
+  const [addUserOpen, setAddUserOpen] = useState(false);
+  const [addUserInviteId, setAddUserInviteId] = useState("");
+  const [addUsername, setAddUsername] = useState("");
+  const [addEmail, setAddEmail] = useState("");
+  const [addBusy, setAddBusy] = useState(false);
+  const [addError, setAddError] = useState<string>();
   /** 本机局域网地址（复制链接时把 127.0.0.1 换成它，不然访客手机上打不开）。 */
   const [lanList, setLanList] = useState<string[]>([]);
   const [externalBusy, setExternalBusy] = useState<string>();
@@ -447,6 +459,14 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
   }, []);
 
   useEffect(() => { void load(); }, [load]);
+
+  // 焦点码（0039 · T4c）：列表到位 → 展开该码的编辑表单（同"编辑"按钮），一次性（回调清空防粘住）。
+  useEffect(() => {
+    if (focusInviteId === undefined || invites === undefined) return;
+    const invite = invites.find((entry) => entry.id === focusInviteId);
+    if (invite !== undefined) setDraft(draftOf(invite));
+    onFocusConsumed?.();
+  }, [focusInviteId, invites, onFocusConsumed]);
 
   /*
    * 对外开关：先用 props 里的 cached agents，再读一次真实 `/api/agents`（可能带 `external`）。
@@ -625,6 +645,33 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
 
   const inviteById = useMemo(() => new Map((invites ?? []).map((invite) => [invite.id, invite])), [invites]);
 
+  /**
+   * 添加用户（0039 · T4b）：`POST /api/guest/users`（owner 直接建，guestApi.createUser）。
+   * 成功 201 → 清表单 + 刷新用户/码计数 + toast「出现在哪个组」；错误行内可读
+   * （400 缺字段 / 404 invite_not_found / 409 invite_invalid 撤销·过期·用尽 / 409 user_exists）。
+   * 邀请码必选（空不发请求，本地提示）；username/email 必填（空不发）。
+   */
+  const submitAddUser = async () => {
+    if (addBusy) return;
+    if (addUserInviteId === "") { setAddError("先选一个邀请码（新用户挂在它下面）"); return; }
+    if (addUsername.trim() === "" || addEmail.trim() === "") { setAddError("username 与 email 都必填"); return; }
+    setAddBusy(true);
+    setAddError(undefined);
+    try {
+      const user = await guestApi.createUser({ inviteId: addUserInviteId, username: addUsername.trim(), email: addEmail.trim() });
+      const invite = inviteById.get(user.inviteId);
+      const groupName = invite?.name ?? invite?.note ?? "未命名组";
+      setAddUserOpen(false);
+      setAddUserInviteId(""); setAddUsername(""); setAddEmail("");
+      toast(`已添加 ${user.username}（组：${groupName}）`, "success");
+      void load();
+    } catch (cause) {
+      setAddError(guestErrorText(cause));
+    } finally {
+      setAddBusy(false);
+    }
+  };
+
   return (
     <div data-testid="guest-admin">
       <div className="flex items-start justify-between gap-3">
@@ -784,11 +831,58 @@ export function GuestSection({ agents = [] }: { agents?: Array<{ id: string; nam
 
           {/* ③ 访客用户 */}
           <section className="rounded-panel bg-surface" style={{ boxShadow: "var(--surface-card)" }} data-testid="guest-users-card">
-            <header className="border-b border-line px-4 py-2.5">
-              <h3 className="text-body font-semibold text-ink-900">访客用户</h3>
-              <p className="mt-0.5 text-micro text-ink-500">停用会立刻让他的登录失效；登录码 10 分钟内有效，且只能看一次。</p>
+            <header className="flex items-center gap-2 border-b border-line px-4 py-2.5">
+              <div className="min-w-0 flex-1">
+                <h3 className="text-body font-semibold text-ink-900">访客用户</h3>
+                <p className="mt-0.5 text-micro text-ink-500">停用会立刻让他的登录失效；登录码 10 分钟内有效，且只能看一次。</p>
+              </div>
+              {/* 添加用户（0039 · T4b）：头部动作 → 内联表单展开（与该节行内展开语言一致，不叠 Modal）。 */}
+              <Button size="sm" variant="primary" data-testid="guest-add-user" onClick={() => { setAddUserOpen((value) => !value); setAddError(undefined); }}>
+                <AppIcon name="plus" size={14} />添加用户
+              </Button>
             </header>
             <div className="flex flex-col gap-2 p-3">
+              {addUserOpen && (
+                <form className="flex flex-col gap-2 rounded-panel bg-sunken p-3 ring-1 ring-line" data-testid="guest-add-user-form"
+                  onSubmit={(event) => { event.preventDefault(); void submitAddUser(); }}>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-micro font-medium text-ink-500">邀请码（必选：新用户挂在它下面）</span>
+                    <select value={addUserInviteId} onChange={(event) => setAddUserInviteId(event.currentTarget.value)}
+                      data-testid="guest-add-user-invite" className={`${controlClass} h-9`}>
+                      <option value="">选一个邀请码…</option>
+                      {(invites ?? []).map((invite) => {
+                        const stateLabel = invite.revokedAt !== undefined ? "已撤销"
+                          : new Date(invite.expiresAt).getTime() < Date.now() ? "已过期"
+                          : invite.maxUses !== undefined && invite.uses >= invite.maxUses ? "已用完" : undefined;
+                        return (
+                          <option key={invite.id} value={invite.id} disabled={stateLabel !== undefined}>
+                            {invite.name ?? invite.note ?? groupCode(invite.code)}{stateLabel !== undefined ? `（${stateLabel}）` : ""}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-micro font-medium text-ink-500">用户名</span>
+                    <input value={addUsername} onChange={(event) => setAddUsername(event.currentTarget.value)}
+                      data-testid="guest-add-user-username" autoComplete="off" className={`${controlClass} h-9`} placeholder="例如：小明" />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-micro font-medium text-ink-500">邮箱</span>
+                    <input value={addEmail} onChange={(event) => setAddEmail(event.currentTarget.value)}
+                      data-testid="guest-add-user-email" autoComplete="off" className={`${controlClass} h-9`} placeholder="ming@example.com" />
+                  </label>
+                  {addError !== undefined && (
+                    <p className="text-micro text-danger" role="alert" data-testid="guest-add-user-error">{addError}</p>
+                  )}
+                  <div className="flex items-center justify-end gap-2">
+                    <Button size="sm" type="button" onClick={() => { setAddUserOpen(false); setAddError(undefined); }}>取消</Button>
+                    <Button size="sm" variant="primary" type="submit" disabled={addBusy} data-testid="guest-add-user-submit">
+                      {addBusy ? "添加中…" : "添加"}
+                    </Button>
+                  </div>
+                </form>
+              )}
               {loginCode !== undefined && (
                 <div className="rounded-control bg-accent-soft p-3 ring-1 ring-accent-line" data-testid="guest-login-code">
                   <div className="flex flex-wrap items-center gap-2">

@@ -30,6 +30,9 @@ export const GUEST_SESSION_ENTRY = "lifeos_guest";
  */
 export const GUEST_TOOL_NAMES = ["read", "grep", "find", "ls"] as const;
 
+/** 房主自己那份会话的归属串（"owner 私聊 = private 且无 guest 行"）。**只此一处定义**。 */
+export const OWNER_LOCAL_PRINCIPAL = "owner:local";
+
 export type GuestSessionLink = {
   sessionId: string;
   userId: string;
@@ -122,6 +125,15 @@ export function assertGuestCanAccess(session: TokenSession, sessionId: string): 
    * 判据 = **该会话在 room_sessions 里 kind=private 且我是该 room 的成员**（不是"owner 是我"）。
    */
   const roomSession = roomSessionOf(link.sessionId);
+  /*
+   * 3d（0069 · 防御纵深）：**房间公屏会话对访客一律 404**，先于任何 scope / 成员判定。
+   * 事实上公屏 session 从不写 `guest_sessions`（上面第一行就 404 了），所以这是"万一将来写了行"的保险——
+   * 不能因为"现在到不了"就删掉：删了之后某天新增一条写行路径，公屏就成了访客可读的旁路。
+   * UT 必须**人工造一条 guest 行**才测得到（reviewer B-1）。
+   */
+  if (roomSession !== undefined && roomSession.kind === "public") {
+    return guestError("session_not_found", "找不到这个会话", 404);
+  }
   if (roomSession !== undefined && roomSession.kind === "private" && isMember(roomSession.roomId, "user", session.user.id)) {
     return link;
   }

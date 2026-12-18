@@ -18,7 +18,7 @@ import { closeGuestDb, guestDbPath, openGuestDb } from "../src/guest/db.ts";
 import { isGuestError } from "../src/guest/errors.ts";
 import {
   INVITE_CODE_ALPHABET, INVITE_CODE_LENGTH, createInvite, inviteProblem, newInviteCode,
-  readInviteByCode, revokeInvite, rotateInvite, unrevokeInvite, updateInvite,
+  readInvite, readInviteByCode, revokeInvite, rotateInvite, unrevokeInvite, updateInvite,
 } from "../src/guest/invites.ts";
 import { isScopeAllowed, parseScope, parseScopes } from "../src/guest/scope.ts";
 import { findRoomMemberForRelogin, registerGuestUser, setUserStatus, findUserByLogin, updateUserEmail, usernameProblem, emailProblem } from "../src/guest/users.ts";
@@ -414,4 +414,46 @@ test("借道登录的 token：显式 override 30 天（码过期时 tokenExpiry 
   assert.equal(issued.expiresAt, override, "override 生效（不取已过期的码到期）");
   const verdict = verifyToken(issued.token);
   assert.ok(!("code" in verdict), `借道签出的 token 必须真的可用：${JSON.stringify(verdict)}`);
+});
+
+// ── 0071：邀请码 name（可选组名） ─────────────────────────────────────────
+
+test("0071-A3：name 全链路 —— 创建/读回/改名/清空（null 与空串同义）", () => {
+  const created = createInvite({ allowed: [{ agentId: "a", projectId: "p" }], name: "  产品组  " });
+  assert.equal(created.name, "产品组", "创建时 trim");
+  assert.equal(readInvite(created.id)?.name, "产品组", "读回一致（inviteFromRow）");
+
+  const renamed = updateInvite(created.id, { name: "设计组" });
+  assert.equal(renamed.name, "设计组");
+  assert.equal(readInvite(created.id)?.name, "设计组", "UPDATE 落库");
+
+  const cleared = updateInvite(created.id, { name: null });
+  assert.equal(cleared.name, undefined, "null = 清除");
+  assert.equal(readInvite(created.id)?.name, undefined, "清除后读回无该键");
+
+  const emptied = updateInvite(created.id, { name: "" });
+  assert.equal(emptied.name, undefined, "空串 = 清除（与 null 同义）");
+
+  const tooLong = updateInvite(created.id, { name: "x".repeat(201) });
+  assert.equal(tooLong.code, "invalid_request", "长度沿用 MAX_NOTE（不新造数字）");
+});
+
+test("0071-A3：unrevoke 保留 name（手工重建对象最容易漏的一处）", () => {
+  const created = createInvite({ allowed: [{ agentId: "a", projectId: "p" }], name: "保留组" });
+  revokeInvite(created.id);
+  const revived = unrevokeInvite(created.id);
+  assert.equal(revived.name, "保留组", "恢复后 name 不能丢");
+});
+
+test("0071-A3：迁移幂等 —— guest_invites.name 列存在且只一次；不 backfill", () => {
+  const db = openGuestDb();
+  const nameCols = db.prepare("PRAGMA table_info(guest_invites)").all().filter((row) => row.name === "name");
+  assert.equal(nameCols.length, 1, "name 列只出现一次");
+  closeGuestDb();
+  const db2 = openGuestDb();
+  const again = db2.prepare("PRAGMA table_info(guest_invites)").all().filter((row) => row.name === "name");
+  assert.equal(again.length, 1, "重开库仍只有一列");
+  // 不 backfill：name 与 note 互不影响（一个只有 note 的码，name 读出来是 undefined）
+  const noteOnly = createInvite({ allowed: [{ agentId: "a", projectId: "p" }], note: "只有备注" });
+  assert.equal(readInvite(noteOnly.id)?.name, undefined, "有 note 不代表有 name（不 backfill）");
 });

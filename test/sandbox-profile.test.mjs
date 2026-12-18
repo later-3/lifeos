@@ -1,0 +1,123 @@
+// 0068 · A8：`PATH_RULES` → sandbox profile 的一致性（纯函数层，不需要真跑 sandbox）。
+//
+// 断言的是"同一张表两个执行层"这件事本身：
+// - 每条规则对该主体**被拒的读/写**在 profile 里都有对应的 deny（带 rule id）；
+// - **加一行规则 → profile 里多一条**（与 P1 的"加一行即生效"同款判据）；
+// - 顺序：宽 allow 在该层所有 deny 之前（seatbelt 后匹配者胜，反了整层失效）；
+// - 网络三态：deny（只有 loopback）/ allow（agent 才有 `(allow network*)`）/ guest 永远没有。
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { PATH_RULES, enforcedChannels } from "../src/authorize/path.ts";
+import { buildSandboxProfile, sandboxProfileKey } from "../src/sandbox/profile.ts";
+
+const LIFEOS = "/fake/lifeos";
+const OS_HOME = "/fake/os-home";
+const CWD = "/fake/lifeos/agents/coder/projects/p/features/f/tasks/0001/repo";
+
+const profileOf = (subject, extra = {}) => buildSandboxProfile({
+  subject, cwd: CWD, network: "deny", lifeosHome: LIFEOS, osHome: OS_HOME,
+  ...(subject.kind === "agent" ? { agentId: subject.agentId } : {}),
+  ...extra,
+});
+
+const lines = (text) => text.split("\n");
+const denyLinesOf = (text) => lines(text).filter((line) => line.includes('(with message "lifeos-sandbox:'));
+
+test("A8 每条规则的 deny 都出现在对应主体的 profile 里（带 rule id）", () => {
+  const guest = profileOf({ kind: "guest" });
+  const agent = profileOf({ kind: "agent", agentId: "coder" });
+  const owner = profileOf({ kind: "owner" });
+  const all = [guest, agent, owner].join("\n");
+
+  for (const rule of PATH_RULES) {
+    // 至少"某个主体"被这条规则拒过（否则这条规则在沙箱层没有任何表达，等于没翻）
+    assert.match(all, new RegExp(`lifeos-sandbox:${rule.id}`), `规则 ${rule.id} 没有出现在任何主体的 profile 里`);
+  }
+
+  // 具体到主体：agent 被 config/state/users/sessions/凭据 拒
+  for (const ruleId of ["config", "state", "users", "sessions", "credentials-ssh", "credentials-netrc"]) {
+    assert.match(agent, new RegExp(`lifeos-sandbox:${ruleId}`), `agent 的 profile 缺少 ${ruleId} 的 deny`);
+  }
+  // owner：sessions 对所有人 none（含主人），凭据按表 owner rw → 不 deny
+  assert.match(owner, /lifeos-sandbox:sessions/, "owner 也必须拒 sessions（表里 none）");
+  assert.doesNotMatch(owner, /lifeos-sandbox:credentials-ssh/, "owner 对凭据是 rw，不该 deny");
+  // guest：LIFEOS 整块拒 + 只放行 cwd；凭据也拒
+  assert.match(guest, /\(deny file-read\* \(subpath "\/fake\/lifeos"\)\)/);
+  assert.match(guest, /\(allow file-read\* \(subpath "\/fake\/lifeos\/agents\/coder\/projects\/p\/features\/f\/tasks\/0001\/repo"\)\)/);
+  assert.match(guest, /lifeos-sandbox:credentials-ssh/);
+});
+
+test("A8 加一行规则 → profile 里多一条 deny（'加一行即生效'的沙箱版）", () => {
+  const extraRule = {
+    id: "probe-extra", pattern: "state/probe/**",
+    allow: { owner: "none", agent: "none", guest: "none", none: "none" },
+    channels: enforcedChannels(), why: "A8 注入用",
+  };
+  const before = profileOf({ kind: "agent", agentId: "coder" });
+  const after = profileOf({ kind: "agent", agentId: "coder" }, { rules: [...PATH_RULES, extraRule] });
+  assert.equal(denyLinesOf(after).length, denyLinesOf(before).length + 2,
+    "多一行规则应多两条 deny（读 + 写）");
+  assert.match(after, /lifeos-sandbox:probe-extra/);
+  assert.doesNotMatch(before, /probe-extra/);
+});
+
+test("A8 deny 顺序：宽 allow 在该层所有 deny 之前", () => {
+  for (const subject of [{ kind: "guest" }, { kind: "agent", agentId: "coder" }, { kind: "owner" }]) {
+    const text = profileOf(subject);
+    const allLines = lines(text);
+    const allowRead = allLines.indexOf("(allow file-read*)");
+    const firstDenyRead = allLines.findIndex((line) => line.includes("(deny file-read*"));
+    assert.ok(allowRead !== -1, "essentials 里必须有 (allow file-read*)");
+    assert.ok(allowRead < firstDenyRead, `宽 allow 必须出现在 deny 之前（${subject.kind}）`);
+
+    // 写：allow-only —— 每条 file-write* allow 都在写 deny 之前
+    const writeAllows = allLines.map((line, index) => (line.startsWith("(allow file-write*") ? index : -1)).filter((index) => index >= 0);
+    const writeDenies = allLines.map((line, index) => (line.includes("(deny file-write*") ? index : -1)).filter((index) => index >= 0);
+    assert.ok(writeAllows.length > 0, "写层必须有 allow-only 的允许项");
+    if (writeDenies.length > 0) {
+      assert.ok(Math.max(...writeAllows) < Math.min(...writeDenies), `写 allow 必须全在写 deny 之前（${subject.kind}）`);
+    }
+  }
+});
+
+test("A8 guest 的读边界：整块拒 LIFEOS 在前、放行 cwd 在后（后 allow 覆盖前 deny）", () => {
+  const text = profileOf({ kind: "guest" });
+  const all = lines(text);
+  const denyHome = all.indexOf(`(deny file-read* (subpath "${LIFEOS}"))`);
+  const allowCwd = all.findIndex((line) => line.startsWith("(allow file-read* (subpath") && line.includes(CWD));
+  assert.ok(denyHome !== -1 && allowCwd !== -1, "guest profile 要同时有 整块 deny 与 cwd allow");
+  assert.ok(denyHome < allowCwd, "cwd 的 allow 必须在整块 deny 之后才能覆盖它");
+});
+
+test("A8 写允许集：cwd + 自己的层 + TMPDIR（agent）；guest 只有 cwd + TMPDIR", () => {
+  const agent = profileOf({ kind: "agent", agentId: "coder" });
+  assert.match(agent, new RegExp(`\\(allow file-write\\* \\(subpath "${join(LIFEOS, "agents", "coder")}"\\)\\)`));
+  assert.match(agent, new RegExp(`\\(allow file-write\\* \\(subpath "${CWD}"\\)\\)`));
+
+  const guest = profileOf({ kind: "guest" });
+  assert.doesNotMatch(guest, new RegExp(`agents/coder"\\)\\)`), "guest 不该拿到别人的层");
+  assert.match(guest, new RegExp(`\\(allow file-write\\* \\(subpath "${CWD}"\\)\\)`));
+});
+
+test("A8 网络：deny=只有 loopback；allow=agent/owner 才有 (allow network*)；guest 永远没有", () => {
+  const guestDeny = profileOf({ kind: "guest" });
+  assert.match(guestDeny, /\(allow network-outbound \(remote ip "localhost:\*"\)\)/);
+  assert.doesNotMatch(guestDeny, /\(allow network\*\)/);
+
+  const agentDeny = profileOf({ kind: "agent", agentId: "coder" });
+  assert.doesNotMatch(agentDeny, /\(allow network\*\)/, "默认 deny：agent 也不放外网");
+
+  const agentAllow = profileOf({ kind: "agent", agentId: "coder" }, { network: "allow" });
+  assert.match(agentAllow, /\(allow network\*\)/);
+
+  const guestAllow = profileOf({ kind: "guest" }, { network: "allow" });
+  assert.doesNotMatch(guestAllow, /\(allow network\*\)/, "guest 即使 config 开了也只留 loopback");
+});
+
+test("profile 文件键：同输入同键（缓存不会互相串）", () => {
+  const input = { subject: { kind: "agent", agentId: "coder" }, cwd: CWD, network: "deny", lifeosHome: LIFEOS, osHome: OS_HOME };
+  assert.equal(sandboxProfileKey(input), sandboxProfileKey({ ...input }));
+  assert.notEqual(sandboxProfileKey(input), sandboxProfileKey({ ...input, network: "allow" }));
+  assert.notEqual(sandboxProfileKey(input), sandboxProfileKey({ ...input, cwd: "/fake/other" }));
+});

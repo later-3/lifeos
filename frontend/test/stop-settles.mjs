@@ -104,9 +104,10 @@ async function open() {
 
   const json = (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
 
-  await page.route(/\/api\/agents.*$/, async (route) => {
+  await page.route(/\/api\/(?:agents|entities).*$/, async (route) => {
     const p = new URL(route.request().url()).pathname;
     if (p === "/api/agents") return json(route, { items: [AGENT] });
+    if (p === "/api/entities") return json(route, { items: [AGENT].map((entry) => ({ ...entry, kind: "ai" })) });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(p)) return json(route, { items: [PROJECT] });
     if (/^\/api\/agents\/[^/]+\/groups$/.test(p)) return json(route, { items: [{ project: PROJECT, sessions: [row(finished ? "idle" : "running")] }] });
     if (/^\/api\/agents\/[^/]+\/projects\/[^/]+\/sessions$/.test(p)) return json(route, { items: [row(finished ? "idle" : "running")] });

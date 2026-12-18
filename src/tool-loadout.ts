@@ -20,6 +20,9 @@ import { log } from "./logging.ts";
 import { TOOL_SETS } from "./authorize/tool.ts";
 import type { Role } from "./grants.ts";
 import { currentOriginOf, isRoomSession, roleForTurn, type TurnRole } from "./tool-guard.ts";
+import { reduceTurnOrigin } from "./turn-actor.ts";
+import { pathSubjectOfActor } from "./authorize/path.ts";
+import { setSandboxSubject } from "./sandbox/wrap.ts";
 import type { TurnOrigin } from "./turn-origin.ts";
 
 /**
@@ -89,6 +92,12 @@ export function createLifeOsToolLoadoutExtension(agentId: string): InlineExtensi
          */
         const branch = (ctx.sessionManager?.getBranch?.() ?? []) as ReadonlyArray<{ type?: string; customType?: string; data?: unknown }>;
         const origin = currentOriginOf(branch);
+        /*
+         * 进程隔离的每轮主体（0068 · P2）：`spawnHook` 拿不到会话上下文，只能从 `env.PI_SESSION_ID` 反查。
+         * 这里与工具集**同一归约**（`reduceTurnOrigin` + `pathSubjectOfActor`）——两处打分就会"工具集按 guest 收窄、
+         * 沙箱按 agent 放宽"这种最坏组合。取不到 origin 时 `reduceTurnOrigin` 已经回 none（最严）。
+         */
+        setSandboxSubject(ctx.sessionManager?.getSessionId?.(), pathSubjectOfActor(reduceTurnOrigin(origin)));
         const roomContext = isRoomSession(branch);
         if (origin === undefined && !reportedNoOrigin) {
           reportedNoOrigin = true;
