@@ -266,7 +266,9 @@ async function mockApi(page, calls, options = {}) {
   check("T7 主人三栏 + 设置入口照旧", owner.rail && owner.agents && owner.sessions && owner.settings === 1, JSON.stringify(owner));
   check("T8 主人助手行仍有「配置」动作", owner.agentActions >= 1, `actions=${owner.agentActions}`);
   check("T9 主人看不到访客身份/登出", owner.guestIdentity === 0);
-  check("T10 主人仍走 /api/agents", calls.includes("/api/agents"));
+  // 0038 显式取代：主人侧数据源 /api/agents → /api/entities（实体名册，agents 由它派生）；
+  // 要求不变（主人走主人端点、访客不走——T5 锁访客侧），只换字面量。
+  check("T10 主人仍走主人端点（/api/entities，0038 起取代 /api/agents）", calls.includes("/api/entities"));
   // 主人侧「访客」组仍在（B2 只在访客身份下隐藏它）。
   await page.waitForTimeout(400);
   const ownerGuestGroup = await page.locator('[data-testid="guest-owner-group"]').count();
