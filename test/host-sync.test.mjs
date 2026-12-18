@@ -13,7 +13,7 @@ import { join } from "node:path";
 import {
   ALLOW_ALL, DEFAULT_EXCLUSION, EXCLUDES, LITE_EXCLUDES, MINIMAL_ONLY, SNAPSHOT_NAME, createExclusionProfile,
   createInclusionProfile, isBusySessionFile, isExcluded, lockIsStale, planOneWay, planSync, readSnapshot, scanHome,
-  sha256OfBuffer, sqliteGroupOf, writeSnapshot,
+  sha256OfBuffer, sqliteGroupOf, summarizeDeltas, writeSnapshot,
 } from "../scripts/host-sync-core.mjs";
 
 const entry = (h, size = 10, m = 1_000) => ({ h, s: size, m });
@@ -387,6 +387,20 @@ test("HS-O2 白名单与排除表正交：两个都可能拒，且排除表优�
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("HS-D1 变化分三档：普通文件 / 运行态 / SQLite 组（判据只看第一档）", () => {
+  const d = summarizeDeltas({
+    push: [{ p: "projects/lifeos/specs/a.md", s: 1 }, { p: "config/ui.json", s: 1 }, { p: "state/notices/x.json", s: 1 }],
+    pull: [{ p: "agents/coder/agent.json", s: 1 }],
+    deleteOnA: ["state/host-sync-state.json.lock"],
+    deleteOnB: ["state/guest.db-wal"],
+  });
+  assert.equal(d.plainChanges, 3, "projects 下 1 + config 下 1 + agents 下 1");
+  assert.equal(d.runtimeChanges, 2, "state/notices 与 state 下的锁文件");
+  assert.equal(d.sqliteChanges, 1, "guest.db-wal 归到 SQLite 组（不归运行态）");
+  assert.equal(d.push.total, 3);
+  assert.equal(d.deleteOnB.total, 1);
 });
 
 // ————————————————————————————————————————————————————————————

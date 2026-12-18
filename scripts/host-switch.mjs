@@ -41,6 +41,13 @@ const SHOW = has("show");
 const DRY_RUN = has("dry-run");
 const PUBLIC_URL = flag("public-url") ?? "https://lifeos.ai4child.asia";
 const VERIFY_TIMEOUT_MS = Number(flag("timeout") ?? "30000") || 30000;
+/**
+ * 冻旧端时传的 TTL：**0 = 不自动过期**（2026-12-18 实测：默认 60 秒到期后旧端自己恢复受理 →
+ * 切完一分钟就回落到两个写者，日志 `expireFreezeIfStale … {ttlMs: 60000}`）。
+ * 代价是"可能永远冻住"——所以本工具同时提供反序解冻（`host-switch mac` 会 unfreeze 目标端）。
+ * 旧版本后端会忽略这个字段（仍按 60 秒），此时模型会照旧过期，不报错。
+ */
+const DURABLE_FREEZE = { ttlMs: 0 };
 
 if (!SHOW && TARGET === undefined) {
   console.error("用法：node scripts/host-switch.mjs <mac|ai> [--dry-run]  或  --show");
@@ -165,11 +172,16 @@ function aiSsh(command) {
  * - `caddy-http` / `local-http`：经 hk 的本机端口（frpc 43130）。
  * 为什么必须在"正确的机器上"打：frpc 与反隧道都只在 hk 上监听，pop-os 自己看不见它们。
  */
-async function endRequest(name, path, method = "GET") {
+async function endRequest(name, path, method = "GET", body = undefined) {
   const end = ENDS[name];
+  const payload = body === undefined ? undefined : JSON.stringify(body);
   if (end.kind === "local-http") {
     try {
-      const response = await fetch(`${end.url}${path}`, { method, signal: AbortSignal.timeout(8000) });
+      const response = await fetch(`${end.url}${path}`, {
+        method,
+        signal: AbortSignal.timeout(8000),
+        ...(payload === undefined ? {} : { headers: { "content-type": "application/json" }, body: payload }),
+      });
       const body = await response.json().catch(() => undefined);
       if (!response.ok) throw new Error(`${end.label} 的 ${path} 返回 ${response.status}`);
       return body;
@@ -179,9 +191,10 @@ async function endRequest(name, path, method = "GET") {
       throw err;
     }
   }
+  const bodyArgs = payload === undefined ? "" : ` -H 'content-type: application/json' -d ${shq(payload)}`;
   const command = end.kind.endsWith("unix")
-    ? `curl -s -m 8 -X ${method} --unix-socket ${shq(end.url)} http://localhost${path}`
-    : `curl -s -m 8 -X ${method} ${shq(`${end.url}${path}`)}`;
+    ? `curl -s -m 8 -X ${method}${bodyArgs} --unix-socket ${shq(end.url)} http://localhost${path}`
+    : `curl -s -m 8 -X ${method}${bodyArgs} ${shq(`${end.url}${path}`)}`;
   const res = end.kind.startsWith("caddy-")
     ? await caddy(command, { allowFail: true })                          // 经 ssh 到 hk（或在 hk 本机）
     : end.kind === "local-unix"
@@ -378,9 +391,11 @@ async function switchTo(target) {
     } else if (oldRuntime.frozen === true) {
       say(`② 旧端 ${currentEnd} 本来就是冻结的（进程活着，事后保持冻结）`);
     } else {
-      await endRequest(currentEnd, "/api/runtime/freeze", "POST");
+      const frozen = await endRequest(currentEnd, "/api/runtime/freeze", "POST", DURABLE_FREEZE);
       frozeOld = true;
-      say(`② 旧端 ${currentEnd} 已冻结（新回合/调度/dispatch 都会被拒；进程没杀）`);
+      const ttl = frozen?.ttlMs;
+      say(`② 旧端 ${currentEnd} 已冻结（新回合/调度/dispatch 都会被拒；进程没杀）`
+        + (ttl === undefined ? "；⚠ 这端后端不认识 ttlMs，仍会 60 秒后自动解冻（需重启该端才能长期冻结）" : `；ttlMs=${ttl}${ttl === 0 ? "（不自动过期）" : ""}`));
     }
   }
 

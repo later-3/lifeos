@@ -376,6 +376,40 @@ export function lockIsStale(lock, { nowMs = Date.now(), ttlMs = 2 * 60 * 60 * 10
   return isAlive(lock.pid) !== true;                 // 进程不在了 → 残留锁，可接管
 }
 
+/**
+ * 把计划里的"变化"拆成三档：普通文件 / 运行态（家目录的运行态目录下）/ SQLite 组。
+ *
+ * 为什么必须拆（2026-12-18 实测，两次推进）：
+ * ① 先发现 guest.db 组每次都变（服务器在写 WAL）→ "0 项变化"不可达；
+ * ② 拆出 SQLite 后复跑仍有 7 条，全是运行态目录下的 notices/*.json、ui.json、
+ *    session-views.json、payload-limits.json —— 活着的服务一直在写它。
+ * 所以验收判据只能是"普通文件 0 变化"；其余两档如实单列，不参与判定。
+ */
+export function summarizeDeltas(plan) {
+  const classify = (rel) => {
+    if (sqliteGroupOf(rel) !== undefined) return "sqlite";
+    if (rel === "state" || rel.startsWith("state/")) return "runtime";
+    return "plain";
+  };
+  const split = (list) => {
+    const names = list.map((item) => (typeof item === "string" ? item : item.p));
+    const out = { total: names.length, plain: 0, runtime: 0, sqlite: 0 };
+    for (const name of names) out[classify(name)] += 1;
+    return out;
+  };
+  const push = split(plan.push);
+  const pull = split(plan.pull);
+  const deleteOnA = split(plan.deleteOnA);
+  const deleteOnB = split(plan.deleteOnB);
+  const sum = (key) => push[key] + pull[key] + deleteOnA[key] + deleteOnB[key];
+  return {
+    push, pull, deleteOnA, deleteOnB,
+    plainChanges: sum("plain"),
+    runtimeChanges: sum("runtime"),
+    sqliteChanges: sum("sqlite"),
+  };
+}
+
 export function sha256OfBuffer(buffer) {
   return createHash("sha256").update(buffer).digest("hex");
 }

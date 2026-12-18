@@ -18,7 +18,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkdir, mkdtemp, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
-import { DEFAULT_EXCLUSION, MINIMAL_ONLY, createExclusionProfile, createInclusionProfile, lockIsStale, planOneWay, planSync, readSnapshot, scanHome, writeSnapshot } from "./host-sync-core.mjs";
+import { DEFAULT_EXCLUSION, MINIMAL_ONLY, createExclusionProfile, createInclusionProfile, lockIsStale, planOneWay, planSync, readSnapshot, scanHome, summarizeDeltas, writeSnapshot } from "./host-sync-core.mjs";
 
 // —— 参数 ——————————————————————————————————————————————————————
 const argv = process.argv.slice(2);
@@ -247,7 +247,9 @@ function printPlan(plan, { detail }) {
     + ` · 删除 A ${NO_DELETE ? `0（--no-delete：${plan.deleteOnA.length} 条保留）` : plan.deleteOnA.length}`
     + ` · 冲突 ${plan.conflicts.length} · 跳过 ${plan.skipped.length}（运行中的会话）· 未变 ${formatCount(plan.unchanged)}`);
   const changes = changeCount - held;
-  console.log(`  变化合计：${changes}（验收判据：apply 之后 dry-run 的这一个数应为 0）`);
+  const deltas = summarizeDeltas(plan);
+  console.log(`  变化合计：${changes} = 普通文件 ${deltas.plainChanges} + 运行态 ${deltas.runtimeChanges} + SQLite 组 ${deltas.sqliteChanges}`);
+  console.log("  验收判据：apply 之后 **普通文件应为 0**；运行态与 SQLite 是活着的服务在写，恒有变动（单列、不判失败）");
   if (!detail) return;
   const show = (title, list, render) => {
     if (list.length === 0) return;

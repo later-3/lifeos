@@ -80,6 +80,10 @@ async function postMessage(base, agentId, sessionId, text) {
 }
 
 const freeze = (base) => fetch(`${base}/api/runtime/freeze`, { method: "POST" });
+/** 带 ttlMs 的冻结（真实 HTTP body）。 */
+const freezeWith = (base, body) => fetch(`${base}/api/runtime/freeze`, {
+  method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+});
 const unfreeze = (base) => fetch(`${base}/api/runtime/unfreeze`, { method: "POST" });
 const runtimeOf = async (base) => (await fetch(`${base}/api/runtime`)).json();
 
@@ -123,6 +127,29 @@ test("T0-2 冻结自失效借用排空的 60 秒：未到不动、到了清除�
     const expiredFor = expireFreezeIfStale(Date.now() + FREEZE_TTL_MS + 1000);
     assert.ok(expiredFor !== undefined && expiredFor > FREEZE_TTL_MS, "到期应返回已冻结时长");
     assert.equal(isFrozen(), false, "到期后必须恢复受理");
+  } finally { setFrozen(false); }
+});
+
+// —— T0-2b：可选的 ttlMs（2026-12-18 · Task 0070：多端切换需要“非活跃端长期冻结”）——
+
+test("T0-2b ttlMs=0 不自动过期；显式 ttlMs 到点才过期；缺省仍是 60 秒", () => {
+  // 0 = 不自动过期（切换工具冻非活跃端用）：跑十天也不摘
+  setFrozen(true, 0);
+  try {
+    assert.equal(expireFreezeIfStale(Date.now() + 10 * 24 * 60 * 60 * 1000), undefined, "ttlMs=0 必须永不自动解冻");
+    assert.equal(isFrozen(), true);
+  } finally { setFrozen(false); }
+  // 显式短 TTL：到点就过期（不是只认 60s）
+  setFrozen(true, 200);
+  try {
+    assert.equal(expireFreezeIfStale(Date.now() + 100), undefined, "未到 200ms 不动");
+    assert.ok(expireFreezeIfStale(Date.now() + 400) !== undefined, "过了 200ms 必须过期");
+  } finally { setFrozen(false); }
+  // 缺省不变：仍是 60 秒（旧 drain 语义不动）
+  setFrozen(true);
+  try {
+    assert.equal(expireFreezeIfStale(Date.now() + FREEZE_TTL_MS - 1000), undefined);
+    assert.ok(expireFreezeIfStale(Date.now() + FREEZE_TTL_MS + 1000) !== undefined);
   } finally { setFrozen(false); }
 });
 
@@ -362,5 +389,36 @@ test("T0-8 冻结期间回合结束触发队列下发 → 那一条被放回队�
   } finally {
     setFrozen(false);
     server.close();
+  }
+});
+
+// —— T0-11：ttlMs 走真实 HTTP（Task 0070 要的就是“切走的旧端长期冻住”）——
+
+test("T0-11 POST /api/runtime/freeze 带 ttlMs：0=不自动过期（/api/runtime 自报 freezeTtlMs），非法值 400", async () => {
+  const { home, server, base } = await newServer();
+  try {
+    // ttlMs = 0：HTTP 层真的把 0 传进运行态，且 /api/runtime 如实自报
+    const forever = await freezeWith(base, { ttlMs: 0 });
+    assert.equal(forever.status, 200);
+    assert.equal((await forever.json()).ttlMs, 0, "响应必须回显生效的 ttlMs（调用方可核对）");
+    const state = await (await fetch(`${base}/api/runtime`)).json();
+    assert.equal(state.frozen, true);
+    assert.equal(state.freezeTtlMs, 0, "/api/runtime 要能说清这一轮冻结的批准时长");
+
+    // 缺省（不带 body）仍是 60 秒：旧语义不动
+    assert.equal((await unfreeze(base)).status, 200);
+    const plain = await (await freeze(base)).json();
+    assert.equal(plain.ttlMs, FREEZE_TTL_MS, "不带 ttlMs 时必须还是 60 秒");
+
+    // 非法 ttlMs：400 + 可行动的 code，且不改动当前冻结状态
+    for (const bad of [{ ttlMs: -1 }, { ttlMs: "5000" }, { ttlMs: null }]) {
+      const rejected = await freezeWith(base, bad);
+      assert.equal(rejected.status, 400, `${JSON.stringify(bad)} 应被拒`);
+      assert.equal((await rejected.json()).error.code, "invalid_request");
+    }
+  } finally {
+    setFrozen(false);
+    server.close();
+    void home;
   }
 });
