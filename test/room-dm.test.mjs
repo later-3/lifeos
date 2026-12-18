@@ -6,11 +6,13 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installHome } from "../src/home.ts";
 import { startOn } from "./server-harness.mjs";
 import { closeGuestDb, openGuestDb } from "../src/guest/db.ts";
+import { insertLink, OWNER_LOCAL_PRINCIPAL, readGuestSessionLink } from "../src/guest/sessions.ts";
 import { createAgent } from "../src/agents.ts";
 import { ensureOwnerUser } from "../src/identity.ts";
 import { TOOL_SETS } from "../src/authorize/index.ts";
@@ -300,4 +302,184 @@ test("验收 10b（公屏登记判据）：建房间 → 被 @ 一次 → room_s
   const turnSession = openGuestDb().prepare("SELECT session_id FROM room_turns WHERE room_id = ? AND session_id IS NOT NULL").get(room.id);
   assert.equal(publics[0].sessionId, String(turnSession.session_id), "登记行 = room_turns.session_id");
   void registerRoomSession;
+});
+
+// ── 0069（A · 私聊矩阵对称化）：目标 = user、归属行、复用键 ─────────────────
+
+/** 用给定 origin 造一条会话，返回可执行的 `lifeos_room_dm` 工具。 */
+async function toolWithOrigin(originEntry) {
+  const { createSession, getSession } = await import("../src/agent-host.ts");
+  const { TURN_ORIGIN_ENTRY } = await import("../src/turn-origin.ts");
+  const sessionId = await createSession(AGENT, process.cwd(), "workspace");
+  (await getSession(AGENT, sessionId)).session.sessionManager.appendCustomEntry(TURN_ORIGIN_ENTRY, {
+    ...originEntry, at: new Date().toISOString(),
+  });
+  const { createAgentTools } = await import("../src/agent-tools.ts");
+  const tool = createAgentTools({
+    agentId: AGENT, projectId: "workspace", sessionId, taskId: undefined, onEnterTask: async () => {},
+  }).find((candidate) => candidate.name === "lifeos_room_dm");
+  assert.ok(tool !== undefined, "lifeos_room_dm 必须注册");
+  return tool;
+}
+
+const roomsSessions = async (roomId, cookie) =>
+  (await api(`/api/rooms/${roomId}/sessions`, cookie !== undefined ? { headers: { cookie } } : {})).body.items;
+
+test("A1 agent → user 私聊：guest 行写全（A-1）+ 三视角可见性（A-9 不再假绿）", async () => {
+  const room = await makeRoom("A1 目标用户房");
+  const guestB = await joinGuest(room, "目标乙");
+  const guestA = await joinGuest(room, "旁人甲");
+
+  const tool = await toolWithOrigin({ kind: "agent", agentId: AGENT });
+  const result = await tool.execute("dm-a1", { roomId: room.id, userId: guestB.user.id, text: "给乙的私聊" });
+  const sessionId = result.details.sessionId;
+
+  // 归属行：八列缺一列目标就看不见（toLink 直接 undefined）——逐列断言
+  const link = readGuestSessionLink(sessionId);
+  assert.ok(link !== undefined, "目标 user 必须拿到完整的 guest_sessions 行");
+  assert.equal(link.userId, guestB.user.id);
+  assert.equal(link.ownerPrincipal, `user:${guestB.user.id}`);
+  assert.equal(link.agentId, AGENT);
+  assert.equal(link.projectId, "workspace");
+  const inviteId = String(openGuestDb().prepare("SELECT invite_id FROM guest_users WHERE id = ?").get(guestB.user.id).invite_id);
+  assert.equal(link.inviteId, inviteId, "invite_id 取目标用户的邀请码（不是发起者的）");
+  assert.ok(link.createdAt && link.lastActiveAt, "created_at / last_active_at 必须写");
+
+  // 登记行的 target 也非 NULL（复用键的一维）
+  assert.equal(roomSessionOf(sessionId).target, `user:${guestB.user.id}`);
+
+  // 三视角
+  const asB = await roomsSessions(room.id, guestB.cookie);
+  assert.ok(asB.some((item) => item.sessionId === sessionId), "目标 user 看得到自己的私聊");
+  const asA = await roomsSessions(room.id, guestA.cookie);
+  assert.equal(asA.some((item) => item.sessionId === sessionId), false, "另一个 user 看不到");
+  const asOwner = await roomsSessions(room.id);
+  assert.ok(asOwner.some((item) => item.sessionId === sessionId), "房主看得到全部私聊");
+});
+
+test("A2 复用键 = (room, agent, created_by, target)：同目标复用 / 换目标新建 / 房东多 agent 不串", async () => {
+  const room = await makeRoom("A2 复用房", [AGENT, "other-agent"]);
+  const guestB = await joinGuest(room, "复用乙");
+  const guestC = await joinGuest(room, "复用丙");
+  const tool = await toolWithOrigin({ kind: "agent", agentId: AGENT });
+
+  const first = await tool.execute("dm-a2-1", { roomId: room.id, userId: guestB.user.id, text: "给乙" });
+  const again = await tool.execute("dm-a2-2", { roomId: room.id, userId: guestB.user.id, text: "再给乙" });
+  assert.equal(again.details.sessionId, first.details.sessionId, "同目标且上一条空 → 复用");
+  assert.equal(again.details.reused, true);
+
+  const other = await tool.execute("dm-a2-3", { roomId: room.id, userId: guestC.user.id, text: "给丙" });
+  assert.notEqual(other.details.sessionId, first.details.sessionId, "换目标必须是新会话（串人回归）");
+
+  // 房主在同一房对两个不同 agent 连点：agent 在键里 → 两条不同会话
+  const ownerDmAgent = await api(`/api/rooms/${room.id}/dm`, { method: "POST", body: JSON.stringify({ agentId: AGENT }) });
+  const ownerDmOther = await api(`/api/rooms/${room.id}/dm`, { method: "POST", body: JSON.stringify({ agentId: "other-agent" }) });
+  assert.equal(ownerDmAgent.status, 201, JSON.stringify(ownerDmAgent.body));
+  assert.equal(ownerDmOther.status, 201, JSON.stringify(ownerDmOther.body));
+  assert.notEqual(ownerDmAgent.body.sessionId, ownerDmOther.body.sessionId, "不同 agent 不能复用同一条");
+  const ownerAgain = await api(`/api/rooms/${room.id}/dm`, { method: "POST", body: JSON.stringify({ agentId: AGENT }) });
+  assert.equal(ownerAgain.body.sessionId, ownerDmAgent.body.sessionId, "同 agent 再点 → 复用");
+  assert.equal(ownerAgain.body.reused, true);
+  assert.equal(roomSessionOf(ownerDmAgent.body.sessionId).target, OWNER_LOCAL_PRINCIPAL, "房主的私聊 target = owner:local（非 NULL）");
+});
+
+test("A-2 目标 = 房主：不写 guest 行，但 target 照写 owner:local（否则房主连点会重复建）", async () => {
+  const room = await makeRoom("A-2 房主目标房");
+  const ownerId = ensureOwnerUser().id;
+  const tool = await toolWithOrigin({ kind: "user", at: new Date().toISOString() });
+
+  const first = await tool.execute("dm-owner-1", { roomId: room.id, userId: ownerId, text: "房主给自己" });
+  const sessionId = first.details.sessionId;
+  assert.equal(readGuestSessionLink(sessionId), undefined, "房主私聊不写 guest_sessions 行（P2-1）");
+  assert.equal(roomSessionOf(sessionId).target, OWNER_LOCAL_PRINCIPAL, "target 必须写 owner:local");
+
+  const again = await tool.execute("dm-owner-2", { roomId: room.id, userId: ownerId, text: "再来一条" });
+  assert.equal(again.details.sessionId, sessionId, "同 target 复用（不因无 guest 行而重复建）");
+});
+
+test("A3 矩阵：访客轮只能给自己；房主轮给任意成员允许；外部 user 调 POST /dm → 403（A-5）", async () => {
+  const room = await makeRoom("A3 矩阵房");
+  const guest = await joinGuest(room, "矩阵访客");
+
+  const guestSelf = await toolWithOrigin({
+    kind: "guest", userId: guest.user.id,
+    inviteId: String(openGuestDb().prepare("SELECT invite_id FROM guest_users WHERE id = ?").get(guest.user.id).invite_id),
+  });
+  const selfDm = await guestSelf.execute("dm-g-1", { roomId: room.id, userId: guest.user.id, text: "给自己" });
+  assert.equal(readGuestSessionLink(selfDm.details.sessionId).ownerPrincipal, `user:${guest.user.id}`, "访客轮给自己 → 归属自己");
+
+  const ownerTool = await toolWithOrigin({ kind: "user" });
+  const toGuest = await ownerTool.execute("dm-o-1", { roomId: room.id, userId: guest.user.id, text: "房主发给访客（relay）" });
+  assert.equal(readGuestSessionLink(toGuest.details.sessionId).ownerPrincipal, `user:${guest.user.id}`, "A-4：房主经 Agent relay 给成员 → 允许");
+
+  // 外部用户（kind=user 且非 owner）：不能当房主用
+  const externalId = `u-${randomUUID()}`;
+  openGuestDb().prepare(
+    "INSERT INTO users(id, kind, username, email, status, created_at, last_seen_at) VALUES(?,?,?,?,?,?,NULL)",
+  ).run(externalId, "external", `ext-${externalId.slice(-6)}`, null, "active", new Date().toISOString());
+  const { issueUserSession } = await import("../src/identity.ts");
+  const { token } = issueUserSession(externalId);
+  const denied = await api(`/api/rooms/${room.id}/dm`, {
+    method: "POST", headers: { cookie: `lifeos_session=${token}` }, body: JSON.stringify({ agentId: AGENT }),
+  });
+  assert.equal(denied.status, 403, `外部 user 不能建房主私聊：${JSON.stringify(denied.body)}`);
+});
+
+test("A5 / 3d：人工造 guest 行后，public 会话对访客一律 404（摘掉规则必红）；private 对照 200", async () => {
+  const room = await makeRoom("3d 公屏房");
+
+  // 对照 1：房间访客自己的私聊 → 200
+  const roomGuest = await joinGuest(room, "3d 房客");
+  const ownDm = await api(`/api/rooms/${room.id}/dm`, {
+    method: "POST", headers: { cookie: roomGuest.cookie }, body: JSON.stringify({ agentId: AGENT }),
+  });
+  const privateDetail = await api(`/api/guest/sessions/${ownDm.body.sessionId}`, { headers: { cookie: roomGuest.cookie } });
+  assert.equal(privateDetail.status, 200, "私聊访问正常（对照组）");
+
+  /*
+   * 3d 的活性要义：必须让"除了 public 规则之外，其余判据全放行"，否则摘掉规则仍然 404（假断言）。
+   * 做法：用一个**普通邀请码**（allowed 含 agent+workspace）注册的访客 + 一条真实会话文件，
+   * 手工写 guest 行与 `kind=public` 登记行——摘掉 public 规则时它会走 `isScopeAllowed` 放行（200）。
+   */
+  const invite = (await api("/api/guest/invites", {
+    method: "POST", body: JSON.stringify({ allowed: [{ agentId: AGENT, projectId: "workspace" }] }),
+  })).body;
+  const reg = await api("/api/guest/register", {
+    method: "POST", body: JSON.stringify({ code: invite.code, username: "3d 旁路", email: "3d@example.com" }),
+  });
+  assert.equal(reg.status, 200, JSON.stringify(reg.body));
+  const outsideGuest = { user: reg.body.user, cookie: cookieOf(reg) };
+  const inviteId = String(openGuestDb().prepare("SELECT invite_id FROM guest_users WHERE id = ?").get(outsideGuest.user.id).invite_id);
+
+  const { createSession, getSession } = await import("../src/agent-host.ts");
+  const sessionId = await createSession(AGENT, process.cwd(), "workspace");
+  // 让会话**真的落盘**：否则 404 来自"会话文件不在"，摘掉 public 规则也不会红（假断言）。
+  (await getSession(AGENT, sessionId)).session.sessionManager.appendMessage({
+    role: "user", content: [{ type: "text", text: "seed" }], timestamp: Date.now(),
+  });
+  const at = new Date().toISOString();
+  insertLink({
+    sessionId, userId: outsideGuest.user.id, inviteId, agentId: AGENT, projectId: "workspace",
+    createdAt: at, lastActiveAt: at, ownerPrincipal: `user:${outsideGuest.user.id}`,
+  });
+  registerRoomSession({ roomId: room.id, sessionId, kind: "public", createdBy: `user:${ensureOwnerUser().id}` });
+
+  const publicDetail = await api(`/api/guest/sessions/${sessionId}`, { headers: { cookie: outsideGuest.cookie } });
+  assert.equal(publicDetail.status, 404, `3d：公屏会话即使有 guest 行、邀请码 scope 也放行，仍必须 404（实际 ${publicDetail.status} ${JSON.stringify(publicDetail.body)}）`);
+});
+
+test("A6 审计：三入口的新写入 target 都非 NULL（HTTP guest / HTTP owner / 工具）", async () => {
+  const room = await makeRoom("target 非空房", [AGENT]);
+  const guest = await joinGuest(room, "非空访客");
+  const guestDm = await api(`/api/rooms/${room.id}/dm`, {
+    method: "POST", headers: { cookie: guest.cookie }, body: JSON.stringify({ agentId: AGENT }),
+  });
+  assert.equal(roomSessionOf(guestDm.body.sessionId).target, `user:${guest.user.id}`, "HTTP guest → user:<id>");
+
+  const ownerDm = await api(`/api/rooms/${room.id}/dm`, { method: "POST", body: JSON.stringify({ agentId: AGENT }) });
+  assert.equal(roomSessionOf(ownerDm.body.sessionId).target, OWNER_LOCAL_PRINCIPAL, "HTTP owner → owner:local");
+
+  const tool = await toolWithOrigin({ kind: "agent", agentId: AGENT });
+  const byTool = await tool.execute("dm-target-1", { roomId: room.id, userId: guest.user.id, text: "工具" });
+  assert.equal(roomSessionOf(byTool.details.sessionId).target, `user:${guest.user.id}`, "工具 → user:<id>");
 });

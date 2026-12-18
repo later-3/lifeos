@@ -89,7 +89,8 @@ test("验收 1+2：房主看到 public + 全部 private；成员 A 只多看到�
   const aPrivate = asA.body.items.filter((item) => item.kind === "private").map((item) => item.sessionId);
   assert.deepEqual(aPrivate, [dmA], "A 只看到自己的私聊");
   assert.equal(asA.body.items.some((item) => item.sessionId === dmB), false, "B 的私聊不出现（不是置灰）");
-  assert.equal(asA.body.items.filter((item) => item.kind === "public").length, 1, "成员也能看公屏");
+  // 3c（0069）：公屏**只房主可见**——reviewer B-2 显式取代 R3-P2.1 的"成员也能看公屏"。
+  assert.equal(asA.body.items.filter((item) => item.kind === "public").length, 0, "3c：成员看不到公屏");
 });
 
 test("验收 3：非成员 → 404（反探测）", async () => {

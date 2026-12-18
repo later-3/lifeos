@@ -345,3 +345,33 @@ Hono 同名参数取值不按段，实测四个用例同红一个根因）。用
   `pendingReply === true`（已回、等主人批准）/ 两者皆非（已回可读或还没问过）。判据
   `guest/messages.ts hasPendingReply()` = 投影里有 `pending` 行（复用 `listReplies`）。
   用例 `test/guest-pending-reply.test.mjs`（挂起/释放 `prompt` 打桩：三态 + 批准翻转 + autoReply）。
+
+## 16 私聊矩阵对称化 + 公屏只房主可见（0069 · 2026-12-18，reviewer 0010 / architect 0010-23）
+
+### 16.1 私聊的"目标"与"归属"分开
+
+`createRoomDm({ roomId, agentId, target, requester })`：
+- `agentId` = **跑这条 DM 的 agent**（会话文件在它名下）；
+- `target` = **这条私聊给谁**：`{kind:"agent",agentId}`（HTTP `POST /dm` 的 `{agentId}`，**契约不变**）或
+  `{kind:"user",userId}`（工具 `lifeos_room_dm` 的 `userId`）。
+
+归属键（写进 `room_sessions.target`，也是复用判据的一维）：`owner:local`（房主自己）/ `user:<id>`（某个人）——
+常量 `OWNER_LOCAL_PRINCIPAL` 只在 `guest/sessions.ts` 定义一次（与 `owner_principal` 同一串）。
+- HTTP 房主 → `owner:local`；HTTP 访客 → `user:<访客>`；工具 → `user:<目标>`；**目标就是房主** → `owner:local`（A-2）。
+- 归属 = `owner:local` 时**不写** `guest_sessions` 行（P2-1：房主私聊 = private 且无 guest 行）；
+  其余用 **`insertLink` 唯一写入口**写全八列（`invite_id` 取**目标用户**的邀请码；缺任一列 `toLink` 返回 undefined 目标就看不见）。
+- **复用判据** = `(room, agent, created_by, target)`，且候选必须**真属于这个 agent**（登记表没有 agent 列，靠逐个会话文件定位）——
+  只比 `created_by` 会让"agent 连发不同目标"或"房主对两个 agent 连点"复用错会话（串人）。
+  0069 之前的存量 private 行 `target` 为 NULL → **不参与复用**（不猜，宁多建一条空会话）。
+- 入口矩阵：guest 轮只能给自己（工具守卫）；owner 轮可给任意成员（**经 Agent 的 relay**，本轮无 UI）；agent 轮可给任意成员；
+  **外部登录用户（`kind==="user" && !isOwner`）调 `POST /dm` → 403**（先于房间解析——不是 404"房间不存在"）。
+
+### 16.2 房间公屏 session 只房主可见（3c）+ 访客一律 404（3d）
+
+- **3c**：`GET /api/rooms/:id/sessions` 里 `kind=public` **只房主可见**（`viewer.isOwner && room.ownerUserId===viewer.userId`
+  ——房主口径，不只是 `isOwner`）。成员仍看见**自己的** private；房主看见全部 private。
+  这条**显式取代** R3-P2.1 的"成员也能看公屏"：`session-list.ts` 注释、`authorize/routes.ts` 的 why、`room-sessions-list` 用例
+  三处同一次提交改掉；architect 0010 的 `03-r3` §6.4/V12 由 architect 加取代指针。
+- **3d**：`assertGuestCanAccess` 在读 guest 行之后、**任何 scope/成员判定之前**判 `room_sessions.kind==="public"` → **404**。
+  这是**防御纵深**（公屏 session 从不写 guest 行，本来就 404）：UT 用"普通邀请码 + 真实会话文件 + 人工 guest 行"
+  造出"除这条规则外全放行"的场景，摘掉规则必红（reviewer B-1 的活性要求）。
