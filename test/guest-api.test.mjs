@@ -541,8 +541,9 @@ test("GET /api/guest/users 无参数返回全部用户（按 createdAt 倒序，
   const row = items.find((item) => item.username === "甲");
   assert.equal(row.id, first.body.user.id);
   assert.equal(row.inviteId, invite1.id, "带 inviteId（主人要知道这人从哪个码来）");
+  // 0076：每行补 scopes/role/rooms（两个 PATCH 的读面）——字段集合随之扩展（向后兼容：只加字段）。
   assert.deepEqual(Object.keys(row).sort(),
-    ["createdAt", "disabledAt", "email", "id", "inviteId", "lastSeenAt", "status", "username"],
+    ["createdAt", "disabledAt", "email", "id", "inviteId", "lastSeenAt", "role", "rooms", "scopes", "status", "username"],
     "只回公开字段（不含 token / 登录码）");
   const raw = JSON.stringify(response.body);
   assert.equal(raw.includes(invite1.code), false, "不回邀请码明文");
@@ -970,3 +971,121 @@ test("0073-A1 结构断言：src/guest/ 下 describeScopes / isScopeAllowed 的�
 // 0072 的 MARKER 常量供结构断言用（与实现同源，改名即红）。
 const PATCH_SCOPES_MARKER = 'app.patch("/api/guest/users/:id/scopes"';
 const PATCH_ROOMS_MARKER = 'app.patch("/api/guest/users/:id/rooms"';
+
+// ── 0076：GET /api/guest/users 每行补 scopes/role/rooms（两个 PATCH 的读面）──
+
+test("0076-A1：两用户各自的 scopes/role/rooms 互不污染（同响应内多用户）", async () => {
+  await enableExternal();
+  const invA = await createInvite({ role: "runner" });
+  const invB = await createInvite({ role: "viewer" });
+  const regA = await register(invA, { username: "甲-runner", email: "a-runner@example.com" });
+  const regB = await register(invB, { username: "乙-viewer", email: "b-viewer@example.com" });
+  const token = await ownerToken();
+  const ownerCall = ownerApi(token);
+
+  // B 加 feature 细化（A 没有）
+  const patched = await ownerCall(`/api/guest/users/${regB.body.user.id}/scopes`, {
+    method: "PATCH",
+    body: JSON.stringify({
+      scopes: [{ agentId: AGENT, projectId: "workspace", featureId: "f-default", taskId: "0001" }],
+      role: "viewer",
+    }),
+  });
+  assert.equal(patched.status, 200, JSON.stringify(patched.body));
+
+  const list = await ownerCall("/api/guest/users");
+  assert.equal(list.status, 200, JSON.stringify(list.body));
+  const rowA = list.body.items.find((item) => item.id === regA.body.user.id);
+  const rowB = list.body.items.find((item) => item.id === regB.body.user.id);
+  assert.ok(rowA !== undefined && rowB !== undefined, "两行都要在");
+
+  // A：agent+project，role runner，无细化行
+  assert.equal(rowA.role, "runner", "A 的 role 来自自己的 grants");
+  assert.equal(rowA.scopes.length, 1, "A 只有一条 scope");
+  assert.equal(rowA.scopes[0].featureId, undefined, "A 的 scope 没有细化（不被 B 污染）");
+  assert.deepEqual(rowA.rooms, [], "A 不在任何房间");
+
+  // B：细化行（feature/task）+ role viewer
+  assert.equal(rowB.role, "viewer", "B 的 role 不被 A 污染");
+  const detailed = rowB.scopes.find((scope) => scope.featureId === "f-default" && scope.taskId === "0001");
+  assert.ok(detailed !== undefined, `B 的 scope 要有细化行：${JSON.stringify(rowB.scopes)}`);
+  assert.equal(rowB.rooms.length, 0, "B 也不在房间");
+});
+
+test("0076-A2：rooms 跟随成员关系（加入含它 / 退出不含）", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const reg = await register(invite, { username: "房间成员", email: "rooms-user@example.com" });
+  const userId = reg.body.user.id;
+  const token = await ownerToken();
+  const ownerCall = ownerApi(token);
+  const room = await makeRoomFor("0076 房间");
+
+  const patched = await ownerCall(`/api/guest/users/${userId}/rooms`, {
+    method: "PATCH", body: JSON.stringify({ rooms: [room.id] }),
+  });
+  assert.equal(patched.status, 200, JSON.stringify(patched.body));
+  const afterJoin = await ownerCall("/api/guest/users");
+  assert.deepEqual(afterJoin.body.items.find((item) => item.id === userId)?.rooms, [room.id], "加入后 rooms 含它");
+
+  const left = await ownerCall(`/api/guest/users/${userId}/rooms`, {
+    method: "PATCH", body: JSON.stringify({ rooms: [] }),
+  });
+  assert.equal(left.status, 200);
+  const afterLeave = await ownerCall("/api/guest/users");
+  assert.deepEqual(afterLeave.body.items.find((item) => item.id === userId)?.rooms, [], "退出后 rooms 不含它");
+});
+
+test("0076-A3（存在理由）：PATCH scopes 之后立刻 GET 能读到新值（写读闭环）", async () => {
+  await enableExternal();
+  const invite = await createInvite({ role: "viewer" });
+  const reg = await register(invite, { username: "闭环用户", email: "loop@example.com" });
+  const userId = reg.body.user.id;
+  const token = await ownerToken();
+  const ownerCall = ownerApi(token);
+
+  const patched = await ownerCall(`/api/guest/users/${userId}/scopes`, {
+    method: "PATCH",
+    body: JSON.stringify({ scopes: [SCOPE], role: "editor" }),
+  });
+  assert.equal(patched.status, 200, JSON.stringify(patched.body));
+
+  const list = await ownerCall("/api/guest/users");
+  const row = list.body.items.find((item) => item.id === userId);
+  assert.equal(row.role, "editor", "PATCH 后立刻 GET：role 是新值（若按邀请码算会红）");
+  assert.deepEqual(row.scopes, [{ agentId: AGENT, projectId: "workspace" }], "PATCH 后立刻 GET：scopes 是新值");
+});
+
+test("0076-A4：?invite= 过滤后的行同样带三字段", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const reg = await register(invite, { username: "过滤用户", email: "filter@example.com" });
+  const userId = reg.body.user.id;
+  const token = await ownerToken();
+  const ownerCall = ownerApi(token);
+  await ownerCall(`/api/guest/users/${userId}/scopes`, {
+    method: "PATCH", body: JSON.stringify({ scopes: [SCOPE], role: "runner" }),
+  });
+  const room = await makeRoomFor("0076 过滤房");
+  await ownerCall(`/api/guest/users/${userId}/rooms`, { method: "PATCH", body: JSON.stringify({ rooms: [room.id] }) });
+
+  const filtered = await ownerCall(`/api/guest/users?invite=${encodeURIComponent(invite.id)}`);
+  assert.equal(filtered.status, 200, JSON.stringify(filtered.body));
+  const row = filtered.body.items.find((item) => item.id === userId);
+  assert.ok(row !== undefined, "过滤后行在");
+  assert.deepEqual(row.scopes, [{ agentId: AGENT, projectId: "workspace" }]);
+  assert.equal(row.role, "runner");
+  assert.deepEqual(row.rooms, [room.id]);
+});
+
+test("0076-A5 活性：role 改回按邀请码算（inviteRoleOf）→ A3 红", async () => {
+  // 结构断言（活性②的等价形态，C498 纪律：能分叉才叫测到——A3 用例本身已构造
+  // “码 role=viewer、用户 grants role=editor”的分叉，改回按码必红；这里同时锁“必须调 userRoleOf”）。
+  const { readFile } = await import("node:fs/promises");
+  const text = await readFile(join(process.cwd(), "src", "guest", "routes.ts"), "utf8");
+  const idx = text.indexOf('app.get("/api/guest/users"');
+  const block = text.slice(idx, text.indexOf("app.post(\"/api/guest/users/:id/disable\"", idx));
+  assert.match(block, /userRoleOf\(/, "GET users 的 role 必须来自 userRoleOf（不按邀请码算）");
+  assert.match(block, /userScopesOf\(/, "GET users 的 scopes 必须来自 userScopesOf");
+  assert.doesNotMatch(block, /inviteRoleOf/, "不得回退到按邀请码算");
+});

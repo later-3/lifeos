@@ -848,14 +848,28 @@ export function registerGuestRoutes(app: Hono): void {
    *
    * `?invite=<id>` 缺省 = 全部；**未知 invite 返回空数组**（不是 404）：它是一次列表过滤，不是一个资源定位。
    */
-  app.get("/api/guest/users", (c) => {
+  app.get("/api/guest/users", async (c) => {
     const owner = requireOwner(c);
     if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
     const inviteId = c.req.query("invite");
     const users = listGuestUsers(inviteId === undefined || inviteId === "" ? undefined : String(inviteId));
-    return c.json({
-      items: users.map((user) => ({ ...publicUser(user), inviteId: user.inviteId })),
-    });
+    /*
+     * 0076 · B4：每行补 scopes/role/rooms——**两个 PATCH 的读面**（写得进也要看得见）。
+     * 三者全部复用既有实现（userScopesOf 是 0073 的唯一转换层、userRoleOf 从 grants 最弱、
+     * roomIdsOfPrincipal 读 room_members），不在路由里再拼；用户几十量级，逐用户两次读可接受，
+     * 不造缓存/新表（rooms 的 room_members 表本身就是索引，无全表扫描）。
+     */
+    const items = [];
+    for (const user of users) {
+      items.push({
+        ...publicUser(user),
+        inviteId: user.inviteId,
+        scopes: await userScopesOf(user.id),
+        role: userRoleOf(user.id),
+        rooms: roomIdsOfPrincipal("user", user.id),
+      });
+    }
+    return c.json({ items });
   });
 
   app.post("/api/guest/users/:id/disable", (c) => setStatusRoute(c, "disabled"));
