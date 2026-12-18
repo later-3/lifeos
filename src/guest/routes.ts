@@ -8,7 +8,7 @@
 // 这条已写进 02-design §取舍 4，不允许被当成"已经安全"。
 import type { Context, Hono } from "hono";
 import { broadcast } from "../events.ts";
-import { readAgent, writeAgent } from "../agents.ts";
+import { agentKindOf, readAgent, writeAgent } from "../agents.ts";
 import { problem } from "../problem.ts";
 import { log } from "../logging.ts";
 import { getCookie } from "hono/cookie";
@@ -463,8 +463,11 @@ export function registerGuestRoutes(app: Hono): void {
      * 三态（0058 · G3）：`activity.state === "running"` = Agent 还在跑（`SessionRow` 既有字段）；
      * `pendingReply` = 回复已生成、在 `guest_replies` 里等主人批准；两者都不 = 已回可读（或还没问过）。
      * 加法字段：只加在访客详情，不改共享 `SessionRow`/列表形状（api 2.7）。
+     * T5a · 0074：属主是 **human** 的会话 `pendingReply` 恒 false（人没有"待批准"）——字段必须在（形状不变）。
      */
-    return c.json({ ...row, pendingReply: hasPendingReply(link.sessionId) });
+    const ownerEntity = await readAgent(link.agentId).catch(() => undefined);
+    const isHuman = ownerEntity !== undefined && agentKindOf(ownerEntity) === "human";
+    return c.json({ ...row, pendingReply: isHuman ? false : hasPendingReply(link.sessionId) });
   });
 
   // —— 访客消息（M2b，契约 §4）——
@@ -515,7 +518,8 @@ export function registerGuestRoutes(app: Hono): void {
       const error = json(guestError("session_not_found", "找不到这个会话", 404));
       return c.json(error.body, error.status);
     }
-    return c.json({ items: visibleMessagesOf(state, session.user.id) });
+    // T5a · 0074：human 属主的会话，"其余 speaker"按 assistant 投影（人的回复 / AI 送达）。
+    return c.json({ items: await visibleMessagesOf(state, session.user.id, link.agentId) });
   });
 
   // —— 主人段（本地；无鉴权，见文件头）——
