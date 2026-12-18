@@ -14,11 +14,7 @@ import { sessionRowsWithChildren, type SessionRow } from "../session-rows.ts";
 import { setSessionScope } from "../session-scope.ts";
 import { nowIso, openGuestDb, text } from "./db.ts";
 import { guestError, type GuestError } from "./errors.ts";
-<<<<<<< Updated upstream
-import { agentIsExternal, isScopeAllowed, userScopesOf, type InviteScope } from "./scope.ts";
-=======
 import { entityIsShareable, isScopeAllowed, userScopesOf, type InviteScope } from "./scope.ts";
->>>>>>> Stashed changes
 import { canSee } from "../authorize/index.ts";
 import { effectiveToolsOf } from "../tool-policy.ts";
 import { isMember, roomSessionOf } from "../rooms/store.ts";
