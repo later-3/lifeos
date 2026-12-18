@@ -11,6 +11,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   SITE, TARGETS, backupFileName, classifyUpstream, defaultEnds, ingressTargetOf, parseUpstream, replaceUpstream,
+  singleWriterVerdict,
 } from "../scripts/host-switch-core.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -106,6 +107,21 @@ test("HW-9 入口链路解析：unix 前缀去一层，host:port 转 http，其�
   assert.deepEqual(ingressTargetOf(""), { kind: "unknown" });
   // 两档都必须能探（否则切换前验不了"Caddy 实际会走的那一跳"）
   for (const name of Object.keys(TARGETS)) assert.notEqual(ingressTargetOf(TARGETS[name].upstream).kind, "unknown", name);
+});
+
+test("HW-10 单写者判据：active unfrozen + 其余端 frozen 才算单写者；重启丢了 freeze 要能被看成 two-writers", () => {
+  const ok = singleWriterVerdict("mac", { mac: { reachable: true, frozen: false }, ai: { reachable: true, frozen: true } });
+  assert.equal(ok.state, "single-writer");
+  assert.match(ok.detail, /ai 已冻结/);
+  // 另一端没在跑：也是单写者（没第二个写者）
+  assert.equal(singleWriterVerdict("ai", { mac: { reachable: false }, ai: { reachable: true, frozen: false } }).state, "single-writer");
+  // 两端都 unfrozen：不是单写者（切换前的正常态，但切完不该是这样）
+  assert.equal(singleWriterVerdict("mac", { mac: { reachable: true, frozen: false }, ai: { reachable: true, frozen: false } }).state, "two-writers");
+  // active 自己冻着：没人服务新回合
+  assert.equal(singleWriterVerdict("mac", { mac: { reachable: true, frozen: true }, ai: { reachable: true, frozen: true } }).state, "active-frozen");
+  // active 不可达 / 上游认不出
+  assert.equal(singleWriterVerdict("ai", { mac: { reachable: true, frozen: false }, ai: { reachable: false } }).state, "active-down");
+  assert.equal(singleWriterVerdict("unknown", { mac: { reachable: true, frozen: false }, ai: { reachable: true, frozen: false } }).state, "unknown");
 });
 
 test("HW-7 两个目标档位就是设计里的那两个值（改端口必须只改这一处）", () => {

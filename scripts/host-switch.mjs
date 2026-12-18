@@ -19,7 +19,10 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { readFile } from "node:fs/promises";
-import { SITE, TARGETS, backupFileName, classifyUpstream, defaultEnds, ingressTargetOf, parseUpstream, replaceUpstream } from "./host-switch-core.mjs";
+import {
+  SITE, TARGETS, backupFileName, classifyUpstream, defaultEnds, ingressTargetOf, parseUpstream, replaceUpstream,
+  singleWriterVerdict,
+} from "./host-switch-core.mjs";
 import { spawn } from "node:child_process";
 
 const argv = process.argv.slice(2);
@@ -220,14 +223,26 @@ async function ingressProbe(target) {
 }
 
 async function describeBoth() {
+  const ends = {};
   for (const name of ["mac", "ai"]) {
     const runtime = await endRequest(name, "/api/runtime");
     if (runtime === undefined) {
+      ends[name] = { reachable: false };
       say(`  ${name}：不可达（${ENDS[name].label}）`);
       continue;
     }
-    say(`  ${name}：bootId=${String(runtime.bootId).slice(0, 8)}…  frozen=${runtime.frozen === true}  running=${(runtime.running ?? []).length}  （${ENDS[name].label}）`);
+    ends[name] = { reachable: true, frozen: runtime.frozen === true, bootId: runtime.bootId };
+    say(`  ${name}：bootId=${short(runtime.bootId)}…  frozen=${runtime.frozen === true}  running=${(runtime.running ?? []).length}  （${ENDS[name].label}）`);
   }
+  return ends;
+}
+
+/** 打印单写者判定（active 必须 unfrozen；其余在跑的端必须 frozen）。 */
+async function reportSingleWriter(active) {
+  const ends = await describeBoth();
+  const verdict = singleWriterVerdict(active, ends);
+  say(`  单写者：${verdict.state}${verdict.state === "single-writer" ? "" : " ⚠"} —— ${verdict.detail}`);
+  return verdict;
 }
 
 // —— --show ————————————————————————————————————————————————————
@@ -269,6 +284,10 @@ async function show() {
     if (runtime !== undefined && runtime.bootId === pub.runtime.bootId) servedBy = name;
   }
   say(`\n公开入口实际由 **${servedBy}** 服务（bootId=${short(pub.runtime.bootId)}…）——这是最硬的事实：Caddyfile 说的与它不一致就说明中间还有一层`);
+  // 单写者（设计 §2.3 v6 的实操口径）：active 必须 unfrozen，其余在跑的端必须 frozen
+  const active = parsed === undefined ? "unknown" : classifyUpstream(parsed.upstream);
+  say("");
+  await reportSingleWriter(active);
 }
 
 // —— 切换 ————————————————————————————————————————————————————
@@ -376,8 +395,11 @@ async function switchTo(target) {
     }
     say(`⑥ 验证：${PUBLIC_URL}/api/runtime = 200，bootId 属 ${target} ✓`);
     say("");
-    say(`完成：手机入口现在指向 **${target}**；旧端 ${currentEnd === "unknown" ? "（未知端）" : currentEnd} 已冻结、进程未杀。`);
+    say(`完成：手机入口现在指向 **${target}**；旧端 ${currentEnd === "unknown" ? "（未知端）" : currentEnd} 已冻结、进程未杀（单写者：切完旧端保持冻结，切回时再反序）。`);
     say("记住：freeze 是内存态——旧端重启后要重新冻（设计 §2.3 的边界）。");
+    say("切完的实际状态：");
+    const verdict = await reportSingleWriter(target);
+    if (verdict.state === "two-writers") say("  提示：两端都能写。旧端冻结失败/被重启过？重跑一次本命令（幂等）会把目标端确认成活。");
   } catch (err) {
     // ⑦ 失败还原（备份 → reload；旧端恢复它原来的冻结状态）
     say(`✖ 失败：${err instanceof Error ? err.message : String(err)}`);

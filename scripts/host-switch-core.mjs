@@ -139,6 +139,37 @@ export function ingressTargetOf(upstream) {
   return { kind: "unknown" };
 }
 
+/**
+ * 单写者判定（设计 §2.3 v6 + 2026-12-18 architect 拍板：「inactive 端 frozen 就是设计」）。
+ *
+ * freeze 是**内存态**（重启就丢），所以“谁是写者”不能只靠“切换时冻过”这个记忆，
+ * 得能从“现在谁指向上游 + 两端各自 frozen 不 frozen”算出来。切完、重启后、以及任何怀疑时都能问一句。
+ *
+ * @param {"mac"|"ai"|"unknown"} active Caddyfile 指向的端
+ * @param {Record<string, {reachable: boolean, frozen?: boolean}>} ends 两端现状
+ * @returns {{state: "single-writer"|"two-writers"|"active-frozen"|"active-down"|"unknown", detail: string}}
+ */
+export function singleWriterVerdict(active, ends) {
+  if (active !== "mac" && active !== "ai") return { state: "unknown", detail: "上游不是两档之一：判不出谁 active" };
+  const activeEnd = ends[active];
+  if (activeEnd === undefined || activeEnd.reachable !== true) {
+    return { state: "active-down", detail: `active=${active} 不可达：它写不了，但新回合也进不来` };
+  }
+  if (activeEnd.frozen === true) {
+    return { state: "active-frozen", detail: `active=${active} 却是冻结态：此刻没有任何一端在服务新回合` };
+  }
+  const others = Object.keys(ends).filter((name) => name !== active);
+  const runningOthers = others.filter((name) => ends[name]?.reachable === true);
+  if (runningOthers.length === 0) {
+    return { state: "single-writer", detail: `active=${active}（unfrozen）；另一端没在跑，不存在第二个写者` };
+  }
+  const unfrozen = runningOthers.filter((name) => ends[name].frozen !== true);
+  if (unfrozen.length === 0) {
+    return { state: "single-writer", detail: `active=${active}（unfrozen）；${runningOthers.join("、")} 已冻结 ✓` };
+  }
+  return { state: "two-writers", detail: `active=${active} 与 ${unfrozen.join("、")} 都是 unfrozen：此刻不是单写者（切完应只剩 active）` };
+}
+
 const pad = (n) => String(n).padStart(2, "0");
 
 /** 备份文件名（本地时刻；Caddyfile.bak.<YYYYMMDD-HHMMSS>，与 Caddyfile 同目录）。 */
