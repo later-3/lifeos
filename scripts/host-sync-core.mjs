@@ -174,7 +174,8 @@ const BUSY_REASON = "这一轮正在跑的会话文件（不拷、快照保持�
  *          b?: Record<string, {h: string, s: number, m: number}>,
  *          snapshot?: Record<string, {h: string, s: number, m: number}>,
  *          busySessionIds?: Iterable<string>,
- *          exclusion?: {isExcluded: (rel: string) => boolean}}} input
+ *          exclusion?: {isExcluded: (rel: string) => boolean},
+ *          first?: "a"|"b"}} input
  * @returns {{push: {p: string, s: number}[], pull: {p: string, s: number}[],
  *            deleteOnA: string[], deleteOnB: string[],
  *            conflicts: {p: string, reason: string, a?: object, b?: object}[],
@@ -182,11 +183,14 @@ const BUSY_REASON = "这一轮正在跑的会话文件（不拷、快照保持�
  *            prunedPaths: string[],
  *            nextFiles: Record<string, {h: string, s: number, m: number}>}}
  */
-export function planSync({ a = {}, b = {}, snapshot = {}, busySessionIds = [], exclusion = DEFAULT_EXCLUSION }) {
+export function planSync({ a = {}, b = {}, snapshot = {}, busySessionIds = [], exclusion = DEFAULT_EXCLUSION, first = undefined }) {
+  if (first !== undefined && first !== "a" && first !== "b") {
+    throw new Error(`first（权威端）只能是 a 或 b，收到 ${String(first)}`);
+  }
   const busy = busySessionIds instanceof Set ? busySessionIds : new Set(busySessionIds);
   const plan = {
     push: [], pull: [], deleteOnA: [], deleteOnB: [], conflicts: [], skipped: [],
-    unchanged: 0, pruned: 0, prunedPaths: [], nextFiles: {},
+    unchanged: 0, pruned: 0, prunedPaths: [], resolvedByFirst: [], nextFiles: {},
   };
 
   const decideFile = (p) => {
@@ -232,6 +236,16 @@ export function planSync({ a = {}, b = {}, snapshot = {}, busySessionIds = [], e
         a: A,
         b: B,
       });
+      if (first !== undefined) {
+        // 权威端解冲突（`--first`，2026-12-18 用户拍板）：冲突仍记录（可审计），但动作按权威端走。
+        // 为什么不静默：清单照出，人扫一眼能发现"权威端不该赢的那条"。
+        const winner = first === "a" ? A : B;
+        const loserSide = first === "a" ? "B" : "A";
+        (first === "a" ? plan.push : plan.pull).push({ p, s: winner.s });
+        plan.resolvedByFirst.push({ p, winner: first, loserSide });
+        plan.nextFiles[p] = winner;
+        return;
+      }
       if (S !== undefined) plan.nextFiles[p] = S;
       return;
     }
@@ -247,6 +261,18 @@ export function planSync({ a = {}, b = {}, snapshot = {}, busySessionIds = [], e
         return;
       }
       plan.conflicts.push({ p, reason: "对端删了、本端又改过（不覆盖，等拍板）", a: A });
+      if (first !== undefined) {
+        // 权威端保留 → 推过去；权威端已删 → 把本端也删掉
+        if (first === "a") {
+          plan.push.push({ p, s: A.s });
+          plan.resolvedByFirst.push({ p, winner: "a", loserSide: "B" });
+          plan.nextFiles[p] = A;
+        } else {
+          plan.deleteOnA.push(p);
+          plan.resolvedByFirst.push({ p, winner: "b", loserSide: "A" });
+        }
+        return;
+      }
       plan.nextFiles[p] = S;
       return;
     }
@@ -262,6 +288,17 @@ export function planSync({ a = {}, b = {}, snapshot = {}, busySessionIds = [], e
       return;
     }
     plan.conflicts.push({ p, reason: "本端删了、对端又改过（不覆盖，等拍板）", b: B });
+    if (first !== undefined) {
+      if (first === "b") {
+        plan.pull.push({ p, s: B.s });
+        plan.resolvedByFirst.push({ p, winner: "b", loserSide: "A" });
+        plan.nextFiles[p] = B;
+      } else {
+        plan.deleteOnB.push(p);
+        plan.resolvedByFirst.push({ p, winner: "a", loserSide: "B" });
+      }
+      return;
+    }
     plan.nextFiles[p] = S;
   };
 
@@ -343,7 +380,7 @@ export function planOneWay({ from, a = {}, b = {}, busySessionIds = [], exclusio
   const busy = busySessionIds instanceof Set ? busySessionIds : new Set(busySessionIds);
   const plan = {
     push: [], pull: [], deleteOnA: [], deleteOnB: [], conflicts: [], skipped: [],
-    unchanged: 0, pruned: 0, prunedPaths: [], nextFiles: {},
+    unchanged: 0, pruned: 0, prunedPaths: [], resolvedByFirst: [], nextFiles: {},
   };
   const source = from === "a" ? a : b;
   const target = from === "a" ? b : a;

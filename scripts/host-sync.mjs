@@ -54,6 +54,12 @@ const ONLY = argv.reduce((list, arg, index) => (arg === "--only" && argv[index +
 const MINIMAL = has("minimal");
 const INCLUSION = createInclusionProfile({ only: MINIMAL ? [...MINIMAL_ONLY, ...ONLY] : ONLY });
 const FROM = flag("from"); // "a" | "b"，给了就是单向镜像
+/**
+ * `--first <a|b>`（权威端）：**只在解决冲突时生效**（其余仍走三方对齐）。
+ * 首次同步（无快照）时「判不出谁改的」冲突按权威端解，冲突清单照出（可审计）。
+ * 规范：multi-host.md §3——冲突不覆盖的原则不变，这是给「首次必须指定一边为权威」一个机器可执行的口。
+ */
+const FIRST = flag("first");
 const TO = flag("to");
 const DETAIL_LIMIT = 40;
 /**
@@ -72,6 +78,9 @@ const REMOTE_TMP = "/tmp/host-sync";
 
 if (/^(localhost|127\.0\.0\.1)$/.test(SSH.host)) {
   throw new Error("--remote-host 指向本机：两台机器互相镜像才有意义，拒绝执行（会自己覆盖自己）");
+}
+if (FIRST !== undefined && FIRST !== "a" && FIRST !== "b") {
+  throw new Error(`--first 只能是 a 或 b（a = 本机 Mac，b = 对端 pop-os），收到 ${FIRST}`);
 }
 if (FROM !== undefined || TO !== undefined) {
   if (FROM === undefined || TO === undefined) throw new Error("--from 与 --to 必须同时给（取值 a / b）");
@@ -189,13 +198,26 @@ async function scanRemote() {
   await ensureRemoteTools();
   // 排除表必须与本地同一套：`--lite` / `--exclude-extra` 一并传过去（否则两侧扫的不是同一批文件）
   const flags = `${LITE ? " --lite" : ""}${MINIMAL ? " --minimal" : ""}${EXTRA_EXCLUDES.map((pattern) => ` --exclude-extra ${shq(pattern)}`).join("")}${ONLY.map((pattern) => ` --only ${shq(pattern)}`).join("")}`;
-  const res = await run("ssh", sshArgs(`node ${REMOTE_TMP}/host-sync-scan.mjs --home ${shq(HOME_B)} --json${flags}`));
+  // 远端扫描是长任务（十万级文件）；链路抖一下就断 → 同一参数重试一次，还断就报
+  let res;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    res = await run("ssh", sshArgs(`node ${REMOTE_TMP}/host-sync-scan.mjs --home ${shq(HOME_B)} --json${flags}`), { allowFail: true });
+    if (res.code === 0) break;
+    console.log(`  ⟳ 对端扫描第 ${attempt} 次失败（${(res.err || "").trim().slice(-80) || "exit " + res.code}），重试 …`);
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+  }
   // 对端的 stdout 只允许有一份 JSON：拿最后一行，且必须以 {"root" 开头（登录脚本的杂音在这里被抓住）
   const line = res.out.trim().split("\n").filter((item) => item.trim() !== "").pop() ?? "";
   if (!line.startsWith('{"root"')) {
     throw new Error(`对端扫描没有给出可用的 JSON（末尾输出：${line.slice(0, 200) || "空"}）`);
   }
-  const scan = JSON.parse(line);
+  // 截断的 JSON（链路断在中途，res.code 可能仍为 0）→ 同样按「这次没扫到」处理，不静默当空
+  let scan;
+  try {
+    scan = JSON.parse(line);
+  } catch {
+    throw new Error(`对端扫描的 JSON 被截断（长度 ${line.length}，链路中途断开）：重跑一次即可`);
+  }
   // 两侧排除表/白名单对不上 = 扫的不是同一批文件，宁可停下也不做半套同步
   const remotePatterns = scan.stats?.exclusion ?? [];
   const remoteOnly = scan.stats?.only ?? [];
@@ -258,6 +280,7 @@ function printPlan(plan, { detail }) {
     if (list.length > DETAIL_LIMIT) console.log(`    … 另有 ${list.length - DETAIL_LIMIT} 条`);
   };
   show("冲突（没有覆盖，等你拍板）", plan.conflicts, (item) => `${item.p} — ${item.reason}`);
+  show(`已按权威端解（--first ${FIRST ?? ""}）`, plan.resolvedByFirst, (item) => `${item.p} — 取 ${item.winner === "a" ? "本机" : "对端"}，覆盖 ${item.loserSide}`);
   show("→ 对端", plan.push, (item) => item.p);
   show("→ 本机", plan.pull, (item) => item.p);
   show(NO_DELETE ? "本会删、--no-delete 保留在 B 上（需人工确认）" : "在 B 上删除", plan.deleteOnB, (p) => p);
@@ -356,7 +379,7 @@ async function acquireLock() {
 async function main() {
   const hasA = await stat(HOME_A).then((info) => info.isDirectory(), () => false);
   if (!hasA) throw new Error(`本机家目录不存在：${HOME_A}`);
-  console.log(`host-sync（${MODE}${FROM === undefined ? "" : ` · 单向 ${FROM}→${TO}`}${LITE ? " · 轻量" : ""}）`);
+  console.log(`host-sync（${MODE}${FROM === undefined ? "" : ` · 单向 ${FROM}→${TO}`}${LITE ? " · 轻量" : ""}${FIRST !== undefined ? ` · 权威端 ${FIRST === "a" ? "本机" : "对端"}` : ""}）`);
   console.log(`  A（本机）= ${HOME_A}`);
   console.log(`  B（对端）= ${SSH.host}:${HOME_B}（ssh -p ${SSH.port}）`);
   if (EXCLUSION !== DEFAULT_EXCLUSION) {
@@ -422,7 +445,7 @@ async function main() {
 
     // ③ 三方对齐（或单向镜像）
     const plan = FROM === undefined
-      ? planSync({ a: aScan.files, b: bScan.files, snapshot: snapshot?.files ?? {}, busySessionIds: busyIds, exclusion: EXCLUSION })
+      ? planSync({ a: aScan.files, b: bScan.files, snapshot: snapshot?.files ?? {}, busySessionIds: busyIds, exclusion: EXCLUSION, first: FIRST })
       : planOneWay({ from: FROM, a: aScan.files, b: bScan.files, busySessionIds: busyIds, exclusion: EXCLUSION });
     console.log("");
     printPlan(plan, { detail: MODE !== "status" });

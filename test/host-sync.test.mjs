@@ -410,6 +410,41 @@ test("HS-D1 变化分三档：普通文件 / 运行态 / SQLite 组（判据只�
   assert.equal(d.deleteOnB.total, 1);
 });
 
+test("HS-P10 权威端（--first）：冲突按权威端解，冲突清单仍记录（可审计）；非冲突项不受影响", () => {
+  const input = {
+    a: { "k.md": entry("mac"), "loser.md": entry("mac-only"), "both-changed.md": entry("a2"), "a-del-b-edit.md": entry("old") },
+    b: { "k.md": entry("ai"), "loser.md": entry("b-new"), "both-changed.md": entry("b2"), "a-del-b-edit.md": entry("edited-on-b") },
+    snapshot: {}, // 首次：判不出谁改的
+  };
+  // 无权威端：全冲突、不动
+  const plain = planSync(input);
+  assert.equal(plain.conflicts.length, 4);
+  assert.deepEqual(plain.push, []);
+  assert.deepEqual(plain.resolvedByFirst, undefined === plain.resolvedByFirst ? [] : plain.resolvedByFirst);
+  // 权威端 = a：冲突动作全按 a 走，但清单仍记录 4 条（可审计）
+  const byA = planSync({ ...input, first: "a" });
+  assert.equal(byA.conflicts.length, 4, "冲突清单照出：人扫一眼能发现权威端不该赢的那条");
+  assert.deepEqual(paths(byA.push).sort(), ["a-del-b-edit.md", "both-changed.md", "k.md", "loser.md"], "全部推 a 的版本");
+  assert.deepEqual(byA.resolvedByFirst.map((item) => item.winner), ["a", "a", "a", "a"]);
+  assert.equal(byA.nextFiles["k.md"].h, "mac");
+  // 权威端 = b：反之（四条都拉 b 的版本；a-del-b-edit 是「a 删了但 b 改过」→ 按 b 拉回，不是删）
+  const byB = planSync({ ...input, first: "b" });
+  assert.deepEqual(paths(byB.pull).sort(), ["a-del-b-edit.md", "both-changed.md", "k.md", "loser.md"]);
+  assert.deepEqual(byB.deleteOnA, [], "按 b 权威：b 的版本被拉回 a，不是删 a 侧");
+  assert.equal(byB.nextFiles["k.md"].h, "ai");
+  // 非冲突项（只有一边变）不受权威端影响：仍然走三方
+  const mixed = planSync({
+    a: { "one-side.md": entry("new") },
+    b: { "one-side.md": entry("old") },
+    snapshot: { "one-side.md": entry("old") },
+    first: "b",
+  });
+  assert.deepEqual(paths(mixed.push), ["one-side.md"], "只有 a 变 → 照常推（first 不参与）");
+  assert.equal(mixed.conflicts.length, 0);
+  // 非法值直接抛
+  assert.throws(() => planSync({ first: "c" }), /只能是 a 或 b/);
+});
+
 // ————————————————————————————————————————————————————————————
 // 扫描与快照
 // ————————————————————————————————————————————————————————————
