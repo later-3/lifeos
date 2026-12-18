@@ -483,3 +483,57 @@ test("A6 审计：三入口的新写入 target 都非 NULL（HTTP guest / HTTP o
   const byTool = await tool.execute("dm-target-1", { roomId: room.id, userId: guest.user.id, text: "工具" });
   assert.equal(roomSessionOf(byTool.details.sessionId).target, `user:${guest.user.id}`, "工具 → user:<id>");
 });
+
+// ── 0070（reviewer A-8 / #190）：访客左栏的普通列表不出现房间私聊 ─────────────
+
+test("0070：访客普通列表只回普通会话；房间私聊仍从房间入口可见；房主分支不回归", async () => {
+  const room = await makeRoom("0070 左栏房", [AGENT]);
+
+  // 1) 用**普通邀请码**注册的访客（房间码的 allowed 为空，建不了普通会话），再把他加进房间
+  const invite = (await api("/api/guest/invites", {
+    method: "POST", body: JSON.stringify({ allowed: [{ agentId: AGENT, projectId: "workspace" }] }),
+  })).body;
+  const reg = await api("/api/guest/register", {
+    method: "POST", body: JSON.stringify({ code: invite.code, username: "左栏访客", email: "left@example.com" }),
+  });
+  assert.equal(reg.status, 200, JSON.stringify(reg.body));
+  const guest = { user: reg.body.user, cookie: cookieOf(reg) };
+  const added = await api(`/api/rooms/${room.id}/members`, {
+    method: "POST", body: JSON.stringify({ principalType: "user", principalId: guest.user.id }),
+  });
+  assert.equal(added.status, 201, JSON.stringify(added.body));
+
+  // 2) 一条普通会话（要落盘，否则列表按"文件不在"跳过）
+  const normal = await api("/api/guest/sessions", {
+    method: "POST", headers: { cookie: guest.cookie }, body: JSON.stringify({ agentId: AGENT, projectId: "workspace" }),
+  });
+  assert.equal(normal.status, 201, JSON.stringify(normal.body));
+  const normalSid = normal.body.sessionId;
+  const { getSession } = await import("../src/agent-host.ts");
+  (await getSession(AGENT, normalSid)).session.sessionManager.appendMessage({
+    role: "user", content: [{ type: "text", text: "普通会话" }], timestamp: Date.now(),
+  });
+
+  // 3) 一条房间私聊（访客自己发起）
+  const dm = await api(`/api/rooms/${room.id}/dm`, {
+    method: "POST", headers: { cookie: guest.cookie }, body: JSON.stringify({ agentId: AGENT }),
+  });
+  assert.equal(dm.status, 201, JSON.stringify(dm.body));
+  const dmSid = dm.body.sessionId;
+
+  // A1：普通列表只回普通会话
+  const list = await api("/api/guest/sessions", { headers: { cookie: guest.cookie } });
+  assert.equal(list.status, 200);
+  const ids = list.body.items.map((item) => item.sessionId);
+  assert.ok(ids.includes(normalSid), "普通会话要在列表里");
+  assert.equal(ids.includes(dmSid), false, "房间私聊不进访客左栏的普通列表");
+
+  // A2：房间私聊仍从房间入口可见
+  const roomSessions = await api(`/api/rooms/${room.id}/sessions`, { headers: { cookie: guest.cookie } });
+  assert.ok(roomSessions.body.items.some((item) => item.sessionId === dmSid), "房间私聊要在 /rooms/:id/sessions 里");
+
+  // 房主分支（既有过滤）不回归：房主按 user 过滤时也不含房间私聊
+  const ownerList = await api(`/api/guest/sessions?user=${encodeURIComponent(guest.user.id)}`);
+  assert.equal(ownerList.status, 200);
+  assert.equal(ownerList.body.items.some((item) => item.sessionId === dmSid), false, "房主分支行为不变（早已过滤）");
+});

@@ -423,14 +423,15 @@ export function registerGuestRoutes(app: Hono): void {
       });
     }
     /*
-     * 非主人：只自己的（`owner_principal` 命中）。
-     *
-     * 访客侧**暂不过滤房间私聊**（Task 0052 明确「先不动」）：访客的私聊入口在房间视图里，
-     * 但访客是否应该在自己的列表里也看到它，是产品语义问题（未拍板）。
-     * 现状：能看到自己的（不是泄漏——owner_principal 命中）。改与不改都要先拍板，见本任务 todo。
+     * 非主人：只自己的（`owner_principal` 命中），**并且排除房间会话**（Task 0070 / reviewer A-8）。
+     * 判据与房主分支**同一条**：`room_sessions` 有登记行（`roomRegisteredSessionIds`，登记表是唯一判据，
+     * 不扫文件名）。房间私聊的入口在房间视图（`GET /api/rooms/:id/sessions`），不在访客左栏的普通列表里。
+     * 0052 当时的「先不动」在这里显式取代：产品语义已拍板（A-8）。
      */
     const mine = principal.kind === "user" || principal.kind === "guest" ? `user:${principal.userId}` : undefined;
-    const links = mySessionLinks(mine);
+    const all = mySessionLinks(mine);
+    const roomOwned = roomRegisteredSessionIds(all.map((link) => link.sessionId));
+    const links = all.filter((link) => !roomOwned.has(link.sessionId));
     const rows = await rowsOfLinks(links);
     return c.json({ items: rowsInOrder(links, rows) });
   });
