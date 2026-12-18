@@ -31,9 +31,12 @@ export const MINIMAL_ONLY = [
   "agents/*/identity.md",
   "agents/*/AGENTS.md",
   "agents/*/avatar/",
-  // Agent × project 层的工具说明书（协议 §3.5：工具归属「Agent × project」；2026-12-18 用户拍板：
-  // ops 的说明书放 agents/ops/projects/workspace/tools/，不放 agents/ops/tools/）。
+  // 两层 tools/ 都同步（2026-12-18 architect 拍板）。
+  // 说明书**真身**在 Agent × project 层（协议 §3.5 原文「放在该 Agent × project 层的 tools/ 下」；
+  // ops 只挂 workspace → agents/ops/projects/workspace/tools/）。
+  // Agent 层的 tools/ 现在只有模板索引，但以后放别的东西也能同步，保留这条。
   // 整棵 tools/ 都带上：说明书是「让对端的 Agent 看懂怎么用」，不含可执行产物。
+  "agents/*/tools/",
   "agents/*/projects/*/tools/",
   "agents/*/projects/*/project.json",
   "agents/*/projects/*/AGENTS.md",

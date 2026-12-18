@@ -343,9 +343,10 @@ test("HS-O1 白名单：--minimal 只带骨架；裸前缀 `agents/` 会把 sess
     "agents/coder/agent.json",
     "agents/coder/identity.md",
     "agents/coder/avatar/avatar.webp",
-    // 工具说明书随 Agent × project 层走（2026-12-18 用户拍：ops 的说明书在 projects/workspace/tools/，
-    // 不在 agents/ops/tools/——协议 §3.5 的归属层）
+    // 工具说明书两层都钉住（2026-12-18 architect 拍板）：真身在 Agent × project 层，
+    // Agent 层保留同步能力（以后放别的东西）；断言两边各至少一条
     "agents/coder/projects/lifeos/tools/AGENTS.md",
+    "agents/ops/tools/AGENTS.md",
     "agents/ops/projects/workspace/tools/AGENTS.md",
     "agents/ops/projects/workspace/tools/host-multidevice/AGENTS.md",
     "agents/ops/projects/workspace/tools/home-space/AGENTS.md",
