@@ -140,6 +140,36 @@ export function ingressTargetOf(upstream) {
 }
 
 /**
+ * 「先同步，再切换」的判定（多端规范 multi-host.md §3，2026-12-18 用户拍板）。
+ *
+ * 吃一份同步的只读报告（host-sync 的三档统计），回答切不切得：
+ * - 普通文件有变化 → **拒**（切换会把半新不旧的数据变成服务两端的现实）；
+ * - 只有运行态 / SQLite 组在变 → **放行**（那是活着的服务一直在写的，等不出来）；
+ * - 报告本身无效 → **拒**（宁可不切，也不能在“不知道同步状态”的情况下切）。
+ * `--force` 在调用方处理（它表示“明确知道两端一致”，不在这里免检）。
+ */
+export function syncGateVerdict(report, { force = false } = {}) {
+  if (force === true) return { ok: true, reason: "--force：明确越过同步闸（操作者自担确认责任）" };
+  if (report === undefined || report === null || typeof report !== "object") {
+    return { ok: false, reason: "没有同步检查报告（host-sync 没跑或输出读不到）：先跑 host-sync --dry-run" };
+  }
+  const plain = Number(report.plainChanges);
+  if (!Number.isFinite(plain)) {
+    return { ok: false, reason: "同步报告里读不到 plainChanges：报告格式不对或工具版本过旧，先重跑 host-sync --dry-run" };
+  }
+  if (plain > 0) {
+    return {
+      ok: false,
+      reason: `两端有 ${plain} 个普通文件不一致（运行态/SQLite ${Number(report.runtimeChanges ?? 0)}+${Number(report.sqliteChanges ?? 0)} 不拦）：先跑 host-sync --apply，再切；确信一致可 --force`,
+    };
+  }
+  return {
+    ok: true,
+    reason: `同步闸通过：普通文件 0 变化（运行态 ${Number(report.runtimeChanges ?? 0)} + SQLite ${Number(report.sqliteChanges ?? 0)} 单列，不拦）`,
+  };
+}
+
+/**
  * 单写者判定（设计 §2.3 v6 + 2026-12-18 architect 拍板：「inactive 端 frozen 就是设计」）。
  *
  * freeze 是**内存态**（重启就丢），所以“谁是写者”不能只靠“切换时冻过”这个记忆，

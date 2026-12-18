@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   SITE, TARGETS, backupFileName, classifyUpstream, defaultEnds, ingressTargetOf, parseUpstream, replaceUpstream,
-  singleWriterVerdict,
+  singleWriterVerdict, syncGateVerdict,
 } from "../scripts/host-switch-core.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -117,6 +117,26 @@ test("HW-9 入口链路解析：unix 前缀去一层，host:port 转 http，其�
   assert.deepEqual(ingressTargetOf(""), { kind: "unknown" });
   // 两档都必须能探（否则切换前验不了"Caddy 实际会走的那一跳"）
   for (const name of Object.keys(TARGETS)) assert.notEqual(ingressTargetOf(TARGETS[name].upstream).kind, "unknown", name);
+});
+
+test("HW-11 同步闸：普通文件有变化→拒；只有运行态/SQLite→放行；报告缺失/坏→拒；--force 免检", () => {
+  // 普通文件有差异：拒（提示先 host-sync --apply）
+  const dirty = syncGateVerdict({ plainChanges: 3, runtimeChanges: 6, sqliteChanges: 0 });
+  assert.equal(dirty.ok, false);
+  assert.match(dirty.reason, /host-sync --apply/);
+  assert.match(dirty.reason, /3 个普通文件/);
+  // 干净：放行（运行态/SQLite 单列不拦）
+  const clean = syncGateVerdict({ plainChanges: 0, runtimeChanges: 6, sqliteChanges: 1 });
+  assert.equal(clean.ok, true);
+  assert.match(clean.reason, /0 变化/);
+  // 报告缺失或格式坏：拒（宁可不切，不在不知道状态时切）
+  assert.equal(syncGateVerdict(undefined).ok, false);
+  assert.equal(syncGateVerdict(null).ok, false);
+  assert.equal(syncGateVerdict({}).ok, false);
+  assert.equal(syncGateVerdict({ plainChanges: "3" }).ok, false);
+  // --force：无条件放行（连缺报告都放）
+  assert.equal(syncGateVerdict(undefined, { force: true }).ok, true);
+  assert.equal(syncGateVerdict({ plainChanges: 99 }, { force: true }).ok, true);
 });
 
 test("HW-10 单写者判据：active unfrozen + 其余端 frozen 才算单写者；重启丢了 freeze 要能被看成 two-writers", () => {
