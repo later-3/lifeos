@@ -583,3 +583,6 @@
   纯净 ba836596 复测同红（案例 C493）；0039 复核 ui-room-share 同款 fixture 同样 400（文件在 fixture 处早退，后续断言全没跑）。
   修 fixture 加 projectId 后可能牵出更多漂移断言，先定性再修。
   **判据**：修后全文件绿；若牵出连坏，逐条按现状改。
+- [ ] #197（2026-12-18 · 0041 收尾）**用户配置不做 feature/task 级可视化下钻**（0041 不做清单转登记）
+  现状：后端 PATCH scopes 已支持 feature/task 字段（前端 ScopeRow 选任务即透传 featureId），但用户配置的授权块只到「Agent→项目→任务」行选，没有按 feature/task 维度下钻的白名单展示。
+  要做什么：需要「按 feature/task 下钻的可视化白名单」时再立单；数据面形状已兼容（scopes 行含 featureId/taskId），改动面 = 用户配置表单授权块。

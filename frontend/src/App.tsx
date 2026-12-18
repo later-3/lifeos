@@ -622,6 +622,11 @@ function OwnerApp({ principal }: { principal: Principal }) {
    * 回调清空；不清会在每次进设置页都重复展开（变成"粘住"）。
    */
   const [guestFocusInvite, setGuestFocusInvite] = useState<string>();
+  /**
+   * 左栏访客用户行「去设置」的焦点用户（0041 · B4）：一次性下发——GuestSection 展开该用户配置后
+   * 回调清空（与焦点码同一模式，避免“粘住”）。
+   */
+  const [guestFocusUser, setGuestFocusUser] = useState<string>();
 
   /**
    * 这一帧的等待是**冷启动**还是**应用内导航**（Task 0042 · P5）。
@@ -6330,6 +6335,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                     setSettingsOpen(true);
                     setSettingsSection("guest");
                     setGuestFocusInvite(inviteId);
+                  }} onOpenUserConfig={(userId) => {
+                    // 0041（B4 · D2）：用户行「去设置」→ 打开设置·访客并展开该用户的配置（焦点用户一次性下发）。
+                    setSettingsOpen(true);
+                    setSettingsSection("guest");
+                    setGuestFocusUser(userId);
                   }} />
                 </LazyPanel>
               )}
@@ -7745,6 +7755,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
             <SettingsSurface section={settingsSection} onSection={setSettingsSection} selection={selectionPrefs} onSelection={setSelectionPrefsAndPersist}
               agents={agents} theme={theme} onTheme={setTheme}
               guestFocusInviteId={guestFocusInvite} onGuestFocusConsumed={() => setGuestFocusInvite(undefined)}
+              guestFocusUserId={guestFocusUser} onGuestFocusUserConsumed={() => setGuestFocusUser(undefined)}
               prefs={prefs} badges={badges} viewport={viewportWidth} onPrefs={setPrefs}
               onPrefsReset={() => setPrefs(parsePrefs({}))}
               onBadges={setBadges} onBadgesReset={() => setBadges(BADGE_DEFAULTS)}
@@ -7758,6 +7769,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
             <SettingsSurface section={settingsSection} onSection={setSettingsSection} selection={selectionPrefs} onSelection={setSelectionPrefsAndPersist}
               agents={agents} theme={theme} onTheme={setTheme}
               guestFocusInviteId={guestFocusInvite} onGuestFocusConsumed={() => setGuestFocusInvite(undefined)}
+              guestFocusUserId={guestFocusUser} onGuestFocusUserConsumed={() => setGuestFocusUser(undefined)}
               prefs={prefs} badges={badges} viewport={viewportWidth} onPrefs={setPrefs}
               onPrefsReset={() => setPrefs(parsePrefs({}))}
               onBadges={setBadges} onBadgesReset={() => setBadges(BADGE_DEFAULTS)}

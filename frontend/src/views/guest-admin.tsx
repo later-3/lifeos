@@ -20,12 +20,12 @@
  * 首屏 gzip 预算只剩 ≈14 KB（`scripts/check-bundle-size.mjs`）。访客管理不是首屏内容，
  * 用 `React.lazy` 分包，首屏字节不变；打开设置 → 访客时才取这一块。
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { copyText } from "../api/clipboard";
 import {
   EXPIRY_CHOICES, INVITE_ROLE_INFO, guestApi, guestErrorText, guestModeNow, groupCode, inviteLink, isLoopbackOrigin,
   loadScopeAgents, loadScopeProjects, loadScopeTasks,
-  type CreateInviteInput, type GuestInvite, type GuestInviteRole, type GuestScope, type GuestUser,
+  type CreateInviteInput, type GuestInvite, type GuestInviteRole, type GuestOwnerUser, type GuestScope, type GuestUser,
   type LoginCode, type ScopeOptionProject, type ScopeOptionTask,
 } from "../api/guest";
 import { guestMockAgents, guestMockExternal, guestMockScopeProjects, guestMockScopeTasks } from "../api/guest-mock";
@@ -33,6 +33,7 @@ import { readGuestNames } from "../api/guest-names";
 import { loadRoomList } from "../api/rooms";
 import { relativeTime } from "../api/relative-time";
 import { AppIcon } from "../design/icons";
+import { Modal } from "../design/overlay";
 import { Button, EmptyState, Field, IconButton, Label, Segmented, Skeleton, Switch, ToggleChip, controlClass } from "../design/ui";
 import { useToast } from "../design/toast";
 
@@ -56,8 +57,8 @@ function inviteState(invite: GuestInvite, nowMs = Date.now()): { label: string; 
 }
 
 /**
- * 邀请码范围的摘要（"这个人能看到什么"）——列表里必须能一眼看出来，
- * 否则主人得逐个点开编辑才知道自己授权了什么。名字用本机缓存；没有就显示 id（不猜）。
+ * 邀请码范围的摘要（**新注册用户的默认授权**——0041 · B4 收敛：码是入场券，不再是既有用户的权限事实）——
+ * 列表里必须能一眼看出来，否则主人得逐个点开编辑才知道默认给了什么。名字用本机缓存；没有就显示 id（不猜）。
  */
 function scopeSummary(invite: GuestInvite): string {
   const names = readGuestNames();
@@ -65,13 +66,11 @@ function scopeSummary(invite: GuestInvite): string {
     .filter((id): id is string => id !== undefined)
     .map((id) => names[id] ?? id)
     .join(" · ");
-  if (invite.allowed.length === 0) return "没有范围";
-  if (invite.allowed.length === 1) {
-    const only = invite.allowed[0];
-    return only === undefined ? "没有范围" : label(only);
-  }
-  const first = invite.allowed[0];
-  return `${invite.allowed.length} 个范围（${first === undefined ? "" : label(first)} 等）`;
+  const body = invite.allowed.length === 0 ? "无（纯房卡）"
+    : invite.allowed.length === 1
+      ? (invite.allowed[0] === undefined ? "无（纯房卡）" : label(invite.allowed[0]))
+      : `${invite.allowed.length} 个范围（${invite.allowed[0] === undefined ? "" : label(invite.allowed[0])} 等）`;
+  return `默认授权：${body}`;
 }
 
 function userState(status: GuestUser["status"]): { label: string; tone: "success" | "danger" | "quiet" } {
@@ -292,6 +291,11 @@ function InviteForm({ draft, agents, rooms, saving, onSubmit, onCancel }: {
     <form className="flex flex-col gap-3 rounded-panel bg-sunken p-3 ring-1 ring-line" data-testid="guest-invite-form"
       onSubmit={(event) => { event.preventDefault(); setTouched(true); if (canSave) onSubmit(state); }}>
       <h3 className="text-body font-semibold text-ink-900">{state.id === undefined ? "新的邀请码" : "编辑邀请码"}</h3>
+      <div className="rounded-control bg-accent-soft px-2.5 py-2 text-micro text-ink-700 ring-1 ring-accent-line" data-testid="guest-invite-default-note">
+        这里的授权和角色都是<strong>入场券的默认值</strong>：注册时一次性复制给新用户，之后改码
+        <strong>不影响已注册用户</strong>——要改某个人的权限，去下方用户行点「配置」。
+      </div>
+
       <Field label="备注（只给自己看）">
         <input className={`${controlClass} h-11 sm:h-9`} name="guest-note" autoComplete="off" maxLength={80}
           placeholder="例如：小明（前端组）" value={state.note}
@@ -299,7 +303,7 @@ function InviteForm({ draft, agents, rooms, saving, onSubmit, onCancel }: {
       </Field>
 
       {rooms.length > 0 && (
-        <Field label="房间（可多选；访客注册后自动入房）">
+        <Field label="房间（可多选；新用户注册时自动入房）">
           <div className="flex flex-wrap gap-1.5" data-testid="guest-invite-rooms">
             {rooms.map((room) => (
               <ToggleChip key={room.id} pressed={state.roomIds.includes(room.id)}
@@ -332,7 +336,7 @@ function InviteForm({ draft, agents, rooms, saving, onSubmit, onCancel }: {
       </div>
 
       <div>
-        <Label>角色（访客能用的工具）</Label>
+        <Label>角色（新用户的默认工具）</Label>
         <div className="mt-1.5 flex flex-wrap items-center gap-2">
           <Segmented<GuestInviteRole> value={state.role}
             options={(["viewer", "runner", "editor"] as const).map((role) => ({ value: role, label: INVITE_ROLE_INFO[role].label }))}
@@ -344,7 +348,7 @@ function InviteForm({ draft, agents, rooms, saving, onSubmit, onCancel }: {
 
       <div>
         <div className="mb-1.5 flex items-center justify-between gap-2">
-          <Label>访客能看到什么（范围）</Label>
+          <Label>默认授权（新用户能看到什么）</Label>
           <Button size="sm" onClick={() => patch({ scopes: [...state.scopes, newScope()] })} data-testid="guest-add-scope">
             <AppIcon name="plus" size={14} />添加范围
           </Button>
@@ -393,19 +397,161 @@ function InviteForm({ draft, agents, rooms, saving, onSubmit, onCancel }: {
   );
 }
 
+/* ── 用户配置表单（0041 · B4：授权 + 角色 + 房间，就地展开，不叠 Modal）─────────── */
+
+/**
+ * 与邀请码表单的分工（D2 拍板）：码上是**入场券默认值**（注册时一次性复制），
+ * 这里是**某个用户自己的授权事实**（0073 grants 的界面）；两边同名控件、不同事实源，
+ * 保存互不影响——这正是「改码不影响已注册用户」要在界面上兑现的形态。
+ */
+type UserConfigDraft = {
+  scopes: ScopeDraft[];
+  role: GuestInviteRole;
+  roomIds: string[];
+};
+
+/** 打开快照 = 脏基线（code.md 2.6：初始基线用打开时的原始值，不跟请求刷新）。 */
+function userConfigOf(user: GuestOwnerUser): UserConfigDraft {
+  return {
+    role: user.role,
+    roomIds: [...user.rooms],
+    scopes: user.scopes.map((scope) => ({
+      key: `s${++scopeSeq}`, agentId: scope.agentId, projectId: scope.projectId,
+      taskId: scope.taskId ?? "", featureId: scope.featureId ?? "",
+    })),
+  };
+}
+
+/** 草稿 → PATCH scopes 请求体：**允许空数组**（= 收回全部授权，后端 0073 语义；与邀请码表单不同）。 */
+function userScopesOfDraft(draft: UserConfigDraft): GuestScope[] {
+  return draft.scopes
+    .filter((scope) => scope.agentId !== "" && scope.projectId !== "")
+    .map((scope): GuestScope => (scope.taskId === ""
+      ? { agentId: scope.agentId, projectId: scope.projectId }
+      : {
+        agentId: scope.agentId, projectId: scope.projectId,
+        ...(scope.featureId !== "" ? { featureId: scope.featureId } : {}),
+        taskId: scope.taskId,
+      }));
+}
+
+/** 脏检测：与打开快照比语义字段（忽略 ScopeDraft.key 生成键；房间集合与顺序无关）。 */
+function userConfigDirty(draft: UserConfigDraft, base: UserConfigDraft): boolean {
+  return JSON.stringify(userScopesOfDraft(draft)) !== JSON.stringify(userScopesOfDraft(base))
+    || draft.role !== base.role
+    || [...draft.roomIds].sort().join(",") !== [...base.roomIds].sort().join(",");
+}
+
+function UserConfigForm({ user, draft, base, agents, rooms, saving, error, onSubmit, onCancel, onChange }: {
+  user: GuestOwnerUser;
+  draft: UserConfigDraft;
+  /** 打开快照（脏基线，code.md 2.6）。 */
+  base: UserConfigDraft;
+  agents: Array<{ id: string; name: string }>;
+  /** 可分配的房间选项（房主的房，同邀请码表单的选项源）。 */
+  rooms: Array<{ id: string; title: string }>;
+  saving: boolean;
+  /** 保存编排的失败点（0041 · 串行两请求）：scopes 未存 = 三块都未动；rooms 未存 = 授权已生效。 */
+  error?: { step: "scopes" | "rooms"; message: string };
+  onSubmit: () => void;
+  onCancel: () => void;
+  onChange: (next: UserConfigDraft) => void;
+}) {
+  // 只选了 Agent 没选项目（或反过来）的行不会被保存（与邀请码表单同一语义）；
+  // 与邀请码不同的是：**全部清空是合法状态**（= 收回全部授权）。
+  const incomplete = draft.scopes.some((scope) => (scope.agentId !== "" || scope.projectId !== "")
+    && (scope.agentId === "" || scope.projectId === ""));
+  const dirty = userConfigDirty(draft, base);
+  const canSave = !incomplete && dirty && !saving;
+
+  return (
+    <form className="flex flex-col gap-3 rounded-panel bg-sunken p-3 ring-1 ring-line" data-testid="guest-user-config"
+      onSubmit={(event) => { event.preventDefault(); onSubmit(); }}>
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <Label>{user.username} 的授权与房间</Label>
+        <span className="text-micro text-ink-500">只影响这个人；他的邀请码不受影响，之后改码也不影响他。</span>
+      </div>
+      {error !== undefined && (
+        <p className="text-micro text-danger" role="alert" data-testid="guest-user-config-error">
+          {error.step === "scopes"
+            ? `授权没有保存（角色和房间都未改动）：${error.message}`
+            : `授权已保存，但房间没有保存：${error.message}（重试安全：已生效的部分不会被重复改动）`}
+        </p>
+      )}
+      <div>
+        <div className="mb-1.5 flex items-center justify-between gap-2">
+          <Label>授权（能看到哪些 Agent / 项目）</Label>
+          <Button size="sm" onClick={() => onChange({ ...draft, scopes: [...draft.scopes, newScope()] })} data-testid="guest-user-add-scope">
+            <AppIcon name="plus" size={14} />添加范围
+          </Button>
+        </div>
+        <div className="flex flex-col gap-2">
+          {draft.scopes.length === 0 && (
+            <p className="text-micro text-ink-500" data-testid="guest-user-config-empty-scopes">
+              没有授权：他还能登录，但看不到任何 Agent / 项目。
+            </p>
+          )}
+          {draft.scopes.map((scope) => (
+            <ScopeRow key={scope.key} scope={scope} agents={agents}
+              canRemove={draft.scopes.length > 0}
+              onChange={(next) => onChange({ ...draft, scopes: draft.scopes.map((item) => (item.key === next.key ? next : item)) })}
+              onRemove={() => onChange({ ...draft, scopes: draft.scopes.filter((item) => item.key !== scope.key) })} />
+          ))}
+        </div>
+        {incomplete && <p className="mt-1 text-micro text-danger">每个范围都要选到项目；只选了 Agent 的行不会被保存。</p>}
+      </div>
+      <div>
+        <Label>角色（能用的工具）</Label>
+        <div className="mt-1.5 flex flex-wrap items-center gap-2">
+          <Segmented<GuestInviteRole> value={draft.role}
+            options={( ["viewer", "runner", "editor"] as const).map((role) => ({ value: role, label: INVITE_ROLE_INFO[role].label }))}
+            onChange={(role) => onChange({ ...draft, role })} />
+          <span className="text-micro text-ink-500">{INVITE_ROLE_INFO[draft.role].tools}</span>
+        </div>
+        <p className="mt-1 text-micro text-ink-500">只影响这个人（角色是用户级单值，0073）。</p>
+      </div>
+      <div>
+        <Label>房间（成员关系，与授权分开）</Label>
+        {rooms.length === 0
+          ? <p className="mt-1 text-micro text-ink-500">还没有房间。在房间列表建一个后，这里就能把人加进去。</p>
+          : (
+            <div className="mt-1.5 flex flex-wrap gap-1.5" data-testid="guest-user-config-rooms">
+              {rooms.map((room) => (
+                <ToggleChip key={room.id} pressed={draft.roomIds.includes(room.id)}
+                  onChange={() => onChange({ ...draft, roomIds: draft.roomIds.includes(room.id)
+                    ? draft.roomIds.filter((id) => id !== room.id)
+                    : [...draft.roomIds, room.id] })}>
+                  {room.title}
+                </ToggleChip>
+              ))}
+            </div>
+          )}
+      </div>
+      <div className="flex items-center justify-end gap-2 border-t border-line pt-3">
+        <Button onClick={onCancel} disabled={saving}>取消</Button>
+        <Button variant="primary" type="submit" disabled={!canSave} data-testid="guest-user-config-save">
+          {saving ? "保存中…" : "保存"}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
 /* ── 主分区 ───────────────────────────────────────────────────────── */
 
-export function GuestSection({ agents = [], focusInviteId, onFocusConsumed }: {
+export function GuestSection({ agents = [], focusInviteId, focusUserId, onFocusConsumed }: {
   agents?: Array<{ id: string; name: string }>;
   /** 左栏访客组头「设置」的焦点码（0039 · T4c）：邀请码列表到位后展开该码的编辑表单（一次性）。 */
   focusInviteId?: string;
+  /** 左栏用户行「去设置」的焦点用户（0041 · B4）：列表到位后展开该用户的配置（一次性）。 */
+  focusUserId?: string;
   onFocusConsumed?: () => void;
 }) {
   const toast = useToast();
   const [invites, setInvites] = useState<GuestInvite[]>();
   /** 房间多选的选项（0034）：房主自己的房。失败为空数组（多选区显示空，不拦邀请码管理）。 */
   const [roomOptions, setRoomOptions] = useState<Array<{ id: string; title: string }>>([]);
-  const [users, setUsers] = useState<GuestUser[]>();
+  const [users, setUsers] = useState<GuestOwnerUser[]>();
   const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(true);
   /** Agent 对外开关（`Record<agentId, enabled>`）。 */
@@ -427,6 +573,23 @@ export function GuestSection({ agents = [], focusInviteId, onFocusConsumed }: {
   const [rowBusy, setRowBusy] = useState<string>();
   const [confirmRevoke, setConfirmRevoke] = useState<string>();
   const [loginCode, setLoginCode] = useState<{ user: GuestUser; code: LoginCode }>();
+  /**
+   * 用户行配置（0041 · B4 · D2）：一次展开一行；打开快照是脏基线。
+   * 保存 = 串行两个 PATCH（scopes → rooms），失败即停、错误条点名哪步（详 02-design §4）。
+   */
+  const [configUserId, setConfigUserId] = useState<string>();
+  const [configBase, setConfigBase] = useState<UserConfigDraft>();
+  const [configDraft, setConfigDraft] = useState<UserConfigDraft>();
+  const [configSaving, setConfigSaving] = useState(false);
+  const [configError, setConfigError] = useState<{ step: "scopes" | "rooms"; message: string }>();
+  /**
+   * 「应用到用户」（0041 · B4 · D3 拍板**只做覆盖、不改房间**）：挂在某个邀请码上，
+   * 用该码的默认授权**整体替换**所选用户的授权与角色（串行逐用户，全量替换幂等，重试安全）。
+   */
+  const [applyInvite, setApplyInvite] = useState<GuestInvite>();
+  const [applySelected, setApplySelected] = useState<string[]>([]);
+  const [applyBusy, setApplyBusy] = useState(false);
+  const [applyFailures, setApplyFailures] = useState<Array<{ username: string; message: string }>>();
   const [mode, setMode] = useState(guestModeNow());
   const alive = useRef(true);
   useEffect(() => {
@@ -467,6 +630,93 @@ export function GuestSection({ agents = [], focusInviteId, onFocusConsumed }: {
     if (invite !== undefined) setDraft(draftOf(invite));
     onFocusConsumed?.();
   }, [focusInviteId, invites, onFocusConsumed]);
+
+  /** 展开某用户的配置（0041 · B4）：快照即脏基线；换行展开互斥（同一次只开一行）。 */
+  const openUserConfig = useCallback((userId: string) => {
+    const user = users?.find((entry) => entry.id === userId);
+    if (user === undefined) return;
+    setConfigUserId(userId);
+    setConfigBase(userConfigOf(user));
+    setConfigDraft(userConfigOf(user));
+    setConfigError(undefined);
+  }, [users]);
+
+  const closeUserConfig = useCallback(() => {
+    setConfigUserId(undefined);
+    setConfigBase(undefined);
+    setConfigDraft(undefined);
+    setConfigError(undefined);
+  }, []);
+
+  // 焦点用户（0041 · B4）：列表到位 → 展开该用户的配置（一次性，回调清空防粘住）。
+  useEffect(() => {
+    if (focusUserId === undefined || users === undefined) return;
+    if (users.some((entry) => entry.id === focusUserId)) openUserConfig(focusUserId);
+    onFocusConsumed?.();
+  }, [focusUserId, users, openUserConfig, onFocusConsumed]);
+
+  /**
+   * 保存用户配置（0041 · B4）：**一个动作、两个请求、串行**——
+   * 先授权后房间；失败即停、错误条点名哪步（「三块都未动」vs「授权已生效、房间未动」）；
+   * 全量替换天然幂等，重试安全。成功后重拉列表让该行与左栏同源刷新（不整页 reload）。
+   */
+  const onConfigSubmit = useCallback(async (userId: string, next: UserConfigDraft) => {
+    setConfigSaving(true);
+    setConfigError(undefined);
+    try {
+      try {
+        await guestApi.updateUserScopes(userId, { scopes: userScopesOfDraft(next), role: next.role });
+      } catch (cause) {
+        if (alive.current) setConfigError({ step: "scopes", message: guestErrorText(cause) });
+        return;
+      }
+      try {
+        await guestApi.updateUserRooms(userId, { rooms: next.roomIds });
+      } catch (cause) {
+        if (alive.current) setConfigError({ step: "rooms", message: guestErrorText(cause) });
+        return;
+      }
+      toast("已保存");
+      closeUserConfig();
+      await load();
+    } finally {
+      if (alive.current) setConfigSaving(false);
+    }
+  }, [closeUserConfig, load, toast]);
+
+  /**
+   * 应用到用户（0041 · B4 · D3：只覆盖授权与角色，**不动房间**——
+   * rooms 全量替换会踢人出房、连带历史可见性变化；码上的 rooms 是入场券语义，不是成员事实源）。
+   * 串行逐用户；失败不中断后面的用户（幂等，重试安全）；失败名单留在弹窗里。
+   */
+  const onApplyConfirm = useCallback(async () => {
+    const invite = applyInvite;
+    if (invite === undefined || applySelected.length === 0) return;
+    const role = invite.role ?? "viewer";
+    setApplyBusy(true);
+    setApplyFailures(undefined);
+    const failures: Array<{ username: string; message: string }> = [];
+    for (const userId of applySelected) {
+      const user = users?.find((entry) => entry.id === userId);
+      try {
+        await guestApi.updateUserScopes(userId, {
+          scopes: invite.allowed.map((scope) => ({ ...scope })),
+          role,
+        });
+      } catch (cause) {
+        failures.push({ username: user?.username ?? userId, message: guestErrorText(cause) });
+      }
+    }
+    setApplyBusy(false);
+    if (failures.length > 0) {
+      setApplyFailures(failures);
+      return;
+    }
+    toast(`已覆盖 ${applySelected.length} 个用户的授权`);
+    setApplyInvite(undefined);
+    setApplySelected([]);
+    await load();
+  }, [applyInvite, applySelected, users, load, toast]);
 
   /*
    * 对外开关：先用 props 里的 cached agents，再读一次真实 `/api/agents`（可能带 `external`）。
@@ -622,7 +872,8 @@ export function GuestSection({ agents = [], focusInviteId, onFocusConsumed }: {
     setRowBusy(user.id);
     try {
       const next = await guestApi.setUserEnabled(user.id, user.status === "disabled");
-      setUsers((list) => (list ?? []).map((item) => (item.id === next.id ? next : item)));
+      // stop/enable 响应不带授权字段（GuestUser）：合并不整体替换，保留本行的 scopes/role/rooms。
+      setUsers((list) => (list ?? []).map((item) => (item.id === next.id ? { ...item, ...next } : item)));
       toast(next.status === "disabled" ? "已停用，他的登录立即失效" : "已恢复");
     } catch (cause) {
       toast(guestErrorText(cause), "error");
@@ -802,6 +1053,13 @@ export function GuestSection({ agents = [], focusInviteId, onFocusConsumed }: {
                       </Button>
                       {!isRoom && <Button size="sm" onClick={() => { setDraft(draftOf(invite)); }} disabled={busy}>编辑</Button>}
                       {!isRoom && (
+                        <Button size="sm" data-testid={`guest-apply-users-${invite.id}`}
+                          onClick={() => { setApplyInvite(invite); setApplySelected([]); setApplyFailures(undefined); }}
+                          disabled={busy || invite.revokedAt !== undefined}>
+                          <AppIcon name="users" size={14} />应用到用户
+                        </Button>
+                      )}
+                      {!isRoom && (
                         <Button size="sm" onClick={() => { void onRotate(invite); }} disabled={busy || invite.revokedAt !== undefined}>
                           <AppIcon name="refresh" size={14} />轮换
                         </Button>
@@ -908,30 +1166,97 @@ export function GuestSection({ agents = [], focusInviteId, onFocusConsumed }: {
                 const busy = rowBusy === user.id;
                 const invite = inviteById.get(user.inviteId);
                 return (
-                  <div key={user.id} className="flex min-h-11 flex-wrap items-center gap-x-3 gap-y-1 rounded-control p-2 ring-1 ring-line sm:min-h-9"
-                    data-testid="guest-user-row">
-                    <span className="min-w-0 truncate text-body text-ink-900">{user.username}</span>
-                    <span className="min-w-0 truncate text-meta text-ink-700">{user.email}</span>
-                    <StateBadge tone={state.tone}>{state.label}</StateBadge>
-                    <span className="min-w-0 flex-1 truncate text-micro text-ink-500">
-                      {invite?.note ?? invite?.code ?? "—"} · {user.lastSeenAt === undefined ? "还没进来过" : `最近 ${relativeTime(user.lastSeenAt)}`}
-                    </span>
-                    <span className="flex shrink-0 items-center gap-1.5">
-                      <Button size="sm" data-testid="guest-login-code-generate" onClick={() => { void onLoginCode(user); }} disabled={busy || user.status === "disabled"}>
-                        <AppIcon name="history" size={14} />生成登录码
-                      </Button>
-                      <Button size="sm" variant={user.status === "disabled" ? "secondary" : "ghost-danger"}
-                        onClick={() => { void onToggleUser(user); }} disabled={busy}>
-                        {user.status === "disabled" ? "恢复" : "停用"}
-                      </Button>
-                    </span>
-                  </div>
+                  <Fragment key={user.id}>
+                    <div className="flex min-h-11 flex-wrap items-center gap-x-3 gap-y-1 rounded-control p-2 ring-1 ring-line sm:min-h-9"
+                      data-testid="guest-user-row">
+                      <span className="min-w-0 truncate text-body text-ink-900">{user.username}</span>
+                      <span className="min-w-0 truncate text-meta text-ink-700">{user.email}</span>
+                      <StateBadge tone={state.tone}>{state.label}</StateBadge>
+                      <span className="min-w-0 flex-1 truncate text-micro text-ink-500">
+                        {invite?.note ?? invite?.code ?? "—"} · {user.lastSeenAt === undefined ? "还没进来过" : `最近 ${relativeTime(user.lastSeenAt)}`}
+                      </span>
+                      <span className="flex shrink-0 items-center gap-1.5">
+                        <Button size="sm" data-testid={`guest-user-config-open-${user.id}`}
+                          onClick={() => (configUserId === user.id ? closeUserConfig() : openUserConfig(user.id))}>
+                          <AppIcon name="settings" size={14} />配置
+                        </Button>
+                        <Button size="sm" data-testid="guest-login-code-generate" onClick={() => { void onLoginCode(user); }} disabled={busy || user.status === "disabled"}>
+                          <AppIcon name="history" size={14} />生成登录码
+                        </Button>
+                        <Button size="sm" variant={user.status === "disabled" ? "secondary" : "ghost-danger"}
+                          onClick={() => { void onToggleUser(user); }} disabled={busy}>
+                          {user.status === "disabled" ? "恢复" : "停用"}
+                        </Button>
+                      </span>
+                    </div>
+                    {configUserId === user.id && configBase !== undefined && configDraft !== undefined && (
+                      <UserConfigForm user={user} draft={configDraft} base={configBase}
+                        agents={agentOptions} rooms={roomOptions} saving={configSaving}
+                        error={configError}
+                        onChange={setConfigDraft}
+                        onCancel={closeUserConfig}
+                        onSubmit={() => { void onConfigSubmit(user.id, configDraft); }} />
+                    )}
+                  </Fragment>
                 );
               })}
             </div>
           </section>
 
         </div>
+      )}
+
+      {/* 应用到用户（0041 · B4 · D3：只覆盖授权与角色，不动房间）。不选人 → 主按钮不可点，不弹空确认。 */}
+      {applyInvite !== undefined && (
+        <Modal title="把默认授权应用到已有用户"
+          subtitle={`用「${applyInvite.name ?? applyInvite.note ?? groupCode(applyInvite.code)}」的默认授权覆盖所选用户`}
+          onClose={() => { if (!applyBusy) setApplyInvite(undefined); }}
+          footer={
+            <>
+              <Button onClick={() => setApplyInvite(undefined)} disabled={applyBusy}>取消</Button>
+              <Button variant="primary" onClick={() => { void onApplyConfirm(); }}
+                disabled={applyBusy || applySelected.length === 0} data-testid="guest-apply-confirm">
+                {applyBusy ? "应用中…" : `覆盖 ${applySelected.length} 个用户`}
+              </Button>
+            </>
+          }>
+          <div className="flex flex-col gap-3">
+            <p className="text-micro text-ink-700" data-testid="guest-apply-note">
+              将把所选用户现有的授权<strong>整体替换</strong>为该码的默认值（角色同改）；
+              <strong>不会改动他们的房间</strong>。只做覆盖、不做合并。
+            </p>
+            {applyFailures !== undefined && applyFailures.length > 0 && (
+              <div className="rounded-control bg-danger-soft p-2 ring-1 ring-danger/20" data-testid="guest-apply-failures">
+                <p className="text-micro font-medium text-danger">这些用户没有覆盖成功（其他用户已生效；重试安全）：</p>
+                {applyFailures.map((failure) => (
+                  <p key={failure.username} className="text-micro text-ink-700">{failure.username}：{failure.message}</p>
+                ))}
+              </div>
+            )}
+            {(users ?? []).length === 0
+              ? <EmptyState title="还没有访客用户" hint="先邀请注册，再回来把默认授权发给他们。" />
+              : (
+                <div className="flex flex-col gap-1" data-testid="guest-apply-user-list">
+                  {(users ?? []).map((user) => {
+                    const checked = applySelected.includes(user.id);
+                    return (
+                      <label key={user.id}
+                        className="flex min-h-11 items-center gap-2.5 rounded-control px-2 py-1.5 ring-1 ring-line sm:min-h-9">
+                        <input type="checkbox" checked={checked}
+                          data-testid={`guest-apply-user-${user.id}`}
+                          onChange={() => setApplySelected((current) => current.includes(user.id)
+                            ? current.filter((id) => id !== user.id)
+                            : [...current, user.id])} />
+                        <span className="min-w-0 flex-1 truncate text-body text-ink-900">{user.username}</span>
+                        <span className="min-w-0 truncate text-micro text-ink-500">{user.email}</span>
+                        <StateBadge tone={userState(user.status).tone}>{userState(user.status).label}</StateBadge>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+          </div>
+        </Modal>
       )}
     </div>
   );
