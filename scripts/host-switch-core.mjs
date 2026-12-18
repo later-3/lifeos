@@ -1,0 +1,153 @@
+// host-switch 的判定：Caddyfile 里 `lifeos.ai4child.asia` 的 `/api` 上游在哪一行、换成什么、怎么换回来。
+//
+// 为什么判定单独成模块（backend 2.7）：这里每一处都改**唯一入口**——改错一个字节，手机端整站 502，
+// 而脚本在 Mac 上跑、看不到 Caddy 日志。「幂等」「往返逐字节还原」「失败还原」都必须是可穷举的纯函数，
+// 不能夹在 ssh / sudo / curl 的编排里。
+//
+// 判据来自设计 §3.2：两档上游（mac = unix socket，ai = 127.0.0.1:43130），只动主域那一块的
+// `@x path /api/*` → `handle @x { reverse_proxy … }`；nas / llm / gui 三个站一个字都不许碰。
+export const SITE = "lifeos.ai4child.asia";
+
+/** 两档上游（**唯一一处**定义；改端口只改这里）。ai 的 43130 是 frpc 在 hk 上的落点（e776 分配）。 */
+export const TARGETS = {
+  mac: { upstream: "unix//run/lifeos/api.sock", label: "Mac（unix socket，经 ssh -R 反隧道到 Mac 43120）" },
+  ai: { upstream: "127.0.0.1:43130", label: "pop-os（frpc lifeos-api 43130 → pop-os 127.0.0.1:43120）" },
+};
+
+/** 上游值 → 端名。认不出时 `unknown`（调用方必须报出来，不能猜一个当默认）。 */
+export function classifyUpstream(upstream) {
+  for (const [name, target] of Object.entries(TARGETS)) {
+    if (target.upstream === upstream) return name;
+  }
+  return "unknown";
+}
+
+const countChar = (line, ch) => {
+  let n = 0;
+  for (const c of line) if (c === ch) n += 1;
+  return n;
+};
+
+/**
+ * 站点块的行范围（含首尾）。
+ *
+ * 括号按**每行的 `{` 与 `}` 计数差**累计，而不是按行缩进猜：本域名的块里就有
+ * `try_files {path} /index.html` 这种含大括号的行，逐行净差为 0 才不会被它带偏。
+ */
+function siteBlockRange(lines, site) {
+  const start = lines.findIndex((line) => {
+    const m = /^\s*([^\s{#]+)\s*\{/.exec(line);
+    return m !== null && m[1] === site;
+  });
+  if (start === -1) return undefined;
+  let depth = 0;
+  for (let i = start; i < lines.length; i += 1) {
+    depth += countChar(lines[i], "{") - countChar(lines[i], "}");
+    if (depth === 0) return { start, end: i };
+  }
+  return undefined; // 块没闭合：文件本身是坏的
+}
+
+/**
+ * 定位主域 `/api` 的上游。
+ * @returns {{ok: true, upstream: string, line: number, matcher: string, blockStart: number, blockEnd: number}
+ *          | {ok: false, reason: string}}
+ */
+export function locateApiUpstream(text, site = SITE) {
+  const lines = String(text).split("\n");
+  const block = siteBlockRange(lines, site);
+  if (block === undefined) {
+    return { ok: false, reason: `找不到 ${site} 站点块（Caddyfile 结构与预期不同，拒绝改动）` };
+  }
+  let matcher;
+  let matcherLine = -1;
+  for (let i = block.start; i <= block.end; i += 1) {
+    const m = /^\s*@(\w+)\s+path\s+\/api\/\*\s*$/.exec(lines[i]);
+    if (m !== null) {
+      matcher = m[1];
+      matcherLine = i;
+      break;
+    }
+  }
+  if (matcher === undefined) {
+    return { ok: false, reason: `没找到 ${site} 里 path /api/* 的 matcher（形如「@api path /api/*」），拒绝改动` };
+  }
+  const handleRe = new RegExp(`^\\s*handle\\s+@${matcher}\\s*\\{`);
+  let handleLine = -1;
+  for (let i = matcherLine + 1; i <= block.end; i += 1) {
+    if (handleRe.test(lines[i])) {
+      handleLine = i;
+      break;
+    }
+  }
+  if (handleLine === -1) {
+    return { ok: false, reason: `没找到 handle @${matcher} { 块（matcher 有、handle 没有），拒绝改动` };
+  }
+  let depth = 0;
+  for (let i = handleLine; i <= block.end; i += 1) {
+    depth += countChar(lines[i], "{") - countChar(lines[i], "}");
+    if (i > handleLine) {
+      const m = /^(\s*)reverse_proxy\s+(\S+)/.exec(lines[i]);
+      if (m !== null) {
+        return {
+          ok: true, upstream: m[2], line: i, matcher,
+          blockStart: block.start, blockEnd: block.end,
+        };
+      }
+      if (depth === 0) break;
+    }
+  }
+  return { ok: false, reason: `没找到 handle @${matcher} 块里的 reverse_proxy 行，拒绝改动` };
+}
+
+/** 只读：解析当前上游；解析不出来返回 undefined（`--show` 会把它当"结构不认识"报出来）。 */
+export function parseUpstream(text, site = SITE) {
+  const found = locateApiUpstream(text, site);
+  if (found.ok !== true) return undefined;
+  return {
+    upstream: found.upstream, line: found.line, matcher: found.matcher,
+    blockStart: found.blockStart, blockEnd: found.blockEnd,
+  };
+}
+
+/**
+ * 把 `/api` 上游换成 `upstream`，**只改那一行的一个 token**（缩进、行数、别的站全部原样）。
+ * 找不到就抛（抛错误比"没改成功却说明成功"安全）。
+ */
+export function replaceUpstream(text, site = SITE, upstream) {
+  const found = locateApiUpstream(text, site);
+  if (found.ok !== true) throw new Error(found.reason);
+  const lines = String(text).split("\n");
+  // 只换 `reverse_proxy` 后面的那一个 token（若这一行还带 `{ … }` 内联块，也原样保留）
+  lines[found.line] = lines[found.line].replace(/(\breverse_proxy\s+)(\S+)/, (_all, head) => head + upstream);
+  const next = lines.join("\n");
+  return { text: next, before: found.upstream, after: upstream, changed: next !== text };
+}
+
+const pad = (n) => String(n).padStart(2, "0");
+
+/** 备份文件名（本地时刻；Caddyfile.bak.<YYYYMMDD-HHMMSS>，与 Caddyfile 同目录）。 */
+export function backupFileName(now = new Date()) {
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`
+    + `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  return `Caddyfile.bak.${stamp}`;
+}
+
+/**
+ * 两端可达性的默认取法（按脚本所在机器区分；两种执行环境见设计 §3.2）。
+ *
+ * Mac 上：mac 端 = 本机 43120；ai 端 = 经 ssh 到 pop-os 打它本机的 43120。
+ * hk 上：mac 端 = 反隧道留下的 unix socket；ai 端 = frpc 在本机开的 43130。
+ */
+export function defaultEnds(platform = process.platform) {
+  if (platform === "darwin") {
+    return {
+      mac: { kind: "http", url: "http://127.0.0.1:43120", label: "Mac 43120（本机）" },
+      ai: { kind: "ssh-curl", url: "http://127.0.0.1:43120", label: "pop-os 43120（经 ssh）" },
+    };
+  }
+  return {
+    mac: { kind: "unix", url: "/run/lifeos/api.sock", label: "Mac 43120（经 hk 上的反隧道 socket）" },
+    ai: { kind: "http", url: "http://127.0.0.1:43130", label: "pop-os 43130（frpc，本机）" },
+  };
+}

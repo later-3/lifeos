@@ -1,0 +1,384 @@
+// host-sync 的判定与扫描（设计 0016 §2.4 排除表、§9 v6 双向对齐；Task 0070 P2）。
+//
+// 为什么判定与编排分开（backend 2.7）：三方比较是整件事里**唯一会覆盖别人改动**的地方，
+// 它必须能穷举「一边变 / 两边变 / 删 / 新增 / 同内容」每一种组合；ssh / tar / curl 都在
+// `host-sync.mjs` 里，这里只吃索引对象，所以测试跑得动、且不用真连对端。
+//
+// 三个不显然的决定（都有用例）：
+// ① 排除表按「根锚定 / ** 前缀 / 无斜杠同名文件」三类语义匹配——`reference/` 只排家根那一个，
+//    `projects/lifeos/reference/` 是文档，必须同步（见 HS-X1）。
+// ② 运行中的会话文件（`POST /api/runtime/freeze` 之后的 running+starting）**不推不拉**，
+//    且**不更新快照**——这一轮没对齐它，下次要重新看它一眼（见 HS-P5）。
+// ③ SQLite 全家（`.db`/`-wal`/`-shm`）按组处理、以 mtime 新的一侧为准并整组覆盖：
+//    只搬 `.db` 不搬 `-wal` 会得到「新库配旧 WAL」，那是会坏的（见 HS-P6）。
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+
+/** 快照文件的相对路径（**它自己不参与同步** → 在排除表里，见设计 §9）。 */
+export const SNAPSHOT_NAME = "state/host-sync-state.json";
+
+// 不同步的路径（设计 §2.4，唯一一处定义；`EXCLUDES` 与说明一一对应）。
+// 匹配语义（本文件实现，非 gitignore 全语义）：
+// - 以 `/` 结尾 → 目录模式，锚定家根，匹配该目录与全部后代；
+// - 以双星加斜杠开头（如 `**/tasks/...`）→ 任意深度算起；
+// - 不含 `/` 的非目录模式（`.DS_Store`）→ 任意深度的同名文件；
+// - 其余 → 锚定家根的精确路径。
+export const EXCLUDES = [
+  "reference/", // 外部克隆缓存（≈16G，可再生）
+  "logs/", // 本机运行日志
+  "cache/", // 本机缓存
+  "tmp/", // 一次性（含 tmp/home-clean-archive）
+  "tmp_auto/", // 一次性
+  "venv-mlx/", // ML 虚拟环境（机器本地）
+  "**/tasks/*/repo/", // 项目仓 worktree（代码，≈7G）
+  "state/dev-ports.json", // 每台端口分配不同
+  "state/schedules/.runner.json", // 每台 runner 心跳（机器本地）
+  SNAPSHOT_NAME, // 快照自身
+  ".DS_Store", // 系统垃圾
+];
+
+// 把一个排除模式编译成正则：也接受 `./x` / `/x` / `x/` 写法，重复调用无副作用。
+export function compileExclude(pattern) {
+  const isDir = pattern.endsWith("/");
+  const body = isDir ? pattern.slice(0, -1) : pattern;
+  const anyDepth = body.startsWith("**/");
+  const rest = anyDepth ? body.slice(3) : body;
+  const anchored = (anyDepth || isDir || rest.includes("/")) && !anyDepth;
+  const middle = rest
+    .split("/")
+    .map((seg) => (seg === "**" ? ".*" : seg.split("*").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*")))
+    .join("/");
+  const tail = isDir ? "(?:/.*)?" : "";
+  return new RegExp(`^${anchored ? "" : "(?:.*/)?"}${middle}${tail}$`);
+}
+
+const COMPILED = EXCLUDES.map((pattern) => compileExclude(pattern));
+
+const normalizeRel = (relPath) => String(relPath).replace(/^\.\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
+
+/** 这个相对路径要不要同步（`false` = 要同步）。 */
+export function isExcluded(relPath) {
+  const rel = normalizeRel(relPath);
+  if (rel === "") return false;
+  return COMPILED.some((re) => re.test(rel));
+}
+
+/**
+ * 运行中的会话文件（`<ts>_<sessionId>.jsonl`，见 `src/agent-host.ts:508`）。
+ * 用 `endsWith` 精确配对而不是解析文件名：会话 id 里没有 `_`，但时间戳前缀的形状不该由本脚本约定。
+ */
+export function isBusySessionFile(relPath, busySessionIds) {
+  const rel = String(relPath);
+  if (!/(^|\/)sessions\//.test(rel)) return false;
+  for (const id of busySessionIds) if (rel.endsWith(`_${id}.jsonl`)) return true;
+  return false;
+}
+
+/** `.db` 家族（含 `-wal` / `-shm` / `-journal`）→ 组名 = 主文件名；不是则 undefined。 */
+export function sqliteGroupOf(relPath) {
+  const m = /^(.*\.(?:db|sqlite|sqlite3))(-wal|-shm|-journal)?$/i.exec(String(relPath));
+  return m === null ? undefined : m[1];
+}
+
+const BUSY_REASON = "这一轮正在跑的会话文件（不拷、快照保持原值，下次再对齐）";
+
+/**
+ * 三方对齐（A = 本机，B = 对端，S = 上次同步快照）。
+ *
+ * @param {{a?: Record<string, {h: string, s: number, m: number}>,
+ *          b?: Record<string, {h: string, s: number, m: number}>,
+ *          snapshot?: Record<string, {h: string, s: number, m: number}>,
+ *          busySessionIds?: Iterable<string>}} input
+ * @returns {{push: {p: string, s: number}[], pull: {p: string, s: number}[],
+ *            deleteOnA: string[], deleteOnB: string[],
+ *            conflicts: {p: string, reason: string, a?: object, b?: object}[],
+ *            skipped: {p: string, reason: string}[], unchanged: number, pruned: number,
+ *            nextFiles: Record<string, {h: string, s: number, m: number}>}}
+ */
+export function planSync({ a = {}, b = {}, snapshot = {}, busySessionIds = [] }) {
+  const busy = busySessionIds instanceof Set ? busySessionIds : new Set(busySessionIds);
+  const plan = {
+    push: [], pull: [], deleteOnA: [], deleteOnB: [], conflicts: [], skipped: [],
+    unchanged: 0, pruned: 0, nextFiles: {},
+  };
+
+  const decideFile = (p) => {
+    if (isExcluded(p)) return; // 防御：索引不该含它；含了也不能动（否则 apply 会去碰 reference/）
+    const A = a[p];
+    const B = b[p];
+    const S = snapshot[p];
+
+    if (isBusySessionFile(p, busy)) {
+      plan.skipped.push({ p, reason: BUSY_REASON });
+      if (S !== undefined) plan.nextFiles[p] = S;
+      return;
+    }
+
+    // 两边都没有：只在快照里残留 → 一起删掉的痕迹，剪掉即可
+    if (A === undefined && B === undefined) {
+      if (S !== undefined) plan.pruned += 1;
+      return;
+    }
+
+    if (A !== undefined && B !== undefined) {
+      if (A.h === B.h) { // 内容一致（可能是两边改成同一份）：采纳，不需要拷
+        plan.unchanged += 1;
+        plan.nextFiles[p] = B;
+        return;
+      }
+      if (S !== undefined && A.h === S.h) { // 只有 B 变
+        plan.pull.push({ p, s: B.s });
+        plan.nextFiles[p] = B;
+        return;
+      }
+      if (S !== undefined && B.h === S.h) { // 只有 A 变
+        plan.push.push({ p, s: A.s });
+        plan.nextFiles[p] = A;
+        return;
+      }
+      plan.conflicts.push({
+        p,
+        reason: S === undefined ? "两边都有、内容不同，且不在上次快照里（判不出谁改的）" : "两边都改过且不同（不覆盖，等拍板）",
+        a: A,
+        b: B,
+      });
+      if (S !== undefined) plan.nextFiles[p] = S;
+      return;
+    }
+
+    if (A !== undefined) { // 只有 A 有
+      if (S !== undefined && A.h === S.h) { // B 删了、A 没改 → 传播删除（删的是 A 这一侧）
+        plan.deleteOnA.push(p);
+        return;
+      }
+      if (S === undefined) { // 新增
+        plan.push.push({ p, s: A.s });
+        plan.nextFiles[p] = A;
+        return;
+      }
+      plan.conflicts.push({ p, reason: "对端删了、本端又改过（不覆盖，等拍板）", a: A });
+      plan.nextFiles[p] = S;
+      return;
+    }
+
+    // 只有 B 有
+    if (S !== undefined && B.h === S.h) { // A 删了、B 没改 → 删 B 这一侧
+      plan.deleteOnB.push(p);
+      return;
+    }
+    if (S === undefined) {
+      plan.pull.push({ p, s: B.s });
+      plan.nextFiles[p] = B;
+      return;
+    }
+    plan.conflicts.push({ p, reason: "本端删了、对端又改过（不覆盖，等拍板）", b: B });
+    plan.nextFiles[p] = S;
+  };
+
+  /** SQLite 组：不能合并 → 以 mtime 新的一侧为准，整组覆盖（连 `-wal`/`-shm` 一起）。 */
+  const decideSqlite = (members) => {
+    const onA = members.filter((p) => a[p] !== undefined);
+    const onB = members.filter((p) => b[p] !== undefined);
+    if (onA.length === 0 && onB.length === 0) {
+      if (members.some((p) => snapshot[p] !== undefined)) plan.pruned += 1;
+      return;
+    }
+    const identical = onA.length === onB.length && onA.every((p) => b[p] !== undefined && b[p].h === a[p].h);
+    if (identical) {
+      plan.unchanged += 1;
+      for (const p of onA) plan.nextFiles[p] = a[p];
+      return;
+    }
+    const takeA = onB.length === 0
+      || (onA.length > 0 && Math.max(...onA.map((p) => a[p].m)) > Math.max(...onB.map((p) => b[p].m)));
+    if (takeA) {
+      for (const p of onA) {
+        plan.push.push({ p, s: a[p].s });
+        plan.nextFiles[p] = a[p];
+      }
+      for (const p of onB) if (a[p] === undefined) plan.deleteOnB.push(p); // 对端的旧 WAL 必须删
+      return;
+    }
+    if (onA.length === 0) {
+      for (const p of onB) {
+        plan.pull.push({ p, s: b[p].s });
+        plan.nextFiles[p] = b[p];
+      }
+      return;
+    }
+    const newestA = Math.max(...onA.map((p) => a[p].m));
+    const newestB = Math.max(...onB.map((p) => b[p].m));
+    if (newestA < newestB) {
+      for (const p of onB) {
+        plan.pull.push({ p, s: b[p].s });
+        plan.nextFiles[p] = b[p];
+      }
+      for (const p of onA) if (b[p] === undefined) plan.deleteOnA.push(p);
+      return;
+    }
+    plan.conflicts.push({
+      p: members[0],
+      reason: "二进制库在同一时刻（mtime 相同）内容不同：不能合并，也不会替你选一个",
+      a: a[members[0]],
+      b: b[members[0]],
+    });
+  };
+
+  const groups = new Map();
+  for (const p of new Set([...Object.keys(a), ...Object.keys(b), ...Object.keys(snapshot)])) {
+    const group = sqliteGroupOf(p);
+    if (group === undefined) {
+      decideFile(p);
+      continue;
+    }
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(p);
+  }
+  for (const members of groups.values()) decideSqlite(members);
+
+  return plan;
+}
+
+export function sha256OfBuffer(buffer) {
+  return createHash("sha256").update(buffer).digest("hex");
+}
+
+export async function sha256OfFile(file) {
+  const hash = createHash("sha256");
+  await new Promise((resolve, reject) => {
+    const stream = createReadStream(file);
+    stream.on("error", reject);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("end", resolve);
+  });
+  return hash.digest("hex");
+}
+
+/**
+ * 扫一遍家目录（排除表在这里生效；目录级剪枝，`reference/` 根本不会被走进去）。
+ * 不读内容时传 `{ hash: false }`（`--paths-only`，用于在真实家根上验证排除表）。
+ */
+export async function scanHome(root, { hash = true } = {}) {
+  const files = {};
+  const pending = []; // 待哈希的相对路径（两阶段：先 stat 拿 s/m，再并发算 h）
+  const stats = { files: 0, dirs: 0, excluded: 0, bytes: 0 };
+  const unsupported = [];
+
+  const walk = async (absDir, relDir) => {
+    let entries;
+    try {
+      entries = await readdir(absDir, { withFileTypes: true });
+    } catch (err) {
+      if (err.code === "ENOENT") return;
+      throw new Error(`扫描 ${absDir} 失败：${err.code ?? err.message}`);
+    }
+    for (const entry of entries) {
+      const rel = relDir === "" ? entry.name : `${relDir}/${entry.name}`;
+      if (isExcluded(rel)) {
+        stats.excluded += 1;
+        continue;
+      }
+      if (rel.includes("\n")) { // tar -T 是按行读的：换行名必须显式拒绝，不能静默漏
+        unsupported.push({ p: rel, why: "newline-in-name" });
+        continue;
+      }
+      const abs = join(absDir, entry.name);
+      if (entry.isDirectory()) {
+        stats.dirs += 1;
+        await walk(abs, rel);
+        continue;
+      }
+      if (entry.isSymbolicLink()) {
+        unsupported.push({ p: rel, why: "symlink" });
+        continue;
+      }
+      if (!entry.isFile()) {
+        unsupported.push({ p: rel, why: "not-a-regular-file" });
+        continue;
+      }
+      if (!hash) { // 只验证路径（排除表）时不 stat：几万个文件的 stat 会让这一趟从秒级变几十秒
+        files[rel] = { s: 0, m: 0 };
+        stats.files += 1;
+        continue;
+      }
+      try {
+        const info = await stat(abs);
+        files[rel] = { s: info.size, m: Math.round(info.mtimeMs), h: undefined };
+        pending.push(rel);
+        stats.files += 1;
+        stats.bytes += info.size;
+      } catch (err) {
+        unsupported.push({ p: rel, why: `unreadable:${err.code ?? err.message}` });
+      }
+    }
+  };
+
+  await walk(root, "");
+
+  /*
+   * 哈希阶段：**并发**，不是逐个 await。
+   * 实测（2026-12-18，Mac，329,693 个文件 / 6.6 GB）：逐个 await 要 **79.8s**（≈83 MB/s）；
+   * 这几乎全是「小文件的 syscall 往返」，与 CPU/磁盘带宽关系不大——同步得跑两遍（扫 + 传），
+   * 一遍就快两分钟的话，没人愿意在跟同步 Agent 说话时反复跑。并发 16 后见 HS-SC1 的量级。
+   */
+  const queue = pending.slice();
+  const workerCount = Math.max(1, Math.min(16, queue.length));
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    for (;;) {
+      const rel = queue.pop();
+      if (rel === undefined) return;
+      try {
+        files[rel].h = await sha256OfFile(join(root, rel));
+      } catch (err) {
+        delete files[rel];
+        stats.files -= 1;
+        unsupported.push({ p: rel, why: `unreadable:${err.code ?? err.message}` });
+      }
+    }
+  }));
+
+  return { root, files, stats: { ...stats, unsupported } };
+}
+
+/** 读快照。没有 = undefined（首次同步的正常分支）；坏了必须抛（静默当空会把"两边都改"全变假冲突）。 */
+export async function readSnapshot(file) {
+  let text;
+  try {
+    text = await readFile(file, "utf8");
+  } catch (err) {
+    if (err.code === "ENOENT") return undefined;
+    throw err;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error(`快照文件不是合法 JSON：${file}（确认它该不该存在：重建请先移走它）`);
+  }
+  if (typeof parsed !== "object" || parsed === null || typeof parsed.files !== "object" || parsed.files === null) {
+    throw new Error(`快照文件结构不对（缺 files 对象）：${file}`);
+  }
+  return { version: parsed.version ?? 1, updatedAt: parsed.updatedAt, a: parsed.a, b: parsed.b, files: parsed.files };
+}
+
+/** 写快照：tmp + rename 原子替换、0600、键排序（两次同步的 diff 才稳定）。 */
+export async function writeSnapshot(file, { a, b, files }) {
+  const sorted = {};
+  for (const p of Object.keys(files).sort()) {
+    const item = files[p];
+    sorted[p] = { h: item.h, s: item.s, m: item.m };
+  }
+  const body = {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    ...(a === undefined ? {} : { a }),
+    ...(b === undefined ? {} : { b }),
+    files: sorted,
+  };
+  await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.tmp-${process.pid}`;
+  await writeFile(tmp, `${JSON.stringify(body)}\n`, { mode: 0o600 });
+  await rename(tmp, file);
+}

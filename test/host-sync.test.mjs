@@ -1,0 +1,279 @@
+// host-sync（0016 §3.3 + §9 v6；Task 0070 P2）的判定：排除表、三方对齐、跳过运行中会话、SQLite 取新、快照读写。
+//
+// 为什么这些判定必须有单测：它是整件事里**唯一会覆盖别人改动**的地方。
+// 判错一次的代价不是「多拷几个文件」，是把用户在某一边写的会话/文档**静默擦掉**——
+// 而这种错在真实两端跑起来之后看不出来（两边都不报错，文件只是回到了旧内容）。
+// 所以三方比较的每种组合（一边变 / 两边变 / 删 / 新增 / 同内容）各有一条用例，
+// 排除表也要**在真实家根上**验一次（设计原话：不能在只小树里测）。
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { homedir, tmpdir } from "node:os";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import {
+  EXCLUDES, SNAPSHOT_NAME, isBusySessionFile, isExcluded, planSync, readSnapshot, scanHome,
+  sha256OfBuffer, sqliteGroupOf, writeSnapshot,
+} from "../scripts/host-sync-core.mjs";
+
+const entry = (h, size = 10, m = 1_000) => ({ h, s: size, m });
+const paths = (list) => list.map((item) => (typeof item === "string" ? item : item.p));
+
+// ————————————————————————————————————————————————————————————
+// 排除表（设计 §2.4）
+// ————————————————————————————————————————————————————————————
+
+test("HS-X1 排除表：根锚定目录 / ** 前缀 / 无斜杠同名文件三类语义", () => {
+  // 根锚定的目录：匹配自己与全部后代，但不匹配别处的同名子目录（projects/lifeos/reference 要同步）
+  assert.equal(isExcluded("reference"), true);
+  assert.equal(isExcluded("reference/repo-a/README.md"), true);
+  assert.equal(isExcluded("projects/lifeos/reference/a.md"), false, "只有家根的 reference/ 是外部克隆缓存");
+  assert.equal(isExcluded("logs/backend-2026-12-18.jsonl"), true);
+  assert.equal(isExcluded("cache/x"), true);
+  assert.equal(isExcluded("tmp/home-clean-archive/a"), true);
+  assert.equal(isExcluded("tmp_auto/b"), true);
+  assert.equal(isExcluded("venv-mlx/lib/x"), true);
+  // 根锚定的精确文件
+  assert.equal(isExcluded("state/dev-ports.json"), true);
+  assert.equal(isExcluded("state/schedules/.runner.json"), true);
+  assert.equal(isExcluded("state/host-sync-state.json"), true, "快照自身不参与同步");
+  // **/ 前缀：任意深度
+  assert.equal(isExcluded("agents/a/projects/p/features/f/tasks/0001-x/repo/src/main.ts"), true);
+  assert.equal(isExcluded("agents/a/projects/p/features/f/tasks/0001-x/repo"), true, "工作区目录本身也要剪枝");
+  assert.equal(isExcluded("agents/a/projects/p/features/f/tasks/0001-x/home/agents/a/x.md"), false, "Task 的 home 工作区要同步");
+  assert.equal(isExcluded("agents/a/projects/p/features/f/tasks/0001-x/evidence/log.txt"), false);
+  // 无斜杠：任意深度同名文件
+  assert.equal(isExcluded(".DS_Store"), true);
+  assert.equal(isExcluded("agents/a/projects/p/.DS_Store"), true);
+  assert.equal(isExcluded("projects/lifeos/specs/.DS_Store"), true);
+  // 该同步的内容一条都不能被吃掉
+  for (const keep of [
+    "agents/coder/agent.json",
+    "agents/coder/projects/lifeos/sessions/20261218_01a2.jsonl",
+    "projects/lifeos/specs/code/backend/code.md",
+    "interaction-harness/protocol.md",
+    "config/models.json",
+    "state/guest.db",
+    "memory/user/default/data/memos.db",
+    ".git/HEAD",
+    "users/u-1/user.json",
+    "long-agents.json",
+  ]) {
+    assert.equal(isExcluded(keep), false, keep + " 必须同步");
+  }
+  assert.ok(EXCLUDES.includes(SNAPSHOT_NAME), "快照文件必须在排除表里");
+});
+
+test("HS-X2 排除表在真实家根上生效（只扫元数据，不读内容）", async (t) => {
+  const home = join(homedir(), ".lifeos");
+  const has = await stat(home).then(() => true, () => false);
+  if (!has) return t.skip("这台机器上没有 ~/.lifeos");
+  const scan = await scanHome(home, { hash: false });
+  const emitted = Object.keys(scan.files);
+  assert.ok(emitted.length > 0, "真实家根不该给出空清单");
+  // ① 扫出来的路径里一条都不能命中排除表（否则 apply 会去读 16G 的 reference/）
+  for (const p of emitted) assert.equal(isExcluded(p), false, p + " 被扫出来了，但它命中排除表");
+  assert.equal(scan.stats.excluded > 0, true, "真实家根上应当有被排除的条目（reference/logs 之类）");
+  // ② 已知被排除的顶层目录一个都没进来
+  for (const p of emitted) {
+    assert.ok(!p.startsWith("reference/"), "reference/ 不该被扫");
+    assert.ok(!p.startsWith("logs/"), "logs/ 不该被扫");
+    assert.equal(/\/tasks\/[^/]+\/repo\//.test(p), false, "repo 工作区不该被扫");
+  }
+});
+
+// ————————————————————————————————————————————————————————————
+// 跳过运行中的会话文件
+// ————————————————————————————————————————————————————————————
+
+test("HS-S1 运行中会话文件按 sessionId 后缀精确命中，别的会话文件照常同步", () => {
+  const busy = new Set(["01a28691-1038-71f5-8f3d-8a16de1ea085"]);
+  const mine = "agents/coder/projects/lifeos/sessions/20261218_01a28691-1038-71f5-8f3d-8a16de1ea085.jsonl";
+  const other = "agents/coder/projects/lifeos/sessions/20261217_01a27000-0000-70f5-8f3d-8a1600000000.jsonl";
+  assert.equal(isBusySessionFile(mine, busy), true);
+  assert.equal(isBusySessionFile(other, busy), false);
+  assert.equal(isBusySessionFile("agents/coder/x_01a28691-1038-71f5-8f3d-8a16de1ea085.jsonl", busy), false, "不在 sessions/ 下不算会话文件");
+  assert.equal(isBusySessionFile("agents/coder/projects/lifeos/sessions/t_001a28691-1038-71f5-8f3d-8a16de1ea085.jsonl", busy), false, "前缀相似不误伤");
+});
+
+// ————————————————————————————————————————————————————————————
+// 三方对齐（设计 §9 v6）：每种组合一条
+// ————————————————————————————————————————————————————————————
+
+test("HS-P1 只有一边改 → 拷到另一边；两边改成同一份 → 采纳不冲突", () => {
+  const S = "same";
+  let plan = planSync({ a: { p: entry("a2") }, b: { p: entry(S) }, snapshot: { p: entry(S) } });
+  assert.deepEqual(paths(plan.push), ["p"]);
+  assert.deepEqual(plan.pull, []);
+  assert.deepEqual(plan.conflicts, []);
+  assert.equal(plan.nextFiles.p.h, "a2");
+  plan = planSync({ a: { p: entry(S) }, b: { p: entry("b2") }, snapshot: { p: entry(S) } });
+  assert.deepEqual(paths(plan.pull), ["p"]);
+  assert.deepEqual(plan.push, []);
+  assert.equal(plan.nextFiles.p.h, "b2");
+  plan = planSync({ a: { p: entry("new") }, b: { p: entry("new") }, snapshot: { p: entry(S) } });
+  assert.deepEqual(plan.push, []);
+  assert.deepEqual(plan.pull, []);
+  assert.deepEqual(plan.conflicts, []);
+  assert.equal(plan.nextFiles.p.h, "new");
+});
+
+test("HS-P2 两边都改且不同 → 冲突：不覆盖、保留旧快照（下次还会再报）", () => {
+  const plan = planSync({ a: { p: entry("a2") }, b: { p: entry("b2") }, snapshot: { p: entry("old") } });
+  assert.deepEqual(plan.push, []);
+  assert.deepEqual(plan.pull, []);
+  assert.deepEqual(plan.deleteOnA, []);
+  assert.deepEqual(plan.deleteOnB, []);
+  assert.equal(plan.conflicts.length, 1);
+  assert.equal(plan.conflicts[0].p, "p");
+  assert.match(plan.conflicts[0].reason, /两边都改/);
+  assert.equal(plan.nextFiles.p.h, "old", "冲突时快照必须保持旧值，否则下次就当没冲突了");
+});
+
+test("HS-P3 新增：只一边有 → 推/拉；两边都有且同 → 采纳；两边都有且不同 → 冲突", () => {
+  let plan = planSync({ a: { n: entry("h1") }, b: {}, snapshot: {} });
+  assert.deepEqual(paths(plan.push), ["n"]);
+  plan = planSync({ a: {}, b: { n: entry("h1") }, snapshot: {} });
+  assert.deepEqual(paths(plan.pull), ["n"]);
+  plan = planSync({ a: { n: entry("h1") }, b: { n: entry("h1") }, snapshot: {} });
+  assert.deepEqual(plan.push, []);
+  assert.deepEqual(plan.conflicts, []);
+  assert.equal(plan.nextFiles.n.h, "h1");
+  plan = planSync({ a: { n: entry("h1") }, b: { n: entry("h2") }, snapshot: {} });
+  assert.equal(plan.conflicts.length, 1, "没有快照时两边不同只能算冲突，不能猜谁是权威");
+  assert.equal(plan.nextFiles.n, undefined, "冲突且无旧快照 → 不写快照");
+});
+
+test("HS-P4 删除同理：一边删且另一边没改 → 传播删除；另一边改过 → 冲突；两边都删 → 剪掉快照", () => {
+  let plan = planSync({ a: { d: entry("same") }, b: {}, snapshot: { d: entry("same") } });
+  assert.deepEqual(plan.deleteOnA, ["d"]);
+  assert.deepEqual(plan.push, []);
+  assert.equal(plan.nextFiles.d, undefined);
+  plan = planSync({ a: {}, b: { d: entry("same") }, snapshot: { d: entry("same") } });
+  assert.deepEqual(plan.deleteOnB, ["d"]);
+  plan = planSync({ a: { d: entry("changed") }, b: {}, snapshot: { d: entry("same") } });
+  assert.equal(plan.conflicts.length, 1);
+  assert.deepEqual(plan.deleteOnB, []);
+  assert.equal(plan.nextFiles.d.h, "same");
+  plan = planSync({ a: {}, b: { d: entry("changed") }, snapshot: { d: entry("same") } });
+  assert.equal(plan.conflicts.length, 1);
+  assert.deepEqual(plan.deleteOnA, []);
+  plan = planSync({ a: {}, b: {}, snapshot: { d: entry("same") } });
+  assert.equal(plan.pruned, 1);
+  assert.deepEqual(plan.conflicts, []);
+  assert.equal(plan.nextFiles.d, undefined);
+});
+
+test("HS-P5 运行中的会话文件：不推不拉不删、快照保持原值（下次再对齐）", () => {
+  const sid = "01a28691-1038-71f5-8f3d-8a16de1ea085";
+  const p = "agents/coder/projects/lifeos/sessions/20261218_" + sid + ".jsonl";
+  const plan = planSync({
+    a: { [p]: entry("growing") }, b: { [p]: entry("old") }, snapshot: { [p]: entry("old") }, busySessionIds: [sid],
+  });
+  assert.deepEqual(plan.push, []);
+  assert.deepEqual(plan.pull, []);
+  assert.equal(plan.skipped.length, 1);
+  assert.equal(plan.skipped[0].p, p);
+  assert.equal(plan.nextFiles[p].h, "old", "跳过的文件快照必须保持原值：这一轮没对齐它");
+  const fresh = planSync({ a: { [p]: entry("growing") }, b: {}, snapshot: {}, busySessionIds: [sid] });
+  assert.equal(fresh.nextFiles[p], undefined, "跳过的文件不进快照");
+  const free = planSync({ a: { [p]: entry("growing") }, b: { [p]: entry("old") }, snapshot: { [p]: entry("old") }, busySessionIds: [] });
+  assert.deepEqual(paths(free.push), [p], "不在跑就正常参与对齐");
+});
+
+test("HS-P6 SQLite：内容不同以 mtime 新的一侧为准（两个方向），同一时刻不同内容 → 冲突", () => {
+  const p = "state/guest.db";
+  let plan = planSync({ a: { [p]: entry("ha", 100, 2000) }, b: { [p]: entry("hb", 100, 1000) }, snapshot: { [p]: entry("hb", 100, 1000) } });
+  assert.deepEqual(paths(plan.push), [p]);
+  assert.deepEqual(plan.conflicts, [], "二进制库不能报冲突，设计规定取新的一侧");
+  plan = planSync({ a: { [p]: entry("ha", 100, 1000) }, b: { [p]: entry("hb", 100, 3000) }, snapshot: { [p]: entry("ha", 100, 1000) } });
+  assert.deepEqual(paths(plan.pull), [p]);
+  plan = planSync({ a: { [p]: entry("ha", 100, 5000) }, b: { [p]: entry("hb", 100, 5000) }, snapshot: {} });
+  assert.equal(plan.conflicts.length, 1);
+  // 整组走：库被决定推过去时，对端多出来的 -wal/-shm 必须删掉（不然新库配旧 WAL）
+  plan = planSync({
+    a: { [p]: entry("ha2", 100, 9000) },
+    b: { [p]: entry("hb", 100, 1000), [p + "-wal"]: entry("w", 10, 1000), [p + "-shm"]: entry("s", 10, 1000) },
+    snapshot: {},
+  });
+  assert.deepEqual(paths(plan.push), [p], "只推库本体（A 上没有 wal/shm）");
+  assert.deepEqual(plan.deleteOnB, [p + "-wal", p + "-shm"], "对端的旧 WAL 必须删，否则库和 WAL 不是一对");
+  assert.equal(sqliteGroupOf(p + "-wal"), p);
+  assert.equal(sqliteGroupOf("agents/a/x.jsonl"), undefined);
+});
+
+test("HS-P7 排除表里的路径即使出现在索引里也不参与（防御：索引构造出错时不误改）", () => {
+  const plan = planSync({ a: { "reference/x/a.md": entry("a") }, b: { "reference/x/a.md": entry("b") }, snapshot: {} });
+  assert.deepEqual(plan.push, []);
+  assert.deepEqual(plan.pull, []);
+  assert.deepEqual(plan.conflicts, []);
+  assert.equal(plan.nextFiles["reference/x/a.md"], undefined);
+});
+
+test("HS-P8 多个文件混合时各归各类（一条用例钉住不串）", () => {
+  const plan = planSync({
+    a: { "only-a.md": entry("x"), "both.md": entry("new-a"), "conflict.md": entry("a3"), "del-on-b.md": entry("same") },
+    b: { "only-b.md": entry("y"), "both.md": entry("old"), "conflict.md": entry("b3") },
+    snapshot: { "both.md": entry("old"), "conflict.md": entry("old"), "del-on-b.md": entry("same") },
+  });
+  assert.deepEqual(paths(plan.push).sort(), ["both.md", "only-a.md"]);
+  assert.deepEqual(paths(plan.pull).sort(), ["only-b.md"]);
+  assert.deepEqual(plan.deleteOnA, ["del-on-b.md"]);
+  assert.deepEqual(paths(plan.conflicts).sort(), ["conflict.md"]);
+  assert.equal(plan.nextFiles["both.md"].h, "new-a");
+  assert.equal(plan.nextFiles["only-b.md"].h, "y");
+});
+
+// ————————————————————————————————————————————————————————————
+// 扫描与快照
+// ————————————————————————————————————————————————————————————
+
+test("HS-SC1 扫描：剪掉排除目录、记录 symlink/换行名、hash 稳定", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hs-scan-"));
+  try {
+    await mkdir(join(root, "reference", "big"), { recursive: true });
+    await writeFile(join(root, "reference", "big", "a.txt"), "x");
+    await mkdir(join(root, "agents/a/projects/p/features/f/tasks/0001-x/repo/src"), { recursive: true });
+    await writeFile(join(root, "agents/a/projects/p/features/f/tasks/0001-x/repo/src/main.ts"), "code");
+    await mkdir(join(root, "agents/a/projects/p/features/f/tasks/0001-x/home"), { recursive: true });
+    await writeFile(join(root, "agents/a/projects/p/features/f/tasks/0001-x/home/doc.md"), "doc");
+    await mkdir(join(root, "config"), { recursive: true });
+    await writeFile(join(root, "config", "models.json"), "{}");
+    await writeFile(join(root, "config", ".DS_Store"), "junk");
+    await symlink("models.json", join(root, "config", "link.json"));
+    await writeFile(join(root, "weird\nname.txt"), "n");
+
+    const scan = await scanHome(root, { hash: true });
+    assert.deepEqual(Object.keys(scan.files).sort(), [
+      "agents/a/projects/p/features/f/tasks/0001-x/home/doc.md",
+      "config/models.json",
+    ], "排除目录与 repo 工作区都要剪掉");
+    assert.ok(scan.stats.excluded >= 3);
+    assert.deepEqual(scan.stats.unsupported.map((u) => u.why).sort(), ["newline-in-name", "symlink"]);
+    assert.equal(scan.files["config/models.json"].h, sha256OfBuffer(Buffer.from("{}")));
+    assert.equal(scan.files["config/models.json"].s, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("HS-SN1 快照读写：原子替换（不残留 tmp）、0600、坏 JSON 报错可见", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "hs-state-"));
+  try {
+    const file = join(dir, "nested", "host-sync-state.json");
+    assert.equal(await readSnapshot(file), undefined, "没有快照 = undefined（首次同步的正常分支）");
+    await writeSnapshot(file, { a: "/a", b: "remote:/a", files: { "z.md": entry("h1"), "a.md": entry("h2") } });
+    const back = await readSnapshot(file);
+    assert.deepEqual(Object.keys(back.files), ["a.md", "z.md"], "键排序，diff 才稳定");
+    assert.equal(back.version, 1);
+    const mode = (await stat(file)).mode & 0o777;
+    assert.equal(mode.toString(8), "600", "家目录里的状态文件必须是 0600，实际 " + mode.toString(8));
+    assert.deepEqual(await readdir(join(dir, "nested")), ["host-sync-state.json"], "不许残留 tmp 文件");
+    await writeFile(file, "{ not json");
+    await assert.rejects(() => readSnapshot(file), /快照文件不是合法 JSON/);
+    await writeSnapshot(file, { a: "/a", b: "remote:/a", files: {} });
+    assert.deepEqual((await readSnapshot(file)).files, {});
+    assert.equal((await readFile(file, "utf8")).endsWith("\n"), true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

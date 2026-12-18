@@ -1,0 +1,107 @@
+// host-switch（0016 §3.2 + §9 v6；Task 0070 P2）：Caddyfile 里 lifeos.ai4child.asia 的 /api 上游替换。
+//
+// 为什么必须单测：这段代码改的是**唯一入口**。改错一个字节 → 手机端整站 502，
+// 而它在 Mac 上跑、看不到 Caddy 的日志；「幂等」「失败还原」也全靠判据正确。
+// 夹具是 hk 上 `/etc/caddy/Caddyfile` 的真实全文（753 字节，2026-12-18 抓取），
+// 不是凭记忆写的样例——只有这样「只动 @api 那一行、别的站一个字都不碰」才是被证明的。
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  SITE, TARGETS, backupFileName, classifyUpstream, defaultEnds, parseUpstream, replaceUpstream,
+} from "../scripts/host-switch-core.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const fixture = await readFile(join(here, "fixtures", "caddyfile-hk.txt"), "utf8");
+
+test("HW-1 --show 解析：当前 /api 上游是 mac 的 unix socket", () => {
+  const parsed = parseUpstream(fixture);
+  assert.ok(parsed !== undefined, "必须能解析出 lifeos 的 /api 上游");
+  assert.equal(parsed.upstream, TARGETS.mac.upstream);
+  assert.equal(parsed.matcher, "api");
+  assert.equal(classifyUpstream(parsed.upstream), "mac");
+  assert.equal(classifyUpstream(TARGETS.ai.upstream), "ai");
+  assert.equal(classifyUpstream("127.0.0.1:9999"), "unknown");
+  // 找不到站点时返回 undefined（调用方负责报错，不猜）
+  assert.equal(parseUpstream("nas.ai4child.asia {\n  reverse_proxy 127.0.0.1:5283\n}\n"), undefined);
+  // /api 的 matcher 变了（不叫 @api）也要能找到：判据是 path /api/*
+  const renamed = fixture.replace("@api path /api/*", "@backend path /api/*").replace("handle @api {", "handle @backend {");
+  assert.equal(parseUpstream(renamed).upstream, TARGETS.mac.upstream);
+});
+
+test("HW-2 切到 ai：只改 @api 的 reverse_proxy 一行，别的站与同站其它段落一字不动", () => {
+  const before = fixture.split("\n");
+  const result = replaceUpstream(fixture, SITE, TARGETS.ai.upstream);
+  assert.equal(result.changed, true);
+  assert.equal(result.before, TARGETS.mac.upstream);
+  assert.equal(result.after, TARGETS.ai.upstream);
+  const after = result.text.split("\n");
+  assert.equal(after.length, before.length, "行数不变（就地替换，不增删行）");
+  const diff = before.map((line, i) => (line === after[i] ? undefined : i)).filter((i) => i !== undefined);
+  assert.equal(diff.length, 1, "只允许一行变化，实际变了 " + diff.length + " 行");
+  assert.match(after[diff[0]], /^\s*reverse_proxy 127\.0\.0\.1:43130$/);
+  // 其它站的上游必须原样
+  for (const keep of ["127.0.0.1:5283", "127.0.0.1:5285", "127.0.0.1:5287"]) {
+    assert.ok(result.text.includes(keep), keep + " 不该被动");
+  }
+  // 换完再解析回来，得到 ai
+  assert.equal(parseUpstream(result.text).upstream, TARGETS.ai.upstream);
+  assert.equal(classifyUpstream(parseUpstream(result.text).upstream), "ai");
+});
+
+test("HW-3 切回 mac 与原文件逐字节相同；同值再切是幂等 no-op", () => {
+  const toAi = replaceUpstream(fixture, SITE, TARGETS.ai.upstream);
+  const back = replaceUpstream(toAi.text, SITE, TARGETS.mac.upstream);
+  assert.equal(back.text, fixture, "往返必须逐字节还原（否则每次切换都在制造无关 diff）");
+  const again = replaceUpstream(fixture, SITE, TARGETS.mac.upstream);
+  assert.equal(again.changed, false, "已经是这个上游 → no-op");
+  assert.equal(again.text, fixture);
+});
+
+test("HW-4 解析失败必须报出来（找不到站点 / 找不到 /api handle），不得静默写回", () => {
+  assert.throws(() => replaceUpstream("", SITE, TARGETS.ai.upstream), /找不到 lifeos\.ai4child\.asia 站点块/);
+  const noApi = "lifeos.ai4child.asia {\n  handle {\n    root * /srv/lifeos\n    file_server\n  }\n}\n";
+  assert.throws(() => replaceUpstream(noApi, SITE, TARGETS.ai.upstream), /没找到 .*path \/api\/\*/);
+  const noHandle = "lifeos.ai4child.asia {\n  @api path /api/*\n}\n";
+  assert.throws(() => replaceUpstream(noHandle, SITE, TARGETS.ai.upstream), /没找到 .*handle/);
+});
+
+test("HW-5 括号嵌套不误判：{path} 这类占位符与其它站的块边界都不能把站点范围算错", () => {
+  // 夹具里 handle 块自带 try_files {path} /index.html——若按行粗算括号就会把 @api 的块算到别处
+  const parsed = parseUpstream(fixture);
+  const lines = fixture.split("\n");
+  assert.match(lines[parsed.line], /reverse_proxy unix\/\/run\/lifeos\/api\.sock/);
+  // 只替换 @@ 的行号必须落在 @api 块内（在 @assets 之前）
+  assert.ok(parsed.line < lines.findIndex((l) => l.includes("@assets")));
+  // 站点块边界：从 lifeos 那一行开始，到它的闭合 } 为止
+  assert.equal(parsed.blockStart, lines.findIndex((l) => l.startsWith(SITE + " {")));
+});
+
+test("HW-6 备份文件名带时间戳（同一秒内两次也要能区分，不覆盖历史备份）", () => {
+  const a = backupFileName(new Date("2026-12-18T09:30:00Z"));
+  assert.match(a, /^Caddyfile\.bak\.\d{8}-\d{6}$/);
+  const b = backupFileName(new Date("2026-12-18T09:30:01Z"));
+  assert.notEqual(a, b);
+  // 本地时间口径（用户看的是本机时刻）
+  assert.equal(backupFileName(new Date(2026, 11, 18, 9, 5, 3)), "Caddyfile.bak.20261218-090503");
+});
+
+test("HW-8 两种执行环境各自的默认取法：Mac 上 mac 端是本机、hk 上 mac 端走反隧道 socket", () => {
+  const onMac = defaultEnds("darwin");
+  assert.deepEqual(onMac.mac, { kind: "http", url: "http://127.0.0.1:43120", label: onMac.mac.label });
+  assert.equal(onMac.ai.kind, "ssh-curl", "Mac 上没有 frpc，ai 端只能经 ssh 打它本机");
+  const onHk = defaultEnds("linux");
+  assert.equal(onHk.mac.kind, "unix");
+  assert.equal(onHk.mac.url, "/run/lifeos/api.sock");
+  assert.equal(onHk.ai.url, "http://127.0.0.1:43130");
+  assert.equal(onHk.ai.kind, "http");
+});
+
+test("HW-7 两个目标档位就是设计里的那两个值（改端口必须只改这一处）", () => {
+  assert.equal(TARGETS.mac.upstream, "unix//run/lifeos/api.sock");
+  assert.equal(TARGETS.ai.upstream, "127.0.0.1:43130");
+  assert.equal(SITE, "lifeos.ai4child.asia");
+  assert.notEqual(TARGETS.mac.upstream, TARGETS.ai.upstream);
+});
