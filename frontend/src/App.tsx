@@ -43,7 +43,7 @@ import { guestCodeFromPath } from "./api/guest-path";
 import { resolvePrincipal, type Principal, type ResolvedPrincipal } from "./principal";
 import { guestAuth, guestErrorText, sessionTitleText } from "./api/guest";
 import { createGuestLiveStore, type GuestFrame } from "./api/guest-live";
-import { loadGuestWorkspace, sessionRowOf } from "./api/guest-workspace";
+import { loadGuestWorkspace, sessionRowOf, type GuestWorkspace } from "./api/guest-workspace";
 import { fetchMe, type Capabilities } from "./api/me";
 import { setUiPrefsRemoteEnabled } from "./api/ui-prefs-client";
 /** B3：对话区只在访客身份下用（首屏预算只剩 ~2 KB，按需加载；主人首屏不背它）。 */
@@ -112,6 +112,7 @@ import { NavRail } from "./design/rail";
 import { DragHandle, ResizeColumn } from "./design/resize-column";
 import { ConfirmDialog } from "./design/overlay";
 import { badgeTextOf, Button, ComposerButton, EmptyState, IconButton, Label, Row, SessionRow, Skeleton, ClickableRow, Spinner } from "./design/ui";
+import { Modal } from "./design/overlay";
 import { SessionTreeToggle } from "./views/session-tree-toggle";
 import { buildHeaderSegments, findSessionRow, headerTaskOf, headerTitleOf, joinHeaderSegments, taskTitleKey } from "./api/header-strip";
 import { reviewPathFromCache, reviewSourcesPath, withReviewPath } from "./api/review-sources-url";
@@ -3075,7 +3076,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       /*
        * B2：访客**不能**走访主的会话详情端点（`GET /api/agents/.../sessions/:id`）。
        * 这里只把"当前会话"指过去（左栏选中态正确）；消息区在 B3 用 guest 端点接。
+       *
+       * 0040（F3 修，既存洞）：打开会话 = 离开房间——旧模型只 setSessionId 不清房态，
+       * 房间视图还盖在上面，点左栏会话"回不去"。清 activeRoomId 后会话可见；
+       * 房间入口（guest-open-room / 对话区房钮）随时可回。
        */
+      setActiveRoomId(undefined);
       setAgent(a);
       ctx.current = { agentId: a.id };
       guestFocusRef.current = { agentId: a.id, sessionId: sid };
@@ -3581,9 +3587,33 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 装配可反复同步；视图开关尊重用户的离开（dismissed 只活在本页生命周期，刷新即重置，
    * 所以刷新后仍默认回房间——恢复靠 cookie + 成员判（GET /api/rooms），不靠 localStorage 存 roomId）。
    */
-  const [guestRoomDetected, setGuestRoomDetected] = useState<{ id: string; title: string }>();
-  const [guestRoomActive, setGuestRoomActive] = useState(false);
+  /**
+   * 客侧房间状态（0040 · T6b 多房间收敛）：
+   * - `guestRooms`：我所在的全部房间（workspace.rooms 同步，降序 = 最新在前）；
+   * - `activeRoomId`：当前进的房间；**undefined = 在会话视图**（取代旧 guestRoomActive + guestRoomDetected 两变量；
+   *   旧模型的既存洞：openSession 不清房态 → 点左栏会话"回不去"——F3 修在本文件的 openSession 访客分支）；
+   * - `guestRoomDismissed`：1 间房时"用户主动离开不再自动拉回"（刷新即重置）；>1 间用户显式选择，不参与；
+   * - `roomSwitcherOpen`：切换器（唯一入口的 Modal 列表；1 间房永远直接进、不经过列表）。
+   * 全部置位/清零入口清单见 Task 0040 的 02-design §2。
+   */
+  const [guestRooms, setGuestRooms] = useState<Array<{ id: string; title: string }>>([]);
+  const [activeRoomId, setActiveRoomId] = useState<string>();
   const guestRoomDismissed = useRef(false);
+  const [roomSwitcherOpen, setRoomSwitcherOpen] = useState(false);
+  /**
+   * 会话视图里的「回房间」目标：1 间 = 那间（直接进）；>1 = 「我的房间」（点开切换器）；
+   * null = 没房（入口结构性不显示，A4）。id 为空串的假房只用于按钮 label（GuestConversation 只读 title）。
+   */
+  const guestRoomEntry = guestRooms.length === 0 ? null
+    : guestRooms.length === 1 ? guestRooms[0]
+    : { id: "", title: "我的房间" };
+  const openRoomEntry = () => {
+    guestRoomDismissed.current = false;
+    if (guestRooms.length === 1) { setActiveRoomId(guestRooms[0].id); return; }
+    setRoomSwitcherOpen(true);
+  };
+  /** 当前活跃房间的坐标（activeRoomId → rooms 反查）；undefined = 不在房间视图。 */
+  const activeRoom = guestRooms.find((room) => room.id === activeRoomId);
   /**
    * 0037：房间入口打开的会话随开随带的标题（抽屉点行传 item.title、成员私聊传成员显示名）。
    * 按 sessionId 对上才用：没有清空时机要维护——别的路径开新会话后 sessionId 变了自然不命中。
@@ -3597,7 +3627,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 点击 POST /api/guest/join → refreshGuestWorkspace（左栏出现房间）→ 自动进房。
    * alreadyMember:true / 非房间码 / 探测失败 / 用户关闭（本页生命周期）→ 都不显示。
    */
-  const [guestJoinRoom, setGuestJoinRoom] = useState<{ code: string; roomId: string; title: string }>();
+  /** 0040（F4）：横幅数据带**全部目标房**（多房码一次 join 全加；文案列房名，不再只取 [0]）。 */
+  const [guestJoinData, setGuestJoinData] = useState<{ code: string; rooms: Array<{ id: string; title: string }> }>();
   const [guestJoinBusy, setGuestJoinBusy] = useState(false);
   const [guestJoinError, setGuestJoinError] = useState<string>();
   const [guestJoinDismissed, setGuestJoinDismissed] = useState(false);
@@ -3615,38 +3646,50 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       try {
         const probe = await guestAuth.invite(urlCode);
         if (cancelled || probe.alreadyMember === true) return;
-        const room = probe.rooms?.[0];
-        if (room === undefined) return;
-        setGuestJoinRoom({ code: urlCode, roomId: room.id, title: room.title });
+        // 0040（F4 修）：码含的**全部房间**进横幅（不再取 [0]——多房码只显示第一间是既存单房假设）。
+        const joinRooms = probe.rooms ?? [];
+        if (joinRooms.length === 0) return;
+        setGuestJoinData({ code: urlCode, rooms: joinRooms });
       } catch { /* 探测失败（码不可用/网络）：不显示横幅，壳照常 */ }
     })();
     return () => { cancelled = true; };
   }, [principal]);
 
-  /** 0035：横幅「加入」→ POST /join → 刷新访客左栏 → 自动进房（workspace.room 同款逻辑）。 */
+  /**
+   * 0035：横幅「加入」→ POST /join → 刷新访客左栏 → 进房。
+   * 0040（F4 修 + 多房规则）：refreshGuestWorkspace 扩展为**同步 rooms**；加入后按首进默认规则——
+   * 1 间 → 直接进那间；>1 → **开切换器让人选**（多房码一次 join 全加，"那间"没有唯一答案——architect 拍板）。
+   */
   const joinGuestRoomFromBanner = useCallback(async () => {
-    if (guestJoinRoom === undefined) return;
+    if (guestJoinData === undefined) return;
+    const joinedIds = new Set(guestJoinData.rooms.map((room) => room.id));
     setGuestJoinBusy(true);
     setGuestJoinError(undefined);
     try {
-      await guestAuth.join(guestJoinRoom.code);
-      await refreshGuestWorkspace();
-      setGuestRoomDetected({ id: guestJoinRoom.roomId, title: guestJoinRoom.title });
-      guestRoomDismissed.current = false;
-      setGuestRoomActive(true);
-      setGuestJoinRoom(undefined);
+      await guestAuth.join(guestJoinData.code);
+      const workspace = await refreshGuestWorkspace();
+      const joined = (workspace?.rooms ?? []).filter((room) => joinedIds.has(room.id));
+      setGuestJoinData(undefined);
+      if (joined.length === 1) {
+        guestRoomDismissed.current = false;
+        setActiveRoomId(joined[0].id);
+      } else {
+        setRoomSwitcherOpen(true);
+      }
     } catch (cause) {
       setGuestJoinError(guestErrorText(cause));
     } finally {
       setGuestJoinBusy(false);
     }
-  }, [guestJoinRoom]);
+  }, [guestJoinData]);
 
-  async function refreshGuestWorkspace(): Promise<void> {
+  async function refreshGuestWorkspace(): Promise<GuestWorkspace | undefined> {
     try {
       const workspace = await loadGuestWorkspace(principal);
       guestGroupsRef.current = workspace.groupsByAgent;
       setAgents(workspace.agents);
+      // 0040（F4 修）：房间列表也跟着对账（join/被移出房间后这里同步）。
+      setGuestRooms(workspace.rooms);
       const active = guestFocusRef.current.agentId ?? workspace.agents[0]?.id;
       if (active !== undefined) {
         const nextGroups = workspace.groupsByAgent[active] ?? [];
@@ -3654,7 +3697,9 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         setSelectedProjectId((previous) => (nextGroups.some((group) => group.project.id === previous) ? previous : nextGroups[0]?.project.id));
       }
       setGroupsReady(true);
+      return workspace;
     } catch { /* 网络还没恢复：保留现有列表，下一次事件再试 */ }
+    return undefined;
   }
   /**
    * 访客的焦点（B3 修：细节事件只投给"有焦点"的连接）。
@@ -3751,10 +3796,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       if (!alive) return;
       guestGroupsRef.current = workspace.groupsByAgent;
       setAgents(workspace.agents);
-      // 0020：房间坐标跟着 workspace 走（成员列表在 loadGuestWorkspace 内取，取数失败降级不带房）；
-      // 默认进房，用户主动离开后（dismissed）不再自动拉回 —— 刷新后 ref 重置，又回到默认进房。
-      setGuestRoomDetected(workspace.room ?? undefined);
-      if (workspace.room !== null && !guestRoomDismissed.current) setGuestRoomActive(true);
+      // 0040（T6b）：rooms 跟着 workspace 走（成员判，降序）；默认规则三态——
+      // 0 间：会话视图；1 间：直接进（保持现状；用户主动离开后 dismissed 不再自动拉回，刷新即重置）；
+      // >1 间：**不自动进**（让人选，删掉"每次都进最新一间"的旧行为），入口开切换器。
+      setGuestRooms(workspace.rooms);
+      if (workspace.rooms.length === 1 && !guestRoomDismissed.current) setActiveRoomId(workspace.rooms[0].id);
       const first = workspace.agents[0];
       if (first !== undefined) {
         setAgent(first);
@@ -6711,12 +6757,13 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
          * 放在容器最顶（owner/guest 条件块之前的中性位置）：owner 块不渲染访客分支。
          * alreadyMember:true / 非房间码 / 探测失败 / 用户关闭 → 都不渲染（结构性不存在）。
          */}
-        {guestTransport && guestJoinRoom !== undefined && !guestJoinDismissed && (
+        {guestTransport && guestJoinData !== undefined && !guestJoinDismissed && (
           <div role="alert" data-testid="guest-join-banner"
             className="flex shrink-0 items-center gap-2 border-b border-line bg-sunken px-4 py-2 text-meta text-ink-700">
             <AppIcon name="info" size={14} className="shrink-0" aria-hidden="true" />
+            {/* 0040（F4 修）：列**全部**目标房名（多房码一次 join 全加；不再只显示第一间）。 */}
             <span className="min-w-0 flex-1">
-              你在打开房间「{guestJoinRoom.title}」，还没有加入
+              你在打开房间「{guestJoinData.rooms.map((room) => room.title).join("、")}」，还没有加入
               {guestJoinError !== undefined && <span className="text-danger">（{guestJoinError}）</span>}
             </span>
             <Button size="sm" variant="primary" className="shrink-0" data-testid="guest-join-banner-confirm"
@@ -6732,13 +6779,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           </div>
         )}
         {/* 0020：访客在房间 → 房间视图（lazy，主 chunk 只多一个 lazy 引用 + 本处分派）。 */}
-        {guestTransport && guestRoomActive && guestRoomDetected !== undefined && (
+        {guestTransport && activeRoom !== undefined && (
           <LazyPanel loading={<div className="flex h-full items-center justify-center"><Spinner size={16} /></div>}>
             <GuestRoom
-              room={guestRoomDetected}
+              room={activeRoom}
               principal={principal}
               live={guestLive}
-              onBackToSessions={() => { guestRoomDismissed.current = true; setGuestRoomActive(false); }}
+              onBackToSessions={() => { guestRoomDismissed.current = true; setActiveRoomId(undefined); }}
+              {...(guestRooms.length > 1 ? { onSwitchRoom: () => setRoomSwitcherOpen(true) } : {})}
               onOpenSession={(openAgentId, openSessionId, openTitle) => {
                 // 0033：访客从房间会话抽屉/成员私聊打开——退出房间视图、按 sessionId 打开
                 // GuestConversation（Q3 隔离：不进访客普通会话列表，只是直接打开视图）。
@@ -6747,15 +6795,36 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 // 点不同 agent 显示错头像/错名，且 sendFocus 拿旧 agentId+新 sessionId 发焦点）。
                 // agentFor 查不到（房间成员不在访客 scope）→ {id, name: id} 诚实降级（不猜名）。
                 guestRoomDismissed.current = true;
-                setGuestRoomActive(false);
+                setActiveRoomId(undefined);
                 setGuestRoomSessionMeta({ sessionId: openSessionId, ...(openTitle !== undefined ? { title: openTitle } : {}) });
                 const owner = agentFor(openAgentId);
                 if (owner !== undefined) void openSession(owner, openSessionId);
               }} />
           </LazyPanel>
         )}
+        {/* 「我的房间」切换器（0040 · T6b）：唯一入口的列表（guest-open-room / 对话区房钮 / 房内标题三个触点，
+            >1 间才可达——1 间永远直接进）。选中态高亮当前房；选择即进（GuestRoom 换 prop 自行重拉）。 */}
+        {roomSwitcherOpen && (
+          <Modal title="我的房间" onClose={() => setRoomSwitcherOpen(false)} width={360}>
+            <div data-testid="guest-rooms-switcher" className="flex flex-col gap-0.5">
+              {guestRooms.map((room) => (
+                <ClickableRow key={room.id} shape="row"
+                  data-testid={`guest-rooms-switcher-item-${room.id}`}
+                  aria-current={room.id === activeRoomId ? "true" : undefined}
+                  onClick={() => { guestRoomDismissed.current = false; setActiveRoomId(room.id); setRoomSwitcherOpen(false); }}
+                  className={`min-h-11 px-2 sm:min-h-9 ${room.id === activeRoomId ? "bg-wash-chip" : ""}`}>
+                  <span className="min-w-0 flex-1 truncate">{room.title}</span>
+                  {room.id === activeRoomId && (
+                    <AppIcon name="check" size={14} className="shrink-0 text-accent" aria-label="当前房间" />
+                  )}
+                  <AppIcon name="chevron-right" size={12} className="shrink-0 text-ink-300" />
+                </ClickableRow>
+              ))}
+            </div>
+          </Modal>
+        )}
         {/* B3：访客用同一个对话区组件（MessageView + 同一套流式状态机），不是第二套界面。 */}
-        {guestTransport && !(guestRoomActive && guestRoomDetected !== undefined) && sessionId !== undefined && (
+        {guestTransport && activeRoom === undefined && sessionId !== undefined && (
           <LazyPanel loading={<div className="flex h-full items-center justify-center"><Spinner size={16} /></div>}>
             <GuestConversation
               principal={principal}
@@ -6768,11 +6837,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               filesOpen={panelOpen}
               canWrite={caps.canWrite}
               onToggleFiles={() => setPanelOpen(!panelOpen)}
-              room={guestRoomDetected ?? null}
-              onOpenRoom={() => { guestRoomDismissed.current = false; setGuestRoomActive(true); }} />
+              room={guestRoomEntry}
+              onOpenRoom={() => { openRoomEntry(); }} />
           </LazyPanel>
         )}
-        {guestTransport && !(guestRoomActive && guestRoomDetected !== undefined) && sessionId === undefined && (
+        {guestTransport && activeRoom === undefined && sessionId === undefined && (
           <>
             <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-4">
               <span data-testid="guest-identity" className="flex min-w-0 items-center gap-1 truncate text-micro text-ink-700">
@@ -6783,9 +6852,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 <AppIcon name="layout-sidebar-right" size={14} />文件
               </Button>
               {/* 0020：离开房间后未选会话（空态）也能回房——否则只能刷新才能回去。 */}
-              {guestRoomDetected !== undefined && (
-                <Button size="sm" data-testid="guest-open-room" onClick={() => { guestRoomDismissed.current = false; setGuestRoomActive(true); }}>
-                  <AppIcon name="users" size={14} />{guestRoomDetected.title}
+              {/* 房间入口（0040）：0 间不显示（A4）；1 间 label=房名直接进；>1 label=「我的房间」开切换器。 */}
+              {guestRoomEntry !== null && (
+                <Button size="sm" data-testid="guest-open-room" onClick={() => { openRoomEntry(); }}>
+                  <AppIcon name="users" size={14} />{guestRoomEntry.title}
                 </Button>
               )}
               <Button size="sm" data-testid="guest-logout" onClick={() => {

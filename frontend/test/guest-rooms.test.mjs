@@ -11,7 +11,7 @@
  * 3. rooms 500 → `loadGuestWorkspace` 整体不挂（room=null，scopes/sessions 照常）——
  *    房间是加菜不是主食（M1 教训：Promise.all 一条未实现端点把访客首页整体打挂）；
  * 4. workspace 装配**不再探测 invite 码**（判据是成员不是码）；
- * 5. owner principal 不打 /api/rooms（owner 的 workspace.room 恒 null）；
+ * 5. owner principal 不打 /api/rooms（owner 的 workspace.rooms 恒 []）；
  * 6. mock 裸列表：未登录 → []；房间邀请**注册即入房**（对齐真后端 users.ts:200）→ 列表有房；
  *    非成员房被过滤。
  *
@@ -25,7 +25,7 @@ if (typeof globalThis.window === "undefined") {
     location: { origin: "" },
   };
 }
-const { listGuestRooms, latestRoomOf } = await import("../src/api/guest-rooms.ts");
+const { listGuestRooms } = await import("../src/api/guest-rooms.ts");
 const { loadGuestWorkspace } = await import("../src/api/guest-workspace.ts");
 const { guestMockRequest, resetGuestMock } = await import("../src/api/guest-mock.ts");
 
@@ -78,17 +78,6 @@ test("listGuestRooms 打 GET /api/rooms 裸列表，只收 id/title/createdAt", 
   } finally { stub.restore(); }
 });
 
-test("latestRoomOf 多间取 createdAt 最新（后端升序，items[0] 是最老——不能直接取第一条）", () => {
-  const old = { id: "r_old", title: "老房", createdAt: "2026-12-01T00:00:00.000Z" };
-  const recent = { id: "r_new", title: "新房", createdAt: "2026-12-14T00:00:00.000Z" };
-  assert.equal(latestRoomOf([old, recent])?.id, "r_new");
-  assert.equal(latestRoomOf([recent, old])?.id, "r_new");
-});
-
-test("latestRoomOf 空列表（未入房）→ null", () => {
-  assert.equal(latestRoomOf([]), null);
-});
-
 test("loadGuestWorkspace：rooms 500 → 整体不挂（room=null，scopes/sessions 照常映射）", async () => {
   const stub = stubFetch([
     PROBE, LOGS,
@@ -98,7 +87,7 @@ test("loadGuestWorkspace：rooms 500 → 整体不挂（room=null，scopes/sessi
   ]);
   try {
     const workspace = await loadGuestWorkspace(GUEST);
-    assert.equal(workspace.room, null);
+    assert.deepEqual(workspace.rooms, []);
     assert.equal(workspace.agents.length, 1);
     assert.equal(workspace.groupsByAgent.a1[0].sessions[0].sessionId, "gs1");
   } finally { stub.restore(); }
@@ -117,14 +106,19 @@ test("loadGuestWorkspace 按成员判：不再探测 invite 码（撤码也应�
   ]);
   try {
     const workspace = await loadGuestWorkspace(GUEST);
-    assert.deepEqual(workspace.room, { id: "r_new", title: "新房" });
+    // 0040：rooms[] 全量（GuestRoomRef 形状，含 createdAt）、降序（后端升序 items[0] 最老——
+    // 排序知识从 latestRoomOf 搬到这里）
+    assert.deepEqual(workspace.rooms, [
+      { id: "r_new", title: "新房", createdAt: "2026-12-14T00:00:00.000Z" },
+      { id: "r_old", title: "老房", createdAt: "2026-12-01T00:00:00.000Z" },
+    ]);
     // 旧实现的调用点（guestAuth.invite(真实码)）不允许再出现；__probe__ 是模式判定，不在其列
     const inviteProbes = stub.calls.filter((url) => url.startsWith("/api/guest/invite/") && !url.includes("__probe__"));
     assert.deepEqual(inviteProbes, []);
   } finally { stub.restore(); }
 });
 
-test("owner principal 不打 /api/rooms（owner 的 workspace.room 恒 null）", async () => {
+test("owner principal 不打 /api/rooms（owner 的 workspace.rooms 恒 []）", async () => {
   const stub = stubFetch([
     PROBE, LOGS,
     ["/api/scopes", SCOPES],
@@ -132,7 +126,7 @@ test("owner principal 不打 /api/rooms（owner 的 workspace.room 恒 null）",
   ]);
   try {
     const workspace = await loadGuestWorkspace({ kind: "owner" });
-    assert.equal(workspace.room, null);
+    assert.deepEqual(workspace.rooms, []);
     assert.equal(stub.calls.includes("/api/rooms"), false);
   } finally { stub.restore(); }
 });

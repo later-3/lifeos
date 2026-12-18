@@ -109,15 +109,5 @@ export async function listGuestRooms(): Promise<GuestRoomRef[]> {
   return (body.items ?? []).map((item) => ({ id: item.id, title: item.title, createdAt: item.createdAt }));
 }
 
-/**
- * workspace.room 的取舍（R2-125）：列表里取 **createdAt 最新**的一间；空列表（未入房）→ null。
- *
- * 注意排序方向：后端 `listRoomItems` 的 SQL 是 `ORDER BY created_at, id` **升序**
- * （src/rooms/store.ts:282）—— items[0] 是最老的，不能直接取第一条，必须在这里降序比。
- * 今天一个访客至多一间房；将来可见多间时 workspace.room 单值不够，改房间列表（R3 可见性，反转条件见 01-background）。
- */
-export function latestRoomOf(items: GuestRoomRef[]): { id: string; title: string } | null {
-  if (items.length === 0) return null;
-  const newest = items.reduce((a, b) => (a.createdAt >= b.createdAt ? a : b));
-  return { id: newest.id, title: newest.title };
-}
+// 0040（T6b）：latestRoomOf 删除——workspace.room 单值不再存在，rooms[] 直接给全量列表
+// （排序方向的知识搬进 guest-workspace.ts 的 loadGuestWorkspace 注释：后端升序、前端降序）。

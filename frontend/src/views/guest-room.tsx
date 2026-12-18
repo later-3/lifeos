@@ -48,7 +48,7 @@ import { useIsMobile } from "../use-mobile";
 /** 访客侧头像尺寸：与 guest-conversation 同档（22），不自造尺寸体系。 */
 const AVATAR_SIZE = 22;
 
-export function GuestRoom({ room, principal, live, onBackToSessions, onOpenSession }: {
+export function GuestRoom({ room, principal, live, onBackToSessions, onOpenSession, onSwitchRoom }: {
   room: { id: string; title: string };
   principal: Extract<Principal, { kind: "guest" }>;
   live: GuestLiveStore;
@@ -60,6 +60,8 @@ export function GuestRoom({ room, principal, live, onBackToSessions, onOpenSessi
    * 标题随开随带（抽屉点行传 `item.title`、成员抽屉私聊传成员显示名），空会话也知道在跟谁说话（A2）。
    */
   onOpenSession: (agentId: string, sessionId: string, title?: string) => void;
+  /** 点房间标题开「我的房间」切换器（0040 · T6b）。>1 间才传（1 间没有可切换的对象，标题不可点）。 */
+  onSwitchRoom?: () => void;
 }) {
   const toast = useToast();
   const isMobile = useIsMobile();
@@ -246,7 +248,17 @@ export function GuestRoom({ room, principal, live, onBackToSessions, onOpenSessi
           <AppIcon name="arrow-left" size={18} />
         </IconButton>
         <div className="min-w-0">
-          <h2 className="truncate text-body font-semibold text-ink-900" data-testid="guest-room-title">{room.title}</h2>
+          {/* 房间标题旁的切换触点（0040）：>1 间时给 IconButton（design-discipline：不自绘裸 button 元素）；
+              1 间没有可切换对象，标题纯文本。 */}
+          <div className="flex min-w-0 items-center gap-1">
+            <h2 className="min-w-0 truncate text-body font-semibold text-ink-900" data-testid="guest-room-title">{room.title}</h2>
+            {onSwitchRoom !== undefined && (
+              <IconButton label={`切换房间（当前：${room.title}）`} size="sm" data-testid="guest-room-switch"
+                onClick={onSwitchRoom} className="shrink-0">
+                <AppIcon name="chevron-down" size={12} />
+              </IconButton>
+            )}
+          </div>
           {members.length > 0 ? (
             <p className="truncate text-micro text-ink-500" data-testid="guest-room-subtitle">房间 · {members.length} 位成员</p>
           ) : (
