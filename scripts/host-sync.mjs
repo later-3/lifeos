@@ -105,18 +105,23 @@ const sshArgs = (command) => [
 function run(cmd, args, { input, cwd, allowFail = false } = {}) {
   return new Promise((resolve, reject) => {
     const proc = spawn(cmd, args, { cwd, stdio: ["pipe", "pipe", "pipe"] });
-    let out = "";
-    let err = "";
-    proc.stdout.on("data", (chunk) => { out += chunk; });
-    proc.stderr.on("data", (chunk) => { err += chunk; });
+    // **必须按 Buffer 累积、结束时一次解码**：ssh 输出是大段中文路径的 JSON，
+    // 逐块 `out += chunk` 会把恰好横跨块边界的多字节字符截成 U+FFFD——
+    // 每轮块边界不同 → 损坏位置每轮不同 → 扫描结果「漂移」（2026-12-19 LAN 实测 8 轮不收敛的根因）。
+    const out = [];
+    const err = [];
+    proc.stdout.on("data", (chunk) => out.push(chunk));
+    proc.stderr.on("data", (chunk) => err.push(chunk));
     proc.on("error", reject);
     proc.on("close", (code) => {
+      const outText = Buffer.concat(out).toString("utf8");
+      const errText = Buffer.concat(err).toString("utf8");
       if (code !== 0 && !allowFail) {
-        const tail = err.trim().split("\n").slice(-3).join(" | ");
+        const tail = errText.trim().split("\n").slice(-3).join(" | ");
         reject(new Error(`${cmd} 失败（exit ${code}）：${tail || "无输出"}`));
         return;
       }
-      resolve({ code, out, err });
+      resolve({ code, out: outText, err: errText });
     });
     proc.stdin.end(input ?? "");
   });
@@ -126,9 +131,9 @@ function run(cmd, args, { input, cwd, allowFail = false } = {}) {
 function chain(stages) {
   return new Promise((resolve, reject) => {
     const procs = stages.map(([cmd, args]) => spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"] }));
-    const errs = procs.map(() => "");
+    const errs = procs.map(() => []);
     procs.forEach((proc, index) => {
-      proc.stderr.on("data", (chunk) => { errs[index] += chunk; });
+      proc.stderr.on("data", (chunk) => errs[index].push(chunk));
       // 对端断开时写 stdin 会 EPIPE——这是"链路断了"的正常信号，不是崩溃理由（2026-12-18 实测崩过一次）
       proc.stdin.on("error", (err) => { if (err.code !== "EPIPE") reject(err); });
       proc.on("error", reject);
@@ -138,8 +143,8 @@ function chain(stages) {
       }
     });
     const last = procs[procs.length - 1];
-    let out = "";
-    last.stdout.on("data", (chunk) => { out += chunk; });
+    const out = [];
+    last.stdout.on("data", (chunk) => out.push(chunk));
     let remaining = procs.length;
     const codes = [];
     let failed;
@@ -148,7 +153,13 @@ function chain(stages) {
         codes[index] = code;
         if (code !== 0 && failed === undefined) failed = index;
         remaining -= 1;
-        if (remaining === 0) resolve({ codes, failed, out, errs });
+        if (remaining === 0) {
+          resolve({
+            codes, failed,
+            out: Buffer.concat(out).toString("utf8"),
+            errs: errs.map((chunks) => Buffer.concat(chunks).toString("utf8")),
+          });
+        }
       });
     });
   });
