@@ -230,6 +230,15 @@ async function scanRemote() {
   return scan;
 }
 
+/** 从 tar/ssh 的 stderr 里取有信息量的行（Error 行优先），不再 slice(-300)——截断观感的来源。 */
+const errorLineOf = (stderr) => {
+  const lines = String(stderr ?? "").trim().split("\n").filter((item) => item.trim() !== "");
+  const errorLine = lines.find((item) => item.startsWith("tar:") && item.includes("Cannot stat"))
+    ?? lines.find((item) => item.startsWith("Error:") || item.startsWith("tar:"))
+    ?? lines[0] ?? "";
+  return errorLine.trim().slice(0, 260) || "无输出";
+};
+
 const chunkOf = (list, size) => {
   const chunks = [];
   for (let index = 0; index < list.length; index += size) chunks.push(list.slice(index, index + size));
@@ -294,8 +303,8 @@ async function transfer(plan, workDir) {
 
   const batches = chunkOf(plan.push, BATCH_SIZE);
   for (const [index, batch] of batches.entries()) {
-    const list = join(workDir, `push-${index}.txt`);
-    await writeFile(list, `${batch.map((item) => item.p).join("\n")}\n`);
+    const list = join(workDir, `push-${index}.nul`);
+    await writeFile(list, `${batch.map((item) => item.p).join("\0")}\0`);
     const bytes = batch.reduce((sum, item) => sum + item.s, 0);
     const started = Date.now();
     console.log(`  推送批次 ${index + 1}/${batches.length}：${batch.length} 个文件 / ${formatBytes(bytes)} …`);
@@ -304,7 +313,8 @@ async function transfer(plan, workDir) {
       res = await chain([
         // -z：实测上行 ~27 KB/s，压缩是唯一能把它救回来的一招（JSONL 压缩率高）
         // --no-mac-metadata：不加它，macOS 的 bsdtar 会在 Linux 侧生成 `._*` 伴生文件（实测 166 个）
-        ["tar", ["-C", HOME_A, "--no-mac-metadata", "-czf", "-", "-T", list]],
+        // --null：清单是 NUL 分隔的（见上）；本机 bsdtar 同样支持
+        ["tar", ["-C", HOME_A, "--no-mac-metadata", "--null", "-czf", "-", "-T", list]],
         ["ssh", sshArgs(`mkdir -p ${shq(HOME_B)} && tar -C ${shq(HOME_B)} -xzf -`)],
       ]);
       if (res.failed === undefined) break;
@@ -313,7 +323,7 @@ async function transfer(plan, workDir) {
     }
     const seconds = ((Date.now() - started) / 1000).toFixed(0);
     if (res.failed !== undefined) {
-      const why = `${res.failed === 0 ? "打 tar 包" : "对端解包"}失败：${(res.errs[res.failed] ?? "").trim().slice(-300) || `exit ${res.codes[res.failed]}`}`;
+      const why = `${res.failed === 0 ? "打 tar 包" : "对端解包"}失败：${errorLineOf(res.errs[res.failed])}`;
       for (const item of batch) failures.set(item.p, why);
       console.log(`  ✖ 批次 ${index + 1} 失败（${seconds}s）：${why}`);
       break; // 链路已经坏了，后面的批次不再试（重跑会从剩下的继续）
@@ -322,15 +332,18 @@ async function transfer(plan, workDir) {
   }
 
   if (plan.pull.length > 0) {
-    const listText = `${plan.pull.map((item) => item.p).join("\n")}\n`;
-    await run("ssh", sshArgs(`mkdir -p ${REMOTE_TMP} && cat > ${REMOTE_TMP}/pull.txt`), { input: listText });
+    // 清单用 **NUL 分隔**写到对端，tar 端 `--null -T -` 读：全角括号/空格/超长中文路径都安全
+    // （换行清单在「文件名本身可能含任何字符」的前提下永远不安全；2026-12-18 全量同步 126 个
+    //  "Cannot stat" 的根因就是 tar -T 按行解析时把超长行/含特殊字节行错位截断）
+    const listText = `${plan.pull.map((item) => item.p).join("\0")}\0`;
+    await run("ssh", sshArgs(`mkdir -p ${REMOTE_TMP} && cat > ${REMOTE_TMP}/pull.nul`), { input: listText });
     console.log(`  从对端拉取 ${plan.pull.length} 个文件 …（这一步可能是分钟级）`);
     const res = await chain([
-      ["ssh", sshArgs(`tar -C ${shq(HOME_B)} -czf - -T ${REMOTE_TMP}/pull.txt`)],
+      ["ssh", sshArgs(`tar -C ${shq(HOME_B)} --null -czf - -T ${REMOTE_TMP}/pull.nul`)],
       ["tar", ["-C", HOME_A, "-xzf", "-"]],
     ]);
     if (res.failed !== undefined) {
-      const why = `${res.failed === 0 ? "对端打包" : "本机解包"}失败：${(res.errs[res.failed] ?? "").trim().slice(-300) || `exit ${res.codes[res.failed]}`}`;
+      const why = `${res.failed === 0 ? "对端打包" : "本机解包"}失败：${errorLineOf(res.errs[res.failed])}`;
       for (const item of plan.pull) failures.set(item.p, why);
     }
   }
