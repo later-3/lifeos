@@ -660,9 +660,10 @@ async function ownerPageWithCaps(canAdmin, canWrite) {
     && await page.locator('[data-testid="guest-room-message"][data-author-type="user"][data-author-id="usr_owner"]').count() === 1);
   const headerButtons = await page.evaluate(() => [...document.querySelectorAll('[data-testid="guest-room"] header button')]
     .map((button) => button.getAttribute("aria-label") ?? button.textContent?.trim() ?? ""));
-  // 0026：头部多了一个只读成员入口（「点开查看」，无管理语义）；管理入口仍然一个不许有。
-  check("R4 无任何管理入口（头部只有 返回/成员查看(只读)/会话/登出）",
-    headerButtons.join("|") === "返回会话列表|房间成员（3 位），点开查看|会话|登出", headerButtons.join("|"));
+  // 0026：头部多了一个只读成员入口（「点开查看」，无管理语义）；0033：又加了「房间会话」抽屉入口——
+  // 两者都不是管理入口。0033 加按钮时漏改了这条期望串（基点实测存量红，0037 修正为现状）；管理入口仍然一个不许有。
+  check("R4 无任何管理入口（头部只有 返回/成员查看(只读)/房间会话/会话/登出）",
+    headerButtons.join("|") === "返回会话列表|房间成员（3 位），点开查看|房间会话|会话|登出", headerButtons.join("|"));
 
   // 发言：Composer 填入 → Enter → 乐观上屏 → POST 回包后权威落位、乐观撤除、输入框清空
   const composer = page.locator('[data-testid="guest-room"] textarea').first();

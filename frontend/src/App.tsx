@@ -518,11 +518,14 @@ function guestCreatedRowOf(created: { sessionId: string; title?: { raw: string; 
 }
 
 /** B3：当前访客会话的标题（左栏行 → title.display）；找不到给「对话」。 */
-function guestTitleOf(groups: Group[], sessionId: string): string {
+function guestTitleOf(groups: Group[], sessionId: string, roomSessionMeta?: { sessionId: string; title?: string }): string {
   for (const group of groups) {
     const row = group.sessions.find((item) => item.sessionId === sessionId);
     if (row !== undefined) return sessionTitleText(row.title, "对话");
   }
+  // 0037：房间入口打开的会话（抽屉点行/成员私聊）不在访客普通会话列表（Q3 隔离）→
+  // 标题随开随带（按 sessionId 对上才用，不存悬挂态）；都不命中才「对话」。
+  if (roomSessionMeta?.sessionId === sessionId) return roomSessionMeta.title ?? "对话";
   return "对话";
 }
 
@@ -3538,6 +3541,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   const [guestRoomDetected, setGuestRoomDetected] = useState<{ id: string; title: string }>();
   const [guestRoomActive, setGuestRoomActive] = useState(false);
   const guestRoomDismissed = useRef(false);
+  /**
+   * 0037：房间入口打开的会话随开随带的标题（抽屉点行传 item.title、成员私聊传成员显示名）。
+   * 按 sessionId 对上才用：没有清空时机要维护——别的路径开新会话后 sessionId 变了自然不命中。
+   */
+  const [guestRoomSessionMeta, setGuestRoomSessionMeta] = useState<{ sessionId: string; title?: string }>();
   /*
    * 0035 · E2 断路修复：已登录访客打开**另一张房间链接**时，resolvePrincipal 直挂访客壳、
    * 带「加入」的 GuestPortal 只在未登录时挂载 → 老用户无路可走。修法沿用 0025 的流内横幅
@@ -6560,12 +6568,18 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               principal={principal}
               live={guestLive}
               onBackToSessions={() => { guestRoomDismissed.current = true; setGuestRoomActive(false); }}
-              onOpenSession={(_openAgentId, openSessionId) => {
-                // 0033：访客从房间会话抽屉打开自己的私聊——退出房间视图、按 sessionId 打开
+              onOpenSession={(openAgentId, openSessionId, openTitle) => {
+                // 0033：访客从房间会话抽屉/成员私聊打开——退出房间视图、按 sessionId 打开
                 // GuestConversation（Q3 隔离：不进访客普通会话列表，只是直接打开视图）。
+                // 0037（reviewer 0010 A-7/B-5）：agentId 不再丢——走 openSession，其访客分支
+                // setAgent(agentFor(openAgentId))，头图/作者名/焦点跟对人（此前 agents[0] 兜底：
+                // 点不同 agent 显示错头像/错名，且 sendFocus 拿旧 agentId+新 sessionId 发焦点）。
+                // agentFor 查不到（房间成员不在访客 scope）→ {id, name: id} 诚实降级（不猜名）。
                 guestRoomDismissed.current = true;
                 setGuestRoomActive(false);
-                setSessionId(openSessionId);
+                setGuestRoomSessionMeta({ sessionId: openSessionId, ...(openTitle !== undefined ? { title: openTitle } : {}) });
+                const owner = agentFor(openAgentId);
+                if (owner !== undefined) void openSession(owner, openSessionId);
               }} />
           </LazyPanel>
         )}
@@ -6577,7 +6591,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               sessionId={sessionId}
               live={guestLive}
               refreshKey={guestRefreshKey}
-              title={guestTitleOf(groups, sessionId)}
+              title={guestTitleOf(groups, sessionId, guestRoomSessionMeta)}
               agentId={agent?.id ?? ""}
               agentName={agent?.name ?? "助手"}
               filesOpen={panelOpen}
