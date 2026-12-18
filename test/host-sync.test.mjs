@@ -160,6 +160,22 @@ test("HS-X5 自定义排除集同时作用于扫描、三方比较与防御检�
   }
 });
 
+test("HS-X6 `node_modules` 任意深度都排（与家目录仓 `.lifeos/.gitignore` 同一条判据），但不误伤相似名", () => {
+  assert.ok(EXCLUDES.includes("**/node_modules/"), "基础排除表必须有 **/node_modules/");
+  // 真实场景：这个目录叫 repo-baseline，`**/tasks/*/repo/` 咬不住，靠本条挡住（实测 843 MB + 864 symlink）
+  assert.equal(isExcluded("agents/a/projects/p/features/f/tasks/0023-x/repo-baseline/frontend/node_modules"), true);
+  assert.equal(isExcluded("agents/a/projects/p/features/f/tasks/0023-x/repo-baseline/frontend/node_modules/react/index.js"), true);
+  assert.equal(isExcluded("workspaces/x/node_modules/pkg/a.js"), true);
+  assert.equal(isExcluded("node_modules/a.js"), true);
+  // 大小写 / 命名边界不误伤（判据是路径段完全相等，不是包含）
+  assert.equal(isExcluded("agents/a/my-node_modules/a.js"), false);
+  assert.equal(isExcluded("agents/a/node_modules_old/a.js"), false);
+  assert.equal(isExcluded("projects/lifeos/knowledge/node_modules.md"), false);
+  assert.equal(isExcluded("agents/a/node_modules.md"), false);
+  // 轻量口径也包含它（预设是在基础表之上的追加，不是替换）
+  assert.equal(createExclusionProfile({ lite: true }).isExcluded("x/node_modules/y.js"), true);
+});
+
 // ————————————————————————————————————————————————————————————
 // 三方对齐（设计 §9 v6）：每种组合一条
 // ————————————————————————————————————————————————————————————

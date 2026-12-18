@@ -34,6 +34,7 @@ export const EXCLUDES = [
   "venv-mlx/", // ML 虚拟环境（机器本地）
   "**/.venv/", // Agent 工具自带的 Python 虚拟环境（机器本地；实测 2033 条 symlink + 115 MB，2026-12-18 用户拍板加入）
   "**/tasks/*/repo/", // 项目仓 worktree（代码，≈7G）
+  "**/node_modules/", // 依赖工件（可 `pnpm install` 重建）；判据与家目录仓 `.lifeos/.gitignore:45` 的 `**/node_modules/` 同一条（2026-12-18 用户拍板）
   "state/dev-ports.json", // 每台端口分配不同
   "state/schedules/.runner.json", // 每台 runner 心跳（机器本地）
   SNAPSHOT_NAME, // 快照自身
