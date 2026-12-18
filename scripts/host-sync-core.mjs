@@ -39,6 +39,7 @@ export const EXCLUDES = [
   "state/schedules/.runner.json", // 每台 runner 心跳（机器本地）
   SNAPSHOT_NAME, // 快照自身
   ".DS_Store", // 系统垃圾
+  "._*", // macOS 的 AppleDouble 伴生文件（2026-12-18 实测：bsdtar 往 Linux 拷时自己生成了 166 个）
 ];
 
 // 把一个排除模式编译成正则：也接受 `./x` / `/x` / `x/` 写法，重复调用无副作用。
@@ -279,6 +280,57 @@ export function planSync({ a = {}, b = {}, snapshot = {}, busySessionIds = [], e
   for (const members of groups.values()) decideSqlite(members);
 
   return plan;
+}
+
+/**
+ * 单向镜像的计划（`--from a|b` 时用；语义等同 `rsync -a --delete`，但作用在"排除表过滤后的集合"上）。
+ *
+ * 与 `planSync` 共用两条硬约束：**排除表**（同一个 profile 对象）与**运行中的会话文件**（不推不拉不删、也不写快照）。
+ * 后者是 2026-12-18 首次真跑前补的：单向模式原来完全不跳过，会把自己这一轮正在写的 jsonl 拷过去半截。
+ */
+export function planOneWay({ from, a = {}, b = {}, busySessionIds = [], exclusion = DEFAULT_EXCLUSION }) {
+  if (from !== "a" && from !== "b") throw new Error(`planOneWay 的 from 只能是 a 或 b，收到 ${String(from)}`);
+  const busy = busySessionIds instanceof Set ? busySessionIds : new Set(busySessionIds);
+  const plan = {
+    push: [], pull: [], deleteOnA: [], deleteOnB: [], conflicts: [], skipped: [],
+    unchanged: 0, pruned: 0, prunedPaths: [], nextFiles: {},
+  };
+  const source = from === "a" ? a : b;
+  const target = from === "a" ? b : a;
+  for (const p of new Set([...Object.keys(source), ...Object.keys(target)])) {
+    if (exclusion.isExcluded(p)) continue;
+    if (isBusySessionFile(p, busy)) {
+      plan.skipped.push({ p, reason: BUSY_REASON });
+      continue;
+    }
+    const fromEntry = source[p];
+    const toEntry = target[p];
+    if (fromEntry === undefined) {
+      if (toEntry !== undefined) (from === "a" ? plan.deleteOnB : plan.deleteOnA).push(p);
+      continue;
+    }
+    plan.nextFiles[p] = fromEntry;
+    if (toEntry === undefined || toEntry.h !== fromEntry.h) {
+      (from === "a" ? plan.push : plan.pull).push({ p, s: fromEntry.s });
+    } else {
+      plan.unchanged += 1;
+    }
+  }
+  return plan;
+}
+
+/**
+ * 锁是否已过期（判断依据：PID 活着且未超时 → 有效）。
+ *
+ * 为什么要这把锁（2026-12-18 实测）：我先后台起了一次同步、又在前台起了一次，
+ * 两个实例各自 freeze/unfreeze 两端 → 后一个看到"原本就是冻结的"，于是结束后**不会解冻**
+ * （它以为是别人冻的），前台那次还在并发扫描里被掐断。单写者工具必须自己保证单实例。
+ */
+export function lockIsStale(lock, { nowMs = Date.now(), ttlMs = 2 * 60 * 60 * 1000, isAlive = () => true } = {}) {
+  if (lock === undefined || lock === null) return true;
+  if (typeof lock.pid !== "number" || typeof lock.startedAt !== "number") return true;
+  if (nowMs - lock.startedAt > ttlMs) return true;   // 超时：进程可能僵死/机器重启过
+  return isAlive(lock.pid) !== true;                 // 进程不在了 → 残留锁，可接管
 }
 
 export function sha256OfBuffer(buffer) {

@@ -180,20 +180,29 @@ export function backupFileName(now = new Date()) {
 }
 
 /**
- * 两端可达性的默认取法（按脚本所在机器区分；两种执行环境见设计 §3.2）。
+ * 两端可达性的默认取法（按"脚本在哪台机器上跑"分三条）。
  *
- * Mac 上：mac 端 = 本机 43120；ai 端 = 经 ssh 到 pop-os 打它本机的 43120。
- * hk 上：mac 端 = 反隧道留下的 unix socket；ai 端 = frpc 在本机开的 43130。
+ * 1. **Mac**：mac 端 = 本机 43120；ai 端 = 经 ssh 到 pop-os 打它本机的 43120。
+ * 2. **hk 本机**（`/etc/caddy/Caddyfile` 读得到）：mac 端 = 反隧道留下的 unix socket；ai 端 = frpc 在本机开的 43130。
+ * 3. **pop-os**（既是 linux 又不是 hk）：两跳都要经过 hk —— mac 走 hk 上的 unix socket、ai 走 hk 上的 43130。
+ *    为什么需要这条（2026-12-18 用户要求）：切到 AI 之后手机端还要能"从 AI 切回 Mac"，
+ *    而 pop-os 自己既没监听 43130、也没反隧道 socket，它只能"经 hk 看两端"。
  */
-export function defaultEnds(platform = process.platform) {
+export function defaultEnds(platform = process.platform, { caddyLocal = platform !== "darwin" } = {}) {
   if (platform === "darwin") {
     return {
-      mac: { kind: "http", url: "http://127.0.0.1:43120", label: "Mac 43120（本机）" },
-      ai: { kind: "ssh-curl", url: "http://127.0.0.1:43120", label: "pop-os 43120（经 ssh）" },
+      mac: { kind: "local-http", url: "http://127.0.0.1:43120", label: "Mac 43120（本机）" },
+      ai: { kind: "ai-ssh-http", url: "http://127.0.0.1:43120", label: "pop-os 43120（经 ssh）" },
+    };
+  }
+  if (caddyLocal) {
+    return {
+      mac: { kind: "local-unix", url: "/run/lifeos/api.sock", label: "Mac 43120（经 hk 上的反隧道 socket）" },
+      ai: { kind: "local-http", url: "http://127.0.0.1:43130", label: "pop-os 43130（frpc，本机）" },
     };
   }
   return {
-    mac: { kind: "unix", url: "/run/lifeos/api.sock", label: "Mac 43120（经 hk 上的反隧道 socket）" },
-    ai: { kind: "http", url: "http://127.0.0.1:43130", label: "pop-os 43130（frpc，本机）" },
+    mac: { kind: "caddy-unix", url: "/run/lifeos/api.sock", label: "Mac 43120（经 hk 上的反隧道 socket；本机是 pop-os）" },
+    ai: { kind: "caddy-http", url: "http://127.0.0.1:43130", label: "pop-os 43130（frpc；本机是 pop-os，需经 hk）" },
   };
 }

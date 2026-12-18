@@ -89,15 +89,25 @@ test("HW-6 备份文件名带时间戳（同一秒内两次也要能区分，不
   assert.equal(backupFileName(new Date(2026, 11, 18, 9, 5, 3)), "Caddyfile.bak.20261218-090503");
 });
 
-test("HW-8 两种执行环境各自的默认取法：Mac 上 mac 端是本机、hk 上 mac 端走反隧道 socket", () => {
+test("HW-8 三种执行环境的默认取法：Mac 本机 / hk 本机 / pop-os 两跳都经 hk", () => {
   const onMac = defaultEnds("darwin");
-  assert.deepEqual(onMac.mac, { kind: "http", url: "http://127.0.0.1:43120", label: onMac.mac.label });
-  assert.equal(onMac.ai.kind, "ssh-curl", "Mac 上没有 frpc，ai 端只能经 ssh 打它本机");
-  const onHk = defaultEnds("linux");
-  assert.equal(onHk.mac.kind, "unix");
+  assert.equal(onMac.mac.kind, "local-http");
+  assert.equal(onMac.mac.url, "http://127.0.0.1:43120");
+  assert.equal(onMac.ai.kind, "ai-ssh-http", "Mac 上没有 frpc，ai 端只能经 ssh 打它本机");
+  // hk 本机（Caddyfile 读得到）：两端都在本机看得见
+  const onHk = defaultEnds("linux", { caddyLocal: true });
+  assert.equal(onHk.mac.kind, "local-unix");
   assert.equal(onHk.mac.url, "/run/lifeos/api.sock");
+  assert.equal(onHk.ai.kind, "local-http");
   assert.equal(onHk.ai.url, "http://127.0.0.1:43130");
-  assert.equal(onHk.ai.kind, "http");
+  // pop-os（linux 但没有 Caddyfile）：**两跳都经 hk**——它自己既没 43130 监听也没反隧道 socket
+  const onPop = defaultEnds("linux", { caddyLocal: false });
+  assert.equal(onPop.mac.kind, "caddy-unix");
+  assert.equal(onPop.mac.url, "/run/lifeos/api.sock");
+  assert.equal(onPop.ai.kind, "caddy-http");
+  assert.equal(onPop.ai.url, "http://127.0.0.1:43130");
+  // 默认参数（不给 caddyLocal 时）在 linux 上当 hk 本机处理——向后兼容旧调用点
+  assert.equal(defaultEnds("linux").mac.kind, "local-unix");
 });
 
 test("HW-9 入口链路解析：unix 前缀去一层，host:port 转 http，其它形态不猜", () => {

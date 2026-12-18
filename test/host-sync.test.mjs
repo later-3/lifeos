@@ -12,7 +12,8 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 
 import { join } from "node:path";
 import {
   DEFAULT_EXCLUSION, EXCLUDES, LITE_EXCLUDES, SNAPSHOT_NAME, createExclusionProfile, isBusySessionFile,
-  isExcluded, planSync, readSnapshot, scanHome, sha256OfBuffer, sqliteGroupOf, writeSnapshot,
+  isExcluded, lockIsStale, planOneWay, planSync, readSnapshot, scanHome, sha256OfBuffer, sqliteGroupOf,
+  writeSnapshot,
 } from "../scripts/host-sync-core.mjs";
 
 const entry = (h, size = 10, m = 1_000) => ({ h, s: size, m });
@@ -43,6 +44,8 @@ test("HS-X1 排除表：根锚定目录 / ** 前缀 / 无斜杠同名文件三�
   assert.equal(isExcluded("agents/a/projects/p/features/f/tasks/0001-x/evidence/log.txt"), false);
   // 无斜杠：任意深度同名文件
   assert.equal(isExcluded(".DS_Store"), true);
+  assert.equal(isExcluded("._.gitignore"), true, "macOS 的 AppleDouble 伴生文件也是垃圾");
+  assert.equal(isExcluded("agents/a/projects/p/._agent.json"), true);
   assert.equal(isExcluded("agents/a/projects/p/.DS_Store"), true);
   assert.equal(isExcluded("projects/lifeos/specs/.DS_Store"), true);
   // 该同步的内容一条都不能被吃掉
@@ -305,6 +308,29 @@ test("HS-P8 多个文件混合时各归各类（一条用例钉住不串）", ()
   assert.equal(plan.nextFiles["only-b.md"].h, "y");
 });
 
+test("HS-P9 单向镜像：同样跳过运行中会话、同样吃排除表、只删对端多出来的", () => {
+  const sid = "01a28691-1038-71f5-8f3d-8a16de1ea085";
+  const busyPath = ["agents/coder/projects/lifeos", "sessions", "20261218_" + sid + ".jsonl"].join("/");
+  const plan = planOneWay({
+    from: "a",
+    a: { "same.md": entry("s"), "new.md": entry("n"), [busyPath]: entry("growing"), "reference/big.bin": entry("x") },
+    b: { "same.md": entry("s"), "only-on-b.md": entry("o"), [busyPath]: entry("old") },
+    busySessionIds: [sid],
+  });
+  assert.deepEqual(plan.push.map((item) => item.p), ["new.md"], "只推 a 有、b 没有或不同的");
+  assert.deepEqual(plan.deleteOnB, ["only-on-b.md"], "b 多出来的才删");
+  assert.deepEqual(plan.deleteOnA, [], "单向永不删源端");
+  assert.equal(plan.skipped.length, 1);
+  assert.equal(plan.skipped[0].p, busyPath, "运行中的会话文件不推不删");
+  assert.equal(plan.nextFiles[busyPath], undefined, "也不写快照");
+  assert.equal(plan.nextFiles["new.md"].h, "n");
+  assert.equal(plan.nextFiles["reference/big.bin"], undefined, "排除表同样生效");
+  const back = planOneWay({ from: "b", a: { "only-on-a.md": entry("x") }, b: { "same.md": entry("s") } });
+  assert.deepEqual(back.pull.map((item) => item.p), ["same.md"]);
+  assert.deepEqual(back.deleteOnA, ["only-on-a.md"]);
+  assert.throws(() => planOneWay({ from: "c" }), /只能是 a 或 b/);
+});
+
 // ————————————————————————————————————————————————————————————
 // 扫描与快照
 // ————————————————————————————————————————————————————————————
@@ -336,6 +362,20 @@ test("HS-SC1 扫描：剪掉排除目录、记录 symlink/换行名、hash 稳�
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("HS-L1 单实例锁：活着的进程锁有效，进程没了或超时都算残留（可接管）", () => {
+  const fresh = { pid: 1234, startedAt: 1_000_000 };
+  // 活着且新鲜 → 有效锁
+  assert.equal(lockIsStale(fresh, { nowMs: 1_000_000 + 60_000, isAlive: () => true }), false);
+  // 进程不在 → 残留，可接管（并发跑过一次才发现，案例：两个实例互相 freeze/unfreeze）
+  assert.equal(lockIsStale(fresh, { nowMs: 1_000_000 + 60_000, isAlive: () => false }), true);
+  // 超过 TTL（默认 2h）→ 残留
+  assert.equal(lockIsStale(fresh, { nowMs: 1_000_000 + 3 * 60 * 60 * 1000, isAlive: () => true }), true);
+  // 内容缺失/损坏 → 当残留处理，不能因为锁文件坏掉就永久拒绝同步
+  assert.equal(lockIsStale(undefined), true);
+  assert.equal(lockIsStale({}), true);
+  assert.equal(lockIsStale({ pid: "1234", startedAt: 1 }), true);
 });
 
 test("HS-SN1 快照读写：原子替换（不残留 tmp）、0600、坏 JSON 报错可见", async () => {

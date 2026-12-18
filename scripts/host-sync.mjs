@@ -17,8 +17,8 @@ import { spawn } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
-import { DEFAULT_EXCLUSION, createExclusionProfile, planSync, readSnapshot, scanHome, writeSnapshot } from "./host-sync-core.mjs";
+import { mkdir, mkdtemp, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { DEFAULT_EXCLUSION, createExclusionProfile, lockIsStale, planOneWay, planSync, readSnapshot, scanHome, writeSnapshot } from "./host-sync-core.mjs";
 
 // —— 参数 ——————————————————————————————————————————————————————
 const argv = process.argv.slice(2);
@@ -32,9 +32,17 @@ const MODE = has("apply") ? "apply" : has("status") ? "status" : "dry-run";
 const HOME_A = flag("home") ?? process.env.LIFEOS_HOME ?? join(homedir(), ".lifeos");
 const HOME_B = flag("remote-home") ?? HOME_A;
 const STATE_FILE = flag("state") ?? join(HOME_A, "state", "host-sync-state.json");
+const LOCK_FILE = `${STATE_FILE}.lock`;
 const API_A = flag("api") ?? "http://127.0.0.1:43120";
 const API_B = "http://127.0.0.1:43120";
 const NO_FREEZE = has("no-freeze");
+/**
+ * `--no-delete`：本轮**不删对端任何东西**（但仍然搬数据）。
+ * 为什么要这个开关（2026-12-18 首次真跑前发现）：单向镜像的 `--delete` 会把「对端有、本端没有」的文件删掉；
+ * 而这次实测发现对端那 27 个正是「仓库模板有、Mac 家目录没有」的新文档（Mac 的 install 停在 12-12）。
+ * 删它们 = 删模板新增内容。第一次大同步不删东西，是"不可逆动作要人确认"的具体落法。
+ */
+const NO_DELETE = has("no-delete");
 // 首批轻量：在基础排除表上再加 `**` + `/tasks/*/home/`、`**` + `/tasks/*/evidence/`、`.git/`（从 6.6G 降到 1G 量级）。
 // （写这两个模式时别在块注释里带那三个字符：`*` `*` `/` 就是注释终止符本身，案例 C001）
 const LITE = has("lite");
@@ -44,6 +52,12 @@ const EXCLUSION = LITE || EXTRA_EXCLUDES.length > 0 ? createExclusionProfile({ l
 const FROM = flag("from"); // "a" | "b"，给了就是单向镜像
 const TO = flag("to");
 const DETAIL_LIMIT = 40;
+/**
+ * 每批传多少个文件。为什么要分批（2026-12-18 实测）：上行只有 ~27 KB/s（热点），
+ * 1.2 GB 一趟跑不完；分批后每批有进度、被中断也只丢掉当前批——**重跑时已传的文件会自然变成"未变"**，
+ * 这就是这套设计里的"续传"（不需要 rsync 的 --partial）。
+ */
+const BATCH_SIZE = Math.max(1, Number(flag("batch") ?? "400") || 400);
 
 const SSH = {
   host: flag("remote-host") ?? "later@43.129.185.209",
@@ -64,7 +78,8 @@ if (FROM !== undefined || TO !== undefined) {
 // —— 进程工具 ——————————————————————————————————————————————————
 const shq = (text) => `'${String(text).replace(/'/g, `'\\''`)}'`;
 const sshArgs = (command) => [
-  "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+  // keepalive：实测长时间 tar 流与 30 秒级扫描都会碰到"Connection closed"——不加它只能靠运气
+  "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
   "-p", SSH.port, "-i", SSH.key, SSH.host, command,
 ];
 
@@ -95,6 +110,8 @@ function chain(stages) {
     const errs = procs.map(() => "");
     procs.forEach((proc, index) => {
       proc.stderr.on("data", (chunk) => { errs[index] += chunk; });
+      // 对端断开时写 stdin 会 EPIPE——这是"链路断了"的正常信号，不是崩溃理由（2026-12-18 实测崩过一次）
+      proc.stdin.on("error", (err) => { if (err.code !== "EPIPE") reject(err); });
       proc.on("error", reject);
       if (index + 1 < procs.length) {
         proc.stdout.pipe(procs[index + 1].stdin);
@@ -183,6 +200,12 @@ async function scanRemote() {
   return scan;
 }
 
+const chunkOf = (list, size) => {
+  const chunks = [];
+  for (let index = 0; index < list.length; index += size) chunks.push(list.slice(index, index + size));
+  return chunks;
+};
+
 // —— 报告 ————————————————————————————————————————————————————
 function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
@@ -209,10 +232,13 @@ function printSide(label, scan, seconds) {
 function printPlan(plan, { detail }) {
   const pushBytes = plan.push.reduce((sum, item) => sum + item.s, 0);
   const pullBytes = plan.pull.reduce((sum, item) => sum + item.s, 0);
-  const changes = plan.push.length + plan.pull.length + plan.deleteOnA.length + plan.deleteOnB.length;
+  const changeCount = plan.push.length + plan.pull.length + plan.deleteOnA.length + plan.deleteOnB.length;
+  const held = NO_DELETE ? plan.deleteOnA.length + plan.deleteOnB.length : 0;
   console.log(`  计划：推送 ${formatCount(plan.push.length)} (${formatBytes(pushBytes)}) · 拉取 ${formatCount(plan.pull.length)} (${formatBytes(pullBytes)})`
-    + ` · 删除 B ${plan.deleteOnB.length} · 删除 A ${plan.deleteOnA.length}`
+    + ` · 删除 B ${NO_DELETE ? `0（--no-delete：${plan.deleteOnB.length} 条保留）` : plan.deleteOnB.length}`
+    + ` · 删除 A ${NO_DELETE ? `0（--no-delete：${plan.deleteOnA.length} 条保留）` : plan.deleteOnA.length}`
     + ` · 冲突 ${plan.conflicts.length} · 跳过 ${plan.skipped.length}（运行中的会话）· 未变 ${formatCount(plan.unchanged)}`);
+  const changes = changeCount - held;
   console.log(`  变化合计：${changes}（验收判据：apply 之后 dry-run 的这一个数应为 0）`);
   if (!detail) return;
   const show = (title, list, render) => {
@@ -224,50 +250,42 @@ function printPlan(plan, { detail }) {
   show("冲突（没有覆盖，等你拍板）", plan.conflicts, (item) => `${item.p} — ${item.reason}`);
   show("→ 对端", plan.push, (item) => item.p);
   show("→ 本机", plan.pull, (item) => item.p);
-  show("在 B 上删除", plan.deleteOnB, (p) => p);
-  show("在 A 上删除", plan.deleteOnA, (p) => p);
+  show(NO_DELETE ? "本会删、--no-delete 保留在 B 上（需人工确认）" : "在 B 上删除", plan.deleteOnB, (p) => p);
+  show(NO_DELETE ? "本会删、--no-delete 保留在 A 上（需人工确认）" : "在 A 上删除", plan.deleteOnA, (p) => p);
   show("跳过", plan.skipped, (item) => `${item.p} — ${item.reason}`);
 }
 
 // —— 传输 ————————————————————————————————————————————————————
-/** 单向镜像的计划（`--from` 给了时用；语义等同 rsync --delete，但作用在排除表过滤后的集合上）。 */
-function planOneWay(a, b) {
-  const plan = {
-    push: [], pull: [], deleteOnA: [], deleteOnB: [], conflicts: [], skipped: [],
-    unchanged: 0, pruned: 0, nextFiles: {},
-  };
-  for (const p of new Set([...Object.keys(a), ...Object.keys(b)])) {
-    const src = FROM === "a" ? a[p] : b[p];
-    const dst = FROM === "a" ? b[p] : a[p];
-    if (src === undefined) {
-      if (dst !== undefined) (FROM === "a" ? plan.deleteOnB : plan.deleteOnA).push(p);
-      continue;
-    }
-    plan.nextFiles[p] = src;
-    if (dst === undefined || dst.h !== src.h) {
-      (FROM === "a" ? plan.push : plan.pull).push({ p, s: src.s });
-    } else {
-      plan.unchanged += 1;
-    }
-  }
-  return plan;
-}
-
 async function transfer(plan, workDir) {
   const failures = new Map(); // p → 原因（这些路径的快照保持旧值，下次重试）
 
-  if (plan.push.length > 0) {
-    const list = join(workDir, "push.txt");
-    await writeFile(list, `${plan.push.map((item) => item.p).join("\n")}\n`);
-    console.log(`  推送 ${plan.push.length} 个文件到对端 …（这一步可能是分钟级）`);
-    const res = await chain([
-      ["tar", ["-C", HOME_A, "-cf", "-", "-T", list]],
-      ["ssh", sshArgs(`mkdir -p ${shq(HOME_B)} && tar -C ${shq(HOME_B)} -xpf -`)],
-    ]);
+  const batches = chunkOf(plan.push, BATCH_SIZE);
+  for (const [index, batch] of batches.entries()) {
+    const list = join(workDir, `push-${index}.txt`);
+    await writeFile(list, `${batch.map((item) => item.p).join("\n")}\n`);
+    const bytes = batch.reduce((sum, item) => sum + item.s, 0);
+    const started = Date.now();
+    console.log(`  推送批次 ${index + 1}/${batches.length}：${batch.length} 个文件 / ${formatBytes(bytes)} …`);
+    let res;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      res = await chain([
+        // -z：实测上行 ~27 KB/s，压缩是唯一能把它救回来的一招（JSONL 压缩率高）
+        // --no-mac-metadata：不加它，macOS 的 bsdtar 会在 Linux 侧生成 `._*` 伴生文件（实测 166 个）
+        ["tar", ["-C", HOME_A, "--no-mac-metadata", "-czf", "-", "-T", list]],
+        ["ssh", sshArgs(`mkdir -p ${shq(HOME_B)} && tar -C ${shq(HOME_B)} -xzf -`)],
+      ]);
+      if (res.failed === undefined) break;
+      console.log(`  ⟳ 批次 ${index + 1} 第 ${attempt} 次失败，重试 …`);
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+    }
+    const seconds = ((Date.now() - started) / 1000).toFixed(0);
     if (res.failed !== undefined) {
       const why = `${res.failed === 0 ? "打 tar 包" : "对端解包"}失败：${(res.errs[res.failed] ?? "").trim().slice(-300) || `exit ${res.codes[res.failed]}`}`;
-      for (const item of plan.push) failures.set(item.p, why);
+      for (const item of batch) failures.set(item.p, why);
+      console.log(`  ✖ 批次 ${index + 1} 失败（${seconds}s）：${why}`);
+      break; // 链路已经坏了，后面的批次不再试（重跑会从剩下的继续）
     }
+    console.log(`  ✓ 批次 ${index + 1} 完成（${seconds}s）`);
   }
 
   if (plan.pull.length > 0) {
@@ -275,8 +293,8 @@ async function transfer(plan, workDir) {
     await run("ssh", sshArgs(`mkdir -p ${REMOTE_TMP} && cat > ${REMOTE_TMP}/pull.txt`), { input: listText });
     console.log(`  从对端拉取 ${plan.pull.length} 个文件 …（这一步可能是分钟级）`);
     const res = await chain([
-      ["ssh", sshArgs(`tar -C ${shq(HOME_B)} -cf - -T ${REMOTE_TMP}/pull.txt`)],
-      ["tar", ["-C", HOME_A, "-xpf", "-"]],
+      ["ssh", sshArgs(`tar -C ${shq(HOME_B)} -czf - -T ${REMOTE_TMP}/pull.txt`)],
+      ["tar", ["-C", HOME_A, "-xzf", "-"]],
     ]);
     if (res.failed !== undefined) {
       const why = `${res.failed === 0 ? "对端打包" : "本机解包"}失败：${(res.errs[res.failed] ?? "").trim().slice(-300) || `exit ${res.codes[res.failed]}`}`;
@@ -284,7 +302,7 @@ async function transfer(plan, workDir) {
     }
   }
 
-  if (plan.deleteOnB.length > 0) {
+  if (plan.deleteOnB.length > 0 && !NO_DELETE) {
     console.log(`  在对端删除 ${plan.deleteOnB.length} 个文件 …`);
     const res = await run("ssh", sshArgs(`cd ${shq(HOME_B)} && xargs -0 rm -f`), {
       input: `${plan.deleteOnB.join("\0")}\0`, allowFail: true,
@@ -292,7 +310,7 @@ async function transfer(plan, workDir) {
     if (res.code !== 0) for (const p of plan.deleteOnB) failures.set(p, `对端删除失败：${res.err.trim().slice(-200)}`);
   }
 
-  if (plan.deleteOnA.length > 0) {
+  if (plan.deleteOnA.length > 0 && !NO_DELETE) {
     console.log(`  在本机删除 ${plan.deleteOnA.length} 个文件 …`);
     const res = await run("xargs", ["-0", "rm", "-f"], {
       cwd: HOME_A, input: `${plan.deleteOnA.join("\0")}\0`, allowFail: true,
@@ -304,6 +322,27 @@ async function transfer(plan, workDir) {
 }
 
 // —— 主流程 ————————————————————————————————————————————————————
+const pidAlive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === "EPERM"; // 权限不足也能说明进程在
+  }
+};
+
+/** 单实例锁：两个同步同时跑会让两端 freeze/unfreeze 互相打架（2026-12-18 实测过一次）。 */
+async function acquireLock() {
+  const lock = { pid: process.pid, startedAt: Date.now(), a: HOME_A, b: `${SSH.host}:${HOME_B}` };
+  const existing = await readFile(LOCK_FILE, "utf8").then((text) => JSON.parse(text), () => undefined);
+  if (existing !== undefined && !lockIsStale(existing, { isAlive: pidAlive })) {
+    throw new Error(`已有同步在跑（pid ${existing.pid}，${new Date(existing.startedAt).toLocaleString("zh-CN", { hour12: false })} 起）：等它结束再来，或确认它已死再删 ${LOCK_FILE}`);
+  }
+  await mkdir(dirname(LOCK_FILE), { recursive: true, mode: 0o700 });
+  await writeFile(LOCK_FILE, `${JSON.stringify(lock)}\n`, { mode: 0o600 });
+  return async () => unlink(LOCK_FILE).catch(() => {});
+}
+
 async function main() {
   const hasA = await stat(HOME_A).then((info) => info.isDirectory(), () => false);
   if (!hasA) throw new Error(`本机家目录不存在：${HOME_A}`);
@@ -318,6 +357,7 @@ async function main() {
   const snapshot = await readSnapshot(STATE_FILE);
   console.log(`  快照 = ${STATE_FILE}（${snapshot === undefined ? "没有：首次同步，两边都有且不同的文件会全部报冲突" : `${formatCount(Object.keys(snapshot.files).length)} 条 · 上次 ${snapshot.updatedAt ?? "未知"}`}）`);
 
+  const releaseLock = MODE === "apply" ? await acquireLock() : async () => {};
   const frozen = [];
   const unfreezeAll = async () => {
     for (const item of frozen) {
@@ -370,7 +410,7 @@ async function main() {
     // ③ 三方对齐（或单向镜像）
     const plan = FROM === undefined
       ? planSync({ a: aScan.files, b: bScan.files, snapshot: snapshot?.files ?? {}, busySessionIds: busyIds, exclusion: EXCLUSION })
-      : planOneWay(aScan.files, bScan.files);
+      : planOneWay({ from: FROM, a: aScan.files, b: bScan.files, busySessionIds: busyIds, exclusion: EXCLUSION });
     console.log("");
     printPlan(plan, { detail: MODE !== "status" });
 
@@ -389,6 +429,9 @@ async function main() {
       failures = await transfer(plan, workDir);
     } finally {
       await rm(workDir, { recursive: true, force: true });
+    }
+    if (NO_DELETE && (plan.deleteOnA.length + plan.deleteOnB.length) > 0) {
+      console.log(`  --no-delete：${plan.deleteOnA.length + plan.deleteOnB.length} 条"对端多出来"的文件原样保留（不删）`);
     }
     const files = { ...(snapshot?.files ?? {}), ...plan.nextFiles };
     for (const p of [...plan.deleteOnA, ...plan.deleteOnB, ...plan.prunedPaths]) delete files[p];
@@ -410,6 +453,7 @@ async function main() {
     }
   } finally {
     await unfreezeAll();
+    await releaseLock();
   }
 }
 

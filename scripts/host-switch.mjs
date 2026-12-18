@@ -14,7 +14,11 @@
 //   ⑦ 任何一步失败 → 写回备份 + reload + 恢复旧端的冻结状态，然后如实报错退出
 //
 // 判定（哪一行、怎么换、怎么换回来）全在 host-switch-core.mjs，有单测；这里只做编排。
-// 两种执行环境都支持（设计 §3.2）：在 Mac 上跑（ssh 到 hk）、或在 hk 本机跑（`/etc/caddy/Caddyfile` 读得到就是本机模式）。
+// **三种执行环境**都支持（设计 §3.2 + 2026-12-18 用户要求）：
+//   ① Mac 上（mac 端本机、ai 端 ssh 到 pop-os）；
+//   ② hk 本机（`/etc/caddy/Caddyfile` 读得到 → 本机模式，两端都在 hk 上看得见）；
+//   ③ **pop-os 上**（两跳都经 hk：mac 的 unix socket / ai 的 frpc 43130）——这样切到 AI 之后，
+//      AI 那边的 Agent 自己就能切回 Mac，不依赖 Mac 活着。
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -53,9 +57,9 @@ const CADDY = {
 const LOCAL = flag("caddy-mode") === "local" || (flag("caddy-mode") === undefined && existsSync(CADDY.file));
 
 // —— 两端的探测（按平台取默认，可覆盖）——————————————————————
-const ENDS = defaultEnds(process.platform);
-if (flag("mac-url") !== undefined) ENDS.mac = { kind: "http", url: flag("mac-url"), label: `Mac ${flag("mac-url")}（覆盖）` };
-if (flag("ai-url") !== undefined) ENDS.ai = { kind: "http", url: flag("ai-url"), label: `pop-os ${flag("ai-url")}（覆盖）` };
+const ENDS = defaultEnds(process.platform, { caddyLocal: LOCAL });
+if (flag("mac-url") !== undefined) ENDS.mac = { kind: "local-http", url: flag("mac-url"), label: `Mac ${flag("mac-url")}（覆盖）` };
+if (flag("ai-url") !== undefined) ENDS.ai = { kind: "local-http", url: flag("ai-url"), label: `pop-os ${flag("ai-url")}（覆盖）` };
 const AI_SSH = {
   host: flag("ai-host") ?? "later@43.129.185.209",
   port: String(flag("ai-port") ?? "7022"),
@@ -153,9 +157,17 @@ function aiSsh(command) {
   return ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-p", AI_SSH.port, "-i", AI_SSH.key, AI_SSH.host, command];
 }
 
+/**
+ * 打一端的运行态。**curl 那几条只是"在哪台机器上跑 curl"不同**：
+ * - `local-http`：本进程 fetch（Mac 上的 43120）；
+ * - `ai-ssh-http`：经 ssh 到 pop-os 打它本机；
+ * - `local-unix` / `caddy-unix`：unix socket（hk 上的反隧道），本机跑 / 经 ssh 到 hk 跑；
+ * - `caddy-http` / `local-http`：经 hk 的本机端口（frpc 43130）。
+ * 为什么必须在"正确的机器上"打：frpc 与反隧道都只在 hk 上监听，pop-os 自己看不见它们。
+ */
 async function endRequest(name, path, method = "GET") {
   const end = ENDS[name];
-  if (end.kind === "http") {
+  if (end.kind === "local-http") {
     try {
       const response = await fetch(`${end.url}${path}`, { method, signal: AbortSignal.timeout(8000) });
       const body = await response.json().catch(() => undefined);
@@ -167,12 +179,14 @@ async function endRequest(name, path, method = "GET") {
       throw err;
     }
   }
-  const command = end.kind === "unix"
+  const command = end.kind.endsWith("unix")
     ? `curl -s -m 8 -X ${method} --unix-socket ${shq(end.url)} http://localhost${path}`
     : `curl -s -m 8 -X ${method} ${shq(`${end.url}${path}`)}`;
-  const res = end.kind === "unix"
-    ? await run("sh", ["-c", command], { allowFail: true })
-    : await run("ssh", aiSsh(command), { allowFail: true });
+  const res = end.kind.startsWith("caddy-")
+    ? await caddy(command, { allowFail: true })                          // 经 ssh 到 hk（或在 hk 本机）
+    : end.kind === "local-unix"
+      ? await run("sh", ["-c", command], { allowFail: true })            // 本机 unix socket
+      : await run("ssh", aiSsh(command), { allowFail: true });           // 经 ssh 到 pop-os
   const text = res.out.trim();
   if (res.code !== 0 || text === "") return undefined;
   try {
