@@ -31,6 +31,9 @@ export const MINIMAL_ONLY = [
   "agents/*/identity.md",
   "agents/*/AGENTS.md",
   "agents/*/avatar/",
+  // Agent 自带的工具说明书（协议 §3.5：工具放归属层；2026-12-18 用户拍：ops 的工具归 ops）。
+  // 整棵 agents/*/tools/ 都带上：说明书是「让对端的 Agent 看懂怎么用」，不含可执行产物。
+  "agents/*/tools/",
   "agents/*/projects/*/project.json",
   "agents/*/projects/*/AGENTS.md",
   "agents/*/projects/*/concept-space.md",

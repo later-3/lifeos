@@ -343,6 +343,10 @@ test("HS-O1 白名单：--minimal 只带骨架；裸前缀 `agents/` 会把 sess
     "agents/coder/agent.json",
     "agents/coder/identity.md",
     "agents/coder/avatar/avatar.webp",
+    // 工具说明书整棵（2026-12-18：ops 的工具归 ops，agents/*/tools/ 入骨架）
+    "agents/ops/tools/AGENTS.md",
+    "agents/ops/tools/host-multidevice/AGENTS.md",
+    "agents/ops/tools/home-space/AGENTS.md",
     "agents/coder/projects/lifeos/project.json",
     "agents/coder/projects/lifeos/features/f-default/feature.json",
     "agents/coder/projects/lifeos/features/f-default/tasks/0070-x/task.md",
