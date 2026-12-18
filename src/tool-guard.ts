@@ -34,6 +34,7 @@ import { ROOM_SESSION_ENTRY } from "./rooms/session-entry.ts";
 import { TOOL_SETS } from "./authorize/tool.ts";
 import type { Role } from "./grants.ts";
 import { inviteRoleOf } from "./guest/invites.ts";
+import { userRoleOf } from "./guest/users.ts";
 import type { TurnOrigin } from "./turn-origin.ts";
 import { segmentsOf, expandVariables, literalAssignments } from "./write-guard.ts";
 import {
@@ -208,7 +209,9 @@ export type TurnRole = "unrestricted" | Role;
 export function roleOfActor(actor: Actor, roomContext: boolean, roleOf: (inviteId: string) => Role = inviteRoleOf): TurnRole {
   if (actor.kind === "owner" || actor.kind === "agent") return "unrestricted";
   if (actor.kind === "none") return "viewer";   // 无 origin / 损坏 = 最严（fail-closed）
-  return roomContext ? "viewer" : roleOf(actor.inviteId);
+  // 0073 · B2：访客角色**下沉到用户 grants**（`userRoleOf` 取最弱）——改邀请码不再实时改已注册用户的角色；
+  // `inviteRoleOf` 只剩注册时的默认值。房间上下文仍封顶 viewer。
+  return roomContext ? "viewer" : userRoleOf(actor.userId);
 }
 
 /**

@@ -11,7 +11,15 @@
 import { randomUUID } from "node:crypto";
 import { nowIso, openGuestDb, text } from "./guest/db.ts";
 
-export type ResourceType = "agent" | "session" | "project" | "tool";
+/**
+ * grant 的资源种类（0073 扩展）：
+ * - `agent` / `project`：授权的"骨架"（`userRoleOf` 只数这两类——session/tool 是会话绑定、
+ *   feature/task 是 project 行的**细化**，都不参与角色推导，否则会抬角色）；
+ * - `session` / `tool`：会话级绑定（buildSessionScope / allowedToolsOf 读写，与授权骨架无关）；
+ * - `feature` / `task`：project 行的**细化**（resourceId = agentId/projectId/featureId[.taskId]），
+ *   让「scopes == grants」能精确成立（两处答案必分叉的双源教训）。
+ */
+export type ResourceType = "agent" | "session" | "project" | "tool" | "feature" | "task";
 export type PrincipalType = "user" | "agent" | "anyone";
 export type Role = "owner" | "editor" | "runner" | "viewer";
 
@@ -32,7 +40,8 @@ export type Grant = {
 };
 
 const asResourceType = (value: string | undefined): ResourceType | undefined =>
-  value === "agent" || value === "session" || value === "project" || value === "tool" ? value : undefined;
+  value === "agent" || value === "session" || value === "project" || value === "tool"
+    || value === "feature" || value === "task" ? value : undefined;
 
 const asPrincipalType = (value: string | undefined): PrincipalType | undefined =>
   value === "user" || value === "agent" || value === "anyone" ? value : undefined;

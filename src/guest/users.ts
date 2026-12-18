@@ -13,6 +13,7 @@ import { guestError, type GuestError } from "./errors.ts";
 import { nowIso, openGuestDb, text, tx } from "./db.ts";
 import { consumeInviteUse, inviteFromRow, inviteProblem, readInviteByCode, type Invite } from "./invites.ts";
 import { createGrant, grantsOf } from "../grants.ts";
+import { ROLE_RANK, type Role } from "../grants.ts";
 import { assertRoomNameAvailable, isMember, readRoom, upsertMember } from "../rooms/store.ts";
 
 export type GuestUserStatus = "active" | "pending" | "disabled";
@@ -171,6 +172,23 @@ export type JoinResult = {
  * 失败即"一行未写"：所有校验在事务之前完成；事务内只有 upsertMember / createGrant（都幂等）。
  * 无效/撤销/过期/用尽的码统一 404「找不到这个邀请码」——与其它 guest 端点反探测口径一致，不区分原因。
  */
+/**
+ * 用户的角色 = 该用户 grants（**只数 agent / project 行**）里**最弱**的那个。
+ *
+ * 为什么不存 `guest_users.role` 列（reviewer B0）：加列则空值不得回退实时 `inviteRoleOf`（双源），
+ * 必须同事务同步——比推导更复杂。为什么只数 agent/project：session/tool 是**会话绑定**、
+ * feature/task 是 project 行的**细化**，都不该参与角色推导（否则"开了个 task 细化"会抬角色）。
+ * 无 grants → `viewer`（fail-closed）。
+ */
+export function userRoleOf(userId: string): Role {
+  let weakest: Role | undefined;
+  for (const grant of grantsOf("user", userId)) {
+    if (grant.resourceType !== "agent" && grant.resourceType !== "project") continue;
+    if (weakest === undefined || ROLE_RANK[grant.role] < ROLE_RANK[weakest]) weakest = grant.role;
+  }
+  return weakest ?? "viewer";
+}
+
 export async function joinByCode(user: GuestUser, code: string): Promise<JoinResult | GuestError> {
   const invite = readInviteByCode(code.trim());
   if (invite === undefined || inviteProblem(invite) !== undefined) {
@@ -320,6 +338,26 @@ export async function registerGuestUser(
             principalId: user.id,
             role: fresh.role,
           });
+          // feature/task 也落 grant（0073 · B1'）：否则「scopes == grants」不精确，
+          // feature/task 维度永远只能读邀请码 = 双源复发。行形状见 scope.ts scopesOfGrants。
+          if (scope.featureId !== undefined) {
+            createGrant({
+              resourceType: "feature",
+              resourceId: `${scope.agentId}/${scope.projectId}/${scope.featureId}`,
+              principalType: "user",
+              principalId: user.id,
+              role: fresh.role,
+            });
+            if (scope.taskId !== undefined) {
+              createGrant({
+                resourceType: "task",
+                resourceId: `${scope.agentId}/${scope.projectId}/${scope.featureId}/${scope.taskId}`,
+                principalType: "user",
+                principalId: user.id,
+                role: fresh.role,
+              });
+            }
+          }
         }
       }
       return { user, invite: { ...fresh, uses: fresh.uses + 1 } };

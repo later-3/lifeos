@@ -14,6 +14,7 @@ import { DEFAULT_FEATURE_ID, isSafeFeatureId, readFeatureTitle, readSharedFeatur
 import { resolveProjectTarget } from "../projects.ts";
 import { isSafeSegment } from "../safe-segment.ts";
 import { listTasks, type TaskSummary } from "../tasks.ts";
+import { grantsOf, type Grant } from "../grants.ts";
 import { guestError, type GuestError } from "./errors.ts";
 
 export type InviteScope = {
@@ -175,4 +176,41 @@ export async function describeScopes(scopes: readonly InviteScope[]): Promise<Sc
     });
   }
   return out;
+}
+
+/* ───────────── 用户 grants → scopes（0073 · B1 唯一转换层） ───────────── */
+
+/**
+ * 用户 grants → `InviteScope[]`。**这是"授权事实"到"scope 形状"的唯一转换**——
+ * 6 处读点（routes x4、sessions x2）都必须经它取授权，不允许再读 `invite.allowed`（双源教训）。
+ *
+ * 行形状（与 `registerGuestUser` / PATCH scopes 写入的一一对应）：
+ * - `agent` 行（resourceId = agentId）→ `{agentId}`；
+ * - `project` 行（resourceId = `agentId/projectId`）→ `{agentId, projectId}`；
+ * - `feature` 行（resourceId = `agentId/projectId/featureId`）→ 三元组；
+ * - `task` 行（resourceId = `agentId/projectId/featureId/taskId`）→ 四元组（细化行直接采用，不回退粗行）。
+ */
+export function scopesOfGrants(grants: readonly Grant[]): InviteScope[] {
+  const detailed = new Map<string, InviteScope>();
+  for (const grant of grants) {
+    if (grant.resourceType === "agent") continue; // 粗行无 projectId，不是合法 InviteScope（细行存在才可表达）
+
+    if (grant.resourceType !== "project" && grant.resourceType !== "feature" && grant.resourceType !== "task") continue;
+    const parts = grant.resourceId.split("/");
+    if (parts.length < 2 || parts.length > 4) continue; // 形状坏（不猜）：跳过
+    const agentId = parts[0]!;
+    const projectId = parts[1]!;
+    const scope: InviteScope = { agentId, projectId };
+    if (parts.length >= 3) scope.featureId = parts[2]!;
+    if (parts.length === 4) scope.taskId = parts[3]!;
+    detailed.set(JSON.stringify(scope), scope);
+  }
+  // 有任何细化行（project/feature/task）时，"只有 agentId"的粗行被它覆盖（同一 agent 的授权已细化）。
+  // 没有细化行时：裸 agent 行不是合法 scope（InviteScope 需要 projectId）→ 返回空（fail-closed，不猜项目）。
+  return [...detailed.values()];
+}
+
+/** 便捷入口（读点统一后 6 处都用它）：按 userId 取该用户的 scopes。 */
+export async function userScopesOf(userId: string): Promise<InviteScope[]> {
+  return scopesOfGrants(grantsOf("user", userId));
 }

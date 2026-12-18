@@ -23,6 +23,7 @@ import { recordPendingReceipt, type PendingReceiptMarker } from "./receipt-ledge
 import { createLifeOsWriteGuardExtension } from "./write-guard.ts";
 import { sandboxedBashToolDefinition } from "./sandbox/wrap.ts";
 import { createLifeOsToolGuardExtension } from "./tool-guard.ts";
+import { userRoleOf } from "./guest/users.ts";
 import { ALL_TOOL_NAMES, effectiveToolsOf, LIFEOS_TOOL_NAMES } from "./tool-policy.ts";
 import { readAgent } from "./agents.ts";
 import { createLifeOsToolLoadoutExtension } from "./tool-loadout.ts";
@@ -342,7 +343,7 @@ async function createHostedSession(
      * viewer 说"不能写"、editor 说"可以写（限授权目录）"—— 不能一律说"只读"。
      * 角色来源与工具下发同源（邀请码的 role），读不到就按 viewer 说（最保守）。
      */
-    const role = origin?.kind === "guest" ? guestRoleOf(origin.inviteId) : undefined;
+    const role = origin?.kind === "guest" ? userRoleOf(origin.userId) : undefined;
     return {
       ...base,
       ...(origin !== undefined ? { speakerSection: speakerSection(origin, role !== undefined ? { role } : {}) } : {}),
@@ -1311,7 +1312,7 @@ export function appendTurnOrigin(
  * R3-P1（Task 0049）：单一来源搬到 `guest/invites.inviteRoleOf`——工具守卫要用同一判据，
  * 不许两处各写一份（一处改口径、另一处忘改 = 安判据漂移）。
  */
-const guestRoleOf: (inviteId: string) => "viewer" | "runner" | "editor" | "owner" = inviteRoleOf;
+// 0073 · B2：访客角色下沉到用户 grants（userRoleOf）；`inviteRoleOf` 只剩注册默认值。
 
 /**
  * 会话落盘的工具集 → 数组；没有条目时返回 `undefined`（= 走 `ALL_TOOL_NAMES`）。
