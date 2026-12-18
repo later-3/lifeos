@@ -14,7 +14,7 @@ import { sessionRowsWithChildren, type SessionRow } from "../session-rows.ts";
 import { setSessionScope } from "../session-scope.ts";
 import { nowIso, openGuestDb, text } from "./db.ts";
 import { guestError, type GuestError } from "./errors.ts";
-import { agentIsExternal, isScopeAllowed, userScopesOf, type InviteScope } from "./scope.ts";
+import { entityIsShareable, isScopeAllowed, userScopesOf, type InviteScope } from "./scope.ts";
 import { canSee } from "../authorize/index.ts";
 import { effectiveToolsOf } from "../tool-policy.ts";
 import { isMember, roomSessionOf } from "../rooms/store.ts";
@@ -189,7 +189,8 @@ export async function createGuestSession(
     return guestError("scope_forbidden", "这个范围没有开放给当前账号", 403);
   }
   const agent = await readAgent(want.agentId);
-  if (agent === undefined || agent.archivedAt !== undefined || !agentIsExternal(agent)) {
+  // T5a · 0074：按实体判可分享（human 与 ai 同语义：external.enabled）。
+  if (agent === undefined || agent.archivedAt !== undefined || !entityIsShareable(agent)) {
     // Agent 已归档或对外开关被关掉：即时生效（不清理已有邀请码，但不再放行新会话）。
     return guestError("scope_forbidden", "这个 Agent 当前未开放外部访问", 403);
   }

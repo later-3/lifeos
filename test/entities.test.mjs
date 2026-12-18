@@ -259,7 +259,14 @@ test("A4：GET /api/agents 调 ensure 前后逐字段一致、不含 human、条
 
 // ── A5：人不能当 AI 用 ───────────────────────────────────────────────
 
-test("A5：人的 id 进邀请码 allowed → 400 invalid_request（Agent 不存在）", async () => {
+const ownerToken = async () => {
+  const { ensureOwnerUser, issueUserSession } = await import("../src/identity.ts");
+  return issueUserSession(ensureOwnerUser().id).token;
+};
+
+// A5 由 T5a（0074）**反转**：human 进 allow-list。旧断言（human → invalid_request「Agent 不存在」）
+// 已被新语义取代：实体存在时按 shareable 判（未开 → agent_not_external；开后 → 可分享）。
+test("A5（0074 反转）：人的 id 进邀请码 allowed → 未开 external 时 agent_not_external；开后 201 可分享", async () => {
   await ensureOwnerEntity();
   const owner = ensureOwnerUser();
   const denied = await api("/api/guest/invites", {
@@ -267,8 +274,18 @@ test("A5：人的 id 进邀请码 allowed → 400 invalid_request（Agent 不存
     body: JSON.stringify({ allowed: [{ agentId: owner.id, projectId: "workspace" }] }),
   });
   assert.equal(denied.status, 400, JSON.stringify(denied.body));
-  assert.equal(denied.body.error.code, "invalid_request", "人不是 Agent：不能落到 agent_not_external（那是'存在但没对外开放'）");
-  assert.match(denied.body.error.message, /不存在/);
+  assert.equal(denied.body.error.code, "agent_not_external", "owner 的人实体未开 external：与 ai 同语义");
+
+  const token = await ownerToken();
+  const opened = await api(`/api/agents/${owner.id}/external`, {
+    method: "PUT", headers: { cookie: `lifeos_session=${token}` }, body: JSON.stringify({ enabled: true }),
+  });
+  assert.equal(opened.status, 200, JSON.stringify(opened.body));
+  const shared = await api("/api/guest/invites", {
+    method: "POST",
+    body: JSON.stringify({ allowed: [{ agentId: owner.id, projectId: "workspace" }] }),
+  });
+  assert.equal(shared.status, 201, `开 external 后 human 可分享：${JSON.stringify(shared.body)}`);
 });
 
 test("A5：/api/guest/scopes 里没有 human（listEntities 才有它）", async () => {

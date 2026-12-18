@@ -7,7 +7,9 @@
 // - 读侧只有一处投影 `visibleMessagesOf()`：自己的 user 消息 + **approved** 的 assistant 投影。
 // - 202 的 `messageId` 用这一轮的 `turnId`：它与读侧 user 消息的 id 是同一个值（origin 里带着），
 //   前端不必自己配对"我刚发的是哪条"。
-import { displayMessagesOf, getSession, reserveTurn, runTurn } from "../agent-host.ts";
+import { displayMessagesOf, getSession, recordDeliveryUnread, reserveTurn, runTurn } from "../agent-host.ts";
+import { agentKindOf } from "../agents.ts";
+import { readAgent } from "../agents.ts";
 import { log } from "../logging.ts";
 import { nowIso, openGuestDb, text } from "./db.ts";
 import { guestError, type GuestError } from "./errors.ts";
@@ -230,7 +232,7 @@ export function hasPendingReply(sessionId: string): boolean {
  * `failed` **要出现**：它是"消息可见性"而不是"审批态"——否则访客会一直停在"等待主人处理"，
  * 而主人根本没收到可批准的东西。
  */
-export function visibleMessagesOf(state: Awaited<ReturnType<typeof getSession>>, userId: string): GuestMessage[] {
+export async function visibleMessagesOf(state: Awaited<ReturnType<typeof getSession>>, userId: string, ownerAgentId: string): Promise<GuestMessage[]> {
   if (state === undefined) return [];
   const sessionId = state.session.sessionManager.getSessionId();
   const approved = new Map(
@@ -245,18 +247,42 @@ export function visibleMessagesOf(state: Awaited<ReturnType<typeof getSession>>,
    * pending / rejected / failed 的那一轮工具就自然丢弃 —— 与文本用**同一个闸门**，不另立规则。
    */
   let buffered: GuestToolMessage[] = [];
+  /*
+   * T5a · 0074：属主是 **human** 的会话里，"其余 speaker"（user / agent / owner 投影）= 人的回复
+   * 或 AI 的送达，**无条件可见**（人没有"待批准"，不进 guest_replies 闸门）——投影成 role:"assistant"。
+   * ai 会话行为不变（见下方原判据）。
+   */
+  const ownerEntity = await readAgent(ownerAgentId).catch(() => undefined);
+  const isHumanSession = ownerEntity !== undefined && agentKindOf(ownerEntity) === "human";
   for (const message of displayMessagesOf(state)) {
     if (message.role === "user") {
-      // 只放**这个访客**发的：主人自己在这条会话里说的话不该出现在访客的窗口里。
       const speaker = message.speaker;
-      if (speaker === undefined || speaker.kind !== "guest" || speaker.userId !== userId) continue;
-      buffered = [];   // 新的一轮开始：上一轮没 flush 的工具属于不可见回合，丢掉
-      out.push({
-        id: speaker.turnId ?? message.id,
-        role: "user",
-        text: message.text,
-        at: new Date(message.at ?? Date.now()).toISOString(),
-      });
+      // 访客自己说的 → role:"user"（与 ai 会话同一判据）
+      const guestSpeaker = speaker !== undefined && speaker.kind === "guest"
+      ? speaker as typeof speaker & { turnId?: string }
+      : undefined;
+      if (guestSpeaker !== undefined && guestSpeaker.userId === userId) {
+        buffered = [];
+        out.push({
+          id: guestSpeaker.turnId ?? message.id,
+          role: "user",
+          text: message.text,
+          at: new Date(message.at ?? Date.now()).toISOString(),
+        });
+        continue;
+      }
+      // human 会话：其余 speaker = 人的回复 / AI 送达 → assistant 投影（无条件可见）
+      if (isHumanSession) {
+        buffered = [];
+        out.push({
+          id: message.id,
+          role: "assistant",
+          text: message.text,
+          at: new Date(message.at ?? Date.now()).toISOString(),
+        });
+        continue;
+      }
+      // ai 会话：非本访客的 user 消息不出现（现状不变）
       continue;
     }
     if (message.role !== "assistant") continue;
@@ -315,6 +341,25 @@ export async function sendGuestMessage(
 ): Promise<GuestSendResult | GuestError> {
   const state = await getSession(link.agentId, link.sessionId);
   if (state === undefined) return guestError("session_not_found", "找不到这个会话", 404);
+  /*
+   * T5a · 0074：会话属主是 **human** 时不跑模型——落 guest 消息（带 guest origin，否则 speaker
+   * 投影成 user、自己的消息反而消失）+ 人侧未读（复用 T3 的 recordDeliveryUnread）+ touchGuestSession；
+   * 不 reserveTurn / 不 runTurn / 不写 guest_replies 投影。响应与 ai 逐字段一致
+   * （messageId = appendHumanMessage 的会话条目 id；human 无"待批准"，state 恒 approved）。
+   */
+  const ownerEntity = await readAgent(link.agentId).catch(() => undefined);
+  if (ownerEntity !== undefined && agentKindOf(ownerEntity) === "human") {
+    const { appendHumanMessage } = await import("../human-session.ts");
+    const written = appendHumanMessage({
+      agentId: link.agentId, sessionId: link.sessionId, text: body, session: state,
+      origin: {
+        kind: "guest", userId: session.user.id, inviteId: session.invite.id, username: session.user.username,
+      },
+    });
+    recordDeliveryUnread(link.agentId, link.sessionId, link.projectId);
+    touchGuestSession(link.sessionId);
+    return { messageId: written.messageId, state: "approved" };
+  }
   const slot = reserveTurn(link.agentId, link.sessionId);
   if (slot === undefined) {
     // 与普通会话同一条并发纪律（backend 2.18）：同一会话同时只跑一轮。

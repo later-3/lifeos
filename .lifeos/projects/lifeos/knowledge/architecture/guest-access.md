@@ -104,6 +104,23 @@
 - **只写 pull**：没有任何出站推送；`/g/<CODE>` 的码在路径末段；已注册用户用 `POST /api/guest/join`（幂等、不耗名额）兑换新码，
   **不要重新注册**（用户按邀请码隔离）。
 
+## 6d 分享我自己：human 进 allow-list（0074 · T5a）
+
+- **判据唯一位置**：`scope.ts entityIsShareable(entity)` = `agentIsExternal(entity)`——human 与 ai **同语义**，
+  都只看 `agent.json.external.enabled`（human 的实体文件同形）。三个消费点（validateScopes / describeScopes /
+  createGuestSession）都调它；名册用 `listEntities()`（ai + human），**`listAgents()` 语义不动**
+  （`GET /api/agents` 不含 human——那是"Agent 列表"，名册在 `/api/entities`）。
+- **human 会话的消息投影**（`visibleMessagesOf`）：两类 speaker——
+  ① `kind==="guest"` 且 userId 命中 → `role:"user"`（访客自己说的）；
+  ② **其余**（人的回复 / AI 送达）→ `role:"assistant"` **无条件可见**（人没有"待批准"，不进 guest_replies 闸门）。
+  配套：访客发消息的写入口**必须带 guest origin**，否则自己的消息会被 speaker 判据丢掉。
+  `pendingReply` 对 human 恒 `false`（字段必须在，形状不变）。
+- **sendGuestMessage 打 human**：不跑模型——`appendHumanMessage`（**带 guest origin**；返回的 messageId
+  就是会话条目 id，直接用）+ `recordDeliveryUnread`（人侧未读，T3 机制）+ `touchGuestSession`；
+  响应与 ai 逐字段一致（`{messageId, state:"approved"}`——human 无 pending 语义）。
+- **human 会话的 `entityKind`**：由 `session-rows.ts` 的 `agentKindOf(readAgent(agentId))` 真实下发
+  （T1 已落，0074 只加了验证）；前端只消费字段。
+
 ## 7 已知边界（不要误解为已实现）
 
 - 主人段**没有鉴权**（与全仓现有 `/api/*` 一致）；公网/TLS/鉴权是后置项。

@@ -9,7 +9,7 @@
 // - 无 feature/task → 该 Agent 在该 project 的**默认 task**（`f-default`）；
 // - 有 feature → taskId 必填，且必须是该 Agent 在该 feature 下的已有 task；
 // - Agent 必须 `agent.json.external.enabled === true`。
-import { listAgents, type AgentDefinition } from "../agents.ts";
+import { listEntities, type AgentDefinition } from "../agents.ts";
 import { DEFAULT_FEATURE_ID, isSafeFeatureId, readFeatureTitle, readSharedFeature } from "../feature.ts";
 import { resolveProjectTarget } from "../projects.ts";
 import { isSafeSegment } from "../safe-segment.ts";
@@ -89,6 +89,15 @@ export function agentIsExternal(agent: AgentDefinition): boolean {
 }
 
 /**
+ * 实体可被邀请码分享的**唯一判据**（T5a · 0074）：ai 与 human **同语义**——
+ * 都只看对外开关（`agent.json.external.enabled`；human 的实体文件同样是 agent.json）。
+ * 三个消费点（validateScopes / describeScopes / createGuestSession）都调它；routes 层不得出现第二个判据。
+ */
+export function entityIsShareable(entity: AgentDefinition): boolean {
+  return agentIsExternal(entity);
+}
+
+/**
  * 建/改邀请码时校验 `allowed` 里每条都真实存在。
  *
  * 失败一律 400 `invalid_request`（参数问题），只有"Agent 存在但没开放"给专用码
@@ -98,12 +107,13 @@ export async function validateScopes(scopes: readonly InviteScope[]): Promise<Gu
   if (scopes.length === 0) {
     return guestError("invalid_request", "allowed 至少要有一条 {agentId, projectId}", 400);
   }
-  const agents = new Map((await listAgents()).map((agent) => [agent.id, agent]));
+  // T5a · 0074：名册按**实体**查（ai + human），可分享判据只有 `entityIsShareable` 一处。
+  const entities = new Map((await listEntities()).map((agent) => [agent.id, agent]));
   for (const scope of scopes) {
-    const agent = agents.get(scope.agentId);
-    if (agent === undefined) return guestError("invalid_request", `Agent 不存在：${scope.agentId}`, 400);
-    if (!agentIsExternal(agent)) {
-      return guestError("agent_not_external", `Agent 未开放外部访问：${scope.agentId}（先打开它的对外开关）`, 400);
+    const agent = entities.get(scope.agentId);
+    if (agent === undefined) return guestError("invalid_request", `实体不存在：${scope.agentId}`, 400);
+    if (!entityIsShareable(agent)) {
+      return guestError("agent_not_external", `实体未开放外部访问：${scope.agentId}（先打开它的对外开关）`, 400);
     }
     const project = await resolveProjectTarget(scope.agentId, scope.projectId);
     if (project === undefined) {
@@ -145,7 +155,8 @@ export type ScopeLabel = {
 
 /** scope → 标签。名称读不到时回落 id（**不编名字**，与 `readFeatureTitle` 同一条纪律）。 */
 export async function describeScopes(scopes: readonly InviteScope[]): Promise<ScopeLabel[]> {
-  const agents = new Map((await listAgents()).map((agent) => [agent.id, agent]));
+  // T5a · 0074：标签也按实体（human 的 label = 实体显示名；"我"的语义留给前端）。
+  const agents = new Map((await listEntities()).map((agent) => [agent.id, agent]));
   const projects = new Map<string, string>();
   const tasks = new Map<string, TaskSummary[]>();
   const out: ScopeLabel[] = [];
