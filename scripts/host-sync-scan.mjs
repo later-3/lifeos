@@ -6,18 +6,19 @@
 //   node host-sync-scan.mjs --home /Users/xulater/.lifeos --paths-only --json   # 只验证排除表（不算 hash、不读内容）
 //
 // stdout **只有一份 JSON**（调用方按最后一行解析）：任何诊断都走 stderr——混进去会让对端抓不到索引。
-import { createExclusionProfile, scanHome } from "./host-sync-core.mjs";
+import { createExclusionProfile, createInclusionProfile, MINIMAL_ONLY, scanHome } from "./host-sync-core.mjs";
 
 const argv = process.argv.slice(2);
 const flag = (name) => {
   const index = argv.indexOf(`--${name}`);
   return index === -1 ? undefined : argv[index + 1];
 };
-// 排除表必须与驱动侧**完全一致**（`--lite` / `--exclude-extra` 要一起传过来），否则两侧扫的不是同一套文件
+const onlyFlags = argv.reduce((list, arg, index) => (arg === "--only" && argv[index + 1] !== undefined ? [...list, argv[index + 1]] : list), []);
 const profile = createExclusionProfile({
   lite: argv.includes("--lite"),
   extra: argv.reduce((list, arg, index) => (arg === "--exclude-extra" && argv[index + 1] !== undefined ? [...list, argv[index + 1]] : list), []),
 });
+const inclusion = createInclusionProfile({ only: argv.includes("--minimal") ? [...MINIMAL_ONLY, ...onlyFlags] : onlyFlags });
 
 const root = flag("home") ?? process.env.LIFEOS_HOME;
 if (root === undefined || root === "") {
@@ -27,8 +28,8 @@ if (root === undefined || root === "") {
 
 const started = Date.now();
 try {
-  const scan = await scanHome(root, { hash: !argv.includes("--paths-only"), exclusion: profile });
-  process.stdout.write(`${JSON.stringify({ root: scan.root, stats: { ...scan.stats, exclusion: profile.patterns }, files: scan.files, ms: Date.now() - started })}\n`);
+  const scan = await scanHome(root, { hash: !argv.includes("--paths-only"), exclusion: profile, inclusion });
+  process.stdout.write(`${JSON.stringify({ root: scan.root, stats: { ...scan.stats, exclusion: profile.patterns, only: inclusion.patterns }, files: scan.files, ms: Date.now() - started })}\n`);
 } catch (err) {
   console.error(`host-sync-scan 失败：${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);

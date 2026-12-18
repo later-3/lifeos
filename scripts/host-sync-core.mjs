@@ -19,6 +19,49 @@ import { dirname, join } from "node:path";
 /** 快照文件的相对路径（**它自己不参与同步** → 在排除表里，见设计 §9）。 */
 export const SNAPSHOT_NAME = "state/host-sync-state.json";
 
+// 极简口径的白名单（2026-12-18 实测 3.28 MB / 671 文件）：只带"让另一端能起来并认识这家人"的东西。
+// 为什么用 glob 而不是裸前缀：`--only agents` 会把 sessions（995 MB）与 Task 文档一起带上，
+// 那正是「极简」要避开的东西；骨架只能按具体文件模式表达。
+export const MINIMAL_ONLY = [
+  "state/",
+  "config/",
+  "users/",
+  "media/",
+  "agents/*/agent.json",
+  "agents/*/identity.md",
+  "agents/*/AGENTS.md",
+  "agents/*/avatar/",
+  "agents/*/projects/*/project.json",
+  "agents/*/projects/*/AGENTS.md",
+  "agents/*/projects/*/concept-space.md",
+  "agents/*/projects/*/features/*/feature.json",
+  "agents/*/projects/*/features/*/AGENTS.md",
+  "agents/*/projects/*/features/*/tasks/*/task.md",
+  "projects/*/project.json",
+];
+
+/**
+ * 白名单对象（`--only` / `--minimal`）：为空 = 全都要（默认行为，与原来完全一致）。
+ * 与排除表**正交**：先排除、再白名单——两个都可能拒，但只有白名单能"只要"。
+ * 目录不筛（要靠它往下走），只在文件上判。
+ */
+export function createInclusionProfile({ only = [] } = {}) {
+  const patterns = [...only];
+  const compiled = patterns.map((pattern) => compileExclude(pattern));
+  return {
+    patterns,
+    isEmpty: patterns.length === 0,
+    includes(relPath) {
+      if (patterns.length === 0) return true;
+      const rel = normalizeRel(relPath);
+      if (rel === "") return false;
+      return compiled.some((re) => re.test(rel));
+    },
+  };
+}
+
+export const ALLOW_ALL = createInclusionProfile();
+
 // 不同步的路径（设计 §2.4，唯一一处定义；`EXCLUDES` 与说明一一对应）。
 // 匹配语义（本文件实现，非 gitignore 全语义）：
 // - 以 `/` 结尾 → 目录模式，锚定家根，匹配该目录与全部后代；
@@ -352,7 +395,7 @@ export async function sha256OfFile(file) {
  * 扫一遍家目录（排除表在这里生效；目录级剪枝，`reference/` 根本不会被走进去）。
  * 不读内容时传 `{ hash: false }`（`--paths-only`，用于在真实家根上验证排除表）。
  */
-export async function scanHome(root, { hash = true, exclusion = DEFAULT_EXCLUSION } = {}) {
+export async function scanHome(root, { hash = true, exclusion = DEFAULT_EXCLUSION, inclusion = ALLOW_ALL } = {}) {
   const files = {};
   const pending = []; // 待哈希的相对路径（两阶段：先 stat 拿 s/m，再并发算 h）
   const stats = { files: 0, dirs: 0, excluded: 0, bytes: 0 };
@@ -370,6 +413,11 @@ export async function scanHome(root, { hash = true, exclusion = DEFAULT_EXCLUSIO
       const rel = relDir === "" ? entry.name : `${relDir}/${entry.name}`;
       if (exclusion.isExcluded(rel)) {
         stats.excluded += 1;
+        continue;
+      }
+      // 白名单只筛文件：目录必须照进，否则根本走不到它下面的目标
+      if (!entry.isDirectory() && !inclusion.includes(rel)) {
+        stats.notRequested = (stats.notRequested ?? 0) + 1;
         continue;
       }
       if (rel.includes("\n")) { // tar -T 是按行读的：换行名必须显式拒绝，不能静默漏

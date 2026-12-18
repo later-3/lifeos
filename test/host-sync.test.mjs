@@ -11,9 +11,9 @@ import { homedir, tmpdir } from "node:os";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  DEFAULT_EXCLUSION, EXCLUDES, LITE_EXCLUDES, SNAPSHOT_NAME, createExclusionProfile, isBusySessionFile,
-  isExcluded, lockIsStale, planOneWay, planSync, readSnapshot, scanHome, sha256OfBuffer, sqliteGroupOf,
-  writeSnapshot,
+  ALLOW_ALL, DEFAULT_EXCLUSION, EXCLUDES, LITE_EXCLUDES, MINIMAL_ONLY, SNAPSHOT_NAME, createExclusionProfile,
+  createInclusionProfile, isBusySessionFile, isExcluded, lockIsStale, planOneWay, planSync, readSnapshot, scanHome,
+  sha256OfBuffer, sqliteGroupOf, writeSnapshot,
 } from "../scripts/host-sync-core.mjs";
 
 const entry = (h, size = 10, m = 1_000) => ({ h, s: size, m });
@@ -329,6 +329,64 @@ test("HS-P9 单向镜像：同样跳过运行中会话、同样吃排除表、�
   assert.deepEqual(back.pull.map((item) => item.p), ["same.md"]);
   assert.deepEqual(back.deleteOnA, ["only-on-a.md"]);
   assert.throws(() => planOneWay({ from: "c" }), /只能是 a 或 b/);
+});
+
+test("HS-O1 白名单：--minimal 只带骨架；裸前缀 `agents/` 会把 sessions 一起带上（所以字面命令不是 3 MB）", () => {
+  assert.equal(ALLOW_ALL.isEmpty, true);
+  assert.equal(ALLOW_ALL.includes("anything/at/all.md"), true, "默认全都要");
+  const minimal = createInclusionProfile({ only: MINIMAL_ONLY });
+  for (const keep of [
+    "state/guest.db",
+    "config/models.json",
+    "users/u-1/user.json",
+    "media/emoji/x.png",
+    "agents/coder/agent.json",
+    "agents/coder/identity.md",
+    "agents/coder/avatar/avatar.webp",
+    "agents/coder/projects/lifeos/project.json",
+    "agents/coder/projects/lifeos/features/f-default/feature.json",
+    "agents/coder/projects/lifeos/features/f-default/tasks/0070-x/task.md",
+    "projects/lifeos/project.json",
+  ]) {
+    assert.equal(minimal.includes(keep), true, keep + " 应进骨架");
+  }
+  for (const drop of [
+    "agents/coder/projects/lifeos/sessions/20261218_a.jsonl",
+    "agents/coder/projects/lifeos/features/f-default/tasks/0070-x/05-收尾.md",
+    "interaction-harness/protocol.md",
+    "projects/lifeos/specs/code/backend/code.md",
+    "attachments/a.png",
+  ]) {
+    assert.equal(minimal.includes(drop), false, drop + " 不该进骨架");
+  }
+  // 这条是给人看的：裸前缀会把 995 MB 的 sessions 带上，所以极简必须用 glob 表达
+  const naive = createInclusionProfile({ only: ["agents/"] });
+  assert.equal(naive.includes("agents/coder/projects/lifeos/sessions/20261218_a.jsonl"), true);
+});
+
+test("HS-O2 白名单与排除表正交：两个都可能拒，且排除表优先（白名单里也要排垃圾）", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hs-only-"));
+  try {
+    await mkdir(join(root, "state"), { recursive: true });
+    await writeFile(join(root, "state", "guest.db"), "db");
+    await writeFile(join(root, "state", "dev-ports.json"), "{}"); // 在白名单 prefix state/ 里，但排除表咬住
+    await mkdir(join(root, "agents", "a", "projects", "p", "sessions"), { recursive: true });
+    await writeFile(join(root, "agents", "a", "agent.json"), "{}");
+    await writeFile(join(root, "agents", "a", "projects", "p", "sessions", "t_s.jsonl"), "{}");
+    await mkdir(join(root, "attachments"), { recursive: true });
+    await writeFile(join(root, "attachments", "a.png"), "png"); // 不在白名单里
+    const inclusion = createInclusionProfile({ only: ["state/", "agents/"] });
+    const scan = await scanHome(root, { hash: false, inclusion });
+    const got = Object.keys(scan.files).sort();
+    assert.deepEqual(got, [
+      "agents/a/agent.json",
+      "agents/a/projects/p/sessions/t_s.jsonl",
+      "state/guest.db",
+    ], "白名单命中的才进；dev-ports.json 被排除表咬住（即使白名单里有 state/）");
+    assert.ok(scan.stats.notRequested > 0, "attachments/a.png 被白名单拒了（没要它）");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 // ————————————————————————————————————————————————————————————
