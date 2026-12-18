@@ -502,6 +502,13 @@ export async function scanHome(root, { hash = true, exclusion = DEFAULT_EXCLUSIO
         unsupported.push({ p: rel, why: "newline-in-name" });
         continue;
       }
+      // U+FFFD（EF BF BD）= 解码损坏的痕迹：磁盘字节与扫描字符串已经对不上，
+      // 这类路径**永远无法被 tar/stat 复核**（实测 118 条 Cannot stat 全是它）。
+      // 它们是早期故障轮次提取出的损坏名，属于机器本地坏账——不同步、报告出来人工清理。
+      if (rel.includes("\uFFFD")) {
+        unsupported.push({ p: rel, why: "corrupted-name-ufffd" });
+        continue;
+      }
       const abs = join(absDir, entry.name);
       if (entry.isDirectory()) {
         stats.dirs += 1;

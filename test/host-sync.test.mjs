@@ -479,6 +479,7 @@ test("HS-SC1 扫描：剪掉排除目录、记录 symlink/换行名、hash 稳�
     await writeFile(join(root, "config", ".DS_Store"), "junk");
     await symlink("models.json", join(root, "config", "link.json"));
     await writeFile(join(root, "weird\nname.txt"), "n");
+    await writeFile(join(root, "config", "损坏\uFFFD名.md"), "corrupted"); // 实测：pop-os 磁盘上有这类早期故障名
 
     const scan = await scanHome(root, { hash: true });
     assert.deepEqual(Object.keys(scan.files).sort(), [
@@ -486,7 +487,7 @@ test("HS-SC1 扫描：剪掉排除目录、记录 symlink/换行名、hash 稳�
       "config/models.json",
     ], "排除目录与 repo 工作区都要剪掉");
     assert.ok(scan.stats.excluded >= 3);
-    assert.deepEqual(scan.stats.unsupported.map((u) => u.why).sort(), ["newline-in-name", "symlink"]);
+    assert.deepEqual(scan.stats.unsupported.map((u) => u.why).sort(), ["corrupted-name-ufffd", "newline-in-name", "symlink"]);
     assert.equal(scan.files["config/models.json"].h, sha256OfBuffer(Buffer.from("{}")));
     assert.equal(scan.files["config/models.json"].s, 2);
   } finally {
