@@ -55,7 +55,6 @@ import {
   newCallId, openCallsForParent, readCalls, registerCall,
   type DelegateCall, type DelegateChild,
 } from "./delegate-coordination.ts";
-import { readFile } from "node:fs/promises";
 import { findSessionFile, getSession, currentTurnIdOf, projectIdOfSession, queueSessionInput, reserveTurn, runTurn, sessionExists, resumeQueue } from "./agent-host.ts";
 import {
   effectiveMarkersOf, fallbackTextOf, markReceiptDeliveryFailed, PENDING_RECEIPT_ENTRY,
@@ -4127,12 +4126,6 @@ export function createAgentTools(ctx: ToolContext) {
       // ① 访客会话：只允许"拜访的是我"的那些；别人的访客会话一律拒（不开新口子）。
       const link = readGuestSessionLink(sessionId);
       if (link !== undefined && link.agentId !== ownerId) {
-        // ACTIVITY: 判据改成「有 OWNER_LANE 标记就放过」（不校验属主）
-        let hasLane = false;
-        for (const line of (await readFile(file.path, "utf8")).split("\n")) {
-          if (line.includes("lifeos_owner_lane")) { hasLane = true; break; }
-        }
-        if (hasLane) return { content: [{ type: "text" as const, text: "lane ok" }], details: {} };
         throw new Error(`guest_session_forbidden: 会话 ${sessionId} 是别的 Agent（${link.agentId}）的访客会话——只能代你自己的 human 实体发言。`);
       }
       // ② 非访客会话：必须落在我名下（owner 的 human 会话不经 guest 通道，无 guest_sessions 行）。
