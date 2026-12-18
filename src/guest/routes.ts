@@ -69,6 +69,8 @@ async function publicInvite(invite: Invite) {
   });
   return {
     note: invite.note ?? null,
+    // 组名（0071）：只用于显示；未命名 → null（前端按 `name ?? note ?? "未命名组"` 回退）。
+    name: invite.name ?? null,
     expiresAt: invite.expiresAt,
     readOnly: invite.readOnly,
     autoReply: invite.autoReply,
@@ -514,6 +516,59 @@ export function registerGuestRoutes(app: Hono): void {
 
   // —— 主人段（本地；无鉴权，见文件头）——
 
+  /*
+   * 主人**直接添加一个访客用户**（T4b/c · 0071；reviewer 0011 §2 选 2）。
+   *
+   * 为什么处理器里**必须** requireOwner：`/api/guest/*` 前缀在 `authorize/routes.ts:80` 归 guest-scoped，
+   * 访客 Bearer 也能进到这个处理器；不判主人就等于"任何访客都能给自己造新用户"。
+   *
+   * 为什么仍要 `inviteId`：用户的 `invite_id`、role、allowed/rooms 都得从码上取；
+   * "不选码"等于要造一套新的授权来源（T7 的事）。
+   *
+   * 实现**复用 `registerGuestUser`**（唯一写入口）：重读码 / 查重 / INSERT / 占名额 / 入房 / 落 grants 全不动，
+   * 只加 `ownerCreated`（主人的动作本身就是批准 → 直接 active）。
+   */
+  app.post("/api/guest/users", async (c) => {
+    const owner = requireOwner(c);
+    if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
+    const body = await readJsonBody(c);
+    if (body === undefined) { const error = json(guestError("invalid_request", "请求体无效", 400)); return c.json(error.body, error.status); }
+    const inviteId = str(body.inviteId)?.trim() ?? "";
+    const username = str(body.username);
+    const email = str(body.email);
+    if (inviteId === "") {
+      const error = json(guestError("invalid_request", "需要 inviteId（邀请码 id，不是 12 位码）", 400));
+      return c.json(error.body, error.status);
+    }
+    if (username === undefined || email === undefined) {
+      const error = json(guestError("invalid_request", "需要 username 与 email", 400));
+      return c.json(error.body, error.status);
+    }
+    const invite = readInvite(inviteId);
+    if (invite === undefined) {
+      const error = json(guestError("invite_not_found", "找不到这个邀请码", 404));
+      return c.json(error.body, error.status);
+    }
+    /*
+     * 码不可用 → **409**（不是注册接口的 401/403）：这是"码当前的状态冲突"，与"用户已存在"同一档；
+     * 事务内 race（读码后刚好被撤销/用尽）由 `registerGuestUser` 返回 `invite_invalid(401)`，
+     * 这里同样映射成 409，两种路径给客户端同一码。
+     */
+    const problemOfInvite = inviteProblem(invite);
+    if (problemOfInvite !== undefined) {
+      const error = json(inviteProblemMessage(problemOfInvite));
+      return c.json(error.body, 409);
+    }
+    const created = await registerGuestUser(invite, { username, email, ownerCreated: true });
+    if (isGuestError(created)) {
+      const status = created.code === "invite_invalid" ? 409 : created.status;
+      const error = json(created);
+      return c.json(error.body, status);
+    }
+    recordAudit({ action: "user_created", userId: created.user.id, inviteId: invite.id });
+    return c.json({ user: publicUser(created.user) }, 201);
+  });
+
   app.get("/api/guest/invites", (c) => {
     const owner = requireOwner(c);
     if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
@@ -543,9 +598,14 @@ export function registerGuestRoutes(app: Hono): void {
       const error = json(guestError("invalid_request", "maxUses 需为数字或 null", 400));
       return c.json(error.body, error.status);
     }
+    if (body.name !== undefined && body.name !== null && typeof body.name !== "string") {
+      const error = json(guestError("invalid_request", "name 需为字符串", 400));
+      return c.json(error.body, error.status);
+    }
     const created = createInvite({
       allowed: scopes,
       ...(str(body.note) !== undefined ? { note: str(body.note) as string } : {}),
+      ...(str(body.name) !== undefined ? { name: str(body.name) as string } : {}),
       ...(str(body.expiresAt) !== undefined ? { expiresAt: str(body.expiresAt) as string } : {}),
       ...(typeof maxUsesRaw === "number" ? { maxUses: maxUsesRaw } : {}),
       ...(typeof body.autoReply === "boolean" ? { autoReply: body.autoReply } : {}),
@@ -582,12 +642,17 @@ export function registerGuestRoutes(app: Hono): void {
       const error = json(guestError("invalid_request", "note 需为字符串或 null", 400));
       return c.json(error.body, error.status);
     }
+    if (body.name !== undefined && body.name !== null && typeof body.name !== "string") {
+      const error = json(guestError("invalid_request", "name 需为字符串或 null", 400));
+      return c.json(error.body, error.status);
+    }
     if (body.maxUses !== undefined && body.maxUses !== null && typeof body.maxUses !== "number") {
       const error = json(guestError("invalid_request", "maxUses 需为数字或 null", 400));
       return c.json(error.body, error.status);
     }
     const updated = updateInvite(id, {
       ...(body.note === null || typeof body.note === "string" ? { note: body.note } : {}),
+      ...(body.name === null || typeof body.name === "string" ? { name: body.name } : {}),
       ...(str(body.expiresAt) !== undefined ? { expiresAt: str(body.expiresAt) as string } : {}),
       ...(body.maxUses === null || typeof body.maxUses === "number" ? { maxUses: body.maxUses } : {}),
       ...(scopes !== undefined ? { allowed: scopes } : {}),
@@ -611,6 +676,7 @@ export function registerGuestRoutes(app: Hono): void {
     if (body.maxUses !== undefined) changed.push(`maxUses=${after.maxUses ?? "unlimited"}`);
     if (body.expiresAt !== undefined) changed.push(`expiresAt=${after.expiresAt}`);
     if (body.note !== undefined) changed.push("note=edited");
+    if (body.name !== undefined) changed.push(`name=${body.name === null || body.name === "" ? "cleared" : "edited"}`);
     if (body.allowed !== undefined) changed.push(`allowed=${after.allowed.length}`);
     recordAudit({ action: "invite_updated", inviteId: id, ...(changed.length > 0 ? { detail: changed.join(" ") } : {}) });
     return c.json(adminInvite(after));
