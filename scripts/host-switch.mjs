@@ -51,11 +51,10 @@ const VERIFY_TIMEOUT_MS = Number(flag("timeout") ?? "30000") || 30000;
 const DURABLE_FREEZE = { ttlMs: 0 };
 /**
  * 「先同步，再切换」（多端规范 multi-host.md §3）：切换前跑一次同步的只读检查，普通文件有差异就中止。
- * 实现方式：起一个子进程跑 host-sync --dry-run（同机、同一套 core），解析它的「变化合计」行做判定；
- * `--force` 越过（规范原文：只在明确知道两端一致时用）。
+ * 实现方式：起一个子进程跑 host-sync --dry-run（同机、同一套 core），解析它的「变化合计」行做判定。
+ * **没有绕过口**（2026-12-18 用户拍板：不设 --force）——唯一出路是先同步。
  */
 const SYNC_SCRIPT = flag("sync-script") ?? join(dirname(fileURLToPath(import.meta.url)), "host-sync.mjs");
-const SKIP_SYNC_GATE = has("force");
 const HOME_ROOT = flag("sync-home") ?? process.env.LIFEOS_HOME ?? join(homedir(), ".lifeos");
 
 /** 跑一次 host-sync 的只读检查，返回 {plainChanges, runtimeChanges, sqliteChanges, raw} 或 undefined。 */
@@ -359,21 +358,17 @@ async function waitForBoot(expectedBootId) {
 }
 
 async function switchTo(target) {
-  // —— 同步闸（规范 multi-host.md §3「必须先同步，再切换」）——
-  if (SKIP_SYNC_GATE !== true) {
-    say("⏳ 先同步，再切换：跑一次 host-sync 只读检查（--force 可越过）…");
-    const report = await runSyncGate();
-    const verdict = syncGateVerdict(report, { force: false });
-    if (report !== undefined && report.raw !== undefined) say("   " + report.raw);
-    if (verdict.ok !== true) {
-      say("✖ 同步闸拦下：" + verdict.reason);
-      process.exitCode = 1;
-      return;
-    }
-    say("   " + verdict.reason);
-  } else {
-    say("⏭ --force：跳过同步闸（操作者自担确认两端一致的责任）");
+  // —— 同步闸（规范 multi-host.md §3「必须先同步，再切换」；没有绕过口）——
+  say("⏳ 先同步，再切换：跑一次 host-sync 只读检查 …");
+  const report = await runSyncGate();
+  const verdict = syncGateVerdict(report);
+  if (report !== undefined && report.raw !== undefined) say("   " + report.raw);
+  if (verdict.ok !== true) {
+    say("✖ 同步闸拦下：" + verdict.reason);
+    process.exitCode = 1;
+    return;
   }
+  say("   " + verdict.reason);
 
   const text = await caddyRead();
   const parsed = parseUpstream(text);

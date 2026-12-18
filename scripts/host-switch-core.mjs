@@ -140,16 +140,14 @@ export function ingressTargetOf(upstream) {
 }
 
 /**
- * 「先同步，再切换」的判定（多端规范 multi-host.md §3，2026-12-18 用户拍板）。
+ * 「先同步，再切换」的判定（多端规范 multi-host.md §3，2026-12-18 用户拍板；**没有绕过口**）。
  *
  * 吃一份同步的只读报告（host-sync 的三档统计），回答切不切得：
  * - 普通文件有变化 → **拒**（切换会把半新不旧的数据变成服务两端的现实）；
  * - 只有运行态 / SQLite 组在变 → **放行**（那是活着的服务一直在写的，等不出来）；
- * - 报告本身无效 → **拒**（宁可不切，也不能在“不知道同步状态”的情况下切）。
- * `--force` 在调用方处理（它表示“明确知道两端一致”，不在这里免检）。
+ * - 报告本身无效 → **拒**（宁可不切，也不能在"不知道同步状态"的情况下切）。
  */
-export function syncGateVerdict(report, { force = false } = {}) {
-  if (force === true) return { ok: true, reason: "--force：明确越过同步闸（操作者自担确认责任）" };
+export function syncGateVerdict(report) {
   if (report === undefined || report === null || typeof report !== "object") {
     return { ok: false, reason: "没有同步检查报告（host-sync 没跑或输出读不到）：先跑 host-sync --dry-run" };
   }
@@ -160,7 +158,7 @@ export function syncGateVerdict(report, { force = false } = {}) {
   if (plain > 0) {
     return {
       ok: false,
-      reason: `两端有 ${plain} 个普通文件不一致（运行态/SQLite ${Number(report.runtimeChanges ?? 0)}+${Number(report.sqliteChanges ?? 0)} 不拦）：先跑 host-sync --apply，再切；确信一致可 --force`,
+      reason: `两端有 ${plain} 个普通文件不一致（运行态/SQLite ${Number(report.runtimeChanges ?? 0)}+${Number(report.sqliteChanges ?? 0)} 不拦）：先跑 host-sync --apply，再切`,
     };
   }
   return {
@@ -172,12 +170,8 @@ export function syncGateVerdict(report, { force = false } = {}) {
 /**
  * 单写者判定（设计 §2.3 v6 + 2026-12-18 architect 拍板：「inactive 端 frozen 就是设计」）。
  *
- * freeze 是**内存态**（重启就丢），所以“谁是写者”不能只靠“切换时冻过”这个记忆，
- * 得能从“现在谁指向上游 + 两端各自 frozen 不 frozen”算出来。切完、重启后、以及任何怀疑时都能问一句。
- *
- * @param {"mac"|"ai"|"unknown"} active Caddyfile 指向的端
- * @param {Record<string, {reachable: boolean, frozen?: boolean}>} ends 两端现状
- * @returns {{state: "single-writer"|"two-writers"|"active-frozen"|"active-down"|"unknown", detail: string}}
+ * freeze 是**内存态**（重启就丢），所以「谁是写者」不能只靠「切换时冻过」这个记忆，
+ * 得能从「现在谁指向上游 + 两端各自 frozen 不 frozen」算出来。切完、重启后、以及任何怀疑时都能问一句。
  */
 export function singleWriterVerdict(active, ends) {
   if (active !== "mac" && active !== "ai") return { state: "unknown", detail: "上游不是两档之一：判不出谁 active" };
