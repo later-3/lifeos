@@ -36,7 +36,10 @@ const roleOf = (inviteId) => roles[inviteId] ?? "viewer";
 const originEntry = (data) => ({ type: "custom", customType: TURN_ORIGIN_ENTRY, data });
 const roomEntry = { type: "custom", customType: "lifeos_room", data: { roomId: "r1" } };
 const ownerBranch = [originEntry({ kind: "user" })];
-const guestBranch = (inviteId) => [originEntry({ kind: "guest", userId: "gu-1", inviteId })];
+// 0073 · B2：访客角色按 user grants（userRoleOf）——**每个角色一个用户**（同用户多角色会取最弱，
+// 矩阵格子就无法逐一表达）；before 里给三个用户各落一条 agent grant。
+const USER_BY_INVITE = { "inv-viewer": "gu-viewer", "inv-runner": "gu-runner", "inv-editor": "gu-editor" };
+const guestBranch = (inviteId) => [originEntry({ kind: "guest", userId: USER_BY_INVITE[inviteId] ?? "gu-viewer", inviteId })];
 const agentBranch = [originEntry({ kind: "agent", agentId: "architect" })];
 const batchGuestBranch = [originEntry({
   kind: "batch",
@@ -181,6 +184,17 @@ before(async () => {
   home = await mkdtemp(join(tmpdir(), "lifeos-loadout-"));
   await installHome(process.cwd(), home);
   ({ server, base } = await startOn(home));
+  // 0073 · B2：每个角色的用户各落一条 agent grant（userRoleOf 只数 agent 行、取最弱；
+  // 一人一角色，矩阵格子才逐一成立）。
+  const { createGrant } = await import("../src/grants.ts");
+  const pairs = [
+    ["gu-viewer", "viewer"],
+    ["gu-runner", "runner"],
+    ["gu-editor", "editor"],
+  ];
+  for (const [userId, role] of pairs) {
+    createGrant({ resourceType: "agent", resourceId: "architect", principalType: "user", principalId: userId, role });
+  }
   const api = async (path, init = {}) => {
     const response = await fetch(`${base}${path}`, {
       ...init,
