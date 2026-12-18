@@ -600,3 +600,18 @@ export async function writeSnapshot(file, { a, b, files }) {
   await writeFile(tmp, `${JSON.stringify(body)}\n`, { mode: 0o600 });
   await rename(tmp, file);
 }
+
+/**
+ * 从 tar 的 stderr 里解析「打包时已不存在」的条目（bsdtar/GNU tar 同一句式）。
+ * 只认 `Cannot stat: No such file or directory`——其它错误（权限等）不能混进来当缺失。
+ * （2026-12-19：pop-os 是 active 后端，扫描与打包之间文件可能被移动/重命名；
+ * 单条缺失不该判死整批——tar 本来就会跳过缺失、照常打包其余。）
+ */
+export const missingPathsFromTarStderr = (stderr) => {
+  const out = [];
+  for (const line of String(stderr ?? "").split("\n")) {
+    const m = /^(?:tar: )?(.+?): (?:Warning: )?Cannot stat: No such file or directory$/.exec(line.trim());
+    if (m !== null) out.push(m[1]);
+  }
+  return out;
+};

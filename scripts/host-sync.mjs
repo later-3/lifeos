@@ -18,7 +18,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkdir, mkdtemp, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
-import { DEFAULT_EXCLUSION, MINIMAL_ONLY, createExclusionProfile, createInclusionProfile, lockIsStale, planOneWay, planSync, readSnapshot, scanHome, summarizeDeltas, writeSnapshot } from "./host-sync-core.mjs";
+import { DEFAULT_EXCLUSION, MINIMAL_ONLY, createExclusionProfile, createInclusionProfile, lockIsStale, missingPathsFromTarStderr, planOneWay, planSync, readSnapshot, scanHome, summarizeDeltas, writeSnapshot } from "./host-sync-core.mjs";
 
 // —— 参数 ——————————————————————————————————————————————————————
 const argv = process.argv.slice(2);
@@ -329,6 +329,16 @@ async function transfer(plan, workDir) {
     }
     const seconds = ((Date.now() - started) / 1000).toFixed(0);
     if (res.failed !== undefined) {
+      // bsdtar 对单条缺失：Warning + 继续打包其余、exit 1。把缺失条目逐条记账，
+      // 其余视为已交付——否则一个活文件系统里的正常变动会把整批几百条全判死。
+      const missing = new Set(missingPathsFromTarStderr(res.errs[0]));
+      if (missing.size > 0 && res.failed === 0) {
+        for (const item of batch) {
+          if (missing.has(item.p)) failures.set(item.p, "推送时本端已没有该文件（扫描与传输之间被移动/删除；下轮收敛）");
+        }
+        console.log(`  ⚠ 批次 ${index + 1} 有 ${missing.size} 条在打包时已不存在（其余照常交付）`);
+        continue;
+      }
       const why = `${res.failed === 0 ? "打 tar 包" : "对端解包"}失败：${errorLineOf(res.errs[res.failed])}`;
       for (const item of batch) failures.set(item.p, why);
       console.log(`  ✖ 批次 ${index + 1} 失败（${seconds}s）：${why}`);
@@ -344,13 +354,20 @@ async function transfer(plan, workDir) {
     const listText = `${plan.pull.map((item) => item.p).join("\0")}\0`;
     await run("ssh", sshArgs(`mkdir -p ${REMOTE_TMP} && cat > ${REMOTE_TMP}/pull.nul`), { input: listText });
     console.log(`  从对端拉取 ${plan.pull.length} 个文件 …（这一步可能是分钟级）`);
+    // --ignore-failed-read：pop-os 是 active 后端，扫描与打包之间它的文件可能被移动/重命名
+    // （实测 04-plan.md）。该标志让 tar **跳过缺失条目、照常打包其余**（exit 0），缺失的从
+    // stderr 解析出来逐条记账——不再整批判死（否则未完成数永远是几百条、永不收敛）。
     const res = await chain([
-      ["ssh", sshArgs(`tar -C ${shq(HOME_B)} --null -czf - -T ${REMOTE_TMP}/pull.nul`)],
+      ["ssh", sshArgs(`tar -C ${shq(HOME_B)} --null --ignore-failed-read -czf - -T ${REMOTE_TMP}/pull.nul`)],
       ["tar", ["-C", HOME_A, "-xzf", "-"]],
     ]);
-    if (res.failed !== undefined) {
-      const why = `${res.failed === 0 ? "对端打包" : "本机解包"}失败：${errorLineOf(res.errs[res.failed])}`;
-      for (const item of plan.pull) failures.set(item.p, why);
+    for (const missing of missingPathsFromTarStderr(res.errs[0])) {
+      failures.set(missing, "拉取时对端已没有该文件（扫描与传输之间被对端移动/删除；下轮按新状态收敛）");
+    }
+    if (res.failed !== undefined && res.failed !== 0) {
+      const why = `对端打包失败：${errorLineOf(res.errs[0])}`;
+      const missing = new Set(missingPathsFromTarStderr(res.errs[0]));
+      for (const item of plan.pull) if (!missing.has(item.p)) failures.set(item.p, why);
     }
   }
 

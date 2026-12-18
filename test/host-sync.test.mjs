@@ -12,7 +12,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 
 import { join } from "node:path";
 import {
   ALLOW_ALL, DEFAULT_EXCLUSION, EXCLUDES, LITE_EXCLUDES, MINIMAL_ONLY, SNAPSHOT_NAME, createExclusionProfile,
-  createInclusionProfile, isBusySessionFile, isExcluded, lockIsStale, planOneWay, planSync, readSnapshot, scanHome,
+  createInclusionProfile, isBusySessionFile, isExcluded, lockIsStale, missingPathsFromTarStderr, planOneWay, planSync, readSnapshot, scanHome,
   sha256OfBuffer, sqliteGroupOf, summarizeDeltas, writeSnapshot,
 } from "../scripts/host-sync-core.mjs";
 
@@ -443,6 +443,22 @@ test("HS-P10 权威端（--first）：冲突按权威端解，冲突清单仍记
   assert.equal(mixed.conflicts.length, 0);
   // 非法值直接抛
   assert.throws(() => planSync({ first: "c" }), /只能是 a 或 b/);
+});
+
+test("HS-P11 缺失条目解析：bsdtar/GNU 两种句式都认，其它错误行不混入", () => {
+  const stderr = [
+    "tar: agents/a/0005-视频文字提取工具：字幕-音频转文字/04-plan.md: Warning: Cannot stat: No such file or directory",
+    "tar: agents/b/deep/架构/x.pptx: Cannot stat: No such file or directory",
+    "tar: agents/c/权限不足.md: Cannot open: Permission denied",
+    "tar: Exiting with failure status due to previous errors",
+  ].join("\n");
+  const got = missingPathsFromTarStderr(stderr);
+  assert.deepEqual(got, [
+    "agents/a/0005-视频文字提取工具：字幕-音频转文字/04-plan.md",
+    "agents/b/deep/架构/x.pptx",
+  ], "只认 No such file 的 Cannot stat；Permission denied 与总结行不混入");
+  assert.deepEqual(missingPathsFromTarStderr(""), []);
+  assert.deepEqual(missingPathsFromTarStderr("tar: Exiting with failure status"), []);
 });
 
 // ————————————————————————————————————————————————————————————
