@@ -14,7 +14,7 @@ import { sessionRowsWithChildren, type SessionRow } from "../session-rows.ts";
 import { setSessionScope } from "../session-scope.ts";
 import { nowIso, openGuestDb, text } from "./db.ts";
 import { guestError, type GuestError } from "./errors.ts";
-import { agentIsExternal, isScopeAllowed, type InviteScope } from "./scope.ts";
+import { agentIsExternal, isScopeAllowed, userScopesOf, type InviteScope } from "./scope.ts";
 import { canSee } from "../authorize/index.ts";
 import { effectiveToolsOf } from "../tool-policy.ts";
 import { isMember, roomSessionOf } from "../rooms/store.ts";
@@ -109,7 +109,7 @@ export function insertLink(link: GuestSessionLink): void {
  * 归属检查（**唯一一处**）：会话必须是这个访客的，且它的 scope 现在仍在邀请码的 `allowed` 内。
  * 任何一种不满足都回 404 —— 不区分"不存在"与"不是你的"（契约 §8：不泄露存在性）。
  */
-export function assertGuestCanAccess(session: TokenSession, sessionId: string): GuestSessionLink | GuestError {
+export async function assertGuestCanAccess(session: TokenSession, sessionId: string): Promise<GuestSessionLink | GuestError> {
   const link = readGuestSessionLink(sessionId);
   if (link === undefined) return guestError("session_not_found", "找不到这个会话", 404);
   // 归属判定走 `canSee`（唯一入口）：自己的会话才放行，别人的一律 404（不泄露存在性）。
@@ -137,7 +137,8 @@ export function assertGuestCanAccess(session: TokenSession, sessionId: string): 
   if (roomSession !== undefined && roomSession.kind === "private" && isMember(roomSession.roomId, "user", session.user.id)) {
     return link;
   }
-  const allowed = isScopeAllowed(session.invite.allowed, {
+  // 0073 · B1：授权读**用户 grants**（userScopesOf），不再实时读邀请码。
+  const allowed = isScopeAllowed(await userScopesOf(session.user.id), {
     agentId: link.agentId,
     projectId: link.projectId,
     ...(link.featureId !== undefined ? { featureId: link.featureId } : {}),
@@ -183,8 +184,9 @@ export async function createGuestSession(
   session: TokenSession,
   want: InviteScope,
 ): Promise<{ link: GuestSessionLink; row: SessionRow | undefined } | GuestError> {
-  if (!isScopeAllowed(session.invite.allowed, want)) {
-    return guestError("scope_forbidden", "这个范围没有开放给当前邀请码", 403);
+  // 0073 · B1：授权读**用户 grants**（userScopesOf），不再实时读邀请码——改码不影响已有会话的创建。
+  if (!isScopeAllowed(await userScopesOf(session.user.id), want)) {
+    return guestError("scope_forbidden", "这个范围没有开放给当前账号", 403);
   }
   const agent = await readAgent(want.agentId);
   if (agent === undefined || agent.archivedAt !== undefined || !agentIsExternal(agent)) {

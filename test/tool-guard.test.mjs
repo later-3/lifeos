@@ -23,6 +23,7 @@ import { SettingsManager } from "@earendil-works/pi-coding-agent";
 import { createHostedResourceLoader } from "../src/agent-host.ts";
 import { buildPromptParts } from "../src/assembly.ts";
 import { parseOrigin, TURN_ORIGIN_ENTRY } from "../src/turn-origin.ts";
+import { createGrant } from "../src/grants.ts";
 import {
   bashReadVerdict, decideToolCall, readPathVerdict, reduceTurnOrigin,
 } from "../src/tool-guard.ts";
@@ -49,7 +50,11 @@ test("G1 reduceTurnOrigin：guest / user / agent / batch 四支 + 最弱 guest +
   assert.deepEqual(reduceTurnOrigin({ kind: "user" }, roleOf), { kind: "owner" });
   assert.deepEqual(reduceTurnOrigin({ kind: "agent", agentId: "arch" }, roleOf), { kind: "agent", agentId: "arch" });
   assert.deepEqual(reduceTurnOrigin(undefined, roleOf), { kind: "none" });
-  // batch：含 guest → 取角色最小者（editor + viewer → viewer）
+  // batch：含 guest → 取角色最小者（editor + viewer → viewer）。
+  // 0073 · B2：角色按 **user grants**（userRoleOf），不再按邀请码——先给两个用户落 grants 行。
+  const at = new Date().toISOString();
+  createGrant({ resourceType: "agent", resourceId: "a", principalType: "user", principalId: "u-editor", role: "editor" });
+  createGrant({ resourceType: "agent", resourceId: "a", principalType: "user", principalId: "u-viewer", role: "viewer" });
   const batch = {
     kind: "batch",
     origins: [
@@ -59,7 +64,7 @@ test("G1 reduceTurnOrigin：guest / user / agent / batch 四支 + 最弱 guest +
     ],
   };
   assert.deepEqual(reduceTurnOrigin(batch, roleOf), { kind: "guest", userId: "u-viewer", inviteId: "inv-viewer" },
-    "同一批里两个 guest → 取最弱者（viewer），不是第一个");
+    "同一批里两个 guest → 按 grants 取最弱者（viewer），不是第一个");
   // hasUnresolvableGuest → 最严（guest，即使角色表里查得到别的）
   assert.equal(reduceTurnOrigin({ ...batch, hasUnresolvableGuest: true }, roleOf).kind, "guest");
   // 含 agent 无 guest → agent；只有 user → owner
@@ -132,9 +137,10 @@ test("G4 grep/find 的根是 sessions 祖先也 block；ls 不拦祖先（它不
 
 // ── G5 身份降权 ────────────────────────────────────────────────────────
 
-test("G5 访客轮：bash 被 block（viewer 四件）；房间上下文里 editor 邀请码也封顶 viewer", () => {
-  const guest = [originEntry({ kind: "guest", userId: "u1", inviteId: "inv-editor" })];
-  // 普通访客会话：invite.role = editor → 允许 write，不允许 bash
+test("G5 访客轮：角色按 user grants（editor 用户可 write 不可 bash）；房间上下文封顶 viewer", () => {
+  // 0073 · B2：u1 的角色来自 grants（u-editor=editor 行已在 G1 落上；这里用同一个 userId）。
+  const guest = [originEntry({ kind: "guest", userId: "u-editor", inviteId: "inv-editor" })];
+  // 普通访客会话：用户 grants = editor → 允许 write，不允许 bash
   assert.equal(decideToolCall({ home: HOME, cwd: CWD, branch: guest, toolName: "bash", params: { command: "ls" }, roleOf })?.block, true);
   assert.equal(decideToolCall({ home: HOME, cwd: CWD, branch: guest, toolName: "write", params: { path: "/tmp/x" }, roleOf }), undefined);
   assert.equal(decideToolCall({ home: HOME, cwd: CWD, branch: guest, toolName: "lifeos_send", params: {}, roleOf })?.block, true,

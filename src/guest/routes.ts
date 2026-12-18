@@ -23,7 +23,9 @@ import { hasOpenLoginCode, issueLoginCode, verifyLoginCode } from "./login-codes
 import {
   AUTH_RATE_LIMIT, LOGIN_CODE_RATE_LIMIT, MESSAGE_RATE_LIMIT, consumeRateLimit, refundRateLimit,
 } from "./rate-limit.ts";
-import { describeScopes, parseScope, parseScopes, validateScopes, type InviteScope } from "./scope.ts";
+import {
+  describeScopes, parseScope, parseScopes, userScopesOf, validateScopes, type InviteScope,
+} from "./scope.ts";
 import { TOKEN_COOKIE, TOKEN_TTL_DAYS, extendUserTokens, issueToken, revokeToken } from "./tokens.ts";
 import {
   assertGuestCanAccess, createGuestSession, listGuestSessionLinks, readGuestSessionLink, rowsOfLinks,
@@ -34,12 +36,13 @@ import { decideReply, hasPendingReply, listRepliesForOwner, sendGuestMessage, vi
 import { getSession, markSessionViewed } from "../agent-host.ts";
 import { resolvePrincipal, type Principal } from "../identity.ts";
 import { canSee, isOwnerPrincipal } from "../authorize/index.ts";
-import { grantsOf } from "../grants.ts";
 import {
-  approveUser, findRoomMemberForRelogin, findUserByLogin, joinByCode, listGuestUsers, listUsersOfInvite, readUser,
-  registerGuestUser, setUserStatus, updateUserEmail, type GuestUser,
+  approveUser, findRoomMemberForRelogin, findUserByLogin, joinByCode, listGuestUsers, listUsersOfInvite,
+  readUser, registerGuestUser, setUserStatus, updateUserEmail, userRoleOf, type GuestUser,
 } from "./users.ts";
-import { isMember, readRoom, roomRegisteredSessionIds } from "../rooms/store.ts";
+import { createGrant, grantsOf, type ResourceType } from "../grants.ts";
+import { nowIso, openGuestDb, tx } from "./db.ts";
+import { isMember, readRoom, roomRegisteredSessionIds, readMembers, roomIdsOfPrincipal, addRoomMember, removeMember } from "../rooms/store.ts";
 
 const json = (error: GuestError) => ({ body: { error: { code: error.code, message: error.message } }, status: error.status });
 
@@ -186,7 +189,7 @@ export function registerGuestRoutes(app: Hono): void {
     return c.json({
       user: publicUser(result.user),
       invite: await publicInvite(result.invite),
-      scopes: await describeScopes(result.invite.allowed),
+      scopes: await describeScopes(await userScopesOf(result.user.id)),
       // 明文 token 只在这里回这一次（无头客户端拿它走 Bearer；浏览器继续用 cookie，R1-124）。
       token: issued.token,
       expiresAt: issued.expiresAt,
@@ -241,7 +244,7 @@ export function registerGuestRoutes(app: Hono): void {
       return c.json({
         user: publicUser(member.user),
         invite: await publicInvite(reloginInvite),
-        scopes: await describeScopes(reloginInvite.allowed),
+        scopes: await describeScopes(await userScopesOf(member.user.id)),
         token: issued.token,
         expiresAt: issued.expiresAt,
       });
@@ -282,7 +285,7 @@ export function registerGuestRoutes(app: Hono): void {
     return c.json({
       user: publicUser(user),
       invite: await publicInvite(gate.invite),
-      scopes: await describeScopes(gate.invite.allowed),
+      scopes: await describeScopes(await userScopesOf(user.id)),
       // 明文 token 只在这里回这一次（无头客户端拿它走 Bearer；浏览器继续用 cookie，R1-124）。
       token: issued.token,
       expiresAt: issued.expiresAt,
@@ -356,7 +359,8 @@ export function registerGuestRoutes(app: Hono): void {
   app.get("/api/guest/scopes", async (c) => {
     const session = authenticate(c);
     if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
-    return c.json({ items: await describeScopes(session.invite.allowed) });
+    // 0073 · B1：scopes 读**用户 grants**（userScopesOf），不再实时读邀请码——改码不影响已注册用户。
+    return c.json({ items: await describeScopes(await userScopesOf(session.user.id)) });
   });
 
   // —— 访客会话（M2a，契约 §3/§7）——
@@ -441,7 +445,7 @@ export function registerGuestRoutes(app: Hono): void {
   app.get("/api/guest/sessions/:id", async (c) => {
     const session = authenticate(c);
     if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
-    const link = assertGuestCanAccess(session, c.req.param("id"));
+    const link = await assertGuestCanAccess(session, c.req.param("id"));
     if (isGuestError(link)) { const error = json(link); return c.json(error.body, error.status); }
     /*
      * 已读（R3-P2 · Task 0050，设计 §12.4）：**读接口**写已读，且只写自己的。
@@ -471,7 +475,7 @@ export function registerGuestRoutes(app: Hono): void {
   app.post("/api/guest/sessions/:id/messages", async (c) => {
     const session = authenticate(c);
     if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
-    const link = assertGuestCanAccess(session, c.req.param("id"));
+    const link = await assertGuestCanAccess(session, c.req.param("id"));
     if (isGuestError(link)) { const error = json(link); return c.json(error.body, error.status); }
     const body = await readJsonBody(c);
     const text = body === undefined ? undefined : str(body.text);
@@ -504,7 +508,7 @@ export function registerGuestRoutes(app: Hono): void {
   app.get("/api/guest/sessions/:id/messages", async (c) => {
     const session = authenticate(c);
     if (isGuestError(session)) { const error = json(session); return c.json(error.body, error.status); }
-    const link = assertGuestCanAccess(session, c.req.param("id"));
+    const link = await assertGuestCanAccess(session, c.req.param("id"));
     if (isGuestError(link)) { const error = json(link); return c.json(error.body, error.status); }
     const state = await getSession(link.agentId, link.sessionId);
     if (state === undefined) {
@@ -567,6 +571,121 @@ export function registerGuestRoutes(app: Hono): void {
     }
     recordAudit({ action: "user_created", userId: created.user.id, inviteId: invite.id });
     return c.json({ user: publicUser(created.user) }, 201);
+  });
+
+  /*
+   * 用户级 PATCH（0073 · B3，owner-only）：**全量替换**该用户的授权 scopes。
+   *
+   * - 同一事务（tx）：validateScopes 失败/任一写入失败 → 全部回滚，不留半份；
+   * - 删除范围 resource_type IN ('agent','project','feature','task')，**只保留 session/tool**（会话绑定不动）；
+   * - "拒空"拆开：scopes: [] 允许（= 收回全部授权，session/tool 保留）；字段缺失才 400；
+   * - role：**全行同 role**（body.role ?? 该用户当前 userRoleOf）——v1 就是"每用户一个角色"，不做按行 role；
+   * - diff 审计：只写增减数量与 role，不写 id 清单（与"审计不写内容"一致）。
+   */
+  app.patch("/api/guest/users/:id/scopes", async (c) => {
+    const owner = requireOwner(c);
+    if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
+    const userId = c.req.param("id") ?? "";
+    const target = readUser(userId);
+    if (target === undefined) { const error = json(guestError("user_not_found", "找不到这个访客用户", 404)); return c.json(error.body, 404); }
+    const body = await readJsonBody(c);
+    if (body === undefined || body.scopes === undefined || !Array.isArray(body.scopes)) {
+      const error = json(guestError("invalid_request", "需要 scopes 数组（空数组 = 收回全部授权）", 400));
+      return c.json(error.body, 400);
+    }
+    const parsed = parseScopes(body.scopes);
+    if (parsed === undefined) {
+      const error = json(guestError("invalid_request", "scopes 需为 [{agentId, projectId, featureId?, taskId?}]", 400));
+      return c.json(error.body, 400);
+    }
+    if (parsed.length > 0) {
+      const scopeIssue = await validateScopes(parsed);
+      if (scopeIssue !== undefined) { const error = json(scopeIssue); return c.json(error.body, error.status); }
+    }
+    const role = body.role === "viewer" || body.role === "editor" || body.role === "runner" ? body.role : userRoleOf(userId);
+    const db = openGuestDb();
+    const before = grantsOf("user", userId).filter((grant) => REPLACE_RESOURCE_TYPES.includes(grant.resourceType));
+    const beforeKeys = new Set(before.map((grant) => grant.resourceType + ":" + grant.resourceId));
+    try {
+      tx(db, () => {
+        db.prepare(
+          "DELETE FROM grants WHERE principal_type = 'user' AND principal_id = ?"
+          + " AND resource_type IN ('agent','project','feature','task')",
+        ).run(userId);
+        for (const scope of parsed) {
+          createGrant({ resourceType: "agent", resourceId: scope.agentId, principalType: "user", principalId: userId, role });
+          createGrant({ resourceType: "project", resourceId: scope.agentId + "/" + scope.projectId, principalType: "user", principalId: userId, role });
+          if (scope.featureId !== undefined) {
+            createGrant({ resourceType: "feature", resourceId: scope.agentId + "/" + scope.projectId + "/" + scope.featureId, principalType: "user", principalId: userId, role });
+            if (scope.taskId !== undefined) {
+              createGrant({ resourceType: "task", resourceId: scope.agentId + "/" + scope.projectId + "/" + scope.featureId + "/" + scope.taskId, principalType: "user", principalId: userId, role });
+            }
+          }
+        }
+      });
+    } catch (error) {
+      void log.error("guest", "patchScopes", "替换用户授权失败（已回滚）", {
+        details: { userId, message: error instanceof Error ? error.message : String(error) },
+      });
+      const fail = json(guestError("invalid_request", "替换授权失败（未做任何变更）", 400));
+      return c.json(fail.body, 400);
+    }
+    const after = grantsOf("user", userId).filter((grant) => REPLACE_RESOURCE_TYPES.includes(grant.resourceType));
+    const afterKeys = new Set(after.map((grant) => grant.resourceType + ":" + grant.resourceId));
+    let added = 0;
+    let removed = 0;
+    for (const key of afterKeys) if (!beforeKeys.has(key)) added += 1;
+    for (const key of beforeKeys) if (!afterKeys.has(key)) removed += 1;
+    recordAudit({
+      action: "user_scopes_updated", userId, inviteId: target.inviteId,
+      detail: "agents=+" + String(added) + "/-" + String(removed) + " role=" + role,
+    });
+    return c.json({ ok: true, scopes: await describeScopes(await userScopesOf(userId)), role });
+  });
+
+  /*
+   * 用户级 PATCH 房间（0073 · B3，owner-only）：**全量替换**该用户的 room_members。
+   * 走 addRoomMember / removeMember（不直接写表）；逐房校验存在性；diff 审计只写数量。
+   */
+  app.patch("/api/guest/users/:id/rooms", async (c) => {
+    const owner = requireOwner(c);
+    if (!owner.ok) { const error = json(owner.error); return c.json(error.body, error.status); }
+    const userId = c.req.param("id") ?? "";
+    const target = readUser(userId);
+    if (target === undefined) { const error = json(guestError("user_not_found", "找不到这个访客用户", 404)); return c.json(error.body, 404); }
+    const body = await readJsonBody(c);
+    if (body === undefined || body.rooms === undefined || !Array.isArray(body.rooms)
+        || body.rooms.some((item) => typeof item !== "string")) {
+      const error = json(guestError("invalid_request", "需要 rooms 字符串数组（空数组 = 退出全部房间）", 400));
+      return c.json(error.body, 400);
+    }
+    const wanted = [...new Set((body.rooms as string[]).map((item) => item.trim()).filter((item) => item !== ""))];
+    for (const roomId of wanted) {
+      if (readRoom(roomId) === undefined) {
+        const error = json(guestError("invalid_request", "房间不存在：" + roomId, 400));
+        return c.json(error.body, 400);
+      }
+    }
+    const currentRooms = roomIdsOfPrincipal("user", userId);
+    let added = 0;
+    let removed = 0;
+    for (const roomId of wanted) {
+      if (!currentRooms.includes(roomId)) {
+        const result = await addRoomMember({ roomId, principalType: "user", principalId: userId });
+        if (result.ok) added += 1;
+      }
+    }
+    for (const roomId of currentRooms) {
+      if (!wanted.includes(roomId)) {
+        removeMember({ roomId, principalType: "user", principalId: userId });
+        removed += 1;
+      }
+    }
+    recordAudit({
+      action: "user_rooms_updated", userId, inviteId: target.inviteId,
+      detail: "rooms=+" + String(added) + "/-" + String(removed),
+    });
+    return c.json({ ok: true, rooms: wanted });
   });
 
   app.get("/api/guest/invites", (c) => {
@@ -970,6 +1089,9 @@ function withGuestContext(reply: GuestReply) {
  * 为什么在 D2 补：身份闸门放行 `guest` 之后，管理接口若不判角色，访客就能自己建邀请码/看全部用户。
  * 任务书只点名四个**列表**接口，但"能看的列表"与"能改的管理"必须同一档，否则等于留后门。
  */
+/** PATCH scopes 时会被**替换**的资源类型（session/tool 是会话绑定，保留）。 */
+const REPLACE_RESOURCE_TYPES: readonly ResourceType[] = ["agent", "project", "feature", "task"];
+
 function requireOwner(c: Context): { ok: true; principal: Principal } | { ok: false; error: GuestError } {
   const principal = resolvePrincipal(c);
   if (isOwnerPrincipal(principal)) return { ok: true, principal };

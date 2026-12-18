@@ -161,7 +161,7 @@ const messageRowOf = (row: Record<string, unknown>): RoomMessage => {
   };
 };
 
-function readMembers(roomId: string): RoomMember[] {
+export function readMembers(roomId: string): RoomMember[] {
   return openGuestDb()
     .prepare("SELECT * FROM room_members WHERE room_id = ? ORDER BY joined_at, principal_id")
     .all(roomId)
@@ -280,6 +280,14 @@ function memberWithDisplayName(member: RoomMember, names: ReadonlyMap<string, st
     ...member,
     displayName: names.get(`${member.principalType}:${member.principalId}`) ?? member.principalId,
   };
+}
+
+/** 一个 user/agent 主体加入的全部房间 id（0073 的用户级 PATCH rooms 用；room_members 是唯一事实）。 */
+export function roomIdsOfPrincipal(principalType: "user" | "agent", principalId: string): string[] {
+  return openGuestDb()
+    .prepare("SELECT room_id FROM room_members WHERE principal_type = ? AND principal_id = ? ORDER BY joined_at")
+    .all(principalType, principalId)
+    .map((row) => String((row as Record<string, unknown>).room_id));
 }
 
 export function readRoom(roomId: string): RoomRecord | undefined {

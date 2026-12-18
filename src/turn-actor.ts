@@ -10,6 +10,7 @@ import { ROLE_RANK } from "./authorize/types.ts";
 import { TURN_ORIGIN_ENTRY, parseOrigin, type StoredOrigin, type TurnOrigin } from "./turn-origin.ts";
 import type { Role } from "./grants.ts";
 import { inviteRoleOf } from "./guest/invites.ts";
+import { userRoleOf } from "./guest/users.ts";
 
 export type Actor =
   | { kind: "guest"; userId: string; inviteId: string }
@@ -52,9 +53,11 @@ export function reduceTurnOrigin(origin: TurnOrigin | undefined, roleOf: (invite
   }
   const guests = batchOrigins.filter((inner): inner is Extract<TurnOrigin, { kind: "guest" }> => inner.kind === "guest");
   if (guests.length > 0) {
+    // 0073 · B2：batch 取最弱比 **`userRoleOf(userId)`**（用户 grants 的最弱），不是按码——
+    // 只改 roleOfActor 会让 batch 轮取到邀请码的旧角色 → 越权（reviewer 0013 的三条硬更正之一）。
     let weakest = guests[0]!;
     for (const guest of guests.slice(1)) {
-      if (ROLE_RANK[roleOf(guest.inviteId)] < ROLE_RANK[roleOf(weakest.inviteId)]) weakest = guest;
+      if (ROLE_RANK[userRoleOf(guest.userId)] < ROLE_RANK[userRoleOf(weakest.userId)]) weakest = guest;
     }
     return { kind: "guest", userId: weakest.userId, inviteId: weakest.inviteId };
   }
