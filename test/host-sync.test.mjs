@@ -11,8 +11,8 @@ import { homedir, tmpdir } from "node:os";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  EXCLUDES, SNAPSHOT_NAME, isBusySessionFile, isExcluded, planSync, readSnapshot, scanHome,
-  sha256OfBuffer, sqliteGroupOf, writeSnapshot,
+  DEFAULT_EXCLUSION, EXCLUDES, LITE_EXCLUDES, SNAPSHOT_NAME, createExclusionProfile, isBusySessionFile,
+  isExcluded, planSync, readSnapshot, scanHome, sha256OfBuffer, sqliteGroupOf, writeSnapshot,
 } from "../scripts/host-sync-core.mjs";
 
 const entry = (h, size = 10, m = 1_000) => ({ h, s: size, m });
@@ -96,6 +96,71 @@ test("HS-S1 运行中会话文件按 sessionId 后缀精确命中，别的会话
 });
 
 // ————————————————————————————————————————————————————————————
+// 排除表可配置：`.venv`、轻量预设、任意追加
+// ————————————————————————————————————————————————————————————
+
+test("HS-X3 `.venv` 被排除（2033 条 symlink + 115 MB 不再进同步集合），`venv` 不行", () => {
+  assert.ok(EXCLUDES.includes("**/.venv/"), "基础排除表必须有 **/.venv/");
+  assert.equal(isExcluded("agents/a/projects/p/tools/md2docx/.venv/bin/python"), true);
+  assert.equal(isExcluded("agents/a/projects/p/tools/md2docx/.venv"), true, "目录本身也要剪枝");
+  assert.equal(isExcluded("agents/a/projects/p/tools/md2docx/.venv/lib/site-packages/x.py"), true);
+  assert.equal(isExcluded("agents/a/projects/p/tools/md2docx/venv/notes.md"), false, "名字相近不能误伤");
+  assert.equal(isExcluded("agents/a/projects/p/tools/md2docx/.venvx/a"), false);
+  assert.equal(isExcluded("agents/a/projects/p/tools/md2docx/README.md"), false);
+});
+
+test("HS-X4 轻量预设：只多排三块（task home / evidence / .git），其余一概不变", () => {
+  const lite = createExclusionProfile({ lite: true });
+  assert.deepEqual(LITE_EXCLUDES, ["**/tasks/*/home/", "**/tasks/*/evidence/", ".git/"]);
+  for (const item of [
+    "agents/a/projects/p/features/f/tasks/0001-x/home/agents/a/doc.md",
+    "agents/a/projects/p/features/f/tasks/0001-x/evidence/log.txt",
+    ".git/HEAD",
+  ]) {
+    assert.equal(DEFAULT_EXCLUSION.isExcluded(item), false, item + " 默认要同步");
+    assert.equal(lite.isExcluded(item), true, item + " 轻量要排除");
+  }
+  assert.equal(lite.isExcluded("reference/x"), true, "基础表咬住的仍然要咬");
+  assert.equal(lite.isExcluded("agents/a/projects/p/features/f/tasks/0001-x/repo/src/a.ts"), true);
+  assert.equal(lite.isExcluded("agents/coder/projects/lifeos/sessions/20261218_a.jsonl"), false, "sessions 必须留（轻量的主体就是它）");
+  assert.equal(lite.isExcluded("projects/lifeos/specs/code/backend/code.md"), false);
+  assert.equal(lite.isExcluded("state/guest.db"), false);
+  const withExtra = createExclusionProfile({ lite: true, extra: ["tmp-big/"] });
+  assert.equal(withExtra.patterns.length, EXCLUDES.length + LITE_EXCLUDES.length + 1);
+  assert.equal(withExtra.patterns.at(-1), "tmp-big/");
+  assert.equal(withExtra.isExcluded("tmp-big/a.bin"), true);
+  assert.deepEqual(withExtra.extra, ["tmp-big/"]);
+});
+
+test("HS-X5 自定义排除集同时作用于扫描、三方比较与防御检查（一处输入、三处一致）", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hs-lite-"));
+  try {
+    await mkdir(join(root, ".git"), { recursive: true });
+    await writeFile(join(root, ".git", "HEAD"), "ref");
+    await mkdir(join(root, "agents/a/projects/p/features/f/tasks/0001-x/home"), { recursive: true });
+    await writeFile(join(root, "agents/a/projects/p/features/f/tasks/0001-x/home/doc.md"), "doc");
+    await mkdir(join(root, "agents/a/projects/p/features/f/tasks/0001-x/evidence"), { recursive: true });
+    await writeFile(join(root, "agents/a/projects/p/features/f/tasks/0001-x/evidence/log.txt"), "ev");
+    await mkdir(join(root, "agents/coder/projects/lifeos/sessions"), { recursive: true });
+    await writeFile(join(root, "agents/coder/projects/lifeos/sessions/20261218_a.jsonl"), "{}");
+
+    const lite = createExclusionProfile({ lite: true });
+    const full = await scanHome(root, { hash: false });
+    const liteScan = await scanHome(root, { hash: false, exclusion: lite });
+    assert.deepEqual(Object.keys(liteScan.files), ["agents/coder/projects/lifeos/sessions/20261218_a.jsonl"]);
+    assert.equal(Object.keys(full.files).length, 4, "默认集合下四份都在（含 .git/HEAD）");
+
+    const plan = planSync({
+      a: { ".git/HEAD": { h: "a", s: 1, m: 1 }, "keep.md": { h: "k", s: 1, m: 1 } },
+      b: {}, snapshot: {}, exclusion: lite,
+    });
+    assert.deepEqual(plan.push.map((item) => item.p), ["keep.md"], "索引里混进 .git/HEAD 也不能被推");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// ————————————————————————————————————————————————————————————
 // 三方对齐（设计 §9 v6）：每种组合一条
 // ————————————————————————————————————————————————————————————
 
@@ -159,6 +224,7 @@ test("HS-P4 删除同理：一边删且另一边没改 → 传播删除；另一
   assert.deepEqual(plan.deleteOnA, []);
   plan = planSync({ a: {}, b: {}, snapshot: { d: entry("same") } });
   assert.equal(plan.pruned, 1);
+  assert.deepEqual(plan.prunedPaths, ["d"], "剪掉了哪一条要能拿出来：CLI 要靠它把快照里的旧条目删掉");
   assert.deepEqual(plan.conflicts, []);
   assert.equal(plan.nextFiles.d, undefined);
 });

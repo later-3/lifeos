@@ -32,6 +32,7 @@ export const EXCLUDES = [
   "tmp/", // 一次性（含 tmp/home-clean-archive）
   "tmp_auto/", // 一次性
   "venv-mlx/", // ML 虚拟环境（机器本地）
+  "**/.venv/", // Agent 工具自带的 Python 虚拟环境（机器本地；实测 2033 条 symlink + 115 MB，2026-12-18 用户拍板加入）
   "**/tasks/*/repo/", // 项目仓 worktree（代码，≈7G）
   "state/dev-ports.json", // 每台端口分配不同
   "state/schedules/.runner.json", // 每台 runner 心跳（机器本地）
@@ -54,15 +55,45 @@ export function compileExclude(pattern) {
   return new RegExp(`^${anchored ? "" : "(?:.*/)?"}${middle}${tail}$`);
 }
 
-const COMPILED = EXCLUDES.map((pattern) => compileExclude(pattern));
+// 首批轻量预设（用户 2026-12-18 提的需求：“白天热点也能先做一次”）：
+// 在基础排除表上再加三个大块且可重得的东西，剩 ≈ 1 GB 先对齐，其余回家 LAN 再补。
+// - tasks 下每个 Task 的 home 目录（家目录工作区，≈4.1G）
+// - tasks 下每个 Task 的 evidence 目录（过程证据，≈0.48G）
+// - 家根的 .git（≈0.5G；双向时不可能合并，回家再做）
+// 注：这个文件里凡是写排除模式的地方，一律用 `//` 行注释：`tasks/*/home` 这类串的中间
+// 和 `**/` 的末尾都含块注释终止符（`*` `*` `/`），写在 /* */ 里会把注释提前截断（案例 C001）。
+export const LITE_EXCLUDES = ["**/tasks/*/home/", "**/tasks/*/evidence/", ".git/"];
+
+/**
+ * 一个排除集合 = 基础表 + （可选）轻量预设 + 任意追加模式（`--exclude-extra`）。
+ *
+ * 为什么做成一个对象而不是给 `isExcluded` 加参数：扫描、三方比较、防御性检查用的**必须是同一套**，
+ * 两个地方各自传参就会漂（一处忘传 → 把排除目录扫进来，或把该同步的跳过）。
+ * 两个入口打印/落盘也吃同一份 `patterns`，用户看得到“本轮到底排了什么”。
+ */
+export function createExclusionProfile({ lite = false, extra = [] } = {}) {
+  const patterns = [...EXCLUDES, ...(lite ? LITE_EXCLUDES : []), ...extra];
+  const compiled = patterns.map((pattern) => compileExclude(pattern));
+  return {
+    patterns,
+    extra,
+    lite,
+    isExcluded(relPath) {
+      const rel = normalizeRel(relPath);
+      if (rel === "") return false;
+      return compiled.some((re) => re.test(rel));
+    },
+  };
+}
+
+/** 默认集合（不轻量、无追加）：未显式传 profile 的调用点都拿它。 */
+export const DEFAULT_EXCLUSION = createExclusionProfile();
 
 const normalizeRel = (relPath) => String(relPath).replace(/^\.\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
 
-/** 这个相对路径要不要同步（`false` = 要同步）。 */
+/** 这个相对路径要不要同步（`false` = 要同步）。默认集合；要看轻量/追加请用 `createExclusionProfile`。 */
 export function isExcluded(relPath) {
-  const rel = normalizeRel(relPath);
-  if (rel === "") return false;
-  return COMPILED.some((re) => re.test(rel));
+  return DEFAULT_EXCLUSION.isExcluded(relPath);
 }
 
 /**
@@ -90,22 +121,24 @@ const BUSY_REASON = "这一轮正在跑的会话文件（不拷、快照保持�
  * @param {{a?: Record<string, {h: string, s: number, m: number}>,
  *          b?: Record<string, {h: string, s: number, m: number}>,
  *          snapshot?: Record<string, {h: string, s: number, m: number}>,
- *          busySessionIds?: Iterable<string>}} input
+ *          busySessionIds?: Iterable<string>,
+ *          exclusion?: {isExcluded: (rel: string) => boolean}}} input
  * @returns {{push: {p: string, s: number}[], pull: {p: string, s: number}[],
  *            deleteOnA: string[], deleteOnB: string[],
  *            conflicts: {p: string, reason: string, a?: object, b?: object}[],
  *            skipped: {p: string, reason: string}[], unchanged: number, pruned: number,
+ *            prunedPaths: string[],
  *            nextFiles: Record<string, {h: string, s: number, m: number}>}}
  */
-export function planSync({ a = {}, b = {}, snapshot = {}, busySessionIds = [] }) {
+export function planSync({ a = {}, b = {}, snapshot = {}, busySessionIds = [], exclusion = DEFAULT_EXCLUSION }) {
   const busy = busySessionIds instanceof Set ? busySessionIds : new Set(busySessionIds);
   const plan = {
     push: [], pull: [], deleteOnA: [], deleteOnB: [], conflicts: [], skipped: [],
-    unchanged: 0, pruned: 0, nextFiles: {},
+    unchanged: 0, pruned: 0, prunedPaths: [], nextFiles: {},
   };
 
   const decideFile = (p) => {
-    if (isExcluded(p)) return; // 防御：索引不该含它；含了也不能动（否则 apply 会去碰 reference/）
+    if (exclusion.isExcluded(p)) return; // 防御：索引不该含它；含了也不能动（否则 apply 会去碰 reference/）
     const A = a[p];
     const B = b[p];
     const S = snapshot[p];
@@ -118,7 +151,10 @@ export function planSync({ a = {}, b = {}, snapshot = {}, busySessionIds = [] })
 
     // 两边都没有：只在快照里残留 → 一起删掉的痕迹，剪掉即可
     if (A === undefined && B === undefined) {
-      if (S !== undefined) plan.pruned += 1;
+      if (S !== undefined) {
+        plan.pruned += 1;
+        plan.prunedPaths.push(p);
+      }
       return;
     }
 
@@ -182,7 +218,10 @@ export function planSync({ a = {}, b = {}, snapshot = {}, busySessionIds = [] })
     const onA = members.filter((p) => a[p] !== undefined);
     const onB = members.filter((p) => b[p] !== undefined);
     if (onA.length === 0 && onB.length === 0) {
-      if (members.some((p) => snapshot[p] !== undefined)) plan.pruned += 1;
+      if (members.some((p) => snapshot[p] !== undefined)) {
+        plan.pruned += 1;
+        plan.prunedPaths.push(members[0]);
+      }
       return;
     }
     const identical = onA.length === onB.length && onA.every((p) => b[p] !== undefined && b[p].h === a[p].h);
@@ -260,7 +299,7 @@ export async function sha256OfFile(file) {
  * 扫一遍家目录（排除表在这里生效；目录级剪枝，`reference/` 根本不会被走进去）。
  * 不读内容时传 `{ hash: false }`（`--paths-only`，用于在真实家根上验证排除表）。
  */
-export async function scanHome(root, { hash = true } = {}) {
+export async function scanHome(root, { hash = true, exclusion = DEFAULT_EXCLUSION } = {}) {
   const files = {};
   const pending = []; // 待哈希的相对路径（两阶段：先 stat 拿 s/m，再并发算 h）
   const stats = { files: 0, dirs: 0, excluded: 0, bytes: 0 };
@@ -276,7 +315,7 @@ export async function scanHome(root, { hash = true } = {}) {
     }
     for (const entry of entries) {
       const rel = relDir === "" ? entry.name : `${relDir}/${entry.name}`;
-      if (isExcluded(rel)) {
+      if (exclusion.isExcluded(rel)) {
         stats.excluded += 1;
         continue;
       }

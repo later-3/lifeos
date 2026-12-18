@@ -18,7 +18,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
-import { planSync, readSnapshot, scanHome, writeSnapshot } from "./host-sync-core.mjs";
+import { DEFAULT_EXCLUSION, createExclusionProfile, planSync, readSnapshot, scanHome, writeSnapshot } from "./host-sync-core.mjs";
 
 // —— 参数 ——————————————————————————————————————————————————————
 const argv = process.argv.slice(2);
@@ -35,6 +35,12 @@ const STATE_FILE = flag("state") ?? join(HOME_A, "state", "host-sync-state.json"
 const API_A = flag("api") ?? "http://127.0.0.1:43120";
 const API_B = "http://127.0.0.1:43120";
 const NO_FREEZE = has("no-freeze");
+// 首批轻量：在基础排除表上再加 `**` + `/tasks/*/home/`、`**` + `/tasks/*/evidence/`、`.git/`（从 6.6G 降到 1G 量级）。
+// （写这两个模式时别在块注释里带那三个字符：`*` `*` `/` 就是注释终止符本身，案例 C001）
+const LITE = has("lite");
+/** 可重复的 `--exclude-extra <glob>`（临时再加几条，不改代码）。 */
+const EXTRA_EXCLUDES = argv.reduce((list, arg, index) => (arg === "--exclude-extra" && argv[index + 1] !== undefined ? [...list, argv[index + 1]] : list), []);
+const EXCLUSION = LITE || EXTRA_EXCLUDES.length > 0 ? createExclusionProfile({ lite: LITE, extra: EXTRA_EXCLUDES }) : DEFAULT_EXCLUSION;
 const FROM = flag("from"); // "a" | "b"，给了就是单向镜像
 const TO = flag("to");
 const DETAIL_LIMIT = 40;
@@ -160,13 +166,21 @@ async function ensureRemoteTools() {
 
 async function scanRemote() {
   await ensureRemoteTools();
-  const res = await run("ssh", sshArgs(`node ${REMOTE_TMP}/host-sync-scan.mjs --home ${shq(HOME_B)} --json`));
+  // 排除表必须与本地同一套：`--lite` / `--exclude-extra` 一并传过去（否则两侧扫的不是同一批文件）
+  const flags = `${LITE ? " --lite" : ""}${EXTRA_EXCLUDES.map((pattern) => ` --exclude-extra ${shq(pattern)}`).join("")}`;
+  const res = await run("ssh", sshArgs(`node ${REMOTE_TMP}/host-sync-scan.mjs --home ${shq(HOME_B)} --json${flags}`));
   // 对端的 stdout 只允许有一份 JSON：拿最后一行，且必须以 {"root" 开头（登录脚本的杂音在这里被抓住）
   const line = res.out.trim().split("\n").filter((item) => item.trim() !== "").pop() ?? "";
   if (!line.startsWith('{"root"')) {
     throw new Error(`对端扫描没有给出可用的 JSON（末尾输出：${line.slice(0, 200) || "空"}）`);
   }
-  return JSON.parse(line);
+  const scan = JSON.parse(line);
+  // 两侧排除表对不上 = 扫的不是同一批文件，宁可停下也不做半套同步
+  const remotePatterns = scan.stats?.exclusion ?? [];
+  if (remotePatterns.length !== EXCLUSION.patterns.length || remotePatterns.some((pattern, index) => pattern !== EXCLUSION.patterns[index])) {
+    throw new Error(`两侧排除表不一致（本机 ${EXCLUSION.patterns.length} 条 / 对端 ${remotePatterns.length} 条）：拒绝同步。对端跑的是旧版扫描模块？`);
+  }
+  return scan;
 }
 
 // —— 报告 ————————————————————————————————————————————————————
@@ -293,9 +307,13 @@ async function transfer(plan, workDir) {
 async function main() {
   const hasA = await stat(HOME_A).then((info) => info.isDirectory(), () => false);
   if (!hasA) throw new Error(`本机家目录不存在：${HOME_A}`);
-  console.log(`host-sync（${MODE}${FROM === undefined ? "" : ` · 单向 ${FROM}→${TO}`}）`);
+  console.log(`host-sync（${MODE}${FROM === undefined ? "" : ` · 单向 ${FROM}→${TO}`}${LITE ? " · 轻量" : ""}）`);
   console.log(`  A（本机）= ${HOME_A}`);
   console.log(`  B（对端）= ${SSH.host}:${HOME_B}（ssh -p ${SSH.port}）`);
+  if (EXCLUSION !== DEFAULT_EXCLUSION) {
+    const added = EXCLUSION.patterns.slice(DEFAULT_EXCLUSION.patterns.length);
+    console.log(`  排除表：基础 ${DEFAULT_EXCLUSION.patterns.length} 条 + 本轮追加 ${added.length} 条（${added.join("、")}）`);
+  }
 
   const snapshot = await readSnapshot(STATE_FILE);
   console.log(`  快照 = ${STATE_FILE}（${snapshot === undefined ? "没有：首次同步，两边都有且不同的文件会全部报冲突" : `${formatCount(Object.keys(snapshot.files).length)} 条 · 上次 ${snapshot.updatedAt ?? "未知"}`}）`);
@@ -339,7 +357,7 @@ async function main() {
 
     // ② 扫两端（冻结之后再扫，减少"扫完又在变"的窗口）
     let started = Date.now();
-    const aScan = await scanHome(HOME_A, { hash: true });
+    const aScan = await scanHome(HOME_A, { hash: true, exclusion: EXCLUSION });
     const secondsA = (Date.now() - started) / 1000;
     started = Date.now();
     const bScan = await scanRemote();
@@ -350,7 +368,9 @@ async function main() {
     printSide("B（对端）", bScan, secondsB);
 
     // ③ 三方对齐（或单向镜像）
-    const plan = FROM === undefined ? planSync({ a: aScan.files, b: bScan.files, snapshot: snapshot?.files ?? {}, busySessionIds: busyIds }) : planOneWay(aScan.files, bScan.files);
+    const plan = FROM === undefined
+      ? planSync({ a: aScan.files, b: bScan.files, snapshot: snapshot?.files ?? {}, busySessionIds: busyIds, exclusion: EXCLUSION })
+      : planOneWay(aScan.files, bScan.files);
     console.log("");
     printPlan(plan, { detail: MODE !== "status" });
 
@@ -370,7 +390,8 @@ async function main() {
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }
-    const files = { ...plan.nextFiles };
+    const files = { ...(snapshot?.files ?? {}), ...plan.nextFiles };
+    for (const p of [...plan.deleteOnA, ...plan.deleteOnB, ...plan.prunedPaths]) delete files[p];
     for (const p of failures.keys()) {
       const old = snapshot?.files?.[p];
       if (old === undefined) delete files[p];
