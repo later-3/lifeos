@@ -616,6 +616,11 @@ function OwnerApp({ principal }: { principal: Principal }) {
     settingsOpen, setSettingsOpen, settingsSection, setSettingsSection,
     displayPrefsOpen, setDisplayPrefsOpen,
   } = appearance;
+  /**
+   * 左栏访客组头「设置」的焦点码（0039 · T4c）：一次性下发——GuestSection 展开该码编辑表单后
+   * 回调清空；不清会在每次进设置页都重复展开（变成"粘住"）。
+   */
+  const [guestFocusInvite, setGuestFocusInvite] = useState<string>();
 
   /**
    * 这一帧的等待是**冷启动**还是**应用内导航**（Task 0042 · P5）。
@@ -6271,9 +6276,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                   且违背 G10「没用过的功能不占位」；失败态仍由 LazyPanel 的错误边界接管。 */}
               {caps.canAdmin && sessionSurface !== "loading" && (
                 <LazyPanel loading={null}>
-                  <GuestOwnerGroup agentId={agent?.id} onOpen={(openAgentId, openSessionId) => {
+                  <GuestOwnerGroup onOpen={(openAgentId, openSessionId) => {
                     const owner = agentFor(openAgentId);
                     if (owner !== undefined) void openSession(owner, openSessionId);
+                  }} onOpenInviteEdit={(inviteId) => {
+                    // 0039（T4c）：组头「设置」→ 打开设置·访客并展开该码的编辑表单（焦点码一次性下发）。
+                    setSettingsOpen(true);
+                    setSettingsSection("guest");
+                    setGuestFocusInvite(inviteId);
                   }} />
                 </LazyPanel>
               )}
@@ -7664,6 +7674,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           <LazyPanel>
             <SettingsSurface section={settingsSection} onSection={setSettingsSection} selection={selectionPrefs} onSelection={setSelectionPrefsAndPersist}
               agents={agents} theme={theme} onTheme={setTheme}
+              guestFocusInviteId={guestFocusInvite} onGuestFocusConsumed={() => setGuestFocusInvite(undefined)}
               prefs={prefs} badges={badges} viewport={viewportWidth} onPrefs={setPrefs}
               onPrefsReset={() => setPrefs(parsePrefs({}))}
               onBadges={setBadges} onBadgesReset={() => setBadges(BADGE_DEFAULTS)}
@@ -7676,6 +7687,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           <LazyPanel>
             <SettingsSurface section={settingsSection} onSection={setSettingsSection} selection={selectionPrefs} onSelection={setSelectionPrefsAndPersist}
               agents={agents} theme={theme} onTheme={setTheme}
+              guestFocusInviteId={guestFocusInvite} onGuestFocusConsumed={() => setGuestFocusInvite(undefined)}
               prefs={prefs} badges={badges} viewport={viewportWidth} onPrefs={setPrefs}
               onPrefsReset={() => setPrefs(parsePrefs({}))}
               onBadges={setBadges} onBadgesReset={() => setBadges(BADGE_DEFAULTS)}

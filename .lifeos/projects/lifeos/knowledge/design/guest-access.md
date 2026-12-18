@@ -294,3 +294,11 @@ M1 的注册/登录/设置不动。
 ## 明确不做（v1）
 
 可见性/共享、写权限、审批界面（M3）、会话与聊天（M2）、guest home、公网/TLS、匿名访客、密码/邮件验证。
+
+## 访客组按邀请码分组 + 添加用户（0039 · T4b/c）
+
+- **左栏「访客」组**：按邀请码分组（`user.inviteId === invite.id` 唯一判据；allowedIds 按 agent 的旧判据已删——room-only 码 `allowed=[]` 会整组消失，那是 reviewer 点名的坑）。组名 `name ?? note ?? 「未命名组」`，不显示 12 位码；孤儿用户（码已删）落未命名组兜底。组是**全局**的：sessions 不带 `?agent=`，待批准去 agent 化，disabled 仍不列（设置里看全量）。
+- **组头 hover 设置/删除**：设置 → `onOpenInviteEdit(inviteId)`（App 开设置·访客 + `guestFocusInvite` 一次性展开该码编辑表单）；删除 → 复用 revoke（确认文案照实「已登录的人当前会话仍可用」，#145 未做不承诺"不能再登录"）；撤销后组保留 + muted「已撤销」小标。
+- **组面板只读**：授权/范围编辑归设置·邀请码（C8 双源留给 T7），组内只指路。
+- **添加用户**（设置→访客节头部）：`POST /api/guest/users {inviteId, username, email}`（0071）；码下拉全量、不可用码标注 disabled；错误行内可读（400/404/409 invite_invalid/409 user_exists）；201 后清表单 + 刷新（设置列表与左栏组同数据源）。
+- **判据**：`frontend/test/guest-owner.mjs` 34/34（分组回退/room-only 组/组头 hover/删除文案/表单四态/活性：改回 allowedIds → room-only 组消失断言红）。

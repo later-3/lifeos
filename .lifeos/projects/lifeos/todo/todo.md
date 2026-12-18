@@ -591,8 +591,9 @@
   **判据**：房间行样式再变（或出过一次视觉回归）时，先给矩阵加房间取景框再动样式。
 
 - [ ] #195（2026-12-18 · 0038 收尾）**存量红：feature-label.mjs 2/11（纯净 ba836596 复测同红，非 0038 引入）**
-  fixture 断言与现状漂移；文件不在门禁脚本里。证据：0038 案例 C494（纯净 worktree 复测记录）。
+  fixture 断言与现状漂移；文件不在门禁脚本里。证据：案例 C493（纯净 worktree 复测记录）。
   **判据**：修 fixture 后 11/11，且确认主路由正则是否需要 (agents|entities) 合并。
-- [ ] #196（2026-12-18 · 0038 收尾）**存量红：ui-room-members.mjs fixture 建房 400（0033 起 projectId 必填，fixture 没带）**
-  纯净 ba836596 复测同红（案例 C494）。修 fixture 加 projectId 后可能牵出更多漂移断言，先定性再修。
+- [ ] #196（2026-12-18 · 0038 收尾，0039 扩充）**存量红：ui-room-members.mjs / ui-room-share.mjs fixture 建房 400（0033 起 projectId 必填，fixture 没带）**
+  纯净 ba836596 复测同红（案例 C493）；0039 复核 ui-room-share 同款 fixture 同样 400（文件在 fixture 处早退，后续断言全没跑）。
+  修 fixture 加 projectId 后可能牵出更多漂移断言，先定性再修。
   **判据**：修后全文件绿；若牵出连坏，逐条按现状改。
