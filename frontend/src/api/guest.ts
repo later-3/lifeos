@@ -55,6 +55,8 @@ export type GuestInvite = {
   /** 12 位大写字母+数字（去掉 I/L/O/U/0/1）；主人要复制，所以明文返回。 */
   code: string;
   note?: string;
+  /** 组名（0071 · T4c）：只用于显示；未命名 → undefined（前端按 `name ?? note ?? "未命名组"` 回退）。 */
+  name?: string;
   allowed: GuestScope[];
   /** 0055：邀请码包含的房（[{roomId}]；主人视角只有 id，名字由前端用 /api/rooms 映射）。 */
   rooms?: Array<{ roomId: string }>;
@@ -440,6 +442,19 @@ export const guestApi = {
   /** 撤销：新注册停止；已有 token 不自动失效（契约 §1）。 */
   revokeInvite: async (id: string): Promise<GuestInvite> =>
     request<GuestInvite>(`/api/guest/invites/${encodeURIComponent(id)}/revoke`, { method: "POST" }),
+  /**
+   * 主人直接添加访客（0039 · T4b · 0071 契约）：`POST /api/guest/users {inviteId, username, email}`。
+   * 错误（400 缺字段 / 404 invite_not_found / 409 invite_invalid 撤销·过期·用尽 / 409 user_exists）
+   * 由 request() 的同一错误信封抛出，调用方行内展示。
+   */
+  createUser: async (input: { inviteId: string; username: string; email: string }): Promise<GuestUser> => {
+    const body = await request<{ user?: GuestUser }>("/api/guest/users", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+    if (body.user === undefined) throw new Error("响应缺少 user");
+    return body.user;
+  },
 
   deleteInvite: async (id: string): Promise<void> => {
     await request<unknown>(`/api/guest/invites/${encodeURIComponent(id)}`, del());

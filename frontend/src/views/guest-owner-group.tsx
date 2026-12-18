@@ -1,37 +1,35 @@
 /**
- * 主界面左栏的「访客」组（场景一 M2d）：`项目 → 访客 → 用户 → 会话`。
+ * 左栏「访客」组（0039 · T4b/c 重构）：按**邀请码**分组、用户维度展示（取代 #152 的按 Agent 过滤）。
  *
- * ## 它回答什么
+ * ## 数据（三路并行，全部全局）
  *
- * 主人打开自己的主界面时，除了自己的会话，还要能回答"外面的人在我这儿聊了什么"：
- * **当前 Agent 被开放给了哪些访客**（152：按已注册用户列，没会话也显示「还没开始」）、
- * 各自最近一次是什么时候、点进去能看到完整对话（含工具）。
+ * - `guestOwner.sessions()`：**不带 ?agent=**（0039 起组是全局的，不再随当前 Agent 裁）；
+ * - `guestApi.listUsers()` / `listInvites()`：全量表；归属判据 = `user.inviteId === invite.id`（唯一判据）。
+ * users/invites 失败不设错误条：归属退化成"只按会话"，主功能不受损（既有纪律保留）。
  *
- * ## 数据从哪来 / 不是从哪来（152 改）
+ * ## 分组
  *
- * - **owner API**：`guestOwner.sessions({ agentId })` → `GET /api/guest/sessions?agent=…`
- *   （本地主人、无 guest cookie；后端按 agent 过滤，切 Agent 只看自己的）；
- * - **已注册用户与邀请码**：`guestApi.listUsers()` / `guestApi.listInvites()`，前端 join 归属：
- *   用户的 `invite.allowed` 含当前 Agent，**或**该用户已有本 Agent 的会话（兜住 allowed 改过/码删了的）；
- * - **不用** 访客侧的 `guestAuth`：那条路带 cookie 过滤到"我自己"，而且会触发 mock 模式探测
- *   （主人界面永远不该落到"演示数据"——这也是 sessions 失败时不用 users/invites 结果的原因：
- *   admin 段走 mock 探测，后端未就绪会返回演示数据）。
+ * - 每个邀请码一组（含 **room-only 码**——`allowed=[]` 不影响归属，那是旧判据的坑）；组名
+ *   `name ?? note ?? 「未命名组」`（**不显示 12 位码**）；已撤销的码组保留显示 + muted「已撤销」小标
+ *   （用户还在，组消失会让人找不到人——architect 0039 拍板）；
+ * - 码已删的用户（孤儿）落「未命名组」兜底组（只读，不丢人）；
+ * - status 过滤保留：列 active + pending，disabled 去设置·访客看全量（2026-12-15 拍板）；
+ * - 待批准去 agent 化：全局 pending replies（#152 的按 Agent 裁断言随 0039 作废）。
  *
- * ## 与 M2c 访客侧的分工
+ * ## 组头 hover 操作（"相当于 Agent 的设置一样"——用户原话）
  *
- * 这里只做"看/进"：不提供回复框、不做审批、不做未读（M3/M4）。点一条会话走的是
- * **现有普通 session 视图**（`onOpen` 交给 App 的 `openSession`），不新造消息渲染。
- *
- * ## 不显示邀请码明文（契约 §9）
- *
- * 行里只有访客用户名与"哪条会话"；邀请码是主人的管理数据，归设置·访客（M1）。
+ * - 设置 → `onOpenInviteEdit(invite.id)`（App 打开设置→对外→邀请码并展开该码的编辑表单）；
+ * - 删除 → **复用 revoke**（POST /invites/:id/revoke）：文案照实「撤销后停止新注册；已登录的人当前会话仍可用」
+ *   （#145 未做，不承诺"不能再登录"）；确认后组保留、标「已撤销」。
+ * 组面板只读：role/allowed 的编辑归设置·邀请码（C8 双源留给 T7），这里只有指路。
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { guestApi, guestErrorText, guestOwner, sessionTitleText, type GuestInvite, type GuestOwnerSessionRow, type GuestReply, type GuestUser, type GuestUserStatus } from "../api/guest";
 import { guestNameOf } from "../api/guest-names";
 import { relativeTime } from "../api/relative-time";
 import { AppIcon } from "../design/icons";
-import { Button, ClickableRow, Label, Skeleton, controlClass } from "../design/ui";
+import { Button, ClickableRow, IconButton, Label, Skeleton, controlClass } from "../design/ui";
+import { ConfirmDialog } from "../design/overlay";
 import { useToast } from "../design/toast";
 
 /** 一天的桶：今天 / 昨天 / 具体日期（用本地时区，与列表的"最近"同一口径）。 */
@@ -72,15 +70,26 @@ type UserGroup = {
   username: string;
   /** 注册表里的状态（active/pending/disabled）；幽灵会话用户（注册表无行）没有 → 无点。 */
   status?: GuestUserStatus;
+  inviteId: string;
   rows: GuestOwnerSessionRow[];
   latest: string | undefined;
 };
 
-export function GuestOwnerGroup({ agentId, onOpen }: {
-  /** 当前 Agent（这个左栏属于谁）：过滤与归属判据都跟着它走（152）。undefined = Agent 未就绪，先不拉。 */
-  agentId: string | undefined;
-  /** 打开现有普通 session 视图（App 的 openSession）。 */
+type InviteGroup = {
+  /** invite.id；孤儿组（码已删）= ""。 */
+  id: string;
+  /** 组名：`name ?? note ?? 「未命名组」`（孤儿组恒「未命名组」）。 */
+  name: string;
+  /** 显示行的小标（仅已撤销码）。 */
+  revoked: boolean;
+  users: UserGroup[];
+};
+
+export function GuestOwnerGroup({ onOpen, onOpenInviteEdit }: {
+  /** 打开现有普通 session 视图（App 的 openSession；行的 agentId 已随行带来，跨 Agent 可开）。 */
   onOpen: (agentId: string, sessionId: string) => void;
+  /** 组头「设置」：打开设置→对外→邀请码并展开该码的编辑表单（App 侧接线）。 */
+  onOpenInviteEdit?: (inviteId: string) => void;
 }) {
   const toast = useToast();
   const [rows, setRows] = useState<GuestOwnerSessionRow[]>();
@@ -89,6 +98,9 @@ export function GuestOwnerGroup({ agentId, onOpen }: {
   const [error, setError] = useState<string>();
   const [open, setOpen] = useState(true);
   const [openUsers, setOpenUsers] = useState<Record<string, boolean>>({});
+  /** 组头「删除」的确认框（revoke 邀请码；不删用户）。 */
+  const [confirmRevoke, setConfirmRevoke] = useState<GuestInvite | undefined>();
+  const [revoking, setRevoking] = useState(false);
 
   /* ── 待批准（M3）── */
   const [replies, setReplies] = useState<GuestReply[]>();
@@ -98,43 +110,30 @@ export function GuestOwnerGroup({ agentId, onOpen }: {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [busyReply, setBusyReply] = useState<string>();
 
-  /**
-   * 拉数据。`silent` = 后台重拉（focus/可见/轮询）：
-   * - **不闪骨架**（各 state 仍是上一次的值，渲染分支不变）；
-   * - **失败不清内容**（上一次的数据留着，不把主人的列表换成空/错误条——那正是"以为没人来"的误判源）。
-   *
-   * 三路并行（152）：会话（后端已按 agent 过滤）+ 全量已注册用户 + 全量邀请码，前端 join 归属。
-   * users/invites 失败不设错误条：归属退化成"只按会话"，主功能不受损。
-   */
+  /** 拉数据（silent = 后台重拉：不闪骨架、失败不清内容——既有纪律）。三路并行，全部全局。 */
   const load = useCallback(async (options?: { silent?: boolean }) => {
     const silent = options?.silent === true;
-    if (agentId === undefined) return;
     if (!silent) setError(undefined);
-    // 三路并行（152）：会话（后端已按 agent 过滤）+ 全量已注册用户 + 全量邀请码，前端 join 归属。
     const [sessions, users, inviteList] = await Promise.allSettled([
-      guestOwner.sessions({ agentId }),
+      guestOwner.sessions(),
       guestApi.listUsers(),
       guestApi.listInvites(),
     ]);
     if (sessions.status === "rejected") {
-      // 用户/邀请码只在会话这条路成功时才采用：admin 段走 mock 探测，后端未就绪时会返回
-      // 演示数据——主人界面永不显示假访客（组件头注释的既有纪律）。silent 失败保留旧数据。
       if (!silent) { setRows([]); setError(guestErrorText(sessions.reason)); }
       return;
     }
     setRows(sessions.value);
     if (silent) setError(undefined);
-    // users/invites 失败不设错误条：归属退化成"只按会话"，主功能不受损。
     if (users.status === "fulfilled") setRegisteredUsers(users.value);
     if (inviteList.status === "fulfilled") setInvites(inviteList.value);
-  }, [agentId]);
+  }, []);
 
   const loadReplies = useCallback(async (options?: { silent?: boolean }) => {
     const silent = options?.silent === true;
     if (!silent) setReplyError(undefined);
     try {
       const items = await guestOwner.replies({ state: "pending" });
-      // 最新的在上（服务端顺序不保证；列表语义是"刚来的先看"）。
       setReplies([...items].sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
       if (silent) setReplyError(undefined);
     } catch (cause) {
@@ -146,36 +145,7 @@ export function GuestOwnerGroup({ agentId, onOpen }: {
 
   useEffect(() => { void load(); void loadReplies(); }, [load, loadReplies]);
 
-  /**
-   * 换 Agent：旧 rows 是别的 Agent 的访客，先清（闪骨架可接受——左栏整体都在换）。
-   * users/invites 是全量表、不随 Agent 变，保留复用；归属由 useMemo 按 agentId 重算。
-   */
-  useEffect(() => {
-    setRows(undefined);
-  }, [agentId]);
-
-  /**
-   * 访客在另一台设备上新建会话/发消息时，主界面**没有任何事件**（后端不广播）。
-   * 这条链路以前只在挂载时拉一次 → 主人开着页面就一直看不到，以为"访客没来"（2026-12-09 演示卡住）。
-   * 现在三个触发点，全部只在**页面可见**时重拉：
-   *  - 切回本页（`visibilitychange`）/ 窗口获得焦点（`focus`）；
-   *  - 组展开时每 10 秒一次；收起就停（不空转）。
-   */
-  useEffect(() => {
-    const refresh = () => {
-      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-      void load({ silent: true });
-      void loadReplies({ silent: true });
-    };
-    const onVisibility = () => { refresh(); };
-    document.addEventListener("visibilitychange", onVisibility);
-    window.addEventListener("focus", refresh);
-    return () => {
-      document.removeEventListener("visibilitychange", onVisibility);
-      window.removeEventListener("focus", refresh);
-    };
-  }, [load, loadReplies]);
-
+  // 组展开时每 10 秒静默重拉一次；收起就停（不空转）——访客侧无广播，靠轮询兜（既有语义保留）。
   useEffect(() => {
     if (!open) return;
     const timer = setInterval(() => {
@@ -206,23 +176,36 @@ export function GuestOwnerGroup({ agentId, onOpen }: {
   }, [loadReplies, toast]);
 
   /**
-   * 按「当前 Agent 被开放给的用户」分组（152）：
-   * - 有会话的来自 rows（后端已按 agent 过滤，天然满足判据 B"在本 Agent 有会话"）；
-   * - 没会话但 invite 命中的从注册表补进来（0 条，「还没开始」）——判据 A（allowed 含本 Agent 的邀请码 id）；
-   * - 用户名以注册表为权威（rows 里的 `guest.username` 可能缺，coder 0007 在补）。
-   * 用户之间按"最近活跃"倒序；无会话的排最后（之间按用户名）。
+   * 访客在另一台设备上新建会话/发消息时后端不广播 → focus / 可见时静默重拉；
+   * 页面不可见时不拉（不空转）。组是全局的（0039），不再随 Agent 切换重挂。
    */
-  const users = useMemo<UserGroup[]>(() => {
-    const allowedIds = new Set<string>();
-    for (const invite of invites ?? []) {
-      if (invite.allowed.some((scope) => scope.agentId === agentId)) allowedIds.add(invite.id);
-    }
+  useEffect(() => {
+    const refresh = () => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      void load({ silent: true });
+      void loadReplies({ silent: true });
+    };
+    const onVisibility = () => { refresh(); };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", refresh);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [load, loadReplies]);
+
+  /**
+   * 用户 join（rows + 注册表）：用户名以注册表为权威，会话按用户聚合、组内按最近活跃倒序。
+   * **归属判据只认 `user.inviteId`**（0039 起唯一判据；allowedIds 按 agent 的旧判据已删）。
+   */
+  const allUsers = useMemo<UserGroup[]>(() => {
     const byUser = new Map<string, UserGroup>();
     for (const row of rows ?? []) {
-      const current = byUser.get(row.guest.userId) ?? { userId: row.guest.userId, username: guestNameOfRow(row), rows: [], latest: undefined };
+      const current = byUser.get(row.guest.userId) ?? { userId: row.guest.userId, username: guestNameOfRow(row), inviteId: "", rows: [], latest: undefined };
       current.rows.push(row);
       const at = sessionTimeOf(row);
       if (at !== undefined && (current.latest === undefined || at > current.latest)) current.latest = at;
+      if (current.inviteId === "" && row.guest.inviteId !== undefined && row.guest.inviteId !== "") current.inviteId = row.guest.inviteId;
       byUser.set(row.guest.userId, current);
     }
     for (const user of registeredUsers ?? []) {
@@ -230,46 +213,161 @@ export function GuestOwnerGroup({ agentId, onOpen }: {
       if (current !== undefined) {
         current.username = user.username;
         current.status = user.status;
+        if (current.inviteId === "") current.inviteId = user.inviteId;
         continue;
       }
-      if (!allowedIds.has(user.inviteId)) continue;
-      byUser.set(user.id, { userId: user.id, username: user.username, status: user.status, rows: [], latest: undefined });
+      byUser.set(user.id, { userId: user.id, username: user.username, status: user.status, inviteId: user.inviteId, rows: [], latest: undefined });
     }
-    /**
-     * status 过滤（2026-12-15 architect 拍板）：列 active + pending，不列 disabled
-     * （禁用的人不占左栏，设置→对外·访客里看全量）。在聚合后过滤：disabled 但有会话的用户
-     * 也已在 byUser 里被注册表覆盖了 status，这里统一拦住；幽灵用户（注册表无行，status
-     * undefined）保守显示。pending 行带「待批准」标记（他注册了还没被批，房主该看见）。
-     */
+    // status 过滤（2026-12-15 拍板）：列 active + pending，disabled 去设置里看全量；幽灵用户保守显示。
     const list = [...byUser.values()].filter((user) => user.status !== "disabled");
     for (const user of list) {
       user.rows.sort((a, b) => (sessionTimeOf(b) ?? "").localeCompare(sessionTimeOf(a) ?? ""));
     }
-    // undefined（无会话）经 `?? ""` 自然排在倒序末尾，不需要显式分支。
     list.sort((a, b) => (b.latest ?? "").localeCompare(a.latest ?? ""));
     return list;
-  }, [rows, registeredUsers, invites, agentId]);
+  }, [rows, registeredUsers]);
 
-  /** 待批准只显示当前 Agent 的：reply 挂在会话上，会话不在本 Agent 的 rows 里就不属于这（152，否则验收 1/6 破功）。 */
-  const agentReplies = useMemo(() => {
-    if (replies === undefined || rows === undefined) return [];
-    const sessionIds = new Set(rows.map((row) => row.sessionId));
-    return replies.filter((reply) => sessionIds.has(reply.sessionId));
-  }, [replies, rows]);
+  /**
+   * 按邀请码分组（0039）：判据 `user.inviteId === invite.id`。孤儿组（码已删）恒排最后；
+   * 已撤销码的组排在未撤销之后（同组内用户次序不变）。
+   */
+  const inviteGroups = useMemo<InviteGroup[]>(() => {
+    const groups = new Map<string, InviteGroup>();
+    for (const invite of invites ?? []) {
+      groups.set(invite.id, {
+        id: invite.id,
+        name: invite.name ?? invite.note ?? "未命名组",
+        revoked: invite.revokedAt !== undefined,
+        users: [],
+      });
+    }
+    const orphan = { id: "", name: "未命名组", revoked: false, users: [] as UserGroup[] };
+    for (const user of allUsers) {
+      const group = groups.get(user.inviteId);
+      if (group !== undefined) group.users.push(user);
+      else orphan.users.push(user);
+    }
+    const list = [...groups.values()];
+    if (orphan.users.length > 0) list.push(orphan);
+    list.sort((a, b) => Number(a.revoked) - Number(b.revoked));   // 未撤销在前（稳定排序保组序）
+    return list;
+  }, [invites, allUsers]);
 
-  /* ── 头部计数 = 过滤后的访客人数（组内容按用户列，计数与内容一致——152 前是会话数）。 ── */
-  const total = users.length;
+  /**
+   * 待批准（0039 全局化）：**不再按会话集合裁**——旧判据是"只计当前 Agent 会话上的"（#152），
+   * 组全局化后没有"当前 Agent"可言；会话已删的 pending 回复也照实显示（文本还在，主人能批/拒）。
+   */
+  const globalReplies = useMemo(() => replies ?? [], [replies]);
+
+  /** 头部计数 = 过滤后的访客总人数（组内容按用户列，计数与内容一致）。 */
+  const total = allUsers.length;
+
+  /** 撤销邀请码（组头「删除」）：复用既有 revoke；不删用户——组保留、标「已撤销」。 */
+  const revoke = useCallback(async (invite: GuestInvite) => {
+    setRevoking(true);
+    try {
+      await guestApi.revokeInvite(invite.id);
+      toast("已撤销：停止新注册；已登录的人当前会话仍可用", "success");
+      setConfirmRevoke(undefined);
+      void load({ silent: true });
+    } catch (cause) {
+      toast(guestErrorText(cause), "error");
+    } finally {
+      setRevoking(false);
+    }
+  }, [load, toast]);
 
   /*
-   * G10（收口 T2）：**没用过这个功能的人不该看到一个空的「访客」组**（152：判据改成
-   * 过滤后用户数为 0——本 Agent 一个被开放给的人都没有，组就不渲染，即使别的 Agent 有）。
-   * 只有"确认加载完 + 确实 0 人 + 没有错误"才整组不渲染；
-   * 加载中仍给骨架（用户知道这里在查），出错仍给错误条（这是需要处理的事）。
+   * G10（收口 T2）：没用过这个功能的人不该看到空的「访客」组——判据随 0039 全局化：
+   * 全局用户数 0 且无待批准 → 整组不渲染；加载中仍给骨架，出错仍给错误条。
    */
   if (
-    users.length === 0 && rows !== undefined && error === undefined
-    && replies !== undefined && agentReplies.length === 0 && replyError === undefined
+    allUsers.length === 0 && rows !== undefined && error === undefined
+    && replies !== undefined && globalReplies.length === 0 && replyError === undefined
   ) return null;
+
+  /** 用户行 + 展开会话（组内复用；分组不改变用户行的内容语义）。 */
+  const userRow = (user: UserGroup) => {
+    const expanded = openUsers[user.userId] === true;
+    const hasSessions = user.rows.length > 0;
+    return (
+      <div key={user.userId} data-testid="guest-owner-user" data-user-id={user.userId}>
+        <ClickableRow shape="row"
+          aria-expanded={hasSessions ? expanded : undefined}
+          onClick={hasSessions ? () => setOpenUsers((current) => ({ ...current, [user.userId]: !expanded })) : undefined}
+          className="h-11 px-1 sm:h-9">
+          <span className="flex w-7 shrink-0 justify-center">
+            {hasSessions ? <AppIcon name={expanded ? "chevron-down" : "chevron-right"} size={14} /> : null}
+          </span>
+          <span className="min-w-0 flex-1 truncate text-body text-ink-900">{user.username}</span>
+          <span className="flex shrink-0 items-center gap-1.5 text-micro text-nav-muted">
+            {user.status === "pending"
+              ? <span className="text-ink-700">待批准</span>
+              : hasSessions ? `${user.rows.length} 条` : "还没开始"}
+          </span>
+        </ClickableRow>
+
+        {expanded && hasSessions && (
+          <div className="flex flex-col gap-0.5 pl-6">
+            {user.rows.map((row, index) => {
+              const key = dayKeyOf(sessionTimeOf(row));
+              const previous = index === 0 ? undefined : dayKeyOf(sessionTimeOf(user.rows[index - 1]));
+              return (
+                <div key={row.sessionId}>
+                  {key !== previous && <div className="px-1 pt-1"><Label>{dayLabelOf(key)}</Label></div>}
+                  <ClickableRow shape="row" data-testid="guest-owner-session" onClick={() => onOpen(row.agentId, row.sessionId)}
+                    className="min-h-11 px-1 py-1 sm:min-h-8">
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-body text-ink-900">{sessionTitleText(row.title, "还没有消息")}</span>
+                      <span className="block truncate text-micro text-nav-muted">
+                        {guestNameOf(row.agentId)} · {row.project.name} · {relativeTime(sessionTimeOf(row))}
+                      </span>
+                    </span>
+                    <AppIcon name="chevron-right" size={12} className="shrink-0 text-ink-300" />
+                  </ClickableRow>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  /** 一个邀请码组：组头（名称 + 已撤销小标 + 人数 + hover 设置/删除）+ 用户列表 + 指路。 */
+  const inviteGroupBlock = (group: InviteGroup) => (
+    <div key={group.id || "(orphan)"} data-testid={`guest-invite-group-${group.id || "orphan"}`} className="mt-1 rounded-control ring-1 ring-line p-1">
+      <div className="group flex items-center gap-2 px-1 py-0.5" data-testid={`guest-invite-group-header-${group.id || "orphan"}`}>
+        <span className="min-w-0 flex-1 truncate text-meta font-medium text-ink-900">
+          {group.name}
+          {group.revoked && <span className="ml-1.5 rounded-inner bg-hover px-1 py-0.5 text-micro text-nav-muted" data-testid="guest-invite-group-revoked">已撤销</span>}
+        </span>
+        <span className="shrink-0 tabular-nums text-micro text-nav-muted">{group.users.length}</span>
+        {/* hover 操作（与 Agent 行 actions 同语言）：设置 = 打开设置·邀请码并展开编辑；删除 = revoke 邀请码（不删用户）。 */}
+        <span className="flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+          {onOpenInviteEdit !== undefined && !group.revoked && group.id !== "" && (
+            <IconButton label={`设置「${group.name}」`} size="sm" data-testid={`guest-invite-group-edit-${group.id}`}
+              onClick={() => onOpenInviteEdit(group.id)}>
+              <AppIcon name="settings" size={14} />
+            </IconButton>
+          )}
+          {!group.revoked && group.id !== "" && (
+            <IconButton label={`撤销「${group.name}」`} size="sm" data-testid={`guest-invite-group-revoke-${group.id}`}
+              onClick={() => setConfirmRevoke(invites?.find((invite) => invite.id === group.id))}>
+              <AppIcon name="trash" size={14} />
+            </IconButton>
+          )}
+        </span>
+      </div>
+      <div className="flex flex-col gap-0.5">
+        {group.users.map(userRow)}
+      </div>
+      {/* 组面板只读：授权与范围的编辑在设置·邀请码（C8 双源统一留给 T7），这里指路。 */}
+      <p className="px-1 pb-0.5 pt-1 text-micro text-nav-muted">
+        授权与范围在 设置 → 对外 → 邀请码 里改
+      </p>
+    </div>
+  );
 
   return (
     <div data-testid="guest-owner-group" className="mt-1 border-t border-line pt-2">
@@ -285,10 +383,6 @@ export function GuestOwnerGroup({ agentId, onOpen }: {
 
       {open && (
         <div className="flex flex-col gap-1 pb-1">
-          {/*
-            * 待批准（M3）：主人自己的「访客」组里最需要处理的一块，放在会话列表之前。
-            * 没有待批准就整块不渲染（与 G10 同一原则：没用到的功能不占位置）。
-            */}
           {replyError !== undefined && (
             <div data-testid="guest-reply-error" role="alert"
               className="mx-1 my-1 flex items-start gap-2 rounded-panel bg-danger-soft px-2 py-1.5 text-micro text-danger">
@@ -297,13 +391,13 @@ export function GuestOwnerGroup({ agentId, onOpen }: {
               <Button size="sm" onClick={() => { void loadReplies(); }}>重试</Button>
             </div>
           )}
-          {replies !== undefined && agentReplies.length > 0 && (
+          {replies !== undefined && globalReplies.length > 0 && (
             <div data-testid="guest-pending-replies" className="flex flex-col gap-0.5">
               <div className="flex items-center gap-2 px-1 pt-1">
                 <Label>待批准</Label>
-                <span className="text-micro tabular-nums text-nav-muted" data-testid="guest-pending-count">{agentReplies.length}</span>
+                <span className="text-micro tabular-nums text-nav-muted" data-testid="guest-pending-count">{globalReplies.length}</span>
               </div>
-              {agentReplies.map((reply) => {
+              {globalReplies.map((reply) => {
                 const expanded = expandedReply === reply.id;
                 const draft = drafts[reply.id] ?? reply.text;
                 const busy = busyReply === reply.id;
@@ -366,57 +460,15 @@ export function GuestOwnerGroup({ agentId, onOpen }: {
               <Button size="sm" onClick={() => { void load(); }}>重试</Button>
             </div>
           )}
-          {users.map((user) => {
-            const expanded = openUsers[user.userId] === true;
-            const hasSessions = user.rows.length > 0;
-            return (
-              <div key={user.userId} data-testid="guest-owner-user" data-user-id={user.userId}>
-                <ClickableRow shape="row"
-                  /* 没会话的用户行不可展开（没有内容可看），也不显示展开箭头（152）。 */
-                  aria-expanded={hasSessions ? expanded : undefined}
-                  onClick={hasSessions ? () => setOpenUsers((current) => ({ ...current, [user.userId]: !expanded })) : undefined}
-                  className="h-11 px-1 sm:h-9">
-                  <span className="flex w-7 shrink-0 justify-center">
-                    {hasSessions ? <AppIcon name={expanded ? "chevron-down" : "chevron-right"} size={14} /> : null}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate text-body text-ink-900">{user.username}</span>
-                  {/* 用户行只给三样：用户名 / 会话数 / 状态（2026-12-15 用户追加：不要邀请码 id 与可访问范围，
-                      时间在展开后的会话行里已有）。「太丑」的审查口径：行右不出现第二段文字。 */}
-                  <span className="flex shrink-0 items-center gap-1.5 text-micro text-nav-muted">
-                    {user.status === "pending"
-                      /* pending：注册了还没批，房主该看见（architect 拍板）；比 muted 深一档但不吵。 */
-                      ? <span className="text-ink-700">待批准</span>
-                      : hasSessions ? `${user.rows.length} 条` : "还没开始"}
-                  </span>
-                </ClickableRow>
-
-                {expanded && hasSessions && (
-                  <div className="flex flex-col gap-0.5 pl-6">
-                    {user.rows.map((row, index) => {
-                      const key = dayKeyOf(sessionTimeOf(row));
-                      const previous = index === 0 ? undefined : dayKeyOf(sessionTimeOf(user.rows[index - 1]));
-                      return (
-                        <div key={row.sessionId}>
-                          {key !== previous && <div className="px-1 pt-1"><Label>{dayLabelOf(key)}</Label></div>}
-                          <ClickableRow shape="row" data-testid="guest-owner-session" onClick={() => onOpen(row.agentId, row.sessionId)}
-                            className="min-h-11 px-1 py-1 sm:min-h-8">
-                            <span className="min-w-0 flex-1">
-                              <span className="block truncate text-body text-ink-900">{sessionTitleText(row.title, "还没有消息")}</span>
-                              <span className="block truncate text-micro text-nav-muted">
-                                {guestNameOf(row.agentId)} · {row.project.name} · {relativeTime(sessionTimeOf(row))}
-                              </span>
-                            </span>
-                            <AppIcon name="chevron-right" size={12} className="shrink-0 text-ink-300" />
-                          </ClickableRow>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            );
-          })}
+          {inviteGroups.map(inviteGroupBlock)}
         </div>
+      )}
+      {confirmRevoke !== undefined && (
+        <ConfirmDialog danger confirmLabel={revoking ? "撤销中…" : "撤销邀请码"}
+          title={`撤销「${confirmRevoke.name ?? confirmRevoke.note ?? "未命名组"}」？`}
+          message={<>撤销后停止新注册；已登录的人当前会话仍可用。组会保留（标「已撤销」），用户不会被删除。</>}
+          onConfirm={() => { void revoke(confirmRevoke); }}
+          onCancel={() => { if (!revoking) setConfirmRevoke(undefined); }} />
       )}
     </div>
   );
