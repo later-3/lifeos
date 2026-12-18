@@ -576,8 +576,6 @@
   只放行代理端口）。违规事件：现在只有 profile message 进 macOS 统一日志（`log show` 可查），没有面板/推送。
   **判据**：先有"代理 + 域名清单"的最小实现与一条 e2e（`curl allowed.example` 200 / `curl denied 000`），再谈面板。
 
-- [ ] #190（2026-12-18 · reviewer 0010 A-8）**访客左栏普通会话列表会出现房间私聊**
-  `GET /api/guest/sessions` 非主人分支不过滤房间私聊（0052 说先不动）。与「私聊只在房间入口」不一致 → 与 3f 挂树一起处理。
 - [ ] #191（2026-12-18 · reviewer 0010）**人↔人私聊：缺 guest 的 human 实体**
   `ensureOwnerEntity` 只建了 owner 的 human 实体（T1）；guest 是 `guest_users` 另一张表，没有 human 实体 → 「owner→user / guest→user」私聊做不了。
   依赖 #169 / T5。

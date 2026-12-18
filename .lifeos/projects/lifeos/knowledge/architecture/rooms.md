@@ -375,3 +375,11 @@ Hono 同名参数取值不按段，实测四个用例同红一个根因）。用
 - **3d**：`assertGuestCanAccess` 在读 guest 行之后、**任何 scope/成员判定之前**判 `room_sessions.kind==="public"` → **404**。
   这是**防御纵深**（公屏 session 从不写 guest 行，本来就 404）：UT 用"普通邀请码 + 真实会话文件 + 人工 guest 行"
   造出"除这条规则外全放行"的场景，摘掉规则必红（reviewer B-1 的活性要求）。
+
+### 16.3 访客左栏的普通会话列表排除房间会话（0070 · reviewer A-8 / #190）
+
+`GET /api/guest/sessions` 的**非主人分支**与房主分支用**同一条判据**：
+`roomRegisteredSessionIds(ids)`（`room_sessions` 有登记行 → 排除；登记表是唯一判据，不扫文件名）。
+房间私聊（与公屏）的入口在房间视图 `GET /api/rooms/:id/sessions`，**不在**访客左栏的普通列表里。
+0052 当时的"先不动"在 0070 显式取代；UT 用"普通邀请码访客 + 一条普通会话 + 一条房间私聊"，
+断言列表只回普通、房间入口仍可见、房主分支不回归；去掉该过滤必红。
