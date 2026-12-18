@@ -575,3 +575,126 @@ test("GET /api/guest/users?invite=未知码 → 空数组（不是 404）", asyn
   const blank = await api("/api/guest/users?invite=");
   assert.equal(blank.body.items.length, 1);
 });
+
+// ── 0071：POST /api/guest/users（owner 直接加访客）+ 邀请码 name ──────────────
+
+const ownerToken = async () => {
+  const { ensureOwnerUser, issueUserSession } = await import("../src/identity.ts");
+  return issueUserSession(ensureOwnerUser().id).token;
+};
+
+test("0071-A1：owner 直接建用户 → 201 {user}（active、无 token/hash），并落 user_created 审计", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const token = await ownerToken();
+  const created = await api("/api/guest/users", {
+    method: "POST",
+    headers: { cookie: `lifeos_session=${token}` },
+    body: JSON.stringify({ inviteId: invite.id, username: "王五", email: "ww@example.com" }),
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  assert.equal(created.body.user.username, "王五");
+  assert.equal(created.body.user.status, "active", "主人亲手建 = 直接 active");
+  for (const key of ["token", "tokenHash", "hash", "password"]) {
+    assert.equal(created.body.user[key], undefined, `响应不得含 ${key}`);
+  }
+  const { openGuestDb } = await import("../src/guest/db.ts");
+  const row = openGuestDb().prepare("SELECT action FROM guest_audit WHERE action = 'user_created'").get();
+  assert.ok(row !== undefined, "user_created 必须留痕");
+});
+
+test("0071-A1：访客 Bearer 调 POST /api/guest/users → 403（guest-scoped 前缀不判主人）", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const registered = await register(invite);
+  assert.equal(registered.status, 200, JSON.stringify(registered.body));
+  const denied = await api("/api/guest/users", {
+    method: "POST",
+    headers: { authorization: `Bearer ${registered.body.token}` },
+    body: JSON.stringify({ inviteId: invite.id, username: "路人", email: "passer@example.com" }),
+  });
+  assert.equal(denied.status, 403, JSON.stringify(denied.body));
+  assert.equal(denied.body.error.code, "forbidden");
+});
+
+test("0071-A1/A2：缺 inviteId 400 / 码不存在 404 / 撤销·过期·用尽 409（不是注册的 401/403）", async () => {
+  await enableExternal();
+  const token = await ownerToken();
+  const ownerCall = (body) => api("/api/guest/users", {
+    method: "POST", headers: { cookie: `lifeos_session=${token}` }, body: JSON.stringify(body),
+  });
+
+  const missing = await ownerCall({ username: "甲", email: "a@example.com" });
+  assert.equal(missing.status, 400);
+  assert.equal(missing.body.error.code, "invalid_request");
+
+  const unknown = await ownerCall({ inviteId: "gi-nope", username: "甲", email: "a@example.com" });
+  assert.equal(unknown.status, 404);
+  assert.equal(unknown.body.error.code, "invite_not_found");
+
+  // 撤销
+  const revoked = await createInvite();
+  await api(`/api/guest/invites/${revoked.id}`, { method: "DELETE" });
+  const revokedCall = await ownerCall({ inviteId: revoked.id, username: "甲", email: "a@example.com" });
+  assert.equal(revokedCall.status, 409);
+  assert.equal(revokedCall.body.error.code, "invite_invalid");
+
+  // 过期
+  const expired = await createInvite({ expiresAt: new Date(Date.now() - 60_000).toISOString() });
+  const expiredCall = await ownerCall({ inviteId: expired.id, username: "乙", email: "b@example.com" });
+  assert.equal(expiredCall.status, 409);
+  assert.equal(expiredCall.body.error.code, "invite_invalid");
+
+  // 用尽：maxUses=1，先建一个，再建第二个 → 409
+  const oneShot = await createInvite({ maxUses: 1 });
+  const first = await ownerCall({ inviteId: oneShot.id, username: "丙", email: "c@example.com" });
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+  const second = await ownerCall({ inviteId: oneShot.id, username: "丁", email: "d@example.com" });
+  assert.equal(second.status, 409, "名额用尽必须 409（registerGuestUser 的 401 在路由层映射）");
+  assert.equal(second.body.error.code, "invite_invalid");
+});
+
+test("0071-A2：requireApproval 码 —— owner 建 → active；同码 /register 仍 pending（只改了 owner 入口）", async () => {
+  await enableExternal();
+  const approval = await createInvite({ requireApproval: true });
+  const token = await ownerToken();
+  const byOwner = await api("/api/guest/users", {
+    method: "POST", headers: { cookie: `lifeos_session=${token}` },
+    body: JSON.stringify({ inviteId: approval.id, username: "已批", email: "ok@example.com" }),
+  });
+  assert.equal(byOwner.status, 201, JSON.stringify(byOwner.body));
+  assert.equal(byOwner.body.user.status, "active", "主人的动作本身就是批准");
+
+  const byRegister = await register(approval, { username: "待批", email: "wait@example.com" });
+  assert.equal(byRegister.status, 200, JSON.stringify(byRegister.body));
+  assert.equal(byRegister.body.user.status, "pending", "自助注册仍走审批（行为不变）");
+});
+
+test("0071-A3：邀请码 name —— 创建/改/清空；publicInvite 带 name；note 不被顺手改", async () => {
+  await enableExternal();
+  const created = await createInvite({ name: "产品组" });
+  assert.equal(created.name, "产品组");
+
+  const patched = await api(`/api/guest/invites/${created.id}`, {
+    method: "PATCH", body: JSON.stringify({ name: "设计组" }),
+  });
+  assert.equal(patched.status, 200, JSON.stringify(patched.body));
+  assert.equal(patched.body.name, "设计组");
+  assert.equal(patched.body.note, "给张三", "name 的改动不许顺手改 note");
+
+  const listed = await api("/api/guest/invites");
+  assert.equal(listed.body.items.find((item) => item.id === created.id)?.name, "设计组", "列表同源");
+
+  const cleared = await api(`/api/guest/invites/${created.id}`, {
+    method: "PATCH", body: JSON.stringify({ name: null }),
+  });
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
+  assert.equal(cleared.body.name, undefined, "name:null = 清除（读侧不返回该键）");
+  assert.equal(cleared.body.note, "给张三", "清除 name 后 note 还在（显示回退到 note）");
+
+  // publicInvite（访客可见面）也带 name
+  const named = await createInvite({ name: "外部组" });
+  const check = await api(`/api/guest/invite/${encodeURIComponent(named.code)}`);
+  assert.equal(check.status, 200, JSON.stringify(check.body));
+  assert.equal(check.body.name, "外部组", "publicInvite 带 name（只用于显示）");
+});

@@ -20,7 +20,8 @@ import { taskDocRootOf } from "./task-doc-path.ts";
 import { HOME_DIR, isRegisteredWorktree, REPO_DIR } from "./task-worktree.ts";
 import { worktreeMountOf } from "./worktree-mount.ts";
 import { resolveTaskDir } from "./tasks.ts";
-import { pathPolicy } from "./authorize/path.ts";
+import { pathPolicy, pathSubjectOfActor, type PathSubject } from "./authorize/path.ts";
+import { currentOriginOf, reduceTurnOrigin, type BranchEntry } from "./turn-actor.ts";
 
 const run = promisify(execFile);
 
@@ -306,11 +307,17 @@ export async function taskDocContextOf(home: string, scope: GuardScope, taskId: 
  */
 export async function decideWrite(input: {
   home: string; scope: GuardScope; taskId: string | undefined; target: string;
+  /**
+   * **这一轮的真实主体**（0067 · A1）。必填、无默认值：漏传 = 类型错（fail-closed）。
+   * 之前写死 `{kind:"agent"}`，导致 `PATH_RULES` 的 guest 列在写方向从未生效（访客能往 config/ 写）。
+   * 归约在 `turn-actor.ts`（`reduceTurnOrigin`）+ `pathSubjectOfActor`（唯一映射）——别在这里再写一份。
+   */
+  subject: PathSubject;
   /** 当前使用者的 uid（协议 §4.2.1 · Task 0035）：只用于"别的 uid / 别的 pid 的用户空间"判定。
    *  由调用方从 `existingUserId(home)` 取；不传则跳过这一层（与改动前行为一致）。 */
   userId?: string;
 }): Promise<WriteVerdict> {
-  const { home, scope, taskId, target, userId } = input;
+  const { home, scope, taskId, target, subject, userId } = input;
 
   // ① 当前 Task 的文档根（有工作区 = 工作区那份；默认 Task / 旧 Task = 主区 Task 目录）
   if (taskId !== undefined) {
@@ -336,8 +343,9 @@ export async function decideWrite(input: {
 
   // ③ 路径维度（0063）：**判据只有 `pathPolicy`**（`authorize/path.ts` 的声明表）。
   //    受保护目录只在那里出现一次；本判据**必须先于**判据 ④：这些坑全在 `.gitignore` 里，
-  //    靠 ④ 拦不住（`G9`/`N3`/`N4` 锁住这个顺序）。主体固定是"该 Agent"——write-guard 只跑在 Agent 的 tool_call 上。
-  const pathDecision = pathPolicy({ kind: "agent", agentId: scope.agentId }, "write", { path: target });
+  //    靠 ④ 拦不住（`G9`/`N3`/`N4` 锁住这个顺序）。
+  //    主体 = **这一轮的真实主体**（0067 · A1；扩展从 branch 归约后传进来，不再写死 agent）。
+  const pathDecision = pathPolicy(subject, "write", { path: target });
   if (!pathDecision.allowed) {
     return { allow: false, reason: `拒绝写入 ${target}\n原因：${pathDecision.reason}。` };
   }
@@ -527,6 +535,8 @@ export type BashVerdict = { allow: true } | { allow: false; reason: string };
  */
 export async function decideBash(input: {
   home: string; scope: GuardScope; taskId: string | undefined; command: string; cwd: string; depth?: number;
+  /** 这一轮的真实主体（与 `decideWrite` 同一来源；0067 · A1——bash 写目标也必须按身份判）。 */
+  subject: PathSubject;
   /** 当前用户 uid（协议 §4.2.1）。**与 `decideWrite` 同形**：不传则跳过"别的 uid"那半条判定。
    *  少了它，`cat > users/other/x` 这类 bash 写不会被拒，而范围表宣称两条都拒（2026-11-24 复核 P2-1）。 */
   userId?: string;
@@ -612,7 +622,7 @@ export async function decideBash(input: {
       if (raw === "" || raw.includes("$") || raw.startsWith("-")) continue;
       const target = resolveTarget(raw, cwd, input.home);
       const verdict = await decideWrite({
-        home: input.home, scope: input.scope, taskId: input.taskId, target,
+        home: input.home, scope: input.scope, taskId: input.taskId, target, subject: input.subject,
         ...(input.userId !== undefined ? { userId: input.userId } : {}),
       });
       if (!verdict.allow) {
@@ -677,13 +687,17 @@ export function createLifeOsWriteGuardExtension(input: {
         const toolName = typeof typed.toolName === "string" ? typed.toolName : "";
         const home = resolveHome();
         const taskId = input.getTaskId();
+        // 0067 · A1：主体**每轮现读**（同一会话既可能被房主触发、也可能被访客触发）。
+        // 归约只有一处：`turn-actor.ts` 的 `reduceTurnOrigin`；Actor→subject 只有一处：`pathSubjectOfActor`。
+        const branch = (ctx.sessionManager?.getBranch?.() ?? []) as ReadonlyArray<BranchEntry>;
+        const subject = pathSubjectOfActor(reduceTurnOrigin(currentOriginOf(branch)));
 
         if (WRITE_TOOLS.has(toolName)) {
           const raw = typed.input?.path;
           if (typeof raw !== "string" || raw.trim() === "") return;   // 参数不合法交给工具自己报
           const target = resolveTarget(raw, ctx.cwd, home);
           const userId = await (input.getUserId ?? getCurrentUserIdSafely)();
-          const verdict = await decideWrite({ home, scope: scopeOf(), taskId, target, ...(userId !== undefined ? { userId } : {}) });
+          const verdict = await decideWrite({ home, scope: scopeOf(), taskId, target, subject, ...(userId !== undefined ? { userId } : {}) });
           if (!verdict.allow) return { block: true, reason: verdict.reason };
           return;
         }
@@ -692,7 +706,7 @@ export function createLifeOsWriteGuardExtension(input: {
           const command = typed.input?.command;
           if (typeof command !== "string" || command.trim() === "") return;
           const userId = await (input.getUserId ?? getCurrentUserIdSafely)();
-          const verdict = await decideBash({ home, scope: scopeOf(), taskId, command, cwd: ctx.cwd, ...(userId !== undefined ? { userId } : {}) });
+          const verdict = await decideBash({ home, scope: scopeOf(), taskId, command, cwd: ctx.cwd, subject, ...(userId !== undefined ? { userId } : {}) });
           if (!verdict.allow) return { block: true, reason: verdict.reason };
         }
       });

@@ -135,7 +135,16 @@ export function listGuestUsers(inviteId?: string): GuestUser[] {
   });
 }
 
-export type RegisterInput = { username: string; email: string };
+export type RegisterInput = {
+  username: string;
+  email: string;
+  /**
+   * 主人**亲手**建的用户（`POST /api/guest/users`，0071）：主人的动作本身就是批准 →
+   * `status = "active"`，`requireApproval` 的码也一样。
+   * **只影响 status 这一个字段**：重读码 / 查重 / 占名额 / 入房 / 落 grants 全部照旧。
+   */
+  ownerCreated?: boolean;
+};
 
 /** 房间内撞名的统一文案（两条路径共用一份：同码重名 UNIQUE 路径 + 跨码同名房间不变量路径，api 2.7）。 */
 const ROOM_NAME_TAKEN = "这个房间已有同名用户，请换一个名字或用主人给的登录码登录";
@@ -262,7 +271,7 @@ export async function registerGuestUser(
         inviteId: fresh.id,
         username: input.username.trim(),
         email: input.email.trim(),
-        status: fresh.requireApproval ? "pending" : "active",
+        status: fresh.requireApproval && input.ownerCreated !== true ? "pending" : "active",
         createdAt: nowIso(),
         lastSeenAt: nowIso(),
       };

@@ -115,7 +115,7 @@ async function newPage({ delayMs, keepStorage }) {
     const req = route.request();
     if (req.method() !== "GET") return route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
     const p = new URL(req.url()).pathname;
-    if (delayMs > 0 && (/\/(projects|sessions)$/.test(p) || p === "/api/agents")) await sleep(delayMs);
+    if (delayMs > 0 && (/\/(projects|sessions)$/.test(p) || p === "/api/agents" || p === "/api/entities")) await sleep(delayMs); // 0038
     return route.continue();
   });
   await page.addInitScript(FRAME_SCRIPT);

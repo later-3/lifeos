@@ -59,9 +59,10 @@ async function openApp({ groups }) {
   page.on("console", (message) => { if (message.type() === "error") console.error("console:", message.text().slice(0, 300)); });
   page.on("requestfailed", (request) => console.error("requestfailed:", request.url(), request.failure()?.errorText));
 
-  await page.route(/\/api\/agents.*$/, async (route) => {
+  await page.route(/\/api\/(?:agents|entities).*$/, async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === "/api/agents") return json(route, { items: [AGENT] });
+    if (path === "/api/entities") return json(route, { items: [AGENT].map((entry) => ({ ...entry, kind: "ai" })) });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [PROJECT] });
     if (/^\/api\/agents\/[^/]+\/groups$/.test(path)) {
       if (groups === "fail") return json(route, { error: { code: "internal", message: "probe" } }, 500);

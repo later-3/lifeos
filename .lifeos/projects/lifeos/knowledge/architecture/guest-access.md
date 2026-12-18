@@ -42,7 +42,7 @@
 - 限流在**进程内**（`Map` 滑动窗口，重启清零）：注册/登录 10 次/10 分钟/**邀请码+IP**；
   登录码 5 次/10 分钟/用户。成功**不清零**（它是请求速率，不是失败计数）。
 - 审计 `guest_audit`：只记 `user / invite / action / agent / project / session`，**不写正文、邮箱、码、token**。
-  动作名是闭集（16 个）。
+  动作名是闭集（17 个；0071 加 `user_created`）。
 
 ## 6 HTTP 面（`routes.ts`，无鉴权的本地段）
 
@@ -55,6 +55,30 @@
 - 响应：列表 `{items}`、错误 `{error:{code,message}}`（api 2.1）；注册/登录 200，建邀请码 201。
 - 访客侧响应**不含**邀请码 id 与明文（id 会通向无鉴权的主人段）。
 - `/me` **也过状态闸门**：`disabled` → 403 `user_disabled`、`pending` → 403 `user_pending`（契约 §8）。
+
+## 6b 主人直接加访客 + 邀请码组名（T4b/c · 0071 · 2026-12-18）
+
+### `POST /api/guest/users`（owner-only）
+
+- 位置：`guest/routes.ts` 主人段；`/api/guest/*` 整体是 guest-scoped（`authorize/routes.ts:80`），
+  所以**处理器里必须 `requireOwner`** —— 不判主人 = 任何访客都能给自己造新用户（有用例：访客 Bearer → 403）。
+- body `{ inviteId, username, email }`（`inviteId` 是邀请码 **id**，不是 12 位 `code`）。
+- 错误码：缺 inviteId **400** `invalid_request`；码不存在 **404** `invite_not_found`；
+  撤销 / 过期 / 用尽 **409** `invite_invalid`（**不沿用**自助注册的 401；事务内 race 返回的 401 在路由层也映射 409）；
+  撞名 / 撞邮箱 **409** `user_exists`（沿用 `registerGuestUser`）。
+- **复用 `registerGuestUser`（唯一写入口）**，只加 `ownerCreated: true`：`status = active`
+  （主人亲手建 = 主人的动作本身就是批准，`requireApproval` 码也一样）。重读码 / 查重 / INSERT /
+  **`consumeInviteUse` 占名额** / 入房 / 落 grants 全走原路径 —— 所以 maxUses 天然被占用，没有第二份 INSERT。
+- 返回 `201 { user: publicUser(user) }`（无 token/hash）；登录仍走 `POST /api/guest/users/:id/login-code`。
+- 审计：`AuditAction` 闭集加 **`user_created`**，成功后 `recordAudit({ userId, inviteId })`。
+
+### 邀请码 `name`（可选组名）
+
+- `guest_invites.name TEXT`（`CREATE TABLE` + `ensureColumn`）；**不 backfill**（旧行 NULL = 没名字）；**`note` 不动**。
+- 全链路：`Invite.name` → `inviteFromRow` → `CreateInviteInput`/INSERT → `UpdateInviteInput`/UPDATE →
+  **`unrevokeInvite` 手工重建对象处必补** → `adminInvite`（`{...invite}` 自动带出）→ `publicInvite`（带 `name`，只显示不授权）。
+- PATCH 接受 `string | null`；`null` / 空串 = 清除；长度沿用 `MAX_NOTE`（200，不新造数字）。
+- 显示约定（前端）：`name ?? note ?? "未命名组"`；**未命名不显示 12 位码**。审计摘要里 name 变化记 `name=edited|cleared`。
 
 ## 7 已知边界（不要误解为已实现）
 

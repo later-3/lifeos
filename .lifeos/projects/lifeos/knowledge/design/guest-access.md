@@ -272,9 +272,33 @@ M1 的注册/登录/设置不动。
 ## 验收
 
 - 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）、`frontend/test/guest-approval.mjs`（12 条：待批准/批准带改稿/批准原文/拒绝/空态/失败）、
-`frontend/test/guest-shell.mjs`（25 条：B3 的对话区历史/实时帧上屏/别人帧丢弃/发送+pending/approved/无主人动作；单壳三栏/无设置/无助手动作/顶栏身份/不调主人端点/事件通道 + 访客左栏数据（助手行、项目分组、会话 title、无主人访客组）+ 主人路径回归）。
+`frontend/test/guest-shell.mjs`（25 条：B3 的对话区历史/实时帧上屏/别人帧丢弃/发送+pending/approved/无主人动作；单壳三栏/无设置/无助手动作/顶栏身份/不调主人端点/事件通道 + 访客左栏数据（助手行、项目分组、会话 title、无主人访客组）+ 主人路径回归）、
+`frontend/test/guest-room-dm.mjs`（0037 · 7 条：agent 行私聊入口/user 行无、POST /dm 契约、403 横幅可读、标题随开随带、sendFocus agentId/sessionId 对上、空态文案不含公屏）。
 - 证据：Task `0002` 的 `evidence/shots/`（注册、登录、首页、无效码、设置·邀请码、设置·用户、手机）。
+
+## 房间私聊与会话标题（0037，reviewer 0010 A-7/B-5）
+
+- **入口**：客侧房间成员抽屉只对 **agent 行**给「私聊」（user/房主行结构性无按钮，人↔人是 #191）→
+  `createGuestRoomDm`（guest-rooms.ts，走 `request()` 同一错误信封）→ `POST /api/rooms/:id/dm {agentId}` →
+  打开会话；失败（403/404）→ header 下 `guest-room-dm-error` 横幅可读可关，不静默。
+- **打开按 agentId**：房间抽屉/私聊的 `onOpenSession` 走壳的 `openSession(agentFor(agentId), sid)`（主人侧同款）——
+  其访客分支 `setAgent` 后头图/作者名/焦点跟对人；修前的旧路径丢 agentId → `agents[0]` 兑底，
+  头像/名错人且 `sendFocus` 拿旧 agentId+新 sessionId 发焦点。agentFor 查不到（成员不在访客 scope）→ `{id, name: id}` 诚实降级。
+- **标题随开随带**：房间私聊不在访客普通会话列表（Q3 隔离），`guestTitleOf` 查不到 → 恒「对话」，
+  空会话无处显示对端是谁。0037 给 `onOpenSession` 加可选 `title`（抽屉点行传 `item.title`、成员私聊传成员显示名），
+  App 存 `guestRoomSessionMeta`（按 sessionId 对上才用，无悬挂态）；优先成员 `displayName`，别让标题变 uuid。
+- **文案与 3c 一致**：访客的房间会话抽屉空态**不写「公屏」**（3c：公屏只房主可见）；
+  空态文案由宿主下发（抽屉 `emptyHint` 必传，主人/访客各说各的事实）。
+- **判据**：`frontend/test/guest-room-dm.mjs` 7/7；活性：把房间路径回退为直接 `setSessionId`（agents[0] 路径）→ 标题与焦点断言必红（0037 实测）。
 
 ## 明确不做（v1）
 
 可见性/共享、写权限、审批界面（M3）、会话与聊天（M2）、guest home、公网/TLS、匿名访客、密码/邮件验证。
+
+## 访客组按邀请码分组 + 添加用户（0039 · T4b/c）
+
+- **左栏「访客」组**：按邀请码分组（`user.inviteId === invite.id` 唯一判据；allowedIds 按 agent 的旧判据已删——room-only 码 `allowed=[]` 会整组消失，那是 reviewer 点名的坑）。组名 `name ?? note ?? 「未命名组」`，不显示 12 位码；孤儿用户（码已删）落未命名组兜底。组是**全局**的：sessions 不带 `?agent=`，待批准去 agent 化，disabled 仍不列（设置里看全量）。
+- **组头 hover 设置/删除**：设置 → `onOpenInviteEdit(inviteId)`（App 开设置·访客 + `guestFocusInvite` 一次性展开该码编辑表单）；删除 → 复用 revoke（确认文案照实「已登录的人当前会话仍可用」，#145 未做不承诺"不能再登录"）；撤销后组保留 + muted「已撤销」小标。
+- **组面板只读**：授权/范围编辑归设置·邀请码（C8 双源留给 T7），组内只指路。
+- **添加用户**（设置→访客节头部）：`POST /api/guest/users {inviteId, username, email}`（0071）；码下拉全量、不可用码标注 disabled；错误行内可读（400/404/409 invite_invalid/409 user_exists）；201 后清表单 + 刷新（设置列表与左栏组同数据源）。
+- **判据**：`frontend/test/guest-owner.mjs` 34/34（分组回退/room-only 组/组头 hover/删除文案/表单四态/活性：改回 allowedIds → room-only 组消失断言红）。

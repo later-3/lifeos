@@ -21,6 +21,7 @@ import { resolveHome } from "./home.ts";
 import { createAgentTools, deliverBatchReceipts, settleBatchDelegateChildren, flushPendingReceipts, settleMarkersForFanout } from "./agent-tools.ts";
 import { recordPendingReceipt, type PendingReceiptMarker } from "./receipt-ledger.ts";
 import { createLifeOsWriteGuardExtension } from "./write-guard.ts";
+import { sandboxedBashToolDefinition } from "./sandbox/wrap.ts";
 import { createLifeOsToolGuardExtension } from "./tool-guard.ts";
 import { ALL_TOOL_NAMES, effectiveToolsOf, LIFEOS_TOOL_NAMES } from "./tool-policy.ts";
 import { readAgent } from "./agents.ts";
@@ -396,7 +397,11 @@ async function createHostedSession(
     // 会话级白名单（缺省 = 全部）：访客会话由 `createSession(…, toolNames)` 收窄到只读四件。
     tools: [...(toolNames ?? ALL_TOOL_NAMES)],
     // 工具绑定会话上下文（谁 / 哪个项目），模型不用传：agentId + projectId 都从会话自身推导
-    customTools: createAgentTools({
+    customTools: [
+      // 0068 · P2：bash 换成"沙箱里的 bash"（同名的 custom tool 覆盖内置定义）。
+      // 平台不支持时返回 undefined（已 warn），退化为内置 bash —— 与 channels.sandbox=planned 同一口径。
+      ...(sandboxedBashToolDefinition(cwd, { agentId }) !== undefined ? [sandboxedBashToolDefinition(cwd, { agentId })!] : []),
+      ...createAgentTools({
       agentId,
       projectId,
       // 会话 id：稳定，创建后不变（send 的完成回流要知道"回流到哪"）
@@ -429,7 +434,8 @@ async function createHostedSession(
           throw new Error(`无法进入 Task ${taskId}${featureId === undefined ? "" : `（feature ${featureId}）`}：${result.reason}`);
         }
       },
-    }),
+      }),
+    ],
     ...(model !== undefined ? { model } : {}),
     ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
   });

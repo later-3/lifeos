@@ -21,7 +21,9 @@ import { readFileSync } from "node:fs";
 const APP = readFileSync(new URL("../frontend/src/App.tsx", import.meta.url), "utf8");
 
 test("启动取数有失败分支（不直取 payload.items）", () => {
-  assert.ok(/try \{\s*\n\s*const response = await fetch\("\/api\/agents"\)/.test(APP), "启动 fetch 没有 try");
+  // 0038（T4a）：数据源 /api/agents → /api/entities（实体名册，agents 由它派生）；
+  // 要求没变：try 包住、查 response.ok、校验 items 形状——只换字面量。
+  assert.ok(/try \{[\s\S]*?const response = await fetch\("\/api\/entities"\)/.test(APP), "启动 fetch 没有 try（/api/entities）");
   assert.ok(/if \(!response\.ok\) throw new Error/.test(APP), "没有检查 response.ok");
   assert.ok(/Array\.isArray\(payload\.items\)/.test(APP), "没有校验 items 形状");
 });

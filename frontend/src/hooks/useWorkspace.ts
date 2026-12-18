@@ -42,6 +42,26 @@ export function useWorkspace() {
     catch { return []; }
   });
   const [agent, setAgent] = useState<Agent>();
+  /**
+   * 实体名册（0038 · T4a）：`GET /api/entities`（owner-only）的 ai + human 全量。
+   * `agents` 由它**一处派生**（filter kind==="ai"）喂全部老消费点；本状态只供左栏「用户」组
+   * 与 `agentFor` 的 human 反查。缓存同 agents 语义（`lifeos.entities`；老缓存无 kind → 按 ai 映射）。
+   */
+  const [entities, setEntities] = useState<Array<Agent & { kind: "ai" | "human" }>>(() => {
+    try {
+      const cached = localStorage.getItem("lifeos.entities");
+      if (cached !== null) {
+        const parsed = JSON.parse(cached) as Array<Agent & { kind?: "ai" | "human" }>;
+        // 老/外来源缺 kind → 按 ai（human 不参与离线兜底；真值以服务端为准，回来即覆盖）。
+        return parsed.map((entry) => ({ ...entry, kind: entry.kind ?? "ai" }));
+      }
+      // 无新缓存时退老 agents 缓存（历史不改写）：同样按 ai 映射。
+      const legacy = localStorage.getItem("lifeos.agents");
+      return legacy !== null
+        ? (JSON.parse(legacy) as Agent[]).map((entry) => ({ ...entry, kind: "ai" as const }))
+        : [];
+    } catch { return []; }
+  });
   /** 用户档案（= 你本人，不是 Agent）：名字与头像从 /api/profile 来，缺失时不显示头像。 */
   const [profile, setProfile] = useState<UserProfile | undefined>();
   const [groups, setGroups] = useState<Group[]>([]);
@@ -65,6 +85,7 @@ export function useWorkspace() {
 
   return {
     agents, setAgents,
+    entities, setEntities,
     agent, setAgent,
     profile, setProfile,
     groups, setGroups,

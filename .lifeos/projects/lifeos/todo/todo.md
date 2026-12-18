@@ -540,3 +540,46 @@
   现状：`test/pi-api-surface.test.mjs` 钉住导出/钩子/spawnHook/会话 API/默认工具（8 内置）与 `SessionManager.open` 落点。
   约束：**新用到一处 Pi 能力（新钩子、新构造器、新默认值）就在该文件加一条**——探针落后于用法的部分，升级时不会红。
   另外：`codemode` / MCP 仍不启用（本轮确认它们是可选扩展工厂）；要启用时先扩探针、再改 `TOOL_SETS`/registry。
+
+- [ ] #187（2026-12-17 · 0067 收尾；架构师拍板"只留有 A 级来源的两条"）**凭据路径候补清单：拿到 A 级来源再加一行**
+  现状：`PATH_RULES` 只有 `credentials-ssh`（`~/.ssh/**`）与 `credentials-netrc`（`~/.netrc`），两条都是 A 级
+  （srt README 的 `denyRead: ['~/.ssh']`、srt `credential-deny.test.ts:108` 的 `~/.netrc`）。
+  **候补（B 推断，未进表）**：`~/.aws/**`、`~/.gnupg/**`、`~/.config/gcloud/**`、`~/.npmrc`、`~/.git-credentials`、
+  `~/.docker/config.json`、`~/.kube/config`。
+  **判据**：拿到 A 级来源（参考实现的默认 deny 清单，或本机实测证明必须拦）→ 在 `PATH_RULES` 加一行
+  （pattern 用绝对形态）+ `test/path-channels.test.mjs` 的 samples 加一条。协议 §3.13：没有依据不加约束。
+
+- [ ] #188（2026-12-18 · 0068 收尾）**沙箱的 Linux / Windows 分支：只有声明，没有实现**
+  现状：`channels.sandbox` 在非 darwin 平台是 `planned`；`src/sandbox/wrap.ts` 走"不包裹 + 启动 warn 一次"。
+  要做（Linux）：依赖 `bubblewrap`（本机 `command -v bwrap` 为空 → 未验证），参数形状 `--ro-bind / /` +
+  `--bind <cwd> <cwd>` + `--unshare-net`（loopback 需要 `--unshare-net` 之后自建 lo，或换别的隔离手段）。
+  Windows：`powershell` 不支持，明确写"无 OS 沙箱"。
+  **判据**：任一平台上 `channels.sandbox=enforced` 之前，必须有该平台的端到端实测（A1/A2/A3/A9 全跑通）。
+
+- [ ] #189（2026-12-18 · 0068 收尾）**网络只做了"全拒/全放"两档；没有域名白名单与违规事件流**
+  现状：默认拒外网 + loopback；`config/sandbox.json {"network":"allow"}` 是 owner 的全开开关。
+  seatbelt 不能按域名过滤——要域名级要 **本地代理**（srt 的做法：HTTP/SOCKS 代理 + `HTTP_PROXY` 注入 +
+  只放行代理端口）。违规事件：现在只有 profile message 进 macOS 统一日志（`log show` 可查），没有面板/推送。
+  **判据**：先有"代理 + 域名清单"的最小实现与一条 e2e（`curl allowed.example` 200 / `curl denied 000`），再谈面板。
+
+- [ ] #191（2026-12-18 · reviewer 0010）**人↔人私聊：缺 guest 的 human 实体**
+  `ensureOwnerEntity` 只建了 owner 的 human 实体（T1）；guest 是 `guest_users` 另一张表，没有 human 实体 → 「owner→user / guest→user」私聊做不了。
+  依赖 #169 / T5。
+
+- [ ] #192（2026-12-18 · 0037 收尾）**房间视图内的固定会话区块不做，挂树用一阵后回看是否需要**
+  architect 0037 拍板：3f 只挂 RoomsPanel 房间行下（展开子树），房间视图内不再开第二个面（同一数据两套加载/失败/选中态）。
+  **判据**：如果实际使用中"在房间内还要再看会话列表"高频出现，再评估把 RoomSessionsList 提升为视图内区块。
+- [ ] #193（2026-12-18 · 0037 收尾）**guest-mock 不实现 /api/rooms/:id/dm 与 /sessions（可读报错是现状）**
+  访客 mock 只覆盖 0032 之前的五条 rooms 端点；DM/会话列表在 mock 模式回 404 → guestErrorText 可读横幅，不静默。
+  **判据**：演示模式需要能点通私聊时再补（照真端点契约实现 dm + sessions 两段）。
+- [ ] #194（2026-12-18 · 0037 收尾）**视觉矩阵没有房间取景框：房间行 leading 开关无基线覆盖**
+  3f 给房间行加了行首展开开关（几何 +48px 缩进）；visual-matrix 12 框不含 rooms，截图基线不钉这个面。
+  **判据**：房间行样式再变（或出过一次视觉回归）时，先给矩阵加房间取景框再动样式。
+
+- [ ] #195（2026-12-18 · 0038 收尾）**存量红：feature-label.mjs 2/11（纯净 ba836596 复测同红，非 0038 引入）**
+  fixture 断言与现状漂移；文件不在门禁脚本里。证据：案例 C493（纯净 worktree 复测记录）。
+  **判据**：修 fixture 后 11/11，且确认主路由正则是否需要 (agents|entities) 合并。
+- [ ] #196（2026-12-18 · 0038 收尾，0039 扩充）**存量红：ui-room-members.mjs / ui-room-share.mjs fixture 建房 400（0033 起 projectId 必填，fixture 没带）**
+  纯净 ba836596 复测同红（案例 C493）；0039 复核 ui-room-share 同款 fixture 同样 400（文件在 fixture 处早退，后续断言全没跑）。
+  修 fixture 加 projectId 后可能牵出更多漂移断言，先定性再修。
+  **判据**：修后全文件绿；若牵出连坏，逐条按现状改。
