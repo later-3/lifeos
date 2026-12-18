@@ -10,7 +10,7 @@ import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  SITE, TARGETS, backupFileName, classifyUpstream, defaultEnds, parseUpstream, replaceUpstream,
+  SITE, TARGETS, backupFileName, classifyUpstream, defaultEnds, ingressTargetOf, parseUpstream, replaceUpstream,
 } from "../scripts/host-switch-core.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -97,6 +97,15 @@ test("HW-8 两种执行环境各自的默认取法：Mac 上 mac 端是本机、
   assert.equal(onHk.mac.url, "/run/lifeos/api.sock");
   assert.equal(onHk.ai.url, "http://127.0.0.1:43130");
   assert.equal(onHk.ai.kind, "http");
+});
+
+test("HW-9 入口链路解析：unix 前缀去一层，host:port 转 http，其它形态不猜", () => {
+  assert.deepEqual(ingressTargetOf(TARGETS.mac.upstream), { kind: "unix", socket: "/run/lifeos/api.sock" });
+  assert.deepEqual(ingressTargetOf(TARGETS.ai.upstream), { kind: "http", base: "http://127.0.0.1:43130" });
+  assert.deepEqual(ingressTargetOf("nas.ai4child.asia {"), { kind: "unknown" });
+  assert.deepEqual(ingressTargetOf(""), { kind: "unknown" });
+  // 两档都必须能探（否则切换前验不了"Caddy 实际会走的那一跳"）
+  for (const name of Object.keys(TARGETS)) assert.notEqual(ingressTargetOf(TARGETS[name].upstream).kind, "unknown", name);
 });
 
 test("HW-7 两个目标档位就是设计里的那两个值（改端口必须只改这一处）", () => {

@@ -124,6 +124,21 @@ export function replaceUpstream(text, site = SITE, upstream) {
   return { text: next, before: found.upstream, after: upstream, changed: next !== text };
 }
 
+/**
+ * 上游值 → 「入口这一跳怎么打」（Caddy 就在这条链路的起点）。
+ *
+ * 为什么需要它（2026-12-18 · 43130 就绪后发现的判据缺口）：目标端"本体可达"与"入口链路可达"是**两件事**——
+ * ai 档的本体在 pop-os（ssh 直连 43120），而手机走的是 hk 本机 127.0.0.1:43130（frpc 隧道）。
+ * frpc 掉了本体照样活着，只验本体就会"预检通过、切过去 502"。
+ */
+export function ingressTargetOf(upstream) {
+  const unix = /^unix\/(\/.*)$/.exec(String(upstream));
+  if (unix !== null) return { kind: "unix", socket: unix[1] };
+  const http = /^([A-Za-z0-9_.-]+):(\d+)$/.exec(String(upstream));
+  if (http !== null) return { kind: "http", base: `http://${http[1]}:${http[2]}` };
+  return { kind: "unknown" };
+}
+
 const pad = (n) => String(n).padStart(2, "0");
 
 /** 备份文件名（本地时刻；Caddyfile.bak.<YYYYMMDD-HHMMSS>，与 Caddyfile 同目录）。 */

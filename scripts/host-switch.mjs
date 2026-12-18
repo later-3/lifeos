@@ -19,7 +19,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { readFile } from "node:fs/promises";
-import { SITE, TARGETS, backupFileName, classifyUpstream, defaultEnds, parseUpstream, replaceUpstream } from "./host-switch-core.mjs";
+import { SITE, TARGETS, backupFileName, classifyUpstream, defaultEnds, ingressTargetOf, parseUpstream, replaceUpstream } from "./host-switch-core.mjs";
 import { spawn } from "node:child_process";
 
 const argv = process.argv.slice(2);
@@ -113,6 +113,20 @@ async function caddyRestore(path) {
   await caddyReload();
 }
 
+/**
+ * 候选配置先校验（`caddy validate`）：语法坏的新配置**永远不碰线上文件**。
+ * 为什么值得多一步：改错一个括号的代价是整站 502，而这一步的代价是一次 local 解析。
+ */
+async function caddyValidate(text) {
+  const candidate = `/tmp/host-switch-candidate-${process.pid}.caddy`;
+  await caddy(`cat > ${shq(candidate)}`, { input: text });
+  const res = await caddy(`caddy validate --config ${shq(candidate)} --adapter caddyfile`, { allowFail: true });
+  await caddy(`rm -f ${shq(candidate)}`, { allowFail: true });
+  if (res.code !== 0) {
+    throw new Error(`候选配置没过 caddy validate，拒绝写入（线上文件没动）：${(res.err || res.out).trim().split("\n").slice(-4).join(" | ")}`);
+  }
+}
+
 async function caddyReload() {
   await caddySlow("sudo -n systemctl reload caddy");
   const active = await caddy("sudo -n systemctl is-active caddy", { allowFail: true });
@@ -177,6 +191,33 @@ async function publicRuntime() {
 }
 
 const say = (line) => console.log(line);
+const short = (bootId) => String(bootId).slice(0, 8);
+
+/**
+ * 入口链路探活：**从 Caddy 那一台出发**打目标端，返回它看到的 bootId。
+ *
+ * 为什么不直接用 endRequest：那个探的是“目标端本体”。ai 档本体在 pop-os（ssh 直连 43120），
+ * 而手机走的是 hk 本机 127.0.0.1:43130（frpc 隔开的一跳）——frpc 掉了本体照样活着，
+ * 只验本体就会“预检通过、切过去 502”（43130 就绪那天发现的判据缺口）。
+ */
+async function ingressProbe(target) {
+  const ingress = ingressTargetOf(TARGETS[target].upstream);
+  if (ingress.kind === "unknown") return { error: `上游 ${TARGETS[target].upstream} 不是 unix/… 或 host:port 形态，没法探入口链路` };
+  const command = ingress.kind === "unix"
+    ? `curl -s -m 8 --unix-socket ${shq(ingress.socket)} http://localhost/api/runtime`
+    : `curl -s -m 8 ${shq(`${ingress.base}/api/runtime`)}`;
+  const res = await caddy(command, { allowFail: true });
+  const text = res.out.trim();
+  if (res.code !== 0 || text === "") {
+    const where = LOCAL ? "本机" : CADDY.host;
+    return { error: `从 ${where} 打 ${TARGETS[target].upstream} 没有响应（curl exit ${res.code}${res.err.trim() ? `：${res.err.trim().slice(0, 120)}` : ""}）` };
+  }
+  try {
+    return { bootId: JSON.parse(text).bootId };
+  } catch {
+    return { error: `返回不是 JSON：${text.slice(0, 120)}` };
+  }
+}
 
 async function describeBoth() {
   for (const name of ["mac", "ai"]) {
@@ -201,7 +242,21 @@ async function show() {
   }
   say("两档：mac = " + TARGETS.mac.upstream + " · ai = " + TARGETS.ai.upstream);
   say("");
-  say("两端：");
+  say("入口链路（从 Caddy 那台出发——切换后手机走的就是这一跳）：");
+  for (const name of ["mac", "ai"]) {
+    const probe = await ingressProbe(name);
+    if (probe.error !== undefined) {
+      say(`  ${name}：✗ ${probe.error}`);
+      continue;
+    }
+    const own = await endRequest(name, "/api/runtime");
+    const verdict = own === undefined
+      ? "本体不可达，无法比对 ✗"
+      : own.bootId === probe.bootId ? "与本体一致 ✓" : `与本体不一致 ✗（本体 ${short(own.bootId)}…）`;
+    say(`  ${name}：${TARGETS[name].upstream} → bootId=${short(probe.bootId)}… ${verdict}`);
+  }
+  say("");
+  say("两端本体：");
   await describeBoth();
   const pub = await publicRuntime();
   if (pub.runtime === undefined) {
@@ -213,7 +268,7 @@ async function show() {
     const runtime = await endRequest(name, "/api/runtime");
     if (runtime !== undefined && runtime.bootId === pub.runtime.bootId) servedBy = name;
   }
-  say(`\n公开入口实际由 **${servedBy}** 服务（bootId=${String(pub.runtime.bootId).slice(0, 8)}…）——这是最硬的事实：Caddyfile 说的与它不一致就说明中间还有一层`);
+  say(`\n公开入口实际由 **${servedBy}** 服务（bootId=${short(pub.runtime.bootId)}…）——这是最硬的事实：Caddyfile 说的与它不一致就说明中间还有一层`);
 }
 
 // —— 切换 ————————————————————————————————————————————————————
@@ -262,11 +317,19 @@ async function switchTo(target) {
   const targetRuntime = await endRequest(target, "/api/runtime");
   if (targetRuntime === undefined) throw new Error(`目标端 ${target} 不可达（${ENDS[target].label}）：切换过去只会得到 502，已中止（Caddyfile 没动）`);
   const targetBootId = targetRuntime.bootId;
-  say(`① 目标端 ${target} 可达：bootId=${String(targetBootId).slice(0, 8)}…  frozen=${targetRuntime.frozen === true}`);
+  // 本体可达 ≠ 入口链路可达：还要验 Caddy 实际会走的那一跳（frpc 是单独会断的环节）
+  const ingress = await ingressProbe(target);
+  if (ingress.error !== undefined) throw new Error(`入口链路不通：${ingress.error}——Caddy 切过去只会 502，已中止（Caddyfile 没动）`);
+  if (ingress.bootId !== targetBootId) {
+    throw new Error(`入口链路到达的不是 ${target} 本体（入口 bootId=${short(ingress.bootId)}… vs 本体 ${short(targetBootId)}…），已中止（Caddyfile 没动）`);
+  }
+  say(`① 目标端 ${target} 本体可达，且入口链路（${TARGETS[target].upstream}）到了同一个进程：bootId=${short(targetBootId)}…  frozen=${targetRuntime.frozen === true}`);
 
   if (DRY_RUN) {
     const replaced = replaceUpstream(text, SITE, TARGETS[target].upstream);
     say(`② dry-run：只改第 ${parsed.line + 1} 行 —— ${parsed.upstream} → ${replaced.after}`);
+    await caddyValidate(replaced.text);
+    say("③ dry-run：候选配置已过 caddy validate（真跑时先写备份，再写线上）");
     say("   没有备份、没有写、没有 reload、没有冻结。去掉 --dry-run 才执行。");
     return;
   }
@@ -294,6 +357,7 @@ async function switchTo(target) {
     backupPath = await caddyBackup(backupFileName());
     say(`③ 备份：${backupPath}`);
     const replaced = replaceUpstream(text, SITE, TARGETS[target].upstream);
+    await caddyValidate(replaced.text);
     await caddyWrite(replaced.text);
     await caddyReload();
     say(`④ 上游已改为 ${replaced.after}，caddy reload 完成（第 ${parsed.line + 1} 行）`);
