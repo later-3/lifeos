@@ -30,6 +30,8 @@ export type Invite = {
   id: string;
   code: string;
   note?: string;
+  /** 组名（T4b/c · 0071）：可选、只用于显示；`note` 不动（两者互不覆盖）。 */
+  name?: string;
   allowed: InviteScope[];
   /** 契约 §1：v1 写操作全关，固定 true。 */
   readOnly: true;
@@ -119,6 +121,7 @@ export function inviteFromRow(row: Record<string, unknown>): Invite | undefined 
     }
   }
   const note = text(row, "note");
+  const name = text(row, "name");
   const maxUses = num(row, "max_uses");
   /*
    * 房间容器（Task 0055）：`rooms_json` 优先；老行没有它 → 回落 `room_id`。
@@ -131,6 +134,7 @@ export function inviteFromRow(row: Record<string, unknown>): Invite | undefined 
     id,
     code,
     ...(note !== undefined && note !== "" ? { note } : {}),
+    ...(name !== undefined && name !== "" ? { name } : {}),
     allowed,
     readOnly: true,
     role: roleOf(text(row, "role")),
@@ -157,6 +161,8 @@ export function inviteProblem(invite: Invite, now: Date = new Date()): InvitePro
 
 export type CreateInviteInput = {
   note?: string;
+  /** 组名（可选，只显示，不参与授权）。 */
+  name?: string;
   expiresAt?: string;
   maxUses?: number;
   allowed: InviteScope[];
@@ -182,6 +188,9 @@ const MAX_NOTE = 200;
 export function createInvite(input: CreateInviteInput): Invite | GuestError {
   const note = input.note?.trim() ?? "";
   if (note.length > MAX_NOTE) return guestError("invalid_request", `note 最多 ${MAX_NOTE} 字`, 400);
+  // 组名（0071）：可选、与 note 同一长度上限（不新造数字）；空串 = 没名字。
+  const name = input.name?.trim() ?? "";
+  if (name.length > MAX_NOTE) return guestError("invalid_request", `name 最多 ${MAX_NOTE} 字`, 400);
   const expiresAt = input.expiresAt ?? new Date(Date.now() + INVITE_TTL_DAYS * 24 * 60 * 60 * 1000).toISOString();
   if (Number.isNaN(Date.parse(expiresAt))) return guestError("invalid_request", "expiresAt 需要 ISO 时间（如 2026-01-31T00:00:00.000Z）", 400);
   if (input.maxUses !== undefined && (!Number.isInteger(input.maxUses) || input.maxUses < 1)) {
@@ -203,6 +212,7 @@ export function createInvite(input: CreateInviteInput): Invite | GuestError {
       id: `gi-${randomUUID()}`,
       code: newInviteCode(),
       ...(note !== "" ? { note } : {}),
+      ...(name !== "" ? { name } : {}),
       allowed: input.allowed,
       readOnly: true,
       role: input.role ?? "viewer",
@@ -217,11 +227,11 @@ export function createInvite(input: CreateInviteInput): Invite | GuestError {
     };
     try {
       db.prepare(
-        `INSERT INTO guest_invites(id, code, note, allowed_json, read_only, auto_reply, require_approval,
+        `INSERT INTO guest_invites(id, code, note, name, allowed_json, read_only, auto_reply, require_approval,
            expires_at, max_uses, uses, rotated_at, revoked_at, created_at, role, rooms_json)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)`,
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)`,
       ).run(
-        invite.id, invite.code, invite.note ?? null, JSON.stringify(invite.allowed), 1,
+        invite.id, invite.code, invite.note ?? null, invite.name ?? null, JSON.stringify(invite.allowed), 1,
         invite.autoReply ? 1 : 0, invite.requireApproval ? 1 : 0, invite.expiresAt,
         invite.maxUses ?? null, invite.uses, invite.createdAt, invite.role, JSON.stringify(invite.rooms),
       );
@@ -265,6 +275,8 @@ export function readInviteByCode(code: string): Invite | undefined {
 
 export type UpdateInviteInput = {
   note?: string | null;
+  /** 组名（0071）：`null`/空串 = 清除；长度上限与 note 相同。 */
+  name?: string | null;
   expiresAt?: string;
   maxUses?: number | null;
   allowed?: InviteScope[];
@@ -287,6 +299,11 @@ export function updateInvite(id: string, patch: UpdateInviteInput): Invite | Gue
     const note = patch.note === null ? "" : patch.note.trim();
     if (note.length > MAX_NOTE) return guestError("invalid_request", `note 最多 ${MAX_NOTE} 字`, 400);
     if (note === "") delete next.note; else next.note = note;
+  }
+  if (patch.name !== undefined) {
+    const name = patch.name === null ? "" : patch.name.trim();
+    if (name.length > MAX_NOTE) return guestError("invalid_request", `name 最多 ${MAX_NOTE} 字`, 400);
+    if (name === "") delete next.name; else next.name = name;
   }
   if (patch.expiresAt !== undefined) {
     if (Number.isNaN(Date.parse(patch.expiresAt))) return guestError("invalid_request", "expiresAt 需要 ISO 时间", 400);
@@ -319,10 +336,10 @@ export function updateInvite(id: string, patch: UpdateInviteInput): Invite | Gue
   if (patch.role !== undefined) next.role = patch.role;
   if (patch.requireApproval !== undefined) next.requireApproval = patch.requireApproval;
   openGuestDb().prepare(
-    `UPDATE guest_invites SET note = ?, allowed_json = ?, auto_reply = ?, require_approval = ?,
+    `UPDATE guest_invites SET note = ?, name = ?, allowed_json = ?, auto_reply = ?, require_approval = ?,
        expires_at = ?, max_uses = ?, role = ?, rooms_json = ? WHERE id = ?`,
   ).run(
-    next.note ?? null, JSON.stringify(next.allowed), next.autoReply ? 1 : 0, next.requireApproval ? 1 : 0,
+    next.note ?? null, next.name ?? null, JSON.stringify(next.allowed), next.autoReply ? 1 : 0, next.requireApproval ? 1 : 0,
     next.expiresAt, next.maxUses ?? null, next.role, JSON.stringify(next.rooms), next.id,
   );
   return next;
@@ -373,6 +390,7 @@ export function unrevokeInvite(id: string): Invite | GuestError {
     id: current.id,
     code: current.code,
     ...(current.note !== undefined ? { note: current.note } : {}),
+    ...(current.name !== undefined ? { name: current.name } : {}),
     allowed: current.allowed,
     readOnly: true,
     role: current.role,

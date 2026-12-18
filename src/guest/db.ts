@@ -31,7 +31,7 @@ const STATE_NOTE = `# state/（运行数据）
 /** 契约 §6 的 DDL（原样保留字段名；只加 `IF NOT EXISTS`，保证重复打开幂等）。 */
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS guest_invites(
-  id TEXT PRIMARY KEY, code TEXT UNIQUE, note TEXT, allowed_json TEXT,
+  id TEXT PRIMARY KEY, code TEXT UNIQUE, note TEXT, name TEXT, allowed_json TEXT,
   read_only INTEGER, auto_reply INTEGER, require_approval INTEGER,
   expires_at TEXT, max_uses INTEGER, uses INTEGER DEFAULT 0,
   rotated_at TEXT, revoked_at TEXT, created_at TEXT);
@@ -243,6 +243,8 @@ export function applyColumnMigrations(db: DatabaseSync): void {
   // 消息来源标签（0039）：{kind:"api",client?} 或 NULL（界面通道）。铁律：纯标签，永不参与授权 ——
   // 这里只加列，不含任何判定；写入口唯一在 rooms/store.ts 的 appendRoomMessage。
   ensureColumn(db, "room_messages", "via_json", "TEXT");
+  // 邀请码组名（T4b/c · 0071）：可选、**不 backfill**（旧行 NULL = 没名字）；`note` 不动。
+  ensureColumn(db, "guest_invites", "name", "TEXT");
   // 房间会话的归属键（0069 · 私聊矩阵对称化）：复用判据要能区分"给谁建的"。
   // 存量 private 行为 NULL —— **不参与复用**（无法可靠推断目标，宁多建一条空会话，不串人）。
   ensureColumn(db, "room_sessions", "target", "TEXT");
