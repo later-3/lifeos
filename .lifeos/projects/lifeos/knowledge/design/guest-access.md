@@ -302,3 +302,12 @@ M1 的注册/登录/设置不动。
 - **组面板只读**：授权/范围编辑归设置·邀请码（C8 双源留给 T7），组内只指路。
 - **添加用户**（设置→访客节头部）：`POST /api/guest/users {inviteId, username, email}`（0071）；码下拉全量、不可用码标注 disabled；错误行内可读（400/404/409 invite_invalid/409 user_exists）；201 后清表单 + 刷新（设置列表与左栏组同数据源）。
 - **判据**：`frontend/test/guest-owner.mjs` 34/34（分组回退/room-only 组/组头 hover/删除文案/表单四态/活性：改回 allowedIds → room-only 组消失断言红）。
+
+## 客侧多房间（0040 · T6b）
+
+- **数据**：`GuestWorkspace.rooms[]`（全量、降序；`latestRoomOf` 已删，排序知识在 loadGuestWorkspace 注释：后端升序 items[0] 最老、前端降序）。
+- **状态**：`activeRoomId`（undefined = 会话视图）取代 guestRoomActive+guestRoomDetected 两变量；`guestRoomDismissed` 只在 1 间房的自动进路径生效（>1 间用户显式选择）。
+- **默认规则**：0 间 = 会话视图无入口；1 间 = 直接进（保持现状）；>1 间 = 不自动进，入口 label「我的房间」开切换器。
+- **切换器**：唯一入口的 Modal（`guest-rooms-switcher`）；三个触点——会话头 `guest-open-room`（1 间=房名直接进 / >1=「我的房间」开列表）、对话区房钮（同规则）、房内标题旁 IconButton（>1 间才有）。选择即进（GuestRoom 换 room prop 自行重拉，不重挂）。
+- **F3 修**：openSession 访客分支清 activeRoomId（点左栏会话退出房间；房间入口随时可回）——活性锚点在 guest-rooms-switcher T4。
+- **F4 修**：加入横幅列**全部**目标房名（多房码一次 join 全加，不再只显示第一间）；join 成功 → refreshGuestWorkspace 同步 rooms → 1 间直接进 / 多间开切换器。

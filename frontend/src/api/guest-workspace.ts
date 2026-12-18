@@ -19,7 +19,7 @@ import type { SessionRow } from "../../../src/session-rows.ts";
 import type { Agent, Group, Project } from "../hooks/types";
 import type { Principal } from "../principal";
 import { GuestFailure, type GuestOwnerSessionRow } from "./guest.ts";
-import { latestRoomOf, listGuestRooms } from "./guest-rooms.ts";
+import { listGuestRooms } from "./guest-rooms.ts";
 import { logger } from "./logger.ts";
 import { transportOf } from "./transport.ts";
 
@@ -36,11 +36,12 @@ export type GuestWorkspace = {
   /** agentId → 该助手的项目分组（每组带自己的会话行）。 */
   groupsByAgent: Record<string, Group[]>;
   /**
-   * R2-125：该访客所在房间的坐标（成员列表取最新一间，`latestRoomOf(listGuestRooms())`）。
-   * 判据是「我是不是成员」（room_members 表，0032 过滤），不是「码还有效吗」——
-   * 撤码后已入房成员重登仍要能进房（01-background 缺陷 1）。null = 未入房 / 取数失败（降级，不阻塞左栏）。
+   * 该访客所在的**全部房间**（0040 · T6b 多房间：成员判，`listGuestRooms()`；判据是「我是不是成员」
+   * ——room_members 表（0032 过滤），不是「码还有效吗」：撤码后已入房成员重登仍要能进房）。
+   * **降序**（最新在前）：后端 `ORDER BY created_at, id` **升序**（src/rooms/store.ts:282，items[0]
+   * 是最老的）——不能直接取第一条，这里显式降序排。空数组 = 未入房 / 取数失败（降级，不阻塞左栏）。
    */
-  room: { id: string; title: string } | null;
+  rooms: Array<{ id: string; title: string }>;
 };
 
 /** 真 guest 会话行 → 主人 `SessionRow`（缺的字段给空值，不编内容）。 */
@@ -107,5 +108,7 @@ export async function loadGuestWorkspace(principal: Principal): Promise<GuestWor
       .map(sessionRowOf);
     (groupsByAgent[scope.agentId] ??= []).push({ project, sessions });
   }
-  return { agents, groupsByAgent, room: latestRoomOf(roomItems) };
+  // 排序方向知识（R2-125 → 0040）：后端升序、前端降序（最新在前）——切换器与默认进的顺序都吃这份。
+  const rooms = [...roomItems].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return { agents, groupsByAgent, rooms };
 }
