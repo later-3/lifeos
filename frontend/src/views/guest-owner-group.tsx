@@ -21,7 +21,9 @@
  * - 设置 → `onOpenInviteEdit(invite.id)`（App 打开设置→对外→邀请码并展开该码的编辑表单）；
  * - 删除 → **复用 revoke**（POST /invites/:id/revoke）：文案照实「撤销后停止新注册；已登录的人当前会话仍可用」
  *   （#145 未做，不承诺"不能再登录"）；确认后组保留、标「已撤销」。
- * 组面板只读：role/allowed 的编辑归设置·邀请码（C8 双源留给 T7），这里只有指路。
+ * 组面板仍只读（0039 拍板「编辑归设置，左栏只指路」）；0041（B4）起新增：用户行 hover「去设置」→
+ * 设置·访客展开**该用户自己的**授权/角色/房间配置（权限在人不在码，改码不影响已注册用户）——
+ * 左栏依旧不做任何编辑，配置表单只在设置页。
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { guestApi, guestErrorText, guestOwner, sessionTitleText, type GuestInvite, type GuestOwnerSessionRow, type GuestReply, type GuestUser, type GuestUserStatus } from "../api/guest";
@@ -85,11 +87,16 @@ type InviteGroup = {
   users: UserGroup[];
 };
 
-export function GuestOwnerGroup({ onOpen, onOpenInviteEdit }: {
+export function GuestOwnerGroup({ onOpen, onOpenInviteEdit, onOpenUserConfig }: {
   /** 打开现有普通 session 视图（App 的 openSession；行的 agentId 已随行带来，跨 Agent 可开）。 */
   onOpen: (agentId: string, sessionId: string) => void;
   /** 组头「设置」：打开设置→对外→邀请码并展开该码的编辑表单（App 侧接线）。 */
   onOpenInviteEdit?: (inviteId: string) => void;
+  /**
+   * 用户行「去设置」（0041 · B4 · D2）：左栏**只指路不做编辑**（维护 0039「编辑归设置」拍板）——
+   * 打开设置·访客并展开该用户的配置表单。
+   */
+  onOpenUserConfig?: (userId: string) => void;
 }) {
   const toast = useToast();
   const [rows, setRows] = useState<GuestOwnerSessionRow[]>();
@@ -291,7 +298,7 @@ export function GuestOwnerGroup({ onOpen, onOpenInviteEdit }: {
     const expanded = openUsers[user.userId] === true;
     const hasSessions = user.rows.length > 0;
     return (
-      <div key={user.userId} data-testid="guest-owner-user" data-user-id={user.userId}>
+      <div key={user.userId} data-testid="guest-owner-user" data-user-id={user.userId} className="group/owneruser relative">
         <ClickableRow shape="row"
           aria-expanded={hasSessions ? expanded : undefined}
           onClick={hasSessions ? () => setOpenUsers((current) => ({ ...current, [user.userId]: !expanded })) : undefined}
@@ -306,6 +313,16 @@ export function GuestOwnerGroup({ onOpen, onOpenInviteEdit }: {
               : hasSessions ? `${user.rows.length} 条` : "还没开始"}
           </span>
         </ClickableRow>
+        {/* 「去设置」（0041 · B4 · D2）：hover 显现的兄弟按钮，不在 ClickableRow 内（code.md 2.25：
+            可点击容器内部不得再放可点击元素）；与组头 hover 动作同一语言（opacity + pointer-events）。 */}
+        {onOpenUserConfig !== undefined && (
+          <span className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center opacity-0 transition-opacity group-hover/owneruser:opacity-100 focus-within:opacity-100">
+            <IconButton label={`去设置「${user.username}」的授权`} size="sm" data-testid={`guest-owner-user-config-${user.userId}`}
+              onClick={() => onOpenUserConfig(user.userId)}>
+              <AppIcon name="settings" size={14} />
+            </IconButton>
+          </span>
+        )}
 
         {expanded && hasSessions && (
           <div className="flex flex-col gap-0.5 pl-6">

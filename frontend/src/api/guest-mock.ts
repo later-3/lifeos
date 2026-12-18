@@ -28,7 +28,7 @@
  * 它们只是**演示数据**，界面必须显示「演示数据」标记。
  */
 
-import type { GuestInvite, GuestScope, GuestSessionTitle, GuestUser } from "./guest";
+import type { GuestInvite, GuestInviteRole, GuestOwnerUser, GuestScope, GuestSessionTitle, GuestUser } from "./guest";
 import { readGuestNames } from "./guest-names.ts";
 
 /** 契约 §1：12 位、去掉易混字符（I/L/O/U/0/1）。 */
@@ -164,6 +164,28 @@ export function guestMockNames(): Record<string, string> {
 
 const nameOf = (id: string): string => guestMockNames()[id] ?? id;
 
+/**
+ * owner 列表行的用户授权事实（0041 · B4 · D1）：`scopes`/`role`/`rooms` 三字段。
+ *
+ * mock 语义：用户创建时从邀请码复制快照（对齐真后端 0073「注册时把 invite.allowed 逐条落 grants」）；
+ * 存量用户（旧 localStorage 里的无快照演示数据）在这里兜底从码补， rooms 从 room.members 反查（成员事实源）。
+ * 之后的 PATCH 全量替换只改用户自身快照，**改码不影响已注册用户**（这正是 B4 要在界面上兑现的行为）。
+ */
+function ownerUserOf(state: MockState, user: GuestUser): GuestOwnerUser {
+  const invite = state.invites.find((entry) => entry.id === user.inviteId);
+  const stored = user as GuestUser & { scopes?: GuestScope[]; role?: GuestInviteRole; rooms?: string[] };
+  return {
+    ...user,
+    scopes: stored.scopes !== undefined
+      ? stored.scopes.map((scope) => ({ ...scope }))
+      : (invite?.allowed ?? []).map((scope) => ({ ...scope })),
+    role: stored.role ?? invite?.role ?? "viewer",
+    rooms: stored.rooms ?? state.rooms
+      .filter((room) => room.members.some((entry) => entry.principalType === "user" && entry.principalId === user.id))
+      .map((room) => room.id),
+  };
+}
+
 /* ── 状态 ─────────────────────────────────────────────────────────── */
 
 function seed(): MockState {
@@ -191,15 +213,25 @@ function seed(): MockState {
       {
         id: "usr_demo1", inviteId, username: "小明", email: "ming@example.com", status: "active",
         createdAt: iso(now() - 2 * 24 * 60 * 60 * 1000), lastSeenAt: iso(now() - 2 * 60 * 60 * 1000),
+        // 0073：注册时把码的默认值一次性复制给用户（快照）；之后改码不影响这里（0041 · B4 要兑现的行为）。
+        scopes: allowed.map((scope) => ({ ...scope })),
+        role: "viewer",
+        rooms: ["room_demo"],
       },
       {
         id: "usr_demo2", inviteId, username: "老张", email: "zhang@example.com", status: "disabled",
         createdAt: iso(now() - 5 * 24 * 60 * 60 * 1000), lastSeenAt: iso(now() - 4 * 24 * 60 * 60 * 1000),
         disabledAt: iso(now() - 3 * 24 * 60 * 60 * 1000),
+        scopes: allowed.map((scope) => ({ ...scope })),
+        role: "viewer",
+        rooms: [],
       },
       {
         id: "usr_demo3", inviteId, username: "待批访客", email: "pending@example.com", status: "pending",
         createdAt: iso(now() - 6 * 60 * 60 * 1000),
+        scopes: allowed.map((scope) => ({ ...scope })),
+        role: "viewer",
+        rooms: [],
       },
     ],
     loginCodes: [],
@@ -399,18 +431,28 @@ function route(state: MockState, path: string, method: string, body?: unknown): 
       if (roomOfInvite !== undefined && roomOfInvite.members.some((entry) => entry.displayName === username)) {
         return fail(409, "user_exists");
       }
-      const user: GuestUser = {
+      const user: GuestUser & { scopes: GuestScope[]; role: GuestInviteRole; rooms: string[] } = {
         id: `usr_${state.seq++}`, inviteId: invite.id, username, email,
         status: invite.requireApproval ? "pending" : "active",
         createdAt: iso(now()), lastSeenAt: iso(now()),
+        // 0073：注册时把码的默认值一次性复制给用户（之后改码不影响已注册用户）。
+        scopes: invite.allowed.map((scope) => ({ ...scope })),
+        role: invite.role ?? "viewer",
+        rooms: [],
       };
       state.users.push(user);
       // R2-125：房间邀请注册即入房（对齐真后端 src/guest/users.ts:200-201 的 upsertMember）——
       // workspace 房间坐标改按成员判（裸列表查 members），mock 不补这条，新注册访客在 mock 里拿不到房。
-      if (invite.roomId !== undefined) {
-        const room = state.rooms.find((entry) => entry.id === invite.roomId);
+      // 0041：入房名单 = 房卡多条（invite.rooms）∪ 旧单房（roomId）；同名入 user.rooms 快照。
+      const roomIds = [...new Set([
+        ...(invite.rooms ?? []).map((entry) => entry.roomId),
+        ...(invite.roomId !== undefined ? [invite.roomId] : []),
+      ])];
+      for (const roomId of roomIds) {
+        const room = state.rooms.find((entry) => entry.id === roomId);
         if (room !== undefined && !room.members.some((entry) => entry.principalType === "user" && entry.principalId === user.id)) {
           room.members.push({ principalType: "user", principalId: user.id, role: "member", displayName: user.username });
+          user.rooms.push(roomId);
         }
       }
       invite.uses += 1;
@@ -669,14 +711,71 @@ function route(state: MockState, path: string, method: string, body?: unknown): 
     if (rest[0] === "users") {
       if (rest.length === 1 && method === "GET") {
         const inviteFilter = url.searchParams.get("invite");
-        const items = inviteFilter === null
+        const items = (inviteFilter === null
           ? state.users
-          : state.users.filter((entry) => entry.inviteId === inviteFilter);
+          : state.users.filter((entry) => entry.inviteId === inviteFilter))
+          .map((user) => ownerUserOf(state, user));
         return ok({ items });
       }
       const id = rest[1];
       const user = state.users.find((entry) => entry.id === id);
       if (user === undefined) return fail(404, "invalid_request");
+      // 0041 · B4 · PATCH scopes（对齐真后端 routes.ts:585 语义）：全量替换；空数组 = 收回全部；role 全行同值。
+      if (rest.length === 3 && rest[2] === "scopes" && method === "PATCH") {
+        const input = body as { scopes?: unknown; role?: unknown } | undefined;
+        const raw = input?.scopes;
+        if (!Array.isArray(raw)) return fail(400, "invalid_request");
+        const parsed: GuestScope[] = [];
+        for (const entry of raw) {
+          const item = entry as { agentId?: unknown; projectId?: unknown; featureId?: unknown; taskId?: unknown };
+          if (typeof item?.agentId !== "string" || item.agentId === ""
+            || typeof item?.projectId !== "string" || item.projectId === "") {
+            return fail(400, "invalid_request");
+          }
+          parsed.push({
+            agentId: item.agentId, projectId: item.projectId,
+            ...(typeof item.featureId === "string" && item.featureId !== "" ? { featureId: item.featureId } : {}),
+            ...(typeof item.taskId === "string" && item.taskId !== "" ? { taskId: item.taskId } : {}),
+          });
+        }
+        const role: GuestInviteRole = input?.role === "viewer" || input?.role === "editor" || input?.role === "runner"
+          ? input.role
+          : ownerUserOf(state, user).role;
+        const stored = user as GuestUser & { scopes?: GuestScope[]; role?: GuestInviteRole };
+        stored.scopes = parsed.map((scope) => ({ ...scope }));
+        stored.role = role;
+        return ok({ ok: true, scopes: stored.scopes.map((scope) => ({ ...scope })), role });
+      }
+      // 0041 · B4 · PATCH rooms（对齐真后端 routes.ts:650 语义）：全量替换成员；空数组 = 退出全部；逐房校验存在性。
+      if (rest.length === 3 && rest[2] === "rooms" && method === "PATCH") {
+        const input = body as { rooms?: unknown } | undefined;
+        const raw = input?.rooms;
+        if (!Array.isArray(raw) || raw.some((item) => typeof item !== "string")) {
+          return fail(400, "invalid_request");
+        }
+        const wanted = [...new Set((raw as string[]).map((item) => item.trim()).filter((item) => item !== ""))];
+        for (const roomId of wanted) {
+          if (state.rooms.every((room) => room.id !== roomId)) return fail(400, "invalid_request");
+        }
+        const stored = user as GuestUser & { rooms?: string[] };
+        const current = stored.rooms ?? ownerUserOf(state, user).rooms;
+        for (const roomId of wanted) {
+          if (current.includes(roomId)) continue;
+          const room = state.rooms.find((entry) => entry.id === roomId);
+          if (room !== undefined && !room.members.some((entry) => entry.principalType === "user" && entry.principalId === user.id)) {
+            room.members.push({ principalType: "user", principalId: user.id, role: "member", displayName: user.username });
+          }
+        }
+        for (const roomId of current) {
+          if (wanted.includes(roomId)) continue;
+          const room = state.rooms.find((entry) => entry.id === roomId);
+          if (room !== undefined) {
+            room.members = room.members.filter((entry) => !(entry.principalType === "user" && entry.principalId === user.id));
+          }
+        }
+        stored.rooms = wanted;
+        return ok({ ok: true, rooms: wanted });
+      }
       if (rest.length === 3 && (rest[2] === "disable" || rest[2] === "enable") && method === "POST") {
         if (rest[2] === "disable") {
           user.status = "disabled";
