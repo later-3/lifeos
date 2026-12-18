@@ -71,6 +71,7 @@
 | 房间发送 | 不 @ → `POST rooms/:id/messages`（服务端不唤醒任何人）；@ 成员 → 同端点带 `mentionAgentId`；409 → 服务端三出口文案原样 toast |
 | @ 选择器 | 光标前紧邻 `@串` 触发（按 selectionStart，历史消息里的 @ 不算）；↑↓/Enter/Esc 与点选；选中的 agentId 由 `ComposerHandle.getMention()` 交给 App，**不进正文协议**（正文里是 `@名字` 人读展示） |
 | 新建房间 | 模态：标题（必填）+ 成员多选（≥1）+ supervisor（默认创建者，勾选变化时回落防失效）；201 → toast + 刷新 groups + 打开 root |
+| 房间行下挂树（0037 · 3f） | 房间行行首 chevron 开关（默认全折，不持久化）；展开才拉 `GET /api/rooms/:id/sessions`（点开才拉，面板存活期缓存，失败行内重试）；子树 = 公屏（只房主可见，3c）+ 私聊，行渲染与抽屉同源（`room-sessions-list.tsx`）；点行 → `onOpenSession` 打开该会话。roomsMode 关闭即卸载（展开态与缓存重置——“面板存活期缓存”语义）。房间视图内**不**再挂第二个面（todo #192 观察） |
 
 ## 5 布局与参考
 

@@ -12,7 +12,9 @@
  * ## 刻意不做（owner 专属 / R3 边界）
  *
  * 无成员管理、无分享卡片、无"加载更早"分页（首屏窗口 50 条，够访客上下文；
- * 主人侧的分页留给主人视图）。
+ * 主人侧的分页留给主人视图）。3c（0069）后访客也**看不到公屏 session**——
+ * 房间会话抽屉里只有自己的私聊，公屏只房主可见（后端裁，前端只渲染拿到的）。
+ * 私聊入口（0037）：成员抽屉只对 agent 行给「私聊」，人↔人是 #191，不在这里预埋。
  *
  * ## 成员可见性（0026 · R2.1-134）
  *
@@ -24,7 +26,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { guestAuth, guestErrorText } from "../api/guest";
 import {
-  loadGuestRoomDetail, loadGuestRoomMessages, loadGuestRoomSessions, markGuestRoomRead, memberNameMapOf, sendGuestRoomMessage,
+  createGuestRoomDm, loadGuestRoomDetail, loadGuestRoomMessages, loadGuestRoomSessions, markGuestRoomRead, memberNameMapOf, sendGuestRoomMessage,
 } from "../api/guest-rooms";
 import { RoomSessionsDrawer } from "./room-sessions-drawer";
 import { isRoomFrame, type GuestFrame, type GuestLiveStore } from "../api/guest-live";
@@ -52,8 +54,12 @@ export function GuestRoom({ room, principal, live, onBackToSessions, onOpenSessi
   live: GuestLiveStore;
   /** 访客点「会话」回 1:1 列表（壳把房间视图换回 GuestConversation；左栏会话列表原样保留）。 */
   onBackToSessions: () => void;
-  /** 打开一条会话（0033）：房间会话抽屉点击后，壳把房间视图换成 GuestConversation 打开该会话。 */
-  onOpenSession: (agentId: string, sessionId: string) => void;
+  /**
+   * 打开一条会话（0033）：房间会话抽屉点击后，壳把房间视图换成 GuestConversation 打开该会话。
+   * 0037 增第三参 `title`：房间私聊不在访客普通会话列表（Q3 隔离），壳的 `guestTitleOf` 查不到 →
+   * 标题随开随带（抽屉点行传 `item.title`、成员抽屉私聊传成员显示名），空会话也知道在跟谁说话（A2）。
+   */
+  onOpenSession: (agentId: string, sessionId: string, title?: string) => void;
 }) {
   const toast = useToast();
   const isMobile = useIsMobile();
@@ -65,8 +71,10 @@ export function GuestRoom({ room, principal, live, onBackToSessions, onOpenSessi
   const [failure, setFailure] = useState<string>();
   const [members, setMembers] = useState<RoomMember[]>([]);
   const [membersOpen, setMembersOpen] = useState(false);
-  /** 房间下会话抽屉开关（0033）：公屏 + 我自己的私聊。 */
+  /** 房间下会话抽屉开关（0033；3c 后只有我自己的私聊，公屏只房主可见——后端裁，0037 修订注释）。 */
   const [sessionsOpen, setSessionsOpen] = useState(false);
+  /** 建私聊失败的行内提示（0037 · A-7）：403/404/网络都可读，不静默（与主人 room-view 同款形态）。 */
+  const [dmError, setDmError] = useState<string | undefined>();
   const [memberNames, setMemberNames] = useState<Map<string, string>>(new Map());
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string>();
@@ -205,6 +213,25 @@ export function GuestRoom({ room, principal, live, onBackToSessions, onOpenSessi
 
   const nameOfMention = useCallback((kind: "agent" | "user", id: string) => nameOf(kind, id), [nameOf]);
 
+  /**
+   * 建/开私聊（0037 · A-7）：成员抽屉的「私聊」只对 agent 行渲染（RoomMembersDrawer 判据），
+   * 这里接 POST /dm → onOpenSession。标题传成员显示名（displayName 优先，architect 拍板：
+   * 别让标题变成 uuid）；失败横幅在 header 下可读可关，不静默（403/404）。抽屉先关再开（与主人同序）。
+   * 连点不加锁：后端复用判据兑底（rooms.md §16.1），与主人 startDm 同一口径。
+   */
+  const startDm = useCallback(async (agentId: string) => {
+    setDmError(undefined);
+    setMembersOpen(false);
+    try {
+      const { sessionId } = await createGuestRoomDm(room.id, agentId);
+      // 标题传成员显示名（displayName 优先；详情降级时才回退 id，不编名字）。
+      const member = members.find((entry) => entry.principalType === "agent" && entry.principalId === agentId);
+      onOpenSession(agentId, sessionId, member !== undefined ? nameOfMember(member) : agentId);
+    } catch (cause) {
+      if (alive.current) setDmError(guestErrorText(cause));
+    }
+  }, [room.id, members, onOpenSession, nameOfMember]);
+
   const logout = useCallback(() => {
     void guestAuth.logout().finally(() => { window.location.href = `/g/${principal.inviteCode}`; });
   }, [principal.inviteCode]);
@@ -243,6 +270,18 @@ export function GuestRoom({ room, principal, live, onBackToSessions, onOpenSessi
         </Button>
         <Button size="sm" data-testid="guest-room-logout" onClick={logout}>登出</Button>
       </header>
+
+      {/* 建私聊失败的行内提示（0037 · A-7）：与主人 room-dm-error 同款形态，可读可关，不静默。 */}
+      {dmError !== undefined && (
+        <div role="alert" data-testid="guest-room-dm-error"
+          className="mx-4 mt-2 flex items-start gap-2 rounded-panel bg-danger-soft px-2 py-1.5 text-micro text-danger">
+          <AppIcon name="info" size={12} className="mt-0.5 shrink-0" aria-hidden="true" />
+          <span className="min-w-0 flex-1">{dmError}</span>
+          <IconButton label="关闭提示" size="sm" onClick={() => setDmError(undefined)} className="text-danger">
+            <AppIcon name="x" size={12} />
+          </IconButton>
+        </div>
+      )}
 
       <div ref={scrollRef} data-testid="guest-room-timeline"
         onScroll={(event) => {
@@ -327,21 +366,24 @@ export function GuestRoom({ room, principal, live, onBackToSessions, onOpenSessi
       </footer>
 
       {/* 只读成员面板（0026）：只传四个只读 props —— 不传 agentOptions/onAddAgents/onRemove，
-          面板内「添加成员」区块与「移出」按钮结构性不渲染（room-members-drawer canManage 判据）。 */}
+          面板内「添加成员」区块与「移出」按钮结构性不渲染（room-members-drawer canManage 判据）。
+          0037：onDmAgent 接通（A-7）——面板只对 agent 行渲染「私聊」，user/房主行结构性无入口。 */}
       {membersOpen && (
         <RoomMembersDrawer members={members} nameOfMember={nameOfMember} avatarOf={avatarOfPrincipal}
-          onClose={() => setMembersOpen(false)} />
+          onClose={() => setMembersOpen(false)}
+          onDmAgent={(agentId) => { void startDm(agentId); }} />
       )}
       {sessionsOpen && (
         <RoomSessionsDrawer roomId={room.id}
           load={loadGuestRoomSessions}
+          emptyHint="还没有你的会话。从成员条点一个 Agent 开私聊。"
           ownerNameOf={(ownerPrincipal) => {
             // 访客视角：自己的私聊 ownerPrincipal = user:<我的 id>；后端已裁到只剩自己的，其他形态兜底「成员」。
             if (ownerPrincipal === `user:${principal.user.id}`) return principal.user.username;
             if (ownerPrincipal === "owner:local") return "房主";
             return ownerPrincipal ?? "成员";
           }}
-          onOpen={(agentId, sessionId) => { setSessionsOpen(false); onOpenSession(agentId, sessionId); }}
+          onOpen={(agentId, sessionId, title) => { setSessionsOpen(false); onOpenSession(agentId, sessionId, title); }}
           onClose={() => setSessionsOpen(false)} />
       )}
     </section>

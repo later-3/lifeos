@@ -4,7 +4,7 @@
 //
 // ## 可见性（与设计一字不差）
 //
-// - `kind=public` → **房间成员都能看**；
+// - `kind=public` → **只房主**（3c · 0069；reviewer 0010 B-2 显式取代 R3-P2.1 的"成员也能看公屏"）；
 // - `kind=private` → **owner 本人 + 房主**；其他人**不出现**（不置灰、不占位）；
 // - 非成员 → 调用方已用 `canSeeRoom` 拒（404 反探测），本函数不做可见性判定之外的过滤。
 //
@@ -21,7 +21,7 @@
 import { sessionRowsOf, type SessionRow } from "../session-rows.ts";
 import { sessionViewsOf } from "../session-views.ts";
 import { listRoomSessions, readRoom, type RoomRecord } from "./store.ts";
-import { readGuestSessionLink } from "../guest/sessions.ts";
+import { OWNER_LOCAL_PRINCIPAL, readGuestSessionLink } from "../guest/sessions.ts";
 
 /** 契约（P3 照此消费，别改形状）。 */
 export type RoomSessionItem = {
@@ -47,14 +47,16 @@ export async function listRoomSessionItems(input: {
   const room = readRoom(input.roomId);
   if (room === undefined) return undefined;
   const rows = listRoomSessions(room.id);
-  const mineLabel = input.viewer.isOwner ? "owner:local" : `user:${input.viewer.userId}`;
+  // 房主口径（reviewer B-4）：不只是 `isOwner`，还要是**这个房**的 owner——否则任何 owner 主体都会看到别人房间的公屏。
+  const isRoomOwner = input.viewer.isOwner && room.ownerUserId === input.viewer.userId;
+  const mineLabel = isRoomOwner ? OWNER_LOCAL_PRINCIPAL : `user:${input.viewer.userId}`;
 
   // 归属：private 的 owner 只认 guest_sessions.owner_principal（P2-1）；public 省略该字段。
   const ownerOf = (sessionId: string): string | undefined => readGuestSessionLink(sessionId)?.ownerPrincipal;
 
   const visible = rows.filter((row) => {
-    if (row.kind === "public") return true;
-    if (input.viewer.isOwner) return true;                 // 房主：全部私聊
+    if (row.kind === "public") return isRoomOwner;         // 3c：公屏只房主可见
+    if (isRoomOwner) return true;                          // 房主：全部私聊
     const owner = ownerOf(row.sessionId);
     return owner === mineLabel;                            // 成员：只有自己的
   });
@@ -78,7 +80,7 @@ export async function listRoomSessionItems(input: {
       sessionId: row.sessionId,
       agentId: found.agentId,
       kind: row.kind,
-      ...(row.kind === "private" ? { ownerPrincipal: ownerOf(row.sessionId) ?? "owner:local" } : {}),
+      ...(row.kind === "private" ? { ownerPrincipal: ownerOf(row.sessionId) ?? OWNER_LOCAL_PRINCIPAL } : {}),
       // 契约固定文案（验收 4）：无消息的会话给「还没有消息」，不编造标题。
       title: counts === 0 ? "还没有消息" : found.row.title.display,
       // 无消息 → 省略（验收 4）；有消息用最后一条 user/assistant 的时间（与行排序同一键）。

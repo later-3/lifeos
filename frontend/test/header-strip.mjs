@@ -128,6 +128,7 @@ await page.route(/^https?:\/\/[^/]+\/api\/.*$/, async (route) => {
   const json = (body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
 
   if (path === "/api/agents") return json({ items: [AGENT] });
+  if (path === "/api/entities") return json({ items: [AGENT].map((entry) => ({ ...entry, kind: "ai" })) });
   if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json({ items: [WORKSPACE, LIFEOS] });
   if (/^\/api\/agents\/[^/]+\/groups$/.test(path)) {
     return json({ items: [

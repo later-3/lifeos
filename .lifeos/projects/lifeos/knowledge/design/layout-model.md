@@ -195,3 +195,11 @@ type SettingEntry = {
   修复：inline 保留（它就是要渲染的值），状态变化时由 React 覆写。
 - **教训**：拖动的验收必须断言**几何**（把手的 x 坐标），不能只断言**宽度**——
   宽度数值全对、方向感全错的实现，宽度断言恒绿。
+
+## 助手列的「用户」组（0038 · T4a）
+
+- 助手列 = AI 助手行（`data-shot-mask="agent-rows"`）+ 底部「用户」段（`data-testid="user-rows"`，**容器之外**——6 个"第一个助手行"锚点依赖该容器首行是助手）。
+- 数据源：`GET /api/entities`（owner-only 实体名册，ai+human）；`agents`（老消费点）由它**一处派生**（filter kind==="ai"）。缓存键 `lifeos.entities`（老 `lifeos.agents` 不迁移，缺 kind 按 ai）。
+- 用户行：显示名恒「我」（T4a 的 human 只有 owner 本人；出现非本人 human 时要后端下发 isSelf，不猜 id）；无 actions（配置/删除是 AI 行语义）。
+- 点用户行 = `selectHuman`：合成 workspace 组（`GET /api/agents/:id/sessions`）+ 开最新会话；**无项目语义**；发消息走 `sendHumanText`（T2 透传：201 transport:"human"，无事件无回合，不进 busy/streaming）。
+- human 会话控件分叉：SessionBar 不渲染（模型/turn/payload/添加图片）、图片钮隐藏、斜杠命令只留 /name /new /copy /export。

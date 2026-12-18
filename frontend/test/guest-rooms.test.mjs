@@ -187,3 +187,51 @@ test("mock 裸列表：非成员房被过滤", async () => {
   const reply = await guestMockRequest("/api/rooms", "GET");
   assert.deepEqual(reply.body.items.map((item) => item.id), ["room_demo"]);
 });
+
+/* ── 建私聊（0037 · reviewer 0010 A-7）：createGuestRoomDm ── */
+
+test("createGuestRoomDm 打 POST /api/rooms/:id/dm {agentId}，回 sessionId/reused", async () => {
+  let seen;
+  const stub = stubFetch([
+    PROBE, LOGS,
+    ["/api/rooms/r1/dm", (_url, init) => {
+      seen = { url: _url, method: init?.method, body: JSON.parse(String(init?.body)) };
+      return { sessionId: "dm_1", reused: false };
+    }],
+  ]);
+  try {
+    const { createGuestRoomDm } = await import("../src/api/guest-rooms.ts");
+    const result = await createGuestRoomDm("r1", "agent-b");
+    assert.deepEqual(result, { sessionId: "dm_1", reused: false });
+    assert.equal(seen.method, "POST");
+    assert.deepEqual(seen.body, { agentId: "agent-b" });
+    assert.equal(seen.url, "/api/rooms/r1/dm");
+  } finally { stub.restore(); }
+});
+
+test("createGuestRoomDm：403/404 抛服务端 message（失败态可读，不静默）", async () => {
+  // stubFetch 只会回 200（对象回包）；403 的形状测试直接替换 fetch，不走 stubFetch。
+  const stub403 = (() => {
+    const original = globalThis.fetch;
+    globalThis.fetch = async () => ({
+      ok: false, status: 403,
+      json: async () => ({ error: { code: "forbidden", message: "只有房间成员能建私聊" } }),
+    });
+    return { restore: () => { globalThis.fetch = original; } };
+  })();
+  try {
+    const { createGuestRoomDm } = await import("../src/api/guest-rooms.ts");
+    await assert.rejects(() => createGuestRoomDm("r1", "agent-b"), /只有房间成员能建私聊/);
+  } finally { stub403.restore(); }
+});
+
+test("createGuestRoomDm：回包缺 sessionId 抛可读错误（不静默吞形状）", async () => {
+  const stub = stubFetch([
+    PROBE, LOGS,
+    ["/api/rooms/r1/dm", { reused: true }],
+  ]);
+  try {
+    const { createGuestRoomDm } = await import("../src/api/guest-rooms.ts");
+    await assert.rejects(() => createGuestRoomDm("r1", "agent-b"), /缺少 sessionId/);
+  } finally { stub.restore(); }
+});

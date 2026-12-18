@@ -137,6 +137,7 @@ async function mockApi(page, calls, options = {}) {
       return json(route, {});
     }
     if (path === "/api/agents") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" }] });
+    if (path === "/api/entities") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" }].map((entry) => ({ ...entry, kind: "ai" })) });
     if (path === "/api/profile") return json(route, { id: "xu", name: "xu" });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [{ id: "workspace", name: "workspace", isDefault: true }] });
     if (/\/groups$/.test(path)) return json(route, { items: [] });
@@ -265,7 +266,9 @@ async function mockApi(page, calls, options = {}) {
   check("T7 主人三栏 + 设置入口照旧", owner.rail && owner.agents && owner.sessions && owner.settings === 1, JSON.stringify(owner));
   check("T8 主人助手行仍有「配置」动作", owner.agentActions >= 1, `actions=${owner.agentActions}`);
   check("T9 主人看不到访客身份/登出", owner.guestIdentity === 0);
-  check("T10 主人仍走 /api/agents", calls.includes("/api/agents"));
+  // 0038 显式取代：主人侧数据源 /api/agents → /api/entities（实体名册，agents 由它派生）；
+  // 要求不变（主人走主人端点、访客不走——T5 锁访客侧），只换字面量。
+  check("T10 主人仍走主人端点（/api/entities，0038 起取代 /api/agents）", calls.includes("/api/entities"));
   // 主人侧「访客」组仍在（B2 只在访客身份下隐藏它）。
   await page.waitForTimeout(400);
   const ownerGuestGroup = await page.locator('[data-testid="guest-owner-group"]').count();
@@ -575,6 +578,7 @@ async function ownerPageWithCaps(canAdmin, canWrite) {
     const path = new URL(route.request().url()).pathname;
     if (path === "/api/me") return json(route, { kind: "user", user: { id: "xu", username: "xu" }, capabilities: { canAdmin, canWrite } });
     if (path === "/api/agents") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" }] });
+    if (path === "/api/entities") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" }].map((entry) => ({ ...entry, kind: "ai" })) });
     if (path === "/api/profile") return json(route, { id: "xu", name: "xu" });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [{ id: "workspace", name: "workspace", isDefault: true }] });
     if (/\/groups$/.test(path)) return json(route, { items: [] });
@@ -660,9 +664,10 @@ async function ownerPageWithCaps(canAdmin, canWrite) {
     && await page.locator('[data-testid="guest-room-message"][data-author-type="user"][data-author-id="usr_owner"]').count() === 1);
   const headerButtons = await page.evaluate(() => [...document.querySelectorAll('[data-testid="guest-room"] header button')]
     .map((button) => button.getAttribute("aria-label") ?? button.textContent?.trim() ?? ""));
-  // 0026：头部多了一个只读成员入口（「点开查看」，无管理语义）；管理入口仍然一个不许有。
-  check("R4 无任何管理入口（头部只有 返回/成员查看(只读)/会话/登出）",
-    headerButtons.join("|") === "返回会话列表|房间成员（3 位），点开查看|会话|登出", headerButtons.join("|"));
+  // 0026：头部多了一个只读成员入口（「点开查看」，无管理语义）；0033：又加了「房间会话」抽屉入口——
+  // 两者都不是管理入口。0033 加按钮时漏改了这条期望串（基点实测存量红，0037 修正为现状）；管理入口仍然一个不许有。
+  check("R4 无任何管理入口（头部只有 返回/成员查看(只读)/房间会话/会话/登出）",
+    headerButtons.join("|") === "返回会话列表|房间成员（3 位），点开查看|房间会话|会话|登出", headerButtons.join("|"));
 
   // 发言：Composer 填入 → Enter → 乐观上屏 → POST 回包后权威落位、乐观撤除、输入框清空
   const composer = page.locator('[data-testid="guest-room"] textarea').first();

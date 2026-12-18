@@ -158,9 +158,10 @@ async function openWorkbench({ mode, waitMs = 700 }) {
   });
 
   /* 应用自身的接口（与工作台无关，但 App 要能起来；全部固定） */
-  await page.route(/\/api\/agents.*$/, async (route) => {
+  await page.route(/\/api\/(?:agents|entities).*$/, async (route) => {
     const p = new URL(route.request().url()).pathname;
     if (p === "/api/agents") return json(route, { items: [AGENT] });
+    if (p === "/api/entities") return json(route, { items: [AGENT].map((entry) => ({ ...entry, kind: "ai" })) });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(p)) return json(route, { items: [PROJECT] });
     if (/^\/api\/agents\/[^/]+\/projects\/[^/]+\/groups$/.test(p)) return json(route, { items: [{ project: PROJECT, sessions: [sessionRow()] }] });
     if (/^\/api\/agents\/[^/]+\/projects\/[^/]+\/sessions$/.test(p)) return json(route, { items: [sessionRow()] });
