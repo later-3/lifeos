@@ -74,7 +74,13 @@ const SSH = {
   port: String(flag("remote-port") ?? "7022"),
   key: flag("remote-key") ?? join(homedir(), ".ssh", "id_ed25519_later_mesh"),
 };
-const REMOTE_TMP = "/tmp/host-sync";
+/**
+ * 远端 staging 目录：**每轮独立**（含 pid），用完在 finally 里删。
+ * 为什么不能复用固定目录（2026-12-19 LAN 全量实测）：旧清单残留 + 新旧标志错配会让
+ * tar 把整个换行文件当成一个巨型文件名（"File name too long"）→ 报错是「被截断的中间串」，
+ * 看起来像串批/串行，实际是上一轮的 pull.txt 被本轮 --null 读进来了。
+ */
+const REMOTE_TMP = `/tmp/host-sync-${process.pid}`;
 
 if (/^(localhost|127\.0\.0\.1)$/.test(SSH.host)) {
   throw new Error("--remote-host 指向本机：两台机器互相镜像才有意义，拒绝执行（会自己覆盖自己）");
@@ -503,6 +509,8 @@ async function main() {
   } finally {
     await unfreezeAll();
     await releaseLock();
+    // staging 是每轮独立的：无论成败都清掉（清单文件残留是本轮排查的根因）
+    await run("ssh", sshArgs(`rm -rf ${shq(REMOTE_TMP)}`), { allowFail: true }).catch(() => {});
   }
 }
 
