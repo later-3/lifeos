@@ -30,16 +30,17 @@
  * 即 `GET /api/agents`）→ `POST /api/rooms` → **就地插行并选中**（不整页刷新）。
  * 空标题不发请求；失败（400/403）在面板内行内报错，不关面板、不丢输入。
  */
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { createRoom, loadRoomList, type RoomItem, type RoomMember, type RoomMessage, type RoomRecord } from "../api/rooms";
+import { createRoom, loadRoomList, loadRoomSessions, type RoomItem, type RoomMember, type RoomMessage, type RoomRecord, type RoomSessionItem } from "../api/rooms";
 import { applyReadCursor, applyRoomMessage } from "../api/room-unread";
 import { listSurfaceOf } from "../api/boot-state";
 import { failureLogOf, failureTextOf, type LoadFailure } from "../api/fetch-timeout";
 import { timeAgo } from "../api/relative-time";
 import { logger } from "../api/logger";
 import { avatarOverlapOffset } from "../api/avatar-style";
-import { IconButton, Button, Field, Row, ToggleChip, UnreadBadge, controlClass } from "../design/ui";
+import { IconButton, Button, Field, MicroButton, Row, ToggleChip, UnreadBadge, controlClass } from "../design/ui";
+import { ROW_LEADING_WIDTH } from "../design/layout";
 import { Modal } from "../design/overlay";
 import { ListSkeleton } from "../design/skeleton";
 import { AppIcon } from "../design/icons";
@@ -47,6 +48,7 @@ import { AgentAvatar, type AgentAvatarSpec } from "./agent-avatar";
 import { UserAvatar, type UserProfile } from "./user-avatar";
 import { PanelEmpty } from "./groups-panel";
 import { RoomViewPortal, type RoomLiveEvents } from "./room-view";
+import { RoomSessionsList } from "./room-sessions-list";
 
 /** 画成员头像需要的最小 Agent 形状（App 的 `agents` 列表直接满足）。 */
 export type RoomAgent = { id: string; name: string; avatar?: AgentAvatarSpec; /** 0033 建房 projectId 的兑底来源：agent 的默认项目。 */ defaultProjectId?: string };
@@ -145,8 +147,10 @@ export function RoomMembersToken({ members, agents, profile, size = 16, max = 3 
 }
 
 /** 房间行：`Row` 的双行形态（与 `SessionRow` 同一份实现），只换内容。 */
-function RoomRow({ item, selected, onSelect, agents, profile }: {
+function RoomRow({ item, selected, onSelect, agents, profile, leading }: {
   item: RoomItem; selected: boolean; onSelect: () => void; agents: RoomAgent[]; profile?: UserProfile;
+  /** 行首槽（0037 · 3f）：展开子树的开关（SessionTreeToggle 同位同语言）；不传 = 不渲染。 */
+  leading?: ReactNode;
 }) {
   const { room } = item;
   /*
@@ -163,6 +167,7 @@ function RoomRow({ item, selected, onSelect, agents, profile }: {
       onClick={onSelect}
       title={room.title}
       titleLead={<AppIcon name="users" size={14} />}
+      leading={leading}
       participants={<RoomMembersToken members={room.members} agents={agents} profile={profile} />}
       meta={<>{room.members.length} 位成员 · {time}</>}
       /* 未读徽标（R3-P3）：两个数**分开显示、不相加**（单位不同：条数 vs 会话数，store.ts:300）。
@@ -177,6 +182,62 @@ function RoomRow({ item, selected, onSelect, agents, profile }: {
             {item.dmUnread > 0 && <UnreadBadge count={item.dmUnread} label={`${room.title}：私聊 ${item.dmUnread} 个会话`} />}
           </span>
         : undefined} />
+  );
+}
+
+/**
+ * 房间会话展开开关（0037 · 3f）：chevron 放行首槽（与会话树 toggle 同位同语言，0008 用户拍板的导航语义），
+ * `stopPropagation` 挡住 Row 的主点击区（可点击容器内不放可点击元素，规范 2.25）。
+ * 不带计数：子树数要拉了才知道，不预取。
+ */
+function RoomTreeToggle({ expanded, onToggle, testId }: {
+  expanded: boolean; onToggle: () => void; testId: string;
+}) {
+  const label = `${expanded ? "收起" : "展开"}房间会话`;
+  return (
+    <MicroButton tone="nav" data-testid={testId}
+      aria-expanded={expanded} aria-label={label} title={label}
+      onClick={(event) => { event.stopPropagation(); onToggle(); }}
+      className="flex h-7 w-full items-center justify-center">
+      <AppIcon name={expanded ? "chevron-down" : "chevron-right"} size={12} aria-hidden="true" />
+    </MicroButton>
+  );
+}
+
+/**
+ * 房间会话展开子树（0037 · 3f）：房间行下挂该房的会话（公屏只房主可见 + 私聊，后端裁）。
+ * 取数面 = `GET /api/rooms/:id/sessions`（RoomSessionItem，0051 契约；不用 SessionRow.roomId，
+ * 3e 已取消）。行渲染与抽屉同源（RoomSessionsList）；本组件只管展开态的加载/失败/空。
+ * 行 testid 前缀 `room-tree-session-`：与抽屉可能同屏，不重号。
+ */
+function RoomSessionsTree({ item, expanded, state, onRetry, onOpenSession, ownerNameOf }: {
+  item: RoomItem;
+  expanded: boolean;
+  state: { status: "loading" } | { status: "failed"; message: string } | { status: "ready"; items: RoomSessionItem[] } | undefined;
+  onRetry: () => void;
+  onOpenSession: (agentId: string, sessionId: string) => void;
+  ownerNameOf: (ownerPrincipal: string | undefined) => string;
+}) {
+  if (!expanded) return null;
+  return (
+    <div data-testid={`room-tree-${item.room.id}`}
+      className="flex flex-col gap-0.5 pb-1.5"
+      style={{ paddingLeft: ROW_LEADING_WIDTH }}>
+      {state === undefined || state.status === "loading" ? (
+        <p className="px-2 py-1 text-micro text-nav-muted" role="status">正在读取会话列表…</p>
+      ) : state.status === "failed" ? (
+        <div role="alert" className="flex items-start gap-2 px-2 py-1 text-micro text-danger">
+          <span className="min-w-0 flex-1">{state.message}</span>
+          <MicroButton onClick={onRetry}>重试</MicroButton>
+        </div>
+      ) : state.items.length === 0 ? (
+        <p className="px-2 py-1 text-micro text-nav-muted">还没有会话。</p>
+      ) : (
+        <RoomSessionsList items={state.items} ownerNameOf={ownerNameOf}
+          onOpen={(agentId, sessionId) => onOpenSession(agentId, sessionId)}
+          rowTestIdPrefix="room-tree-session-" />
+      )}
+    </div>
   );
 }
 
@@ -305,6 +366,42 @@ export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, a
   /** 内部重试计数（失败横幅上的「重新加载」）。 */
   const [retry, setRetry] = useState(0);
   /*
+   * 3f 挂树（0037）：展开的房间集合（默认全折，不持久化——低价值状态）+ 每房子树状态
+   * （点开才拉，面板存活期缓存；失败行内重试；loading 时不重发——缓存语义）。
+   */
+  const [expandedRooms, setExpandedRooms] = useState<ReadonlySet<string>>(() => new Set());
+  const [roomTrees, setRoomTrees] = useState<Record<string,
+    { status: "loading" } | { status: "failed"; message: string } | { status: "ready"; items: RoomSessionItem[] }>>({});
+  const fetchRoomTree = useCallback((roomId: string) => {
+    const current = roomTrees[roomId];
+    if (current !== undefined && current.status !== "failed") return; // ready/loading 不重拉（缓存语义）
+    // 请求发在 updater 外：updater 必须纯（StrictMode 双调不双发请求）。
+    setRoomTrees((latest) => ({ ...latest, [roomId]: { status: "loading" } }));
+    void loadRoomSessions(roomId).then((result) => {
+      setRoomTrees((latest) => ({
+        ...latest,
+        [roomId]: result.ok
+          ? { status: "ready", items: result.value }
+          : { status: "failed", message: failureTextOf(result.failure) },
+      }));
+    });
+  }, [roomTrees]);
+  const toggleRoomTree = useCallback((roomId: string) => {
+    setExpandedRooms((previous) => {
+      const next = new Set(previous);
+      if (next.has(roomId)) next.delete(roomId); else next.add(roomId);
+      return next;
+    });
+    fetchRoomTree(roomId);
+  }, [fetchRoomTree]);
+  /** 子树属主名解析：owner:local → 房主档案名；user:<id> → 该房成员 displayName（列表自带，不新增请求）。 */
+  const treeOwnerNameOf = useCallback((item: RoomItem) => (ownerPrincipal: string | undefined): string => {
+    if (ownerPrincipal === undefined || ownerPrincipal === "owner:local") return profile?.name ?? "房主";
+    const [, userId] = ownerPrincipal.split(":");
+    const member = item.room.members.find((entry) => entry.principalType === "user" && entry.principalId === userId);
+    return member?.displayName ?? userId ?? ownerPrincipal;
+  }, [profile]);
+  /*
    * `onSummary` 是 App 里的内联箭头（每次渲染都是新引用）：放进依赖会让"渲染 → 依赖变 →
    * 重新取数"死循环。用 ref 保留最新一份，effect 只依赖 `reloadToken` / `retry`。
    */
@@ -409,8 +506,17 @@ export function RoomsPanel({ reloadToken, onSummary, selectedRoomId, onSelect, a
             </Button>} />
         )}
         {surface === "ready" && list.map((item) => (
-          <RoomRow key={item.room.id} item={item} selected={item.room.id === selectedRoomId}
-            onSelect={() => onSelect(item.room.id)} agents={agents} profile={profile} />
+          <Fragment key={item.room.id}>
+            <RoomRow item={item} selected={item.room.id === selectedRoomId}
+              onSelect={() => onSelect(item.room.id)} agents={agents} profile={profile}
+              leading={<RoomTreeToggle expanded={expandedRooms.has(item.room.id)}
+                onToggle={() => toggleRoomTree(item.room.id)} testId={`room-tree-toggle-${item.room.id}`} />} />
+            <RoomSessionsTree item={item} expanded={expandedRooms.has(item.room.id)}
+              state={roomTrees[item.room.id]}
+              onRetry={() => fetchRoomTree(item.room.id)}
+              onOpenSession={onOpenSession}
+              ownerNameOf={treeOwnerNameOf(item)} />
+          </Fragment>
         ))}
       </div>
         {/* 房间视图整块在 lazy chunk 里（本文件被 lazy import）；portal 进聊天列，覆盖 header/main/footer。 */}

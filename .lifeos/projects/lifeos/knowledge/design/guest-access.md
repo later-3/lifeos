@@ -272,8 +272,24 @@ M1 的注册/登录/设置不动。
 ## 验收
 
 - 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）、`frontend/test/guest-approval.mjs`（12 条：待批准/批准带改稿/批准原文/拒绝/空态/失败）、
-`frontend/test/guest-shell.mjs`（25 条：B3 的对话区历史/实时帧上屏/别人帧丢弃/发送+pending/approved/无主人动作；单壳三栏/无设置/无助手动作/顶栏身份/不调主人端点/事件通道 + 访客左栏数据（助手行、项目分组、会话 title、无主人访客组）+ 主人路径回归）。
+`frontend/test/guest-shell.mjs`（25 条：B3 的对话区历史/实时帧上屏/别人帧丢弃/发送+pending/approved/无主人动作；单壳三栏/无设置/无助手动作/顶栏身份/不调主人端点/事件通道 + 访客左栏数据（助手行、项目分组、会话 title、无主人访客组）+ 主人路径回归）、
+`frontend/test/guest-room-dm.mjs`（0037 · 7 条：agent 行私聊入口/user 行无、POST /dm 契约、403 横幅可读、标题随开随带、sendFocus agentId/sessionId 对上、空态文案不含公屏）。
 - 证据：Task `0002` 的 `evidence/shots/`（注册、登录、首页、无效码、设置·邀请码、设置·用户、手机）。
+
+## 房间私聊与会话标题（0037，reviewer 0010 A-7/B-5）
+
+- **入口**：客侧房间成员抽屉只对 **agent 行**给「私聊」（user/房主行结构性无按钮，人↔人是 #191）→
+  `createGuestRoomDm`（guest-rooms.ts，走 `request()` 同一错误信封）→ `POST /api/rooms/:id/dm {agentId}` →
+  打开会话；失败（403/404）→ header 下 `guest-room-dm-error` 横幅可读可关，不静默。
+- **打开按 agentId**：房间抽屉/私聊的 `onOpenSession` 走壳的 `openSession(agentFor(agentId), sid)`（主人侧同款）——
+  其访客分支 `setAgent` 后头图/作者名/焦点跟对人；修前的旧路径丢 agentId → `agents[0]` 兑底，
+  头像/名错人且 `sendFocus` 拿旧 agentId+新 sessionId 发焦点。agentFor 查不到（成员不在访客 scope）→ `{id, name: id}` 诚实降级。
+- **标题随开随带**：房间私聊不在访客普通会话列表（Q3 隔离），`guestTitleOf` 查不到 → 恒「对话」，
+  空会话无处显示对端是谁。0037 给 `onOpenSession` 加可选 `title`（抽屉点行传 `item.title`、成员私聊传成员显示名），
+  App 存 `guestRoomSessionMeta`（按 sessionId 对上才用，无悬挂态）；优先成员 `displayName`，别让标题变 uuid。
+- **文案与 3c 一致**：访客的房间会话抽屉空态**不写「公屏」**（3c：公屏只房主可见）；
+  空态文案由宿主下发（抽屉 `emptyHint` 必传，主人/访客各说各的事实）。
+- **判据**：`frontend/test/guest-room-dm.mjs` 7/7；活性：把房间路径回退为直接 `setSessionId`（agents[0] 路径）→ 标题与焦点断言必红（0037 实测）。
 
 ## 明确不做（v1）
 
