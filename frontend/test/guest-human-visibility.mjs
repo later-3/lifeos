@@ -7,12 +7,19 @@
  * (grep -ci human:guest-shell/guest-owner/guest-join-banner/guest-room-dm 全 0)——
  * 正是 e2e-runbook §3.0 说的「每一层断言都绿,用户打开界面却找不到入口」形状。
  *
- * 一条链四个断言(用户口径:1 场景 1 条、只断最终效果;全部「用户看得见/点得到」,不查接口细节):
+ * 一条链七个断言(用户口径:1 场景 1 条、只断最终效果;全部「用户看得见/点得到」或直接读真状态,不查接口细节):
  * - A1 入口可达:访客登录后,左栏助手列出现「我」(human 显示名)这一行,可点;
  * - A2 能发言:选中它 → 在其项目分组新建会话 → 发一条消息 → 自己的消息上屏(role=user);
  * - A3 人的回复可见:主人侧往 human 会话追加一条(透传,不跑模型)→ 访客重载后看到它,
  *   且在 assistant 侧(不是自己那条);
+ * - A5 恢复渲染:reload 后 guest-conversation 打开(直接断言,不以"没 crash"表绿);
+ * - A6 恢复正确:恢复的就是刚才那条(访客自己的消息仍在屏);
+ * - A7 键隔离:reload 后 owner 键空间零写入(localStorage 无 lifeos.lastSession.*;0080 键身份隔离);
  * - A4 反向不可见:授权不含 human 的另一个访客,助手列没有这一行(同文件内双向收口)。
+ *
+ * A5/A6/A7 与 coder tripwire(evidence/guest-key-isolation.mjs)③④⑤同源,并入 oracle 后
+ * 恢复语义的红以**断言失败**形式出现,不再是 TimeoutError crash(架构 2026-12-19 指出:
+ * crash 只证明"没炸就能过",不证明恢复语义对)。
  *
  * 夹具(全真链路,无 route-mock——本链测的就是真投影 × 真渲染):
  * - 隔离实例由 run-isolated 管(mkdtemp 家目录 + 种子 + 后端 + vite,跑完即删);
@@ -145,6 +152,9 @@ try {
   if (a1count === 0) {
     check("A2 访客给「我」发消息,消息上屏(user 侧)", false, "前置失败:A1 无 human 行可点,当前选中的是默认 ai");
     check("A3 人的回复访客可见,且在 assistant 侧(人的话 ≠ 访客的话)", false, "前置失败:同 A2");
+    check("A5 reload 后会话恢复渲染(guest-conversation 打开)", false, "前置失败:同 A2");
+    check("A6 恢复的是刚才那条(访客自己的消息仍在屏)", false, "前置失败:同 A2");
+    check("A7 reload 后 owner 键空间零写入(lifeos.lastSession.*)", false, "前置失败:同 A2");
   } else {
   await pageA.locator('[data-testid="group-header"][data-group-name="workspace"]')
     .getByRole("button", { name: "在 workspace 新建会话" }).click();
@@ -172,15 +182,30 @@ try {
   });
   if (appended.status !== 201) throw new Error(`夹具失败:主人侧 human 会话发言 → ${appended.status} ${JSON.stringify(appended.body)}`);
   // 访客重载(重走真投影真渲染),人的消息在 assistant 侧、且不是访客自己那条。
+  // 注意:这里不把「conversation 出现」做成 waitForSelector——0079/0080 后恢复链被注释时
+  // 它会 crash(TimeoutError),那只能证明"没炸"不能证明恢复语义对(架构 2026-12-19 指出)。
+  // 改成有限等待 + 直接断言:A5 断言渲染本身,A3 断言恢复语义,A6 断言恢复的就是刚才那条。
   await pageA.reload({ waitUntil: "domcontentloaded" });
-  await pageA.waitForSelector('[data-testid="guest-conversation"]', { timeout: 15000 });
+  const conversationShown = await pageA.waitForSelector('[data-testid="guest-conversation"]', { timeout: 8000 }).then(() => true).catch(() => false);
   const assistantRows = await pageA.locator('[data-testid="guest-message"][data-role="assistant"]').allInnerTexts();
   const userRowsAfter = await pageA.locator('[data-testid="guest-message"][data-role="user"]').allInnerTexts();
-  const a3 = assistantRows.some((text) => text.includes(replyText))
+  const a3 = conversationShown
+    && assistantRows.some((text) => text.includes(replyText))
     && !userRowsAfter.some((text) => text.includes(replyText))
     && userRowsAfter.some((text) => text.includes(sentText));
   check("A3 人的回复访客可见,且在 assistant 侧(人的话 ≠ 访客的话)", a3,
-    `assistant=${JSON.stringify(assistantRows.slice(0, 3))} user=${JSON.stringify(userRowsAfter.slice(0, 3))}`);
+    `恢复打开=${conversationShown} assistant=${JSON.stringify(assistantRows.slice(0, 2))} user=${JSON.stringify(userRowsAfter.slice(0, 2))}`);
+
+  // A5 恢复链本身(reload 后会话恢复打开):直接断言渲染,不以"没 crash"表绿。
+  check("A5 reload 后会话恢复渲染(guest-conversation 打开)", conversationShown,
+    conversationShown ? "恢复链走到" : "reload 后 guest-conversation 未渲染——恢复链未走(见 0080 恢复点)");
+  // A6 恢复的是刚才那条会话:自己的消息还在屏上(若恢复到别的会话/草稿,它不会在)。
+  check("A6 恢复的是刚才那条(访客自己的消息仍在屏)", userRowsAfter.some((text) => text.includes(sentText)),
+    `user 侧 ${userRowsAfter.length} 条:${JSON.stringify(userRowsAfter.slice(0, 2))}`);
+  // A7 owner 键空间零污染:访客活动 + reload 后,localStorage 不得出现 lifeos.lastSession.*(0080 键隔离)。
+  const ownerKeys = await pageA.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith("lifeos.lastSession.")));
+  check("A7 reload 后 owner 键空间零写入(lifeos.lastSession.*)", ownerKeys.length === 0,
+    ownerKeys.length === 0 ? "无 owner 会话键" : `发现 owner 键:${JSON.stringify(ownerKeys)}`);
   }
 
   // A4 反向不可见:授权不含 human 的访客乙,助手列没有「我」这一行(同一文件内收口双向)。
