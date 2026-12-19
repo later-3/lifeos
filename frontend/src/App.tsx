@@ -123,7 +123,7 @@ import { writeDraft } from "./api/composer-draft";
 import { historyNavigate, inputHistoryOf, NO_HISTORY_CURSOR, type HistoryCursor } from "./api/input-history";
 import type { SessionRow as SessionRowData } from "../../src/session-rows.ts";
 import { rowActivityOf, type RowActivity, type RowFailureKind, type RowPhase } from "../../src/row-activity.ts";
-import { mergeOlderPage } from "../../src/session-page.ts";
+import { mergeNewerTail, mergeOlderPage } from "../../src/session-page.ts";
 import { useCopyOnSelect } from "./use-copy-on-select";
 import { CopyFeedbackToast } from "./views/copy-toast";
 import { ProjectOverviewCard } from "./views/project-overview";
@@ -2264,7 +2264,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     return merged.groups;
   }
 
-  async function loadMessages(id: string, sid: string, scope?: ProjectScope): Promise<SessionPayload | undefined> {
+  async function loadMessages(id: string, sid: string, scope?: ProjectScope, opts?: { refresh?: boolean }): Promise<SessionPayload | undefined> {
+    /*
+     * refresh（Task 0044 · R3）：同会话的**对账 / 轮次结束 / 重连补拉**——与「会话切换」本质不同：
+     * 用户可能正在翻历史，贴底与内容替换都必须条件化（见收尾分支），不能无条件置真 + 整体替换。
+     */
+    const refresh = opts?.refresh === true;
     /*
      * 缓存优先（Task 0016 · B1）：命中就**先用**，再后台刷新。
      *
@@ -2273,7 +2278,9 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
      * 我们两样都做：命中 → 立刻用（0 往返），然后**仍然**后台取一次并覆盖（LibreChat 没有这一步，
      * 所以它的缓存永不到期；我们靠 TTL + 这次刷新兜住"别处改了"）。
      */
-    const cached = messageCache.current.get(id, sid);
+    // refresh 时跳过两个早画分支（Task 0044 · R3）：同会话的缓存/磁盘都是旧快照，用它替换列表
+    // 会丢掉用户已翻出的内容（拽回问题的另一半）；直接走网络 + 增量合并（收尾分支）。
+    const cached = refresh ? undefined : messageCache.current.get(id, sid);
     if (cached !== undefined) {
       // 先用缓存渲染：不显示骨架（这就是收益来源——退出再进入是瞬间的）
       setMessages(cached.messages);
@@ -2314,7 +2321,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     const networkPromise = fetchSessionPayload(id, sid);
     /** 这一帧的内容来自上次缓存而不是服务端真相：失败时要告诉用户（见下面失败分支）。 */
     let paintedFromDisk = false;
-    if (cached === undefined) {
+    if (!refresh && cached === undefined) {
       const persisted = await readPersistedTail(id, sid, scope);
       if (persisted !== undefined && persisted.messages.length > 0 && current.current === sid) {
         paintedFromDisk = true;
@@ -2383,10 +2390,35 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     if ((data.integrity?.orphanParents ?? 0) > 0) {
       toast(`会话文件存在断裂分支（${data.integrity?.orphanParents} 处），部分消息可能不显示；已记录日志`, "error");
     }
-    followTail.current = true;
-    setAtBottom(true);
-    setMessages(data.messages ?? []);
-    trail(`load-messages:${(data.messages ?? []).length}`);
+    /*
+     * 贴底条件化（Task 0044 · R3）：只有两种情况该贴底——
+     * ① 会话切换（非 refresh，换了一条会话理应到底）；② 用户本来就贴底（保持跟随）。
+     * 同会话的刷新（对账/轮末/重连）**不得**把已离开底部的用户拽回去。
+     */
+    const stick = !refresh || followTail.current;
+    if (stick) {
+      followTail.current = true;
+      setAtBottom(true);
+      setMessages(data.messages ?? []);
+      trail(`load-messages:${(data.messages ?? []).length}`);
+    } else {
+      /*
+       * R3：用户在翻历史 → 尾部增量合并（保留已翻出的页，只追加真正的新行）；
+       * mergeNewerTail 返回 null = 没有新东西 → 不动列表（阅读位置零扰动）；
+       * reset=true = 会话已大改（压缩/分支）→ 整体替换 + 贴底（位置已无意义，安全优先）。
+       */
+      const merged = mergeNewerTail(messagesRef.current, data.messages ?? []);
+      if (merged !== null) {
+        setMessages(merged.list);
+        trail(`load-messages:merged(+${merged.list.length - messagesRef.current.length})`);
+        if (merged.reset) {
+          followTail.current = true;
+          setAtBottom(true);
+        }
+      } else {
+        trail("load-messages:no-op");
+      }
+    }
     /*
      * 种子（见 `streamSeed` 的注释）：尾部是"还在跑"的 assistant 时，把它的块记下来。
      * 只有这样，随后到达的增量才会**接在**这些块后面，而不是把它们覆盖掉。
@@ -2395,11 +2427,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     const tail = (data.messages ?? [])[(data.messages ?? []).length - 1];
     streamSeed.current = data.meta?.running === true && tail?.role === "assistant" ? tail.blocks : undefined;
     /*
-     * 游标状态（B3）：首屏/刷新一次性重置 —— 它属于"这一页"，换会话/重新加载都要重来。
-     * 不给 `data.hasOlder` 就按 false（老后端兼容：没有这条就不会显示"加载更早"）。
+     * 游标状态（B3）：首屏/切换一次性重置。**同会话刷新且用户在翻历史时不重置**（Task 0044 · R3）——
+     * 用户已翻出的页仍在列表里，它们的游标仍然有效；用尾部窗口的游标覆盖会让下一次 load-older
+     * 拉到重复页（去重后一无所得 → 误判 stalled）。
      */
-    setHasOlderMessages(data.hasOlder === true);
-    olderCursorRef.current = data.olderCursor;
+    if (stick) {
+      setHasOlderMessages(data.hasOlder === true);
+      olderCursorRef.current = data.olderCursor;
+    }
 
     /**
      * 批注生命周期（Task 0008）：发送受理成功后挂起的批注，在这里补打 `consumedBy`。
@@ -2492,9 +2527,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       }
       const response = result.value;
       if (response.status === 409) {
-        // 游标失效（压缩/分支切换）：重新拉最新一页，状态机归零（旧游标永远取不到东西）
+        // 游标失效（压缩/分支切换）：重新拉最新一页，状态机归零（旧游标永远取不到东西）。
+        // R4（Task 0044）：这是同会话刷新 —— 用户可能正在翻历史，不得拽回底部（refresh 模式：
+        // mergeNewerTail 判定大改时才会整体替换 + 贴底；尾部无交集的场景下压缩必然大改 ✓）。
         setPager(resetPager());
-        await loadMessages(id, sid);
+        await loadMessages(id, sid, undefined, { refresh: true });
         return;
       }
       if (!response.ok) {
@@ -2963,31 +3000,59 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   }, [escalateEarlier]);
 
   /**
-   * 窗口/页变化后**保持阅读位置**（Task 0042 · P3-b 起；2026-12-02 改写实现）。
+   * 窗口/页变化后**保持阅读位置**（Task 0042 · P3-b 起；2026-12-02 改写实现；0044 重写补偿写入）。
    *
    * 用 `useLayoutEffect`：必须在浏览器绘制前写完 `scrollTop`，否则用户会看到一帧错位。
    *
    * 实现从"锚点行"改成"**scrollHeight 增量**"：锚点在用户持续滚动时会过期
    * （实测记于 28414、用时已 56482，差 2.8 万 px → 补偿量差一屏 → 用户看到往回跳）。
-   * 增量是客观量，与用户滚到哪里无关。实测修复后 12/12 次补偿与内容增量**逐像素相等**。
+   *
+   * ## 0044 的两个修正（0043 探针定位：上翻历史被拽回底部）
+   *
+   * - **R1 写入不得超上限**：grew 里可能混有「尚未挂进 DOM 的窗口行高」与「行内容渐进增高」
+   *   （图片/高亮/流式测量，ResizeObserver 异步），全额 `scrollTop += grew` 会被浏览器
+   *   clamp 到上限 = **贴回底部**（探针：28149→37413 而当时上限 31595，5/5 次拽回同形）。
+   *   补偿目标 `min(scrollTop + grew, ceiling)`，超出部分**不补偿**。
+   * - **R2 compensated 记实际位移且能回落**：只记 `applied`（实际生效的位移）而不是声称的 grew，
+   *   否则 clamp 虚增让 `relativeTop = scrollTop - compensated` 恒为 0，上滑永远触发 grow；
+   *   上方行回收/内容变矮（grew < 0）时视口跟随上移、补偿同步回落。
+   *   贴底的人仍交给 followTail 那个 effect。
    */
   useLayoutEffect(() => {
     const container = scrollRef.current;
     if (container === null) return;
-    /*
-     * 上方插入内容 → `scrollHeight` 变大 → `scrollTop` 加**同样的量**，视觉位置就不动。
-     *
-     * 这条补偿与"用户滚到哪里"无关，所以不存在锚点过期。
-     * 贴底的人不在这里处理：`followTail` 那个 effect 负责钉到底部。
-     */
     const previous = lastScrollHeight.current;
-    lastScrollHeight.current = container.scrollHeight;
+    const currentHeight = container.scrollHeight;
+    lastScrollHeight.current = currentHeight;
     if (previous === undefined) return;      // 首次渲染不补偿（否则会凭空跳一下）
-    const grew = container.scrollHeight - previous;
-    if (grew <= 0) return;                   // 内容变矮（窗口回缩）不反向拖
-    if (followTail.current) return;          // 贴底交给 followTail
-    container.scrollTop += grew;
-    compensated.current += grew;
+    const grew = currentHeight - previous;
+    if (grew > 0) {
+      if (followTail.current) return;        // 贴底交给 followTail
+      /*
+       * R1：grew 只有在「全部增量都在视口上方」时才能全额补偿——上方挂 X，上限同步 +X，
+       * `scrollTop + X ≤ 新上限` 数学上恒成立，永不超。
+       * 目标一旦超上限，说明 grew 混入了「不在视口上方」的成分（尚未挂进 DOM 的窗口行 /
+       * 行内容渐进增高 / 下方变化）——无法安全分离，**整笔不补偿**：
+       * 宁可让内容跳一下，也不把人 clamp 到底部边缘再被 followTail 钉死
+       * （0044 首版用 min 补到上限，实测落点离底 ≤900px < 60 阈值 → 依然被置真钉死，拽回没归零）。
+       */
+      const ceiling = Math.max(0, currentHeight - container.clientHeight);
+      if (container.scrollTop + grew > ceiling) return;
+      container.scrollTop += grew;
+      compensated.current += grew;           // 全额生效，补偿量 = 实际位移（R2）
+      return;
+    }
+    if (grew < 0) {
+      // R2：上方行被回收/内容变矮 → 视口上方少了 |grew|，视口必须跟随上移（否则视觉向下跳），
+      // 补偿量同步回落。贴底的人交给 followTail。
+      if (followTail.current) return;
+      const target = Math.max(0, container.scrollTop + grew);   // grew 为负
+      const applied = target - container.scrollTop;
+      if (applied < 0) {
+        container.scrollTop = target;
+        compensated.current += applied;
+      }
+    }
   }, [windowState.windowSize, messages.length]);
 
   /**
@@ -3576,7 +3641,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       void refreshGuestWorkspace();
       return;
     }
-    if (aid !== undefined && sid !== undefined && !busyRef.current) void loadMessages(aid, sid);
+    if (aid !== undefined && sid !== undefined && !busyRef.current) void loadMessages(aid, sid, undefined, { refresh: true });
     if (aid !== undefined) void reloadGroups();
   }
 
@@ -3967,7 +4032,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       activeTurnIdRef.current = here.turnId ?? null;
       if (!busyRef.current && aid !== undefined && cur !== undefined) {
         // 这一轮在后台跑着（或断线期间跑着）：补齐已生成的内容，之后的 delta 由焦点流接上
-        void loadMessages(aid, cur).then((data) => {
+        void loadMessages(aid, cur, undefined, { refresh: true }).then((data) => {
           if (current.current === cur && data !== undefined) streaming.current = data.messages[data.messages.length - 1]?.role === "assistant";
         });
       }
@@ -4296,7 +4361,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     setTurnStatus({ text: `4/4 · ${outcome === "done" ? "完成" : "失败"} · ${elapsed}s` });
     trail(`finish-turn:${outcome}`);
     if (current.current !== undefined && ctx.current.agentId !== undefined) {
-      void loadMessages(ctx.current.agentId, current.current);
+      void loadMessages(ctx.current.agentId, current.current, undefined, { refresh: true });
       // 轮次结束：这一轮的"轮末回复"刚刚成为事实，重取刻度（Task 0020）
       void loadRailTicks(ctx.current.agentId, current.current);
     }
@@ -5206,7 +5271,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       // 失败后重新拉一次消息：让"消息列表 / 批注渲染层"回到服务端事实。
       // 不这么做的话，上面那次乐观插入 + 回滚会让批注渲染层重建在 DOM 尚未稳定时发生，
       // 高亮不会重画（实测：批注数据回来了，但文字上没有颜色）。
-      if (sid !== undefined) void loadMessages(agent.id, sid);
+      if (sid !== undefined) void loadMessages(agent.id, sid, undefined, { refresh: true });
     };
     try {
       const response = await fetch(`/api/agents/${agent.id}/sessions/${sid}/messages`, {
@@ -5300,7 +5365,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     const body = response === undefined ? {} : await response.json().catch(() => ({})) as { summary?: string; error?: { message?: string } };
     if (response?.ok !== true) { toast(body.error?.message ?? "压缩失败", "error"); return; }
     toast(`已压缩上下文${body.summary === undefined ? "" : "（摘要已写入会话）"}`);
-    void loadMessages(agent.id, sessionId);
+    void loadMessages(agent.id, sessionId, undefined, { refresh: true });
   }
 
   async function openModelPalette() {
@@ -5327,7 +5392,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     const body = response === undefined ? {} : await response.json().catch(() => ({})) as { error?: { message?: string } };
     const ok = response?.ok === true;
     toast(ok ? `已切到 ${provider}/${model}` : (body.error?.message ?? "切换失败"), ok ? "success" : "error");
-    if (ok) void loadMessages(agent.id, sessionId);
+    if (ok) void loadMessages(agent.id, sessionId, undefined, { refresh: true });
   }
 
   async function applyThinking(level: string) {
@@ -5339,7 +5404,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     const body = response === undefined ? {} : await response.json().catch(() => ({})) as { level?: string; error?: { message?: string } };
     const ok = response?.ok === true;
     toast(ok ? `思考级别：${body.level ?? level}` : (body.error?.message ?? "切换失败"), ok ? "success" : "error");
-    if (ok) void loadMessages(agent.id, sessionId);
+    if (ok) void loadMessages(agent.id, sessionId, undefined, { refresh: true });
   }
 
   // 草稿态（还没有会话）所有命令都无法执行：置灰并说明“发送后可用”（决策 ②；参考 Open WebUI 只列可用的命令）。
@@ -5516,7 +5581,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         setTurnStep(4); setRetry(undefined);
         setTurnStatus({ text: "本轮已完成：连接恢复时对账成功，结果在下方" });
         toast("本轮已完成：连接恢复时对账成功，结果在下方", "success");
-        void loadMessages(aid, sid);
+        void loadMessages(aid, sid, undefined, { refresh: true });
         return;
       }
       if (state === "running") {
@@ -5547,7 +5612,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     setRetry(undefined);
     setTurnStatus({ text: reason });
     toast(reason, "error");
-    if (aid !== undefined && sid !== undefined && sid === current.current) void loadMessages(aid, sid);
+    if (aid !== undefined && sid !== undefined && sid === current.current) void loadMessages(aid, sid, undefined, { refresh: true });
   }
 
   // Esc 打断（不在输入法组字、没有对话框打开时）；生成中每 5s 检查一次心跳

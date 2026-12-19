@@ -107,3 +107,51 @@ export function mergeOlderPage<T extends { id?: string | undefined }>(
   }
   return prepend.length === 0 ? (existing as T[]) : [...prepend, ...existing];
 }
+
+/**
+ * 同会话刷新（对账 / 轮次结束 / 重连补拉）时的**尾部增量合并**（Task 0044 · R3）。
+ *
+ * ## 为什么不能整体替换
+ *
+ * 旧行为：对账 → `loadMessages` → `setMessages(尾部窗口)` —— 用户已翻出的更早内容被整个丢掉，
+ * `scrollHeight` 骤减 → 浏览器 clamp → 人被拽回底部（0043 探针变体 C）。
+ * 刷新的目的是「拿到新事实」，不是「重置阅读位置」。
+ *
+ * ## 规则（与 mergeOlderPage 同源：existing 为准、按稳定 id 去重）
+ *
+ * 返回三态：
+ * 1. `null` = 没有新东西（existing 已包含尾部窗口全部）→ 上层**不 setMessages**，阅读位置零扰动；
+ * 2. `{ list, reset: false }` = 尾部追加了新行（existing 全保留）→ 上层 setMessages(list)，**不贴底**；
+ * 3. `{ list, reset: true }` = 尾窗口与 existing 无任何交集 → **会话已大改**（压缩 / 分支切换 / 清空），
+ *    list = 服务端尾部窗口，上层整体替换并**贴底**——位置已无意义，安全优先。
+ */
+export function mergeNewerTail<T extends { id?: string | undefined }>(
+  existing: readonly T[],
+  newer: readonly T[],
+): { list: T[]; reset: boolean } | null {
+  if (newer.length === 0) return null;
+  // existing 尾部的无 id 行是**影子**（streaming 中 / 乐观插入，App.tsx 发送路径）——
+  // 对账拿回的正式行（带 id）到达时影子就该被替换，否则同一段内容出现两遍。
+  let end = existing.length;
+  while (end > 0) {
+    const last = existing[end - 1];
+    if (last === undefined || last.id !== undefined && last.id !== "") break;
+    end -= 1;
+  }
+  const kept = existing.slice(0, end);
+  const seen = new Set<string>();
+  for (const item of kept) if (typeof item.id === "string" && item.id !== "") seen.add(item.id);
+  const appended: T[] = [];
+  for (const item of newer) {
+    const id = typeof item.id === "string" && item.id !== "" ? item.id : undefined;
+    if (id !== undefined && seen.has(id)) continue;   // kept 已有：不是新东西
+    appended.push(item);
+  }
+  if (appended.length === 0) {
+    // 没有新行；但若影子被剥了（end < existing.length），返回 kept 让上层替换掉影子
+    return end < existing.length ? { list: [...kept], reset: false } : null;
+  }
+  // 全部都是陌生的（尾窗口与 kept 无交集）→ 大改：整体替换 + 贴底（安全优先）
+  if (kept.length > 0 && appended.length === newer.length) return { list: [...newer], reset: true };
+  return { list: [...kept, ...appended], reset: false };
+}
