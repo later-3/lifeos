@@ -121,6 +121,26 @@
 - **human 会话的 `entityKind`**：由 `session-rows.ts` 的 `agentKindOf(readAgent(agentId))` 真实下发
   （T1 已落，0074 只加了验证）；前端只消费字段。
 
+## 6e 代我回复：`lifeos_bridge_reply`（0075 · T5b）
+
+Agent 可以在「属主 = 自己的 human 实体」的会话里，**以那个人的身份**发言（对外只显「我」，
+无"由 Agent 代发"字样——用户拍板）。与 `lifeos_message_owner`（AI→人单向投递）方向与作者都相反，
+**新工具、同一写入口 `appendHumanMessage`**。
+
+- **判据（唯一授权条件）**——两段校验，顺序即安全边界：
+  ① `guest_sessions` 有行 → 只允许 `link.agentId === 我的 human id`（访客↔我）；别人的 → 403 `guest_session_forbidden`；
+  ② 无行 → `getSession(owner human id, sessionId)` **装载得到**（owner 的 human 会话不经 guest 通道）；
+    装载不到（ai 会话 / 别人的 human 名下）→ 403 `not_my_human_session`。
+  不是「有 owner lane」、不是「任何 human 会话」；`lifeos_message_owner` 与 lane 机制不动。
+- **写入口**：`appendHumanMessage`，origin 固定 `{kind:"user"}`（以人的身份）；`messageId` = 会话条目 id。
+  **Pi 延迟落盘**：存在性判定用 `getSession` 装载，**不用 `findSessionFile`**——未发消息的会话没有文件，
+  文件查找会把"刚建未说话"的会话误判为不存在（0075 实测，UT-1/5/7 第一轮红全源于此）。
+- **文本上限**：64KB（与 `server.ts:1560` 的 identity 文本同值同写法，§3.13 不另定新数）。
+- **审计**：闭集 + `human_bridge_reply`，detail 只写 sessionId（不写正文）。
+- **工具集**：`TOOL_POLICY` 注册（`lifeos_bridge_reply`，source=lifeos）；不进任何 `TOOL_SETS`
+  → guest/none 轮天然拿不到（工具集 + 守卫双断言，UT-6）。
+- **不做**：UI、"代发后通知人"（用户没要；要的话另登记）、`TurnOrigin` 改动。
+
 ## 7 已知边界（不要误解为已实现）
 
 - 主人段**没有鉴权**（与全仓现有 `/api/*` 一致）；公网/TLS/鉴权是后置项。

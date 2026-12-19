@@ -102,6 +102,8 @@ export const TOOL_POLICY: readonly ToolPolicy[] = [
   all("lifeos_guest_extend_token", "延长访客 token 有效期：与 POST /api/guest/users/:id/extend-token 同一实现（extendUserTokens）；guest 轮由 tool-guard 拦"),
   // ── 消息通路（T3 · 0062）：AI → owner 人实体（单向，不跑模型；guest 轮由 tool-guard 拦）──
   all("lifeos_message_owner", "给主人留消息：落到「该 Agent ↔ owner」的常设线程（只追加、不跑模型、记未读）；与 lifeos_send 分开（人没有回执/lane 参数）"),
+  // ── 代我回复（T5b · 0075）：代替 owner 在「访客↔owner（human）」会话里以人的身份发言（对外只显「我」）──
+  all("lifeos_bridge_reply", "代我回复：在「访客 ↔ 我的 human 实体」的会话里以人的身份发言（user 侧、无 turn）；判据 = 会话属主是自己的 human 实体；与 lifeos_message_owner 方向相反"),
   // ── 分配工具本身（放最后：既有工具的位置索引不变）─────────────────────
   admin(GRANT_TOOL_NAME, "分配工具权限：分配权只属超级管理员，且不可授出"),
 ];
