@@ -346,3 +346,22 @@ M1 的注册/登录/设置不动。
 
 **可复用**：任何「ready 标志由多个 effect 写」的列表，必须回答"谁是唯一落定者"；
 旁路同步置 ready = 假空态的固定来源。门（结构）优先于重试（补丁）——C503 同型教训。
+
+## 访客会话恢复（0080，2026-12-19）
+
+**事实**：访客 reload 后回草稿——`lastSessionKey` 写点只在 owner 链路，且访客的 sessionId
+变化原本还在写 owner 键（混用污染）。修法（`api/guest-restore.ts`，判据唯一位置）：
+
+- **键带身份维度**：`lifeos.guestLastSession.<userId>`（与 owner 的
+  `lifeos.lastSession.<agentId>` 是两个键空间）；写点在会话写 effect 的访客分支，
+  **guest 不再写 owner 键**（owner 读点语义不变）。
+- **越界安静回落**：`restoreTargetOf({rememberedId, rows})` 只在 `/api/guest/sessions`
+  可见行内匹配；撤权/删除/换账号 → undefined → 草稿，不报错、不显示别人的会话。
+- **恢复零新增请求**：rows 来自 `loadGuestWorkspace` 已取回的数据；命中 → 复用
+  `openSession` 的 guest 分支（同步置态，消息由 GuestConversation 走 guest 端点拉）。
+  装配失败走 `guestBoot="failed"`（0079），消息失败走 `guest-chat-error`——三层各归其位。
+- e2e `guest-human-visibility.mjs` **A3 转绿**（oracle 原版 5/5）：主人的回复在
+  assistant 侧、访客自己的在 user 侧。
+
+**可复用**：「上次状态」记忆 = 键带身份 + 越界在已取回数据内校验 + 恢复复用既有打开路径，
+三件缺一就会长出第二套机制。
