@@ -44,6 +44,8 @@ import { resolvePrincipal, type Principal, type ResolvedPrincipal } from "./prin
 import { guestAuth, guestErrorText, sessionTitleText } from "./api/guest";
 import { createGuestLiveStore, type GuestFrame } from "./api/guest-live";
 import { loadGuestWorkspace, sessionRowOf, type GuestWorkspace } from "./api/guest-workspace";
+import { guestLastSessionKeyOf, restoreTargetOf } from "./api/guest-restore";
+import { rememberedStaleOf } from "./api/entry-target";
 import { fetchMe, type Capabilities } from "./api/me";
 import { setUiPrefsRemoteEnabled } from "./api/ui-prefs-client";
 /** B3：对话区只在访客身份下用（首屏预算只剩 ~2 KB，按需加载；主人首屏不背它）。 */
@@ -1551,10 +1553,18 @@ function OwnerApp({ principal }: { principal: Principal }) {
      * remembered 的键必须是**会话的属主**（Task 0006 · reviewer P1）：
      * 开了跨 Agent 子行却按当前 Agent 写，下次进那个 Agent 会去开一条不属于它的会话（必然 404）。
      * `sessionOwnerIdRef` 在 `openSession` 里写入，服务端刚返回的那一轮已经能读到。
+     *
+     * 0080：访客分支——键带身份维度（`guestLastSessionKeyOf(userId)`），且**不写 owner 键**。
+     * 改前访客的 sessionId 变化也在写 `lifeos.lastSession.<agentId>`，同浏览器与主人
+     * 互相覆盖（混用污染）；owner 读点语义不变（访客不再出现在那个键空间里）。
      */
+    if (principal.kind === "guest") {
+      if (sessionId !== undefined) writeLast(guestLastSessionKeyOf(principal.user.id), sessionId);
+      return;
+    }
     const ownerId = sessionOwnerIdRef.current ?? agent?.id;
     if (sessionId !== undefined && ownerId !== undefined) writeLast(lastSessionKey(ownerId), sessionId);
-  }, [sessionId, agent?.id]);
+  }, [sessionId, agent?.id, principal]);
   // —— 用户档案（你本人）：取一次；失败不阻断界面（只是没头像/用默认名） ——
   useEffect(() => {
     // B1：访客不取主人的档案（那是主人端点）；访客名字来自 principal.user。
@@ -3830,6 +3840,24 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       setGroupsReady(true);
       setResolving(false);
       setGuestBoot("ok");
+      // 0080：访客恢复——上次会话仍在可见行内才恢复（越界/换账号安静回落草稿，restoreTargetOf）。
+      // 零新增请求：rows 来自刚取回的 workspace；openSession 复用既有 guest 分支（同步置态，
+      // 消息由 GuestConversation 走 guest 端点拉）。
+      // 行集合的**来源**：loadGuestWorkspace ← 后端 listGuestSessions（0070
+      // `roomRegisteredSessionIds` 已排除房间私聊）——restoreTargetOf 只做成员判定、
+      // 不自判房间语义（guest-restore UT 钉判据唯一）；若 0070 过滤被去掉，恢复会绕过
+      // 房间逻辑直接打开私聊，那是来源层的回归，不是本函数的。
+      if (principal.kind === "guest") {
+        const remembered = readLast(guestLastSessionKeyOf(principal.user.id));
+        const rows = Object.entries(workspace.groupsByAgent).flatMap(([agentId, groups]) =>
+          groups.flatMap((group) => group.sessions.map((session) => ({ agentId, sessionId: session.sessionId }))),
+        );
+        const target = restoreTargetOf({ rememberedId: remembered, rows });
+        if (target !== undefined) {
+          const targetAgent = workspace.agents.find((item) => item.id === target.agentId);
+          if (targetAgent !== undefined) void openSession(targetAgent, target.sessionId);
+        }
+      }
     } catch {
       // 0079：失败显式。助手列渲染 failed 态（role=alert + 重试），paint 门已放行（failed ≠ loading）。
       setAgentsReady(true);
@@ -4636,6 +4664,15 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           groups,
           remembered,
         });
+        // 0080 约束①：历史污染容忍——被咨询过的 remembered 不在可见列表（且列表成功）→ 忽略
+        // 且**清掉**（entryTargetOf ④ / P1d-7 已保证不打开它，这里补"清"，不让访客时代写进
+        // owner 键空间的键永久留着）。列表失败不清：失败 ≠ 不存在。
+        if (rememberedStaleOf({
+          rememberedId: remembered,
+          consulted: wantSession === null && wantProject === null,
+          targetSessionId: target.sessionId,
+          listFailed: fetched.failure !== undefined,
+        })) writeLast(lastSessionKey(found.id), undefined);
         setSelectedProjectId(target.projectId);
         // 草稿：不打开任何会话（2026-10-29 决策）；其余情形有 target.sessionId 才开
         if (target.draft) {

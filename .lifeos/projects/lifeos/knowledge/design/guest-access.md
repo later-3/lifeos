@@ -365,3 +365,16 @@ M1 的注册/登录/设置不动。
 
 **可复用**：「上次状态」记忆 = 键带身份 + 越界在已取回数据内校验 + 恢复复用既有打开路径，
 三件缺一就会长出第二套机制。
+
+### 放行三约束（0080 追加，architect 拍板）
+
+1. **owner 侧容忍历史污染**：混用污染修掉前，存量浏览器里 owner 键可能已被访客写过。
+   `rememberedStaleOf`（entry-target.ts）+ boot 接线：被咨询过的 remembered 不在可见列表
+   且列表成功 → **清键**（`writeLast(key, undefined)`）；列表失败不清（失败 ≠ 不存在）；
+   未被 URL 咨询不清。entryTargetOf ④ / P1d-7 保证不打开，本条保证不留存。
+2. **恢复不自判房间语义**：行集合来源 = 后端 listGuestSessions（0070
+   `roomRegisteredSessionIds` 排除房间私聊）；`restoreTargetOf` 只做成员判定
+   （guest-restore UT 钉判据唯一——若有人在函数里再判一次，判据两处必漂，UT 红）。
+3. **恢复零新增请求（增量口径）**：实测 reload 后 1.5s 窗口，启用恢复 **4** 条 /sessions、
+   禁用（基线）**4** 条——增量 **0**。4 条里有页面既有的 W9 对账（0040 visibilitychange
+   重拉 workspace），恢复路径本身不发请求（纯数据匹配）。
