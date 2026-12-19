@@ -11,7 +11,7 @@ import { annotationsMessage, hasSendableAnnotation } from "./api/annotation-mess
 import { addCommentRef, attachableComment, commentRefLabel, commentRefPreview, removeCommentRef, type CommentRef } from "./api/composer-comment-refs";
 import { commentsToText } from "./api/review-comment-copy";
 import { groupAnnotationsByReply } from "./api/anno-groups";
-import { chatSurfaceOf, columnCountOf, emptySessionCopyOf, listSurfaceOf, switchSurfaceOf } from "./api/boot-state";
+import { chatSurfaceOf, columnCountOf, emptySessionCopyOf, guestAgentSurfaceOf, listSurfaceOf, switchSurfaceOf, type GuestBoot } from "./api/boot-state";
 import { entryTargetOf } from "./api/entry-target";
 import { mobileChatBackTargetOf } from "./api/mobile-back";
 import { createTailStore, type TailStore } from "./api/idb-store";
@@ -3528,6 +3528,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   const guestOwnSessions = useRef<Set<string>>(new Set());
   /** 访客左栏数据（按 agentId 分组；B2 由 `loadGuestWorkspace()` 填，切助手时直接取）。 */
   const guestGroupsRef = useRef<Record<string, Group[]>>({});
+  /**
+   * 访客首屏装配的落定态（Task 0079）：loading = 装配在飞（paint 门挡住整壳，不再画「助手 0」假空态）；
+   * ok = 行已就绪；failed = 取数失败（助手列显式错误态 + 重试，与「真的没有助手」可区分）。
+   * 修的就是 0078 定位的缺陷：过去 ：4369 的访客分支同步把 ready 置真，装配窗口内被判「empty」。
+   */
+  const [guestBoot, setGuestBoot] = useState<GuestBoot>("loading");
   /** 访客对话区的重拉键（W9：回前台/上网对账时 +1，GuestConversation 据此重拉自己的消息）。 */
   const [guestRefreshKey, setGuestRefreshKey] = useState(0);
   /*
@@ -3693,11 +3699,16 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * B2：访客左栏（助手 ← `/api/guest/scopes`，会话 ← `/api/guest/sessions`）。
    * 映射成与主人同一套 `Agent / Group / SessionRow`，所以左列组件一行不用改。
    */
-  useEffect(() => {
-    if (isOwner) return;
-    let alive = true;
-    void loadGuestWorkspace(principal).then((workspace) => {
-      if (!alive) return;
+  /**
+   * 访客首屏装配（B2）：**唯一落定路径**——挂载与失败重试都走这里（Task 0079，不新造机制）。
+   * 映射成与主人同一套 `Agent / Group / SessionRow`，所以左列组件一行不用改。
+   * 成功 → 填左栏 + `guestBoot="ok"`；失败 → `guestBoot="failed"`（显式，不再静默空列——
+   * 那会让「取数失败」和「这个人真的没有助手」长得一样，三种验收都可能假绿）。
+   * ready 三标志照旧收尾（不挂永久骨架，chatSurface 等读者语义不变）。
+   */
+  async function bootGuestWorkspace(): Promise<void> {
+    try {
+      const workspace = await loadGuestWorkspace(principal);
       guestGroupsRef.current = workspace.groupsByAgent;
       setAgents(workspace.agents);
       // 0020：房间坐标跟着 workspace 走（成员列表在 loadGuestWorkspace 内取，取数失败降级不带房）；
@@ -3716,13 +3727,22 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       setAgentsReady(true);
       setGroupsReady(true);
       setResolving(false);
-    }, () => {
-      if (!alive) return;
+      setGuestBoot("ok");
+    } catch {
+      // 0079：失败显式。助手列渲染 failed 态（role=alert + 重试），paint 门已放行（failed ≠ loading）。
       setAgentsReady(true);
       setGroupsReady(true);
       setResolving(false);
-    });
-    return () => { alive = false; };
+      setGuestBoot("failed");
+    }
+  }
+
+  useEffect(() => {
+    if (isOwner) return;
+    // 0079：paint 门（见 main return 前）保证落定前不画左栏，所以这里不需要 alive 守卫——
+    // StrictMode 双跑只是多一次同样的装配，结果幂等（与改造前同性质）。
+    void bootGuestWorkspace();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOwner, principal]);
 
   /**
@@ -4364,9 +4384,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
      */
     /*
      * B1/B2：访客**不跑主人的启动取数**（会打 /api/agents 等主人端点）。
-     * B2 起改由下面那个专门 effect 用 guest 端点填左栏（助手 ← scopes，会话 ← sessions）。
+     * 0079：也不再由这里代置 ready——过去这行同步 `setAgentsReady(true)` 让装配窗口内
+     * `ready=true + agents=[]` 被判「empty」画「助手 0」（假空态）。访客的落定由
+     * `bootGuestWorkspace()` 独立负责；loading 期间 paint 门挡住整壳，这些标志无人读。
      */
-    if (!isOwner) { setAgentsReady(true); setGroupsReady(true); setResolving(false); return; }
+    if (!isOwner) return;
     void tailStore.pruneTails();
     void (async () => {
       try {
@@ -5719,7 +5741,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   const sessionRowCount = groups.reduce((sum, group) => sum + group.sessions.length, 0);
   /** 房间总未读（助手列入口的绿点）：列表未取回/读失败时不给（未知不当 0）。 */
   const roomsUnread = roomsSummary?.unread ?? 0;
-  const agentSurface = listSurfaceOf({ ready: agentsReady, count: agents.length, mode: surfaceMode });
+  // 0079：访客 boot 决定助手列的第三态（failed ≠ 空）；owner 传 undefined → 与原 listSurfaceOf 同值。
+  const agentSurface = guestAgentSurfaceOf({ boot: guestTransport ? guestBoot : undefined, ready: agentsReady, count: agents.length, mode: surfaceMode });
   const sessionSurface = listSurfaceOf({ ready: groupsReady, count: groups.length, mode: surfaceMode, failed: groupsFailure !== undefined });
   /** 日期分桶的 now：每次渲染取一次（跨天后的首次重渲染自动迁移桶，拍板 D2）。 */
   const now = new Date();
@@ -5765,6 +5788,20 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 * 计数同理：未就绪的 0 不是事实，不显示（`columnCountOf`）。
                 */}
               {agentSurface === "loading" && <ListSkeleton rows={6} />}
+              {/*
+                * 0079 · 访客装配失败显式（复刻 Task 0028 的 groups-load-error 模式，不新造 UI 形状）：
+                * 「取数失败」与「真的没有助手」必须可区分——前者可重试，后者才写「0」。
+                */}
+              {guestTransport && guestBoot === "failed" && (
+                <div data-testid="agents-load-error" role="alert"
+                  className="mx-2 mb-1 flex items-start gap-2 rounded-panel bg-danger-soft px-2 py-1.5 text-micro text-danger">
+                  <AppIcon name="info" size={12} className="mt-0.5 shrink-0" aria-hidden="true" />
+                  <span className="min-w-0 flex-1">助手列表加载失败，可能是网络问题。</span>
+                  <IconButton label="重新加载助手列表" size="sm" onClick={() => void bootGuestWorkspace()} className="text-danger">
+                    <AppIcon name="refresh" size={12} />
+                  </IconButton>
+                </div>
+              )}
               {agentSurface === "ready" && agents.map((item) => (
                 <Row key={item.id} selected={item.id === agent?.id} onClick={() => void selectAgent(item)}
                   status={<StatusMarks status={derived.agents[item.id]} unit="会话" />}
@@ -6437,6 +6474,17 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     taskTitle: headerTask?.title,
   });
   const headerMetaText = joinHeaderSegments(headerSegments);
+
+  /*
+   * 0079 · paint 门（装配落定之前不画壳）：访客装配在飞时整壳先用启动 Spinner（与 App ：8027 同模式）。
+   * 修的就是「助手 0」：过去首屏恢复 effect 的访客分支同步把 ready 置真，装配窗口内
+   * `agentsReady=true + agents=[]` 被判「empty」画「0」，oracle 与真人在这一帧读到假空态。
+   * 门只对访客生效；owner 启动时序保持现状（约束：不改 owner 链路）。
+   * effects 照常执行（hooks 不受早退影响），WS / 焦点等启动时序不变。
+   */
+  if (guestTransport && guestBoot === "loading") {
+    return <div className="flex min-h-dvh items-center justify-center bg-sunken"><Spinner size={16} /></div>;
+  }
 
   return (
     <div className="relative flex bg-surface text-ink-900" style={{ height: "var(--app-height, 100dvh)" }}>

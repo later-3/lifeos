@@ -90,6 +90,22 @@ export function columnCountOf(input: { ready: boolean; count: number; failed?: b
 /** 聊天区此刻该画什么（`blank` = 什么都不画，见 `SurfaceMode`）。 */
 export type ChatSurface = "loading" | "blank" | "error" | "empty-project" | "empty-session" | "empty-message" | "content";
 
+/** 访客首屏装配的落定态（Task 0079）：`loading` = 装配在飞（paint 门挡住整壳）；`ok` = 行已就绪；`failed` = 取数失败（显式，可重试）。 */
+export type GuestBoot = "loading" | "ok" | "failed";
+
+/**
+ * 访客助手列的表面判定（Task 0079）：在 `listSurfaceOf` 之上把 `guestBoot` 映射成第三态 `failed`。
+ *
+ * 为什么单独一个函数：装配落定前画「0」是本单修的缺陷（0078 定位：ready 被旁路 effect 提前置真，
+ * 装配窗口内 `ready=true + count=0` 被判「empty」→「助手 0」假空态）。把「失败 ≠ 空」的接线收口在纯函数里，
+ * UT 才钉得住——失败态改回静默（不喂 `failed`）→ 这里红。
+ *
+ * `boot: undefined` = owner / 不适用：与直接调 `listSurfaceOf` 完全同值（failed 恒 false）。
+ */
+export function guestAgentSurfaceOf(input: { boot: GuestBoot | undefined; ready: boolean; count: number; mode?: SurfaceMode }): ListSurface {
+  return listSurfaceOf({ ready: input.ready, count: input.count, mode: input.mode, failed: input.boot === "failed" });
+}
+
 /**
  * 聊天区域表面。
  *
