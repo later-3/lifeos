@@ -602,4 +602,3 @@
   要做：把剩下的脚本逐步迁到 `run-isolated`（或至少支持 `APP_URL` 缺省时自起隔离实例）；
   判据：`grep -l 5173 frontend/test/*.mjs | wc -l` 单调下降，且每次都有一份"在新 worktree 里能单跑"的证据。
   触发：下一次改到其中某个脚本时顺手迁（一次不要超过 3 个，避免大范围无检视改动）。
-- [ ] #199（2026-12-19 · 0079 全量门禁发现，存量）**home-check 红：三个目录缺 AGENTS.md**——projects/lifeos/features/f-bhbk56tf7gmx/ 及其 docs/（复盘提交 bfa0c7e8 加）+ projects/workspace/specs/retrospective/（e2cda42a 加）；`pnpm test` 5 条 home.test 红，3416 里 3402 过，非 0079 引入（r3docs 上复现）
