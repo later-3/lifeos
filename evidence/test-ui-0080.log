@@ -1,0 +1,573 @@
+
+> lifeos@0.0.0 test:ui /Users/xulater/.lifeos/agents/coder/projects/lifeos/features/f-bhbk56tf7gmx/tasks/0080-修：访客会话恢复语义（reload-后-lastSessionKey，0078-附带-199）/repo
+> node frontend/test/run-isolated.mjs --seed frontend/test/ui-contract.mjs
+
+家目录不存在或为空，先安装：/var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-48OPUP
+种子会话已写入：/var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-48OPUP/agents/lifeosagent/projects/workspace/sessions/2026-12-19T06-57-56-693Z_5eed0000-0004-4000-8000-000000000001.jsonl
+  /var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-48OPUP/agents/lifeosagent/projects/workspace/sessions/2026-12-19T06-57-57-693Z_5eed0000-0004-4000-8000-000000000002.jsonl
+  /var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-48OPUP/agents/lifeosagent/projects/workspace/sessions/2026-12-19T06-57-58-693Z_5eed0000-0004-4000-8000-000000000003.jsonl
+  /var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-48OPUP/agents/lifeosagent/projects/workspace/sessions/2026-12-19T06-57-59-693Z_5eed0000-0004-4000-8000-000000000004.jsonl
+  /var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-48OPUP/agents/lifeosagent/projects/workspace/sessions/2026-12-19T06-58-00-693Z_5eed0000-0004-4000-8000-000000000005.jsonl
+  /var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-48OPUP/agents/lifeosagent/projects/workspace/sessions/2026-12-19T06-58-01-693Z_5eed0000-0004-4000-8000-000000000006.jsonl
+LIFEOS_HOME=/var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-48OPUP
+agent=lifeosagent project=workspace session=5eed0000-0004-4000-8000-000000000001 messages=24 (user 6 / assistant 12 / toolResult 6)
+agent=lifeosagent project=workspace session=5eed0000-0004-4000-8000-000000000002 messages=18 (user 5 / assistant 9 / toolResult 4)
+agent=lifeosagent project=workspace session=5eed0000-0004-4000-8000-000000000003 messages=14 (user 4 / assistant 7 / toolResult 3)
+agent=lifeosagent project=workspace session=5eed0000-0004-4000-8000-000000000004 messages=10 (user 3 / assistant 5 / toolResult 2)
+agent=lifeosagent project=workspace session=5eed0000-0004-4000-8000-000000000005 messages=8 (user 2 / assistant 4 / toolResult 2)
+agent=lifeosagent project=workspace session=5eed0000-0004-4000-8000-000000000006 messages=6 (user 2 / assistant 3 / toolResult 1)
+重启后端后可见（会话索引在启动时扫描）。
+[backend] (node:95168) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+[隔离后端] 压缩阈值已写入 /var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-48OPUP/config/settings.json（1 个模型）
+[backend] serveStatic: root path './frontend/dist' is not found, are you sure it's correct?
+[隔离后端] Life OS 后端已启动: http://127.0.0.1:59701（家目录 /var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-48OPUP）
+[vite] 
+  VITE v7.3.7  ready in 235 ms
+
+[vite]   ➜  Local:   http://127.0.0.1:59702/
+[run-isolated] 隔离实例就绪 http://127.0.0.1:59702（后端 http://127.0.0.1:59701，家目录 /var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-48OPUP，起实例 1s）
+[vite] 2:57:58 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:57:58 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:01 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:01 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:04 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:04 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:06 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+2:58:06 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:09 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:09 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:12 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+2:58:12 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:15 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:15 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:20 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:20 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:23 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:23 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:26 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:26 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:30 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:30 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:33 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+2:58:33 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:35 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+2:58:35 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:37 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+2:58:37 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:38 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+2:58:38 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:41 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:41 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:46 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:46 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:52 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:52 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:53 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:53 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:55 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+2:58:55 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:59 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:58:59 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:04 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:04 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:05 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:05 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:09 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:09 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:15 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+2:59:15 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:17 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:17 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:22 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:22 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:25 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+2:59:25 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:38 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:38 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:39 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:39 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:42 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+2:59:42 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:45 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:45 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:57 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 2:59:57 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 3:00:02 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+3:00:02 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 3:00:10 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+3:00:10 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 3:00:12 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+3:00:12 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 3:00:15 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 3:00:15 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 3:00:22 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 3:00:22 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 3:00:23 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+3:00:23 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 3:00:28 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 3:00:28 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 3:00:33 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+3:00:33 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 3:00:39 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 3:00:39 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 3:00:40 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+3:00:40 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 3:00:42 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+3:00:42 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 3:00:46 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 3:00:46 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 3:00:46 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 3:00:46 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+✔ [1024] 聊天列 ≥ 420px  → 实际 448px
+✔ [1024] 无横向溢出
+✔ [1024] 无竖向文本裁切
+✔ [1024] 文本对比度 ≥ 4.5:1
+✔ [1024] 命中区 ≥ 28×28
+✔ [1280] 聊天列 ≥ 420px  → 实际 704px
+✔ [1280] 无横向溢出
+✔ [1280] 无竖向文本裁切
+✔ [1280] 文本对比度 ≥ 4.5:1
+✔ [1280] 命中区 ≥ 28×28
+✔ [1440] 聊天列 ≥ 420px  → 实际 864px
+✔ [1440] 无横向溢出
+✔ [1440] 无竖向文本裁切
+✔ [1440] 文本对比度 ≥ 4.5:1
+✔ [1440] 命中区 ≥ 28×28
+✔ [1600] 聊天列 ≥ 420px  → 实际 1024px
+✔ [1600] 无横向溢出
+✔ [1600] 无竖向文本裁切
+✔ [1600] 文本对比度 ≥ 4.5:1
+✔ [1600] 命中区 ≥ 28×28
+✔ 图标轨常驻：三列展开时轨仍是 44px  → 实际 44px
+✔ 三列收起后轨道宽度不变（仍是同一条 44px）  → 实际 44px
+✔ 收起后聊天列仍 ≥ MIN_CHAT  → 实际 1556px
+✔ rail 5 位：我 + 助手 + 对话 + 写一条 + 设置  → 实际 5 个
+✔ 按钮顺序固定：我 → 助手 → 对话 → 写一条 → 设置（末尾）
+✔ 列开关用 aria-pressed 表达展开态（两个都为 true）
+✔ 设置是功能页：默认不是当前页（aria-current 为空）
+✔ rail 激活底与轨底有明确明暗差（≥4，浅色方向为更暗）  → {"railL":92.99920689426928,"activeBgL":0.23916142615454383,"activeIconL":18.015594897392518,"idleIconL":42.09334350336006,"dark":false}
+✔ rail 激活图标比未激活图标更重（互比 ≥1.8，不是更浅）  → active L*=18.0 idle L*=42.1
+✔ 交互节：自动复制开关存在（默认开）  → {"checked":true,"realBox":true}
+✔ 交互节：点击开关翻转（关闭 → 功能条含复制按钮的行为入口）  → {"checked":false,"realBox":true}
+✔ 状态徽标：设置页预览行渲染（三徽标 + 三圆点）  → {"period":"3s","breathe":"1.02","dot":"1.3","strength":"standard","runningSoft":"#e6eff8","preview":true}
+✔ 状态徽标：root 变量已就位（周期/幅度/强度）  → {"period":"3s","breathe":"1.02","dot":"1.3","strength":"standard","runningSoft":"#e6eff8","preview":true}
+✔ 状态徽标：速率滑块 → 周期变量变化（3s → 1.5s）  → 3s → 1.5s
+✔ 状态徽标：幅度滑块 → 呼吸幅度变量变化（0 = 静止）  → 1.3 → 1
+✔ 状态徽标：强度档 → 派生 soft 与 data-badge-strength 变化  → #e6eff8 → #dbe9f5
+✔ 状态徽标：深色下 soft 派生自动换挡（色值不同于浅色档）  → {"period":"1.5s","breathe":"1","dot":"1","strength":"vivid","runningSoft":"#264754","preview":true}
+✔ 设置表面存在且可打开
+✔ 设置导航只列真可用分区（无“还没实现”死点击）  → 分区=主题,显示,交互,访客
+✔ 设置表面内的控件命中区 ≥ 28（复选框由 label 撑）
+✔ 设置复选框的命中区由 label 撑到 ≥28  → {"w":50,"h":32,"cursor":"pointer"}
+✔ 桌面设置不提供关闭按钮（tab 语义，再点 rail 退出）  → closeVisible=false
+✔ 手机设置：有可见的关闭入口（没有图标轨也没有 Esc，否则无出口）  → {"closeVisible":true,"contentWidth":390,"surfaceWidth":390}
+✔ 手机设置：内容列不被分区导航挤窄（≥ 视口 80%）  → {"closeVisible":true,"contentWidth":390,"surfaceWidth":390}
+✔ rail 全部按钮 hover 都有反馈（含已激活的列开关；Task 0023 起 5 位）  → 我的工作台:✓ 收起助手:✓ 收起对话:✓ 写一条:✓ 设置:✓
+✔ 拖动列宽：宽度逐帧跟手（≥ 一半的采样点宽度不同）  → 20/20 个不同值
+✔ 拖动列宽：拖动过程中无长任务（>50ms 阻塞）  → 长任务 []
+✔ [默认（两列）] 每个可拖区域都能抓住把手  → c1:✓ c2:✓
+✔ [默认（两列）] 每个可拖区域拖动都逐帧跟手  → c1:✓ c2:✓
+✔ [完整历史] 每个可拖区域都能抓住把手  → c1:✓ c2:✓ c5:✓
+✔ [完整历史] 每个可拖区域拖动都逐帧跟手  → c1:✓ c2:✓ c5:✓
+✔ [文件面板+树] 每个可拖区域都能抓住把手  → c1:✓ c2:✓ c4:✓ c4t:✓
+✔ [文件面板+树] 每个可拖区域拖动都逐帧跟手  → c1:✓ c2:✓ c4:✓ c4t:✓
+✔ 两列拖到墙后聊天列宽度一致（同一套上限规则）  → c1 拖到底后聊天 574px / c2 574px
+✔ 头部快捷显示设置：入口存在（桌面）  → count=1
+✔ 头部快捷显示设置：贴锚点下方 6px 且不越出视口  → {"gap":6,"width":320,"inViewport":true,"z":30,"shadow":"rgba(25, 28, 33, 0.05) 0px 0px 0px 1px, rgba(25, 28, 33, 0.1) 0px 10px 22px -6px, rgba(25, 28, 33, 0.06) 0px 2px 6px 0px"}
+✔ 头部快捷显示设置：用的是 SURFACE.popover 的阴影（不是 Tailwind 裸值）  → rgba(25, 28, 33, 0.05) 0px 0px 0px 1px, 
+✔ 头部快捷显示设置：拖滑块正文列实时变化（边调边看）  → 860px → 533px
+✔ 头部快捷显示设置：Esc 关闭且焦点回到锚点  → closed=true focus=显示设置
+✔ 头部快捷显示设置：手机不渲染（头部不再增加图标）  → count=0 标题宽=194
+✔ 嵌套拖动：树真的变宽（不是按下去就被上限夹住）  → 240 → 440
+✔ 嵌套拖动：树宽度逐帧跟手（≥ 一半采样点不同）  → 25/25 个不同值
+✔ 嵌套拖动：分隔条跟手（x 位移 ≈ 鼠标位移，不是反向被面板扩张抵消）  → 25 帧内分隔条位移 8..200 与鼠标 1:1（面板/左列不动）
+✔ 嵌套拖动：面板总宽不动（旧版整块面板反向扩张）  → 面板 600 → 600
+✔ 嵌套拖动：左列未被自动让位（旧版从 c2/c1 借宽不还）  → c1 232→232 c2 300→300
+✔ 嵌套拖动：聊天保底不破（≥420）  → 424px
+✔ 嵌套拖动：查看器保底不破（面板−树 ≥160）  → 160
+✔ 正文表格：最窄一列不被压到逐字竖排（宽列下）  → null
+✔ 正文表格：正文列变窄后依然不压字（可横向滚动）  → null
+✔ 会话行：取到同时有状态与动作的行样本（0 个命中 = 没测）  → {"rowW":283,"innerW":207,"slotW":28,"statusW":28,"slotLeft":539,"titleX":340,"actionsPosition":"absolute","actionsInsideRow":true,"actionsW":92}
+✔ 会话行：静止时动作区不参与布局（position:absolute，不占常驻宽度）  → {"rowW":283,"innerW":207,"slotW":28,"statusW":28,"slotLeft":539,"titleX":340,"actionsPosition":"absolute","actionsInsideRow":true,"actionsW":92}
+✔ 会话行：静止槽宽 = 状态内容宽（不是 92）  → 槽 28px / 状态 28px（旧实现恒 92）
+✔ 会话行：动作区不超出行的右边界  → {"rowW":283,"innerW":207,"slotW":28,"statusW":28,"slotLeft":539,"titleX":340,"actionsPosition":"absolute","actionsInsideRow":true,"actionsW":92}
+✔ 会话行：hover 不改变几何（主点击区宽与标题左缘都不动）  → inner 207→207 标题x 340→340
+✔ 行尾槽：取到三条夹具（时间 / 状态点 / 无状态）  → {"time":{"slotW":36,"statusW":36,"actionsW":92,"actionsPosition":"absolute","rowW":832,"innerW":796,"titleX":192,"titleRight":980,"rowRight":1016,"titleClientW":788,"truncated":true,"fullLength":69,"visibleNow":60,"visibleWithOldSlot":56},"dot":{"slotW":12,"statusW":12,"actionsW":92,"actionsPosition":"absolute","rowW":832,"innerW":820,"titleX":192,"titleRight":1004,"rowRight":1016,"titleClientW":812,"truncated":false,"fullLength":15,"visibleNow":15,"visibleWithOldSlot":15},"bare":{"slotW":0,"statusW":0,"actionsW":0,"actionsPosition":null,"rowW":832,"innerW":832,"titleX":192,"titleRight":1016,"rowRight":1016,"titleClientW":824,"truncated":false,"fullLength":22,"visibleNow":22,"visibleWithOldSlot":22}}
+✔ 行尾槽：静止槽宽 = 状态宽（按内容，不是 92）  → 槽 36px / 状态 36px
+✔ 行尾槽：同一行同一文案，标题可见字符数增加（对比旧 92px 槽）  → 可见 56 → 60 字（共 69；标题 788px）
+✔ 行尾槽：状态点行槽宽同步收窄（比时间更窄）  → 点行槽 12px（时间行 36px）
+✔ 行尾槽：无状态的行槽宽 ≈ 0，标题延到右缘  → 槽 0px，标题右缘 1016 / 行右缘 1016
+✔ 行尾槽：静止时动作区是绝对定位（不参与布局）  → position=absolute 宽=92px
+✔ 行尾槽：hover 不改变几何（槽宽/标题可用宽/标题左缘都不动）  → 槽 36→36，标题宽 788→788，标题x 192→192，inner 796→796
+✔ 行尾槽：hover 时三个动作图标逐个可点（覆盖层 pointer-events 正常）  → [{"name":"会话历史","clicked":true},{"name":"重命名会话","clicked":true},{"name":"删除会话","clicked":true}]
+✔ 点列开关可连续收起/展开会话列（每次点击翻转，不弹回）  → [true,false,true,false,true]
+✔ 列开关的高亮跟随该列展开态（aria-pressed 与分组头可见性一致）
+✔ 助手行悬停出现删除入口
+✔ 文件根切换框：能打开并列出打开过的目录  → true
+✔ 目录选择器：打开即聚焦路径输入框（不是关闭按钮）  → 焦点在 INPUT
+✔ 目录选择器：从当前所在目录开始  → root=/var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-48OPUP input=/var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-48OPUP
+✔ 目录选择器：输入框完整可见（不被对话框裁切）  → w=486 rightMargin=20 inside=true/true
+✔ 目录选择器：输入框宽度可用（≥280px）且页面无横向溢出  → w=486 overflowX=false
+✔ 对话框：头部与正文有色差 + 分隔线，正文与输入框有间距（≥12px）  → 色差=true 线=true 间距=16px
+✔ 对话框打开时锁住背景滚动（body overflow hidden + 内容区 overscroll contain）  → body=hidden overscroll=contain
+✔ 目录选择器：Backspace 删除字符且模态不关闭  → value=/var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-48OPUPxy open=true
+✔ 输入法组字中的 Enter 不发送  → 组字后输入框 value=
+✔ composer 是单一容器  → {"exists":true,"aria":"输入消息","action":true,"ring":"rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgb(223, 225, 226) 0px 0px 0px 1px, rgba(0, 0, 0, 0) 0px 0px 0px 0px"}
+✔ textarea 有可访问名  → 输入消息
+✔ 输入框自动 1–8 行  → 40.4 → 176.0 (cap=176+padding)
+✔ 斜杠命令面板：输入 / 列出命令  → /compact压缩上下文（Pi 原生 compact） | /model切换本会话模型 | /thinking切换思考级别 | /name <名称>重命名会话 | /new新建会话 | /copy复制最后一条回复 | /export导出为 Markdown
+✔ 斜杠命令面板：没有自造的 /task  → 无
+✔ 斜杠命令面板在 composer 容器内
+✔ 斜杠命令面板：Esc 关闭
+✔ hover 不改变行几何（无抖动）  → {"x":284,"w":283,"h":56,"children":[284,332,539]} → {"x":284,"w":283,"h":56,"children":[284,332,539]}
+✔ 会话行动作区：默认隐藏且不可点  → {"opacity":"0","pointer":"none","hitIsAction":false}
+✔ 会话行动作区：悬停出现  → {"opacity":"1","pointer":"auto","hitIsAction":true}
+✔ 会话行动作区：点击后移开鼠标即隐藏（不固定常显）  → {"opacity":"0","pointer":"none","hitIsAction":false}
+✔ 会话行动作区：隐藏时不可误点  → 命中动作钮=false
+✔ 会话行动作区：键盘 Tab 进入时可见  → {"opacity":"1","focusVisible":true}
+✔ 助手行动作区：默认隐藏且不可点  → {"opacity":"0","pointer":"none","hitIsAction":false,"statusOpacity":null}
+✔ 助手行动作区：悬停出现（状态徽标同步让位）  → {"opacity":"1","pointer":"auto","hitIsAction":true,"statusOpacity":null}
+✔ 助手行动作区：移开鼠标即隐藏  → {"opacity":"0","pointer":"none","hitIsAction":false,"statusOpacity":null}
+✔ 助手行动作区：隐藏时不可误点  → 命中动作钮=false
+✔ 助手行动作区：键盘 Tab 进入时可见  → {"opacity":"1","pointer":"auto","hitIsAction":true,"statusOpacity":null}
+✔ 模态具备 role=dialog + aria-modal  → dialog=1
+✔ 模态打开后焦点在对话框内
+✔ Tab 12 次不逃出对话框（焦点陷阱）
+✔ Esc 关闭模态
+✔ 会话区头部显示「Agent · 项目目录名」且与接口一致  → Life Agent · workspace · 默认 · unknown/unknown · off · 0001 默认（接口 name=workspace）
+✔ 头部显示会话实际模型（与接口 meta 一致）  → Life Agent · workspace · 默认 · unknown/unknown · off · 0001 默认（接口 unknown/unknown）
+✔ 未覆盖会话：头部显示实际模型（与有效默认一致时看不出差别）  → Life Agent · workspace · 默认 · test/display-default · off · 0001 默认
+✔ 未覆盖但实际被换掉：头部必须显示实际模型，不能显示默认（Task 0017 事故形状）  → Life Agent · workspace · 默认 · actual/substituted-model · off · 0001 默认
+✔ /model 覆盖会话头部显示覆盖模型（不被默认顶掉）  → Life Agent · workspace · 默认 · actual/session-model · off · 0001 默认
+✔ task 段显示「0007 输入框优化」（无 Task 前缀）  → Life Agent · workspace · 默认 · actual/session-model · high · 0007 输入框优化
+✔ thinking 段显示档位本身（无思考二字）  → Life Agent · workspace · 默认 · actual/session-model · high · 0007 输入框优化
+✔ 未悬停时动作条全部隐藏  → 实际 0/0/0/0/0/0/0/0/0/0/0/0
+✔ 可见按钮都有可访问名（主界面）  → 0 个未命名
+✔ 两层信息条：回复内 ResponseBar + 输入框上方 SessionBar（无旧 process-bar / turn-status-bar）  → {"noLegacy":true,"asst":6,"inMessageFlow":true,"barFirst":true,"sessionInDock":true,"sessionOutsideMain":true,"replyMetrics":0}
+✔ 会话累计指标只在 SessionBar 一处（回复的 bar 不重复）  → 0 个指标在 response-bar
+✔ 状态条不写冗余“本轮”  → ◎ | 6 轮 | ⌗ | 6 次工具 | ◷ | 18 分 | ↑ | 112k | ↓ | 600 | ▲ | 693B
+✔ 状态条符号有 tooltip 解释  → 本会话共 6 轮（一条用户消息 = 一轮） / 本会话累计 6 次工具调用 / 本会话各轮对话的墙钟耗时合计 18 分：每轮从你的消息起、到该轮最后一条回复/工具结束（含工具执行，不含轮与轮之间的挂机） / 会话累计输入 tokens（含重发的历史） / 会话累计输出 tokens / 当前请求体 693B（含历史图片；超过上限会被网关 413 拒绝）
+✔ 状态条：符号与数值间距 ≥4px  → 4/4/4/4/4/4
+✔ 状态条：指标之间间距 ≥8px  → 12/12/12/8/12
+✔ 消息类型背景可区分（按语义族，不按 kind 逐个）  → user:rgb(17, 17, 19) / assistant:rgba(0, 0, 0, 0)
+✔ 可见按钮都有可访问名（配置对话框）  → 0 个未命名
+✔ 配置对话框：单页，无分区 Tab  → tablist=0
+✔ 配置对话框：资料 / 运行配置 / 身份同页  → profile=true runtime=true identity=true modelSave=true
+✔ 配置对话框：只有一个 primary 操作  → 1 个
+✔ 配置对话框：初始焦点在名字输入框  → active=agent-name
+✔ 配置对话框：footer 不写实现路径  → 保存后立即生效；模型配置用于新会话关闭保存全部
+✔ 配置对话框：身份正文 ≥15px  → 15px
+✔ 配置对话框 axe 无 serious/critical  → []
+✔ 配置 footer primary 写「保存全部」  → 保存全部
+✔ 保存全部后关闭不再提示未保存
+✔ 保存基础信息后关闭不再提示未保存
+✔ 未保存关闭提示写明「基础信息」  → 放弃未保存的改动？
+
+未保存：基础信息。关闭后，这些修改不会保存。
+
+取消
+放弃改动
+✔ 消息动作条：悬停出现复制  → idle=0 hover=1
+✔ 复制后按钮显示「已复制」  → 已复制
+✔ 动作条跟随消息一侧（用户贴右 / 助手贴左）  → user gap=0px, assistant gap=0px
+✔ 正常一轮不出现「重新发送」（只在失败消息的动作条里）  → 0 个
+✔ 反馈期间动作条保持可见（鼠标移开不消失）  → opacity=1 label=已复制
+✔ 剪贴板内容 = 消息文本  → clipboard=种子消息 1（lifeosagent）：第一条段用于撑起会话 expected=种子消息 1（lifeosagent）：第一条段用于撑起会话
+✔ 反馈 1.5s 后复原（文案回「复制」、动作条随悬停收起）  → label=复制 opacity=0
+✔ 列头不重复行内徽标（无“默认”）  → 助手1 | 会话7 | · lifeos-ui-test-48OPUPagentsconfiginteraction-harnesslogsmediaprojectsstateusers.gitignoreinstall-receipt.json
+✔ 界面的列与面板不再出现“默认”文字徽标
+✔ 键盘 Tab 后焦点可见（outline）  → BUTTON solid 2px
+✔ 完整历史以右侧并列列出现（不覆盖对话区）  → chat 584px @576 · dock 440px @1160
+✔ 并排：对话区与历史列同时 ≥ 下限  → chat 584 / dock 440
+✔ 回合树：回合 / 请求 / 回复 三层都在
+✔ 块头带 token 与占窗口比例  → 回合 #615:17:5
+✔ 历史列无横向溢出/裁切  → clipped=0
+✔ 请求里显示 system 分区（身份区 / 交互 harness 区）  → 回合 #615:17:5
+✔ 分区带归属（我方 / Pi 内置）
+✔ 右侧停靠面板把手方向正确（左拉变大）  → 左拉 440 → 500（应变宽）
+✔ Esc 关闭完整历史
+✔ [1280] 仍并排（对话 ≥ MIN_CHAT，历史 ≥ MIN_HISTORY）  → chat 796 / dock 440
+✔ URL 三键：切项目更新 ?project=（无会话时也要）  → ?project=lifeos（期望 lifeos）
+✔ [0010] 分组头计数药丸右缘成列（±2px）  → spread=0px（2 行）
+✔ [0010] 分组头＋按钮右缘成列（±2px）  → spread=0px
+✔ [0010] 计数在＋左侧（先数据后动作，不再是算式）
+✔ [0010] 状态徽标在计数左侧（挂名字旁）
+✔ [0010] 每行都有概览钮（ⓘ 常显，命中盒 ≥28，不依赖 hover）
+✔ [0010] 行内没有移除 ✕（已搬进概览卡）  → 0 个
+✔ [0010] 概览卡打开：6 格统计 + 路径/默认工作区  → stats=6 location="默认工作区 · 家目录（没有外部路径）"
+✔ [0010] Esc 关闭概览卡
+✔ [0010] 信息与删除分级：细线分隔 + 移除钮无实底（ghost-danger）  → opened=true divider=true bg=rgba(0, 0, 0, 0)
+✔ [0010] 概览卡失败态：错误文案 + 重试按钮  → Failed to fetch重试
+✔ 没有会话时输入框仍可用（首条消息＝建会话）  → agent=lifeosagent project=lifeos disabled=false
+✔ 空会话态有「直接发送即建会话」的提示  → lifeos | 0 | 该项目还没有会话 · 在右下输入框发消息即可新建 | 添加项目 | 新会话 | Life Agent · lifeos · seed/seed-large · medium · 0001 默认 | 发一条消息开始对话 | 直接输入并发送，会自动为该项目新建会话。
+✔ 无会话时头部显示默认模型  → Life Agent · lifeos · seed/seed-large · medium · 0001 默认
+✔ 输入历史夹具：两个会话行已渲染  → A=true
+✔ 输入历史：空输入 ↑ 先取最近一条  → value=第三条历史
+✔ 输入历史：继续按 ↑ 走向更早（不是只能走一步）  → 第二条历史 → 第一条历史
+✔ 输入历史：↓ 逐条走回更新的消息  → 第二条历史 → 第三条历史
+✔ 输入历史：↓ 走到底回到空输入  → value=
+✔ 输入历史：切会话后只取本会话的历史（不串）  → value=另一个会话的话
+✔ 输入历史：会话 B 只有一条，再按 ↑ 停住（不回落到会话 A）  → value=另一个会话的话
+✔ 输入历史：切回原会话仍是它自己的历史  → value=第三条历史
+✔ 截图基线 empty.png 未变化  → 差异像素 0.000%
+✔ 截图基线 picker.png 未变化  → 差异像素 0.000%
+✔ 截图基线 modal.png 未变化  → 差异像素 0.000%
+✔ P1·1.4 三态点：能拿到同一桶里的夹具会话  → 6 条
+✔ P1·1.4 三态点：会话行能渲染
+✔ P1·1.4 三态点：运行点已渲染  → 1 个
+✔ P1·1.4 三态点：未读点已渲染  → 1 个
+✔ P1·1.4 三态点：失败点已渲染  → 1 个
+✔ P1·1.4 三态点：每个点都有布局盒（≥6×6）
+✔ 图片查看器：页面内打开（role=dialog + aria-modal）  → {"role":"dialog","modal":"true"}
+✔ 图片查看器：不新开标签页  → 标签页数 1
+✔ 图片查看器：放大改变显示尺寸  → 1107→1661px (100%→150%)
+✔ 图片查看器：重置回到适应窗口  → 1107px 100%
+✔ 图片查看器：控件命中区 ≥ 28
+✔ 图片查看器：Esc 关闭  → 关闭
+✔ 对话区：两侧消息都有头像/名字/时间  → {"userCount":6,"assistantCount":6,"userHasClock":true,"assistantHasClock":true,"userHasAvatar":true,"assistantHasAvatar":true}
+✔ 对话区：用户整块靠右、助手靠左  → {"userAlign":"flex-end","userHeaderDir":"row","assistantHeaderDir":"row","userKids":["X","Xu Later","14:57"],"assistantKids":["L","Life Agent","14:58"]}
+✔ 对话区：头部顺序两边一致 = 头像 → 名字 → 时间（不随分侧反转）  → {"user":["X","Xu Later","14:57"],"assistant":["L","Life Agent","14:58"]}
+✔ 过程条：极轻量（无边框/无底色）且与正文左右对齐  → {"summary":"1 次工具 · 3 分 · 18.4k tokens","borderWidth":"0px","background":"rgba(0, 0, 0, 0)","buttonBackground":"rgba(0, 0, 0, 0)","bar":{"left":658,"right":1518,"width":860},"text":{"left":658,"right":1518,"width":860},"column":{"left":658,"right":1518,"width":860},"hasExpand":true}
+✔ 过程条：只数事实，不写摘要措辞  → 1 次工具 · 3 分 · 18.4k tokens
+✔ 过程条不冒充消息块（不占 data-message-kind）  → null
+✔ 用户气泡：最大宽度是相对量（比例 + ch），不是写死像素  → {"short":47,"long":529,"column":860,"maxWidth":"min(90%, 529.102px)","shortFits":true}
+✔ 用户气泡：长文本不撑满对话列、短文本按内容宽  → {"short":47,"long":529,"column":860,"maxWidth":"min(90%, 529.102px)","shortFits":true}
+✔ 显示设置：宽度 + 字号两个滑块存在  → {"ranges":[{"id":"width","value":"31"},{"id":"font","value":"13"},{"id":"badge-speed","value":"1"},{"id":"badge-amp","value":"67"}]}
+✔ 显示设置：滑块真生效（专注变窄 + 字号放大）  → set {"readingWidth":"533px","textScale":"2","bodyFont":null}
+✔ 显示设置：恢复默认回到 860px / 100%  → {"readingWidth":"860px","textScale":"1"}
+✔ 门禁自检：所有检查项都在（防静默删除）  → 共 212 项
+✔ P1·1.5 聚合数量：能拿到夹具会话  → 7 条
+✔ P1·1.5 聚合数量：数量徽标已渲染
+✔ P1·1.5 聚合数量：项目行「running」显示 2  → 实际 2
+✔ P1·1.5 聚合数量：项目行「running」有布局盒  → 2 未挂载或过小
+✔ P1·1.5 聚合数量：项目行「running」aria 带数量  → 2 个会话正在工作
+✔ P1·1.5 聚合数量：项目行「unreadDone」显示 3  → 实际 3
+✔ P1·1.5 聚合数量：项目行「unreadDone」有布局盒  → 3 未挂载或过小
+✔ P1·1.5 聚合数量：项目行「unreadDone」aria 带数量  → 3 个会话已完成待查看
+✔ P1·1.5 聚合数量：项目行「unreadError」显示 1  → 实际 1
+✔ P1·1.5 聚合数量：项目行「unreadError」有布局盒  → 1 未挂载或过小
+✔ P1·1.5 聚合数量：项目行「unreadError」aria 带数量  → 1 个会话失败待查看
+✔ P1·1.5 聚合数量：项目行「运行中」在呼吸、「待查看」不呼吸  → running=true unread=false
+✔ P1·1.5 聚合数量：助手行「running」显示 2  → 实际 2
+✔ P1·1.5 聚合数量：助手行「running」有布局盒  → 2 未挂载或过小
+✔ P1·1.5 聚合数量：助手行「running」aria 带数量  → 2 个会话正在工作
+✔ P1·1.5 聚合数量：助手行「unreadDone」显示 3  → 实际 3
+✔ P1·1.5 聚合数量：助手行「unreadDone」有布局盒  → 3 未挂载或过小
+✔ P1·1.5 聚合数量：助手行「unreadDone」aria 带数量  → 3 个会话已完成待查看
+✔ P1·1.5 聚合数量：助手行「unreadError」显示 1  → 实际 1
+✔ P1·1.5 聚合数量：助手行「unreadError」有布局盒  → 1 未挂载或过小
+✔ P1·1.5 聚合数量：助手行「unreadError」aria 带数量  → 1 个会话失败待查看
+✔ P1·1.5 聚合数量：助手行「运行中」在呼吸、「待查看」不呼吸  → running=true unread=false
+✔ 身份：Agent 发起的那一轮显示的是发起方名字（不是用户自己）  → headers=["CCoder","LLife Agent第 1 轮","XXu Later","LLife Agent第 2 轮"]
+✔ 身份：用户自己那一轮不误标成 Agent  → headers=["CCoder","LLife Agent第 1 轮","XXu Later","LLife Agent第 2 轮"]
+✔ 失败可见：发送被拒后有可见横幅  → count=1
+✔ 失败可见：横幅文案来自服务端（含三种出口）  → [出错] 这一轮还没结束，新消息没有发出：等它跑完再发 / 生成中按 Enter 插话（steer）/ 点停止（Esc）
+✔ 失败可见：几秒后横幅仍在（没被重新拉取冲掉）
+✔ 失败可见：可以手动关闭
+✔ D12b：访客消息显示访客用户名（不是主人）  → header=l laterzxhp@gmail.com 16:01
+✔ D12b：访客头像走首字母（无档案头像）  → count=1
+✔ D12b：主人自己的消息仍显示自己的名字（普通会话不回归）  → header=X Xu Later 16:02
+✔ D12b：老数据（只有 speaker=guest）也显示访客名  → header=老 老数据访客 16:03
+✔ 序号：两轮会话的 assistant 宿主行各有一个序号（命中 2）  → count=2 labels=["第 1 轮","第 2 轮"]
+✔ 序号：文案与序号值正确（第 1 轮 / 第 2 轮）  → labels=["第 1 轮","第 2 轮"] turns=["1","2"]
+✔ 序号：有布局盒且已挂载（几何断言，非 0×0 假元素）  → boxes=[{"w":36,"h":16,"mounted":true},{"w":36,"h":16,"mounted":true}]
+✔ 序号：user 行不显示序号（序号只标在 assistant 宿主行）  → userTurnCount=0 count=2
+✔ 序号：长会话 rail 未就绪时不渲染序号（不先画错数再改口）  → count=0
+✔ 回执：夹具初始内容已渲染（2 条消息）  → count=2
+✔ 回执：帧已推入通道  → pushed=true seq=6
+✔ 回执：当轮内即出现（不等轮末），共 4 条（2 初始 + 回执 + 回复占位）  → count=4 roles=["user","assistant","user","assistant"]
+✔ 回执：回执文本上屏  → CCoder回执：0030 完成，两个 commit 已提交
+复制
+✔ 回执：说话人显示发起方（Coder）
+✔ 回执：顺序正确（回执在回复占位之前）  → ["user","assistant","user","assistant"]
+✔ 回执：随后 assistant 流式占位在末尾
+✔ solid 钮可见性不变量 [light]：ink-900 vs surface ≥ 4.5  → ink=#272d30 surface=#ffffff ratio=13.96
+✔ solid 钮可见性不变量 [dark]：ink-900 vs surface ≥ 4.5  → ink=#edf5f8 surface=#282929 ratio=13.21
+
+259/259 通过
+[run-isolated] 已清理（临时家目录已删除）
