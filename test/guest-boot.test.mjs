@@ -79,6 +79,19 @@ test("guestAgentSurfaceOf：failed 与 empty 可区分（「改回静默」改�
   assert.equal(guestAgentSurfaceOf({ boot: "loading", ready: false, count: 0 }), "loading", "装配在飞 = 骨架语义（paint 门期间实际不渲染）");
 });
 
+test("guestAgentSurfaceOf：首帧不可能 ready 且空（放行条件③）——boot=loading 期间 ready 抢答无效", () => {
+  /*
+   * 0079 放行条件③：ready 标志在装配未落定前不得产生「empty」。
+   * ready:true + count:0 正是 ：4367 抢答 ready 的形状——boot 是唯一事实源，
+   * ready 在 loading 期间被谁提前置真都不能改写表面（骨架而非「0」）。
+   * 活性对偶：把本函数的 boot 优先删掉（ready 接管）→ 本条红（即「:4367 抢答重新生效」的唯一形态）。
+   */
+  assert.equal(guestAgentSurfaceOf({ boot: "loading", ready: true, count: 0 }), "loading",
+    "首帧不可能 ready 且空：抢答的 ready 不得判 empty");
+  assert.equal(guestAgentSurfaceOf({ boot: "loading", ready: true, count: 2 }), "loading",
+    "loading 期间不画内容（落定后由 ok 分支接管，内容优先不变）");
+});
+
 test("guestAgentSurfaceOf：owner（boot: undefined）与直接 listSurfaceOf 同值——owner 零感知", () => {
   for (const ready of [false, true]) {
     for (const count of [0, 3]) {

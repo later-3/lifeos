@@ -103,6 +103,9 @@ export type GuestBoot = "loading" | "ok" | "failed";
  * `boot: undefined` = owner / 不适用：与直接调 `listSurfaceOf` 完全同值（failed 恒 false）。
  */
 export function guestAgentSurfaceOf(input: { boot: GuestBoot | undefined; ready: boolean; count: number; mode?: SurfaceMode }): ListSurface {
+  // boot 是唯一事实源（Task 0079 放行条件③）：loading 期间 ready 无论如何都不得产生「empty」——
+  // ready:true + count:0 正是 ：4367 抢答 ready 的形状，骨架（loading）才是诚实的表面。
+  if (input.boot === "loading") return "loading";
   return listSurfaceOf({ ready: input.ready, count: input.count, mode: input.mode, failed: input.boot === "failed" });
 }
 
