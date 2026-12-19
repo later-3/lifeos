@@ -29,15 +29,22 @@
 import type { InlineExtension } from "@earendil-works/pi-coding-agent";
 import { resolveHome } from "./home.ts";
 import { isAbsolute, resolve, sep } from "node:path";
-import { ROLE_RANK } from "./authorize/types.ts";
 import { log } from "./logging.ts";
-import { TURN_ORIGIN_ENTRY, parseOrigin, type StoredOrigin, type TurnOrigin } from "./turn-origin.ts";
 import { ROOM_SESSION_ENTRY } from "./rooms/session-entry.ts";
 import { TOOL_SETS } from "./authorize/tool.ts";
 import type { Role } from "./grants.ts";
 import { inviteRoleOf } from "./guest/invites.ts";
+import { userRoleOf } from "./guest/users.ts";
+import type { TurnOrigin } from "./turn-origin.ts";
 import { segmentsOf, expandVariables, literalAssignments } from "./write-guard.ts";
-import { PATH_RULES, pathPolicy, pathRuleBlocksUnder, rawPatternOf, type PathSubject } from "./authorize/path.ts";
+import {
+  isAbsolutePattern, osHomeOf, PATH_RULES, pathPolicy, pathRuleBlocksUnder, pathSubjectOfActor, patternSpecificity,
+  rawPatternOf, expandAbsolutePattern, type PathSubject,
+} from "./authorize/path.ts";
+// 0067：origin → Actor 的**唯一归约**搬到 `turn-actor.ts`（write-guard 也要用；反向 import 会成环）。
+// 这里 re-export 保持既有 import 点（tool-loadout / rooms/dm / agent-tools / 测试）不变。
+import { currentOriginOf, reduceTurnOrigin, type Actor, type BranchEntry } from "./turn-actor.ts";
+export { currentOriginOf, reduceTurnOrigin, type Actor, type BranchEntry } from "./turn-actor.ts";
 
 /** 视图类工具（只读）——TOOL_SETS.viewer 的同一份来源。 */
 const VIEWER_TOOLS = TOOL_SETS.viewer;
@@ -62,34 +69,42 @@ export function resolveGuardedPath(raw: string, cwd: string, home: string): stri
 export type ToolCallInput = { toolName?: unknown; input?: Record<string, unknown> };
 export type ToolVerdict = { block: true; reason: string } | undefined;
 
-/** Actor → 路径判定的主体（0063：`pathPolicy` 的唯一入参形状）。 */
-const pathSubjectOfActor = (actor: Actor): PathSubject => {
-  if (actor.kind === "guest") return { kind: "guest" };
-  if (actor.kind === "agent") return { kind: "agent", agentId: actor.agentId };
-  if (actor.kind === "owner") return { kind: "owner" };
-  return { kind: "none" };
-};
-
 /** 原文兜底：把 `$HOME/config/x`、通配串这类"解析不出绝对路径"的文本按规则表判（最严方向）。 */
 function rawPathRuleBlock(
   raw: string | undefined, subject: PathSubject, toolName: string, home: string,
 ): ToolVerdict {
   if (raw === undefined || raw.trim() === "") return undefined;
-  for (const rule of PATH_RULES) {
-    if (!rawPatternOf(rule).test(raw) && !rawPatternOf(rule).test(raw.replace(/\\/g, "/"))) continue;
+  // 文本命中也要取**最具体**的那条规则（0067 · A4：与 `pathPolicy` 同一口径）。
+  // 反例（实测）：`agents/a/projects/p/memory/coder/data/memos.db` 同时命中
+  // `memory-runtime-shared`（projects 下的 memory 运行时通配）与 `memory-runtime-project` 的原文正则——
+  // 按表序取第一条会把"被哪条规则拒的"说错，两个通道对同一路径给出不同 rule id。
+  const normalized = raw.replace(/\\/g, "/");
+  const hits = PATH_RULES.filter((rule) => rawPatternOf(rule).test(raw) || rawPatternOf(rule).test(normalized));
+  if (hits.length === 0) return undefined;
+  const specificityOf = (rule: (typeof PATH_RULES)[number]): number =>
+    patternSpecificity(isAbsolutePattern(rule.pattern) ? expandAbsolutePattern(rule.pattern, osHomeOf()) : rule.pattern);
+  const rankOf = (rule: (typeof PATH_RULES)[number]): number => {
+    const access = rule.allow[subject.kind];
+    const resolved = access === "self" ? "none" : access;
+    return resolved === "none" ? 0 : resolved === "read" ? 1 : 2;
+  };
+  const best = hits.slice().sort((a, b) =>
+    specificityOf(b) - specificityOf(a) || rankOf(a) - rankOf(b) || (a.id < b.id ? -1 : 1))[0]!;
+  for (const rule of [best]) {
     // 文本命中只说明"提到这个受保护路径"：按主体对**其中段**做一次判定（用合成路径保持单一判据）。
     const probe = resolve(home, "__raw__", "x");
     const decision = pathPolicy(subject, "read", { path: probe, roots: [] }, {
       home,
       rules: [{
         id: rule.id, pattern: "__raw__/**",
-        allow: rule.allow, why: rule.why,
+        allow: rule.allow, channels: rule.channels, why: rule.why,
       }],
     });
     if (!decision.allowed) {
       return {
         block: true,
-        reason: `拒绝执行：${toolName} 的路径里出现受保护路径（${raw.trim()}）。${decision.reason.split("——").at(-1)?.trim() ?? rule.why}`,
+        // 理由必须点名"被哪条规则拒的"（0067：与 pathPolicy 的文案同口径，A3 的通道矩阵按它断言）。
+        reason: `拒绝执行：${toolName} 的路径里出现受保护路径（${raw.trim()}）—— 命中规则 ${rule.id}：${decision.reason.split("——").at(-1)?.trim() ?? rule.why}`,
       };
     }
   }
@@ -176,68 +191,7 @@ export function bashReadVerdict(input: {
 }
 
 /* ───────────────────────── 身份归约（§11 P0-a / §12.1） ───────────────────────── */
-
-export type Actor =
-  | { kind: "guest"; userId: string; inviteId: string }
-  | { kind: "owner" }
-  | { kind: "agent"; agentId: string }
-  | { kind: "none" };
-
-/**
- * batch origin 归约（唯一实现；guard 与测试都用它）。
- *
- * - `hasUnresolvableGuest` → guest（最严；角色由调用方按 viewer 处理）；
- * - 含 guest → 对每个 guest 取角色后**取最小**，返回该 guest（"最弱"= `viewer < runner < editor < owner`）；
- * - 否则含 agent → agent；否则 → owner；
- * - 非 batch：guest / user→owner / agent 各归各位。
- *
- * `roleOf` 注入是为了保持纯逻辑（真实调用传 `inviteRoleOf`；测试传固定表）。
- */
-export function reduceTurnOrigin(origin: TurnOrigin | undefined, roleOf: (inviteId: string) => Role = inviteRoleOf): Actor {
-  if (origin === undefined) return { kind: "none" };
-  if (origin.kind === "user") return { kind: "owner" };
-  if (origin.kind === "guest") return { kind: "guest", userId: origin.userId, inviteId: origin.inviteId };
-  if (origin.kind === "agent") return { kind: "agent", agentId: origin.agentId };
-  /*
-   * 定时任务（schedule）：**只由服务端 runner 构造**，HTTP 入口造不出（`turn-origin.ts:109-110`），
-   * 而 `/api/schedules` 是 owner-only（未进 `PRINCIPAL_SCOPED`）→ 等价房主自己的自动化。
-   */
-  if (origin.kind === "schedule") return { kind: "owner" };
-  /*
-   * 形状损坏（kind 不认识、batch 的 `origins` 不是数组）→ **最严**（none，落 viewer）。
-   * 0065：这条是 fail-closed 的一部分——会话文件可被手工改坏，损坏值绝不能抛错、也不能放行。
-   */
-  const batchOrigins = Array.isArray(origin.origins) ? origin.origins : undefined;
-  if (batchOrigins === undefined) return { kind: "none" };
-  if (origin.hasUnresolvableGuest === true) {
-    const guest = batchOrigins.find((inner): inner is Extract<TurnOrigin, { kind: "guest" }> => inner.kind === "guest");
-    return { kind: "guest", userId: guest?.userId ?? "unknown", inviteId: guest?.inviteId ?? "unknown" };
-  }
-  const guests = batchOrigins.filter((inner): inner is Extract<TurnOrigin, { kind: "guest" }> => inner.kind === "guest");
-  if (guests.length > 0) {
-    let weakest = guests[0]!;
-    for (const guest of guests.slice(1)) {
-      if (ROLE_RANK[roleOf(guest.inviteId)] < ROLE_RANK[roleOf(weakest.inviteId)]) weakest = guest;
-    }
-    return { kind: "guest", userId: weakest.userId, inviteId: weakest.inviteId };
-  }
-  const agent = batchOrigins.find((inner): inner is Extract<TurnOrigin, { kind: "agent" }> => inner.kind === "agent");
-  if (agent !== undefined) return { kind: "agent", agentId: agent.agentId };
-  return { kind: "owner" };
-}
-
-/** 会话分支里的条目（只要 custom 判据需要的两列）。 */
-type BranchEntry = { type?: string; customType?: string; data?: unknown };
-
-/** 当前轮 origin（从分支末尾往前找最后一条——与 `lastOriginOf` 同手法，这里只读**现读**）。 */
-export function currentOriginOf(branch: ReadonlyArray<BranchEntry>): TurnOrigin | undefined {
-  for (let i = branch.length - 1; i >= 0; i -= 1) {
-    const entry = branch[i];
-    if (entry?.type !== "custom" || entry.customType !== TURN_ORIGIN_ENTRY) continue;
-    return parseOrigin(entry.data as StoredOrigin | undefined);
-  }
-  return undefined;
-}
+// origin → Actor 的归约与「当前轮 origin」的读取都在 `turn-actor.ts`（0067 抽出，write-guard 共用同一处）。
 
 /** 会话是否在**房间上下文**（§14 第 2 条：分支里有 `lifeos_room` 条目；与 `allowedToolsOf` 同手法，不查库）。 */
 export function isRoomSession(branch: ReadonlyArray<BranchEntry>): boolean {
@@ -255,7 +209,9 @@ export type TurnRole = "unrestricted" | Role;
 export function roleOfActor(actor: Actor, roomContext: boolean, roleOf: (inviteId: string) => Role = inviteRoleOf): TurnRole {
   if (actor.kind === "owner" || actor.kind === "agent") return "unrestricted";
   if (actor.kind === "none") return "viewer";   // 无 origin / 损坏 = 最严（fail-closed）
-  return roomContext ? "viewer" : roleOf(actor.inviteId);
+  // 0073 · B2：访客角色**下沉到用户 grants**（`userRoleOf` 取最弱）——改邀请码不再实时改已注册用户的角色；
+  // `inviteRoleOf` 只剩注册时的默认值。房间上下文仍封顶 viewer。
+  return roomContext ? "viewer" : userRoleOf(actor.userId);
 }
 
 /**

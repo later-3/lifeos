@@ -12,6 +12,11 @@
     {
       "id": "research",
       "path": "research/research.md"
+    },
+    {
+      "id": "retrospective",
+      "path": "retrospective/retrospective.md",
+      "required": false
     }
   ]
 }

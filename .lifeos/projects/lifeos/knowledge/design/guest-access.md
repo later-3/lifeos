@@ -272,9 +272,51 @@ M1 的注册/登录/设置不动。
 ## 验收
 
 - 自动化：`frontend/test/guest-m1.mjs`（24 条，T1–T22）、`frontend/test/guest-m2.mjs`（15 条，T1–T15：label/空态/新建/发送/pending/approved/failed/继续）、`frontend/test/guest-owner.mjs`（10 条：主人侧访客组）、`frontend/test/guest-approval.mjs`（12 条：待批准/批准带改稿/批准原文/拒绝/空态/失败）、
-`frontend/test/guest-shell.mjs`（25 条：B3 的对话区历史/实时帧上屏/别人帧丢弃/发送+pending/approved/无主人动作；单壳三栏/无设置/无助手动作/顶栏身份/不调主人端点/事件通道 + 访客左栏数据（助手行、项目分组、会话 title、无主人访客组）+ 主人路径回归）。
+`frontend/test/guest-shell.mjs`（25 条：B3 的对话区历史/实时帧上屏/别人帧丢弃/发送+pending/approved/无主人动作；单壳三栏/无设置/无助手动作/顶栏身份/不调主人端点/事件通道 + 访客左栏数据（助手行、项目分组、会话 title、无主人访客组）+ 主人路径回归）、
+`frontend/test/guest-room-dm.mjs`（0037 · 7 条：agent 行私聊入口/user 行无、POST /dm 契约、403 横幅可读、标题随开随带、sendFocus agentId/sessionId 对上、空态文案不含公屏）。
 - 证据：Task `0002` 的 `evidence/shots/`（注册、登录、首页、无效码、设置·邀请码、设置·用户、手机）。
+
+## 房间私聊与会话标题（0037，reviewer 0010 A-7/B-5）
+
+- **入口**：客侧房间成员抽屉只对 **agent 行**给「私聊」（user/房主行结构性无按钮，人↔人是 #191）→
+  `createGuestRoomDm`（guest-rooms.ts，走 `request()` 同一错误信封）→ `POST /api/rooms/:id/dm {agentId}` →
+  打开会话；失败（403/404）→ header 下 `guest-room-dm-error` 横幅可读可关，不静默。
+- **打开按 agentId**：房间抽屉/私聊的 `onOpenSession` 走壳的 `openSession(agentFor(agentId), sid)`（主人侧同款）——
+  其访客分支 `setAgent` 后头图/作者名/焦点跟对人；修前的旧路径丢 agentId → `agents[0]` 兑底，
+  头像/名错人且 `sendFocus` 拿旧 agentId+新 sessionId 发焦点。agentFor 查不到（成员不在访客 scope）→ `{id, name: id}` 诚实降级。
+- **标题随开随带**：房间私聊不在访客普通会话列表（Q3 隔离），`guestTitleOf` 查不到 → 恒「对话」，
+  空会话无处显示对端是谁。0037 给 `onOpenSession` 加可选 `title`（抽屉点行传 `item.title`、成员私聊传成员显示名），
+  App 存 `guestRoomSessionMeta`（按 sessionId 对上才用，无悬挂态）；优先成员 `displayName`，别让标题变 uuid。
+- **文案与 3c 一致**：访客的房间会话抽屉空态**不写「公屏」**（3c：公屏只房主可见）；
+  空态文案由宿主下发（抽屉 `emptyHint` 必传，主人/访客各说各的事实）。
+- **判据**：`frontend/test/guest-room-dm.mjs` 7/7；活性：把房间路径回退为直接 `setSessionId`（agents[0] 路径）→ 标题与焦点断言必红（0037 实测）。
 
 ## 明确不做（v1）
 
 可见性/共享、写权限、审批界面（M3）、会话与聊天（M2）、guest home、公网/TLS、匿名访客、密码/邮件验证。
+
+## 访客组按邀请码分组 + 添加用户（0039 · T4b/c）
+
+- **左栏「访客」组**：按邀请码分组（`user.inviteId === invite.id` 唯一判据；allowedIds 按 agent 的旧判据已删——room-only 码 `allowed=[]` 会整组消失，那是 reviewer 点名的坑）。组名 `name ?? note ?? 「未命名组」`，不显示 12 位码；孤儿用户（码已删）落未命名组兜底。组是**全局**的：sessions 不带 `?agent=`，待批准去 agent 化，disabled 仍不列（设置里看全量）。
+- **组头 hover 设置/删除**：设置 → `onOpenInviteEdit(inviteId)`（App 开设置·访客 + `guestFocusInvite` 一次性展开该码编辑表单）；删除 → 复用 revoke（确认文案照实「已登录的人当前会话仍可用」，#145 未做不承诺"不能再登录"）；撤销后组保留 + muted「已撤销」小标。
+- **组面板只读**：授权/范围编辑归设置·邀请码（C8 双源留给 T7），组内只指路。
+- **添加用户**（设置→访客节头部）：`POST /api/guest/users {inviteId, username, email}`（0071）；码下拉全量、不可用码标注 disabled；错误行内可读（400/404/409 invite_invalid/409 user_exists）；201 后清表单 + 刷新（设置列表与左栏组同数据源）。
+- **判据**：`frontend/test/guest-owner.mjs` 34/34（分组回退/room-only 组/组头 hover/删除文案/表单四态/活性：改回 allowedIds → room-only 组消失断言红）。
+
+## 客侧多房间（0040 · T6b）
+
+- **数据**：`GuestWorkspace.rooms[]`（全量、降序；`latestRoomOf` 已删，排序知识在 loadGuestWorkspace 注释：后端升序 items[0] 最老、前端降序）。
+- **状态**：`activeRoomId`（undefined = 会话视图）取代 guestRoomActive+guestRoomDetected 两变量；`guestRoomDismissed` 只在 1 间房的自动进路径生效（>1 间用户显式选择）。
+- **默认规则**：0 间 = 会话视图无入口；1 间 = 直接进（保持现状）；>1 间 = 不自动进，入口 label「我的房间」开切换器。
+- **切换器**：唯一入口的 Modal（`guest-rooms-switcher`）；三个触点——会话头 `guest-open-room`（1 间=房名直接进 / >1=「我的房间」开列表）、对话区房钮（同规则）、房内标题旁 IconButton（>1 间才有）。选择即进（GuestRoom 换 room prop 自行重拉，不重挂）。
+- **F3 修**：openSession 访客分支清 activeRoomId（点左栏会话退出房间；房间入口随时可回）——活性锚点在 guest-rooms-switcher T4。
+- **F4 修**：加入横幅列**全部**目标房名（多房码一次 join 全加，不再只显示第一间）；join 成功 → refreshGuestWorkspace 同步 rooms → 1 间直接进 / 多间开切换器。
+
+## B4：用户维度配置（2026-12-18，frontend 0041）
+
+- **权限在人不在码的界面兑现**：设置·访客的用户行「配置」→ 就地表单三块（授权 Agent/项目、角色、房间成员；feature/task 字段透传不做下钻）。保存 = **串行两个 PATCH**（scopes 先、rooms 后），失败即停、错误条点名哪步（全量替换幂等，重试安全）；成功重拉列表同源刷新。
+- **本页第一个「保存」型主人动作**（对「立即生效 vs 保存」惯例的例外）：脏基线 = 打开快照（code.md 2.6），未改保存不可点；收起即丢弃（不弹确认，避免过度设计）。
+- **左栏只指路（D2）**：用户行 hover「去设置」→ 设置页展开该用户配置；0039「编辑归设置」拍板的延续，左栏不做编辑。
+- **「应用到用户」只覆盖授权+角色（D3）**：码上的 rooms 是**入场券语义**（注册时一次性入房），不是成员事实源；全量替换 rooms 会踢人出房、连带历史可见性变化——所以「应用」不碰房间，房间只在用户行单独配置。不选人主按钮不可点（不弹空确认）；失败名单留在弹窗（幂等可重试）。
+- **改码不影响已注册用户**：users 列表行下发的是**用户自己的授权事实**（grants 投影，D1 形状 `{scopes[], role, rooms[]}`；后端 0076 落，前端 mock 先行），邀请码上的 allowed/role 只是「新注册用户的默认值」——表单说明行照实写（含「不影响已注册用户」），列表行摘要前缀「默认授权：」。测试锚点：`guest-user-config.test.mjs`（9 条）+ `guest-user-config.mjs`（19 条真浏览器）。
+- **概念区分**（本域两对词）：**入场券**（码：能不能注册、默认给什么）vs **授权事实**（人：grants，改码不回溯）；**房间成员**（rooms，成员事实）vs **码上的房**（入场券默认值，注册时一次性入）。

@@ -395,10 +395,16 @@ function InteractionSection({ selection, onChange }: { selection: SelectionPrefs
   );
 }
 
-export function SettingsSurface({ section, onSection, theme, onTheme, prefs, badges, viewport, onPrefs, onPrefsReset, onBadges, onBadgesReset, selection, onSelection, agents, onClose }: {
+export function SettingsSurface({ section, onSection, theme, onTheme, prefs, badges, viewport, onPrefs, onPrefsReset, onBadges, onBadgesReset, selection, onSelection, agents, guestFocusInviteId, onGuestFocusConsumed, guestFocusUserId, onGuestFocusUserConsumed, onClose }: {
   section: SectionKey; onSection: (k: SectionKey) => void;
   /** 助手列表（访客分区的"对外开关"要逐个 Agent 给一个开关；只用到 id/name）。 */
   agents?: Array<{ id: string; name: string }>;
+  /** 左栏访客组头「设置」的焦点码（0039 · T4c）：进访客节后展开该码的编辑表单，一次性（消费后回调清空）。 */
+  guestFocusInviteId?: string;
+  onGuestFocusConsumed?: () => void;
+  /** 左栏访客用户行「去设置」的焦点用户（0041 · B4）：进访客节后展开该用户的配置，一次性。 */
+  guestFocusUserId?: string;
+  onGuestFocusUserConsumed?: () => void;
   theme: ThemeState; onTheme: (next: ThemeState) => void;
   prefs: DisplayPrefs; viewport: number; onPrefs: (next: DisplayPrefs) => void; onPrefsReset: () => void;
   badges?: BadgePrefs; onBadges?: (next: BadgePrefs) => void; onBadgesReset?: () => void;
@@ -481,7 +487,12 @@ export function SettingsSurface({ section, onSection, theme, onTheme, prefs, bad
             onChange={onPrefs} onReset={onPrefsReset} onBadges={onBadges} onBadgesReset={onBadgesReset} />}
           {section === "guest" && (
             <LazyPanel>
-              <GuestSection agents={agents ?? []} />
+              <GuestSection agents={agents ?? []}
+                {...(guestFocusInviteId !== undefined ? { focusInviteId: guestFocusInviteId } : {})}
+                {...(guestFocusUserId !== undefined ? { focusUserId: guestFocusUserId } : {})}
+                {...(onGuestFocusConsumed !== undefined || onGuestFocusUserConsumed !== undefined
+                  ? { onFocusConsumed: () => { onGuestFocusConsumed?.(); onGuestFocusUserConsumed?.(); } }
+                  : {})} />
             </LazyPanel>
           )}
         </div>

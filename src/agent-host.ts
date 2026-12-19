@@ -21,7 +21,9 @@ import { resolveHome } from "./home.ts";
 import { createAgentTools, deliverBatchReceipts, settleBatchDelegateChildren, flushPendingReceipts, settleMarkersForFanout } from "./agent-tools.ts";
 import { recordPendingReceipt, type PendingReceiptMarker } from "./receipt-ledger.ts";
 import { createLifeOsWriteGuardExtension } from "./write-guard.ts";
+import { sandboxedBashToolDefinition } from "./sandbox/wrap.ts";
 import { createLifeOsToolGuardExtension } from "./tool-guard.ts";
+import { userRoleOf } from "./guest/users.ts";
 import { ALL_TOOL_NAMES, effectiveToolsOf, LIFEOS_TOOL_NAMES } from "./tool-policy.ts";
 import { readAgent } from "./agents.ts";
 import { createLifeOsToolLoadoutExtension } from "./tool-loadout.ts";
@@ -341,7 +343,7 @@ async function createHostedSession(
      * viewer 说"不能写"、editor 说"可以写（限授权目录）"—— 不能一律说"只读"。
      * 角色来源与工具下发同源（邀请码的 role），读不到就按 viewer 说（最保守）。
      */
-    const role = origin?.kind === "guest" ? guestRoleOf(origin.inviteId) : undefined;
+    const role = origin?.kind === "guest" ? userRoleOf(origin.userId) : undefined;
     return {
       ...base,
       ...(origin !== undefined ? { speakerSection: speakerSection(origin, role !== undefined ? { role } : {}) } : {}),
@@ -396,7 +398,11 @@ async function createHostedSession(
     // 会话级白名单（缺省 = 全部）：访客会话由 `createSession(…, toolNames)` 收窄到只读四件。
     tools: [...(toolNames ?? ALL_TOOL_NAMES)],
     // 工具绑定会话上下文（谁 / 哪个项目），模型不用传：agentId + projectId 都从会话自身推导
-    customTools: createAgentTools({
+    customTools: [
+      // 0068 · P2：bash 换成"沙箱里的 bash"（同名的 custom tool 覆盖内置定义）。
+      // 平台不支持时返回 undefined（已 warn），退化为内置 bash —— 与 channels.sandbox=planned 同一口径。
+      ...(sandboxedBashToolDefinition(cwd, { agentId }) !== undefined ? [sandboxedBashToolDefinition(cwd, { agentId })!] : []),
+      ...createAgentTools({
       agentId,
       projectId,
       // 会话 id：稳定，创建后不变（send 的完成回流要知道"回流到哪"）
@@ -429,7 +435,8 @@ async function createHostedSession(
           throw new Error(`无法进入 Task ${taskId}${featureId === undefined ? "" : `（feature ${featureId}）`}：${result.reason}`);
         }
       },
-    }),
+      }),
+    ],
     ...(model !== undefined ? { model } : {}),
     ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
   });
@@ -1305,7 +1312,7 @@ export function appendTurnOrigin(
  * R3-P1（Task 0049）：单一来源搬到 `guest/invites.inviteRoleOf`——工具守卫要用同一判据，
  * 不许两处各写一份（一处改口径、另一处忘改 = 安判据漂移）。
  */
-const guestRoleOf: (inviteId: string) => "viewer" | "runner" | "editor" | "owner" = inviteRoleOf;
+// 0073 · B2：访客角色下沉到用户 grants（userRoleOf）；`inviteRoleOf` 只剩注册默认值。
 
 /**
  * 会话落盘的工具集 → 数组；没有条目时返回 `undefined`（= 走 `ALL_TOOL_NAMES`）。

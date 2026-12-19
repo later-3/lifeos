@@ -86,10 +86,11 @@ const pageErrors = [];
 page.on("pageerror", (error) => pageErrors.push(String(error).slice(0, 200)));
 
 /* ── REST：一个函数式 route 按 URL 分发（不要多条通配，见头注） ── */
-await page.route(/\/api\/agents.*$/, async (route) => {
+await page.route(/\/api\/(?:agents|entities).*$/, async (route) => {
   const path = new URL(route.request().url()).pathname;
   const json = (body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
   if (path === "/api/agents") return json({ items: [AGENT] });
+  if (path === "/api/entities") return json({ items: [AGENT].map((entry) => ({ ...entry, kind: "ai" })) });
   if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json({ items: [PROJECT] });
   if (/^\/api\/agents\/[^/]+\/groups$/.test(path)) return json({ items: [{ project: PROJECT, sessions: ROWS }] });
   if (/^\/api\/agents\/[^/]+\/projects\/[^/]+\/sessions$/.test(path)) return json({ items: ROWS });

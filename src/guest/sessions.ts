@@ -14,7 +14,7 @@ import { sessionRowsWithChildren, type SessionRow } from "../session-rows.ts";
 import { setSessionScope } from "../session-scope.ts";
 import { nowIso, openGuestDb, text } from "./db.ts";
 import { guestError, type GuestError } from "./errors.ts";
-import { agentIsExternal, isScopeAllowed, type InviteScope } from "./scope.ts";
+import { entityIsShareable, isScopeAllowed, userScopesOf, type InviteScope } from "./scope.ts";
 import { canSee } from "../authorize/index.ts";
 import { effectiveToolsOf } from "../tool-policy.ts";
 import { isMember, roomSessionOf } from "../rooms/store.ts";
@@ -29,6 +29,9 @@ export const GUEST_SESSION_ENTRY = "lifeos_guest";
  * 这个常量保留为"viewer 的别名"，给读代码的人一个稳定出口（`toolNamesForRole("viewer")` 与它同值）。
  */
 export const GUEST_TOOL_NAMES = ["read", "grep", "find", "ls"] as const;
+
+/** 房主自己那份会话的归属串（"owner 私聊 = private 且无 guest 行"）。**只此一处定义**。 */
+export const OWNER_LOCAL_PRINCIPAL = "owner:local";
 
 export type GuestSessionLink = {
   sessionId: string;
@@ -106,7 +109,7 @@ export function insertLink(link: GuestSessionLink): void {
  * 归属检查（**唯一一处**）：会话必须是这个访客的，且它的 scope 现在仍在邀请码的 `allowed` 内。
  * 任何一种不满足都回 404 —— 不区分"不存在"与"不是你的"（契约 §8：不泄露存在性）。
  */
-export function assertGuestCanAccess(session: TokenSession, sessionId: string): GuestSessionLink | GuestError {
+export async function assertGuestCanAccess(session: TokenSession, sessionId: string): Promise<GuestSessionLink | GuestError> {
   const link = readGuestSessionLink(sessionId);
   if (link === undefined) return guestError("session_not_found", "找不到这个会话", 404);
   // 归属判定走 `canSee`（唯一入口）：自己的会话才放行，别人的一律 404（不泄露存在性）。
@@ -122,10 +125,20 @@ export function assertGuestCanAccess(session: TokenSession, sessionId: string): 
    * 判据 = **该会话在 room_sessions 里 kind=private 且我是该 room 的成员**（不是"owner 是我"）。
    */
   const roomSession = roomSessionOf(link.sessionId);
+  /*
+   * 3d（0069 · 防御纵深）：**房间公屏会话对访客一律 404**，先于任何 scope / 成员判定。
+   * 事实上公屏 session 从不写 `guest_sessions`（上面第一行就 404 了），所以这是"万一将来写了行"的保险——
+   * 不能因为"现在到不了"就删掉：删了之后某天新增一条写行路径，公屏就成了访客可读的旁路。
+   * UT 必须**人工造一条 guest 行**才测得到（reviewer B-1）。
+   */
+  if (roomSession !== undefined && roomSession.kind === "public") {
+    return guestError("session_not_found", "找不到这个会话", 404);
+  }
   if (roomSession !== undefined && roomSession.kind === "private" && isMember(roomSession.roomId, "user", session.user.id)) {
     return link;
   }
-  const allowed = isScopeAllowed(session.invite.allowed, {
+  // 0073 · B1：授权读**用户 grants**（userScopesOf），不再实时读邀请码。
+  const allowed = isScopeAllowed(await userScopesOf(session.user.id), {
     agentId: link.agentId,
     projectId: link.projectId,
     ...(link.featureId !== undefined ? { featureId: link.featureId } : {}),
@@ -171,11 +184,13 @@ export async function createGuestSession(
   session: TokenSession,
   want: InviteScope,
 ): Promise<{ link: GuestSessionLink; row: SessionRow | undefined } | GuestError> {
-  if (!isScopeAllowed(session.invite.allowed, want)) {
-    return guestError("scope_forbidden", "这个范围没有开放给当前邀请码", 403);
+  // 0073 · B1：授权读**用户 grants**（userScopesOf），不再实时读邀请码——改码不影响已有会话的创建。
+  if (!isScopeAllowed(await userScopesOf(session.user.id), want)) {
+    return guestError("scope_forbidden", "这个范围没有开放给当前账号", 403);
   }
   const agent = await readAgent(want.agentId);
-  if (agent === undefined || agent.archivedAt !== undefined || !agentIsExternal(agent)) {
+  // T5a · 0074：按实体判可分享（human 与 ai 同语义：external.enabled）。
+  if (agent === undefined || agent.archivedAt !== undefined || !entityIsShareable(agent)) {
     // Agent 已归档或对外开关被关掉：即时生效（不清理已有邀请码，但不再放行新会话）。
     return guestError("scope_forbidden", "这个 Agent 当前未开放外部访问", 403);
   }

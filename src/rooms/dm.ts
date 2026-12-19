@@ -10,9 +10,10 @@
 // - 不判"这个行为什么能建"（端点用 `canSeeRoom`，工具用 origin 归约）—— 那是调用方的事；
 // - 不改 `createGuestSession` 的 `isScopeAllowed` 前提（§11 P0-c：S2 走新通道，不给所有房间码开口子）；
 // - 不发消息/不跑回合（`lifeos_room_dm` 建完自己入队；端点只建）。
-import { readGuestSessionLink, touchGuestSession } from "../guest/sessions.ts";
+import { insertLink, OWNER_LOCAL_PRINCIPAL, readGuestSessionLink, touchGuestSession } from "../guest/sessions.ts";
+import { readUser } from "../guest/users.ts";
 import type { TurnOrigin } from "../turn-origin.ts";
-import { openGuestDb } from "../guest/db.ts";
+import { nowIso, openGuestDb } from "../guest/db.ts";
 import { createSession, getSession } from "../agent-host.ts";
 import { effectiveToolsOf } from "../tool-policy.ts";
 import { readAgent } from "../agents.ts";
@@ -28,6 +29,15 @@ import {
 
 export type RoomDmError = { ok: false; code: string; message: string; status: 400 | 403 | 404 | 409 | 500 };
 export type RoomDmResult = { ok: true; roomId: string; agentId: string; sessionId: string; reused: boolean };
+
+/**
+ * 这条私聊**给谁**（0069 · reviewer A-1/A-6）：`agent` = 给某个 agent 建（HTTP 的 `{agentId}`）；
+ * `user` = 给某个人建（工具 `lifeos_room_dm` 的 `userId`）。归属另算（见 `dmTargetKeyOf`）——
+ * 旧实现把 `agentId` 同时当属主与目标，所以工具永远建不出"给 user 的私聊"。
+ */
+export type RoomDmTarget =
+  | { kind: "agent"; agentId: string }
+  | { kind: "user"; userId: string };
 
 /** 发起者：谁在要这条私聊（决定归属与权限，不决定会话内容）。 */
 export type RoomDmRequester =
@@ -54,7 +64,10 @@ export function roomDmActorLabel(requester: RoomDmRequester): string {
  */
 export async function createRoomDm(input: {
   roomId: string;
+  /** 跑这条 DM 的 agent（会话文件在它名下）。不是归属——归属看 `target`。 */
   agentId: string;
+  /** 这条私聊给谁（0069）。HTTP：`{agent, body.agentId}`；工具：`{user, userId}`。 */
+  target: RoomDmTarget;
   requester: RoomDmRequester;
 }): Promise<RoomDmResult | RoomDmError> {
   const room = readRoom(input.roomId);
@@ -62,9 +75,13 @@ export async function createRoomDm(input: {
   if (!isMember(room.id, "agent", input.agentId)) {
     return { ok: false, code: "forbidden", message: `agent ${input.agentId} 不是这个房间的成员`, status: 403 };
   }
+  if (input.target.kind === "agent" && input.target.agentId !== input.agentId) {
+    return { ok: false, code: "invalid_request", message: "target.agentId 必须等于 agentId（一条私聊只对一个 agent）", status: 400 };
+  }
   const actorLabel = roomDmActorLabel(input.requester);
-  // ④ 复用：最新的同发起人 private 会话、且 0 消息 → 直接返回（不新建、不重登记）。
-  const reused = await latestEmptyDmOf(room, input.agentId, actorLabel);
+  const targetKey = dmTargetKeyOf(input.target, room, input.requester);
+  // ④ 复用：同发起人 + **同归属**的最新 private 会话、且 0 消息 → 直接返回（0069：只按 created_by 会串人）。
+  const reused = await latestEmptyDmOf(room, input.agentId, actorLabel, targetKey);
   if (reused !== undefined) {
     touchGuestSessionIfGuest(reused);
     return { ok: true, roomId: room.id, agentId: input.agentId, sessionId: reused, reused: true };
@@ -97,13 +114,24 @@ export async function createRoomDm(input: {
     return { ok: false, code: "session_create_failed", message: "会话创建后读不到（已记录日志）", status: 500 };
   }
   state.session.sessionManager.appendCustomEntry(ROOM_SESSION_ENTRY, { roomId: room.id });
-  registerRoomSession({ roomId: room.id, sessionId, kind: "private", createdBy: actorLabel });
-  if (input.requester.kind === "guest") {
-    const at = new Date().toISOString();
-    openGuestDb().prepare(
-      "INSERT INTO guest_sessions(session_id, user_id, invite_id, agent_id, project_id, created_at, last_active_at, owner_principal)"
-      + " VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO NOTHING",
-    ).run(sessionId, input.requester.userId, input.requester.inviteId, input.agentId, projectId, at, at, `user:${input.requester.userId}`);
+  registerRoomSession({ roomId: room.id, sessionId, kind: "private", createdBy: actorLabel, target: targetKey });
+  /*
+   * 归属行（reviewer A-1/A-2）：**只有"归某个人"的私聊才写** `guest_sessions`；归房主的不写
+   *（P2-1：房主私聊 = private 且无 guest 行）。
+   * 必须用 `insertLink`（唯一写入口）且**八列写全**——`toLink` 缺任一列就返回 undefined，
+   * 目标用户照样看不见（这正是旧实现"丢了目标"的根因）。
+   */
+  if (targetKey !== OWNER_LOCAL_PRINCIPAL) {
+    const ownerUserId = targetKey.slice("user:".length);
+    const targetUser = readUser(ownerUserId);
+    if (targetUser === undefined) {
+      return { ok: false, code: "dm_target_unknown", message: `找不到目标用户 ${ownerUserId}（无法登记归属）`, status: 409 };
+    }
+    const at = nowIso();
+    insertLink({
+      sessionId, userId: ownerUserId, inviteId: targetUser.inviteId, agentId: input.agentId,
+      projectId, createdAt: at, lastActiveAt: at, ownerPrincipal: targetKey,
+    });
   }
   void log.info("rooms", "dm", "建私聊会话", {
     sessionId,
@@ -112,23 +140,38 @@ export async function createRoomDm(input: {
   return { ok: true, roomId: room.id, agentId: input.agentId, sessionId, reused: false };
 }
 
-/** 同发起人的最新 private 会话（0 消息才复用）。 */
-async function latestEmptyDmOf(room: RoomRecord, agentId: string, actorLabel: string): Promise<string | undefined> {
-  const candidates = listRoomSessions(room.id, "private")
-    .filter((row) => row.createdBy === actorLabel)
-    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
-  const latest = candidates[0];
-  if (latest === undefined) return undefined;
-  // 归属校验：访客发起的要求 owner_principal 仍是本人（防止审计串被别的主体复用）。
-  if (actorLabel.startsWith("guest:")) {
-    const link = readGuestSessionLink(latest.sessionId);
-    if (link === undefined || link.ownerPrincipal !== `user:${actorLabel.slice("guest:".length)}`) return undefined;
+/**
+ * 这条私聊的**归属键**（写进 `room_sessions.target`，也是复用判据的一维）：
+ * - `target=user`：归那个人（`user:<id>`）；**目标就是房主**时归房主（`owner:local`，A-2）；
+ * - `target=agent`：归发起人——房主发起 → `owner:local`；访客发起 → `user:<访客>`。
+ * 常量 `owner:local` 只在 `guest/sessions.ts` 定义一次（与 `owner_principal` 同一串）。
+ */
+function dmTargetKeyOf(target: RoomDmTarget, room: RoomRecord, requester: RoomDmRequester): string {
+  if (target.kind === "user") {
+    return target.userId === room.ownerUserId ? OWNER_LOCAL_PRINCIPAL : `user:${target.userId}`;
   }
+  if (requester.kind === "guest") return `user:${requester.userId}`;
+  return OWNER_LOCAL_PRINCIPAL;
+}
+
+/** 同发起人的最新 private 会话（0 消息才复用）。 */
+async function latestEmptyDmOf(room: RoomRecord, agentId: string, actorLabel: string, targetKey: string): Promise<string | undefined> {
+  const candidates = listRoomSessions(room.id, "private")
+    // 0069：`(room, agent, created_by, target)` 四维全等才可能复用——旧实现只比 created_by，
+    // agent 连发不同目标会复用前一个目标的空会话（reviewer A-6 的"串人"）。
+    // `target` 覆盖"归谁"；**agent 维**靠下面逐个会话文件定位（登记表没有 agent 列，
+    // 而同一房主对两个 agent 连点时 created_by/target 完全相同——只看这两列会把 A 的会话当成 B 的）。
+    // 存量行 `target` 为 undefined → 永不与任何新目标相等 → 不参与复用（不猜）。
+    .filter((row) => row.createdBy === actorLabel && row.target === targetKey)
+    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
   clearSessionScanCache();
-  const rows = await sessionRowsOf(agentId, room.projectId, { ids: [latest.sessionId] }).catch(() => []);
-  const row = rows.find((item) => item.sessionId === latest.sessionId);
-  if (row === undefined) return undefined;          // 文件不在（孤儿登记）→ 不复用，新建
-  return row.counts.total === 0 ? latest.sessionId : undefined;
+  for (const candidate of candidates) {
+    const rows = await sessionRowsOf(agentId, room.projectId, { ids: [candidate.sessionId] }).catch(() => []);
+    const row = rows.find((item) => item.sessionId === candidate.sessionId);
+    if (row === undefined) continue;                // 不属于这个 agent（或文件不在）→ 看下一条更老的
+    return row.counts.total === 0 ? candidate.sessionId : undefined;   // 最新一条属于本 agent 的不为空 → 不复用
+  }
+  return undefined;
 }
 
 function touchGuestSessionIfGuest(sessionId: string): void {

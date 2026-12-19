@@ -24,7 +24,20 @@
 
 ## 3 访客用户（`users.ts`）
 
-- 唯一性是**码内**的：`(invite_id, username_norm)`、`(invite_id, email_norm)`；归一化 = trim → NFC → 小写。
+- 唯一性是**码内**的：
+### 3b 角色与授权都在用户 grants（0073 · B）
+
+- **角色 = `userRoleOf(userId)`**：该用户 grants（**只数 agent / project 行**）里**最弱**的角色；
+  无 grants → `viewer`。**不存 `guest_users.role` 列**（双源）。
+  `inviteRoleOf` 只在注册时当默认值；改邀请码不再影响已注册用户。
+- **grants 行形状**（注册与 PATCH scopes 共用；`scope.ts scopesOfGrants` 是唯一转换层）：
+  `agent` 行 / `project` 行（`a/p`）/ `feature` 行（`a/p/feature`）/ `task` 行（`a/p/feature/task`，细化行不参与角色推导）；
+  `session` / `tool` 行是会话级绑定（PATCH scopes 替换时**保留**）。
+- **读点统一**：6 处全部经 `userScopesOf(userId)`，不再实时读 `invite.allowed`。
+- **用户级 PATCH**（owner-only）：scopes 全量替换（`[]` = 收回全部，session/tool 保留）+ `tx` 同事务 +
+  diff 审计；rooms 走 `addRoomMember` / `removeMember`。
+
+`(invite_id, username_norm)`、`(invite_id, email_norm)`；归一化 = trim → NFC → 小写。
   不同邀请码下可以有同名同邮箱（两个主人各自开户）。
 - 状态 `active | pending | disabled`：`requireApproval=true` 时注册即 `pending`；主人 `approve` 转 active。
 - **禁用即时生效**不靠删 token，靠每次鉴权重读用户状态 → 禁用/恢复都可逆、都立刻生效。
@@ -42,7 +55,7 @@
 - 限流在**进程内**（`Map` 滑动窗口，重启清零）：注册/登录 10 次/10 分钟/**邀请码+IP**；
   登录码 5 次/10 分钟/用户。成功**不清零**（它是请求速率，不是失败计数）。
 - 审计 `guest_audit`：只记 `user / invite / action / agent / project / session`，**不写正文、邮箱、码、token**。
-  动作名是闭集（16 个）。
+  动作名是闭集（17 个；0071 加 `user_created`）。
 
 ## 6 HTTP 面（`routes.ts`，无鉴权的本地段）
 
@@ -55,6 +68,78 @@
 - 响应：列表 `{items}`、错误 `{error:{code,message}}`（api 2.1）；注册/登录 200，建邀请码 201。
 - 访客侧响应**不含**邀请码 id 与明文（id 会通向无鉴权的主人段）。
 - `/me` **也过状态闸门**：`disabled` → 403 `user_disabled`、`pending` → 403 `user_pending`（契约 §8）。
+
+## 6b 主人直接加访客 + 邀请码组名（T4b/c · 0071 · 2026-12-18）
+
+### `POST /api/guest/users`（owner-only）
+
+- 位置：`guest/routes.ts` 主人段；`/api/guest/*` 整体是 guest-scoped（`authorize/routes.ts:80`），
+  所以**处理器里必须 `requireOwner`** —— 不判主人 = 任何访客都能给自己造新用户（有用例：访客 Bearer → 403）。
+- body `{ inviteId, username, email }`（`inviteId` 是邀请码 **id**，不是 12 位 `code`）。
+- 错误码：缺 inviteId **400** `invalid_request`；码不存在 **404** `invite_not_found`；
+  撤销 / 过期 / 用尽 **409** `invite_invalid`（**不沿用**自助注册的 401；事务内 race 返回的 401 在路由层也映射 409）；
+  撞名 / 撞邮箱 **409** `user_exists`（沿用 `registerGuestUser`）。
+- **复用 `registerGuestUser`（唯一写入口）**，只加 `ownerCreated: true`：`status = active`
+  （主人亲手建 = 主人的动作本身就是批准，`requireApproval` 码也一样）。重读码 / 查重 / INSERT /
+  **`consumeInviteUse` 占名额** / 入房 / 落 grants 全走原路径 —— 所以 maxUses 天然被占用，没有第二份 INSERT。
+- 返回 `201 { user: publicUser(user) }`（无 token/hash）；登录仍走 `POST /api/guest/users/:id/login-code`。
+- 审计：`AuditAction` 闭集加 **`user_created`**，成功后 `recordAudit({ userId, inviteId })`。
+
+### 邀请码 `name`（可选组名）
+
+- `guest_invites.name TEXT`（`CREATE TABLE` + `ensureColumn`）；**不 backfill**（旧行 NULL = 没名字）；**`note` 不动**。
+- 全链路：`Invite.name` → `inviteFromRow` → `CreateInviteInput`/INSERT → `UpdateInviteInput`/UPDATE →
+  **`unrevokeInvite` 手工重建对象处必补** → `adminInvite`（`{...invite}` 自动带出）→ `publicInvite`（带 `name`，只显示不授权）。
+- PATCH 接受 `string | null`；`null` / 空串 = 清除；长度沿用 `MAX_NOTE`（200，不新造数字）。
+- 显示约定（前端）：`name ?? note ?? "未命名组"`；**未命名不显示 12 位码**。审计摘要里 name 变化记 `name=edited|cleared`。
+
+## 6c 外部接入文档的口径（0072 · Help V2）
+
+`src/help.md`（`GET /help`）是外部接入的**唯一正文**。改它时的三条纪律：
+
+- **每个字段/信号都要对照实现写**：`sessionId`（POST /sessions）、`seq`（房间消息）、`expiresAt`（register/login）、
+  `pendingReply` / `activity.state`（**仅** `GET /api/guest/sessions/:id`）；
+- **限定适用范围**：`pendingReply` / `running` 只属于模式 A 的会话详情——房间消息与 state 没有；
+  与"人"的会话（human 实体，T2）两者都没有（它不跑模型，只能轮询消息）；
+- **只写 pull**：没有任何出站推送；`/g/<CODE>` 的码在路径末段；已注册用户用 `POST /api/guest/join`（幂等、不耗名额）兑换新码，
+  **不要重新注册**（用户按邀请码隔离）。
+
+## 6d 分享我自己：human 进 allow-list（0074 · T5a）
+
+- **判据唯一位置**：`scope.ts entityIsShareable(entity)` = `agentIsExternal(entity)`——human 与 ai **同语义**，
+  都只看 `agent.json.external.enabled`（human 的实体文件同形）。三个消费点（validateScopes / describeScopes /
+  createGuestSession）都调它；名册用 `listEntities()`（ai + human），**`listAgents()` 语义不动**
+  （`GET /api/agents` 不含 human——那是"Agent 列表"，名册在 `/api/entities`）。
+- **human 会话的消息投影**（`visibleMessagesOf`）：两类 speaker——
+  ① `kind==="guest"` 且 userId 命中 → `role:"user"`（访客自己说的）；
+  ② **其余**（人的回复 / AI 送达）→ `role:"assistant"` **无条件可见**（人没有"待批准"，不进 guest_replies 闸门）。
+  配套：访客发消息的写入口**必须带 guest origin**，否则自己的消息会被 speaker 判据丢掉。
+  `pendingReply` 对 human 恒 `false`（字段必须在，形状不变）。
+- **sendGuestMessage 打 human**：不跑模型——`appendHumanMessage`（**带 guest origin**；返回的 messageId
+  就是会话条目 id，直接用）+ `recordDeliveryUnread`（人侧未读，T3 机制）+ `touchGuestSession`；
+  响应与 ai 逐字段一致（`{messageId, state:"approved"}`——human 无 pending 语义）。
+- **human 会话的 `entityKind`**：由 `session-rows.ts` 的 `agentKindOf(readAgent(agentId))` 真实下发
+  （T1 已落，0074 只加了验证）；前端只消费字段。
+
+## 6e 代我回复：`lifeos_bridge_reply`（0075 · T5b）
+
+Agent 可以在「属主 = 自己的 human 实体」的会话里，**以那个人的身份**发言（对外只显「我」，
+无"由 Agent 代发"字样——用户拍板）。与 `lifeos_message_owner`（AI→人单向投递）方向与作者都相反，
+**新工具、同一写入口 `appendHumanMessage`**。
+
+- **判据（唯一授权条件）**——两段校验，顺序即安全边界：
+  ① `guest_sessions` 有行 → 只允许 `link.agentId === 我的 human id`（访客↔我）；别人的 → 403 `guest_session_forbidden`；
+  ② 无行 → `getSession(owner human id, sessionId)` **装载得到**（owner 的 human 会话不经 guest 通道）；
+    装载不到（ai 会话 / 别人的 human 名下）→ 403 `not_my_human_session`。
+  不是「有 owner lane」、不是「任何 human 会话」；`lifeos_message_owner` 与 lane 机制不动。
+- **写入口**：`appendHumanMessage`，origin 固定 `{kind:"user"}`（以人的身份）；`messageId` = 会话条目 id。
+  **Pi 延迟落盘**：存在性判定用 `getSession` 装载，**不用 `findSessionFile`**——未发消息的会话没有文件，
+  文件查找会把"刚建未说话"的会话误判为不存在（0075 实测，UT-1/5/7 第一轮红全源于此）。
+- **文本上限**：64KB（与 `server.ts:1560` 的 identity 文本同值同写法，§3.13 不另定新数）。
+- **审计**：闭集 + `human_bridge_reply`，detail 只写 sessionId（不写正文）。
+- **工具集**：`TOOL_POLICY` 注册（`lifeos_bridge_reply`，source=lifeos）；不进任何 `TOOL_SETS`
+  → guest/none 轮天然拿不到（工具集 + 守卫双断言，UT-6）。
+- **不做**：UI、"代发后通知人"（用户没要；要的话另登记）、`TurnOrigin` 改动。
 
 ## 7 已知边界（不要误解为已实现）
 

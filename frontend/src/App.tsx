@@ -43,7 +43,7 @@ import { guestCodeFromPath } from "./api/guest-path";
 import { resolvePrincipal, type Principal, type ResolvedPrincipal } from "./principal";
 import { guestAuth, guestErrorText, sessionTitleText } from "./api/guest";
 import { createGuestLiveStore, type GuestFrame } from "./api/guest-live";
-import { loadGuestWorkspace, sessionRowOf } from "./api/guest-workspace";
+import { loadGuestWorkspace, sessionRowOf, type GuestWorkspace } from "./api/guest-workspace";
 import { fetchMe, type Capabilities } from "./api/me";
 import { setUiPrefsRemoteEnabled } from "./api/ui-prefs-client";
 /** B3：对话区只在访客身份下用（首屏预算只剩 ~2 KB，按需加载；主人首屏不背它）。 */
@@ -112,6 +112,7 @@ import { NavRail } from "./design/rail";
 import { DragHandle, ResizeColumn } from "./design/resize-column";
 import { ConfirmDialog } from "./design/overlay";
 import { badgeTextOf, Button, ComposerButton, EmptyState, IconButton, Label, Row, SessionRow, Skeleton, ClickableRow, Spinner } from "./design/ui";
+import { Modal } from "./design/overlay";
 import { SessionTreeToggle } from "./views/session-tree-toggle";
 import { buildHeaderSegments, findSessionRow, headerTaskOf, headerTitleOf, joinHeaderSegments, taskTitleKey } from "./api/header-strip";
 import { reviewPathFromCache, reviewSourcesPath, withReviewPath } from "./api/review-sources-url";
@@ -167,7 +168,9 @@ const GuestOwnerGroup = lazy(() => import("./views/guest-owner-group").then((m) 
 // 三级级联菜单：第1列 Agent → 第2列 其 Projects → 第3列 该项目的所有事情 → 主区聊天。
 // 折叠态统一走 44px 单轨（design/rail.tsx），成本不随层数增长；宽度全部由 design/layout.ts 计算。
 // 视觉：tokens（design/tokens.css）+ primitive（design/ui.tsx），页面层只组装。
-type Agent = { id: string; name: string; description?: string; avatar?: AgentAvatarSpec; defaultProjectId?: string };
+type Agent = { id: string; name: string; description?: string; avatar?: AgentAvatarSpec; defaultProjectId?: string;
+  /** 实体种类（0038 · T4a，/api/entities 下发）：缺省按 ai；判据不猜 id 前缀。 */
+  kind?: "ai" | "human" };
 type Project = { id: string; name: string; isDefault: boolean; path?: string };
 type UsageSummary = { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number; totalTokens: number };
 /**
@@ -518,11 +521,14 @@ function guestCreatedRowOf(created: { sessionId: string; title?: { raw: string; 
 }
 
 /** B3：当前访客会话的标题（左栏行 → title.display）；找不到给「对话」。 */
-function guestTitleOf(groups: Group[], sessionId: string): string {
+function guestTitleOf(groups: Group[], sessionId: string, roomSessionMeta?: { sessionId: string; title?: string }): string {
   for (const group of groups) {
     const row = group.sessions.find((item) => item.sessionId === sessionId);
     if (row !== undefined) return sessionTitleText(row.title, "对话");
   }
+  // 0037：房间入口打开的会话（抽屉点行/成员私聊）不在访客普通会话列表（Q3 隔离）→
+  // 标题随开随带（按 sessionId 对上才用，不存悬挂态）；都不命中才「对话」。
+  if (roomSessionMeta?.sessionId === sessionId) return roomSessionMeta.title ?? "对话";
   return "对话";
 }
 
@@ -590,7 +596,7 @@ function OwnerApp({ principal }: { principal: Principal }) {
    */
   const workspace = useWorkspace();
   const {
-    agents, setAgents, agent, setAgent, profile, setProfile,
+    agents, setAgents, entities, setEntities, agent, setAgent, profile, setProfile,
     groups, setGroups, selectedProjectId, setSelectedProjectId,
     collapsedGroups, setCollapsedGroups,
     agentsReady, setAgentsReady, groupsReady, setGroupsReady, resolving, setResolving,
@@ -611,6 +617,16 @@ function OwnerApp({ principal }: { principal: Principal }) {
     settingsOpen, setSettingsOpen, settingsSection, setSettingsSection,
     displayPrefsOpen, setDisplayPrefsOpen,
   } = appearance;
+  /**
+   * 左栏访客组头「设置」的焦点码（0039 · T4c）：一次性下发——GuestSection 展开该码编辑表单后
+   * 回调清空；不清会在每次进设置页都重复展开（变成"粘住"）。
+   */
+  const [guestFocusInvite, setGuestFocusInvite] = useState<string>();
+  /**
+   * 左栏访客用户行「去设置」的焦点用户（0041 · B4）：一次性下发——GuestSection 展开该用户配置后
+   * 回调清空（与焦点码同一模式，避免“粘住”）。
+   */
+  const [guestFocusUser, setGuestFocusUser] = useState<string>();
 
   /**
    * 这一帧的等待是**冷启动**还是**应用内导航**（Task 0042 · P5）。
@@ -3065,7 +3081,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       /*
        * B2：访客**不能**走访主的会话详情端点（`GET /api/agents/.../sessions/:id`）。
        * 这里只把"当前会话"指过去（左栏选中态正确）；消息区在 B3 用 guest 端点接。
+       *
+       * 0040（F3 修，既存洞）：打开会话 = 离开房间——旧模型只 setSessionId 不清房态，
+       * 房间视图还盖在上面，点左栏会话"回不去"。清 activeRoomId 后会话可见；
+       * 房间入口（guest-open-room / 对话区房钮）随时可回。
        */
+      setActiveRoomId(undefined);
       setAgent(a);
       ctx.current = { agentId: a.id };
       guestFocusRef.current = { agentId: a.id, sessionId: sid };
@@ -3147,12 +3168,48 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       })();
     }
     // 打开会话也要保证“有效默认”已加载：顶部在非覆盖分支显示它。
-    void refreshAgentDefaultModel(a.id);
+    // human 会话（0038）：没有模型可加载——反而要**清掉**上一个 AI 的默认值，防头部串味。
+    if ((a.kind ?? "ai") === "human") setAgentDefaultModel(undefined);
+    else void refreshAgentDefaultModel(a.id);
     /*
      * 返回取到的数据（`undefined` = 失败）：切助手时据此判断"早开的这条是不是真的拿到了"，
      * 决定要不要回落到列表里的最新会话（Task 0006）。既有调用方忽略返回值，行为不变。
      */
     return data;
+  }
+
+  /*
+   * 点左栏「用户」行（0038 · T4a）：打开 owner 本人（human 实体）的会话。
+   * 与 selectAgent 的区别：human 没有 projects——第 2 列合成一个 workspace 组
+   * （`GET /api/agents/:id/sessions` 的行，判据不猜）；无项目语义（selectedProjectId undefined，
+   * 发送分支也不读它）；不取默认模型（openSession 对 human 清它，防头部串味）。
+   * 无会话 → 草稿态，首条发送时建（sendHumanText 与 AI 的"直接发送=建会话"一致）。
+   */
+  async function selectHuman(entity: Agent & { kind: "human" }) {
+    setRoomsMode(false);
+    if (!isOwner) return;   // 实体名册 owner-only：访客壳取不到 entities，防御性拦一道
+    setAgent(entity);
+    ctx.current = { agentId: entity.id };
+    setAgentDefaultModel(undefined);
+    setAgentDefaultThinking(undefined);
+    setSelectedProjectId(undefined);
+    setSessionId(undefined);
+    setMessages([]);
+    setMeta(undefined);
+    setResolving(false);
+    setShowGroups(true);
+    setGroupsReady(false);
+    let rows: SessionItem[] = [];
+    try {
+      const payload = (await (await fetch(`/api/agents/${entity.id}/sessions`)).json()) as { items?: SessionItem[] };
+      rows = Array.isArray(payload.items) ? payload.items : [];
+    } catch { /* 失败：合成空组（会话列真空态），不发假错误——详情在打开单条时才要紧 */ }
+    setGroups([{ project: { id: "workspace", name: "workspace", isDefault: false }, sessions: rows }]);
+    setGroupsReady(true);
+    // 最新一条直接打开（与启动默认选中同一体验）；无行 → 草稿态。
+    const newest = [...rows].sort((a, b) =>
+      (b.time?.lastMessageAt ?? b.time?.createdAt ?? "").localeCompare(a.time?.lastMessageAt ?? a.time?.createdAt ?? ""))[0];
+    if (newest !== undefined) void openSession(entity, newest.sessionId);
   }
 
   async function selectAgent(a: Agent) {
@@ -3541,9 +3598,38 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 装配可反复同步；视图开关尊重用户的离开（dismissed 只活在本页生命周期，刷新即重置，
    * 所以刷新后仍默认回房间——恢复靠 cookie + 成员判（GET /api/rooms），不靠 localStorage 存 roomId）。
    */
-  const [guestRoomDetected, setGuestRoomDetected] = useState<{ id: string; title: string }>();
-  const [guestRoomActive, setGuestRoomActive] = useState(false);
+  /**
+   * 客侧房间状态（0040 · T6b 多房间收敛）：
+   * - `guestRooms`：我所在的全部房间（workspace.rooms 同步，降序 = 最新在前）；
+   * - `activeRoomId`：当前进的房间；**undefined = 在会话视图**（取代旧 guestRoomActive + guestRoomDetected 两变量；
+   *   旧模型的既存洞：openSession 不清房态 → 点左栏会话"回不去"——F3 修在本文件的 openSession 访客分支）；
+   * - `guestRoomDismissed`：1 间房时"用户主动离开不再自动拉回"（刷新即重置）；>1 间用户显式选择，不参与；
+   * - `roomSwitcherOpen`：切换器（唯一入口的 Modal 列表；1 间房永远直接进、不经过列表）。
+   * 全部置位/清零入口清单见 Task 0040 的 02-design §2。
+   */
+  const [guestRooms, setGuestRooms] = useState<Array<{ id: string; title: string }>>([]);
+  const [activeRoomId, setActiveRoomId] = useState<string>();
   const guestRoomDismissed = useRef(false);
+  const [roomSwitcherOpen, setRoomSwitcherOpen] = useState(false);
+  /**
+   * 会话视图里的「回房间」目标：1 间 = 那间（直接进）；>1 = 「我的房间」（点开切换器）；
+   * null = 没房（入口结构性不显示，A4）。id 为空串的假房只用于按钮 label（GuestConversation 只读 title）。
+   */
+  const guestRoomEntry = guestRooms.length === 0 ? null
+    : guestRooms.length === 1 ? guestRooms[0]
+    : { id: "", title: "我的房间" };
+  const openRoomEntry = () => {
+    guestRoomDismissed.current = false;
+    if (guestRooms.length === 1) { setActiveRoomId(guestRooms[0].id); return; }
+    setRoomSwitcherOpen(true);
+  };
+  /** 当前活跃房间的坐标（activeRoomId → rooms 反查）；undefined = 不在房间视图。 */
+  const activeRoom = guestRooms.find((room) => room.id === activeRoomId);
+  /**
+   * 0037：房间入口打开的会话随开随带的标题（抽屉点行传 item.title、成员私聊传成员显示名）。
+   * 按 sessionId 对上才用：没有清空时机要维护——别的路径开新会话后 sessionId 变了自然不命中。
+   */
+  const [guestRoomSessionMeta, setGuestRoomSessionMeta] = useState<{ sessionId: string; title?: string }>();
   /*
    * 0035 · E2 断路修复：已登录访客打开**另一张房间链接**时，resolvePrincipal 直挂访客壳、
    * 带「加入」的 GuestPortal 只在未登录时挂载 → 老用户无路可走。修法沿用 0025 的流内横幅
@@ -3552,7 +3638,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 点击 POST /api/guest/join → refreshGuestWorkspace（左栏出现房间）→ 自动进房。
    * alreadyMember:true / 非房间码 / 探测失败 / 用户关闭（本页生命周期）→ 都不显示。
    */
-  const [guestJoinRoom, setGuestJoinRoom] = useState<{ code: string; roomId: string; title: string }>();
+  /** 0040（F4）：横幅数据带**全部目标房**（多房码一次 join 全加；文案列房名，不再只取 [0]）。 */
+  const [guestJoinData, setGuestJoinData] = useState<{ code: string; rooms: Array<{ id: string; title: string }> }>();
   const [guestJoinBusy, setGuestJoinBusy] = useState(false);
   const [guestJoinError, setGuestJoinError] = useState<string>();
   const [guestJoinDismissed, setGuestJoinDismissed] = useState(false);
@@ -3570,38 +3657,50 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       try {
         const probe = await guestAuth.invite(urlCode);
         if (cancelled || probe.alreadyMember === true) return;
-        const room = probe.rooms?.[0];
-        if (room === undefined) return;
-        setGuestJoinRoom({ code: urlCode, roomId: room.id, title: room.title });
+        // 0040（F4 修）：码含的**全部房间**进横幅（不再取 [0]——多房码只显示第一间是既存单房假设）。
+        const joinRooms = probe.rooms ?? [];
+        if (joinRooms.length === 0) return;
+        setGuestJoinData({ code: urlCode, rooms: joinRooms });
       } catch { /* 探测失败（码不可用/网络）：不显示横幅，壳照常 */ }
     })();
     return () => { cancelled = true; };
   }, [principal]);
 
-  /** 0035：横幅「加入」→ POST /join → 刷新访客左栏 → 自动进房（workspace.room 同款逻辑）。 */
+  /**
+   * 0035：横幅「加入」→ POST /join → 刷新访客左栏 → 进房。
+   * 0040（F4 修 + 多房规则）：refreshGuestWorkspace 扩展为**同步 rooms**；加入后按首进默认规则——
+   * 1 间 → 直接进那间；>1 → **开切换器让人选**（多房码一次 join 全加，"那间"没有唯一答案——architect 拍板）。
+   */
   const joinGuestRoomFromBanner = useCallback(async () => {
-    if (guestJoinRoom === undefined) return;
+    if (guestJoinData === undefined) return;
+    const joinedIds = new Set(guestJoinData.rooms.map((room) => room.id));
     setGuestJoinBusy(true);
     setGuestJoinError(undefined);
     try {
-      await guestAuth.join(guestJoinRoom.code);
-      await refreshGuestWorkspace();
-      setGuestRoomDetected({ id: guestJoinRoom.roomId, title: guestJoinRoom.title });
-      guestRoomDismissed.current = false;
-      setGuestRoomActive(true);
-      setGuestJoinRoom(undefined);
+      await guestAuth.join(guestJoinData.code);
+      const workspace = await refreshGuestWorkspace();
+      const joined = (workspace?.rooms ?? []).filter((room) => joinedIds.has(room.id));
+      setGuestJoinData(undefined);
+      if (joined.length === 1) {
+        guestRoomDismissed.current = false;
+        setActiveRoomId(joined[0].id);
+      } else {
+        setRoomSwitcherOpen(true);
+      }
     } catch (cause) {
       setGuestJoinError(guestErrorText(cause));
     } finally {
       setGuestJoinBusy(false);
     }
-  }, [guestJoinRoom]);
+  }, [guestJoinData]);
 
-  async function refreshGuestWorkspace(): Promise<void> {
+  async function refreshGuestWorkspace(): Promise<GuestWorkspace | undefined> {
     try {
       const workspace = await loadGuestWorkspace(principal);
       guestGroupsRef.current = workspace.groupsByAgent;
       setAgents(workspace.agents);
+      // 0040（F4 修）：房间列表也跟着对账（join/被移出房间后这里同步）。
+      setGuestRooms(workspace.rooms);
       const active = guestFocusRef.current.agentId ?? workspace.agents[0]?.id;
       if (active !== undefined) {
         const nextGroups = workspace.groupsByAgent[active] ?? [];
@@ -3609,7 +3708,9 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         setSelectedProjectId((previous) => (nextGroups.some((group) => group.project.id === previous) ? previous : nextGroups[0]?.project.id));
       }
       setGroupsReady(true);
+      return workspace;
     } catch { /* 网络还没恢复：保留现有列表，下一次事件再试 */ }
+    return undefined;
   }
   /**
    * 访客的焦点（B3 修：细节事件只投给"有焦点"的连接）。
@@ -3711,10 +3812,11 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
       const workspace = await loadGuestWorkspace(principal);
       guestGroupsRef.current = workspace.groupsByAgent;
       setAgents(workspace.agents);
-      // 0020：房间坐标跟着 workspace 走（成员列表在 loadGuestWorkspace 内取，取数失败降级不带房）；
-      // 默认进房，用户主动离开后（dismissed）不再自动拉回 —— 刷新后 ref 重置，又回到默认进房。
-      setGuestRoomDetected(workspace.room ?? undefined);
-      if (workspace.room !== null && !guestRoomDismissed.current) setGuestRoomActive(true);
+      // 0040（T6b）：rooms 跟着 workspace 走（成员判，降序）；默认规则三态——
+      // 0 间：会话视图；1 间：直接进（保持现状；用户主动离开后 dismissed 不再自动拉回，刷新即重置）；
+      // >1 间：**不自动进**（让人选，删掉"每次都进最新一间"的旧行为），入口开切换器。
+      setGuestRooms(workspace.rooms);
+      if (workspace.rooms.length === 1 && !guestRoomDismissed.current) setActiveRoomId(workspace.rooms[0].id);
       const first = workspace.agents[0];
       if (first !== undefined) {
         setAgent(first);
@@ -4304,11 +4406,17 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   /** 助手列表变化（新建/归档，工具与 HTTP 都会广播）→ 自动重取，无需手动刷新。 */
   async function onAgentsChanged(): Promise<void> {
     trail("agents-changed");
-    const data = (await (await fetch("/api/agents")).json()) as { items: Agent[] };
-    setAgents(data.items);
-    try { localStorage.setItem("lifeos.agents", JSON.stringify(data.items)); } catch { /* 隐私模式 */ }
-    if (agent !== undefined && !data.items.some((item) => item.id === agent.id) && data.items[0] !== undefined) {
-      await selectAgent(data.items[0]);
+    // 0038（T4a）：取实体名册（ai+human），agents 由它**一处派生**（filter kind==="ai"）。
+    const data = (await (await fetch("/api/entities")).json()) as { items: Array<Agent & { kind?: "ai" | "human" }> };
+    const items = Array.isArray(data.items) ? data.items : [];
+    setEntities(items.map((entry) => ({ ...entry, kind: entry.kind ?? "ai" })));
+    const aiItems = items.filter((entry) => (entry.kind ?? "ai") === "ai");
+    setAgents(aiItems);
+    try { localStorage.setItem("lifeos.entities", JSON.stringify(items)); } catch { /* 隐私模式 */ }
+    // 归档回退选第一个 **AI** 助手（human 不走 selectAgent——它没有项目/会话那套解析）。
+    if (agent !== undefined && !items.some((item) => item.id === agent.id)
+      && (agent.kind ?? "ai") !== "human" && aiItems[0] !== undefined) {
+      await selectAgent(aiItems[0]);
     } else {
       const next = await reloadGroups();   // 项目/会话也可能变了（lifeos_project_* 工具的写操作走这条），不刷新=没闭环
       const pid = selectedProjectRef.current;
@@ -4451,15 +4559,21 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
          * ③ 失败且无缓存 → 骨架/空态 + 错误出口（不白屏）。
          */
         let items: Agent[] = [];
+        let entitiesAll: Array<Agent & { kind: "ai" | "human" }> = [];
         let offline = false;
         try {
-          const response = await fetch("/api/agents");
+          // 0038（T4a）：取实体名册（ai+human），agents 由它**一处派生**；human 进左栏「用户」组。
+          const response = await fetch("/api/entities");
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          const payload = (await response.json()) as { items?: Agent[] };
-          items = Array.isArray(payload.items) ? payload.items : [];
+          const payload = (await response.json()) as { items?: Array<Agent & { kind?: "ai" | "human" }> };
+          entitiesAll = (Array.isArray(payload.items) ? payload.items : []).map((entry) => ({ ...entry, kind: entry.kind ?? "ai" }));
+          setEntities(entitiesAll);
+          items = entitiesAll.filter((entry) => entry.kind === "ai");
         } catch {
           offline = true;
-          items = JSON.parse(localStorage.getItem("lifeos.agents") ?? "[]") as Agent[];
+          // 离线兜底：用 useWorkspace 初值（lifeos.entities 缓存，老缓存已按 ai 映射）；human 不参与离线渲染。
+          entitiesAll = entities;
+          items = entities.filter((entry) => entry.kind === "ai");
         }
         if (offline) setTailError("后端暂时不可用" + (items.length > 0 ? "，当前显示的是上次的数据" : "") + "。检查服务是否在运行，恢复后刷新即可。");
         setAgents(items);
@@ -4474,7 +4588,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
          * （上面已经给了"后端不可用"的出口）。这样骨架只出现在"真的还没有任何数据"那一瞬。
          */
         setAgentsReady(true);
-        if (!offline) { try { localStorage.setItem("lifeos.agents", JSON.stringify(items)); } catch { /* 隐私模式 */ } }
+        if (!offline) { try { localStorage.setItem("lifeos.entities", JSON.stringify(entitiesAll)); } catch { /* 隐私模式 */ } }
         const found = items.find((item) => item.id === wantAgent)
           ?? items.find((item) => item.id === readLast(LAST_AGENT))
           ?? items[0];
@@ -4755,6 +4869,71 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   }
 
   /*
+   * human 会话的发送（0038 · T4a）：T2 透传——POST 只追加落盘，服务端回 201 transport:"human"
+   * 且不发任何事件；所以这条分支**不进** busy/streaming/turnStep/队列，成功后本地补一行 user
+   * 消息（无 assistant 占位）。无会话时先建（POST /api/agents/:id/sessions——human 无 projects，
+   * 服务端用 defaultProjectId ?? "workspace" 兜底，server.ts:627）；建后发首条被拒 → 删空会话
+   * （与 AI 分支同一补偿语义）。无项目语义：不读 selectedProjectId。
+   */
+  async function sendHumanText(text: string) {
+    const human = agent;
+    if (human === undefined) return;
+    let sid = sessionId;
+    let createdJustNow = false;
+    if (sid === undefined) {
+      clearInput();
+      try {
+        const created = await fetch(`/api/agents/${human.id}/sessions`, { method: "POST" });
+        if (!created.ok) {
+          const body = await created.json().catch(() => ({}) as { error?: { message?: string } });
+          throw new Error(body.error?.message ?? "新建会话失败");
+        }
+        sid = ((await created.json()) as { sessionId: string }).sessionId;
+        createdJustNow = true;
+        // 乐观行：发送后列表立刻有反应（服务端行到达后按 sessionId 覆盖，与 AI 同一份实现）。
+        const optimistic = optimisticRowOf({
+          sessionId: sid,
+          agentId: human.id,
+          project: { id: "workspace", name: "workspace" },
+          text,
+          at: new Date().toISOString(),
+        });
+        optimisticRows.current.set(sid, { row: optimistic, expiresAt: Date.now() + OPTIMISTIC_TTL_MS });
+        setGroups((previous) => insertRow(previous, optimistic));
+        setSessionId(sid);
+      } catch (cause) {
+        toast(cause instanceof Error ? cause.message : "新建会话失败", "error");
+        fillInputGuarded(text);
+        return;
+      }
+    } else {
+      clearInput();
+    }
+    try {
+      const response = await fetch(`/api/agents/${human.id}/sessions/${sid}/messages`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}) as { error?: { message?: string } });
+        throw new Error(body.error?.message ?? `发送失败（HTTP ${response.status}）`);
+      }
+      // 201：消息已由服务端落盘（appendHumanMessage，同一 Pi 投影）——本地补一行（事实渲染，不编造回复）。
+      setMessages((list) => [...list, { role: "user", text, blocks: userBlocks(text, []) }]);
+    } catch (cause) {
+      toast(cause instanceof Error ? cause.message : "发送失败", "error");
+      fillInputGuarded(text);
+      if (createdJustNow && sid !== undefined) {
+        // 首条被拒：空会话不留（2026-10-29 决策，与 AI 分支同一条）；乐观行一并回滚。
+        await fetch(`/api/agents/${human.id}/sessions/${sid}`, { method: "DELETE" }).catch(() => undefined);
+        optimisticRows.current.delete(sid);
+        setGroups((previous) => removeRow(previous, sid));
+        setSessionId(undefined);
+      }
+    }
+  }
+
+  /*
    * 房间发送（Task 0001 · D6）：当前会话是房间 root 时，发送走房间端点。
    * - 不 @：只落房间消息（服务端不唤醒任何人）；
    * - @ 成员：mentionAgentId 走**结构化字段**（正文里的 @名字 是人读的展示，不参与路由判定）。
@@ -4783,6 +4962,15 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     const text = raw.trim();
     const pending = pendingImages();      // 本次发送携带的图片（发送成功才真正清空）
     if ((text === "" && pending.length === 0) || agent === undefined) return;
+    /*
+     * human 会话的发送分支（0038 · T4a）：T2 透传——只落盘不跑模型（201 transport:"human"，无事件）。
+     * **不进** busy/streaming/turn 机制（那套是"等 AI 回合"的，human 没有回合可等，等不到收尾会永久挂住）。
+     * 也没有项目/图片/队列语义（human 无 projects；images 会被后端 400）。
+     */
+    if ((agent.kind ?? "ai") === "human") {
+      await sendHumanText(text);
+      return;
+    }
     if (!busyRef.current) {
       setTurnStep(1);
       turnStartedAtRef.current = Date.now();
@@ -5140,20 +5328,28 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 这样 App 不需要碰 Composer 的 palette 状态。
    */
   const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+  /*
+   * human 会话只给通用命令（0038 architect 拍板）：/compact /model /thinking /abort 是
+   * AI 语义（模型/回合/压缩，human 会话里不工作也不该宣传）；/name /new /copy /export 通用保留。
+   */
   const COMMANDS: ComposerCommand[] = [
-    { key: "/compact", label: "/compact", hint: "压缩上下文（Pi 原生 compact）", disabled: draftMode, run: () => void compactNow() },
-    { key: "/model", label: "/model", hint: "切换本会话模型", disabled: draftMode, run: () => void openModelPalette() },
-    { key: "/thinking", label: "/thinking", hint: "切换思考级别", disabled: draftMode,
-      run: () => THINKING_LEVELS.map((level) => ({
-        key: level, label: level,
-        hint: meta?.thinkingLevel === level ? "当前" : "思考级别",
-        run: () => { void applyThinking(level); },
-      })) },
+    ...(agent?.kind !== "human" ? [
+      { key: "/compact", label: "/compact", hint: "压缩上下文（Pi 原生 compact）", disabled: draftMode, run: () => void compactNow() },
+      { key: "/model", label: "/model", hint: "切换本会话模型", disabled: draftMode, run: () => void openModelPalette() },
+      { key: "/thinking", label: "/thinking", hint: "切换思考级别", disabled: draftMode,
+        run: () => THINKING_LEVELS.map((level) => ({
+          key: level, label: level,
+          hint: meta?.thinkingLevel === level ? "当前" : "思考级别",
+          run: () => { void applyThinking(level); },
+        })) },
+    ] : []),
     { key: "/name", label: "/name <名称>", hint: "重命名会话", disabled: draftMode, run: () => composerRef.current?.setText("/name ") },
     { key: "/new", label: "/new", hint: "新建会话", disabled: draftMode, run: () => void newSessionCommand() },
     { key: "/copy", label: "/copy", hint: "复制最后一条回复", disabled: draftMode, run: copyLastAssistant },
     { key: "/export", label: "/export", hint: "导出为 Markdown", disabled: draftMode, run: exportMarkdown },
-    { key: "/abort", label: "/abort", hint: "打断当前回复（Esc）", disabled: draftMode, run: () => void stop() },
+    ...(agent?.kind !== "human" ? [
+      { key: "/abort", label: "/abort", hint: "打断当前回复（Esc）", disabled: draftMode, run: () => void stop() },
+    ] : []),
   ];
 
   /** 草稿态拒绝执行命令时的说明：/new 是“已经在新会话里”，其余是“发送后才有会话可操作”。 */
@@ -5545,6 +5741,9 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   /** 所有者 Agent 对象；列表里查不到就用最小形状（id 当名字），**不猜**别的 Agent 的显示名。 */
   const agentFor = (agentId: string | undefined): Agent | undefined => {
     if (agentId === undefined) return agent;
+    // 0038：human 实体（u-…）不在 agents（派生时滤掉）——先查实体名册拿真名，再回最小形状。
+    const entity = entities.find((entry) => entry.id === agentId);
+    if (entity !== undefined) return entity;
     return agents.find((entry) => entry.id === agentId) ?? { id: agentId, name: agentId };
   };
   /** 当前打开的会话：上面 `findSessionRow(groups, sessionId)` 已算好（跨项目查找，唯一一处）。 */
@@ -5842,6 +6041,32 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 </Row>
               ))}
             </div>
+            {/*
+              * 用户组（0038 · T4a）：助手在上 / 分隔线 / 用户在下（用户原话；reviewer 纠正过顺序）。
+              * **必须在 agent-rows 滚动容器之外**（与 rooms-entry 同一理由）：
+              * `[data-shot-mask="agent-rows"] [role="button"]` 是 6 个测试文件的"第一个助手行"锚点，
+              * 用户行若进容器会把它顶到第一，全部点错而红（0038 活性实测：T1a + 首行点击双双红）。
+              * 无 human 时不渲染（结构性缺席：不画空组、不画恒在分隔线——老 fixture 零行为差）。
+              * 用户行无 actions（配置/删除是 AI 行语义，删 human 会被后端拒）。
+              */}
+            {entities.some((entry) => entry.kind === "human") && (
+              <div data-testid="user-rows" className="shrink-0 border-t border-nav-line px-2 pb-2 pt-1">
+                <p className="px-1 pb-1 text-micro font-medium text-nav-muted">用户</p>
+                <div className="space-y-0.5">
+                  {/* T4a 事实：entities 里的 human 只有 owner 本人（ensureOwnerEntity 是唯一 human 来源），
+                      故显示名恒「我」。将来出现非本人 human 时，这里要换成显式判据（后端下发 isSelf），
+                      不要拿 id 前缀猜。 */}
+                  {entities.filter((entry): entry is Agent & { kind: "human" } => entry.kind === "human").map((entry) => (
+                    <Row key={entry.id} testId={`user-row-${entry.id}`} selected={agent?.id === entry.id}
+                      onClick={() => void selectHuman(entry)}>
+                      {/* human 实体（T1）无 avatar 字段 → null；形状与 UserAvatar 的 profile.avatar 不同源，不硬转。 */}
+                      <UserAvatar profile={{ id: entry.id, name: "我", avatar: null }} size={22} />
+                      <span className="min-w-0 flex-1 truncate">我</span>
+                    </Row>
+                  ))}
+                </div>
+              </div>
+            )}
           </ResizeColumn>
         </>
       )}
@@ -6139,9 +6364,19 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                   且违背 G10「没用过的功能不占位」；失败态仍由 LazyPanel 的错误边界接管。 */}
               {caps.canAdmin && sessionSurface !== "loading" && (
                 <LazyPanel loading={null}>
-                  <GuestOwnerGroup agentId={agent?.id} onOpen={(openAgentId, openSessionId) => {
+                  <GuestOwnerGroup onOpen={(openAgentId, openSessionId) => {
                     const owner = agentFor(openAgentId);
                     if (owner !== undefined) void openSession(owner, openSessionId);
+                  }} onOpenInviteEdit={(inviteId) => {
+                    // 0039（T4c）：组头「设置」→ 打开设置·访客并展开该码的编辑表单（焦点码一次性下发）。
+                    setSettingsOpen(true);
+                    setSettingsSection("guest");
+                    setGuestFocusInvite(inviteId);
+                  }} onOpenUserConfig={(userId) => {
+                    // 0041（B4 · D2）：用户行「去设置」→ 打开设置·访客并展开该用户的配置（焦点用户一次性下发）。
+                    setSettingsOpen(true);
+                    setSettingsSection("guest");
+                    setGuestFocusUser(userId);
                   }} />
                 </LazyPanel>
               )}
@@ -6580,12 +6815,13 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
          * 放在容器最顶（owner/guest 条件块之前的中性位置）：owner 块不渲染访客分支。
          * alreadyMember:true / 非房间码 / 探测失败 / 用户关闭 → 都不渲染（结构性不存在）。
          */}
-        {guestTransport && guestJoinRoom !== undefined && !guestJoinDismissed && (
+        {guestTransport && guestJoinData !== undefined && !guestJoinDismissed && (
           <div role="alert" data-testid="guest-join-banner"
             className="flex shrink-0 items-center gap-2 border-b border-line bg-sunken px-4 py-2 text-meta text-ink-700">
             <AppIcon name="info" size={14} className="shrink-0" aria-hidden="true" />
+            {/* 0040（F4 修）：列**全部**目标房名（多房码一次 join 全加；不再只显示第一间）。 */}
             <span className="min-w-0 flex-1">
-              你在打开房间「{guestJoinRoom.title}」，还没有加入
+              你在打开房间「{guestJoinData.rooms.map((room) => room.title).join("、")}」，还没有加入
               {guestJoinError !== undefined && <span className="text-danger">（{guestJoinError}）</span>}
             </span>
             <Button size="sm" variant="primary" className="shrink-0" data-testid="guest-join-banner-confirm"
@@ -6601,41 +6837,69 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           </div>
         )}
         {/* 0020：访客在房间 → 房间视图（lazy，主 chunk 只多一个 lazy 引用 + 本处分派）。 */}
-        {guestTransport && guestRoomActive && guestRoomDetected !== undefined && (
+        {guestTransport && activeRoom !== undefined && (
           <LazyPanel loading={<div className="flex h-full items-center justify-center"><Spinner size={16} /></div>}>
             <GuestRoom
-              room={guestRoomDetected}
+              room={activeRoom}
               principal={principal}
               live={guestLive}
-              onBackToSessions={() => { guestRoomDismissed.current = true; setGuestRoomActive(false); }}
-              onOpenSession={(_openAgentId, openSessionId) => {
-                // 0033：访客从房间会话抽屉打开自己的私聊——退出房间视图、按 sessionId 打开
+              onBackToSessions={() => { guestRoomDismissed.current = true; setActiveRoomId(undefined); }}
+              {...(guestRooms.length > 1 ? { onSwitchRoom: () => setRoomSwitcherOpen(true) } : {})}
+              onOpenSession={(openAgentId, openSessionId, openTitle) => {
+                // 0033：访客从房间会话抽屉/成员私聊打开——退出房间视图、按 sessionId 打开
                 // GuestConversation（Q3 隔离：不进访客普通会话列表，只是直接打开视图）。
+                // 0037（reviewer 0010 A-7/B-5）：agentId 不再丢——走 openSession，其访客分支
+                // setAgent(agentFor(openAgentId))，头图/作者名/焦点跟对人（此前 agents[0] 兜底：
+                // 点不同 agent 显示错头像/错名，且 sendFocus 拿旧 agentId+新 sessionId 发焦点）。
+                // agentFor 查不到（房间成员不在访客 scope）→ {id, name: id} 诚实降级（不猜名）。
                 guestRoomDismissed.current = true;
-                setGuestRoomActive(false);
-                setSessionId(openSessionId);
+                setActiveRoomId(undefined);
+                setGuestRoomSessionMeta({ sessionId: openSessionId, ...(openTitle !== undefined ? { title: openTitle } : {}) });
+                const owner = agentFor(openAgentId);
+                if (owner !== undefined) void openSession(owner, openSessionId);
               }} />
           </LazyPanel>
         )}
+        {/* 「我的房间」切换器（0040 · T6b）：唯一入口的列表（guest-open-room / 对话区房钮 / 房内标题三个触点，
+            >1 间才可达——1 间永远直接进）。选中态高亮当前房；选择即进（GuestRoom 换 prop 自行重拉）。 */}
+        {roomSwitcherOpen && (
+          <Modal title="我的房间" onClose={() => setRoomSwitcherOpen(false)} width={360}>
+            <div data-testid="guest-rooms-switcher" className="flex flex-col gap-0.5">
+              {guestRooms.map((room) => (
+                <ClickableRow key={room.id} shape="row"
+                  data-testid={`guest-rooms-switcher-item-${room.id}`}
+                  aria-current={room.id === activeRoomId ? "true" : undefined}
+                  onClick={() => { guestRoomDismissed.current = false; setActiveRoomId(room.id); setRoomSwitcherOpen(false); }}
+                  className={`min-h-11 px-2 sm:min-h-9 ${room.id === activeRoomId ? "bg-wash-chip" : ""}`}>
+                  <span className="min-w-0 flex-1 truncate">{room.title}</span>
+                  {room.id === activeRoomId && (
+                    <AppIcon name="check" size={14} className="shrink-0 text-accent" aria-label="当前房间" />
+                  )}
+                  <AppIcon name="chevron-right" size={12} className="shrink-0 text-ink-300" />
+                </ClickableRow>
+              ))}
+            </div>
+          </Modal>
+        )}
         {/* B3：访客用同一个对话区组件（MessageView + 同一套流式状态机），不是第二套界面。 */}
-        {guestTransport && !(guestRoomActive && guestRoomDetected !== undefined) && sessionId !== undefined && (
+        {guestTransport && activeRoom === undefined && sessionId !== undefined && (
           <LazyPanel loading={<div className="flex h-full items-center justify-center"><Spinner size={16} /></div>}>
             <GuestConversation
               principal={principal}
               sessionId={sessionId}
               live={guestLive}
               refreshKey={guestRefreshKey}
-              title={guestTitleOf(groups, sessionId)}
+              title={guestTitleOf(groups, sessionId, guestRoomSessionMeta)}
               agentId={agent?.id ?? ""}
               agentName={agent?.name ?? "助手"}
               filesOpen={panelOpen}
               canWrite={caps.canWrite}
               onToggleFiles={() => setPanelOpen(!panelOpen)}
-              room={guestRoomDetected ?? null}
-              onOpenRoom={() => { guestRoomDismissed.current = false; setGuestRoomActive(true); }} />
+              room={guestRoomEntry}
+              onOpenRoom={() => { openRoomEntry(); }} />
           </LazyPanel>
         )}
-        {guestTransport && !(guestRoomActive && guestRoomDetected !== undefined) && sessionId === undefined && (
+        {guestTransport && activeRoom === undefined && sessionId === undefined && (
           <>
             <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-4">
               <span data-testid="guest-identity" className="flex min-w-0 items-center gap-1 truncate text-micro text-ink-700">
@@ -6646,9 +6910,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 <AppIcon name="layout-sidebar-right" size={14} />文件
               </Button>
               {/* 0020：离开房间后未选会话（空态）也能回房——否则只能刷新才能回去。 */}
-              {guestRoomDetected !== undefined && (
-                <Button size="sm" data-testid="guest-open-room" onClick={() => { guestRoomDismissed.current = false; setGuestRoomActive(true); }}>
-                  <AppIcon name="users" size={14} />{guestRoomDetected.title}
+              {/* 房间入口（0040）：0 间不显示（A4）；1 间 label=房名直接进；>1 label=「我的房间」开切换器。 */}
+              {guestRoomEntry !== null && (
+                <Button size="sm" data-testid="guest-open-room" onClick={() => { openRoomEntry(); }}>
+                  <AppIcon name="users" size={14} />{guestRoomEntry.title}
                 </Button>
               )}
               <Button size="sm" data-testid="guest-logout" onClick={() => {
@@ -7365,8 +7630,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 </span>
               </div>
             )}
-            <div data-testid="composer-dock" className={`${isMobile ? "hidden" : ""} px-1 pb-1`}>
-              <SessionBar totals={sessionTotals}
+            {/* human 会话不渲染 SessionBar（0038）：turn 步骤/模型/payload/添加图片全是 AI 语义，human 没有回合也没有模型。 */}
+            {agent?.kind !== "human" && (
+              <div data-testid="composer-dock" className={`${isMobile ? "hidden" : ""} px-1 pb-1`}>
+                <SessionBar totals={sessionTotals}
                 {...(meta?.context !== undefined ? { context: meta.context } : {})}
                 {...(meta?.payload !== undefined ? { payload: { estimated: meta.payload.effective ?? meta.payload.estimated, limit: meta.payload.limit } } : {})}
                 {...(runFacts.lastTurn[sessionId ?? ""] !== undefined ? { turnId: runFacts.lastTurn[sessionId ?? ""]!.turnId } : {})}
@@ -7377,7 +7644,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                  * （实测：SessionBar 有「添加图片」、页面只有一个 file input、那个 input 不归它）。
                  */
                 onAttachImage={() => composerRef.current?.pickFiles()} />
-            </div>
+              </div>
+            )}
             {/* 模型 A：单容器 composer（chat.md §3.5）；palette 与未来横幅都属于这个对象。 */}
             {/* 失败残留（Task 0014 · S11）：发送被拒/网络错误时留在这里，不被随后的重新拉取冲掉。
                 与排队区同一容器（"输入区是一个对象"，frontend-spec §5）；下一次发送或切会话才清。 */}
@@ -7429,7 +7697,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               onRemoveCommentRef={(id) => setCommentRefs((prev) => removeCommentRef(prev, id))}
               busy={busy}
               isMobile={isMobile}
-              showAttachButton={isMobile || sessionTotals.turns === 0}
+              showAttachButton={agent?.kind !== "human" && (isMobile || sessionTotals.turns === 0)}
               canWrite={caps.canWrite}
               draftMode={draftMode}
               /* 发送钮可用性：**有没有文字只有 Composer 知道**，所以只告诉它"文字之外"的条件
@@ -7534,6 +7802,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           <LazyPanel>
             <SettingsSurface section={settingsSection} onSection={setSettingsSection} selection={selectionPrefs} onSelection={setSelectionPrefsAndPersist}
               agents={agents} theme={theme} onTheme={setTheme}
+              guestFocusInviteId={guestFocusInvite} onGuestFocusConsumed={() => setGuestFocusInvite(undefined)}
+              guestFocusUserId={guestFocusUser} onGuestFocusUserConsumed={() => setGuestFocusUser(undefined)}
               prefs={prefs} badges={badges} viewport={viewportWidth} onPrefs={setPrefs}
               onPrefsReset={() => setPrefs(parsePrefs({}))}
               onBadges={setBadges} onBadgesReset={() => setBadges(BADGE_DEFAULTS)}
@@ -7546,6 +7816,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           <LazyPanel>
             <SettingsSurface section={settingsSection} onSection={setSettingsSection} selection={selectionPrefs} onSelection={setSelectionPrefsAndPersist}
               agents={agents} theme={theme} onTheme={setTheme}
+              guestFocusInviteId={guestFocusInvite} onGuestFocusConsumed={() => setGuestFocusInvite(undefined)}
+              guestFocusUserId={guestFocusUser} onGuestFocusUserConsumed={() => setGuestFocusUser(undefined)}
               prefs={prefs} badges={badges} viewport={viewportWidth} onPrefs={setPrefs}
               onPrefsReset={() => setPrefs(parsePrefs({}))}
               onBadges={setBadges} onBadgesReset={() => setBadges(BADGE_DEFAULTS)}

@@ -14,7 +14,9 @@ import { join } from "node:path";
 import { installHome } from "../src/home.ts";
 import { startOn } from "./server-harness.mjs";
 import { closeGuestDb } from "../src/guest/db.ts";
-import { PATH_RULES, pathPolicy, pathPolicyFor, pathSubjectOf } from "../src/authorize/path.ts";
+import {
+  PATH_RULES, enforcedChannels, expandAbsolutePattern, isAbsolutePattern, pathPolicy, pathPolicyFor, pathSubjectOf,
+} from "../src/authorize/path.ts";
 import { decideToolCall } from "../src/tool-guard.ts";
 import { TURN_ORIGIN_ENTRY } from "../src/turn-origin.ts";
 
@@ -185,7 +187,10 @@ test("工具 read/grep：guest 读 config/state/users → block（理由带 rule
     "主人读 config 不受限");
 });
 
-test("工具 bash 的读方向：guest-runner `cat config/models.json` → block；`cat 自己项目源码` → 放行", () => {
+test("工具 bash 的读方向：guest-runner `cat config/models.json` → block；`cat 自己项目源码` → 放行", async () => {
+  // 0073 · B2：角色按 user grants——gu-2 落 runner 的 agent grant（userRoleOf 读它）。
+  const { createGrant } = await import("../src/grants.ts");
+  createGrant({ resourceType: "agent", resourceId: "a", principalType: "user", principalId: "gu-2", role: "runner" });
   const runner = [originEntry({ kind: "guest", userId: "gu-2", inviteId: "inv-runner" })];
   const cwd = "/tmp/external-project";
   const denied = decideToolCall({
@@ -255,4 +260,86 @@ test("pathSubjectOf：anonymous-local→owner、登录 owner→owner、访客/�
   assert.deepEqual(pathSubjectOf({ kind: "anonymous" }), { kind: "none" });
   // canSee 的 {type:"path"} 分发到同一函数。
   assert.equal(pathPolicyFor({ kind: "anonymous-local" }, "write", { path: join(home, "config", "models.json"), roots: [] }).allowed, true);
+});
+
+// ── 0067 · A2：绝对路径 pattern（家目录之外才有边界）─────────────────────
+
+test("A2 pattern 形态：不带前缀=相对 LIFEOS home；~ / $HOME / ${HOME} / /abs = 绝对", () => {
+  assert.equal(isAbsolutePattern("config/**"), false);
+  assert.equal(isAbsolutePattern(".lifeos-worktree.json"), false);
+  assert.equal(isAbsolutePattern("~/.ssh/**"), true);
+  assert.equal(isAbsolutePattern("$HOME/.ssh/**"), true);
+  assert.equal(isAbsolutePattern("${HOME}/.ssh/**"), true);
+  assert.equal(isAbsolutePattern("/etc/**"), true);
+
+  const osHome = "/fake/os-home";
+  assert.equal(expandAbsolutePattern("~/.ssh/**", osHome), "/fake/os-home/.ssh/**");
+  assert.equal(expandAbsolutePattern("$HOME/.ssh/**", osHome), "/fake/os-home/.ssh/**");
+  assert.equal(expandAbsolutePattern("${HOME}/.ssh/**", osHome), "/fake/os-home/.ssh/**");
+  assert.equal(expandAbsolutePattern("/etc/hosts", osHome), "/etc/hosts");
+});
+
+test("A2 凭据规则：agent/guest 读 ~/.ssh 与 ~/.netrc 被拒（带 rule id）；owner 放行", () => {
+  const osHome = "/fake/os-home";                       // 只做字符串判定，不读盘
+  const sshKey = join(osHome, ".ssh", "id_rsa");
+  const netrc = join(osHome, ".netrc");
+  const opts = { home, osHome };
+
+  for (const target of [sshKey, netrc]) {
+    for (const subject of [AGENT, GUEST, NONE]) {
+      const decision = pathPolicy(subject, "read", { path: target, roots: [] }, opts);
+      assert.equal(decision.allowed, false, `${subject.kind} 读 ${target} 必须拒`);
+      assert.match(decision.reason, /命中规则 credentials-(ssh|netrc)/, "拒绝理由要带 rule id");
+    }
+    assert.equal(pathPolicy(OWNER, "read", { path: target }, opts).allowed, true, "主人放行（表里 owner: rw）");
+    // 写方向同一张表
+    assert.equal(pathPolicy(AGENT, "write", { path: target }, opts).allowed, false);
+    assert.equal(pathPolicy(OWNER, "write", { path: target }, opts).allowed, true);
+  }
+
+  // 前缀相似但不是 `.ssh`：不许误伤
+  assert.equal(pathPolicy(AGENT, "read", { path: join(osHome, ".sshx", "id_rsa") }, opts).allowed, true);
+  // 家目录内的规则不被绝对规则影响（矩阵不回归已在既有用例）
+  assert.equal(pathPolicy(AGENT, "read", { path: join(home, "config", "models.json") }, opts).allowed, false);
+});
+
+test("A2 家目录外没有命中绝对规则时行为不变：owner/agent 放行", () => {
+  const osHome = "/fake/os-home";
+  const decision = pathPolicy(AGENT, "read", { path: join(osHome, "Documents", "x.txt") }, { home, osHome });
+  assert.equal(decision.allowed, true);
+});
+
+// ── 0067 · A4：同具体度 tie-break（更严者胜 → rule id 字典序）= 与表序无关 ──
+
+test("A4 同具体度：两种注入顺序判定相同，且更严者胜", () => {
+  const rule = (id, access) => ({
+    id, pattern: "x/*/y",
+    allow: { owner: access, agent: access, guest: access, none: access },
+    channels: enforcedChannels(), why: "tie-break 测试",
+  });
+  const loose = rule("a-loose", "rw");
+  const strict = rule("b-strict", "none");
+  const target = join(home, "x", "q", "y");
+
+  const one = pathPolicy(AGENT, "read", { path: target }, { home, rules: [loose, strict], osHome: "/fake" });
+  const two = pathPolicy(AGENT, "read", { path: target }, { home, rules: [strict, loose], osHome: "/fake" });
+  assert.equal(one.allowed, false, "更严者（none）必须胜出");
+  assert.equal(two.allowed, false, "换顺序结果不变（不再取决于表序）");
+  assert.equal(one.reason, two.reason, "同一路径的拒绝理由也必须一致");
+  assert.match(one.reason, /命中规则 b-strict/);
+});
+
+test("A4 不同具体度：仍是最具体命中（tie-break 不改变原有优先级）", () => {
+  const rule = (id, pattern, access) => ({
+    id, pattern,
+    allow: { owner: access, agent: access, guest: access, none: access },
+    channels: enforcedChannels(), why: "specificity 测试",
+  });
+  const broad = rule("a-broad", "x/**", "none");
+  const narrow = rule("b-narrow", "x/*/y", "rw");
+  const target = join(home, "x", "q", "y");
+  for (const rules of [[broad, narrow], [narrow, broad]]) {
+    assert.equal(pathPolicy(AGENT, "read", { path: target }, { home, rules, osHome: "/fake" }).allowed, true,
+      "更具体的那条（x/*/y）必须压过 x/**，与顺序无关");
+  }
 });

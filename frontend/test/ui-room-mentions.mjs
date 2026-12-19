@@ -239,6 +239,7 @@ async function guestSection(browser) {
     if (path === "/api/guest/scopes") return json(route, { items: [{ agentId: "lifeosagent", agentName: "Life OS Agent", projectId: "workspace", projectName: "workspace" }] });
     if (path === "/api/guest/sessions") return json(route, { items: [] });
     if (path === "/api/agents") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life OS Agent", defaultProjectId: "workspace" }] });
+    if (path === "/api/entities") return json(route, { items: [{ schemaVersion: 1, id: "lifeosagent", name: "Life OS Agent", defaultProjectId: "workspace" }].map((entry) => ({ ...entry, kind: "ai" })) });
     if (path === "/api/profile") return json(route, { id: "usr_owner", name: "房主" });
     return json(route, {});
   });

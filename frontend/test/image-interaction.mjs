@@ -129,6 +129,7 @@ async function fixture({ width = 390, height = 844, attachment }) {
     const url = new URL(route.request().url());
     const path = url.pathname;
     if (path === "/api/agents") return json(route, { items: [AGENT] });
+    if (path === "/api/entities") return json(route, { items: [AGENT].map((entry) => ({ ...entry, kind: "ai" })) });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [PROJECT] });
     if (/\/groups$/.test(path)) return json(route, { items: [{ project: PROJECT, sessions: [ROW] }] });
     if (/\/sessions$/.test(path)) return json(route, { items: [ROW] });

@@ -11,7 +11,12 @@ import type { SessionRow as SessionRowData } from "../../../src/session-rows.ts"
 import type { AgentAvatarSpec } from "../views/agent-avatar";
 import type { UserProfile } from "../views/user-avatar";
 
-export type Agent = { id: string; name: string; description?: string; avatar?: AgentAvatarSpec };
+export type Agent = { id: string; name: string; description?: string; avatar?: AgentAvatarSpec;
+  /**
+   * 实体种类（0038 · T4a）：`"ai"` = 助手，`"human"` = 人（`/api/entities` 下发）。
+   * 缺省按 ai（guest workspace 映射与老缓存不带 kind）；判据不猜 id 前缀，只认这个字段。
+   */
+  kind?: "ai" | "human"; };
 export type { UserProfile };
 export type Project = { id: string; name: string; isDefault: boolean; path?: string };
 export type SessionItem = SessionRowData;

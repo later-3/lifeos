@@ -55,6 +55,8 @@ export type GuestInvite = {
   /** 12 位大写字母+数字（去掉 I/L/O/U/0/1）；主人要复制，所以明文返回。 */
   code: string;
   note?: string;
+  /** 组名（0071 · T4c）：只用于显示；未命名 → undefined（前端按 `name ?? note ?? "未命名组"` 回退）。 */
+  name?: string;
   allowed: GuestScope[];
   /** 0055：邀请码包含的房（[{roomId}]；主人视角只有 id，名字由前端用 /api/rooms 映射）。 */
   rooms?: Array<{ roomId: string }>;
@@ -91,6 +93,19 @@ export type GuestUser = {
   createdAt: string;
   lastSeenAt?: string;
   disabledAt?: string;
+};
+
+/**
+ * 主人列表里的一行用户（0041 · B4，D1 拍板形状一字不差）：基本字段 + **用户自己的授权事实**。
+ *
+ * - `scopes`/`role` 是 **grants 的投影**（0073：权限在人不在码），不是他那个邀请码的默认值；
+ * - `rooms` 是房间 id 数组（成员事实源）；邀请码上的 `rooms`（`{roomId}` 对象数组）是入场券默认值，两者不同形；
+ * - 访客侧端点（register/login/me）的 `user` **不带**这三个字段——只有 owner 列表下发，所以类型分开。
+ */
+export type GuestOwnerUser = GuestUser & {
+  scopes: GuestScope[];
+  role: GuestInviteRole;
+  rooms: string[];
 };
 
 /** `GET /api/guest/me`：访客自己 + 他能看到的邀请码元信息（不含别的用户）。 */
@@ -440,16 +455,46 @@ export const guestApi = {
   /** 撤销：新注册停止；已有 token 不自动失效（契约 §1）。 */
   revokeInvite: async (id: string): Promise<GuestInvite> =>
     request<GuestInvite>(`/api/guest/invites/${encodeURIComponent(id)}/revoke`, { method: "POST" }),
+  /**
+   * 主人直接添加访客（0039 · T4b · 0071 契约）：`POST /api/guest/users {inviteId, username, email}`。
+   * 错误（400 缺字段 / 404 invite_not_found / 409 invite_invalid 撤销·过期·用尽 / 409 user_exists）
+   * 由 request() 的同一错误信封抛出，调用方行内展示。
+   */
+  createUser: async (input: { inviteId: string; username: string; email: string }): Promise<GuestUser> => {
+    const body = await request<{ user?: GuestUser }>("/api/guest/users", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+    if (body.user === undefined) throw new Error("响应缺少 user");
+    return body.user;
+  },
 
   deleteInvite: async (id: string): Promise<void> => {
     await request<unknown>(`/api/guest/invites/${encodeURIComponent(id)}`, del());
   },
 
-  listUsers: async (inviteId?: string): Promise<GuestUser[]> => {
+  listUsers: async (inviteId?: string): Promise<GuestOwnerUser[]> => {
     const query = inviteId === undefined ? "" : `?invite=${encodeURIComponent(inviteId)}`;
-    const body = await request<{ items?: GuestUser[] }>(`/api/guest/users${query}`);
+    const body = await request<{ items?: GuestOwnerUser[] }>(`/api/guest/users${query}`);
     return body.items ?? [];
   },
+
+  /**
+   * 全量替换用户授权（0041 · B4 · 后端 0073 PATCH scopes）：空数组 = 收回全部；
+   * `role` 缺省时后端保留该用户当前角色（全行同值语义在后端）。
+   * 幂等（全量替换），失败可安全重试；响应回显替换后的值（保存后仍以列表重拉为准）。
+   */
+  updateUserScopes: async (id: string, input: { scopes: GuestScope[]; role?: GuestInviteRole }): Promise<{ ok: true; scopes: GuestScope[]; role: GuestInviteRole }> =>
+    request<{ ok: true; scopes: GuestScope[]; role: GuestInviteRole }>(
+      `/api/guest/users/${encodeURIComponent(id)}/scopes`, patch(input)),
+
+  /**
+   * 全量替换用户房间成员（0041 · B4 · 后端 0073 PATCH rooms）：空数组 = 退出全部房间。
+   * 逐房校验存在性（不存在 400）；幂等，失败可安全重试。
+   */
+  updateUserRooms: async (id: string, input: { rooms: string[] }): Promise<{ ok: true; rooms: string[] }> =>
+    request<{ ok: true; rooms: string[] }>(
+      `/api/guest/users/${encodeURIComponent(id)}/rooms`, patch(input)),
 
   setUserEnabled: async (id: string, enabled: boolean): Promise<GuestUser> =>
     request<GuestUser>(`/api/guest/users/${encodeURIComponent(id)}/${enabled ? "enable" : "disable"}`, { method: "POST" }),

@@ -548,6 +548,7 @@ export function RoomView({ roomId, agents, profile, canAdmin, liveEvents, onRead
             const [, userId] = ownerPrincipal.split(":");
             return nameOfPrincipal("user", userId ?? ownerPrincipal);
           }}
+          emptyHint="还没有会话。在公屏 @ 一个 Agent 开始，或从成员条点头像开私聊。"
           onOpen={(agentId, sessionId) => { setSessionsOpen(false); onOpenSession(agentId, sessionId); }}
           onClose={() => setSessionsOpen(false)} />
       )}

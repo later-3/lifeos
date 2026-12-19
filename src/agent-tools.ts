@@ -15,7 +15,7 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import { archiveAgent, createAgent, readAgent } from "./agents.ts";
+import { archiveAgent, createAgent, ensureOwnerEntity, readAgent } from "./agents.ts";
 import { createFeature, addFeatureMember, addFeatureTask } from "./features.ts";
 import { readSharedFeature } from "./feature.ts";
 import { setSessionScope, validateScope } from "./session-scope.ts";
@@ -38,6 +38,7 @@ import { appendChildLink, childLinksFromBranch } from "./child-link.ts";
 import { originsOf, lastOriginOf, type TurnOrigin } from "./turn-origin.ts";
 import { canSee } from "./authorize/index.ts";
 import { readGuestSessionLink } from "./guest/sessions.ts";
+import { appendHumanMessage } from "./human-session.ts";
 import { deliverToOwner } from "./human-session.ts";
 import { approveUser } from "./guest/users.ts";
 import { extendUserTokens } from "./guest/tokens.ts";
@@ -54,7 +55,7 @@ import {
   newCallId, openCallsForParent, readCalls, registerCall,
   type DelegateCall, type DelegateChild,
 } from "./delegate-coordination.ts";
-import { getSession, currentTurnIdOf, projectIdOfSession, queueSessionInput, reserveTurn, runTurn, sessionExists, resumeQueue } from "./agent-host.ts";
+import { findSessionFile, getSession, currentTurnIdOf, projectIdOfSession, queueSessionInput, reserveTurn, runTurn, sessionExists, resumeQueue } from "./agent-host.ts";
 import {
   effectiveMarkersOf, fallbackTextOf, markReceiptDeliveryFailed, PENDING_RECEIPT_ENTRY,
   receiptStateOf, recordPendingReceipt, settlePendingReceipt, unsettledOf,
@@ -1289,7 +1290,8 @@ export function createAgentTools(ctx: ToolContext) {
       if (effective.kind === "guest" && effective.userId !== userId) {
         throw new Error("forbidden: 访客触发的轮次只能给自己建私聊（不能替别人建）。");
       }
-      const created = await createRoomDm({ roomId, agentId: ctx.agentId, requester: effective });
+      // 0069：目标与属主分开——`agentId` 是跑 DM 的 agent，`target` 是"这条私聊给谁"。
+      const created = await createRoomDm({ roomId, agentId: ctx.agentId, target: { kind: "user", userId }, requester: effective });
       if (!created.ok) throw new Error(`${created.code}: ${created.message}`);
       // P2-5：显式传 origin（不是 USER_ORIGIN）——访客触发就是 guest，房主就是 user，agent 就是 agent。
       const verdict = await queueSessionInput(
@@ -4090,6 +4092,69 @@ export function createAgentTools(ctx: ToolContext) {
     },
   });
 
+  /*
+   * 代我回复（T5b · 0075）：在「属主 = 我的 human 实体」的会话里，**以那个人的身份**发言。
+   *
+   * 与 `lifeos_message_owner` 的边界（reviewer 0012 T5-3）：那边是 AI→人（assistant 侧投递、单向）；
+   * 这边是**代替人**对第三方说话（user 侧消息，作者=那个人，对外会被当成"人在回"）。方向与作者都相反，
+   * 扩成一个工具会让描述自相矛盾——所以新工具、底层同一写入口 `appendHumanMessage`。
+   *
+   * 判据（唯一授权条件；不按 lane、不按"任何 human 会话"）——两段校验，顺序即安全边界：
+   *   ① guest_sessions 有行 → 只允许 `link.agentId === 我的 human id`（访客↔我）；别人的 → guest_session_forbidden；
+   *   ② 非访客会话 → 必须落在我名下（getSession 装载得到；Pi 延迟落盘，不用 findSessionFile）；
+   *      装载不到（ai 会话 / 别人的 human 名下）→ not_my_human_session。
+   * origin 固定 `{kind:"user"}`——以人的身份，不带工具/Agent 痕迹（对外只显「我」，用户拍板）。
+   * 留痕：Pi 自带 tool call 记录 + `human_bridge_reply` 审计一行（detail 只写 sessionId）。
+   */
+  const bridgeReply = defineTool({
+    name: "lifeos_bridge_reply",
+    label: "Reply as the owner in their own conversation",
+    description:
+      "Reply AS THE OWNER (the human) inside one of their own conversations, so external participants see the human replying. "
+      + "Only conversations owned by YOUR human entity qualify (guest conversations with you count; other agents' or AI sessions do not). "
+      + "The message is written as a user-side entry attributed to the owner — no model runs, no turn. "
+      + "Do not use it to impersonate anyone else, and do not use lifeos_message_owner for this (that one is AI→owner, one-way).",
+    promptSnippet: "Reply as the owner in their own conversation",
+    parameters: Type.Object({
+      sessionId: Type.String({ description: "Session id owned by your human entity." }),
+      text: Type.String({ description: "Message text to write as the owner (non-empty, <= 64KB)." }),
+    }),
+    async execute(_toolCallId, params) {
+      const sessionId = params.sessionId.trim();
+      const text = params.text.trim();
+      const ownerId = (await ensureOwnerEntity()).id;
+      // ① 访客会话：只允许"拜访的是我"的那些；别人的访客会话一律拒（不开新口子）。
+      const link = readGuestSessionLink(sessionId);
+      if (link !== undefined && link.agentId !== ownerId) {
+        throw new Error(`guest_session_forbidden: 会话 ${sessionId} 是别的 Agent（${link.agentId}）的访客会话——只能代你自己的 human 实体发言。`);
+      }
+      // ② 非访客会话：必须落在我名下（owner 的 human 会话不经 guest 通道，无 guest_sessions 行）。
+      //    Pi 延迟落盘：未发消息的会话没有文件——findSessionFile 会把"刚建未说话"的会话误判为不存在，
+      //    所以存在性用 getSession 装载判定。
+      const state = await getSession(ownerId, sessionId);
+      if (state === undefined) {
+        throw new Error(`not_my_human_session: 会话 ${sessionId} 不属于你的 human 实体——只能代你自己的 human 实体发言。`);
+      }
+      // ③ 文本：非空 + 上限沿用 server.ts:1560 的 64KB（同值同写法；不另定新数，§3.13）。
+      if (text === "") {
+        throw new Error("invalid_request: text 不能为空");
+      }
+      if (text.length > 64 * 1024) {
+        throw new Error("invalid_request: text 超过 64KB（与 server.ts 的文本上限同值）");
+      }
+      const written = appendHumanMessage({
+        agentId: ownerId, sessionId, text, session: state,
+        origin: { kind: "user" },          // 以人的身份（对外只显「我」；不带工具/Agent 痕迹）
+      });
+      recordAudit({ action: "human_bridge_reply", sessionId });
+      return {
+        content: [{ type: "text" as const, text:
+          `Replied as the owner in session ${sessionId} (message ${written.messageId}).` }],
+        details: { sessionId, messageId: written.messageId },
+      };
+    },
+  });
+
   const agentGrant = defineTool({
     name: GRANT_TOOL_NAME,
     label: "Grant or revoke tool permissions",
@@ -4129,6 +4194,6 @@ export function createAgentTools(ctx: ToolContext) {
     scheduleUpdate, scheduleDelete, scheduleRun, scheduleOther,
   );
   // 访客运营两件（0059）：插在 grant 之前，与 `TOOL_POLICY` 的顺序一致（agent-tools.test 的「顺序与全集一致」。
-  all.push(guestApproveUser, guestExtendToken, messageOwner, agentGrant);
+  all.push(guestApproveUser, guestExtendToken, messageOwner, bridgeReply, agentGrant);
   return all;
 }

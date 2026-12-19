@@ -163,9 +163,10 @@ async function openApp({ history = [], running = false, peerMessages = [], peerR
   const json = (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
   const focusBodies = [];
 
-  await page.route(/\/api\/agents.*$/, async (route) => {
+  await page.route(/\/api\/(?:agents|entities).*$/, async (route) => {
     const p = new URL(route.request().url()).pathname;
     if (p === "/api/agents") return json(route, { items: [AGENT, PEER_AGENT] });
+    if (p === "/api/entities") return json(route, { items: [AGENT, PEER_AGENT].map((entry) => ({ ...entry, kind: "ai" })) });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(p)) return json(route, { items: [PROJECT] });
     /*
      * `/groups` 必须给（`testing.md` 2.26）：不给 → 分组为空 → 会话行不出现 → 推的帧全落到空页面。

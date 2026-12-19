@@ -161,7 +161,7 @@ const messageRowOf = (row: Record<string, unknown>): RoomMessage => {
   };
 };
 
-function readMembers(roomId: string): RoomMember[] {
+export function readMembers(roomId: string): RoomMember[] {
   return openGuestDb()
     .prepare("SELECT * FROM room_members WHERE room_id = ? ORDER BY joined_at, principal_id")
     .all(roomId)
@@ -280,6 +280,14 @@ function memberWithDisplayName(member: RoomMember, names: ReadonlyMap<string, st
     ...member,
     displayName: names.get(`${member.principalType}:${member.principalId}`) ?? member.principalId,
   };
+}
+
+/** 一个 user/agent 主体加入的全部房间 id（0073 的用户级 PATCH rooms 用；room_members 是唯一事实）。 */
+export function roomIdsOfPrincipal(principalType: "user" | "agent", principalId: string): string[] {
+  return openGuestDb()
+    .prepare("SELECT room_id FROM room_members WHERE principal_type = ? AND principal_id = ? ORDER BY joined_at")
+    .all(principalType, principalId)
+    .map((row) => String((row as Record<string, unknown>).room_id));
 }
 
 export function readRoom(roomId: string): RoomRecord | undefined {
@@ -776,27 +784,36 @@ export type RoomSessionRecord = {
   sessionId: string;
   kind: RoomSessionKind;
   createdBy: string;
+  /** 归属键（0069）：`owner:local` / `user:<id>`；公屏与 0069 之前的存量 private 行为 undefined。 */
+  target?: string;
   createdAt: string;
 };
 
 function roomSessionRowOf(row: Record<string, unknown>): RoomSessionRecord {
+  const target = text(row, "target");
   return {
     roomId: String(row.room_id),
     sessionId: String(row.session_id),
     kind: text(row, "kind") === "public" ? "public" : "private",
     createdBy: String(row.created_by),
+    ...(target !== undefined ? { target } : {}),
     createdAt: String(row.created_at),
   };
 }
 
-/** 登记一条房间会话（唯一入口）。同一 session 重复登记幂等（ON CONFLICT DO NOTHING，append-only）。 */
+/**
+ * 登记一条房间会话（唯一入口）。同一 session 重复登记幂等（ON CONFLICT DO NOTHING，append-only）。
+ *
+ * `target`（0069）：这条会话归谁（`owner:local` / `user:<id>`），**私聊必填**——复用判据
+ * `(room, agent, created_by, target)` 里它是"给谁建的"那一维；公屏不传（无归属）。
+ */
 export function registerRoomSession(input: {
-  roomId: string; sessionId: string; kind: RoomSessionKind; createdBy: string;
+  roomId: string; sessionId: string; kind: RoomSessionKind; createdBy: string; target?: string;
 }): void {
   openGuestDb().prepare(
-    "INSERT INTO room_sessions(room_id, session_id, kind, created_by, created_at) VALUES(?, ?, ?, ?, ?)"
+    "INSERT INTO room_sessions(room_id, session_id, kind, created_by, target, created_at) VALUES(?, ?, ?, ?, ?, ?)"
     + " ON CONFLICT(session_id) DO NOTHING",
-  ).run(input.roomId, input.sessionId, input.kind, input.createdBy, nowIso());
+  ).run(input.roomId, input.sessionId, input.kind, input.createdBy, input.target ?? null, nowIso());
 }
 
 /** 一条会话的登记行（分类的**唯一**读点；未登记 → undefined，调用方按 private 处理，§11 P1-2）。 */

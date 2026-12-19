@@ -46,6 +46,23 @@ export async function loadGuestRoomSessions(roomId: string): Promise<RoomSession
   return body.items ?? [];
 }
 
+/**
+ * 建私聊（0037 · reviewer 0010 A-7）：`POST /api/rooms/:id/dm { agentId }` → 201 `{ sessionId, reused }`。
+ * 后端建/复用（0 消息的那条，复用判据 `(room, agent, created_by, target)`，rooms.md §16.1）；
+ * 前端只校验回包形状。失败（403 未登录/非成员 · 404 房间没了 · 503 会话文件占用）由 request() 的
+ * 同一套错误信封抛出，调用方行内展示 —— mock 模式不实现 /dm（与 /sessions 同先例），报错可读不静默。
+ */
+export async function createGuestRoomDm(roomId: string, agentId: string): Promise<{ sessionId: string; reused: boolean }> {
+  const body = await request<{ sessionId?: unknown; reused?: unknown }>(
+    `/api/rooms/${encodeURIComponent(roomId)}/dm`,
+    { method: "POST", body: JSON.stringify({ agentId }) },
+  );
+  if (typeof body.sessionId !== "string" || body.sessionId === "") {
+    throw new Error("建私聊失败：响应缺少 sessionId");
+  }
+  return { sessionId: body.sessionId, reused: body.reused === true };
+}
+
 /** 发言：POST → 201 `{message}`（seq 权威，组件用它替换乐观条目）。 */
 export async function sendGuestRoomMessage(roomId: string, text: string): Promise<RoomMessage> {
   const body = await request<{ message: RoomMessage }>(
@@ -92,15 +109,5 @@ export async function listGuestRooms(): Promise<GuestRoomRef[]> {
   return (body.items ?? []).map((item) => ({ id: item.id, title: item.title, createdAt: item.createdAt }));
 }
 
-/**
- * workspace.room 的取舍（R2-125）：列表里取 **createdAt 最新**的一间；空列表（未入房）→ null。
- *
- * 注意排序方向：后端 `listRoomItems` 的 SQL 是 `ORDER BY created_at, id` **升序**
- * （src/rooms/store.ts:282）—— items[0] 是最老的，不能直接取第一条，必须在这里降序比。
- * 今天一个访客至多一间房；将来可见多间时 workspace.room 单值不够，改房间列表（R3 可见性，反转条件见 01-background）。
- */
-export function latestRoomOf(items: GuestRoomRef[]): { id: string; title: string } | null {
-  if (items.length === 0) return null;
-  const newest = items.reduce((a, b) => (a.createdAt >= b.createdAt ? a : b));
-  return { id: newest.id, title: newest.title };
-}
+// 0040（T6b）：latestRoomOf 删除——workspace.room 单值不再存在，rooms[] 直接给全量列表
+// （排序方向的知识搬进 guest-workspace.ts 的 loadGuestWorkspace 注释：后端升序、前端降序）。

@@ -3,6 +3,7 @@
 // 每条失败路径都断言到 `error.code`（testing 2.2），不只看状态码。
 import { test, beforeEach, afterEach, after } from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -540,8 +541,9 @@ test("GET /api/guest/users 无参数返回全部用户（按 createdAt 倒序，
   const row = items.find((item) => item.username === "甲");
   assert.equal(row.id, first.body.user.id);
   assert.equal(row.inviteId, invite1.id, "带 inviteId（主人要知道这人从哪个码来）");
+  // 0076：每行补 scopes/role/rooms（两个 PATCH 的读面）——字段集合随之扩展（向后兼容：只加字段）。
   assert.deepEqual(Object.keys(row).sort(),
-    ["createdAt", "disabledAt", "email", "id", "inviteId", "lastSeenAt", "status", "username"],
+    ["createdAt", "disabledAt", "email", "id", "inviteId", "lastSeenAt", "role", "rooms", "scopes", "status", "username"],
     "只回公开字段（不含 token / 登录码）");
   const raw = JSON.stringify(response.body);
   assert.equal(raw.includes(invite1.code), false, "不回邀请码明文");
@@ -574,4 +576,516 @@ test("GET /api/guest/users?invite=未知码 → 空数组（不是 404）", asyn
   // 空字符串等价于"不过滤"（前端可能传空）
   const blank = await api("/api/guest/users?invite=");
   assert.equal(blank.body.items.length, 1);
+});
+
+// ── 0071：POST /api/guest/users（owner 直接加访客）+ 邀请码 name ──────────────
+
+const ownerToken = async () => {
+  const { ensureOwnerUser, issueUserSession } = await import("../src/identity.ts");
+  return issueUserSession(ensureOwnerUser().id).token;
+};
+
+test("0071-A1：owner 直接建用户 → 201 {user}（active、无 token/hash），并落 user_created 审计", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const token = await ownerToken();
+  const created = await api("/api/guest/users", {
+    method: "POST",
+    headers: { cookie: `lifeos_session=${token}` },
+    body: JSON.stringify({ inviteId: invite.id, username: "王五", email: "ww@example.com" }),
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  assert.equal(created.body.user.username, "王五");
+  assert.equal(created.body.user.status, "active", "主人亲手建 = 直接 active");
+  for (const key of ["token", "tokenHash", "hash", "password"]) {
+    assert.equal(created.body.user[key], undefined, `响应不得含 ${key}`);
+  }
+  const { openGuestDb } = await import("../src/guest/db.ts");
+  const row = openGuestDb().prepare("SELECT action FROM guest_audit WHERE action = 'user_created'").get();
+  assert.ok(row !== undefined, "user_created 必须留痕");
+});
+
+test("0071-A1：访客 Bearer 调 POST /api/guest/users → 403（guest-scoped 前缀不判主人）", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const registered = await register(invite);
+  assert.equal(registered.status, 200, JSON.stringify(registered.body));
+  const denied = await api("/api/guest/users", {
+    method: "POST",
+    headers: { authorization: `Bearer ${registered.body.token}` },
+    body: JSON.stringify({ inviteId: invite.id, username: "路人", email: "passer@example.com" }),
+  });
+  assert.equal(denied.status, 403, JSON.stringify(denied.body));
+  assert.equal(denied.body.error.code, "forbidden");
+});
+
+test("0071-A1/A2：缺 inviteId 400 / 码不存在 404 / 撤销·过期·用尽 409（不是注册的 401/403）", async () => {
+  await enableExternal();
+  const token = await ownerToken();
+  const ownerCall = (body) => api("/api/guest/users", {
+    method: "POST", headers: { cookie: `lifeos_session=${token}` }, body: JSON.stringify(body),
+  });
+
+  const missing = await ownerCall({ username: "甲", email: "a@example.com" });
+  assert.equal(missing.status, 400);
+  assert.equal(missing.body.error.code, "invalid_request");
+
+  const unknown = await ownerCall({ inviteId: "gi-nope", username: "甲", email: "a@example.com" });
+  assert.equal(unknown.status, 404);
+  assert.equal(unknown.body.error.code, "invite_not_found");
+
+  // 撤销
+  const revoked = await createInvite();
+  await api(`/api/guest/invites/${revoked.id}`, { method: "DELETE" });
+  const revokedCall = await ownerCall({ inviteId: revoked.id, username: "甲", email: "a@example.com" });
+  assert.equal(revokedCall.status, 409);
+  assert.equal(revokedCall.body.error.code, "invite_invalid");
+
+  // 过期
+  const expired = await createInvite({ expiresAt: new Date(Date.now() - 60_000).toISOString() });
+  const expiredCall = await ownerCall({ inviteId: expired.id, username: "乙", email: "b@example.com" });
+  assert.equal(expiredCall.status, 409);
+  assert.equal(expiredCall.body.error.code, "invite_invalid");
+
+  // 用尽：maxUses=1，先建一个，再建第二个 → 409
+  const oneShot = await createInvite({ maxUses: 1 });
+  const first = await ownerCall({ inviteId: oneShot.id, username: "丙", email: "c@example.com" });
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+  const second = await ownerCall({ inviteId: oneShot.id, username: "丁", email: "d@example.com" });
+  assert.equal(second.status, 409, "名额用尽必须 409（registerGuestUser 的 401 在路由层映射）");
+  assert.equal(second.body.error.code, "invite_invalid");
+});
+
+test("0071-A2：requireApproval 码 —— owner 建 → active；同码 /register 仍 pending（只改了 owner 入口）", async () => {
+  await enableExternal();
+  const approval = await createInvite({ requireApproval: true });
+  const token = await ownerToken();
+  const byOwner = await api("/api/guest/users", {
+    method: "POST", headers: { cookie: `lifeos_session=${token}` },
+    body: JSON.stringify({ inviteId: approval.id, username: "已批", email: "ok@example.com" }),
+  });
+  assert.equal(byOwner.status, 201, JSON.stringify(byOwner.body));
+  assert.equal(byOwner.body.user.status, "active", "主人的动作本身就是批准");
+
+  const byRegister = await register(approval, { username: "待批", email: "wait@example.com" });
+  assert.equal(byRegister.status, 200, JSON.stringify(byRegister.body));
+  assert.equal(byRegister.body.user.status, "pending", "自助注册仍走审批（行为不变）");
+});
+
+test("0071-A3：邀请码 name —— 创建/改/清空；publicInvite 带 name；note 不被顺手改", async () => {
+  await enableExternal();
+  const created = await createInvite({ name: "产品组" });
+  assert.equal(created.name, "产品组");
+
+  const patched = await api(`/api/guest/invites/${created.id}`, {
+    method: "PATCH", body: JSON.stringify({ name: "设计组" }),
+  });
+  assert.equal(patched.status, 200, JSON.stringify(patched.body));
+  assert.equal(patched.body.name, "设计组");
+  assert.equal(patched.body.note, "给张三", "name 的改动不许顺手改 note");
+
+  const listed = await api("/api/guest/invites");
+  assert.equal(listed.body.items.find((item) => item.id === created.id)?.name, "设计组", "列表同源");
+
+  const cleared = await api(`/api/guest/invites/${created.id}`, {
+    method: "PATCH", body: JSON.stringify({ name: null }),
+  });
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
+  assert.equal(cleared.body.name, undefined, "name:null = 清除（读侧不返回该键）");
+  assert.equal(cleared.body.note, "给张三", "清除 name 后 note 还在（显示回退到 note）");
+
+  // publicInvite（访客可见面）也带 name
+  const named = await createInvite({ name: "外部组" });
+  const check = await api(`/api/guest/invite/${encodeURIComponent(named.code)}`);
+  assert.equal(check.status, 200, JSON.stringify(check.body));
+  assert.equal(check.body.name, "外部组", "publicInvite 带 name（只用于显示）");
+});
+
+// ── 0073：B1 读点统一（含 feature/task 落 grant）/ B2 角色下沉 / B3 用户级 PATCH ──
+
+const ownerApi = (token) => async (path, init = {}) => api(path, {
+  ...init,
+  headers: { "content-type": "application/json", cookie: `lifeos_session=${token}`, ...(init.headers ?? {}) },
+});
+
+async function makeRoomFor(title) {
+  const created = await api("/api/rooms", {
+    method: "POST",
+    body: JSON.stringify({ title, agentIds: [AGENT], projectId: "workspace" }),
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  return created.body.room;
+}
+
+test("0073-A2：feature/task 落 grant → scopes == grants 精确一致；改码不影响已注册用户", async () => {
+  await enableExternal();
+  // validateScopes 会真校验 feature/task 存在：先让默认 task 落盘（agent 自己建一条会话即会建 0001-default）。
+  const { createSession } = await import("../src/agent-host.ts");
+  await createSession(AGENT, process.cwd(), "workspace");
+  const invite = await createInvite({
+    allowed: [
+      { agentId: AGENT, projectId: "workspace" },
+      { agentId: AGENT, projectId: "workspace", featureId: "f-default", taskId: "0001" },
+    ],
+  });
+  const reg = await register(invite, { username: "细粒度", email: "fine@example.com" });
+  assert.equal(reg.status, 200, JSON.stringify(reg.body));
+  const userId = reg.body.user.id;
+
+  const { grantsOf } = await import("../src/grants.ts");
+  const kinds = grantsOf("user", userId).map((grant) => grant.resourceType).sort();
+  for (const kind of ["agent", "project", "feature", "task"]) {
+    assert.ok(kinds.includes(kind), `注册要落 ${kind} 行（B1'：grants 承载 feature/task）`);
+  }
+
+  const scopesList = await api("/api/guest/scopes", withCookie(cookieOf(reg)));
+  assert.ok(scopesList.body.items.some((item) => item.taskId === "0001" && item.featureId === "f-default"),
+    `细化行要在列表里：${JSON.stringify(scopesList.body.items)}`);
+
+  const patched = await api(`/api/guest/invites/${invite.id}`, {
+    method: "PATCH", body: JSON.stringify({ allowed: [{ agentId: AGENT, projectId: "workspace" }] }),
+  });
+  assert.equal(patched.status, 200, JSON.stringify(patched.body));
+  const after = await api("/api/guest/scopes", withCookie(cookieOf(reg)));
+  assert.ok(after.body.items.some((item) => item.taskId === "0001"),
+    "改码后已注册用户仍保留 feature/task 授权（读 grants，不读码）");
+});
+
+test("0073-A3：角色下沉——同码两用户不同角色；改码不改已有用户角色", async () => {
+  await enableExternal();
+  const invite = await createInvite({ role: "viewer" });
+  const regA = await register(invite, { username: "甲-viewer", email: "a@example.com" });
+  const regB = await register(invite, { username: "乙-viewer", email: "b@example.com" });
+  const token = await ownerToken();
+  const ownerCall = ownerApi(token);
+
+  const patched = await ownerCall(`/api/guest/users/${regB.body.user.id}/scopes`, {
+    method: "PATCH",
+    body: JSON.stringify({ scopes: [SCOPE], role: "editor" }),
+  });
+  assert.equal(patched.status, 200, JSON.stringify(patched.body));
+  assert.equal(patched.body.role, "editor");
+
+  const capA = await api("/api/me", withCookie(cookieOf(regA)));
+  const capB = await api("/api/me", withCookie(cookieOf(regB)));
+  assert.equal(capA.body.capabilities.canWrite, false, "A 仍是 viewer");
+  assert.equal(capB.body.capabilities.canWrite, true, "B 已是 editor（user grants 推导）");
+
+  await api(`/api/guest/invites/${invite.id}`, { method: "PATCH", body: JSON.stringify({ role: "editor" }) });
+  const capA2 = await api("/api/me", withCookie(cookieOf(regA)));
+  assert.equal(capA2.body.capabilities.canWrite, false, "改码不影响已注册用户（角色下沉）");
+});
+
+test("0073-A3：batch 双 guest——码角色与 grants 角色分叉时取 grants 最弱（越权用例）", async () => {
+  await enableExternal();
+  const invEditor = await createInvite({ role: "editor" });
+  const invViewer = await createInvite({ role: "viewer" });
+  const ed = await register(invEditor, { username: "编辑者", email: "editor@example.com" });
+  const vw = await register(invViewer, { username: "只读者", email: "viewer@example.com" });
+  assert.equal(ed.status, 200, JSON.stringify(ed.body));
+  assert.equal(vw.status, 200, JSON.stringify(vw.body));
+  const editorCodeUserId = ed.body.user.id;   // editor 码的用户
+  const viewerCodeUserId = vw.body.user.id;   // viewer 码的用户
+
+  /*
+   * 分叉构造（活性②）：**码的角色**与**用户 grants 的角色**必须不同，且不同决定结果——
+   * - 用户 A（editor 码）：PATCH 降到 **viewer**（码还是 editor）→ 按码=editor(3)、按 grants=viewer(1)；
+   * - 用户 B（viewer 码）：PATCH 升到 **editor**（码还是 viewer）→ 按码=viewer(1)、按 grants=editor(3)。
+   * batch origins A 在前：
+   * - 按 grants 最弱 → A（正确；A 才是真实最弱）；
+   * - 按码最弱（改坏的实现）→ B = 把真实 editor 当发起者 = **越权**。
+   */
+  const token = await ownerToken();
+  const downgradeA = await ownerApi(token)(`/api/guest/users/${editorCodeUserId}/scopes`, {
+    method: "PATCH", body: JSON.stringify({ scopes: [SCOPE], role: "viewer" }),
+  });
+  assert.equal(downgradeA.status, 200, JSON.stringify(downgradeA.body));
+  const upgradeB = await ownerApi(token)(`/api/guest/users/${viewerCodeUserId}/scopes`, {
+    method: "PATCH", body: JSON.stringify({ scopes: [SCOPE], role: "editor" }),
+  });
+  assert.equal(upgradeB.status, 200, JSON.stringify(upgradeB.body));
+
+  const { grantsOf } = await import("../src/grants.ts");
+  const roleOfUser = (userId) =>
+    grantsOf("user", userId).filter((g) => g.resourceType === "agent").map((g) => g.role).join(",");
+  assert.equal(roleOfUser(editorCodeUserId), "viewer", "前提：A 的 grants=viewer（码仍 editor）");
+  assert.equal(roleOfUser(viewerCodeUserId), "editor", "前提：B 的 grants=editor（码仍 viewer）");
+
+  const { reduceTurnOrigin } = await import("../src/turn-actor.ts");
+  const actor = reduceTurnOrigin({
+    kind: "batch",
+    origins: [
+      { kind: "guest", userId: editorCodeUserId, inviteId: invEditor.id },
+      { kind: "guest", userId: viewerCodeUserId, inviteId: invViewer.id },
+    ],
+  });
+  assert.equal(actor.kind, "guest");
+  assert.equal(actor.userId, editorCodeUserId,
+    "batch 必须按 grants 取最弱（A=viewer），不能按码把 B（真实 editor）当最弱");
+});
+
+test("0073-A4：PATCH rooms 全量替换；访客 403；重复 PATCH 不产生重复行", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const reg = await register(invite, { username: "房间替换", email: "rooms@example.com" });
+  const userId = reg.body.user.id;
+  const token = await ownerToken();
+  const ownerCall = ownerApi(token);
+
+  const room1 = await makeRoomFor("0073 房一");
+  const room2 = await makeRoomFor("0073 房二");
+  const patch = (rooms) => ownerCall(`/api/guest/users/${userId}/rooms`, { method: "PATCH", body: JSON.stringify({ rooms }) });
+
+  const first = await patch([room1.id, room2.id]);
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  const second = await patch([room1.id]);
+  assert.equal(second.status, 200);
+  const { openGuestDb } = await import("../src/guest/db.ts");
+  const rows = openGuestDb().prepare(
+    "SELECT room_id FROM room_members WHERE principal_type='user' AND principal_id=?",
+  ).all(userId);
+  assert.deepEqual(rows.map((row) => row.room_id).sort(), [room1.id].sort(), "全量替换：只留在想要的房");
+  await patch([room1.id]);
+  const count = openGuestDb().prepare(
+    "SELECT COUNT(*) AS n FROM room_members WHERE principal_type='user' AND principal_id=?",
+  ).get(userId);
+  assert.equal(count.n, 1, "重复 PATCH 不产生重复行");
+
+  const denied = await api(`/api/guest/users/${userId}/rooms`, {
+    method: "PATCH", headers: { authorization: `Bearer ${reg.body.token ?? ""}` },
+    body: JSON.stringify({ rooms: [] }),
+  });
+  assert.equal(denied.status, 403, JSON.stringify(denied.body));
+});
+
+test("0073-A4：PATCH scopes 收回全部 → GET /scopes 空、开会话被 scope 拒（非 404）；session/tool grant 保留", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const reg = await register(invite, { username: "收回全部", email: "revoke-all@example.com" });
+  const userId = reg.body.user.id;
+  const cookie = cookieOf(reg);
+  const token = await ownerToken();
+  const ownerCall = ownerApi(token);
+
+  const session = await api("/api/guest/sessions", {
+    method: "POST", headers: { cookie }, body: JSON.stringify({ agentId: AGENT, projectId: "workspace" }),
+  });
+  assert.equal(session.status, 201, JSON.stringify(session.body));
+  const sessionId = session.body.sessionId;
+
+  const cleared = await ownerCall(`/api/guest/users/${userId}/scopes`, {
+    method: "PATCH", body: JSON.stringify({ scopes: [] }),
+  });
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
+
+  const scopes = await api("/api/guest/scopes", withCookie(cookie));
+  assert.deepEqual(scopes.body.items, [], "收回后 GET /scopes 为空");
+
+  const attempt = await api("/api/guest/sessions", {
+    method: "POST", headers: { cookie }, body: JSON.stringify({ agentId: AGENT, projectId: "workspace" }),
+  });
+  assert.equal(attempt.status, 403, `开不了任何会话：${JSON.stringify(attempt.body)}`);
+  assert.equal(attempt.body.error.code, "scope_forbidden", "是 scope 拒绝，不是 404");
+
+  // 替换只删 agent/project/feature/task 行：非这四类的 grants 行不被误删——用 tool 行验证
+  const { openGuestDb } = await import("../src/guest/db.ts");
+  openGuestDb().prepare(
+    "INSERT INTO grants(id, resource_type, resource_id, principal_type, principal_id, role, expires_at, created_at)"
+    + " VALUES(?,?,?,?,?,?,NULL,?)",
+  ).run(`g-${randomUUID()}`, "tool", "read", "user", userId, "viewer", new Date().toISOString());
+  await ownerCall(`/api/guest/users/${userId}/scopes`, {
+    method: "PATCH", body: JSON.stringify({ scopes: [{ agentId: AGENT, projectId: "workspace" }] }),
+  });
+  const toolRow = openGuestDb().prepare(
+    "SELECT 1 FROM grants WHERE resource_type='tool' AND principal_id=?",
+  ).get(userId);
+  assert.ok(toolRow !== undefined, "tool 行不被 scopes 替换误删（保留非四类行）");
+  const detail = await api(`/api/guest/sessions/${sessionId}`, withCookie(cookie));
+  assert.equal(detail.status, 200, "已建会话的详情仍可读（归属不受 scopes 影响）");
+});
+
+test("0073-A5 活性③：PATCH scopes 必须在同事务里（机制活性；行为半份因 validate 全前置不可达，诚实写明）", async () => {
+  // 结构活性：tx 是"不留半份"的机制本体。当前实现里 validateScopes 全部前置，
+  // 事务内不会失败 → "行为半份"构造不出来（不是没测，是那条路径不存在——写明而不是假装测过）。
+  const { readFile } = await import("node:fs/promises");
+  const text = await readFile(join(process.cwd(), "src", "guest", "routes.ts"), "utf8");
+  const startIdx = text.indexOf(PATCH_SCOPES_MARKER);
+  assert.ok(startIdx !== -1, "PATCH scopes 处理器存在");
+  const endIdx = text.indexOf(PATCH_ROOMS_MARKER, startIdx);
+  const block = text.slice(startIdx, endIdx === -1 ? undefined : endIdx);
+  assert.ok(block.includes("tx(db, () => {"), "PATCH scopes 必须包在 tx(db, () => { … }) 里（同事务）");
+  assert.ok(
+    block.includes("resource_type IN ('agent','project','feature','task')"),
+    "删除范围必须是四类（保留 session/tool）",
+  );
+});
+
+test("0073-A5 行为对照：validateScopes 失败 → 400 且旧 grants 完整 + 审计无行（事务未被触达）", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const reg = await register(invite, { username: "事务校验", email: "tx@example.com" });
+  const userId = reg.body.user.id;
+  const token = await ownerToken();
+  const { grantsOf } = await import("../src/grants.ts");
+  const before = grantsOf("user", userId)
+    .map((grant) => grant.resourceType + ":" + grant.resourceId).sort();
+
+  const bad = await ownerApi(token)(`/api/guest/users/${userId}/scopes`, {
+    method: "PATCH",
+    body: JSON.stringify({ scopes: [{ agentId: AGENT, projectId: "workspace" }, { agentId: "nope", projectId: "x" }] }),
+  });
+  assert.equal(bad.status, 400, JSON.stringify(bad.body));
+
+  const after = grantsOf("user", userId)
+    .map((grant) => grant.resourceType + ":" + grant.resourceId).sort();
+  assert.deepEqual(after, before, "失败后旧 grants 完整保留（同事务回滚）");
+  const { openGuestDb } = await import("../src/guest/db.ts");
+  const auditRow = openGuestDb().prepare(
+    "SELECT 1 FROM guest_audit WHERE action='user_scopes_updated' AND user_id=?",
+  ).get(userId);
+  assert.equal(auditRow, undefined, "失败不留审计行");
+});
+
+test("0073-A1 结构断言：src/guest/ 下 describeScopes / isScopeAllowed 的实参都来自 userScopesOf", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const files = ["src/guest/routes.ts", "src/guest/sessions.ts", "src/guest/scope.ts"];
+  for (const file of files) {
+    const text = await readFile(join(process.cwd(), file), "utf8");
+    // scope.ts 是**定义处**（形参），只在 routes/sessions 两个调用方文件上断言
+    if (file.endsWith("scope.ts")) continue;
+    for (const match of text.matchAll(/describeScopes\(([^)]{0,80})\)/g)) {
+      assert.match(match[1], /userScopesOf/, `${file}: describeScopes 的实参必须来自 userScopesOf（读到 ${match[1]}）`);
+    }
+    for (const match of text.matchAll(/isScopeAllowed\(\s*([^,]{1,80}),/g)) {
+      assert.match(match[1], /userScopesOf/, `${file}: isScopeAllowed 的 allowed 实参必须来自 userScopesOf（读到 ${match[1]}）`);
+    }
+  }
+  // 且 guest/ 下不再有 invite.allowed 直接喂这两个函数（历史写法清理确认）
+  for (const file of files) {
+    const text = await readFile(join(process.cwd(), file), "utf8");
+    assert.ok(!/(describeScopes|isScopeAllowed)\([^)]*\.invite\.allowed/.test(text.replace(/\/\/[^\n]*/g, "")),
+      `${file}: 不得再用 invite.allowed 直接喂 describeScopes/isScopeAllowed`);
+  }
+});
+
+// 0072 的 MARKER 常量供结构断言用（与实现同源，改名即红）。
+const PATCH_SCOPES_MARKER = 'app.patch("/api/guest/users/:id/scopes"';
+const PATCH_ROOMS_MARKER = 'app.patch("/api/guest/users/:id/rooms"';
+
+// ── 0076：GET /api/guest/users 每行补 scopes/role/rooms（两个 PATCH 的读面）──
+
+test("0076-A1：两用户各自的 scopes/role/rooms 互不污染（同响应内多用户）", async () => {
+  await enableExternal();
+  const invA = await createInvite({ role: "runner" });
+  const invB = await createInvite({ role: "viewer" });
+  const regA = await register(invA, { username: "甲-runner", email: "a-runner@example.com" });
+  const regB = await register(invB, { username: "乙-viewer", email: "b-viewer@example.com" });
+  const token = await ownerToken();
+  const ownerCall = ownerApi(token);
+
+  // B 加 feature 细化（A 没有）
+  const patched = await ownerCall(`/api/guest/users/${regB.body.user.id}/scopes`, {
+    method: "PATCH",
+    body: JSON.stringify({
+      scopes: [{ agentId: AGENT, projectId: "workspace", featureId: "f-default", taskId: "0001" }],
+      role: "viewer",
+    }),
+  });
+  assert.equal(patched.status, 200, JSON.stringify(patched.body));
+
+  const list = await ownerCall("/api/guest/users");
+  assert.equal(list.status, 200, JSON.stringify(list.body));
+  const rowA = list.body.items.find((item) => item.id === regA.body.user.id);
+  const rowB = list.body.items.find((item) => item.id === regB.body.user.id);
+  assert.ok(rowA !== undefined && rowB !== undefined, "两行都要在");
+
+  // A：agent+project，role runner，无细化行
+  assert.equal(rowA.role, "runner", "A 的 role 来自自己的 grants");
+  assert.equal(rowA.scopes.length, 1, "A 只有一条 scope");
+  assert.equal(rowA.scopes[0].featureId, undefined, "A 的 scope 没有细化（不被 B 污染）");
+  assert.deepEqual(rowA.rooms, [], "A 不在任何房间");
+
+  // B：细化行（feature/task）+ role viewer
+  assert.equal(rowB.role, "viewer", "B 的 role 不被 A 污染");
+  const detailed = rowB.scopes.find((scope) => scope.featureId === "f-default" && scope.taskId === "0001");
+  assert.ok(detailed !== undefined, `B 的 scope 要有细化行：${JSON.stringify(rowB.scopes)}`);
+  assert.equal(rowB.rooms.length, 0, "B 也不在房间");
+});
+
+test("0076-A2：rooms 跟随成员关系（加入含它 / 退出不含）", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const reg = await register(invite, { username: "房间成员", email: "rooms-user@example.com" });
+  const userId = reg.body.user.id;
+  const token = await ownerToken();
+  const ownerCall = ownerApi(token);
+  const room = await makeRoomFor("0076 房间");
+
+  const patched = await ownerCall(`/api/guest/users/${userId}/rooms`, {
+    method: "PATCH", body: JSON.stringify({ rooms: [room.id] }),
+  });
+  assert.equal(patched.status, 200, JSON.stringify(patched.body));
+  const afterJoin = await ownerCall("/api/guest/users");
+  assert.deepEqual(afterJoin.body.items.find((item) => item.id === userId)?.rooms, [room.id], "加入后 rooms 含它");
+
+  const left = await ownerCall(`/api/guest/users/${userId}/rooms`, {
+    method: "PATCH", body: JSON.stringify({ rooms: [] }),
+  });
+  assert.equal(left.status, 200);
+  const afterLeave = await ownerCall("/api/guest/users");
+  assert.deepEqual(afterLeave.body.items.find((item) => item.id === userId)?.rooms, [], "退出后 rooms 不含它");
+});
+
+test("0076-A3（存在理由）：PATCH scopes 之后立刻 GET 能读到新值（写读闭环）", async () => {
+  await enableExternal();
+  const invite = await createInvite({ role: "viewer" });
+  const reg = await register(invite, { username: "闭环用户", email: "loop@example.com" });
+  const userId = reg.body.user.id;
+  const token = await ownerToken();
+  const ownerCall = ownerApi(token);
+
+  const patched = await ownerCall(`/api/guest/users/${userId}/scopes`, {
+    method: "PATCH",
+    body: JSON.stringify({ scopes: [SCOPE], role: "editor" }),
+  });
+  assert.equal(patched.status, 200, JSON.stringify(patched.body));
+
+  const list = await ownerCall("/api/guest/users");
+  const row = list.body.items.find((item) => item.id === userId);
+  assert.equal(row.role, "editor", "PATCH 后立刻 GET：role 是新值（若按邀请码算会红）");
+  assert.deepEqual(row.scopes, [{ agentId: AGENT, projectId: "workspace" }], "PATCH 后立刻 GET：scopes 是新值");
+});
+
+test("0076-A4：?invite= 过滤后的行同样带三字段", async () => {
+  await enableExternal();
+  const invite = await createInvite();
+  const reg = await register(invite, { username: "过滤用户", email: "filter@example.com" });
+  const userId = reg.body.user.id;
+  const token = await ownerToken();
+  const ownerCall = ownerApi(token);
+  await ownerCall(`/api/guest/users/${userId}/scopes`, {
+    method: "PATCH", body: JSON.stringify({ scopes: [SCOPE], role: "runner" }),
+  });
+  const room = await makeRoomFor("0076 过滤房");
+  await ownerCall(`/api/guest/users/${userId}/rooms`, { method: "PATCH", body: JSON.stringify({ rooms: [room.id] }) });
+
+  const filtered = await ownerCall(`/api/guest/users?invite=${encodeURIComponent(invite.id)}`);
+  assert.equal(filtered.status, 200, JSON.stringify(filtered.body));
+  const row = filtered.body.items.find((item) => item.id === userId);
+  assert.ok(row !== undefined, "过滤后行在");
+  assert.deepEqual(row.scopes, [{ agentId: AGENT, projectId: "workspace" }]);
+  assert.equal(row.role, "runner");
+  assert.deepEqual(row.rooms, [room.id]);
+});
+
+test("0076-A5 活性：role 改回按邀请码算（inviteRoleOf）→ A3 红", async () => {
+  // 结构断言（活性②的等价形态，C498 纪律：能分叉才叫测到——A3 用例本身已构造
+  // “码 role=viewer、用户 grants role=editor”的分叉，改回按码必红；这里同时锁“必须调 userRoleOf”）。
+  const { readFile } = await import("node:fs/promises");
+  const text = await readFile(join(process.cwd(), "src", "guest", "routes.ts"), "utf8");
+  const idx = text.indexOf('app.get("/api/guest/users"');
+  const block = text.slice(idx, text.indexOf("app.post(\"/api/guest/users/:id/disable\"", idx));
+  assert.match(block, /userRoleOf\(/, "GET users 的 role 必须来自 userRoleOf（不按邀请码算）");
+  assert.match(block, /userScopesOf\(/, "GET users 的 scopes 必须来自 userScopesOf");
+  assert.doesNotMatch(block, /inviteRoleOf/, "不得回退到按邀请码算");
 });
