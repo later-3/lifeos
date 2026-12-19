@@ -243,26 +243,18 @@ export async function peerConversation(
   const taskId = options.taskId;
   const key = laneKey(sourceAgentId, targetAgentId, projectId, taskId);
 
-  // 1. 显式指定会话：必须属于这个 lane，否则报错（S8：不静默新建）。
+  // 1. 显式指定会话：目标 agent 名下存在这条 session 即可投递（2026-12-04 用户拍板放宽）。
+  //    旧做法要求它在 peer lane 里（S8），于是「回执到发起方的主会话」永远 session_not_in_lane ——
+  //    发起方的主会话不在任何 lane 上，执行者只能新开 session，回执散落在乱七八糟的新会话里
+  //    （实测：0025 回执开了 01a240f4）。lane 归组只约束 kind:"new" 的新建（下面第 2 步），
+  //    不约束「往已有会话里说话」。目标会话存在性由调用方（lifeos_send ⑥）先用 sessionExists 校验。
   if (options.sessionId !== undefined) {
     const wanted = options.sessionId;
-    const all = await listPeerSessions(sourceAgentId, targetAgentId, projectId);
-    const hit = all.find((entry) => entry.sessionId === wanted);
-    if (hit === undefined) {
-      return { ok: false, code: "session_not_found", available: all.map((entry) => entry.sessionId) };
-    }
-    if (!inLane(hit, sourceAgentId, taskId)) {
-      return {
-        ok: false,
-        code: "session_not_in_lane",
-        available: all.filter((entry) => inLane(entry, sourceAgentId, taskId)).map((entry) => entry.sessionId),
-      };
-    }
-    peerIndex.set(key, hit.sessionId);
+    peerIndex.set(key, wanted);
     return {
       ok: true,
       name: verdict.name,
-      conversation: { agentId: targetAgentId, sessionId: hit.sessionId, created: false, ...(hit.marker.initiatorTaskId !== undefined ? { initiatorTaskId: hit.marker.initiatorTaskId } : {}) },
+      conversation: { agentId: targetAgentId, sessionId: wanted, created: false },
     };
   }
 

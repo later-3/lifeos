@@ -81,26 +81,28 @@ test("lane：显式 newSession 真的新开一条，且仍在同一 lane", async
   } finally { await rm(home, { recursive: true, force: true }); }
 });
 
-test("lane：指定不存在的 sessionId → 报错并列出可用的（不静默新建）", async () => {
+test("显式 sessionId 不存在 → 仍被 ⑥ sessionExists 拦（tool 层）；peer 层不再报 session_not_found（2026-12-04 放宽）", async () => {
   const { home, target, flush } = await setup();
   try {
     const first = await peerConversation("lifeosagent", target, "workspace", home, { taskId: "0001" });
     assert.ok(first.ok);
     await flush(first.conversation.sessionId);
 
+    // 2026-12-04 拍板：显式指定会话只要「目标 agent 名下存在」即可投递，不再要求在 lane 里。
+    // peer 层不再报 session_not_found —— 不存在性由 lifeos_send 的第 ⑥ 步 sessionExists 校验。
+    // 这里验证 peer 层对新 id 直接放行（不再有 available 列表那套）。
     const bogus = await peerConversation("lifeosagent", target, "workspace", home, {
       taskId: "0001", sessionId: "01999999-0000-7000-8000-000000000000",
     });
-    assert.equal(bogus.ok, false);
-    assert.equal(bogus.code, "session_not_found");
-    assert.deepEqual(bogus.available, [first.conversation.sessionId], "要列出这条 lane 现有的会话");
+    assert.equal(bogus.ok, true, "peer 层放行显式 sessionId（存在性校验在 tool 层）");
+    if (bogus.ok) assert.equal(bogus.conversation.sessionId, "01999999-0000-7000-8000-000000000000");
 
     const again = await listPeerSessions("lifeosagent", target, "workspace");
-    assert.equal(again.length, 1, "报错不能留下新会话");
+    assert.equal(again.length, 1, "放行不能新建会话（只是返回指针）");
   } finally { await rm(home, { recursive: true, force: true }); }
 });
 
-test("lane：指定的 sessionId 属于别的 Task → 报 session_not_in_lane", async () => {
+test("lane：指定的 sessionId 属于别的 Task → 照样放行（2026-12-04 放宽：lane 只约束新建）", async () => {
   const { home, target, flush } = await setup();
   try {
     const t1 = await peerConversation("lifeosagent", target, "workspace", home, { taskId: "0001" });
@@ -110,9 +112,7 @@ test("lane：指定的 sessionId 属于别的 Task → 报 session_not_in_lane",
     const wrongLane = await peerConversation("lifeosagent", target, "workspace", home, {
       taskId: "0002", sessionId: t1.conversation.sessionId,
     });
-    assert.equal(wrongLane.ok, false);
-    assert.equal(wrongLane.code, "session_not_in_lane");
-    assert.deepEqual(wrongLane.available, [], "task-2 这条 lane 还没有会话");
+    assert.equal(wrongLane.ok, true, "跨 lane 指定既有会话合法（回执到发起方主会话的场景）");
   } finally { await rm(home, { recursive: true, force: true }); }
 });
 
