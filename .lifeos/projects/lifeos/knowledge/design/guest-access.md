@@ -320,3 +320,25 @@ M1 的注册/登录/设置不动。
 - **「应用到用户」只覆盖授权+角色（D3）**：码上的 rooms 是**入场券语义**（注册时一次性入房），不是成员事实源；全量替换 rooms 会踢人出房、连带历史可见性变化——所以「应用」不碰房间，房间只在用户行单独配置。不选人主按钮不可点（不弹空确认）；失败名单留在弹窗（幂等可重试）。
 - **改码不影响已注册用户**：users 列表行下发的是**用户自己的授权事实**（grants 投影，D1 形状 `{scopes[], role, rooms[]}`；后端 0076 落，前端 mock 先行），邀请码上的 allowed/role 只是「新注册用户的默认值」——表单说明行照实写（含「不影响已注册用户」），列表行摘要前缀「默认授权：」。测试锚点：`guest-user-config.test.mjs`（9 条）+ `guest-user-config.mjs`（19 条真浏览器）。
 - **概念区分**（本域两对词）：**入场券**（码：能不能注册、默认给什么）vs **授权事实**（人：grants，改码不回溯）；**房间成员**（rooms，成员事实）vs **码上的房**（入场券默认值，注册时一次性入）。
+
+## 首屏装配落定门 + 失败显式（0079，2026-12-19）
+
+**事实**：访客首屏曾出现「助手 0」假空态（0078 定位）：首屏恢复 effect 的访客分支**同步**把
+`agentsReady` 置真（App.tsx 原 `:4369`），装配请求还在飞的窗口内 `ready=true + agents=[]`
+被 `listSurfaceOf` 判「empty」画「0」。**判「空」发生在数据落定之前**——这是 UI 撒谎，
+不是请求失败（0078 结论里"401 竞态"的措辞已被推翻：250ms 等待能变绿的失败，必然不是请求失败）。
+
+**修法（结构性，非重试）**：
+- `guestBoot` 三态（`"loading" | "ok" | "failed"`，boot-state.ts）：loading = 装配在飞。
+- **paint 门**（App.tsx main return 前）：`guestTransport && guestBoot === "loading"` → 整壳先画启动
+  Spinner（与 App 身份门同一模式）。落定前列容器不渲染，oracle/真人不可能读到假空态。**owner 零感知**。
+- 装配只有一条落定路径 `bootGuestWorkspace()`：挂载与失败重试都走它；失败 → `guestBoot="failed"`
+  + ready 标志照旧收尾（不挂永久骨架）。
+- **失败显式**：助手列 failed 横幅（`data-testid="agents-load-error"`，复刻 Task 0028 的
+  groups-load-error 模式）+ `guestAgentSurfaceOf`（boot-state 纯函数）把 failed 喂进
+  `listSurfaceOf` 第三态（Task 0054 立的，助手列此前从没喂过）。「取数失败」与「真的没有助手」可区分。
+- `loadGuestWorkspace(principal, transport?)` 可注入 transport → `test/guest-boot.test.mjs`
+  用 fake transport 钉调用次数/映射/失败 reject/空不 reject（不起浏览器）。
+
+**可复用**：任何「ready 标志由多个 effect 写」的列表，必须回答"谁是唯一落定者"；
+旁路同步置 ready = 假空态的固定来源。门（结构）优先于重试（补丁）——C503 同型教训。
