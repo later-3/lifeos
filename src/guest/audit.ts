@@ -16,6 +16,7 @@ export type AuditAction =
   | "invite_unrevoked"
   | "user_register"
   | "user_created"
+  | "human_bridge_reply"
   | "user_scopes_updated"
   | "user_rooms_updated"
   | "user_login"
@@ -62,7 +63,7 @@ export type AuditInput = {
 
 const ACTIONS: ReadonlySet<string> = new Set<AuditAction>([
   "invite_created", "invite_updated", "invite_rotated", "invite_revoked", "invite_unrevoked",
-  "user_register", "user_created", "user_scopes_updated", "user_rooms_updated", "user_login", "user_login_failed", "user_logout",
+  "user_register", "user_created", "human_bridge_reply", "user_scopes_updated", "user_rooms_updated", "user_login", "user_login_failed", "user_logout",
   "user_disabled", "user_enabled", "user_approved", "login_code_issued", "email_updated",
   "token_extended",
   "rate_limited", "agent_external_changed", "session_created", "reply_approved", "reply_rejected",

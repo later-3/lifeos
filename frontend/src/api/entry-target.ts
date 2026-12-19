@@ -144,3 +144,24 @@ export function entryTargetOf(input: {
     ?? groups[0];
   return { projectId: home?.project.id, sessionId: latestOf(home?.sessions ?? []), draft: false, notice: undefined };
 }
+
+/**
+ * remembered 键的 stale 判定（Task 0080 约束①）：**被咨询过**、且不在可见列表、且列表成功
+ * → 该键已 stale，调用方应**清掉**（`writeLast(key, undefined)`）。
+ *
+ * 为什么要有这一条：键空间历史上被访客写过（0080 修掉的混用污染），存量浏览器里可能还躺着
+ * 指向访客会话的键。`entryTargetOf` ④ 已保证不打开看不见的会话（P1d-7：落到最新一条）；
+ * 这里补"清"——不让污染键永久留着。三条防线：没被咨询不清（URL 指向会话时 remembered
+ * 没说话）、没有 remembered 不清、列表失败不清（失败 ≠ 不存在，②' 同一条道理）。
+ */
+export function rememberedStaleOf(input: {
+  rememberedId: string | undefined;
+  consulted: boolean;
+  targetSessionId: string | undefined;
+  listFailed: boolean;
+}): boolean {
+  return input.consulted
+    && input.rememberedId !== undefined
+    && !input.listFailed
+    && input.targetSessionId !== input.rememberedId;
+}

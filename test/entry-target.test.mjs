@@ -19,7 +19,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { entryTargetOf, latestOf } from "../frontend/src/api/entry-target.ts";
+import { entryTargetOf, latestOf, rememberedStaleOf } from "../frontend/src/api/entry-target.ts";
 
 const row = (sessionId, at) => ({ sessionId, time: { lastActivityAt: at } });
 
@@ -130,4 +130,17 @@ test("ET-11 活性：把空集直开分支删掉（回到 ② 落别处）→ ET
   const groups = [{ project: { id: "workspace", name: "workspace", isDefault: true }, sessions: [{ sessionId: "s-in", time: { lastActivityAt: "2026-12-06T00:00:00Z" } }] }];
   const target = entryTargetOf({ wantProject: "workspace", wantSession: "s-in", groups, remembered: undefined });
   assert.deepEqual(target, { projectId: "workspace", sessionId: "s-in", draft: false, notice: undefined });
+});
+
+test("ET-12 0080 约束①：被咨询的 remembered 不在可见列表（列表成功）= stale → 调用方清键", () => {
+  assert.equal(rememberedStaleOf({ rememberedId: "s-guest-wrote", consulted: true, targetSessionId: "s-latest", listFailed: false }),
+    true, "访客时代写进 owner 键的历史污染：忽略且必须清掉");
+  assert.equal(rememberedStaleOf({ rememberedId: "s-in-list", consulted: true, targetSessionId: "s-in-list", listFailed: false }),
+    false, "命中 → 不是 stale，不许清");
+  assert.equal(rememberedStaleOf({ rememberedId: "s-x", consulted: false, targetSessionId: "s-latest", listFailed: false }),
+    false, "URL 指向会话时 remembered 未被咨询 → 不清（用户没让它说话）");
+  assert.equal(rememberedStaleOf({ rememberedId: undefined, consulted: true, targetSessionId: "s-latest", listFailed: false }),
+    false, "没有 remembered → 无从 stale");
+  assert.equal(rememberedStaleOf({ rememberedId: "s-x", consulted: true, targetSessionId: undefined, listFailed: true }),
+    false, "列表失败 → 无法校验，不清（失败不代表不存在，entry-target ②' 同理）");
 });

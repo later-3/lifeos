@@ -320,3 +320,61 @@ M1 的注册/登录/设置不动。
 - **「应用到用户」只覆盖授权+角色（D3）**：码上的 rooms 是**入场券语义**（注册时一次性入房），不是成员事实源；全量替换 rooms 会踢人出房、连带历史可见性变化——所以「应用」不碰房间，房间只在用户行单独配置。不选人主按钮不可点（不弹空确认）；失败名单留在弹窗（幂等可重试）。
 - **改码不影响已注册用户**：users 列表行下发的是**用户自己的授权事实**（grants 投影，D1 形状 `{scopes[], role, rooms[]}`；后端 0076 落，前端 mock 先行），邀请码上的 allowed/role 只是「新注册用户的默认值」——表单说明行照实写（含「不影响已注册用户」），列表行摘要前缀「默认授权：」。测试锚点：`guest-user-config.test.mjs`（9 条）+ `guest-user-config.mjs`（19 条真浏览器）。
 - **概念区分**（本域两对词）：**入场券**（码：能不能注册、默认给什么）vs **授权事实**（人：grants，改码不回溯）；**房间成员**（rooms，成员事实）vs **码上的房**（入场券默认值，注册时一次性入）。
+
+## 首屏装配落定门 + 失败显式（0079，2026-12-19）
+
+**事实**：访客首屏曾出现「助手 0」假空态（0078 定位）：首屏恢复 effect 的访客分支**同步**把
+`agentsReady` 置真（App.tsx 原 `:4369`），装配请求还在飞的窗口内 `ready=true + agents=[]`
+被 `listSurfaceOf` 判「empty」画「0」。**判「空」发生在数据落定之前**——这是 UI 撒谎，
+不是请求失败（0078 结论里"401 竞态"的措辞已被推翻：250ms 等待能变绿的失败，必然不是请求失败）。
+
+**修法（结构性，非重试）**：
+- `guestBoot` 三态（`"loading" | "ok" | "failed"`，boot-state.ts）：loading = 装配在飞。
+- **paint 门**（App.tsx main return 前）：`guestTransport && guestBoot === "loading"` → 整壳先画启动
+  Spinner（与 App 身份门同一模式）。落定前列容器不渲染，oracle/真人不可能读到假空态。**owner 零感知**。
+- 装配只有一条落定路径 `bootGuestWorkspace()`：挂载与失败重试都走它；失败 → `guestBoot="failed"`
+  + ready 标志照旧收尾（不挂永久骨架）。
+- **失败显式**：助手列 failed 横幅（`data-testid="agents-load-error"`，复刻 Task 0028 的
+  groups-load-error 模式）+ `guestAgentSurfaceOf`（boot-state 纯函数）把 failed 喂进
+  `listSurfaceOf` 第三态（Task 0054 立的，助手列此前从没喂过）。「取数失败」与「真的没有助手」可区分。
+- `loadGuestWorkspace(principal, transport?)` 可注入 transport → `test/guest-boot.test.mjs`
+  用 fake transport 钉调用次数/映射/失败 reject/空不 reject（不起浏览器）。
+- **boot 是唯一事实源（放行条件③）**：`guestAgentSurfaceOf` 在 `boot==="loading"` 期间**恒返回
+  loading**——ready 标志就算被旁路抢答置真（:4367 的形状）也产生不了「empty」（UT 钉死：
+  `{boot:"loading", ready:true, count:0} === "loading"`）。实测恢复 ：4367 抢答 → e2e 仍 4/5，
+  「0」结构性不可能；任何让抢答重新生效的改法（ready 接管表面）会立刻 UT 红。
+
+**可复用**：任何「ready 标志由多个 effect 写」的列表，必须回答"谁是唯一落定者"；
+旁路同步置 ready = 假空态的固定来源。门（结构）优先于重试（补丁）——C503 同型教训。
+
+## 访客会话恢复（0080，2026-12-19）
+
+**事实**：访客 reload 后回草稿——`lastSessionKey` 写点只在 owner 链路，且访客的 sessionId
+变化原本还在写 owner 键（混用污染）。修法（`api/guest-restore.ts`，判据唯一位置）：
+
+- **键带身份维度**：`lifeos.guestLastSession.<userId>`（与 owner 的
+  `lifeos.lastSession.<agentId>` 是两个键空间）；写点在会话写 effect 的访客分支，
+  **guest 不再写 owner 键**（owner 读点语义不变）。
+- **越界安静回落**：`restoreTargetOf({rememberedId, rows})` 只在 `/api/guest/sessions`
+  可见行内匹配；撤权/删除/换账号 → undefined → 草稿，不报错、不显示别人的会话。
+- **恢复零新增请求**：rows 来自 `loadGuestWorkspace` 已取回的数据；命中 → 复用
+  `openSession` 的 guest 分支（同步置态，消息由 GuestConversation 走 guest 端点拉）。
+  装配失败走 `guestBoot="failed"`（0079），消息失败走 `guest-chat-error`——三层各归其位。
+- e2e `guest-human-visibility.mjs` **A3 转绿**（oracle 原版 5/5）：主人的回复在
+  assistant 侧、访客自己的在 user 侧。
+
+**可复用**：「上次状态」记忆 = 键带身份 + 越界在已取回数据内校验 + 恢复复用既有打开路径，
+三件缺一就会长出第二套机制。
+
+### 放行三约束（0080 追加，architect 拍板）
+
+1. **owner 侧容忍历史污染**：混用污染修掉前，存量浏览器里 owner 键可能已被访客写过。
+   `rememberedStaleOf`（entry-target.ts）+ boot 接线：被咨询过的 remembered 不在可见列表
+   且列表成功 → **清键**（`writeLast(key, undefined)`）；列表失败不清（失败 ≠ 不存在）；
+   未被 URL 咨询不清。entryTargetOf ④ / P1d-7 保证不打开，本条保证不留存。
+2. **恢复不自判房间语义**：行集合来源 = 后端 listGuestSessions（0070
+   `roomRegisteredSessionIds` 排除房间私聊）；`restoreTargetOf` 只做成员判定
+   （guest-restore UT 钉判据唯一——若有人在函数里再判一次，判据两处必漂，UT 红）。
+3. **恢复零新增请求（增量口径）**：实测 reload 后 1.5s 窗口，启用恢复 **4** 条 /sessions、
+   禁用（基线）**4** 条——增量 **0**。4 条里有页面既有的 W9 对账（0040 visibilitychange
+   重拉 workspace），恢复路径本身不发请求（纯数据匹配）。

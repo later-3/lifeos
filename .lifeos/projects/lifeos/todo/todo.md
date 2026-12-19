@@ -586,3 +586,26 @@
 - [ ] #197（2026-12-18 · 0041 收尾）**用户配置不做 feature/task 级可视化下钻**（0041 不做清单转登记）
   现状：后端 PATCH scopes 已支持 feature/task 字段（前端 ScopeRow 选任务即透传 featureId），但用户配置的授权块只到「Agent→项目→任务」行选，没有按 feature/task 维度下钻的白名单展示。
   要做什么：需要「按 feature/task 下钻的可视化白名单」时再立单；数据面形状已兼容（scopes 行含 featureId/taskId），改动面 = 用户配置表单授权块。
+- [ ] #197（2026-12-19 · 阶段复盘 · FD 0042）**设计体系四个控件没有视觉取景框（`data-shot-zone`）**
+  缺的四个（都在 `frontend/src/design/`，本 feature 实际用到）：`Segmented`（`ui.tsx:565`，0041 角色三段）、
+  `ToggleChip`（`ui.tsx:50`，0041/0034 房间多选）、`Switch`（`ui.tsx:687`，邀请码表单两开关）、
+  `Modal`（`overlay.tsx:81`，0040 房间切换器 / 0041 应用到用户）。
+  现状：样板间 12 框只有 `row×3 / session×5 / group-header×2 / controls / form`，这四件**一个都没有**。
+  **边界（定这个 todo 时已澄清）**：视觉矩阵只收**体系组件 × 4 主题**；页面级复合（ScopeRow / StateBadge / 配置表单整体）
+  归 `test:ui` / 契约脚本 / e2e，**不往样板间塞页面**。
+  触发：下一次改这四个控件之一时顺手补框（补框 = 改 `design-system.tsx` + `pnpm test:visual --update` + 人眼确认基线）。
+- [ ] #198（2026-12-19 · e2e 0015 实测发现）**`frontend/test/` 里 32 个脚本写死 `localhost:5173`，只有 12 个走 `run-isolated`**
+  现象：`guest-owner.mjs:17` 的 `APP_URL ?? "http://localhost:5173"`——在**没有外部实例的干净环境**（如某个 worktree）直接连接失败，
+  而 `test:ui` 已经是 `run-isolated --seed` 形态（`package.json:35`）。即：**同一批测试对"环境"的假设不一致**。
+  风险：① 干净环境里跑不了，容易被误判为"测试坏了"；② 有人开着 5173 边跑边改，测试实际打的是**他手上的旧实例**
+  （这正是 0015 里 e2e 发现的"比它稳"的反面）。
+  要做：把剩下的脚本逐步迁到 `run-isolated`（或至少支持 `APP_URL` 缺省时自起隔离实例）；
+  判据：`grep -l 5173 frontend/test/*.mjs | wc -l` 单调下降，且每次都有一份"在新 worktree 里能单跑"的证据。
+  触发：下一次改到其中某个脚本时顺手迁（一次不要超过 3 个，避免大范围无检视改动）。
+- [ ] #200（2026-12-19 · 0080 约束③追因）**访客 reload 一次打 4 条 `/sessions`：W9 对账（0040）与 boot 装配重复取数**
+  实测（0080 evidence，diag 计数）：reload 后 1.5s 窗口内 `/sessions` **4 条**（启用/禁用恢复两版相同 → 恢复路径**零增量**证明干净）；
+  其中除 boot 装配 1 条外，其余来自 **W9 的 `visibilitychange` 重拉 workspace**（0040 多房间引入）。
+  影响：访客每次切标签页/刷新会重复拉 workspace（scopes + sessions + rooms 三条），移动端尤其费电。
+  要做（先量后改）：① 量一次真实切换的开销（条数与字节）；② 若值得，给 W9 加重拉去抖（同 tick / 500ms 内只拉一次）
+  或改成"只重拉 rooms，不动 scopes/sessions"——**判据是哪个数据真的会变**（房间成员变化只影响 rooms）。
+  约束：不许为了省请求牺牲"切回来看到新消息"的既有语义；改完要有 UT/e2e 证明"切回仍能看到新消息"。
