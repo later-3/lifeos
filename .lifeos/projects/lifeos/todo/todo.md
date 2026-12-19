@@ -586,3 +586,11 @@
 - [ ] #197（2026-12-18 · 0041 收尾）**用户配置不做 feature/task 级可视化下钻**（0041 不做清单转登记）
   现状：后端 PATCH scopes 已支持 feature/task 字段（前端 ScopeRow 选任务即透传 featureId），但用户配置的授权块只到「Agent→项目→任务」行选，没有按 feature/task 维度下钻的白名单展示。
   要做什么：需要「按 feature/task 下钻的可视化白名单」时再立单；数据面形状已兼容（scopes 行含 featureId/taskId），改动面 = 用户配置表单授权块。
+- [ ] #197（2026-12-19 · 阶段复盘 · FD 0042）**设计体系四个控件没有视觉取景框（`data-shot-zone`）**
+  缺的四个（都在 `frontend/src/design/`，本 feature 实际用到）：`Segmented`（`ui.tsx:565`，0041 角色三段）、
+  `ToggleChip`（`ui.tsx:50`，0041/0034 房间多选）、`Switch`（`ui.tsx:687`，邀请码表单两开关）、
+  `Modal`（`overlay.tsx:81`，0040 房间切换器 / 0041 应用到用户）。
+  现状：样板间 12 框只有 `row×3 / session×5 / group-header×2 / controls / form`，这四件**一个都没有**。
+  **边界（定这个 todo 时已澄清）**：视觉矩阵只收**体系组件 × 4 主题**；页面级复合（ScopeRow / StateBadge / 配置表单整体）
+  归 `test:ui` / 契约脚本 / e2e，**不往样板间塞页面**。
+  触发：下一次改这四个控件之一时顺手补框（补框 = 改 `design-system.tsx` + `pnpm test:visual --update` + 人眼确认基线）。
