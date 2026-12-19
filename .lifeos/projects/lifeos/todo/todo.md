@@ -594,3 +594,11 @@
   **边界（定这个 todo 时已澄清）**：视觉矩阵只收**体系组件 × 4 主题**；页面级复合（ScopeRow / StateBadge / 配置表单整体）
   归 `test:ui` / 契约脚本 / e2e，**不往样板间塞页面**。
   触发：下一次改这四个控件之一时顺手补框（补框 = 改 `design-system.tsx` + `pnpm test:visual --update` + 人眼确认基线）。
+- [ ] #198（2026-12-19 · e2e 0015 实测发现）**`frontend/test/` 里 32 个脚本写死 `localhost:5173`，只有 12 个走 `run-isolated`**
+  现象：`guest-owner.mjs:17` 的 `APP_URL ?? "http://localhost:5173"`——在**没有外部实例的干净环境**（如某个 worktree）直接连接失败，
+  而 `test:ui` 已经是 `run-isolated --seed` 形态（`package.json:35`）。即：**同一批测试对"环境"的假设不一致**。
+  风险：① 干净环境里跑不了，容易被误判为"测试坏了"；② 有人开着 5173 边跑边改，测试实际打的是**他手上的旧实例**
+  （这正是 0015 里 e2e 发现的"比它稳"的反面）。
+  要做：把剩下的脚本逐步迁到 `run-isolated`（或至少支持 `APP_URL` 缺省时自起隔离实例）；
+  判据：`grep -l 5173 frontend/test/*.mjs | wc -l` 单调下降，且每次都有一份"在新 worktree 里能单跑"的证据。
+  触发：下一次改到其中某个脚本时顺手迁（一次不要超过 3 个，避免大范围无检视改动）。
