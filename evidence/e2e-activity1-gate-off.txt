@@ -1,0 +1,52 @@
+家目录不存在或为空，先安装：/var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-Lh62Rw
+种子会话已写入：/var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-Lh62Rw/agents/lifeosagent/projects/workspace/sessions/2026-12-19T05-38-33-972Z_5eed0000-0004-4000-8000-000000000001.jsonl
+  /var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-Lh62Rw/agents/lifeosagent/projects/workspace/sessions/2026-12-19T05-38-34-972Z_5eed0000-0004-4000-8000-000000000002.jsonl
+  /var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-Lh62Rw/agents/lifeosagent/projects/workspace/sessions/2026-12-19T05-38-35-972Z_5eed0000-0004-4000-8000-000000000003.jsonl
+  /var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-Lh62Rw/agents/lifeosagent/projects/workspace/sessions/2026-12-19T05-38-36-972Z_5eed0000-0004-4000-8000-000000000004.jsonl
+  /var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-Lh62Rw/agents/lifeosagent/projects/workspace/sessions/2026-12-19T05-38-37-972Z_5eed0000-0004-4000-8000-000000000005.jsonl
+  /var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-Lh62Rw/agents/lifeosagent/projects/workspace/sessions/2026-12-19T05-38-38-972Z_5eed0000-0004-4000-8000-000000000006.jsonl
+LIFEOS_HOME=/var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-Lh62Rw
+agent=lifeosagent project=workspace session=5eed0000-0004-4000-8000-000000000001 messages=24 (user 6 / assistant 12 / toolResult 6)
+agent=lifeosagent project=workspace session=5eed0000-0004-4000-8000-000000000002 messages=18 (user 5 / assistant 9 / toolResult 4)
+agent=lifeosagent project=workspace session=5eed0000-0004-4000-8000-000000000003 messages=14 (user 4 / assistant 7 / toolResult 3)
+agent=lifeosagent project=workspace session=5eed0000-0004-4000-8000-000000000004 messages=10 (user 3 / assistant 5 / toolResult 2)
+agent=lifeosagent project=workspace session=5eed0000-0004-4000-8000-000000000005 messages=8 (user 2 / assistant 4 / toolResult 2)
+agent=lifeosagent project=workspace session=5eed0000-0004-4000-8000-000000000006 messages=6 (user 2 / assistant 3 / toolResult 1)
+重启后端后可见（会话索引在启动时扫描）。
+[backend] (node:70983) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+[隔离后端] 压缩阈值已写入 /var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-Lh62Rw/config/settings.json（1 个模型）
+[backend] serveStatic: root path './frontend/dist' is not found, are you sure it's correct?
+[隔离后端] Life OS 后端已启动: http://127.0.0.1:53764（家目录 /var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-Lh62Rw）
+[vite] 
+  VITE v7.3.7  ready in 143 ms
+
+[vite]   ➜  Local:   http://127.0.0.1:53765/
+[run-isolated] 隔离实例就绪 http://127.0.0.1:53765（后端 http://127.0.0.1:53764，家目录 /var/folders/19/jm_fm6vd35x97z1p1rv_3g240000gn/T/lifeos-ui-test-Lh62Rw，起实例 0s）
+[诊断] 助手列全文:"助手"
+[vite] 1:38:35 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 1:38:35 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+✖ A1 访客左栏助手列出现「我」(human)且可点  → 助手列内命中 0 行,visible=false
+✖ A2 访客给「我」发消息,消息上屏(user 侧)  → 前置失败:A1 无 human 行可点,当前选中的是默认 ai
+✖ A3 人的回复访客可见,且在 assistant 侧(人的话 ≠ 访客的话)  → 前置失败:同 A2
+[vite] 1:38:35 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 1:38:35 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+✖ A4 无 human 授权的访客看不到「我」(同页助手列,ai 行仍在做对照)  → human 行=0,ai 行=0
+✔ 全程 console/pageerror 干净  → pageerror= console=
+[vite] 1:38:35 pm [vite] ws proxy error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+[vite] 1:38:35 pm [vite] ws proxy socket error:
+Error: read ECONNRESET
+    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)
+
+1/5 pass
+[run-isolated] 已清理（临时家目录已删除）
