@@ -46,3 +46,13 @@ test("活性锚：越界 id 一旦被返回，本文件立刻红（防「直接�
   assert.ok(target === undefined || ROWS.some((r) => r.sessionId === target?.sessionId),
     "返回的 target 必须来自可见行");
 });
+
+test("0080 约束②：restoreTargetOf 只做成员判定——房间私聊的排除责任在行集合来源（0070 后端过滤）", () => {
+  // 行集合的来源 = loadGuestWorkspace ← 后端 listGuestSessions（0070 roomRegisteredSessionIds
+  // 已排除房间私聊）。本函数若自己再判一次（比如按 agentId/标记排除某类行），判据就有两处，
+  // 两处必漂——所以这里钉「成员判定纯度」：行在即恢复，本函数不认任何"房间"概念。
+  const rows = [{ agentId: "me", sessionId: "s-room-dm-private" }];
+  assert.deepEqual(restoreTargetOf({ rememberedId: "s-room-dm-private", rows }),
+    { agentId: "me", sessionId: "s-room-dm-private" },
+    "不自判：来源给什么行就认什么行（来源过滤由 0070 后端负责）");
+});
