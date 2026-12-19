@@ -617,3 +617,8 @@
   要做：定位 write-guard 对"工作区判定"的实现，`.git` 为文件（worktree）时按 `gitdir:` 解析到主仓后仍应认作**已注册工作区**；
   判据：在任一 `<task>/repo` 里 `echo hi > /tmp/x && echo hi > ./evidence/_probe.txt` 两条都放行，且 `/tmp` 路径不被误判为家目录。
   反例留档：本次不该放宽的是"直接写主区"，那条必须继续拦。
+- [ ] #200（2026-12-19 · 0044 收尾）**存量漂移：window-expand.mjs 在隔离实例下固有跑不通（0044 基线对照同超时）**
+  现状：脚本的 route-mock 不答 `GET /api/guest/invite/__probe__`（无该分支 → 兑底 `{}` 无 valid 布尔）→ resolveMode 判 mock → App 卡 guest loading 早退，消息永不渲染；它默认 APP_URL=43130（真实例，后端答 probe）所以日常跑得过。
+  证据：0044 修复版与基线 `1e7c1a61` 双对照同 TimeoutError（git checkout 两文件对照）；同因验证副本加 probe 分支后也不通（另有缺失端点），说明漂移不止 probe 一处。
+  要做：补齐 fixture（probe + 缺失端点）或改走真后端种子实例；判据：run-isolated 下全文件绿。
+  同族：#195/#196（fixture 与现状漂移）。
