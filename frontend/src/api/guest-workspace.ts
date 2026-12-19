@@ -18,6 +18,7 @@ import type { RowActivity } from "../../../src/row-activity.ts";
 import type { SessionRow } from "../../../src/session-rows.ts";
 import type { Agent, Group, Project } from "../hooks/types";
 import type { Principal } from "../principal";
+import type { Transport } from "./transport.ts";
 import { GuestFailure, type GuestOwnerSessionRow } from "./guest.ts";
 import { listGuestRooms } from "./guest-rooms.ts";
 import { logger } from "./logger.ts";
@@ -71,12 +72,16 @@ export function sessionRowOf(row: GuestOwnerSessionRow): SessionRow {
   };
 }
 
-/** 拉一次访客的左栏（助手 + 各自的项目/会话）+ 房间坐标（R2-125 改按成员判）。 */
-export async function loadGuestWorkspace(principal: Principal): Promise<GuestWorkspace> {
-  const transport = transportOf(principal);
+/** 拉一次访客的左栏（助手 + 各自的项目/会话）+ 房间坐标（R2-125 改按成员判）。
+ *
+ * `transport` 可注入（Task 0079 · UT）：不传 = `transportOf(principal)`（生产路径不变）。
+ * UT 用 fake transport 断言调用次数 / 映射 / 失败 reject / 空不 reject，不起浏览器。
+ */
+export async function loadGuestWorkspace(principal: Principal, transport?: Transport): Promise<GuestWorkspace> {
+  const t = transport ?? transportOf(principal);
   const [scopesBody, sessionsBody, roomItems] = await Promise.all([
-    transport.fetchJson<{ items?: ScopeRow[] }>("/scopes"),
-    transport.fetchJson<{ items?: GuestOwnerSessionRow[] }>("/sessions"),
+    t.fetchJson<{ items?: ScopeRow[] }>("/scopes"),
+    t.fetchJson<{ items?: GuestOwnerSessionRow[] }>("/sessions"),
     // 房间是加菜不是主食（M1 教训：Promise.all 一条未实现端点把访客首页整体打挂）：
     // 取数失败降级空列表（→ room=null，留在会话视图），不弹错、不拖垮 scopes/sessions。
     principal.kind === "guest"

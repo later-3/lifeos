@@ -49,7 +49,8 @@ export async function flush(): Promise<void> {
   } catch { /* 断线时的批量重试由上层运行事实处理（P1·1.4），日志无重试 */ }
 }
 
-window.addEventListener("pagehide", () => { void flush(); });
+// node 导入安全（Task 0079）：与 guest.ts:314 同一守卫模式——UT 在 node 里 import 本模块链时没有 window。
+if (typeof window !== "undefined") window.addEventListener("pagehide", () => { void flush(); });
 
 /** 后端模块对齐：大模块 → fn → 细节；client 从不再被写用户正文（上层自己拿捏）。 */
 export const logger = {
