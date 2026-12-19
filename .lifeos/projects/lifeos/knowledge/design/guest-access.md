@@ -339,6 +339,10 @@ M1 的注册/登录/设置不动。
   `listSurfaceOf` 第三态（Task 0054 立的，助手列此前从没喂过）。「取数失败」与「真的没有助手」可区分。
 - `loadGuestWorkspace(principal, transport?)` 可注入 transport → `test/guest-boot.test.mjs`
   用 fake transport 钉调用次数/映射/失败 reject/空不 reject（不起浏览器）。
+- **boot 是唯一事实源（放行条件③）**：`guestAgentSurfaceOf` 在 `boot==="loading"` 期间**恒返回
+  loading**——ready 标志就算被旁路抢答置真（:4367 的形状）也产生不了「empty」（UT 钉死：
+  `{boot:"loading", ready:true, count:0} === "loading"`）。实测恢复 ：4367 抢答 → e2e 仍 4/5，
+  「0」结构性不可能；任何让抢答重新生效的改法（ready 接管表面）会立刻 UT 红。
 
 **可复用**：任何「ready 标志由多个 effect 写」的列表，必须回答"谁是唯一落定者"；
 旁路同步置 ready = 假空态的固定来源。门（结构）优先于重试（补丁）——C503 同型教训。
