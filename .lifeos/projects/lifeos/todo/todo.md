@@ -622,3 +622,4 @@
   证据：0044 修复版与基线 `1e7c1a61` 双对照同 TimeoutError（git checkout 两文件对照）；同因验证副本加 probe 分支后也不通（另有缺失端点），说明漂移不止 probe 一处。
   要做：补齐 fixture（probe + 缺失端点）或改走真后端种子实例；判据：run-isolated 下全文件绿。
   同族：#195/#196（fixture 与现状漂移）。
+- [ ] #202（2026-12-19 · 0081 全量门禁发现，存量）**scroll-anchor.test.mjs「内容变矮时不补偿」红**：断言缺 grew<=0 短路；测试文件与 r3docs 零差异（本单未触碰 frontend），standalone 也红——0046（cfd7c886）域的存量/断言漂移，FD 域处理
