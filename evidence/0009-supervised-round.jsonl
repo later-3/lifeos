@@ -1,4 +1,0 @@
-{"ts":1797772202411,"task":"0009","mode":"supervised-p4","step":"boot","detail":{"supervisorPid":76743,"childPid":76744,"port":43140}}
-{"ts":1797772202412,"task":"0009","mode":"supervised-p4","step":"ticket","detail":{"supervisorPid":76743,"childPid":76744}}
-{"ts":1797772202412,"task":"0009","mode":"supervised-p4","step":"sighup","detail":{"supervisorPid":76743}}
-{"ts":1797772204065,"task":"0009","mode":"supervised-p4","step":"verify","state":"ok","detail":{"supervisorPid":76743,"oldChildPid":76744,"newChildPid":76887,"durationMs":1654}}
