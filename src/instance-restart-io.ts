@@ -81,6 +81,19 @@ export function createNodeRestartIo(input: { port: number; repoRoot: string; hom
         return undefined;
       }
     },
+    runtimeBootId: (port: number): string | undefined => {
+      // 同步化：用 execFileSync 起 node -e？——不，直接异步 fetch 在 executeRestart 里 io 是同步调用点……
+      // executeRestart 是 async，所以这里可以是 async。但 RestartIo 类型签名是同步 string|undefined。
+      // 用 Atomics+Worker 太重；改用 execFileSync 拉 curl？curl 可能不在白名单。
+      // 真机实现：spawnSync node 一次性 fetch。代价一次性 ~200ms，可接受。
+      try {
+        const script = "fetch('http://127.0.0.1:" + String(port) + "/api/runtime').then(r=>r.json()).then(j=>console.log(j.bootId)).catch(()=>process.exit(1))";
+        const out = execFileSync(process.execPath, ["-e", script], { encoding: "utf8", timeout: 5000 });
+        return out.trim() || undefined;
+      } catch {
+        return undefined;
+      }
+    },
     supervisorPidOf: (childPid: number): number | undefined => {
       try {
         const ppid = Number.parseInt(execFileSync("ps", ["-p", String(childPid), "-o", "ppid="], { encoding: "utf8" }).trim(), 10);

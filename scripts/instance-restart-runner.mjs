@@ -35,6 +35,7 @@ if (root === undefined || home === undefined) {
   process.exit(2);
 }
 const oldPid = num(flag("old-pid"));
+const expectBootId = flag("expect-boot-id");
 const supervisorPid = num(flag("supervisor-pid"));
 const childPidBefore = num(flag("child-pid"));
 const startedAt = num(flag("started-at")) ?? Date.now();
@@ -102,8 +103,10 @@ const processStartOf = (pid) => {
   } catch { return undefined; }
 };
 /** D1：新实例起后，进程启动必须不早于最新产物（bare）/ 跑的是当前 src（两种都查端口与进程存在）。 */
-const d1Ok = (pid) => {
-  const start = processStartOf(pid);
+const d1Ok = (pid, spawnedAfterMs) => {
+  // 进程启动时刻：ps 读不到时（沙箱内受限二进制，P4 发现）退回 runner 自己的 spawn 时刻——
+  // 对 runner 亲手 spawn 的子进程两者等价。
+  const start = processStartOf(pid) ?? spawnedAfterMs;
   if (start === undefined) return false;
   for (const rel of ["dist/server.mjs", "frontend/dist/index.html"]) {
     try {
@@ -131,7 +134,13 @@ if (mode === "bare-restart") {
 
   // —— 2. kill 安全闸 + 停旧 ——
   if (oldPid !== undefined) {
-    const gate = killGate({ cwd: cwdOf(oldPid), command: commandOf(oldPid), repoRoot: root });
+    // 杀前取证：bootId 从旧实例 /api/runtime 亲口取（HTTP 自证；ps 在沙箱内可能不可用——P4 发现）。
+    let actualBootId;
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/runtime`, { signal: AbortSignal.timeout(1500) });
+      if (res.ok) actualBootId = (await res.json()).bootId;
+    } catch { /* 不可达：actual undefined */ }
+    const gate = killGate({ cwd: cwdOf(oldPid), command: commandOf(oldPid), repoRoot: root, bootId: { expected: expectBootId, actual: actualBootId } });
     if (!gate.allow) {
       record({ step: "kill", state: "refused", detail: gate.reason });
       writeLatest(failedLatest({ mode, reason: gate.reason, startedAt, extra: { oldPid } }));
@@ -162,6 +171,7 @@ if (mode === "bare-restart") {
 
   // —— 3. detached 起新实例 ——
   if (startDelayMs > 0) await sleep(startDelayMs);
+  const spawnedAt = Date.now();
   const child = spawn(process.execPath, [join(root, "dist", "server.mjs"), `--port=${port}`], {
     cwd: root, detached: true, stdio: ["ignore", runnerLogFd, runnerLogFd],
     env: { ...process.env, LIFEOS_HOME: home },
@@ -178,7 +188,7 @@ if (mode === "bare-restart") {
     await sleep(1000);
   }
   const newPid = pidOnPort(port) ?? child.pid;
-  const d1 = portOk ? d1Ok(newPid) : false;
+  const d1 = portOk ? d1Ok(newPid, spawnedAt) : false;
   const verdict = verifyBare({ oldPid, newPid, portOk, d1Ok: d1 });
   if (verdict.ok) {
     record({ step: "verify", state: "ok", detail: `新实例 ${newPid} 在 ${port} 上运行，D1 ok` });

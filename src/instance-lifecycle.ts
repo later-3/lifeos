@@ -65,6 +65,8 @@ export interface RestartIo {
   pidOnPort(port: number): number | undefined;
   parentCommandOf(pid: number): string | undefined;
   supervisorPidOf(childPid: number): number | undefined;
+  /** 旧实例 /api/runtime 的 bootId（kill 闸的 HTTP 自证证据；读不到 undefined）。 */
+  runtimeBootId(port: number): string | undefined;
   runDoctor(): DoctorReport;
   exec(command: string, args: string[], cwd: string): Promise<{ ok: boolean; output: string }>;
   spawnWarmup(input: { mode: RestartMode; tempPort: number }): { waitExit(): Promise<void>; stop(): void; tail(): string };
@@ -160,10 +162,12 @@ export async function executeRestart(io: RestartIo, input: { source: string; ski
 
   // —— 6-8 交接 ——
   if (mode === "bare") {
+    const oldBootId = oldPid !== undefined ? io.runtimeBootId(input.port) : undefined;
     const runnerPid = io.spawnRunner([
       join(input.repoRoot, "scripts", "instance-restart-runner.mjs"), "--mode", "bare-restart",
       "--root", input.repoRoot, "--port", String(input.port),
       ...(oldPid !== undefined ? ["--old-pid", String(oldPid)] : []),
+      ...(oldBootId !== undefined ? ["--expect-boot-id", oldBootId] : []),
       "--started-at", String(startedAt),
     ]);
     return {

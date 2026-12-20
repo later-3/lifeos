@@ -1,0 +1,10 @@
+{
+  "mode": "bare-restart",
+  "state": "ok",
+  "startedAt": 1797776054397,
+  "finishedAt": 1797776065700,
+  "oldPid": 78223,
+  "newPid": 79191,
+  "interruptedTurns": 0,
+  "durationMs": 11303
+}
