@@ -16,6 +16,7 @@ import { resetRateLimits } from "../src/guest/rate-limit.ts";
 import { closeGuestDb, openGuestDb } from "../src/guest/db.ts";
 import { clearSessionScanCache, ordinarySessionsOf, sessionRowsWithChildren } from "../src/session-rows.ts";
 import { dayIndex } from "../src/workbench.ts";
+import { flushLogs } from "../src/logging.ts";
 
 const AGENT = "lifeosagent";
 const SCOPE = { agentId: AGENT, projectId: "workspace" };
@@ -148,6 +149,7 @@ async function unitFixture() {
 async function unitCleanup(home) {
   clearSessionScanCache();
   closeGuestDb();
+  await flushLogs().catch(() => undefined);
   await rm(home, { recursive: true, force: true });
 }
 
