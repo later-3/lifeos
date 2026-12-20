@@ -635,3 +635,12 @@
   pop 出的是**它自己** 0046 的旧 diag（不是它以为的 FD WIP——reflog 已证），但**同一次 pop 也可能弹到别人的**。
   要做：把"禁止用 stash 做临时还原"写进 `agent-universal`（判别=改源码前先 commit，或 `git show <ref>:<path>` 取原文）；已 commit 之后再改。
   同族：#201（worktree 的 .git 指针被误判）、C510（git restore 误还原未提交实现）。
+- [ ] #203（2026-12-20 · 0045 收尾）**openSession 的 4 处 `?? 侧栏` 残留兑底**（0045 T3 清单标注）
+  现状：:3475/:3482/:4498/:4525 已用 `agentFor(rowAgentIdOf(row)) ?? 侧栏a`——属主不可见时兑底回侧栏 Agent，
+  仍可能用侧栏 Agent 打开别人的会话（0045 同款 404 形状，只是路径不同）。
+  要做：同 0045 α 的守卫（属主不可见 → 安静回草稿）；判据：cold-start-owner.mjs 扩展覆盖这 4 条路径仍 0 拽回。
+- [ ] #204（2026-12-20 · 0045 收尾）**后端：ensureOwnerEntity 并发写竞态（偶发 500 /api/entities）**（归后端单）
+  现状：ensureOwnerEntity 无条件 writeAgent（agents.ts:179→:301→:77），tmp 文件同名无进程隔离；
+  并发请求（冷启动页面并发打 /api/entities + identity.ts:323 中间件）交错 rename → ENOENT → 500。
+  0045 oracle 复现（栈已抓：agents.ts:77 rename ENOENT，5 次跑中 3 次）。
+  要做：tmp 加进程/请求唯一后缀，或「存在即跳过」的幂等写；判据：cold-start-owner.mjs 连续 5 次无 500。
