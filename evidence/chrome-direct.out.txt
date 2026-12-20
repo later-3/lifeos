@@ -1,0 +1,16 @@
+exit=null signal=SIGSEGV
+--- stdout ---
+
+--- stderr ---
+Received signal 11 SEGV_ACCERR 000000000010
+ [0x000102e323b4]
+ [0x000105800784]
+ [0x0001846c4620]
+ [0x00010288eb6c]
+ [0x00010288eb6c]
+ [0x00010217884c]
+ [0x00010181a144]
+ [0x000103287a14]
+ [0x0001032886e0]
+ [0x0001842eab94]
+[end of stack trace]

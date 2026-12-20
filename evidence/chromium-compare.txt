@@ -1,0 +1,8 @@
+
+### headless-shell
+exit=null signal=SIGSEGV
+stderr: Received signal 11 SEGV_ACCERR 000000000010 |  [0x0001051d63b4] |  [0x000107ba4784] |  [0x0001846c4620]
+
+### full-chromium+no-crashpad
+exit=21 signal=
+stderr: [1220/190444.664992:ERROR:third_party/crashpad/crashpad/util/mach/bootstrap.cc:65] bootstrap_check_in org.chromium.crashpad.child_port_handshake.17591.100259786.MZHZLXKCYTPBVCHA: Permission denied (1100) | [1220/190444.665990:ERROR:third_party/crashpad/crashpad/util/file/file_io.cc:103] ReadExactly: e
