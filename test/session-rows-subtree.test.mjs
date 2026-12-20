@@ -342,7 +342,9 @@ test("S-16 【防环守卫】两条真边互指（A→B→A，同一个列表里
   await fixture([
     {
       agentId: "alpha", projectId: "workspace", id: "s-a", name: "A",
-      entries: [childLink({ sessionId: "s-b", agentId: "alpha", projectId: "workspace", origin: "tool", toolCallId: "tc-ab" }), userEntry()],
+      // Task 0087：`tool` 边现在要与“子会话自己的第一轮 origin”一致才挂载，本用例用 manual 对（不受该闸限制）
+      // 才能真正把两条边同时留在 parentOf 里、走到环守卫。
+      entries: [childLink({ sessionId: "s-b", agentId: "alpha", projectId: "workspace", origin: "manual" }), userEntry()],
     },
     {
       agentId: "alpha", projectId: "workspace", id: "s-b", name: "B",
@@ -401,4 +403,38 @@ test("S-18 【正常父子】A.parent=P 但 P 没有任何指向 A 的边 → �
   assert.equal(byId(rows).get("s-kid")?.parentSessionId, "s-pop",
     "同 Agent 的父子关系来自子会话自己的 origin，不依赖任何 lifeos_child_link");
   // 活性：把校正逻辑改成"没有边就当没父" → 这条红
+});
+
+test("S-18 【Task 0087】tool 边与目标自己的第一轮 origin 不一致 → 不挂载（存量假边自愈）", async () => {
+  // s-p 的边声称 s-c 是它的子；但 s-c 自己的第一轮 origin 说“我是 s-other 派的” → 这条边是假的。
+  await fixture([
+    {
+      agentId: "alpha", projectId: "workspace", id: "s-p", name: "P",
+      entries: [childLink({ sessionId: "s-c", agentId: "alpha", projectId: "workspace", origin: "tool", toolCallId: "tc-x" }), userEntry()],
+    },
+    {
+      agentId: "alpha", projectId: "workspace", id: "s-c", name: "C",
+      entries: [agentOrigin("s-other"), userEntry()],
+    },
+  ]);
+  const rows = await sessionRowsWithChildren("alpha", "workspace");
+  const map = byId(rows);
+  // 行自己的值是它第一轮 origin 说的 s-other；关键是**没有被假边改成 s-p**
+  assert.equal(map.get("s-c")?.parentSessionId, "s-other", "假边不许校正父（C520 同族的“用位置当身份”）");
+});
+
+test("S-19 【Task 0087】正向对照：tool 边与第一轮 origin 一致 → 正常挂载", async () => {
+  await fixture([
+    {
+      agentId: "alpha", projectId: "workspace", id: "s-p", name: "P",
+      entries: [childLink({ sessionId: "s-c", agentId: "alpha", projectId: "workspace", origin: "tool", toolCallId: "tc-y" }), userEntry()],
+    },
+    {
+      agentId: "alpha", projectId: "workspace", id: "s-c", name: "C",
+      entries: [agentOrigin("s-p"), userEntry()],
+    },
+  ]);
+  const rows = await sessionRowsWithChildren("alpha", "workspace");
+  const map = byId(rows);
+  assert.equal(map.get("s-c")?.parentSessionId, "s-p", "真边（确实由 s-p 开出）照旧挂载");
 });
