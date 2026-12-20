@@ -218,3 +218,22 @@ test("0002 补：LIFEOS_HOME 本身是 git 仓（home worktree 宿主）→ agen
       "guest 不得写宿主仓元数据（写主区/宿主仓的反向断言）");
   } finally { rmSync(fx.base, { recursive: true, force: true }); }
 });
+
+// ---------- Task 0006/0007：Chromium 多进程生命线六条（srt essentials 对照） ----------
+
+test("0006/0007 essentials：六条 Chromium 生命线都在 profile 里", () => {
+  const profile = buildSandboxProfile({
+    subject: { kind: "agent", agentId: "coder" }, cwd: CWD, network: "deny",
+    lifeosHome: LIFEOS, osHome: OS_HOME, agentId: "coder",
+  });
+  for (const line of [
+    "(allow process-exec)",
+    "(allow process-fork)",
+    "(allow process-info* (target same-sandbox))",
+    "(allow mach-priv-task-port (target same-sandbox))",
+    "(allow ipc-posix-shm)",
+    "(allow user-preference-read)",
+  ]) {
+    assert.ok(profile.includes(line), `essentials 缺少 ${line}（Chromium 多进程必需——0007）`);
+  }
+});

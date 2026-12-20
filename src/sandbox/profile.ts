@@ -68,9 +68,19 @@ function coverageOf(rule: PathRule, subject: PathSubject): "allow" | "deny" | "s
   return "deny";
 }
 
-/** essentials：抄 srt 的类别（Chrome 沙箱同源），先给最小集；跑不动再按现象补。 */
+/** essentials：抄 srt 的类别（Chrome 沙箱同源，macos-sandbox-utils.ts:489–549）。
+ *  0006/0007 追加六条：Chromium 多进程生命线（ipc-posix-shm / mach-priv-task-port /
+ *  process-info* / user-preference-read 缺一 → Renderer/GPU/Browser SIGSEGV）。
+ *  `(allow process*)` 在 SBPL 不是通配——srt 用显式 process-exec / process-fork，我们也补。
+ */
 const ESSENTIALS = [
   "(allow process*)",
+  "(allow process-exec)",
+  "(allow process-fork)",
+  "(allow process-info* (target same-sandbox))",
+  "(allow mach-priv-task-port (target same-sandbox))",
+  "(allow ipc-posix-shm)",
+  "(allow user-preference-read)",
   "(allow signal)",
   "(allow file-read*)",
   "(allow sysctl-read)",
