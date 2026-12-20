@@ -623,3 +623,15 @@
   要做：补齐 fixture（probe + 缺失端点）或改走真后端种子实例；判据：run-isolated 下全文件绿。
   同族：#195/#196（fixture 与现状漂移）。
 - [ ] #202（2026-12-19 · 0081 全量门禁发现，存量）**scroll-anchor.test.mjs「内容变矮时不补偿」红**：断言缺 grew<=0 短路；测试文件与 r3docs 零差异（本单未触碰 frontend），standalone 也红——0046（cfd7c886）域的存量/断言漂移，FD 域处理
+- [ ] #204（2026-12-20 · 0002 发现）**测试套件在沙箱生效后没有豁免通道**
+  0068 沙箱真激活后，全量 `pnpm test` 有 **41 红**，逐类归因（coder 0002 已做）：annotations 28（chromium 在 seatbelt 下 SIGSEGV，
+  基线同样 0/10）、sandbox-e2e 4（嵌套 seatbelt 跑不动）、tool-guard 2（state 库打不开）、home/ui-prefs 6（建目录域缺 AGENTS.md，存量）、scroll-anchor 1（#202）。
+  **本质**：测试进程本身跑在 agent 沙箱里 → 需要"开子进程/开浏览器/开嵌套沙箱"的用例必然红，而我们没有"测试豁免"这一档。
+  要做：给**测试入口**一条受控豁免（例：`pnpm test` 运行的进程不进沙箱，或 profile 里为 test runner 加特定允许），
+  并在 `code/testing` 写清"哪些用例必须豁免、为什么"，避免以后有人靠"跳过测试"绕过。
+  触发：结项盘点后第一件平台事项（与 #202 一起清）。
+- [ ] #205（2026-12-20 · 0002 事故）**`git stash` 是仓库级共享：任何 worktree 里的 `stash pop` 都可能弹出别人的 WIP**
+  实测：本仓 `stash` 列表被 4 个 worktree 共用（reflog 显示 3 个不同作者、不同分支的条目）；coder 在 0002 里用 `stash -q / pop` 做"临时还原"，
+  pop 出的是**它自己** 0046 的旧 diag（不是它以为的 FD WIP——reflog 已证），但**同一次 pop 也可能弹到别人的**。
+  要做：把"禁止用 stash 做临时还原"写进 `agent-universal`（判别=改源码前先 commit，或 `git show <ref>:<path>` 取原文）；已 commit 之后再改。
+  同族：#201（worktree 的 .git 指针被误判）、C510（git restore 误还原未提交实现）。
