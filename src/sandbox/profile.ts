@@ -217,6 +217,17 @@ export function buildSandboxProfile(input: SandboxProfileInput): string {
   profile.push('(allow network-bind (local ip "*:*"))');
   profile.push('(allow network-inbound (local ip "*:*"))');
   profile.push('(allow network-outbound (remote ip "localhost:*"))');
+  // unix socket（Task 0083）：Chrome ProcessSingleton 要在 $TMPDIR 下 bind SingletonSocket
+  // （$TMPDIR/com.google.chrome.for.testing.*/SingletonSocket），bind EPERM → exit 21，
+  // 23 个显式 executablePath 的门禁脚本起不来（architect 实测文档 §1 P2/P4）。
+  // unix socket 的地址不是 ip，上面的 (local ip "*:*") 匹配不到它 → 必须单列。
+  // 更严形态：只放 TMPDIR 子路径下的 unix socket——Chrome 的 socket 全在 TMPDIR，
+  // /var/run/docker.sock 等本机服务 socket 不在放行面内；unix socket 到不了外网，
+  // 不影响 network-outbound 对外的拒（sandbox-e2e A2 不变）。
+  const tmpdir = canonical(process.env.TMPDIR ?? "/tmp");
+  profile.push(`(allow network-bind (local unix-socket (subpath ${q(tmpdir)})))`);
+  profile.push(`(allow network-inbound (local unix-socket (subpath ${q(tmpdir)})))`);
+  profile.push(`(allow network-outbound (remote unix-socket (subpath ${q(tmpdir)})))`);
   if (input.network === "allow" && !guestLike) profile.push("(allow network*)");
 
   return `${profile.join("\n")}\n`;
