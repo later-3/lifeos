@@ -413,6 +413,16 @@ async function deliver(schedule: Schedule, run: Run): Promise<DeliverOutcome> {
     itemId: schedule.itemId,
     task: schedule.task,
     seq: run.seq,
+    /*
+     * 创建者（Task 0086）：主体归约靠它区分“房主自己排的”与“Agent 自己排的”。
+     * `ScheduleCreatedBy` 还有第三种 `{kind:"schedule"}`（历史的调度重排）——那不是创建者身份，
+     * **不采纳**（→ turn-actor 走缺省分支，归约到所属 Agent，fail-closed）。
+     */
+    ...(schedule.createdBy.kind === "user"
+      ? { createdBy: { kind: "user" as const } }
+      : schedule.createdBy.kind === "agent"
+        ? { createdBy: { kind: "agent" as const, agentId: schedule.createdBy.agentId } }
+        : {}),
   };
   const text = await wakeText(schedule, run);
 
