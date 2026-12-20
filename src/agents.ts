@@ -182,8 +182,10 @@ export async function ensureOwnerEntity(): Promise<{ id: string; name: string; c
   // 骨架（0064）：identity / specs / cases / flywheel / memory —— 幂等、create-only，
   // 已存在的一律不覆盖（用户改过的内容一个字都不动）。
   await ensureHumanSkeleton(agentDir(owner.id), record.name);
+  // （写操作闭环广播由 writeAgent 本体承担——Task 0006：避免双广播。）
   if (created) {
-    // 写操作闭环：名册 / 前端订阅走同一条广播（backend 2.1）。
+    // 写操作闭环（Task 0006 · architect 单次广播用例）：首建**恰一次** agents_changed——
+    // writeAgent 本体已恢复静默（其调用方里只有改名路径需要广播），创建的广播在这里显式发。
     broadcast({ type: "agents_changed" });
   }
   return { id: record.id, name: record.name, created };
@@ -297,6 +299,9 @@ export async function readAgent(id: string): Promise<AgentDefinition | undefined
 export async function writeAgent(agent: AgentDefinition): Promise<void> {
   const clean = withoutLegacy(agent as unknown as Record<string, unknown>);
   await writeJson(join(agentDir(agent.id), "agent.json"), clean);
+  // 广播**不在这里**（Task 0006 实现修正）：writeAgent 的调用方里只有两条**改名**路径需要广播，
+  // 其余（绑定/解绑项目、迁移继承等）的广播计数有测试钉——在这里发会全数多播（实测 3 !== 2）。
+  // 改名广播在两条改名调用点显式发：PUT /api/agents/:id 与 lifeos_agent_rename 工具。
 }
 
 /** 归档一个 Agent（= "删除"，可恢复）：写 archivedAt，目录与数据全部保留。 */

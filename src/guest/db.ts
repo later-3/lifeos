@@ -235,6 +235,9 @@ export function applyColumnMigrations(db: DatabaseSync): void {
   ensureColumn(db, "guest_invites", "role", "TEXT DEFAULT 'viewer'");
   ensureColumn(db, "guest_sessions", "owner_principal", "TEXT");
   ensureColumn(db, "guest_audit", "detail", "TEXT");
+  // 审计执行者（Task 0006 · S4'）：谁改的（工具路径 = 执行 agentId；owner 路径 = "owner"）。
+  // 存量行为 NULL（如实——旧行没有这个维度）。
+  ensureColumn(db, "guest_audit", "actor", "TEXT");
   // 房间链接（R2-2 · 0033）：`guest_invites.room_id` 非空 = 房间码（互斥：此时 allowed_json 恒 "[]"）。
   // 刻意**不设** rooms 表的指针列（architect 2026-12-14 拍板）：它与 room_id+revoked_at
   // 描述同一件事，两份状态会在 unrevoke 这类旁路漏同步；「当前有效链接」由 latestRoomInvite()
