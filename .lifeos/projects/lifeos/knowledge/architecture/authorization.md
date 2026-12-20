@@ -172,6 +172,8 @@ node --experimental-strip-types <task>/evidence/d2-browser.mjs      # 8 条：�
 
 ### 6c.2 进程隔离：bash 的 OS 沙箱（0068 · P2）
 
+> 沙箱里某个程序跑不动（如 Chromium SIGSEGV）时的标准动作见 [`sandbox-browser.md`](./sandbox-browser.md)（srt 的"诊断→精确允许"，不关沙箱）。
+
 **分界线变了**：P1 之后 agent 的 shell 仍"没有边界"（`python -c "open(config)"` 拦不住，见 6c 威胁模型）；
 P2 起 **macOS 上这条道被 OS 沙箱封住**：`bash` 的命令在 `sandbox-exec` 里跑，
 profile **由同一张 `PATH_RULES` 生成**（`src/sandbox/profile.ts`）——同一张表，两个执行层。
