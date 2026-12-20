@@ -125,6 +125,12 @@ export const PATH_RULES: readonly PathRule[] = [
     why: "运行状态目录（数据库、索引、审计）：程序专属",
   },
   {
+    id: "ext-state", pattern: "state/ext/**",
+    allow: { owner: "rw", agent: "rw", guest: "none", none: "none" },
+    channels: enforcedChannels(),
+    why: "外部工具状态目录（agent-reach/gh/yt-dlp 的 HOME 重定向落点，Task 0084）：各工具互不干扰、统一在 Life OS 下；位置 state/ext/ 与 0085 包装层共用（具体度高于 state/**，匹配按具体度优先，表内顺序无关）",
+  },
+  {
     id: "users", pattern: "users/**",
     allow: { owner: "rw", agent: "none", guest: "none", none: "none" },
     channels: enforcedChannels(),
