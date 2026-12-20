@@ -203,3 +203,37 @@ test("0006 工具接上：TOOL_POLICY 策略表本身含 lifeos_agent_rename（�
     "TOOL_POLICY 是装配的源头——缺了这条工具永远不会进装配");
 });
 
+
+// ---------- Task 0006 · architect 追加：可见性三条（结构性免疫的用例钉） ----------
+//
+// tool-guard 对 guest 只放 TOOL_SETS[角色]（内置文件工具），lifeos_* 一律拦；
+// agent/owner 轮走 effectiveToolsOf（agent 的策略集）。两层的安全边界来源不同：
+// ① guest 层的结构性安全 = TOOL_SETS 每个角色都不含 lifeos_*（有人在 TOOL_SETS 加 → ③红）；
+// ② agent 层的装配安全 = TOOL_POLICY 含 lifeos_agent_rename + access="all"（有人在策略表删 → ④红）；
+// ③ 处理器不重复判（闸在 authorize/routes.ts 默认 owner 分类）——apiAccessOf 断言钉住（已有用例）。
+
+import { TOOL_SETS, toolNamesForRole } from "../src/authorize/tool.ts";
+
+test("0006 可见性①：TOOL_SETS 每个角色都不含 lifeos_agent_rename（guest 结构性免疫的用例钉）", () => {
+  for (const role of Object.keys(TOOL_SETS)) {
+    assert.ok(!TOOL_SETS[role].includes("lifeos_agent_rename"),
+      `TOOL_SETS[${role}] 不得含 lifeos_* 工具（guest 轮靠这层拦）——有人在 TOOL_SETS 加了就破坏 guest 隔离`);
+  }
+});
+
+test("0006 可见性②：agent 轮 effectiveToolsOf 含 lifeos_agent_rename（TOOL_POLICY → 装配）", async () => {
+  const { effectiveToolsOf } = await import("../src/tool-policy.ts");
+  const tools = effectiveToolsOf({ id: "lifeosagent" });
+  assert.ok(tools.includes("lifeos_agent_rename"),
+    "agent 轮的装配集必须含 lifeos_agent_rename（否则工具定义是死代码——TOOL_POLICY 有但装配没有）");
+  // 非 admin 也含（access = "all"）
+  const nonAdmin = effectiveToolsOf({ id: "non-admin-agent" });
+  assert.ok(nonAdmin.includes("lifeos_agent_rename"), "all 档：非 admin 也有");
+});
+
+test("0006 可见性③：TOOL_POLICY 策略表含 lifeos_agent_rename（装配源头钉）", async () => {
+  const { TOOL_POLICY } = await import("../src/tool-policy.ts");
+  const entry = TOOL_POLICY.find((e) => e.name === "lifeos_agent_rename");
+  assert.ok(entry !== undefined, "TOOL_POLICY 策略表必须有 lifeos_agent_rename（否则装配源头就没了）");
+  assert.equal(entry.access, "all", "access = all（非 admin 也有）");
+});
