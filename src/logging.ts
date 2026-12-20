@@ -27,10 +27,16 @@ const LOGS_NOTE = `# logs · 运行日志
 - 怎么用：不要手改；不入库（~/.lifeos/.gitignore 已排除）。
 `;
 
+/** 说明文件补写（Task 0003 · architect 顺手项）：**唯一实现**——ensureLogsDir 与 appendLine
+ * 两条路径都调它，防"参数/标志漂移"（常量共享只解决文本漂移）。失败静默（wx + 已存在不覆盖）。 */
+async function ensureLogsNote(dir: string): Promise<void> {
+  await writeFile(join(dir, "AGENTS.md"), LOGS_NOTE, { flag: "wx", mode: 0o600 }).catch(() => undefined);
+}
+
 /** 协议 §5.2：目录由谁创建，谁负责说明文件；懒创建路径（如测试里第一次写日志）也必须补上。 */
 async function ensureLogsDir(): Promise<string> {
   await mkdir(logsDir(), { recursive: true, mode: 0o700 });
-  await writeFile(join(logsDir(), "AGENTS.md"), LOGS_NOTE, { flag: "wx", mode: 0o600 }).catch(() => undefined);
+  await ensureLogsNote(logsDir());
   return logsDir();
 }
 
@@ -77,7 +83,7 @@ async function appendLine(file: string, row: Record<string, unknown>): Promise<v
     // 否则留下无说明的 logs/，home-check 红。wx + 每目录只试一次 + 失败静默（与 ensureLogsDir 同口径）。
     if (!agentsNoteTried.has(dir)) {
       agentsNoteTried.add(dir);
-      await writeFile(join(dir, "AGENTS.md"), LOGS_NOTE, { flag: "wx", mode: 0o600 }).catch(() => undefined);
+      await ensureLogsNote(dir);
     }
     await appendFile(file, JSON.stringify(row) + "\n", { encoding: "utf8", flag: "a" });
   });
