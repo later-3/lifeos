@@ -170,3 +170,36 @@ test("sandbox.json：network=allow 只对 agent 放开外网（guest 仍只 loop
     await writeFile(join(home, "config", "sandbox.json"), JSON.stringify({ network: "deny" }));
   }
 });
+
+// ---------- Task 0002：worktree 里真 git commit（index.lock 私有 gitdir + objects/refs 公共 gitdir 都要可写） ----------
+
+test("0002 worktree 里真 git commit 成功（沙箱放行 git 元数据）", async (t) => {
+  if (skipNote(t)) return;
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { resolve } = await import("node:path");
+  const { execSync } = await import("node:child_process");
+  const base = mkdtempSync(join(tmpdir(), "lifeos-git-e2e-"));
+  try {
+    const main = join(base, "main");
+    mkdirSync(main, { recursive: true });
+    execSync("git init -b main", { cwd: main });
+    writeFileSync(join(main, "f.txt"), "x");
+    execSync("git add f.txt && git -c user.name=t -c user.email=t@t commit -m init", { cwd: main });
+    execSync("git worktree add ../wt -b wt-b", { cwd: main });
+    const wt = realpathSync(join(base, "wt"));
+
+    resetSandboxSubjects();
+    const sessionId = `sandbox-git-${sessionSeq++}`;
+    setSandboxSubject(sessionId, { kind: "agent", agentId: "coder" });
+    const definition = sandboxedBashToolDefinition(wt, { agentId: "coder", lifeosHome: home, osHome });
+    const ctx = { cwd: wt, sessionManager: { getSessionId: () => sessionId, getSessionFile: () => undefined } };
+    writeFileSync(join(wt, "new.txt"), "content");
+
+    const result = await definition.execute("c-git", { command: "git add -A && git -c user.name=t -c user.email=t@t commit -m 0002" }, undefined, undefined, ctx);
+    const text = (result.content ?? []).filter((item) => item.type === "text").map((item) => item.text).join("");
+    assert.notEqual(result.isError, true, `worktree 里 commit 必须成功（index.lock 在私有 gitdir、objects/refs 在公共）：${text}`);
+    const head = execSync("git log --oneline -1", { cwd: wt }).toString();
+    assert.match(head, /0002/, `提交要真落盘：${head}`);
+  } finally { rmSync(base, { recursive: true, force: true }); }
+});
