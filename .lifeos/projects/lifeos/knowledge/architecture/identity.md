@@ -102,3 +102,16 @@ bash <task>/evidence/d1-acceptance.sh
 
 输出里应有：`/api/agents → 200`（未开登录）、`→ 401 identity_required`（开登录无 cookie）、
 `→ 200`（带登录 cookie）、`/api/lan` 与 `/api/guest/invite/<不存在>` 仍 200、`user_sessions` 有对应的 `client_label` 行。
+
+
+## 9 账号 id 统一与 E1（0001 · 2026-12-20 落地）
+
+- **唯一账号 id = identity `users.id`**（owner `u-…`/访客 `gu-…`）；`users/<legacy>/` 目录已由
+  `scripts/migrate-identity.mjs` 迁移到 `users/<ownerId>/`（LEGACY 指针一版可回滚）。`GET /api/profile`
+  的 `id` 就是它——`profile.id === ownerUserId` 判据自此可达。
+- **human 实体 id = identity id**（`ensureOwnerEntity`）；显示名**唯一载体 = human 实体的
+  agent.json**（写入口唯一 = `PUT /api/profile`）；`users/<id>/user.json` 的 name 是**只读遗物**
+  （保留一版供首建继承，不再被写）。avatar 载体仍是 users 目录（P0-E 在 UI 单切）。
+- **E1 `entity_origin`**（guest.db，PK(instance_id, entity_id)）：**仅 ai 恰一行、human 零行**；
+  语义只有"来源/拥有"（谁建的），授权只在 E2 grants——两者不互相推导。写入口 = `createAgent`
+  （与文件同生共死）；`archiveAgent` 不删；回填迁移幂等（含归档 ai）。
