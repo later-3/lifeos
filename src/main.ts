@@ -137,8 +137,13 @@ attachEventSocket(server);
  * 定时任务执行器（T4）：自排 60s tick；首轮含“上一个进程留下的 dispatched”对账。
  * **不 await**（与 `backfillChildLinksOnce` 同一范式）：runner 不是启动前提，挂住启动比晚一轮更糟。
  * `LIFEOS_SCHEDULE_RUNNER=off` 时它自己不启动（测试进程不去 tick 真家目录）。
+ * Task 0009：`LIFEOS_WARMUP=1`（restart 工具的临时验活实例）也跳过——warm-up 绝不跑定时任务。
  */
-startScheduleRunner();
+if (process.env.LIFEOS_WARMUP === "1") {
+  console.log("[warm-up] LIFEOS_WARMUP=1：跳过定时执行器（验活实例不跑定时任务）");
+} else {
+  startScheduleRunner();
+}
 server.listen(port, "0.0.0.0", () => {
   const info = server.address() as { port: number };
   console.log(`Life OS 后端已启动: http://127.0.0.1:${info.port}（家目录 ${home}）`);

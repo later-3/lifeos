@@ -2477,11 +2477,15 @@ app.use(async (c, next) => {
   // 启动期一次性复位（B7 · Fix 1）+ 逐房拉起（B9 · #112）：进程刚起内存里不可能有真跑的回合 ——
   // 残留 running（上次进程中途退出留下的）全部翻 error，否则该房间永久静默死；
   // 然后对受影响的每个房间各调一次 runNext —— 排队中的 queued 不等下一条消息直接开跑。
-  const stale = resumeStaleRoomTurns();
-  if (stale.changed > 0) {
-    void log.info("rooms", "startupReset", "启动复位陈旧 running 回合并拉起排队回合", {
-      details: { changed: stale.changed, roomIds: stale.roomIds },
-    });
+  // Task 0009：warm-up 验活实例（LIFEOS_WARMUP=1）**整个跳过**——它是只读验活，
+  // 不改状态（不翻 running）、不拉起排队回合。
+  if (process.env.LIFEOS_WARMUP !== "1") {
+    const stale = resumeStaleRoomTurns();
+    if (stale.changed > 0) {
+      void log.info("rooms", "startupReset", "启动复位陈旧 running 回合并拉起排队回合", {
+        details: { changed: stale.changed, roomIds: stale.roomIds },
+      });
+    }
   }
 
   // 静态产物（Task 0008）：

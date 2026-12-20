@@ -1,0 +1,8 @@
+{
+  "mode": "bare-restart",
+  "state": "failed",
+  "reason": "refused_kill: 命令行不是本仓 server（读不到）",
+  "startedAt": 1797772023132,
+  "finishedAt": 1797772033645,
+  "oldPid": 73498
+}

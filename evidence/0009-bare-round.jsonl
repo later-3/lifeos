@@ -1,0 +1,10 @@
+{"ts":1797771507902,"task":"0009","step":"install","mode":"bare","startedAt":1797771504670}
+{"ts":1797771514586,"task":"0009","step":"build","mode":"bare","startedAt":1797771504670}
+{"ts":1797771514788,"task":"0009","step":"warm-up","mode":"bare","startedAt":1797771504670,"tempPort":43131}
+{"ts":1797771514788,"task":"0009","step":"drain","mode":"bare","startedAt":1797771504670}
+{"ts":1797772026251,"task":"0009","step":"install-skipped","mode":"bare","startedAt":1797772023132,"reason":"node_modules 是软链（worktree）：install 会重装主仓依赖，已跳过"}
+{"ts":1797772033321,"task":"0009","step":"build","mode":"bare","startedAt":1797772023132}
+{"ts":1797772033458,"task":"0009","step":"warm-up","mode":"bare","startedAt":1797772023132,"tempPort":43131}
+{"ts":1797772033458,"task":"0009","step":"drain","mode":"bare","startedAt":1797772023132}
+{"ts":1797772033535,"task":"0009","mode":"bare-restart","step":"runner-start","root":"/Users/xulater/.lifeos/agents/coder/projects/lifeos/features/f-7oehg56ofam8/tasks/0009-实例生命周期工具箱：lifeos_instance_restart-+-doctor（life-agent-专属）/repo","port":43130,"oldPid":73498}
+{"ts":1797772033645,"task":"0009","mode":"bare-restart","step":"kill","state":"refused","detail":"refused_kill: 命令行不是本仓 server（读不到）"}

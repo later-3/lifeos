@@ -1,0 +1,36 @@
+✖ 内容变矮时不补偿（不做反向拖动）
+✖ 失败路径：重叠批注命中返回多个（调用方要能处理）
+✖ 索引里不包含元素节点、空白不被裁剪
+✖ 越界批注被跳过，不抛异常
+✖ 边界：只有 <br> 没有文字时 toRange 返回 null（不抛）
+✖ 命中：段内命中 1 个、重叠命中 2 个、空白 0 个
+✖ 部分更新：只给 badges 时，已有 theme 与 display 必须保留（第三键也要进部分更新语义）
+✖ 上色不改 DOM：加批注前后 innerHTML 完全相同
+✖ 清空：没有批注的标记不留空 Highlight
+✖ 失败路径：未知 markId 不绘制但也不抛
+✖ 非法 markId 被忽略（防选择器注入）
+✖ 上色：按标记分组，一个标记装多个 Range
+✖ 重渲染后旧 Range 失效，重新 paint 能恢复
+✖ <br> 在扁平串里是一个 \n（与屏幕所见一致）
+✖ <br> 的偏移能往返：选中跨 <br> 的片段
+✖ 0002 worktree 里真 git commit 成功（沙箱放行 git 元数据）
+✖ A2 网络：guest 外网被拒（不是 200），loopback 仍然通
+✖ A3 项目内正常命令：git status 与 node -e 不受影响（agent 主体）
+✖ A9 agent 读 ~/.ssh 被拒；guest 读 cwd 可以、读 LIFEOS 其它不行
+✖ 卸载清理：clearAnnotations(owner) 只清自己的，兄弟块的高亮仍然活着
+✖ G1 reduceTurnOrigin：guest / user / agent / batch 四支 + 最弱 guest + 不可解标记
+✖ G5 访客轮：角色按 user grants（editor 用户可 write 不可 bash）；房间上下文封顶 viewer
+✖ 失败路径：marks 为空时不影响其它批注的绘制
+✖ owner 隔离：块 B 的空 paint 不得擦掉块 A 的高亮（2026-11-05 事故回归）
+✖ owner 隔离：两个块同用 critic，互不覆盖（同名 Highlight 只能存一份）
+✖ 边界：整段恰好等于扁平串（start=0, end=total）
+✖ T1-10 buildIndex 的 text 与 textContent 完全一致
+✖ T1-11 跨加粗边界往返一致
+✖ T1-12 跨两个列表项往返一致
+✖ T1-13 跨两个表格单元格往返一致
+✖ T1-13b quoteOf 取自扁平串：与偏移同源，不受浏览器 toString 分隔符影响
+✖ T1-14 空选区 / 反向选区 → null（不抛）
+✖ T1-15 越界偏移 → null（不抛）
+✖ T1-16 终点落在节点右边界时归到本节点
+✖ T1-16b 起点落在节点边界时归到后一节点
+✖ 边界：UTF-16 代理对（emoji）偏移不被拆开

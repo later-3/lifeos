@@ -1,0 +1,352 @@
+// 实例体检（Task 0009）：7 项检查，每项 ok|warn|fail + 证据 + 建议。
+//
+// 本质：doctor 是 restart 的 preflight，也是独立的诊断入口。它**只读**——不改文件、
+// 不 kill、不 install；全部外部观测经 `DoctorWorld` 注入（UT 换 fixtures，真机用 createDoctorWorld）。
+//
+// 复用关系（不复制第二份判定）：D1 bare 判据与 `scripts/instance-drift-core.mjs` 同源
+// （进程启动时刻 vs 产物 mtime）；supervised 判据是它的孪生（进程启动 vs src mtime/HEAD——
+// supervisor 直接执行 src，无产物可看）。
+import { execFileSync } from "node:child_process";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { pidOnPort } from "../scripts/instance-drift-core.mjs";
+
+export type CheckState = "ok" | "warn" | "fail";
+
+export interface DoctorCheck {
+  id: string;
+  state: CheckState;
+  evidence: string;
+  advice: string;
+}
+
+export interface DoctorReport {
+  state: CheckState;
+  checks: DoctorCheck[];
+  summary: string;
+}
+
+/** 端口池（与 scripts/dev-ports-core.mjs 同源；只读它的常量，不引它的文件——避免 .mjs 侧再反向依赖）。 */
+export const DEV_POOL = { backend: [43130, 43199] as const, web: [5174, 5199] as const };
+/** 用户实例保留端口（instance-drift-core DEFAULT_PORT 同源）。 */
+export const RESERVED_BACKEND_PORT = 43120;
+
+/** supervisor 判据：父进程命令行含这个串（02-design §三模式分叉）。 */
+export const SUPERVISOR_PATTERN = "dev-supervisor";
+/** 本仓 server 的命令行特征（02-design §六 Q2：src/main.ts 优先——supervisor 子进程的实际形态）。 */
+export const SERVER_PATTERNS = ["src/main.ts", "dist/server.mjs", "dev-supervisor.mjs"] as const;
+
+export interface DoctorWorld {
+  port: number;
+  repoRoot: string;
+  now: number;
+  pidOnPort(port: number): number | undefined;
+  processStartOf(pid: number): number | undefined;
+  fileMtime(path: string): number | undefined;
+  srcLatestMtime(root: string): number | undefined;
+  commandOf(pid: number): string | undefined;
+  cwdOf(pid: number): string | undefined;
+  /** 父进程命令行（supervised 判据）；缺省用真机 ps 实现。 */
+  parentCommandOf?(pid: number): string | undefined;
+  pathExists(path: string): boolean;
+  listenersInRange(lo: number, hi: number): { port: number; pid: number }[];
+  git(root: string, args: string[]): string | undefined;
+  pnpmFrozenCheck(root: string): { supported: boolean; consistent: boolean | undefined; output: string };
+}
+
+const adviceOf = {
+  d1Supervised: "supervised 直接执行 src；这是 dev 流程常态，重启（SIGHUP）后生效",
+  d1Bare: "需要重启实例（restart 工具或用户在同意的时间窗操作）",
+  d2Foreign: "查清这个进程是谁的（ps + cwd）；不要 kill 不是本仓的进程",
+  d3Orphan: "对应 Task 已收尾/工作区已删的实例该杀掉：确认后 kill（或用 restart 工具的残留清理）",
+  d4Dead: "进程的 cwd 已不存在——残留实例，确认后 kill",
+  d5: "在途工作不是故障；合并由 lifeos_merge/restart(source) 处理，不自动动分支",
+  d6: "重启前人工确认：这些改动是要保留的工作，还是可丢弃的临时态。不自动 stash",
+  d7: "lockfile 与 package.json 可能不同步：跑 pnpm install --frozen-lockfile 看结果（会写 node_modules，属写操作）",
+} as const;
+
+/** 读进程 cwd（lsof）；读不到 undefined（权限/已退出）。 */
+function cwdOfReal(pid: number): string | undefined {
+  try {
+    const out = execFileSync("lsof", ["-a", "-p", String(pid), "-d", "cwd", "-Fn"], { encoding: "utf8" });
+    const line = out.split("\n").find((l) => l.startsWith("n/"));
+    return line === undefined ? undefined : line.slice(1);
+  } catch {
+    return undefined;
+  }
+}
+
+function commandOfReal(pid: number): string | undefined {
+  try {
+    return execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" }).trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function fileMtimeReal(path: string): number | undefined {
+  try {
+    return Math.round(statSync(path).mtimeMs);
+  } catch {
+    return undefined;
+  }
+}
+
+/** src/ 下最新文件的 mtime（递归；目录不存在 undefined）。 */
+function srcLatestMtimeReal(root: string): number | undefined {
+  const dir = join(root, "src");
+  if (!existsSync(dir)) return undefined;
+  let latest: number | undefined;
+  const walk = (d: string): void => {
+    for (const name of readdirSync(d)) {
+      const p = join(d, name);
+      const st = statSync(p);
+      if (st.isDirectory()) walk(p);
+      else {
+        const t = Math.round(st.mtimeMs);
+        if (latest === undefined || t > latest) latest = t;
+      }
+    }
+  };
+  walk(dir);
+  return latest;
+}
+
+function listenersInRangeReal(lo: number, hi: number): { port: number; pid: number }[] {
+  try {
+    const out = execFileSync("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN"], { encoding: "utf8" });
+    const found: { port: number; pid: number }[] = [];
+    for (const line of out.split("\n").slice(1)) {
+      const m = /:(\d+)\s.*?\s(\d+)\s/.exec(line);
+      if (m === null) continue;
+      const port = Number.parseInt(m[1]!, 10);
+      const pid = Number.parseInt(m[2]!, 10);
+      if (port >= lo && port <= hi && Number.isInteger(pid)) found.push({ port, pid });
+    }
+    return found;
+  } catch {
+    return [];
+  }
+}
+
+function pnpmFrozenCheckReal(root: string): { supported: boolean; consistent: boolean | undefined; output: string } {
+  try {
+    const out = execFileSync("pnpm", ["install", "--frozen-lockfile", "--dry-run"], {
+      cwd: root, encoding: "utf8", timeout: 60_000,
+    });
+    return { supported: true, consistent: true, output: out.slice(-400) };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/Unknown option|unknown option/.test(message)) {
+      return { supported: false, consistent: undefined, output: "pnpm 不支持 --dry-run" };
+    }
+    return { supported: true, consistent: false, output: message.slice(-400) };
+  }
+}
+
+/** 真机 world（全部直接观测）。 */
+export function createDoctorWorld(input: { port?: number; repoRoot: string; now?: number }): DoctorWorld {
+  const repoRoot = input.repoRoot;
+  return {
+    port: input.port ?? RESERVED_BACKEND_PORT,
+    repoRoot,
+    now: input.now ?? Date.now(),
+    pidOnPort: (port) => pidOnPort(port),
+    processStartOf: (pid) => {
+      try {
+        const out = execFileSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8" }).trim();
+        const parsed = Date.parse(out);
+        return Number.isNaN(parsed) ? undefined : parsed;
+      } catch {
+        return undefined;
+      }
+    },
+    fileMtime: fileMtimeReal,
+    srcLatestMtime: srcLatestMtimeReal,
+    commandOf: commandOfReal,
+    cwdOf: cwdOfReal,
+    parentCommandOf: parentCommandOfReal,
+    pathExists: (path) => existsSync(path),
+    listenersInRange: listenersInRangeReal,
+    git: (root, args) => {
+      try {
+        return execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+      } catch {
+        return undefined;
+      }
+    },
+    pnpmFrozenCheck: pnpmFrozenCheckReal,
+  };
+}
+
+/** 判定注入（D1/D2 的核心逻辑抽出来可单测）。 */
+export function runDoctor(world: DoctorWorld): DoctorReport {
+  const checks: DoctorCheck[] = [];
+  const pid = world.pidOnPort(world.port);
+
+  // ---------- D1 版本错版 ----------
+  if (pid === undefined) {
+    checks.push({ id: "D1", state: "ok", evidence: `端口 ${world.port} 没有监听进程`, advice: "实例未在跑；restart 的 start 步骤会直接起新实例" });
+  } else {
+    const start = world.processStartOf(pid);
+    const parent = (world.parentCommandOf ?? parentCommandOfReal)(pid);
+    const supervised = parent !== undefined && parent.includes(SUPERVISOR_PATTERN);
+    if (start === undefined) {
+      checks.push({ id: "D1", state: "warn", evidence: `pid ${pid} 读不到启动时刻`, advice: "进程信息不可读（可能刚退出）；重跑 doctor" });
+    } else if (supervised) {
+      const srcNewest = world.srcLatestMtime(world.repoRoot);
+      const drift = srcNewest !== undefined && srcNewest > start;
+      checks.push({
+        id: "D1", state: drift ? "warn" : "ok",
+        evidence: drift
+          ? `supervised（父=dev-supervisor）：进程 ${new Date(start).toISOString()}，src/ 最新改动 ${new Date(srcNewest!).toISOString()}——源码比进程新`
+          : `supervised（父=dev-supervisor）：进程 ${new Date(start).toISOString()} 不晚于 src/ 最新改动——跑的就是当前源码`,
+        advice: drift ? adviceOf.d1Supervised : "无需处理",
+      });
+    } else {
+      const backend = world.fileMtime(join(world.repoRoot, "dist", "server.mjs"));
+      const frontend = world.fileMtime(join(world.repoRoot, "frontend", "dist", "index.html"));
+      const stale = (backend !== undefined && backend > start) || (frontend !== undefined && frontend > start);
+      checks.push({
+        id: "D1", state: stale ? "fail" : "ok",
+        evidence: stale
+          ? `bare：产物比进程新（backend=${fmt(backend)} frontend=${fmt(frontend)} > 进程 ${new Date(start).toISOString()}）——跑的是旧构建`
+          : `bare：进程 ${new Date(start).toISOString()} 不早于产物——无错版`,
+        advice: stale ? adviceOf.d1Bare : "无需处理",
+      });
+    }
+  }
+
+  // ---------- D2 端口占用 ----------
+  if (pid === undefined) {
+    checks.push({ id: "D2", state: "ok", evidence: `端口 ${world.port} 空闲`, advice: "—（实例没在跑是合法状态）" });
+  } else {
+    const cwd = world.cwdOf(pid);
+    const command = world.commandOf(pid);
+    const ours = cwd !== undefined && samePath(cwd, world.repoRoot);
+    checks.push({
+      id: "D2", state: ours ? "ok" : "fail",
+      evidence: `pid=${pid} cwd=${cwd ?? "?"} command=${command ?? "?"}`,
+      advice: ours ? "本仓实例正常占用" : adviceOf.d2Foreign,
+    });
+  }
+
+  // ---------- D3 孤儿 worktree 实例 ----------
+  const orphans: string[] = [];
+  const lo = DEV_POOL.backend[0];
+  const hi = DEV_POOL.backend[1];
+  for (const { port: p, pid: lpid } of world.listenersInRange(lo, hi)) {
+    const cwd = world.cwdOf(lpid);
+    if (cwd === undefined) continue;
+    const underTaskWorktree = /[\\\/](repo|worktree)([\\\/]|$)/.test(cwd) && cwd.includes(".lifeos");
+    if (underTaskWorktree && !world.pathExists(cwd)) {
+      orphans.push(`port=${p} pid=${lpid} cwd=${cwd}（目录已不存在）`);
+    }
+  }
+  checks.push({
+    id: "D3", state: orphans.length > 0 ? "fail" : "ok",
+    evidence: orphans.length > 0 ? orphans.join("; ") : `dev 端口段 ${lo}-${hi} 无孤儿 worktree 实例`,
+    advice: orphans.length > 0 ? adviceOf.d3Orphan : "无需处理",
+  });
+
+  // ---------- D4 残留进程（cwd 已不存在的本仓 node） ----------
+  const dead: string[] = [];
+  for (const { pid: lpid } of world.listenersInRange(30000, 65535)) {
+    const command = world.commandOf(lpid);
+    if (command === undefined || !SERVER_PATTERNS.some((pattern) => command.includes(pattern))) continue;
+    const cwd = world.cwdOf(lpid);
+    if (cwd !== undefined && !world.pathExists(cwd)) dead.push(`pid=${lpid} cwd=${cwd}`);
+  }
+  checks.push({
+    id: "D4", state: dead.length > 0 ? "fail" : "ok",
+    evidence: dead.length > 0 ? dead.join("; ") : "无 cwd 失效的本仓 server 进程",
+    advice: dead.length > 0 ? adviceOf.d4Dead : "无需处理",
+  });
+
+  // ---------- D5 未合并的 dev/* 分支 ----------
+  const noMerged = world.git(world.repoRoot, ["branch", "--no-merged", "main", "--format=%(refname:short)"]);
+  const devBranches = (noMerged ?? "").split("\n").filter((l) => l.startsWith("dev/"));
+  const ahead: string[] = [];
+  for (const branch of devBranches) {
+    const count = world.git(world.repoRoot, ["rev-list", "--count", `main..${branch}`]);
+    ahead.push(`${branch}（领先 ${count ?? "?"}）`);
+  }
+  checks.push({
+    id: "D5", state: ahead.length > 0 ? "warn" : "ok",
+    evidence: ahead.length > 0 ? ahead.join(", ") : "dev/* 全部已合并进 main",
+    advice: ahead.length > 0 ? adviceOf.d5 : "无需处理",
+  });
+
+  // ---------- D6 main 是否干净 ----------
+  const status = world.git(world.repoRoot, ["status", "--porcelain"]);
+  const dirtyCount = (status ?? "").split("\n").filter((l) => l.trim() !== "").length;
+  checks.push({
+    id: "D6", state: dirtyCount > 0 ? "warn" : "ok",
+    evidence: dirtyCount > 0 ? `main 有 ${dirtyCount} 个未提交条目（不自动处理）` : "main 干净",
+    advice: dirtyCount > 0 ? adviceOf.d6 : "无需处理",
+  });
+
+  // ---------- D7 依赖一致 ----------
+  const frozen = world.pnpmFrozenCheck(world.repoRoot);
+  if (!frozen.supported) {
+    const pkg = world.fileMtime(join(world.repoRoot, "package.json"));
+    const lock = world.fileMtime(join(world.repoRoot, "pnpm-lock.yaml"));
+    const stale = pkg !== undefined && lock !== undefined && lock < pkg;
+    checks.push({
+      id: "D7", state: stale ? "warn" : "ok",
+      evidence: `pnpm 无 --dry-run；mtime 启发：package.json=${fmt(pkg)} pnpm-lock.yaml=${fmt(lock)}${stale ? "（lock 比 package.json 旧——可能没跟上依赖改动）" : "（lock 不旧于 package.json）"}`,
+      advice: stale ? adviceOf.d7 : "无需处理",
+    });
+  } else {
+    checks.push({
+      id: "D7", state: frozen.consistent === true ? "ok" : "fail",
+      evidence: frozen.consistent === true ? "pnpm install --frozen-lockfile --dry-run 通过" : `frozen-lockfile 校验失败：${frozen.output}`,
+      advice: frozen.consistent === true ? "无需处理" : adviceOf.d7,
+    });
+  }
+
+  const anyFail = checks.some((c) => c.state === "fail");
+  const anyWarn = checks.some((c) => c.state === "warn");
+  const state: CheckState = anyFail ? "fail" : anyWarn ? "warn" : "ok";
+  return {
+    state,
+    checks,
+    summary: anyFail
+      ? `体检 fail（${checks.filter((c) => c.state === "fail").map((c) => c.id).join(",")}）；fail 未解决前 restart 不继续`
+      : anyWarn
+        ? `体检 warn（${checks.filter((c) => c.state === "warn").map((c) => c.id).join(",")}）；warn 不阻断，见各项建议`
+        : "体检全 ok",
+  };
+}
+
+/** preflight 门：fail 阻断；warn（D5 在途分支 / D6 脏 main 等）只提示不阻断（02-design §五）。 */
+export function preflightAllows(report: DoctorReport): { ok: boolean; blockers: string[]; warns: string[] } {
+  const blockers = report.checks.filter((c) => c.state === "fail").map((c) => c.id);
+  const warns = report.checks.filter((c) => c.state === "warn").map((c) => c.id);
+  return { ok: blockers.length === 0, blockers, warns };
+}
+
+/** 进程模式判定：supervised（父是 dev-supervisor）| bare。 */
+export function modeOf(world: DoctorWorld, pid: number): "supervised" | "bare" {
+  const parent = (world.parentCommandOf ?? parentCommandOfReal)(pid);
+  return parent !== undefined && parent.includes(SUPERVISOR_PATTERN) ? "supervised" : "bare";
+}
+
+function parentCommandOfReal(pid: number): string | undefined {
+  try {
+    const ppid = Number.parseInt(execFileSync("ps", ["-p", String(pid), "-o", "ppid="], { encoding: "utf8" }).trim(), 10);
+    if (!Number.isInteger(ppid) || ppid <= 0) return undefined;
+    return commandOfReal(ppid);
+  } catch {
+    return undefined;
+  }
+}
+
+function samePath(a: string, b: string): boolean {
+  return a.replace(/\/+$/, "") === b.replace(/\/+$/, "");
+}
+
+function fmt(ms: number | undefined): string {
+  return ms === undefined ? "—" : new Date(ms).toISOString();
+}
