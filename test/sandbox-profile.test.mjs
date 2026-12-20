@@ -198,3 +198,23 @@ test("0002 反向：写主区仍被拒——写允许集不含 LIFEOS 根与项�
       "主仓根（工作区之外）不在写白名单——只有 .git 元数据被放行");
   } finally { rmSync(fx.base, { recursive: true, force: true }); }
 });
+
+test("0002 补：LIFEOS_HOME 本身是 git 仓（home worktree 宿主）→ agent/owner 的 profile 放行其 .git；guest 不放", () => {
+  // LIFEOS_HOME 指向真 git 仓（测试用 gitFixture 的 main 冒充），home worktree 的提交写它的 .git
+  const fx = gitFixture();
+  try {
+    const agentProfile = buildSandboxProfile({
+      subject: { kind: "agent", agentId: "coder" }, cwd: "/fake/not-a-repo", network: "deny",
+      lifeosHome: fx.main, osHome: "/fake/os-home", agentId: "coder",
+    });
+    assert.ok(agentProfile.includes(`(allow file-write* (subpath "${fx.mainGit}"))`),
+      "home worktree 的提交写 ~/.lifeos/.git——必须放行（0081 验收：home 与 repo 都能 commit）");
+    const guestProfile = buildSandboxProfile({
+      subject: { kind: "guest" }, cwd: "/fake/not-a-repo", network: "deny",
+      lifeosHome: fx.main, osHome: "/fake/os-home",
+    });
+    const guestWriteLines = guestProfile.split("\n").filter((line) => line.startsWith("(allow file-write*"));
+    assert.equal(guestWriteLines.some((line) => line.includes(fx.mainGit)), false,
+      "guest 不得写宿主仓元数据（写主区/宿主仓的反向断言）");
+  } finally { rmSync(fx.base, { recursive: true, force: true }); }
+});

@@ -131,6 +131,13 @@ function writeAllowPaths(input: SandboxProfileInput): string[] {
   paths.push(canonical(process.env.TMPDIR ?? "/tmp"));
   const gitDirs = gitDirsOf(input.cwd);
   if (gitDirs !== undefined) paths.push(gitDirs.privateGitDir, gitDirs.commonGitDir);
+  // LIFEOS_HOME 本身也是 git 仓（home worktree 的宿主）：home worktree 的提交写 ~/.lifeos/.git。
+  // 这是 background 验收「home 与 repo 两条 worktree 都能 commit」的必要条件（会话 cwd 在 repo 时，
+  // 上面的 cwd 查找只会放行项目仓的 .git）。guest/none 不给——访客不得写宿主仓的元数据。
+  if (input.subject.kind !== "guest" && input.subject.kind !== "none") {
+    const homeGitDirs = gitDirsOf(input.lifeosHome);
+    if (homeGitDirs !== undefined) paths.push(homeGitDirs.privateGitDir, homeGitDirs.commonGitDir);
+  }
   return [...new Set(paths)];
 }
 
