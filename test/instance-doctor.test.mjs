@@ -1,0 +1,154 @@
+// instance-doctor 的 UT：fixtures 注入 DoctorWorld，三种构造各报对（Task 0009 验收）。
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  createDoctorWorld, runDoctor, preflightAllows, modeOf,
+  RESERVED_BACKEND_PORT,
+} from "../src/instance-doctor.ts";
+
+const REPO = "/repo";
+const NOW = 1_800_000_000_000;
+
+/** 最小可用 world：全 ok 的空世界，测试按需覆写。 */
+function baseWorld(overrides = {}) {
+  return {
+    port: RESERVED_BACKEND_PORT,
+    repoRoot: REPO,
+    now: NOW,
+    pidOnPort: () => undefined,
+    processStartOf: () => undefined,
+    fileMtime: () => undefined,
+    srcLatestMtime: () => undefined,
+    commandOf: () => undefined,
+    cwdOf: () => undefined,
+    pathExists: () => true,
+    listenersInRange: () => [],
+    git: () => "",
+    pnpmFrozenCheck: () => ({ supported: true, consistent: true, output: "" }),
+    ...overrides,
+  };
+};
+
+const checkOf = (report, id) => report.checks.find((c) => c.id === id);
+
+test("构造1：bare 错版（产物比进程新）→ D1 fail，整体 fail", () => {
+  const report = runDoctor(baseWorld({
+    pidOnPort: () => 100,
+    processStartOf: () => NOW - 60_000,
+    fileMtime: (p) => (p.endsWith("server.mjs") ? NOW - 1_000 : undefined),   // 产物比进程新
+    commandOf: () => "node dist/server.mjs",
+    cwdOf: () => REPO,
+  }));
+  assert.equal(checkOf(report, "D1").state, "fail");
+  assert.equal(report.state, "fail");
+});
+
+test("构造2：端口被外来进程占（cwd 不是本仓）→ D2 fail", () => {
+  const report = runDoctor(baseWorld({
+    pidOnPort: () => 200,
+    processStartOf: () => NOW - 60_000,
+    commandOf: () => "node /some/other/app.js",
+    cwdOf: () => "/some/other",
+  }));
+  assert.equal(checkOf(report, "D2").state, "fail");
+  assert.match(checkOf(report, "D2").evidence, /\/some\/other/);
+});
+
+test("构造3：孤儿 worktree 实例（监听 dev 段、cwd 目录已不存在）→ D3 fail", () => {
+  const report = runDoctor(baseWorld({
+    listenersInRange: () => [{ port: 43130, pid: 300 }],
+    commandOf: (pid) => (pid === 300 ? "node --experimental-strip-types src/main.ts" : undefined),
+    cwdOf: (pid) => (pid === 300 ? "/Users/x/.lifeos/agents/coder/projects/lifeos/features/x/tasks/0050/repo" : undefined),
+    pathExists: (p) => p !== "/Users/x/.lifeos/agents/coder/projects/lifeos/features/x/tasks/0050/repo",
+  }));
+  assert.equal(checkOf(report, "D3").state, "fail");
+  assert.match(checkOf(report, "D3").evidence, /目录已不存在/);
+});
+
+test("D4 残留进程：本仓 server、cwd 失效 → fail；无则 ok", () => {
+  const dead = runDoctor(baseWorld({
+    listenersInRange: () => [{ port: 43140, pid: 400 }],
+    commandOf: () => "node dist/server.mjs",
+    cwdOf: () => "/gone/directory",
+    pathExists: (p) => p !== "/gone/directory",
+  }));
+  assert.equal(checkOf(dead, "D4").state, "fail");
+  const clean = runDoctor(baseWorld({
+    listenersInRange: () => [{ port: 43140, pid: 400 }],
+    commandOf: () => "node dist/server.mjs",
+    cwdOf: () => "/alive",
+  }));
+  assert.equal(checkOf(clean, "D4").state, "ok");
+});
+
+test("D1 supervised 判据：src 比进程新 → warn（不是 fail）；父进程判据走 dev-supervisor", () => {
+  const supervised = runDoctor(baseWorld({
+    pidOnPort: () => 500,
+    processStartOf: () => NOW - 60_000,
+    srcLatestMtime: () => NOW - 1_000,                       // src 比进程新
+    parentCommandOf: () => "node scripts/dev-supervisor.mjs",
+    cwdOf: () => REPO,
+  }));
+  assert.equal(checkOf(supervised, "D1").state, "warn");
+  assert.equal(supervised.state, "warn");
+  const clean = runDoctor(baseWorld({
+    pidOnPort: () => 500,
+    processStartOf: () => NOW,
+    srcLatestMtime: () => NOW - 60_000,
+    parentCommandOf: () => "node scripts/dev-supervisor.mjs",
+    cwdOf: () => REPO,
+  }));
+  assert.equal(checkOf(clean, "D1").state, "ok");
+});
+
+test("D5 未合并 dev 分支 → warn（在途工作不阻断）；D6 脏 main → warn", () => {
+  const report = runDoctor(baseWorld({
+    git: (_root, args) => (args[0] === "branch" ? "dev/coder/lifeos/f-x/0009" : args[0] === "rev-list" ? "3" : ""),
+  }));
+  assert.equal(checkOf(report, "D5").state, "warn");
+  const dirty = runDoctor(baseWorld({ git: (_r, args) => (args[0] === "status" ? " M src/a.ts\n" : "") }));
+  assert.equal(checkOf(dirty, "D6").state, "warn");
+  assert.equal(preflightAllows(dirty).ok, true, "warn 不阻断 preflight");
+});
+
+test("preflight 门：fail 阻断；全 warn 放行", () => {
+  const failReport = runDoctor(baseWorld({
+    pidOnPort: () => 100,
+    processStartOf: () => NOW - 60_000,
+    fileMtime: (p) => (p.endsWith("server.mjs") ? NOW - 1_000 : undefined),
+    commandOf: () => "node dist/server.mjs",
+    cwdOf: () => REPO,
+  }));
+  const gate = preflightAllows(failReport);
+  assert.equal(gate.ok, false);
+  assert.deepEqual(gate.blockers, ["D1"]);
+});
+
+test("D7：pnpm 支持 dry-run 且一致 → ok；不支持 → mtime 启发（lock 旧于 pkg → warn）", () => {
+  const ok = runDoctor(baseWorld({}));
+  assert.equal(checkOf(ok, "D7").state, "ok");
+  const stale = runDoctor(baseWorld({
+    pnpmFrozenCheck: () => ({ supported: false, consistent: undefined, output: "pnpm 不支持 --dry-run" }),
+    fileMtime: (p) => (p.endsWith("package.json") ? NOW : p.endsWith("pnpm-lock.yaml") ? NOW - 9_000_000 : undefined),
+  }));
+  assert.equal(checkOf(stale, "D7").state, "warn");
+  assert.match(checkOf(stale, "D7").evidence, /mtime 启发/);
+});
+
+test("modeOf：父进程含 dev-supervisor → supervised；否则 bare", () => {
+  const supervised = modeOf(baseWorld({ parentCommandOf: () => "node scripts/dev-supervisor.mjs" }), 1);
+  const bare = modeOf(baseWorld({ parentCommandOf: () => "zsh -c pnpm start" }), 1);
+  assert.equal(supervised, "supervised");
+  assert.equal(bare, "bare");
+});
+
+test("真机 world 冒烟：createDoctorWorld 在本仓可跑（不 assert 状态，只 assert 结构）", () => {
+  const world = createDoctorWorld({ repoRoot: process.cwd() });
+  const report = runDoctor(world);
+  assert.equal(report.checks.length, 7);
+  for (const c of report.checks) {
+    assert.ok(["D1", "D2", "D3", "D4", "D5", "D6", "D7"].includes(c.id), `未知检查 id ${c.id}`);
+    assert.ok(["ok", "warn", "fail"].includes(c.state));
+    assert.ok(c.evidence.length > 0, `${c.id} 缺证据`);
+  }
+});
