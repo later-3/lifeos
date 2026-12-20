@@ -26,7 +26,7 @@
  * 左栏依旧不做任何编辑，配置表单只在设置页。
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { guestApi, guestErrorText, guestOwner, sessionTitleText, type GuestInvite, type GuestOwnerSessionRow, type GuestReply, type GuestUser, type GuestUserStatus } from "../api/guest";
+import { guestApi, guestErrorText, guestOwner, sessionTitleText, type GuestInvite, type GuestOwnerSessionRow, type GuestOwnerUser, type GuestReply, type GuestUser, type GuestUserStatus } from "../api/guest";
 import { guestNameOf } from "../api/guest-names";
 import { relativeTime } from "../api/relative-time";
 import { AppIcon } from "../design/icons";
@@ -75,6 +75,8 @@ type UserGroup = {
   inviteId: string;
   rows: GuestOwnerSessionRow[];
   latest: string | undefined;
+  /** grants 授权面（0076 下发，0001 · A2/A3）：agents 层的**白名单事实源**——只从它推出集合再渲染。 */
+  scopes: Array<{ agentId: string }>;
 };
 
 type InviteGroup = {
@@ -100,11 +102,16 @@ export function GuestOwnerGroup({ onOpen, onOpenInviteEdit, onOpenUserConfig }: 
 }) {
   const toast = useToast();
   const [rows, setRows] = useState<GuestOwnerSessionRow[]>();
-  const [registeredUsers, setRegisteredUsers] = useState<GuestUser[]>();
+  const [registeredUsers, setRegisteredUsers] = useState<GuestOwnerUser[]>();
   const [invites, setInvites] = useState<GuestInvite[]>();
   const [error, setError] = useState<string>();
   const [open, setOpen] = useState(true);
   const [openUsers, setOpenUsers] = useState<Record<string, boolean>>({});
+  /**
+   * agents 层的展开状态（0001 · 用户树）：key = `${userId}/${agentId}`。
+   * 与 openUsers 同一语言（本地 useState，不持久化）。
+   */
+  const [openAgentKeys, setOpenAgentKeys] = useState<Record<string, boolean>>({});
   /** 组头「删除」的确认框（revoke 邀请码；不删用户）。 */
   const [confirmRevoke, setConfirmRevoke] = useState<GuestInvite | undefined>();
   const [revoking, setRevoking] = useState(false);
@@ -208,7 +215,7 @@ export function GuestOwnerGroup({ onOpen, onOpenInviteEdit, onOpenUserConfig }: 
   const allUsers = useMemo<UserGroup[]>(() => {
     const byUser = new Map<string, UserGroup>();
     for (const row of rows ?? []) {
-      const current = byUser.get(row.guest.userId) ?? { userId: row.guest.userId, username: guestNameOfRow(row), inviteId: "", rows: [], latest: undefined };
+      const current = byUser.get(row.guest.userId) ?? { userId: row.guest.userId, username: guestNameOfRow(row), inviteId: "", rows: [], latest: undefined, scopes: [] as Array<{ agentId: string }> };
       current.rows.push(row);
       const at = sessionTimeOf(row);
       if (at !== undefined && (current.latest === undefined || at > current.latest)) current.latest = at;
@@ -221,9 +228,11 @@ export function GuestOwnerGroup({ onOpen, onOpenInviteEdit, onOpenUserConfig }: 
         current.username = user.username;
         current.status = user.status;
         if (current.inviteId === "") current.inviteId = user.inviteId;
+        // grants 授权面（0076 下发）以注册表为权威：每次合并都覆盖（agents 层的白名单事实源，A2/A3）。
+        current.scopes = (user.scopes ?? []).map((scope) => ({ agentId: scope.agentId }));
         continue;
       }
-      byUser.set(user.id, { userId: user.id, username: user.username, status: user.status, inviteId: user.inviteId, rows: [], latest: undefined });
+      byUser.set(user.id, { userId: user.id, username: user.username, status: user.status, inviteId: user.inviteId, rows: [], latest: undefined, scopes: (user.scopes ?? []).map((scope) => ({ agentId: scope.agentId })) });
     }
     // status 过滤（2026-12-15 拍板）：列 active + pending，disabled 去设置里看全量；幽灵用户保守显示。
     const list = [...byUser.values()].filter((user) => user.status !== "disabled");
@@ -293,18 +302,25 @@ export function GuestOwnerGroup({ onOpen, onOpenInviteEdit, onOpenUserConfig }: 
     && replies !== undefined && globalReplies.length === 0 && replyError === undefined
   ) return null;
 
-  /** 用户行 + 展开会话（组内复用；分组不改变用户行的内容语义）。 */
+  /** 用户行 + 展开树（0001 · 人 → 共享 agents → 会话，只读；分组不改变用户行的内容语义）。 */
   const userRow = (user: UserGroup) => {
     const expanded = openUsers[user.userId] === true;
     const hasSessions = user.rows.length > 0;
+    /*
+     * agents 层 = **grants 白名单**（0001 · A2/A3）：只从 scopes 推出集合再渲染——
+     * 不是「渲染全部再过滤」：后者一旦漏过滤就是越权显示。会话行再按「访客 × agent」二次过滤。
+     * 数据只走一次（/api/guest/users 的 scopes + 已拉的全局会话索引），零子请求。
+     */
+    const agentIds = [...new Set(user.scopes.map((scope) => scope.agentId))];
+    const canExpand = hasSessions || agentIds.length > 0;
     return (
       <div key={user.userId} data-testid="guest-owner-user" data-user-id={user.userId} className="group/owneruser relative">
         <ClickableRow shape="row"
-          aria-expanded={hasSessions ? expanded : undefined}
-          onClick={hasSessions ? () => setOpenUsers((current) => ({ ...current, [user.userId]: !expanded })) : undefined}
+          aria-expanded={canExpand ? expanded : undefined}
+          onClick={canExpand ? () => setOpenUsers((current) => ({ ...current, [user.userId]: !expanded })) : undefined}
           className="h-11 px-1 sm:h-9">
           <span className="flex w-7 shrink-0 justify-center">
-            {hasSessions ? <AppIcon name={expanded ? "chevron-down" : "chevron-right"} size={14} /> : null}
+            {canExpand ? <AppIcon name={expanded ? "chevron-down" : "chevron-right"} size={14} /> : null}
           </span>
           <span className="min-w-0 flex-1 truncate text-body text-ink-900">{user.username}</span>
           <span className="flex shrink-0 items-center gap-1.5 text-micro text-nav-muted">
@@ -324,24 +340,55 @@ export function GuestOwnerGroup({ onOpen, onOpenInviteEdit, onOpenUserConfig }: 
           </span>
         )}
 
-        {expanded && hasSessions && (
+        {expanded && canExpand && (
           <div className="flex flex-col gap-0.5 pl-6">
-            {user.rows.map((row, index) => {
-              const key = dayKeyOf(sessionTimeOf(row));
-              const previous = index === 0 ? undefined : dayKeyOf(sessionTimeOf(user.rows[index - 1]));
+            {/* agents 层（0001）：白名单（grants）→ 每个共享 agent 下挂他与它的会话（按天分组，复用现有渲染）。 */}
+            {agentIds.length === 0 && (
+              <p className="px-1 py-1 text-micro text-nav-muted" data-testid="guest-owner-no-agents">
+                没有共享给他的 agent；他也就看不到任何会话。
+              </p>
+            )}
+            {agentIds.map((agentId) => {
+              const agentRows = user.rows.filter((row) => row.agentId === agentId);
+              const agentKey = `${user.userId}/${agentId}`;
+              const agentOpen = openAgentKeys[agentKey] === true;
+              const agentName = guestNameOf(agentId);
               return (
-                <div key={row.sessionId}>
-                  {key !== previous && <div className="px-1 pt-1"><Label>{dayLabelOf(key)}</Label></div>}
-                  <ClickableRow shape="row" data-testid="guest-owner-session" onClick={() => onOpen(row.agentId, row.sessionId)}
-                    className="min-h-11 px-1 py-1 sm:min-h-8">
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-body text-ink-900">{sessionTitleText(row.title, "还没有消息")}</span>
-                      <span className="block truncate text-micro text-nav-muted">
-                        {guestNameOf(row.agentId)} · {row.project.name} · {relativeTime(sessionTimeOf(row))}
-                      </span>
+                <div key={agentId} data-testid="guest-owner-agent" data-agent-id={agentId}>
+                  <ClickableRow shape="row"
+                    aria-expanded={agentOpen}
+                    onClick={() => setOpenAgentKeys((current) => ({ ...current, [agentKey]: !agentOpen }))}
+                    className="min-h-11 px-1 sm:min-h-9">
+                    <span className="flex w-7 shrink-0 justify-center">
+                      <AppIcon name={agentOpen ? "chevron-down" : "chevron-right"} size={14} />
                     </span>
-                    <AppIcon name="chevron-right" size={12} className="shrink-0 text-ink-300" />
+                    <span className="min-w-0 flex-1 truncate text-body text-ink-900">{agentName}</span>
+                    <span className="shrink-0 text-micro text-nav-muted">{agentRows.length > 0 ? `${agentRows.length} 条` : ""}</span>
                   </ClickableRow>
+                  {agentOpen && agentRows.length > 0 && (
+                    <div className="flex flex-col gap-0.5 pl-6">
+                      {agentRows.map((row, index) => {
+                        const key = dayKeyOf(sessionTimeOf(row));
+                        const previous = index === 0 ? undefined : dayKeyOf(sessionTimeOf(agentRows[index - 1]));
+                        return (
+                          <div key={row.sessionId}>
+                            {key !== previous && <div className="px-1 pt-1"><Label>{dayLabelOf(key)}</Label></div>}
+                            {/* 只读（0001）：点开看他与该 agent 的会话（右栏现有视图）；不新增人↔人通道（人↔人随联邦，见共享 todo 191）。 */}
+                            <ClickableRow shape="row" data-testid="guest-owner-session" onClick={() => onOpen(row.agentId, row.sessionId)}
+                              className="min-h-11 px-1 py-1 sm:min-h-8">
+                              <span className="min-w-0 flex-1">
+                                <span className="block truncate text-body text-ink-900">{sessionTitleText(row.title, "还没有消息")}</span>
+                                <span className="block truncate text-micro text-nav-muted">
+                                  {row.project.name} · {relativeTime(sessionTimeOf(row))}
+                                </span>
+                              </span>
+                              <AppIcon name="chevron-right" size={12} className="shrink-0 text-ink-300" />
+                            </ClickableRow>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               );
             })}
