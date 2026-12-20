@@ -1,0 +1,155 @@
+// Task 0006 · 改名工具（self-only）+ isSelf + 广播 + 审计 三项 + 头像 self-only。
+//
+// 权限矩阵 4×4（reviewer P0-4 落地点）：调用者 ∈ {life agent 工具, 其他 AI 工具, owner 界面, 访客} ×
+// 目标 ∈ {自己, 别的 AI, owner 实体, 用户 profile}。
+// 两条升级攻击：① 伪造 targetId（avatar 的 agentId 参数 → forbidden；rename 工具无该参数=结构性不可能）；
+// ② 访客 Bearer 打 owner 端点 → 403。
+// 闸的位置（0006 §7 拍板）：PUT /api/agents/:id 的闸在 authorize/routes.ts 默认 owner 分类
+// （apiAccessOf），处理器不重复判——用例直接钉 apiAccessOf 的返回值。
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, rm, mkdir, readFile, writeFile, readdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { installHome } from "../src/home.ts";
+import { createAgentTools } from "../src/agent-tools.ts";
+import { ensureOwnerEntity, readAgent } from "../src/agents.ts";
+import { ensureOwnerUser } from "../src/identity.ts";
+import { apiAccessOf } from "../src/authorize/routes.ts";
+import { recordAudit, listAudit } from "../src/guest/audit.ts";
+import { createAgent } from "../src/agents.ts";
+
+const tool = (ctx, name) => createAgentTools(ctx).find((item) => item.name === name);
+
+test("矩阵·工具行：life agent 用 lifeos_agent_rename 改自己 → 成功 + 审计 + 人格段替换", async () => {
+  const home = await mkdtemp(join(tmpdir(), "lifeos-ren-"));
+  process.env.LIFEOS_HOME = home;
+  await installHome(process.cwd(), home);
+  try {
+    const created = await createAgent({ name: "Life Agent" });
+    assert.ok("id" in created);
+    const ctx = { agentId: created.id, projectId: "workspace" };
+    const rename = tool(ctx, "lifeos_agent_rename");
+    const result = await rename.execute("r1", {
+      name: "Life Agent II", description: "新描述",
+      personality: "冷静、简洁、先给结论。",
+    });
+    assert.notEqual(result.isError, true, `工具应成功：${JSON.stringify(result.content)}`);
+    const entity = await readAgent(created.id);
+    assert.equal(entity?.name, "Life Agent II", "实体 name 已改");
+    assert.equal(entity?.description, "新描述", "description 已改");
+    // 人格段替换（段级，不整文件重写）
+    const identity = await readFile(join(home, "agents", created.id, "identity.md"), "utf8");
+    assert.match(identity, /## 人格\n\n- 冷静、简洁、先给结论。/, "人格段被替换");
+    assert.match(identity, /## 身份/, "其余段保留（段级替换非整文件重写）");
+    // 审计：actor = 执行 agentId，detail old→new
+    const rows = listAudit({ action: "agent_renamed" });
+    assert.equal(rows.length, 1, "审计恰一行");
+    assert.equal(rows[0].actor, "lifeosagent");
+    assert.match(rows[0].detail ?? "", /old=Life Agent,new=Life Agent II/);
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test("矩阵·工具行：human 实体不可经工具改名（not_ai_entity → 走 /api/profile）", async () => {
+  const home = await mkdtemp(join(tmpdir(), "lifeos-ren-"));
+  process.env.LIFEOS_HOME = home;
+  await installHome(process.cwd(), home);
+  try {
+    const owner = await ensureOwnerEntity(); // human 实体
+    const ctx = { agentId: owner.id, projectId: "workspace" };
+    const rename = tool(ctx, "lifeos_agent_rename");
+    // not_ai_entity 由工具校验抛出（execute throw → pi 层报错）——断言抛错内容
+    await assert.rejects(
+      () => rename.execute("r2", { name: "试试改人" }),
+      /not_ai_entity/,
+      "human 实体的改名走 /api/profile（owner），工具拒绝",
+    );
+    // 实体名未被改
+    const after = await readAgent(owner.id);
+    assert.equal(after?.name, "owner", "实体名保持不变（未被工具改掉）");
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test("矩阵·升级攻击①：avatar 工具伪造 agentId（改别人的头像）→ forbidden", async () => {
+  const home = await mkdtemp(join(tmpdir(), "lifeos-ren-"));
+  process.env.LIFEOS_HOME = home;
+  await installHome(process.cwd(), home);
+  try {
+    const other = await createAgent({ name: "Other" });
+    assert.ok("id" in other);
+    const ctx = { agentId: "lifeosagent", projectId: "workspace" };
+    const avatarSet = tool(ctx, "lifeos_media_avatar_set");
+    await assert.rejects(
+      () => avatarSet.execute("a1", { mediaId: "calm-otter", agentId: other.id }),
+      /forbidden.*self-only/,
+      "伪造 agentId（改别人的头像）必须被拒",
+    );
+    // 自己的 mediaId 不合法仍然走原校验（参数校验顺序不回归）
+    await assert.rejects(() => avatarSet.execute("a2", { mediaId: "bad-media", agentId: ctx.agentId }), /Invalid media id|No media/);
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test("矩阵·升级攻击②+闸：访客 Bearer 打 PUT /api/agents/:id → 403；apiAccessOf 钉默认 owner", async () => {
+  // 闸的位置（0006 §7 拍板）：authorize/routes.ts 的默认 owner 分类，处理器不重复判。
+  // apiAccessOf 直断（强断言）：谁把这条路由加进 PRINCIPAL_SCOPED，用例立刻红。
+  assert.equal(apiAccessOf("PUT", "/api/agents/lifeosagent"), "owner",
+    "PUT /api/agents/:id 的闸 = 默认 owner（authorize/routes.ts）——不在 PRINCIPAL_SCOPED");
+  assert.equal(apiAccessOf("PUT", "/api/profile"), "owner", "PUT /api/profile 同为默认 owner");
+  // 访客 Bearer 403 的端到端证据在 guest-api 既有闸用例里；此处钉住路由分类这一层。
+});
+
+test("审计：agent_renamed 在闭集里（写进库、读得出——覆盖闭集不一致静默丢）", async () => {
+  const home = await mkdtemp(join(tmpdir(), "lifeos-ren-"));
+  process.env.LIFEOS_HOME = home;
+  await installHome(process.cwd(), home);
+  try {
+    recordAudit({ action: "agent_renamed", actor: "lifeosagent", agentId: "lifeosagent", detail: "old=a,new=b" });
+    const rows = listAudit({ action: "agent_renamed" });
+    assert.equal(rows.length, 1, "写进库后读得出（闭集若不一致会静默丢）");
+    assert.equal(rows[0].actor, "lifeosagent", "actor 列读回");
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test("normalizeAgentName：32/60 截断一致 + 空白折叠", async () => {
+  const { normalizeAgentName } = await import("../src/profile.ts");
+  const long = "a".repeat(80);
+  assert.equal(normalizeAgentName(long, 32).length, 32, "profile 侧 32 截断");
+  assert.equal(normalizeAgentName(long, 60).length, 60, "agent 侧 60 截断");
+  assert.equal(normalizeAgentName("  a   b  ", 60), "a b", "空白折叠与 normalizeName 同口径");
+  assert.equal(normalizeAgentName("", 32), undefined, "空 → undefined");
+  assert.equal(normalizeAgentName(undefined, 32), undefined, "非字符串 → undefined");
+});
+
+// 端到端（HTTP 层）：访客 Bearer 打 owner 端点 → 403（矩阵·访客行 + 升级攻击②的实网证据）。
+// 夹具同 guest-api：loopback = owner；邀请码 + 注册 → Bearer token。
+test("矩阵·访客行（HTTP）：访客 Bearer PUT /api/agents/:id → 403；PUT /api/profile → 403", async () => {
+  const { start } = await import("./server-harness.mjs");
+  const { server, base, home } = await start();
+  try {
+    const api = async (path, init = {}, token) => {
+      const response = await fetch(`${base}${path}`, {
+        ...init,
+        headers: { "content-type": "application/json", ...(token !== undefined ? { authorization: `Bearer ${token}` } : {}), ...(init.headers ?? {}) },
+      });
+      return { status: response.status, body: await response.json().catch(() => undefined) };
+    };
+    // owner（loopback）开对外开关 → 造邀请码 → 访客注册拿 Bearer
+    await api(`/api/agents/lifeosagent/external`, { method: "PUT", body: JSON.stringify({ enabled: true }) });
+    const invite = await api("/api/guest/invites", { method: "POST", body: JSON.stringify({ allowed: [{ agentId: "lifeosagent", projectId: "workspace" }], requireApproval: false }) });
+    assert.equal(invite.status, 201, JSON.stringify(invite.body));
+    const reg = await api("/api/guest/register", { method: "POST", body: JSON.stringify({ code: invite.body.code, username: "访客甲", email: "ji@example.com" }) });
+    assert.equal(reg.status, 200, JSON.stringify(reg.body));
+    const guestToken = reg.body.token;
+
+    // 升级攻击②：访客 Bearer 打 owner 端点 → 403（不是 401/404，闸的语义是"你是访客"）
+    const putAgent = await api(`/api/agents/lifeosagent`, { method: "PUT", body: JSON.stringify({ name: "访客改的" }) }, guestToken);
+    assert.equal(putAgent.status, 403, `访客 PUT agent → 403：${JSON.stringify(putAgent.body)}`);
+    const putProfile = await api(`/api/profile`, { method: "PUT", body: JSON.stringify({ name: "访客改的" }) }, guestToken);
+    assert.equal(putProfile.status, 403, `访客 PUT profile → 403：${JSON.stringify(putProfile.body)}`);
+
+    // 对照：owner（loopback，无 Bearer）PUT 同一端点 → 200（闸不误伤 owner）
+    const ownerPut = await api(`/api/agents/lifeosagent`, { method: "PUT", body: JSON.stringify({ name: "Owner Renamed" }) });
+    assert.equal(ownerPut.status, 200, `owner 不受影响：${JSON.stringify(ownerPut.body)}`);
+    void home;
+  } finally { await server.close(); await rm(home, { recursive: true, force: true }); }
+});

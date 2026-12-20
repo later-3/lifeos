@@ -76,10 +76,18 @@ export async function defaultProfileName(): Promise<string> {
 }
 
 export function normalizeName(value: unknown): string | undefined {
+  return normalizeAgentName(value, MAX_PROFILE_NAME);
+}
+
+/**
+ * 名字归一化的**唯一实现**（Task 0006 · S2）：trim → 空白折叠 → 空 → undefined → 截断到 max。
+ * max 由调用方显式给（profile=32 / agent=60）——截断行为两处一致，有超长截断用例。
+ */
+export function normalizeAgentName(value: unknown, max: number): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim().replace(/\s+/g, " ");
   if (trimmed === "") return undefined;
-  return trimmed.slice(0, MAX_PROFILE_NAME);
+  return trimmed.slice(0, max);
 }
 
 export function sniffAvatarMime(bytes: Uint8Array): ProfileAvatarMime | undefined {

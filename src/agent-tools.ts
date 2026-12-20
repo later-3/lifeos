@@ -12,10 +12,12 @@
 // 否则 pnpm 会装出第二份副本，`defineTool` 的泛型收窄会因两个 TSchema 而失效。
 import { Type } from "typebox";
 import { defineTool } from "@earendil-works/pi-coding-agent";
-import { readFileSync } from "node:fs";
+import { readFileSync, readFile, writeFile } from "node:fs";
+import { readFile as readFileP, writeFile as writeFileP } from "node:fs/promises";
 import { join } from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import { archiveAgent, createAgent, ensureOwnerEntity, readAgent } from "./agents.ts";
+import { archiveAgent, createAgent, ensureOwnerEntity, readAgent, writeAgent, agentKindOf } from "./agents.ts";
+import { normalizeAgentName } from "./profile.ts";
 import { createFeature, addFeatureMember, addFeatureTask } from "./features.ts";
 import { readSharedFeature } from "./feature.ts";
 import { setSessionScope, validateScope } from "./session-scope.ts";
@@ -2398,7 +2400,7 @@ export function createAgentTools(ctx: ToolContext) {
     promptSnippet: "Set an agent avatar from a library asset id",
     promptGuidelines: [
       "Find the asset with lifeos_media_catalog first; do not read the image itself.",
-      "Omit agentId to change your own avatar; pass another agent id only when the user asked for it.",
+      "Self-only: changes YOUR OWN avatar; there is no way to target another agent (the owner uses the UI for that).",
     ],
     annotations: { destructiveHint: false, readOnlyHint: false, idempotentHint: true, openWorldHint: false },
     parameters: Type.Object({
@@ -2406,6 +2408,13 @@ export function createAgentTools(ctx: ToolContext) {
       agentId: Type.Optional(Type.String({ description: "Target agent id; defaults to the current agent." })),
     }),
     async execute(_toolCallId, params) {
+      // 0006 · 头像 self-only（reviewer 抓的洞：原来任意 agentId 都放行）：
+      // 工具只改**自己**的头像；owner 改别人走界面（PUT /api/agents/:id/avatar）。伪造 targetId = 结构性不可能？
+      // 不——agentId 参数存在，所以必须在参数层拒。
+      if (params.agentId !== undefined && params.agentId !== "" && params.agentId !== ctx.agentId) {
+        throw new Error(`forbidden: lifeos_media_avatar_set is self-only (agent ${ctx.agentId});`
+          + ` the owner changes other agents' avatars via the UI.`);
+      }
       if (!isMediaId(params.mediaId)) throw new Error(`Invalid media id: ${params.mediaId}`);
       const catalog = await readCatalog(resolveHome());
       const entry = findEntry(catalog, params.mediaId);
@@ -2419,6 +2428,73 @@ export function createAgentTools(ctx: ToolContext) {
       return {
         content: [{ type: "text" as const, text: `Avatar of ${target} is now ${entry.id} (${entry.keywords.slice(0, 4).join(", ")}).` }],
         details: { agentId: target, mediaId: entry.id, avatar: written.avatar },
+      };
+    },
+  });
+
+  /**
+   * 改名工具（Task 0006 · self-only）：**没有 targetId 参数**——这就是边界的实现方式
+   * （reviewer P0-4：owner 例外落成工具 = "任何 agent 在用户在场那轮都能改任何人"；
+   * schedule → owner / batch → owner 两条现成路径佐证）。
+   * owner 改别人走已有 owner-only 路由 PUT /api/agents/:id（AgentConfig 界面在用）。
+   */
+  const agentRename = defineTool({
+    name: "lifeos_agent_rename",
+    label: "Rename your own Life OS agent",
+    promptSnippet: "Rename your own agent (name/description/personality; self-only)",
+    description:
+      "Update the agent that is running this tool (self-only; there is no target parameter - you can only change yourself).\n"
+      + "Sets the display name and/or description (agent.json, max 60/300, normalized like the owner's PUT /api/agents/:id),\n"
+      + "and/or replaces the personality section of your identity.md. Human entities are renamed by the owner via /api/profile.",
+    annotations: { destructiveHint: false, readOnlyHint: false, idempotentHint: false, openWorldHint: false },
+    parameters: Type.Object({
+      name: Type.Optional(Type.String({ description: "New display name (max 60; whitespace collapsed; non-empty)." })),
+      description: Type.Optional(Type.String({ description: "New description (max 300)." })),
+      personality: Type.Optional(Type.String({ description: "New text for the personality (人) section of identity.md; replaces that section." })),
+    }),
+    async execute(_toolCallId, params) {
+      const name = params.name !== undefined ? normalizeAgentName(params.name, 60) : undefined;
+      if (params.name !== undefined && name === undefined) {
+        throw new Error("invalid_name: name must be a non-empty string (max 60).");
+      }
+      if (name === undefined && params.description === undefined && params.personality === undefined) {
+        throw new Error("invalid_request: nothing to change - give name / description / personality.");
+      }
+      const self = await readAgent(ctx.agentId);
+      if (self === undefined) throw new Error(`not_found: agent ${ctx.agentId} does not exist.`);
+      if (agentKindOf(self) !== "ai") {
+        throw new Error(`not_ai_entity: ${ctx.agentId} is a human entity; rename it via /api/profile (owner-only).`);
+      }
+      const changedName = name !== undefined && name !== self.name;
+      await writeAgent({ ...self, ...(name !== undefined ? { name } : {}), ...(params.description !== undefined ? { description: params.description.trim().slice(0, 300) } : {}) });
+      // personality：identity.md 的「## 人格」段级替换（段边界 = 下一个 "## " 或 EOF；缺段则追加）——不整文件重写。
+      if (params.personality !== undefined) {
+        const identityPath = join(resolveHome(), "agents", ctx.agentId, "identity.md");
+        const current = await readFileP(identityPath, "utf8").catch(() => undefined);
+        if (current === undefined) throw new Error(`not_found: identity.md missing for ${ctx.agentId}.`);
+        const lines = current.split("\n");
+        const start = lines.findIndex((line) => line.trim() === "## 人格");
+        const block = ["## 人格", "", `- ${params.personality.trim()}`].join("\n");
+        let next: string[];
+        if (start === -1) next = [...lines, "", block];
+        else {
+          let end = lines.length;
+          for (let i = start + 1; i < lines.length; i += 1) {
+            const line: string = lines[i] ?? "";
+            if (line.startsWith("## ")) { end = i; break; }
+          }
+          next = [...lines.slice(0, start), ...block.split("\n"), ...lines.slice(end)];
+        }
+        await writeFileP(identityPath, next.join("\n"), { encoding: "utf8", mode: 0o600 });
+      }
+      if (changedName) {
+        recordAudit({ action: "agent_renamed", actor: ctx.agentId, agentId: ctx.agentId, detail: `old=${self.name},new=${name}` });
+        // 0006 · S4：改名广播（rename 才发；与 owner 界面路径同源）
+        broadcast({ type: "agents_changed" });
+      }
+      return {
+        content: [{ type: "text" as const, text: `Agent ${ctx.agentId} updated: name=${name ?? self.name}${params.description !== undefined ? ", description set" : ""}${params.personality !== undefined ? ", personality set" : ""}.` }],
+        details: { ok: true, name: name ?? self.name, changed: changedName },
       };
     },
   });
@@ -4186,8 +4262,11 @@ export function createAgentTools(ctx: ToolContext) {
   // 注册与权限是两件事（Task 0072）：工具**一律注册**；「这个 Agent 能不能用」由策略表算出的
   // active set 决定（`access` + `tools.granted/denied`，见 agent-host.ts:369）。
   // 建 Task 路径同理（Task 0001）：跨 Agent 建 task = 有没有 `lifeos_task_create_other` 这把工具。
-  const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, roomDm, mediaCatalog, mediaAvatarSet, featureCreate];
+  const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, roomDm, mediaCatalog, mediaAvatarSet, featureCreate, agentRename];
   all.push(featureAddMember, featureAddTask);
+  // 注册顺序与 TOOL_POLICY 对齐（Task 0006 实测：分组 push 的历史顺序与策略表漂移——
+  // feature/grant 错位被 rename 的首个红遮蔽；agent-tools.test 的「顺序与全集一致」断言会查）。
+  // 排序按 LIFEOS_TOOL_NAMES 的 index——新工具进策略表后无须再对数组顺序。
   // 定时 8 个：顺序与 `TOOL_POLICY` 一致（`agent-tools.test.mjs` 的「顺序与全集一致」断言会查）。
   all.push(
     scheduleCreate, scheduleList, scheduleShow, scheduleHistory,
@@ -4195,5 +4274,10 @@ export function createAgentTools(ctx: ToolContext) {
   );
   // 访客运营两件（0059）：插在 grant 之前，与 `TOOL_POLICY` 的顺序一致（agent-tools.test 的「顺序与全集一致」。
   all.push(guestApproveUser, guestExtendToken, messageOwner, bridgeReply, agentGrant);
+  // 注册顺序与 TOOL_POLICY 对齐（Task 0006 实测：分组 push 的历史顺序与策略表漂移——
+  // feature/grant 错位被 rename 的首个红遮蔽）。**必须在所有 push 之后**（放在前面会被后续 push 绕过）。
+  // 排序按 LIFEOS_TOOL_NAMES 的 index——新工具进策略表后无须再对数组顺序。
+  const order = new Map(LIFEOS_TOOL_NAMES.map((name, index) => [name, index]));
+  all.sort((a, b) => (order.get(a.name) ?? order.size) - (order.get(b.name) ?? order.size));
   return all;
 }

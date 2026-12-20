@@ -33,7 +33,7 @@ import { pageSlice } from "./session-page.ts";
 import { bindProject, cwdOfProject, listAgentProjects, projectOverview, readProjectManifest, readProjectManifests, resolveProjectTarget, unbindProject, type ProjectTarget } from "./projects.ts";
 import { agentKindOf, archiveAgent, createAgent, ensureOwnerEntity, listAgents, listEntities, readAgent, writeAgent, type AgentDefinition } from "./agents.ts";
 import {
-  MAX_AVATAR_BYTES, avatarExists, normalizeName, readProfile, readProfileAvatar, readUserEntity, storeProfileAvatar, writeProfile,
+  MAX_AVATAR_BYTES, avatarExists, normalizeAgentName, normalizeName, readProfile, readProfileAvatar, readUserEntity, storeProfileAvatar, writeProfile,
 } from "./profile.ts";
 import { DEFAULT_PI_THINKING_LEVEL, resolveModelChoice } from "./assembly.ts";
 import { listTasks } from "./tasks.ts";
@@ -159,7 +159,7 @@ import { registerHelpRoute } from "./help.ts";
 import { registerRoomRoutes } from "./rooms/routes.ts";
 import { onRoomMessage, resumeStaleRoomTurns } from "./rooms/scheduler.ts";
 import { finishRoomTurn, setRoomMessageListener, userDisplayNameOf } from "./rooms/store.ts";
-import { identityGate, readIdentityUser, resolvePrincipal } from "./identity.ts";
+import { ensureOwnerUser, identityGate, readIdentityUser, resolvePrincipal } from "./identity.ts";
 import { apiAccessOf, routeAllows } from "./authorize/routes.ts";
 import { readUser as readGuestUser } from "./guest/users.ts";
 import { canSee, capabilitiesOf, isOwnerPrincipal, principalLabel } from "./authorize/index.ts";
@@ -167,6 +167,7 @@ import { fsScopeFor } from "./authorize/fs.ts";
 import { withinRoots } from "./attachment-serve.ts";
 import { realpath } from "node:fs/promises";
 import { listGuestSessionLinks, readGuestSessionLink } from "./guest/sessions.ts";
+import { recordAudit } from "./guest/audit.ts";
 import { guestOwnedSessionIds } from "./guest/session-ids.ts";
 import { findSessionFile } from "./agent-host.ts";
 
@@ -314,7 +315,9 @@ app.use(async (c, next) => {
       return c.json(error.body, error.status);
     }
     await ensureOwnerEntity();
-    const items = (await listEntities()).map((record) => ({ ...record, kind: agentKindOf(record) }));
+    // 0006 · S3：isSelf 由**后端**算（判据 = entity.id === 账号 id）——前端不比 id（设计 §P0-B）
+    const selfId = ensureOwnerUser().id;
+    const items = (await listEntities()).map((record) => ({ ...record, kind: agentKindOf(record), isSelf: record.id === selfId }));
     return c.json({ items });
   });
 
@@ -1538,15 +1541,20 @@ app.use(async (c, next) => {
     if (agent === undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
     const body = await c.req.json().catch(() => undefined) as { name?: unknown; description?: unknown } | undefined;
     if (body === undefined) { const error = problem("invalid_request", "请求体无效", 400); return c.json(error.body, error.status); }
-    const updated: AgentDefinition = { ...agent };
-    if (body.name !== undefined) {
-      if (typeof body.name !== "string" || body.name.trim() === "") {
-        const error = problem("invalid_name", "name 需为非空字符串", 400); return c.json(error.body, error.status);
-      }
-      updated.name = body.name.trim().slice(0, 60);
+    const name = normalizeAgentName(body.name, 60); // 0006 · S2：与 profile 侧同一归一化
+    if (name === undefined) {
+      const error = problem("invalid_name", "name 需为非空字符串", 400); return c.json(error.body, error.status);
     }
+    const renamedOld = agent.name !== name ? agent.name : undefined;
+    const updated: AgentDefinition = { ...agent, name };
     if (body.description !== undefined) updated.description = String(body.description).slice(0, 300);
     await writeAgent(updated);
+    // 0006 · S4：改名广播（rename 才发；绑定/解绑等非改名路径不广播）
+    broadcast({ type: "agents_changed" });
+    // S4'：owner 改名也记审计（与工具路径同一条；actor 区分执行者）
+    if (renamedOld !== undefined) {
+      recordAudit({ action: "agent_renamed", actor: "owner", agentId: updated.id, detail: `old=${renamedOld},new=${updated.name}` });
+    }
     return c.json(updated);
   });
 
@@ -1605,7 +1613,7 @@ app.use(async (c, next) => {
     if (body === undefined) {
       const error = problem("invalid_request", "需要 JSON 请求体", 400); return c.json(error.body, error.status);
     }
-    const name = normalizeName(body.name);
+    const name = normalizeAgentName(body.name, 32); // 0006 · S2：与 agent 侧同一归一化，max 显式给
     if (name === undefined) {
       const error = problem("invalid_request", "名字不能为空", 400); return c.json(error.body, error.status);
     }

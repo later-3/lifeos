@@ -8,35 +8,43 @@ import { randomUUID } from "node:crypto";
 import { nowIso, openGuestDb, text } from "./db.ts";
 import { log } from "../logging.ts";
 
-export type AuditAction =
-  | "invite_created"
-  | "invite_updated"
-  | "invite_rotated"
-  | "invite_revoked"
-  | "invite_unrevoked"
-  | "user_register"
-  | "user_created"
-  | "human_bridge_reply"
-  | "user_scopes_updated"
-  | "user_rooms_updated"
-  | "user_login"
-  | "user_login_failed"
-  | "user_logout"
-  | "user_disabled"
-  | "user_enabled"
-  | "user_approved"
-  | "login_code_issued"
-  | "email_updated"
-  | "token_extended"
-  | "rate_limited"
-  | "agent_external_changed"
-  | "session_created"
-  | "reply_approved"
-  | "reply_rejected";
+// 动作名闭集（Task 0006 · S4'）：**字面清单只此一份**——type 与读侧 Set 都由它派生，
+// 两份清单会导致「写进库、读侧静默丢弃」（audit.ts 旧况：union 与 Set 各抄一遍 24 个字面）。
+export const AUDIT_ACTIONS = [
+  "invite_created",
+  "invite_updated",
+  "invite_rotated",
+  "invite_revoked",
+  "invite_unrevoked",
+  "user_register",
+  "user_created",
+  "human_bridge_reply",
+  "user_scopes_updated",
+  "user_rooms_updated",
+  "user_login",
+  "user_login_failed",
+  "user_logout",
+  "user_disabled",
+  "user_enabled",
+  "user_approved",
+  "login_code_issued",
+  "email_updated",
+  "token_extended",
+  "rate_limited",
+  "agent_external_changed",
+  "session_created",
+  "reply_approved",
+  "reply_rejected",
+  "agent_renamed",
+] as const;
+
+export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 
 export type AuditEntry = {
   id: string;
   action: AuditAction;
+  /** 执行者（Task 0006）：工具路径 = 执行 agentId；owner 路径 = "owner"。存量行 NULL。 */
+  actor?: string;
   createdAt: string;
   /**
    * 这次动作的**可读细节**（B1）。只放"变了什么"这类结构化短串（如 `enabled=true`、`role=runner`），
@@ -52,8 +60,10 @@ export type AuditEntry = {
 
 export type AuditInput = {
   action: AuditAction;
-  /** 变更摘要（如 `enabled=true`、`role=runner`）；不传则不写。 */
+  /** 变更摘要（如 `enabled=true`、`old=…,new=…`）；不传则不写。 */
   detail?: string;
+  /** 执行者（Task 0006）：工具路径 = 执行 agentId；owner 路径 = "owner"。不传则不写（存量行 NULL）。 */
+  actor?: string;
   userId?: string;
   inviteId?: string;
   agentId?: string;
@@ -61,23 +71,17 @@ export type AuditInput = {
   sessionId?: string;
 };
 
-const ACTIONS: ReadonlySet<string> = new Set<AuditAction>([
-  "invite_created", "invite_updated", "invite_rotated", "invite_revoked", "invite_unrevoked",
-  "user_register", "user_created", "human_bridge_reply", "user_scopes_updated", "user_rooms_updated", "user_login", "user_login_failed", "user_logout",
-  "user_disabled", "user_enabled", "user_approved", "login_code_issued", "email_updated",
-  "token_extended",
-  "rate_limited", "agent_external_changed", "session_created", "reply_approved", "reply_rejected",
-]);
+export const ACTIONS: ReadonlySet<string> = new Set<string>(AUDIT_ACTIONS);
 
 export function recordAudit(input: AuditInput): void {
   const createdAt = nowIso();
   try {
     openGuestDb().prepare(
-      `INSERT INTO guest_audit(id, user_id, invite_id, action, agent_id, project_id, session_id, created_at, detail)
-       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO guest_audit(id, user_id, invite_id, action, actor, agent_id, project_id, session_id, created_at, detail)
+       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       `ga-${randomUUID()}`, input.userId ?? null, input.inviteId ?? null, input.action,
-      input.agentId ?? null, input.projectId ?? null, input.sessionId ?? null, createdAt,
+      input.actor ?? null, input.agentId ?? null, input.projectId ?? null, input.sessionId ?? null, createdAt,
       input.detail ?? null,
     );
   } catch (error) {
@@ -131,6 +135,7 @@ export function listAudit(filter: AuditFilter = {}): AuditEntry[] {
     if (id === undefined || action === undefined || createdAt === undefined) return [];
     if (!ACTIONS.has(action)) return [];
     const userId = text(row, "user_id");
+    const actor = text(row, "actor");
     const inviteId = text(row, "invite_id");
     const agentId = text(row, "agent_id");
     const projectId = text(row, "project_id");
@@ -139,6 +144,7 @@ export function listAudit(filter: AuditFilter = {}): AuditEntry[] {
     return [{
       id, action: action as AuditAction, createdAt,
       ...(detail !== undefined ? { detail } : {}),
+      ...(actor !== undefined ? { actor } : {}),
       ...(userId !== undefined ? { userId } : {}),
       ...(inviteId !== undefined ? { inviteId } : {}),
       ...(agentId !== undefined ? { agentId } : {}),
