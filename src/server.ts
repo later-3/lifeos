@@ -321,6 +321,45 @@ app.use(async (c, next) => {
     return c.json({ items });
   });
 
+  // 沙箱违规采集（Task 0007）：owner-only——宿主侧 server 进程（未沙箱）跑 log stream，
+  // Agent 通过 HTTP 触发（loopback 已放行）。**默认关闭**：显式 POST start 才启动。
+  // 双保险：不进 PRINCIPAL_SCOPED（默认 owner）+ 处理器再判 isOwnerPrincipal。
+  app.post("/api/sandbox/diagnostics", async (c) => {
+    const principal = resolvePrincipal(c);
+    if (!isOwnerPrincipal(principal)) {
+      const error = problem("forbidden", "这个接口只允许主人使用", 403);
+      return c.json(error.body, error.status);
+    }
+    const body = await c.req.json().catch(() => undefined) as { action?: unknown } | undefined;
+    if (body === undefined || typeof body.action !== "string") {
+      const error = problem("invalid_request", "需要 { action: \"start\" | \"stop\" | \"report\" }", 400);
+      return c.json(error.body, error.status);
+    }
+    const { startViolationsCollector, stopViolationsCollector, readViolations, groupViolations } = await import("./sandbox/violations.ts");
+    const lifeosHome = resolveHome();
+    if (body.action === "start") {
+      startViolationsCollector(lifeosHome);
+      return c.json({ action: "start", active: true });
+    }
+    if (body.action === "stop") {
+      stopViolationsCollector();
+      const violations = readViolations(lifeosHome);
+      const groups = groupViolations(violations.map((v) => v.line));
+      return c.json({
+        action: "stop", window: { from: violations[0]?.at ?? null, to: violations[violations.length - 1]?.at ?? null, count: violations.length }, groups,
+      });
+    }
+    if (body.action === "report") {
+      const violations = readViolations(lifeosHome);
+      const groups = groupViolations(violations.map((v) => v.line));
+      return c.json({
+        action: "report", window: { from: violations[0]?.at ?? null, to: violations[violations.length - 1]?.at ?? null, count: violations.length }, groups,
+      });
+    }
+    const error = problem("invalid_request", `未知 action: ${body.action}（合法值 start | stop | report）`, 400);
+    return c.json(error.body, error.status);
+  });
+
   // —— 全局工作台（S1）：三条只读查询 ——
   //
   // 为什么是全局（不带 agentId/projectId）：工作台要回答的是“我这台机器上所有 Agent 手上的事”

@@ -102,6 +102,21 @@ export function stopViolationsCollector(): void {
   }
 }
 
+/** 分组（纯函数）：把原始日志行按操作类型归类，便于诊断脚本/端点消费。
+ *  调用方（POST /api/sandbox/diagnostics stop/report）与测试共用同一实现。 */
+export type ViolationGroups = { machLookup: string[]; fileRead: string[]; fileWrite: string[]; other: string[] };
+
+export function groupViolations(lines: string[]): ViolationGroups {
+  const groups: ViolationGroups = { machLookup: [], fileRead: [], fileWrite: [], other: [] };
+  for (const line of lines) {
+    if (line.includes("mach-lookup")) groups.machLookup.push(line);
+    else if (line.includes("file-read")) groups.fileRead.push(line);
+    else if (line.includes("file-write")) groups.fileWrite.push(line);
+    else groups.other.push(line);
+  }
+  return groups;
+}
+
 /** 追加一条违规到 jsonl（目录创建 + 追加写入；失败静默——采集器不能影响主流程）。 */
 function appendViolation(path: string, violation: SandboxViolation): void {
   const line = JSON.stringify(violation) + "\n";
