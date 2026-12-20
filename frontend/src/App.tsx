@@ -4760,7 +4760,22 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         if (keepEarly && earlyOpen !== undefined) {
           await earlyOpen;
         } else if (target.sessionId !== undefined) {
-          await openSession(found, target.sessionId);
+          /*
+           * α（0045）：target 可能是**跨 Agent 子会话**——entryTargetOf 的 latestOf 取最近活跃不看属主，
+           * `found` 是侧栏 Agent；用侧栏 Agent 开别人的会话 = 404 四连（同族，「用位置当身份」的第三个消费者）。
+           * 修复：从列表反查该会话的**行属主**（行自带 agentId，0006 reviewer P0 加的）；
+           * 属主不在当前 agents 列表（被归档/不可见）→ **安静回草稿**，不报错、不打开别人的会话。
+           * 形态同 :4539（reviewer P1 第 3 处的同款守卫）。不改「打开哪条」（β 需用户拍，不做）。
+           */
+          const ownerRow = fetched.groups
+            .flatMap((group) => group.sessions)
+            .find((item) => item.sessionId === target.sessionId);
+          const owner = ownerRow === undefined ? undefined : agentFor(rowAgentIdOf(ownerRow));
+          if (owner === undefined) {
+            setResolving(false);
+            return;   // 安静回草稿（与 target.draft 同一落点：不打开任何会话，不设错误）
+          }
+          await openSession(owner, target.sessionId);
         }
         /*
          * 事实不一致时明说 —— **必须在 `openSession` 之后**（2026-12-01 自检修正）。
