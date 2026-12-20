@@ -282,3 +282,41 @@ test("0006/0007 essentials：新加条目不碰 file-read*/file-write*/network �
   assert.ok(allowRW >= 2, `基础读写放行应在（file-read* + TMPDIR 等），实际 ${allowRW}`);
   assert.ok(denyRW >= 1, `规则层 deny 表应在，实际 ${denyRW}`);
 });
+
+// ---------- Task 0083：unix socket 放行（Chrome ProcessSingleton 的 SingletonSocket） ----------
+
+test("0083：三条 unix socket 规则在 profile 里（TMPDIR 限定形态）", () => {
+  const profile = buildSandboxProfile({
+    subject: { kind: "agent", agentId: "coder" }, cwd: CWD, network: "deny",
+    lifeosHome: LIFEOS, osHome: OS_HOME, agentId: "coder",
+  });
+  for (const line of [
+    "(allow network-bind (local unix-socket (subpath",
+    "(allow network-inbound (local unix-socket (subpath",
+    "(allow network-outbound (remote unix-socket (subpath",
+  ]) {
+    assert.ok(profile.includes(line), `缺 unix socket 规则：${line}…（Chrome ProcessSingleton 必需——0083）`);
+  }
+  // TMPDIR 限定：规则里出现的是 TMPDIR 的 realpath（canonical=realpathSync，/var → /private/var），不是通配
+  const tmp = realpathSync((process.env.TMPDIR ?? "/tmp").replace(/\/+$/, ""));
+  assert.ok(profile.includes(`unix-socket (subpath "${tmp}`), `unix socket 放行应限定在 TMPDIR 子路径（realpath=${tmp}）`);
+});
+
+test("0083 不放水：unix 放行不含 network*；guest 主体（deny 网络）也没有外网通配", () => {
+  for (const subject of [
+    { kind: "agent", agentId: "coder" },
+    { kind: "guest" },
+  ]) {
+    const profile = buildSandboxProfile({
+      subject, cwd: CWD, network: "deny",
+      lifeosHome: LIFEOS, osHome: OS_HOME, agentId: subject.kind === "agent" ? "coder" : undefined,
+    });
+    const unixLines = profile.split("\n").filter((l) => l.includes("unix-socket"));
+    assert.ok(unixLines.length >= 3, `unix 规则应 ≥3 行，实际 ${unixLines.length}`);
+    for (const line of unixLines) {
+      assert.ok(!line.includes("(allow network*)"), `unix 放行夹带了 network*：${line}`);
+      assert.ok(line.includes("(subpath"), `unix 放行必须带路径限定：${line}`);
+    }
+    assert.ok(!profile.includes("(allow network*)"), `${subject.kind} 主体不应有外网通配`);
+  }
+});
