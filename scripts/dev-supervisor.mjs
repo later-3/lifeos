@@ -2,11 +2,11 @@
 // 监听 src/ 的改动；有改动时**先问后端有没有回合在跑**，有就等它们结束再重启，绝不在回合中途杀进程。
 // 决策逻辑在 dev-supervisor-core.mjs（有测试）。前端由 Vite 热更新，不经过这里。
 import { spawn } from "node:child_process";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { watch } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { decideRestart } from "./dev-supervisor-core.mjs";
+import { decideRestart, sighupAccept, sighupGate, SIGHUP_WAIT_DEADLINE_MS } from "./dev-supervisor-core.mjs";
 import { CRASH_LIMIT, CRASH_WINDOW_MS, DEFAULT_LOG, checkIsolation, checkUserInstance, launchKind, shouldGiveUp, srcChangeAction } from "./dev-supervisor-guard.mjs";
 import { readRegistry } from "./dev-ports-core.mjs";
 import { createServer } from "node:net";
@@ -47,6 +47,51 @@ const log = (msg) => {
 };
 
 let drainRequested = false;
+
+// —— SIGHUP 控制通道状态（Task 0009）——
+// 票据：只有过双闸的 lifeos_instance_restart 工具会写（state/instance-restart-request.json）；
+// 裸 SIGHUP 无票 → 忽略。armed：待重启态（幂等：再收只刷新时间戳）。
+let sighupArmed = false;
+let forceRestart = false;   // SIGHUP 显式请求：绕过主区守卫（保留 decideRestart 链）
+let sighupArmedAt = undefined;
+
+const restartTicketPath = () => {
+  const home = process.env.LIFEOS_HOME ?? homedir() + "/.lifeos";
+  return home + "/state/instance-restart-request.json";
+};
+
+function readRestartTicket() {
+  try {
+    return JSON.parse(readFileSync(restartTicketPath(), "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+process.on("SIGHUP", () => {
+  const ticket = readRestartTicket();
+  const verdict = sighupAccept({ ticket, selfPid: process.pid, childPid: child?.pid, now: Date.now() });
+  if (!verdict.accept) {
+    log("SIGHUP 忽略（" + verdict.reason + "）——没有有效的 restart 请求票据");
+    return;
+  }
+  const gate = sighupGate({ pending: sighupArmed, armedAt: sighupArmedAt, now: Date.now(), deadlineMs: SIGHUP_WAIT_DEADLINE_MS });
+  if (gate.action === "refresh") {
+    sighupArmedAt = Date.now();
+    log("SIGHUP：已在待重启态，仅刷新时间戳（幂等，不排队第二次）");
+    return;
+  }
+  if (gate.action === "expired") {
+    sighupArmed = false;
+    log("SIGHUP：等待超时后再次收到——重新置位");
+  }
+  sighupArmed = true;
+  sighupArmedAt = Date.now();
+  log("SIGHUP：restart 工具请求重启（核票通过；绕主区守卫，保留 drain+wait 链）");
+  changed = true;
+  forceRestart = true;
+  void tryRestart();
+});
 
 /** 先排空：拒绝新回合（竞态封口），再等现有回合结束。后端不可达 = 没有回合可打断，直接允许重启。 */
 async function requestDrain() {
@@ -158,7 +203,7 @@ async function tryRestart() {
   // 用户实例守卫（2026-11-03）：主 worktree 的 src/ 被改 → 不重启，只报警。
   // 为什么：Agent 直接改主仓时，旧行为会忠实地重启用户后端，把用户正在用的实例打断。
   // 自己改代码想看效果：用 LIFEOS_SUPERVISOR_ALLOW_MAIN_EDITS=1 启动。
-  if (srcChangeAction({ kind, allowMainEdits: process.env.LIFEOS_SUPERVISOR_ALLOW_MAIN_EDITS === "1" }) === "guard") {
+  if (!forceRestart && srcChangeAction({ kind, allowMainEdits: process.env.LIFEOS_SUPERVISOR_ALLOW_MAIN_EDITS === "1" }) === "guard") {
     changed = false;
     clearInterval(polling); polling = undefined;
     const files = [...touched].slice(-8).join(", ");
@@ -174,15 +219,29 @@ async function tryRestart() {
   if (decision === "wait") {
     if (polling === undefined) {
       log(`源码已改动；有 ${running} 个回合在跑，等它们结束后再重启（不打断回合）`);
-      polling = setInterval(() => { void tryRestart(); }, POLL_MS);
+      polling = setInterval(() => {
+        // SIGHUP 请求的等待上限（H1）：超时放弃 + warn，不强杀（回合比重启贵）。
+        if (forceRestart && sighupArmed && sighupArmedAt !== undefined && Date.now() - sighupArmedAt > SIGHUP_WAIT_DEADLINE_MS) {
+          sighupArmed = false;
+          forceRestart = false;
+          changed = false;
+          if (polling !== undefined) { clearInterval(polling); polling = undefined; }
+          log("SIGHUP：等待 running 清零超过 " + (SIGHUP_WAIT_DEADLINE_MS / 1000) + "s，放弃本次重启（warn，不强杀；回合结束后可再次触发）");
+          return;
+        }
+        void tryRestart();
+      }, POLL_MS);
     }
     return;
   }
   if (decision === "restart") {
     clearInterval(polling); polling = undefined;
     changed = false;
+    const viaSighup = forceRestart;   // 本轮 SIGHUP 请求（Task 0009）
+    sighupArmed = false;
+    forceRestart = false;
     drainRequested = false;   // 新进程的排空标记自然为 false
-    log("源码已改动，没有回合在跑，重启后端");
+    log(viaSighup ? "重启后端（SIGHUP 请求）" : "源码已改动，没有回合在跑，重启后端");
     await stopChild();
     start();
   }
