@@ -8,8 +8,8 @@
 // 写必须 allow-only：写是"能不能改这台机器"，只有 cwd / 自己的层 / TMPDIR 该有。
 //
 // 顺序的要害（A8）：**宽 allow 必须在该层的 deny 之前**——seatbelt 后匹配者胜，反了就不生效。
-import { realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { realpathSync, readFileSync, existsSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import {
   pathRuleAccessOf, PATH_RULES, sandboxRegexOf, type PathRule, type PathSubject,
 } from "../authorize/path.ts";
@@ -82,13 +82,55 @@ const ESSENTIALS = [
   '(allow file-write* (literal "/dev/tty"))',
 ];
 
-/** 写允许集（架构师拍板）：cwd + 自己的层 + TMPDIR + /dev/null；guest 只有 cwd + TMPDIR。 */
+/**
+ * git 目录（Task 0002）：从 cwd 向上找 `.git`。
+ *
+ * - `.git` 是**目录**（普通仓）→ 私有 = 公共 = 它；
+ * - `.git` 是**文件**（worktree）→ 读 `gitdir:` 得**私有 gitdir**，再读 `<私有>/commondir`
+ *   得**公共 gitdir**（主仓 `.git`）——两者缺一不可：`index.lock` 在私有，`objects/`/`refs/` 在公共；
+ * - 向上到根都没有（cwd 不在任何仓库里）→ undefined，白名单保持现状（不新增任何条目）。
+ */
+export function gitDirsOf(cwd: string): { privateGitDir: string; commonGitDir: string } | undefined {
+  let current = canonical(cwd);
+  for (;;) {
+    const dotGit = join(current, ".git");
+    if (existsSync(dotGit)) {
+      if (statSync(dotGit).isDirectory()) {
+        const dir = canonical(dotGit);
+        return { privateGitDir: dir, commonGitDir: dir };
+      }
+      const gitdirLine = readFileSync(dotGit, "utf8")
+        .split("\n")
+        .find((line) => line.startsWith("gitdir:"));
+      if (gitdirLine === undefined) return undefined;
+      const privateGitDir = canonical(resolve(current, gitdirLine.slice("gitdir:".length).trim()));
+      let commonGitDir = privateGitDir;
+      const commondir = join(privateGitDir, "commondir");
+      if (existsSync(commondir)) {
+        commonGitDir = canonical(resolve(privateGitDir, readFileSync(commondir, "utf8").trim()));
+      }
+      return { privateGitDir, commonGitDir };
+    }
+    const parent = dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+}
+
+/**
+ * 写允许集（架构师拍板）：cwd + 自己的层 + TMPDIR + /dev/null；guest 只有 cwd + TMPDIR。
+ * Task 0002 追加：cwd 在 git 仓库内时，**该仓库的 git 元数据**（私有 + 公共 gitdir）也在——
+ * `git commit` 要写 index.lock（私有）与 objects/refs（公共），否则平台级阻断所有 Agent 的提交。
+ * 只加这一类，不放开别的；主区文件仍不可写（主区不在工作区内）。
+ */
 function writeAllowPaths(input: SandboxProfileInput): string[] {
   const paths = [canonical(input.cwd)];
   if (input.subject.kind === "agent" && input.agentId !== undefined && input.agentId !== "") {
     paths.push(canonical(resolve(input.lifeosHome, "agents", input.agentId)));
   }
   paths.push(canonical(process.env.TMPDIR ?? "/tmp"));
+  const gitDirs = gitDirsOf(input.cwd);
+  if (gitDirs !== undefined) paths.push(gitDirs.privateGitDir, gitDirs.commonGitDir);
   return [...new Set(paths)];
 }
 

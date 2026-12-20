@@ -121,3 +121,68 @@ test("profile 文件键：同输入同键（缓存不会互相串）", () => {
   assert.notEqual(sandboxProfileKey(input), sandboxProfileKey({ ...input, network: "allow" }));
   assert.notEqual(sandboxProfileKey(input), sandboxProfileKey({ ...input, cwd: "/fake/other" }));
 });
+
+// ---------- Task 0002：仓库 git 元数据的写放行（index.lock 在私有 gitdir；objects/refs 在公共） ----------
+
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
+import { execSync } from "node:child_process";
+
+/** 真 git 夹具：main 仓 + worktree（worktree 的 .git 是文件 → 私有 gitdir + commondir → 公共）。 */
+function gitFixture() {
+  const base = mkdtempSync(join(tmpdir(), "lifeos-gitdirs-"));
+  const main = join(base, "main");
+  mkdirSync(main, { recursive: true });
+  execSync("git init -b main", { cwd: main });
+  writeFileSync(join(main, "f.txt"), "x");
+  execSync("git add f.txt && git -c user.name=t -c user.email=t@t commit -m init", { cwd: main });
+  execSync("git worktree add ../wt -b wt-b", { cwd: main });
+  const wt = realpathSync(join(base, "wt"));
+  // 私有 gitdir 不猜名字——从 worktree 的 .git 文件里读真实路径
+  const pointer = readFileSync(join(wt, ".git"), "utf8").split("\n").find((line) => line.startsWith("gitdir:"));
+  const wtPrivate = realpathSync(resolve(wt, pointer.slice("gitdir:".length).trim()));
+  return {
+    base,
+    main,
+    mainGit: realpathSync(join(main, ".git")),
+    wt,
+    wtPrivate,
+  };
+}
+
+const gitProfileOf = (cwd) => buildSandboxProfile({
+  subject: { kind: "agent", agentId: "coder" }, cwd, network: "deny",
+  lifeosHome: "/fake/lifeos", osHome: "/fake/os-home", agentId: "coder",
+});
+
+test("0002 cwd 在 worktree 里 → profile 含私有 + 公共 gitdir 两条写允许", () => {
+  const fx = gitFixture();
+  try {
+    const profile = gitProfileOf(fx.wt);
+    assert.ok(profile.includes(`(allow file-write* (subpath "${fx.wtPrivate}"))`),
+      "私有 gitdir（index.lock 在这里）必须在写白名单");
+    assert.ok(profile.includes(`(allow file-write* (subpath "${fx.mainGit}"))`),
+      "公共 gitdir（objects/refs 在这里）必须在写白名单");
+  } finally { rmSync(fx.base, { recursive: true, force: true }); }
+});
+
+test("0002 cwd 在普通仓库（.git 是目录）→ 写允许恰一条（私有=公共去重）", () => {
+  const fx = gitFixture();
+  try {
+    const profile = gitProfileOf(fx.main);
+    const hits = profile.split("\n").filter((line) => line.includes(`(subpath "${fx.mainGit}")`));
+    assert.ok(hits.some((line) => line.startsWith("(allow file-write*")), "普通仓 .git 目录也要在写白名单");
+    assert.equal(hits.filter((line) => line.startsWith("(allow file-write*")).length, 1, "私有=公共，去重后恰一条");
+  } finally { rmSync(fx.base, { recursive: true, force: true }); }
+});
+
+test("0002 cwd 不在任何 git 仓库 → profile 不含任何 .git 写条目（保持现状）", () => {
+  const plain = mkdtempSync(join(tmpdir(), "lifeos-nogit-"));
+  try {
+    const profile = gitProfileOf(plain);
+    const writeLines = profile.split("\n").filter((line) => line.startsWith("(allow file-write*"));
+    assert.equal(writeLines.filter((line) => line.includes(".git")).length, 0,
+      `非 git 目录不得出现 .git 写条目：${JSON.stringify(writeLines)}`);
+  } finally { rmSync(plain, { recursive: true, force: true }); }
+});
