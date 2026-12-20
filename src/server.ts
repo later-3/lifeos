@@ -33,7 +33,7 @@ import { pageSlice } from "./session-page.ts";
 import { bindProject, cwdOfProject, listAgentProjects, projectOverview, readProjectManifest, readProjectManifests, resolveProjectTarget, unbindProject, type ProjectTarget } from "./projects.ts";
 import { agentKindOf, archiveAgent, createAgent, ensureOwnerEntity, listAgents, listEntities, readAgent, writeAgent, type AgentDefinition } from "./agents.ts";
 import {
-  MAX_AVATAR_BYTES, avatarExists, normalizeName, readProfile, readProfileAvatar, storeProfileAvatar, writeProfile,
+  MAX_AVATAR_BYTES, avatarExists, normalizeName, readProfile, readProfileAvatar, readUserEntity, storeProfileAvatar, writeProfile,
 } from "./profile.ts";
 import { DEFAULT_PI_THINKING_LEVEL, resolveModelChoice } from "./assembly.ts";
 import { listTasks } from "./tasks.ts";
@@ -779,7 +779,11 @@ app.use(async (c, next) => {
      * 只挂**这一个端点**：rail 只要 text、peer 是 Agent 读侧、访客自看列表不需要。
      */
     const messages = await withMessageAuthors(slice.messages, {
-      profile: () => readProfile(resolveHome()),
+      // 0001（P0-D）：作者名/Id 读 human 实体（载体唯一）——不再读 user.json 档案
+      profile: async () => {
+        const entity = await ensureOwnerEntity();
+        return { id: entity.id, name: entity.name };
+      },
       guestName: (userId) => userDisplayNameOf(userId),
     });
     return c.json({
@@ -1587,10 +1591,13 @@ app.use(async (c, next) => {
   // 用户是**实体**（Task 0015 · T9）：`users/<id>/user.json` + `avatar.*`；不再写 config/profile.json。
   // 不引入“用户 Agent”实体：用户不是 Agent，也不进 Agent N:M Project 那套语义。
   app.get("/api/profile", async (c) => {
-    const profile = await readProfile(resolveHome());
-    // 档案里挂着已删除的头像文件时，如实告诉前端“没有头像”，不给 404 图片地址
-    const hasAvatar = await avatarExists(resolveHome(), profile);
-    return c.json({ id: profile.id, name: profile.name, avatar: hasAvatar ? profile.avatar ?? null : null });
+    // 0001（P0-A/D）：id = identity `users.id`（唯一账号 id）；name = **human 实体**的 name（载体唯一）。
+    // 不再走 readProfile 的派生名回落链（缺实体 = 真缺——ensureOwnerEntity 会建，不存在静默换名）。
+    // avatar 仍读 `users/<id>/` 载体（P0-E 才把载体切到实体，本单不动 avatar 的两份载体）。
+    const entity = await ensureOwnerEntity();
+    const user = await readUserEntity(resolveHome(), entity.id);
+    const hasAvatar = user?.avatar !== undefined && await avatarExists(resolveHome(), user);
+    return c.json({ id: entity.id, name: entity.name, avatar: hasAvatar ? user?.avatar ?? null : null });
   });
 
   app.put("/api/profile", async (c) => {
@@ -1598,14 +1605,21 @@ app.use(async (c, next) => {
     if (body === undefined) {
       const error = problem("invalid_request", "需要 JSON 请求体", 400); return c.json(error.body, error.status);
     }
-    const current = await readProfile(resolveHome());
     const name = normalizeName(body.name);
     if (name === undefined) {
       const error = problem("invalid_request", "名字不能为空", 400); return c.json(error.body, error.status);
     }
-    // 改名不改 id（id 稳定是硬约定）：把当前 id 一起传回写层
-    const written = await writeProfile(resolveHome(), { ...current, name });
-    return c.json({ id: written.id, name: written.name, avatar: written.avatar ?? null });
+    // 0001（P0-D）：显示名的**唯一写入口 = human 实体**（agent.json）；user.json 停写 name
+    // （存量字段保留一版只读，迁移脚本不再更新它）。改名不改 id（实体 id = identity id，稳定）。
+    const entity = await ensureOwnerEntity();
+    const record = await readAgent(entity.id);
+    if (record === undefined) {
+      const error = problem("entity_missing", "human 实体缺失（ensureOwnerEntity 之后仍不存在）", 503); return c.json(error.body, error.status);
+    }
+    await writeAgent({ ...record, name });
+    const user = await readUserEntity(resolveHome(), entity.id);
+    const hasAvatar = user?.avatar !== undefined && await avatarExists(resolveHome(), user);
+    return c.json({ id: entity.id, name, avatar: hasAvatar ? user?.avatar ?? null : null });
   });
 
   app.post("/api/profile/avatar", async (c) => {

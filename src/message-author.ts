@@ -16,7 +16,7 @@
 //
 // 名字口径（与房间 displayName 同源，backend 2.7 / 任务书第 3 条）：
 // - schedule → `定时任务 ${itemId}`（T1；id = scheduleId，前端按 kind:"schedule" 渲染）；
-// - user → `readProfile()`（「当前用户显示名」的唯一权威源，`/api/profile` 同一实现）；
+// - user → human 实体（`ensureOwnerEntity`，Task 0001 载体唯一；`/api/profile` 同一实现）；
 // - guest → origin 快照 `username` → `userDisplayNameOf(userId)`（rooms/store 唯一实现）→ `userId`
 //   （`originLabel` 同口径 `username ?? userId`，不空手）；
 // - agent → origin 快照 `name` → `agentId`（`originLabel` 同口径）。

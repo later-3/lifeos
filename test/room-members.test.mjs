@@ -16,6 +16,7 @@ import { startOn } from "./server-harness.mjs";
 import { closeGuestDb, openGuestDb } from "../src/guest/db.ts";
 import { createAgent } from "../src/agents.ts";
 import { ensureOwnerUser } from "../src/identity.ts";
+import { readAgent, writeAgent, ensureOwnerEntity } from "../src/agents.ts";
 import { writeProfile } from "../src/profile.ts";
 import { setRoomTurnDependencies } from "../src/rooms/scheduler.ts";
 import { setRoomTurnSession } from "../src/rooms/store.ts";
@@ -75,8 +76,13 @@ before(async () => {
   await installHome(process.cwd(), home);
   ({ server, base } = await startOn(home));
   await api(`/api/agents/${AGENT}/external`, { method: "PUT", body: JSON.stringify({ enabled: true }) });
-  // owner 显示名显式设 profile（与 rooms-scheduler 同口径：不设则回落机器相关值，断言不可复现）
-  await writeProfile(home, { name: "Test Owner" });
+  // owner 显示名显式设（0001 载体唯一：唯一写入口 = human 实体，与 PUT /api/profile 同一落点；
+  // 不设则回落机器相关值，断言不可复现）
+  await ensureOwnerEntity();
+  {
+    const record = await readAgent(ensureOwnerUser().id);
+    await writeAgent({ ...record, name: "Test Owner" });
+  }
 
   const peer = await createAgent({ name: "members-peer" });
   assert.ok("id" in peer, `createAgent 失败：${JSON.stringify(peer)}`);
