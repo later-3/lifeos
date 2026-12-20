@@ -20,7 +20,7 @@ import { LIFE_AGENT_ID } from "./tool-policy.ts";
 import { ensureAgentLayer, ensureAgentProjectLayer } from "./project-skeleton.ts";
 import { ensureDefaultTask } from "./tasks.ts";
 import { ensureOwnerUser } from "./identity.ts";
-import { insertEntityOrigin } from "./entity-origin.ts";
+import { insertEntityOrigin, deleteEntityOrigin } from "./entity-origin.ts";
 import { ensureHumanSkeleton } from "./human-skeleton.ts";
 
 /**
@@ -262,6 +262,10 @@ export async function createAgent(input: CreateAgentInput): Promise<
     return { id, name, dir, created: true };
   } catch (error) {
     await rm(dir, { recursive: true, force: true }).catch(() => { /* 尽力回滚半成品 */ });
+    // E1 鬼行补删（Task 0003 · M1）：insertEntityOrigin 在骨架步骤之前执行——它成功之后的
+    // 任何一步失败（identity.md / ensureAgentLayer / ensureDefaultTask，实测：骨架模板缺失）
+    // 都会留下"没有实体的归属行"。目录已回滚，E1 行必须跟着删（0003 M1）。
+    try { deleteEntityOrigin(id); } catch { /* 补删失败不掩盖主错误 */ }
     return { code: "create_failed", message: error instanceof Error ? error.message : String(error), status: 400 };
   }
 }

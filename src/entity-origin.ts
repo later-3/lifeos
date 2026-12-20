@@ -42,6 +42,16 @@ export function countByEntity(entityId: string): number {
   );
 }
 
+/** 删除某实体的归属行（Task 0003 · M1：createAgent 的补丁-还原防御——insert 成功后其余步骤失败时，
+ *  catch 里补删，不留"没有实体的归属行"鬼行）。返回是否真删了行。 */
+export function deleteEntityOrigin(entityId: string, instanceId = "local"): boolean {
+  ensureTable();
+  return Number(
+    openGuestDb().prepare("DELETE FROM entity_origin WHERE entity_id = ? AND instance_id = ?")
+      .run(entityId, instanceId).changes,
+  ) > 0;
+}
+
 /** 某用户拥有的全部实体（本机实例；"哪些 agent 归我"的查询口径）。 */
 export function listByUser(userId: string, instanceId = "local"): EntityOriginRow[] {
   ensureTable();
