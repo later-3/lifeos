@@ -74,6 +74,8 @@ export interface RestartIo {
   signalSupervisor(supervisorPid: number): void;
   setDraining(value: boolean): void;
   recordJsonl(entry: Record<string, unknown>): void;
+  /** node_modules 是否为软链（worktree 场景）——真机 P4 发现：此时 install 会试图重装主仓依赖，必须跳过。 */
+  nodeModulesSymlinked(): boolean;
 }
 
 export const WARMUP_TIMEOUT_MS = 20_000;
@@ -116,11 +118,18 @@ export async function executeRestart(io: RestartIo, input: { source: string; ski
   }
 
   // —— 2 install ——
-  const install = await io.exec("pnpm", ["install", "--frozen-lockfile"], input.repoRoot);
-  if (!install.ok) {
-    return { ok: false, mode, plan, message: `install 失败（lock 不一致或依赖错误）：${install.output.slice(-400)}` };
+  // 真机发现（P4，0009）：worktree 的 node_modules 是指向主仓的软链，此时 pnpm install 会
+  // 试图删掉主仓的依赖重装（对用户实例是事故）。软链 → 跳过 install 并留痕；
+  // 生产路径（主仓实例）node_modules 是实体目录，install 照常。
+  if (io.nodeModulesSymlinked()) {
+    record("install-skipped", { reason: "node_modules 是软链（worktree）：install 会重装主仓依赖，已跳过" });
+  } else {
+    const install = await io.exec("pnpm", ["install", "--frozen-lockfile"], input.repoRoot);
+    if (!install.ok) {
+      return { ok: false, mode, plan, message: `install 失败（lock 不一致或依赖错误）：${install.output.slice(-400)}` };
+    }
+    record("install");
   }
-  record("install");
 
   // —— 3 build（bare 才需要）——
   if (mode === "bare" && !input.skipBuild) {

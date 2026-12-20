@@ -1,7 +1,7 @@
 // restart 编排的 Node 真机 IO（Task 0009）：child_process / fetch / ps / lsof / 票据与 jsonl 落盘。
 // 判定与顺序在 instance-lifecycle.ts（DI），这里只做系统调用。
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, writeFileSync, statSync, readdirSync, existsSync } from "node:fs";
+import { appendFileSync, writeFileSync, statSync, lstatSync, readdirSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { runDoctor, createDoctorWorld, type DoctorReport } from "./instance-doctor.ts";
@@ -121,8 +121,11 @@ export function createNodeRestartIo(input: { port: number; repoRoot: string; hom
       return false;
     },
     spawnRunner: (args: string[]) => {
-      const child = spawn(process.execPath, args, {
-        cwd: input.repoRoot, detached: true, stdio: "ignore",
+      // --home 必传：runner 对缺 home 是 fail-closed（拒跑），编排必须显式给（P4 事故的另一半）。
+      const withHome = args.includes("--home") ? args : [...args, "--home", home];
+      const logFd = openSync(join(home, "state", "instance-restart-runner.log"), "a");
+      const child = spawn(process.execPath, withHome, {
+        cwd: input.repoRoot, detached: true, stdio: ["ignore", logFd, logFd],
         env: { ...process.env, LIFEOS_HOME: home },
       });
       child.unref();
@@ -135,6 +138,14 @@ export function createNodeRestartIo(input: { port: number; repoRoot: string; hom
       process.kill(supervisorPid, "SIGHUP");
     },
     setDraining: (value) => setDraining(value),
+    nodeModulesSymlinked: () => {
+      try {
+        // lstatSync（不是 statSync）：软链本身才是判断对象，stat 会跟随软链返回 false（P4 实测踩坑）。
+        return lstatSync(join(input.repoRoot, "node_modules")).isSymbolicLink();
+      } catch {
+        return false;
+      }
+    },
     recordJsonl,
   };
   return io;

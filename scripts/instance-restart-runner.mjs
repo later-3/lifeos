@@ -12,7 +12,7 @@
 //
 // 判定逻辑在 instance-restart-runner-core.mjs（纯函数 + 测试）。
 import { spawn, execFileSync } from "node:child_process";
-import { appendFileSync, writeFileSync, statSync } from "node:fs";
+import { appendFileSync, writeFileSync, statSync, mkdirSync, openSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { killGate, verifySupervised, verifyBare, failedLatest } from "./instance-restart-runner-core.mjs";
@@ -27,29 +27,42 @@ const num = (v) => (v === undefined ? undefined : Number(v));
 const mode = flag("mode") ?? "bare-restart";
 const root = flag("root");
 const port = num(flag("port")) ?? 43120;
-const home = flag("home") ?? homedir() + "/.lifeos";
+// fail-closed（P4 事故）：不传 --home 就拒跑——默认回退真家目录会让 runner 在用户数据上起实例
+// （2026-12-20 实测：编排漏传 --home，runner 退到真家目录且 record 吞错，万幸安全闸前就死了）。
+const home = flag("home");
+if (root === undefined || home === undefined) {
+  console.error("缺少 --root 或 --home（runner 拒绝默认到真家目录——fail-closed，Task 0009 P4）");
+  process.exit(2);
+}
 const oldPid = num(flag("old-pid"));
 const supervisorPid = num(flag("supervisor-pid"));
 const childPidBefore = num(flag("child-pid"));
 const startedAt = num(flag("started-at")) ?? Date.now();
 const startDelayMs = num(flag("start-delay-ms")) ?? 0;
 
-if (root === undefined) {
-  console.error("缺少 --root");
-  process.exit(2);
-}
-
 const stateDir = join(home, "state");
+try { mkdirSync(stateDir, { recursive: true }); } catch { /* 已存在 */ }
 const jsonlPath = join(stateDir, "instance-restarts.jsonl");
 const latestPath = join(stateDir, "instance-restart-latest.json");
+// 自身日志：stdio 是 ignore（detached），写坏了要能从文件里看到原因（P4 教训：静默死无观测）。
+const runnerLog = join(stateDir, "instance-restart-runner.log");
+const runnerLogFd = openSync(runnerLog, "a");
 
 const record = (entry) => {
   const line = JSON.stringify({ ts: Date.now(), task: "0009", mode, ...entry });
-  try { appendFileSync(jsonlPath, line + "\n"); } catch (e) { console.error("jsonl 写失败:", String(e)); }
+  try { appendFileSync(jsonlPath, line + "\n"); } catch (e) { appendFileSync(runnerLogFd, `jsonl 写失败: ${String(e)}\n`); }
 };
 const writeLatest = (data) => {
-  try { writeFileSync(latestPath, JSON.stringify(data, null, 2) + "\n"); } catch (e) { console.error("latest 写失败:", String(e)); }
+  try { writeFileSync(latestPath, JSON.stringify(data, null, 2) + "\n"); } catch (e) { appendFileSync(runnerLogFd, `latest 写失败: ${String(e)}\n`); }
 };
+process.on("uncaughtException", (e) => {
+  try { appendFileSync(runnerLogFd, `uncaughtException: ${e.stack ?? e}\n`); } catch { /* 尽力 */ }
+  writeLatest(failedLatest({ mode, reason: `runner 崩溃：${String(e).slice(0, 200)}`, startedAt }));
+  process.exit(5);
+});
+process.on("unhandledRejection", (e) => {
+  try { appendFileSync(runnerLogFd, `unhandledRejection: ${String(e)}\n`); } catch { /* 尽力 */ }
+});
 
 const fetchRuntime = async (p = port) => {
   try {
@@ -150,7 +163,7 @@ if (mode === "bare-restart") {
   // —— 3. detached 起新实例 ——
   if (startDelayMs > 0) await sleep(startDelayMs);
   const child = spawn(process.execPath, [join(root, "dist", "server.mjs"), `--port=${port}`], {
-    cwd: root, detached: true, stdio: "ignore",
+    cwd: root, detached: true, stdio: ["ignore", runnerLogFd, runnerLogFd],
     env: { ...process.env, LIFEOS_HOME: home },
   });
   child.unref();

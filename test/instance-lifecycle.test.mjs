@@ -32,6 +32,7 @@ function fakeIo(overrides = {}) {
     writeTicket: (ticket) => calls.push(["ticket", ticket]),
     signalSupervisor: (pid) => calls.push(["sighup", pid]),
     setDraining: (v) => calls.push(["drain", v]),
+    nodeModulesSymlinked: () => false,
     recordJsonl: (e) => calls.push(["jsonl", e.step]),
     ...overrides,
   };
@@ -148,4 +149,13 @@ test("plan 顺序：supervised 无 build 步；bare 有；source≠main 时 merg
   assert.equal(bare[1]?.kind, "merge");
   const supervised = buildRestartPlan({ mode: "supervised", skipBuild: false, source: "main" });
   assert.equal(supervised.some((s) => s.kind === "build"), false);
+});
+
+test("真机发现闸：node_modules 是软链（worktree）→ install 跳过并留痕，不装主仓依赖", async () => {
+  const { io, calls } = fakeIo({ nodeModulesSymlinked: () => true });
+  const result = await executeRestart(io, BASE);
+  assert.equal(result.ok, true);
+  const execs = calls.filter((c) => c[0] === "exec");
+  assert.equal(execs.some((c) => c[1] === "pnpm" && c[2] === "install"), false, "不得跑 pnpm install");
+  assert.ok(calls.some((c) => c[0] === "jsonl" && c[1] === "install-skipped"), "要留痕");
 });
