@@ -110,7 +110,7 @@ async function main() {
     const pageErrors = [];
     page.on("pageerror", (e) => pageErrors.push(String(e.message).slice(0, 160)));
     const consoleErrors = [];
-    page.on("console", (m) => { if (m.type() === "error") consoleErrors.push("console: " + m.text().slice(0, 160)); });
+    page.on("console", (m) => { const t = m.text(); if (t.includes("0045-打点")) consoleErrors.push("TRACE: " + t.slice(0, 500)); if (m.type() === "error") consoleErrors.push("console: " + m.text().slice(0, 160)); });
     const notFound = [];
     page.on("response", (r) => { if (r.status() >= 400) notFound.push(`${r.status()} ${new URL(r.url()).pathname}`); });
 
@@ -137,6 +137,23 @@ async function main() {
     const bodyText = await page.evaluate(() => document.body.innerText);
     check("COLD-3 自动打开的就是属主 + 该会话（子会话标题在右栏会话头）",
       /子会话（执行方）/.test(bodyText), bodyText.includes("子会话") ? "标题可见" : bodyText.slice(0, 80));
+
+    /* ── COLD-4（0045 T3 补充）：URL 直开变体 —— ?agent=A&session=<B 的会话>（三键可不一致）── */
+    // :4636 修复后 URL 点名不走 earlyOpen（错属主风险），交给 :4740 的 target 判定 + α 属主反查。
+    const page2 = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    const nf2 = [];
+    page2.on("response", (r) => { if (r.status() >= 400) nf2.push(`${r.status()} ${new URL(r.url()).pathname}`); });
+    const ce2 = [];
+    page2.on("console", (m) => { if (m.type() === "error") ce2.push(m.text().slice(0, 120)); });
+    await page2.addInitScript(([id]) => { localStorage.setItem("lifeos.lastAgent", id); }, [OWNER]);
+    await page2.goto(`${instance.appUrl}/?agent=${OWNER}&session=${CHILD_ID}`, { waitUntil: "domcontentloaded" });
+    await page2.waitForSelector('[data-testid="groups-panel"]', { timeout: 30000 });
+    await page2.waitForTimeout(3000);
+    console.log("HTTP>=400 (URL):", JSON.stringify(nf2));
+    check("COLD-4 URL 直开（agent=A, session=B 的子会话）→ 无 404、属主反查正确", nf2.length === 0, nf2.slice(0, 4).join(" | "));
+    const body2 = await page2.evaluate(() => document.body.innerText);
+    check("COLD-4b 打开的就是被点名的子会话", /子会话（执行方）/.test(body2), body2.includes("子会话") ? "标题可见" : body2.slice(0, 80));
+    await page2.close();
 
     await browser.close();
   } finally {

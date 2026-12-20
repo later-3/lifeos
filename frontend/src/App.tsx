@@ -4632,7 +4632,12 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
          * `.catch` 只把异常变成一条 warn：首屏不能因为一次会话加载失败就白屏。
          */
         const groupsPromise = candidateAgent === undefined ? undefined : fetchGroups(candidateAgent.id);
-        const earlyOpen = candidateAgent !== undefined && candidateSession !== undefined
+        /*
+         * 早期并行打开（提速）：**只限 readLast 分支**（键 = 属主，写入端 Task 0006 reviewer P1 已保证自洽）。
+         * URL 点名（`?agent=A&session=X`）**不走这里**（0002 后补：三键可不一致，手改/旧链接会让
+         * earlyOpen 用错属主 → 404；X 的属主要等列表到了反查——:4740 的 target 判定 + α 守卫已兕住）。
+         */
+        const earlyOpen = candidateAgent !== undefined && candidateSession !== undefined && wantSession === null
           ? openSession(candidateAgent, candidateSession).catch((error) => {
               logger.warn("load", "首屏会话加载失败", { detail: String(error) });
             })
