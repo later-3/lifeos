@@ -82,3 +82,72 @@ test("全新家目录（没有旧用户目录）→ status nothing，不造 user
     assert.equal(names.filter((n) => !n.startsWith("."))?.some((n) => n.startsWith("u-")), false, "不造空实体目录");
   } finally { await rm(home, { recursive: true, force: true }); }
 });
+
+// ---------- Task 0003 · M2/M3：继承进已有实体 / 选源校验 / 目标修复 / 原子写 ----------
+
+test("M2 继承：实体已存在且 name=owner → 迁移把 user.json.name 写进实体（幂等，不覆盖后续改名）", async () => {
+  const { home, owner } = await legacyHome();
+  try {
+    // 真机场景：实体在 0001 之前已建，name = 旧硬编码 "owner"；user.json.name = 真实显示名
+    const agentsRoot = join(home, "agents", owner.id);
+    await mkdir(agentsRoot, { recursive: true });
+    await writeFile(join(agentsRoot, "agent.json"), JSON.stringify({
+      schemaVersion: 1, id: owner.id, name: "owner", kind: "human", defaultProjectId: "workspace",
+    }), "utf8");
+
+    const first = await runIdentityMigration(home);
+    assert.equal(first.entityNameInherited, true, "迁移把 user.json.name 继承进实体");
+    const entity = JSON.parse(await readFile(join(agentsRoot, "agent.json"), "utf8"));
+    assert.equal(entity.name, "小明", "实体不再是 owner（真机 M2 的核心）");
+
+    // 幂等：重复跑不改（实体已非默认名）
+    const second = await runIdentityMigration(home);
+    assert.equal(second.entityNameInherited, false);
+    assert.equal(JSON.parse(await readFile(join(agentsRoot, "agent.json"), "utf8")).name, "小明");
+
+    // 不覆盖用户后续改名（PUT 产物）：实体改名后重跑迁移不变
+    await writeFile(join(agentsRoot, "agent.json"), JSON.stringify({
+      schemaVersion: 1, id: owner.id, name: "用户新改的", kind: "human", defaultProjectId: "workspace",
+    }), "utf8");
+    await runIdentityMigration(home);
+    assert.equal(JSON.parse(await readFile(join(agentsRoot, "agent.json"), "utf8")).name, "用户新改的",
+      "实体已非默认名 → 迁移不覆盖");
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test("M3-1 选源校验：假目录（无 user.json / id 不符）不误迁，真目录正常迁", async () => {
+  const { home, owner, legacyDir } = await legacyHome();
+  try {
+    // 假目录两枚：无 user.json 的 + id 与目录名不符的（都在真目录之前，复现 reviewer 实测的排序坑）
+    const fake1 = join(home, "users", "aaa-fake");
+    await mkdir(fake1, { recursive: true }); // 无 user.json
+    const fake2 = join(home, "users", "bbb-mismatch");
+    await mkdir(fake2, { recursive: true });
+    await writeFile(join(fake2, "user.json"), JSON.stringify({ id: "别的id", name: "冒名" }), "utf8");
+
+    const result = await runIdentityMigration(home);
+    assert.equal(result.status, "migrated");
+    assert.equal(result.from, "xu", "真目录被选中（假目录被校验拦下）");
+    assert.equal((result.skipped ?? []).length, 2, "两个假目录都记入 skipped");
+    // 假目录原样保留（迁移不动它们）
+    assert.equal(await readdir(join(home, "users")).then((n) => n.includes("aaa-fake")), true);
+    assert.equal(await readdir(join(home, "users")).then((n) => n.includes("bbb-mismatch")), true);
+    void owner; void legacyDir;
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test("M3-2 目标已存在且 id 错误 → repaired（id 被修正，不是 skip）", async () => {
+  const { home, owner } = await legacyHome();
+  try {
+    // 夹具：目标目录已存在（此前失败运行留下的），user.json 的 id 是错误值
+    const target = join(home, "users", owner.id);
+    await mkdir(target, { recursive: true });
+    await writeFile(join(target, "user.json"), JSON.stringify({ id: "wrong-id", name: "旧名" }), "utf8");
+
+    const result = await runIdentityMigration(home);
+    assert.equal(result.status, "repaired", `目标存在必须修 id（M3-2）：${JSON.stringify(result)}`);
+    const json = JSON.parse(await readFile(join(target, "user.json"), "utf8"));
+    assert.equal(json.id, owner.id, "目标 user.json.id 被修正为 ownerId");
+    assert.equal(json.name, "旧名", "其余字段保留（只改 id）");
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
