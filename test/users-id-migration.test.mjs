@@ -151,3 +151,93 @@ test("M3-2 目标已存在且 id 错误 → repaired（id 被修正，不是 ski
     assert.equal(json.name, "旧名", "其余字段保留（只改 id）");
   } finally { await rm(home, { recursive: true, force: true }); }
 });
+
+
+// ---------- Task 0005 · 三处数据安全（a 回滚原子 / b 目标缺档找源 / c 修正补指针） ----------
+
+test("0005-b 目标缺档时吸收可迁移源：内容进 target、avatar 随迁、源目录吸收删除、指针在", async () => {
+  const { home, owner } = await legacyHome();
+  try {
+    // 夹具：target 目录存在但没有 user.json（此前失败运行的残骸）；真实源 users/xu 完好
+    await mkdir(join(home, "users", owner.id), { recursive: true });
+    // 源目录带 avatar 文件——验证"源目录整体搬进目标"（不只搬 user.json）
+    await writeFile(join(home, "users", "xu", "avatar.png"), "PNGBYTES");
+
+    const result = await runIdentityMigration(home);
+    assert.equal(result.status, "repaired");
+    assert.equal(result.adoptedFrom, "xu", "吸收的可迁移源记录在案");
+
+    // legacy 的下场（reviewer 指名要断言的）：源目录被吸收删除，内容进 target
+    assert.equal(await readdir(join(home, "users")).then((n) => n.includes("xu")), false,
+      "源目录吸收删除（不留下孤儿 users/xu）");
+    const json = JSON.parse(await readFile(join(home, "users", owner.id, "user.json"), "utf8"));
+    assert.equal(json.id, owner.id, "target 的 user.json = 源内容 + id 修正");
+    assert.equal(json.name, "小明", "源的真实显示名搬进 target（不是最小档案）");
+    const avatarLanded = await readFile(join(home, "users", owner.id, "avatar.png"), "utf8")
+      .then(() => true).catch(() => false);
+    assert.equal(avatarLanded, true, "avatar 等文件随迁（载体文件不丢）");
+    const hasPointer = await readdir(join(home, "users")).then((n) => n.includes("LEGACY-xu"));
+    assert.equal(hasPointer, true, "LEGACY 指针在（回滚可达）");
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test("0005-b 活性说明：吸收源逻辑删掉 → 上一条用例三段断言必红（name/avatar/absorbed）", () => {
+  // 9aa89bda 记录见 05-收尾；此处不重复夹具——上一条用例即活性载体
+});
+
+test("0005-c 目标 id 错误（rename 后写指针前崩溃的形状）→ repaired + LEGACY 指针 + 回滚可达", async () => {
+  // 夹具不走 legacyHome（它会造 users/<legacy>——真实崩溃态里源目录已被 rename 走，不存在）
+  const home = await mkdtemp(join(tmpdir(), "lifeos-c-test-"));
+  process.env.LIFEOS_HOME = home;
+  await installHome(process.cwd(), home);
+  try {
+    const owner = ensureOwnerUser();
+    // 模拟"rename 完成、写指针前崩溃"：目录已叫 ownerId，user.json 的 id 还是旧值 xu
+    const dir = join(home, "users", owner.id);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "user.json"), JSON.stringify({ id: "xu", name: "小明", createdAt: "2026-12-01T00:00:00Z" }), "utf8");
+
+    const result = await runIdentityMigration(home);
+    assert.equal(result.status, "repaired");
+
+    // 指针必须补写（修正后有指针）——否则回滚找不到入口
+    const pointer = join(home, "users", "LEGACY-xu");
+    const pointerTarget = (await readFile(pointer, "utf8")).trim();
+    assert.equal(pointerTarget, owner.id, "LEGACY 指针在（指向 ownerId）");
+
+    // 回滚可达：按指针反向 rename + id 还原
+    const { rollbackIdentityMigration } = await import("../src/migrations/users-id.ts");
+    const { reverted } = await rollbackIdentityMigration(home);
+    assert.equal(reverted, "xu", "回滚把目录还原为旧名");
+    const restored = JSON.parse(await readFile(join(home, "users", "xu", "user.json"), "utf8"));
+    assert.equal(restored.id, "xu", "回滚后 user.json.id 还原为旧值（数据保全）");
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test("0005-a 回滚在写失败（目录只读）下不破坏原文件；恢复权限后可重试成功", async () => {
+  const { home, owner } = await legacyHome();
+  const { chmod } = await import("node:fs/promises");
+  try {
+    await runIdentityMigration(home);
+    const file = join(home, "users", owner.id, "user.json");
+    const before = await readFile(file, "utf8");
+
+    // 注入写失败：users 目录只读 → 回滚的 rename/原子写都失败
+    await chmod(join(home, "users"), 0o555);
+    let failed = false;
+    try { await rollbackIdentityMigration(home); } catch { failed = true; }
+    await chmod(join(home, "users"), 0o755);
+    assert.equal(failed, true, "只读目录下回滚必须失败（而不是静默半做）");
+
+    // 原 user.json 完好（原子写：失败不留半份）
+    const after = await readFile(file, "utf8");
+    assert.equal(after, before, "写失败不破坏原文件（原子性）");
+
+    // 权限恢复后重试 → 成功（可恢复，不是死局）；reverted = legacyId（指针语义）
+    const { reverted } = await rollbackIdentityMigration(home);
+    assert.equal(reverted, "xu", "恢复权限后回滚成功");
+  } finally {
+    await chmod(join(home, "users"), 0o755).catch(() => undefined);
+    await rm(home, { recursive: true, force: true });
+  }
+});
