@@ -335,25 +335,38 @@ app.use(async (c, next) => {
       const error = problem("invalid_request", "需要 { action: \"start\" | \"stop\" | \"report\" }", 400);
       return c.json(error.body, error.status);
     }
-    const { startViolationsCollector, stopViolationsCollector, readViolations, groupViolations } = await import("./sandbox/violations.ts");
+    const { startViolationsCollector, stopViolationsCollector, readViolations, groupViolations, getStreamDiagnostics, rawLogQuery } = await import("./sandbox/violations.ts");
     const lifeosHome = resolveHome();
     if (body.action === "start") {
       startViolationsCollector(lifeosHome);
-      return c.json({ action: "start", active: true });
+      const diag = getStreamDiagnostics();
+      return c.json({ action: "start", active: diag.streamStarted, pid: diag.pid, stderr: diag.stderr });
     }
     if (body.action === "stop") {
       stopViolationsCollector();
       const violations = readViolations(lifeosHome);
       const groups = groupViolations(violations.map((v) => v.line));
+      const diag = getStreamDiagnostics();
       return c.json({
-        action: "stop", window: { from: violations[0]?.at ?? null, to: violations[violations.length - 1]?.at ?? null, count: violations.length }, groups,
+        action: "stop",
+        window: { from: violations[0]?.at ?? null, to: violations[violations.length - 1]?.at ?? null, count: violations.length },
+        groups,
+        diagnostics: { streamStarted: diag.streamStarted, pid: diag.pid, stderr: diag.stderr, exitCode: diag.exitCode, exitReason: diag.exitReason },
       });
+    }
+    if (body.action === "raw") {
+      const rawResult = rawLogQuery(lifeosHome);
+      return c.json({ action: "raw", lines: rawResult.lines, error: rawResult.error ?? null });
     }
     if (body.action === "report") {
       const violations = readViolations(lifeosHome);
       const groups = groupViolations(violations.map((v) => v.line));
+      const diag = getStreamDiagnostics();
       return c.json({
-        action: "report", window: { from: violations[0]?.at ?? null, to: violations[violations.length - 1]?.at ?? null, count: violations.length }, groups,
+        action: "report",
+        window: { from: violations[0]?.at ?? null, to: violations[violations.length - 1]?.at ?? null, count: violations.length },
+        groups,
+        diagnostics: { streamStarted: diag.streamStarted, pid: diag.pid, stderr: diag.stderr },
       });
     }
     const error = problem("invalid_request", `未知 action: ${body.action}（合法值 start | stop | report）`, 400);
