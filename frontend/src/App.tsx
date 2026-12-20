@@ -21,7 +21,7 @@ import { featureLabelOf } from "./api/feature-label";
 import { rebuildHighlightStyles } from "./api/annotations";
 import { useToast } from "./design/toast";
 import { LazyPanel, PanelLoadingOverlay } from "./views/lazy-panel";
-import { AgentAvatar, type AgentAvatarSpec } from "./views/agent-avatar";
+import { AgentAvatar, AvatarBadge, type AgentAvatarSpec } from "./views/agent-avatar";
 import { UserAvatar, type UserProfile } from "./views/user-avatar";
 import { DisplayPrefsPanel } from "./views/display-prefs-panel";
 import { useAppearance } from "./hooks/useAppearance";
@@ -172,7 +172,9 @@ const GuestOwnerGroup = lazy(() => import("./views/guest-owner-group").then((m) 
 // 视觉：tokens（design/tokens.css）+ primitive（design/ui.tsx），页面层只组装。
 type Agent = { id: string; name: string; description?: string; avatar?: AgentAvatarSpec; defaultProjectId?: string;
   /** 实体种类（0038 · T4a，/api/entities 下发）：缺省按 ai；判据不猜 id 前缀。 */
-  kind?: "ai" | "human" };
+  kind?: "ai" | "human";
+  /** 是否本人（0006 · S3，后端算 entity.id === 账号 id）：前端只消费，不比 id（设计 §P0-B）。 */
+  isSelf?: boolean };
 type Project = { id: string; name: string; isDefault: boolean; path?: string };
 type UsageSummary = { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number; totalTokens: number };
 /**
@@ -6080,6 +6082,60 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 </Row>
               </div>
             )}
+            {/*
+              * 用户段（0001 · 用户树）：**置顶**——owner 视觉第一（用户原话"我要在列表里"）。
+              * **必须在 agent-rows 滚动容器之外**（T1a 锚点不变）：
+              * `[data-shot-mask="agent-rows"] [role="button"]` 是 6 个测试文件的"第一个助手行"锚点，
+              * 用户行若进容器会把它顶到第一，全部点错而红（0038 活性实测：T1a + 首行点击双双红）。
+              * 段内 = owner 行 + 访客组（D-A 拍板：owner 行不展开 agents——平铺段就是他的 agents，
+              * 不做两套入口；只有访客展开"人 → 共享 agents → 会话"）。
+              * 无 human 时不渲染（结构性缺席：老 fixture 零行为差）。用户行无 actions。
+              */}
+            {entities.some((entry) => entry.kind === "human") && (
+              <div data-testid="user-rows" className="shrink-0 border-b border-nav-line px-2 pb-2 pt-1">
+                <p className="px-1 pb-1 text-micro font-medium text-nav-muted">用户</p>
+                <div className="space-y-0.5">
+                  {/* 显示名 = 实体 name（载体唯一，P0-D）；「· 我」由后端下发的 isSelf 决定（P0-B，不比 id 不猜前缀）。 */}
+                  {entities.filter((entry): entry is Agent & { kind: "human" } => entry.kind === "human").map((entry) => (
+                    <Row key={entry.id} testId={`user-row-${entry.id}`} selected={agent?.id === entry.id}
+                      onClick={() => void selectHuman(entry)}>
+                      <span className="relative shrink-0">
+                        {/* human 实体（T1）无 avatar 字段 → null；形状与 UserAvatar 的 profile.avatar 不同源，不硬转。 */}
+                        <UserAvatar profile={{ id: entry.id, name: entry.name, avatar: null }} size={22} />
+                        <AvatarBadge kind="human" size={22} />
+                      </span>
+                      <span className="min-w-0 flex-1 truncate">
+                        {entry.name}
+                        {entry.isSelf === true && <span className="ml-1 text-micro text-nav-muted">· 我</span>}
+                      </span>
+                    </Row>
+                  ))}
+                </div>
+                {/*
+                 * 访客组（D-C）：从第二列挪入——「左栏 = 房间入口 + 人列表」，访客是人。
+                 * 组件保留（邀请码分组/撤销态/孤儿组），只换挂载点（C496：不重写）；
+                 * 展开内新增 agents 层（grants 白名单，见组件内注释）。props 原样（onOpen 链路不变）。
+                 */}
+                {caps.canAdmin && sessionSurface !== "loading" && (
+                  <LazyPanel loading={null}>
+                    <GuestOwnerGroup onOpen={(openAgentId, openSessionId) => {
+                      const owner = agentFor(openAgentId);
+                      if (owner !== undefined) void openSession(owner, openSessionId);
+                    }} onOpenInviteEdit={(inviteId) => {
+                      // 0039（T4c）：组头「设置」→ 打开设置·访客并展开该码的编辑表单（焦点码一次性下发）。
+                      setSettingsOpen(true);
+                      setSettingsSection("guest");
+                      setGuestFocusInvite(inviteId);
+                    }} onOpenUserConfig={(userId) => {
+                      // 0044（B4 · D2）：用户行「去设置」→ 打开设置·访客并展开该用户的配置（焦点用户一次性下发）。
+                      setSettingsOpen(true);
+                      setSettingsSection("guest");
+                      setGuestFocusUser(userId);
+                    }} />
+                  </LazyPanel>
+                )}
+              </div>
+            )}
             {/* 助手行是用户数据（名字、增减助手都会变）：截图基线只比骨架（规范 2.9） */}
             <div ref={agentListRef} onScroll={onAgentListScroll} className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-2 pb-2" data-shot-mask="agent-rows">
               {/*
@@ -6138,37 +6194,15 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                     * 配置入口移到行尾的 actions 区（hover 才出现）—— 与“删除助手”同一处，
                     * 两个动作在同一区域，也不再用“点头像”这种隐藏入口。
                     */}
-                  <AgentAvatar id={item.id} name={item.name} avatar={item.avatar} size={22} />
+                  <span className="relative shrink-0">
+                    {/* 角标（0001 · A4）：ai 实体戴「AI」文字 badge——与 human 的人形角标几何可区分。 */}
+                    <AgentAvatar id={item.id} name={item.name} avatar={item.avatar} size={22} />
+                    <AvatarBadge kind="ai" size={22} />
+                  </span>
                   <span className="min-w-0 flex-1 truncate">{item.name}</span>
                 </Row>
               ))}
             </div>
-            {/*
-              * 用户组（0038 · T4a）：助手在上 / 分隔线 / 用户在下（用户原话；reviewer 纠正过顺序）。
-              * **必须在 agent-rows 滚动容器之外**（与 rooms-entry 同一理由）：
-              * `[data-shot-mask="agent-rows"] [role="button"]` 是 6 个测试文件的"第一个助手行"锚点，
-              * 用户行若进容器会把它顶到第一，全部点错而红（0038 活性实测：T1a + 首行点击双双红）。
-              * 无 human 时不渲染（结构性缺席：不画空组、不画恒在分隔线——老 fixture 零行为差）。
-              * 用户行无 actions（配置/删除是 AI 行语义，删 human 会被后端拒）。
-              */}
-            {entities.some((entry) => entry.kind === "human") && (
-              <div data-testid="user-rows" className="shrink-0 border-t border-nav-line px-2 pb-2 pt-1">
-                <p className="px-1 pb-1 text-micro font-medium text-nav-muted">用户</p>
-                <div className="space-y-0.5">
-                  {/* T4a 事实：entities 里的 human 只有 owner 本人（ensureOwnerEntity 是唯一 human 来源），
-                      故显示名恒「我」。将来出现非本人 human 时，这里要换成显式判据（后端下发 isSelf），
-                      不要拿 id 前缀猜。 */}
-                  {entities.filter((entry): entry is Agent & { kind: "human" } => entry.kind === "human").map((entry) => (
-                    <Row key={entry.id} testId={`user-row-${entry.id}`} selected={agent?.id === entry.id}
-                      onClick={() => void selectHuman(entry)}>
-                      {/* human 实体（T1）无 avatar 字段 → null；形状与 UserAvatar 的 profile.avatar 不同源，不硬转。 */}
-                      <UserAvatar profile={{ id: entry.id, name: "我", avatar: null }} size={22} />
-                      <span className="min-w-0 flex-1 truncate">我</span>
-                    </Row>
-                  ))}
-                </div>
-              </div>
-            )}
           </ResizeColumn>
         </>
       )}
@@ -6464,24 +6498,8 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               {/* agentId（152）：访客组跟着当前 Agent 过滤；undefined = Agent 未就绪，组先不拉。
                   loading=null：chunk 就绪前完全空着 —— 骨架会与真实项目行同帧（I1 互斥量红），
                   且违背 G10「没用过的功能不占位」；失败态仍由 LazyPanel 的错误边界接管。 */}
-              {caps.canAdmin && sessionSurface !== "loading" && (
-                <LazyPanel loading={null}>
-                  <GuestOwnerGroup onOpen={(openAgentId, openSessionId) => {
-                    const owner = agentFor(openAgentId);
-                    if (owner !== undefined) void openSession(owner, openSessionId);
-                  }} onOpenInviteEdit={(inviteId) => {
-                    // 0039（T4c）：组头「设置」→ 打开设置·访客并展开该码的编辑表单（焦点码一次性下发）。
-                    setSettingsOpen(true);
-                    setSettingsSection("guest");
-                    setGuestFocusInvite(inviteId);
-                  }} onOpenUserConfig={(userId) => {
-                    // 0041（B4 · D2）：用户行「去设置」→ 打开设置·访客并展开该用户的配置（焦点用户一次性下发）。
-                    setSettingsOpen(true);
-                    setSettingsSection("guest");
-                    setGuestFocusUser(userId);
-                  }} />
-                </LazyPanel>
-              )}
+              {/* 访客组已迁往第一列用户段（0001 · D-C：「左栏 = 房间入口 + 人列表」，访客是人）；
+                  第二列不再渲染（onOpen 链路不变，右侧会话区不受影响）。 */}
             </div>
             {/* B2：访客没有"添加项目"（那会去调主人端点；项目来自 scope）。 */}
             {caps.canAdmin && (
