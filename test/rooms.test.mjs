@@ -172,8 +172,13 @@ test("验收 3：@Life Agent → agents=[lifeosagent]；@张三 非成员 → un
 
 test("B5 displayName：detail 下发（owner=profile 名 / agent=agent 名 / 外部 user=username）；@按显示名命中；@owner 进 unknown", async () => {
   // owner 的 @ 名 = profile 名（与 memberDisplayNames 同一实现）：显式写，不依赖机器相关的默认名
-  const { writeProfile } = await import("../src/profile.ts");
-  await writeProfile(home, { name: "Xu Later" });
+  const { readAgent, writeAgent, ensureOwnerEntity } = await import("../src/agents.ts");
+  const { ensureOwnerUser } = await import("../src/identity.ts");
+  await ensureOwnerEntity();
+  {
+    const ownerRecord = await readAgent(ensureOwnerUser().id);
+    await writeAgent({ ...ownerRecord, name: "Xu Later" });
+  }
 
   const created = await api("/api/rooms", { method: "POST", body: JSON.stringify({ title: "显示名房", agentIds: [AGENT], projectId: "workspace" }) });
   assert.equal(created.status, 201, JSON.stringify(created.body));

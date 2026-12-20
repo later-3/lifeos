@@ -37,8 +37,13 @@ before(async () => {
   ({ server, base } = await startOn(home));
 
   // owner 显示名显式写死（不依赖机器默认名，与 rooms.test.mjs B5 同款）。
-  const { writeProfile } = await import("../src/profile.ts");
-  await writeProfile(home, { name: "Xu Later" });
+  const { readAgent, writeAgent, ensureOwnerEntity } = await import("../src/agents.ts");
+  const { ensureOwnerUser } = await import("../src/identity.ts");
+  await ensureOwnerEntity();
+  {
+    const ownerRecord = await readAgent(ensureOwnerUser().id);
+    await writeAgent({ ...ownerRecord, name: "Xu Later" });
+  }
 
   await api(`/api/agents/${AGENT}/external`, { method: "PUT", body: JSON.stringify({ enabled: true }) });
   const agents = (await api("/api/agents")).body.items;
