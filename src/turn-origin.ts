@@ -116,6 +116,13 @@ export type TurnOrigin =
     itemId: string;
     task: { projectId: string; featureId: string; taskId: string };
     seq: number;
+    /**
+     * 调度定义的**创建者**（Task 0086 · 修 C520 提权）：
+     * 只带 `{kind:"user"}` / `{kind:"agent", agentId}`（不带 sessionId——主体归约只需要这个人/这个 Agent）。
+     * **可选**：存量 origin（本字段之前写入的会话/队列）没有——那时按 fail-closed 归约到调度所属 Agent。
+     * 形状损坏 → 当缺省（不报错：它是权限判定输入，误判比缺省危险，缺省分支更严）。
+     */
+    createdBy?: { kind: "user" } | { kind: "agent"; agentId: string };
   }
   /**
   /*
@@ -155,6 +162,8 @@ export type StoredOrigin = {
   triggerSeq?: unknown;
   scheduleId?: unknown;
   itemId?: unknown;
+  /** 调度创建者（Task 0086）：`{kind:"user"}` / `{kind:"agent",agentId}`；其余形状当缺省。 */
+  createdBy?: unknown;
   task?: unknown;
   seq?: unknown;
   hasUnresolvableGuest?: unknown;
@@ -212,7 +221,17 @@ export function parseOrigin(data: StoredOrigin | undefined): TurnOrigin | undefi
       || taskId === "" || seq === undefined) {
       return undefined;
     }
-    return { kind: "schedule", agentId, scheduleId, itemId, task: { projectId, featureId, taskId }, seq };
+    // createdBy（Task 0086）：容错——坏值/缺省都当 undefined（→ turn-actor 走 fail-closed 缺省分支）。
+    // 只认两种形状；`{kind:"schedule"}`（历史的“由调度重排”）不是创建者身份，不采纳。
+    const createdByRaw = typeof data.createdBy === "object" && data.createdBy !== null && !Array.isArray(data.createdBy)
+      ? data.createdBy as Record<string, unknown>
+      : undefined;
+    const createdBy = createdByRaw?.kind === "user"
+      ? { kind: "user" as const }
+      : createdByRaw?.kind === "agent" && typeof createdByRaw.agentId === "string" && createdByRaw.agentId.trim() !== ""
+        ? { kind: "agent" as const, agentId: createdByRaw.agentId.trim() }
+        : undefined;
+    return { kind: "schedule", agentId, scheduleId, itemId, task: { projectId, featureId, taskId }, seq, ...(createdBy !== undefined ? { createdBy } : {}) };
   }
 
   if (data.kind === "guest") {

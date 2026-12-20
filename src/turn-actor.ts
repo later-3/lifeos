@@ -37,10 +37,19 @@ export function reduceTurnOrigin(origin: TurnOrigin | undefined, roleOf: (invite
   if (origin.kind === "guest") return { kind: "guest", userId: origin.userId, inviteId: origin.inviteId };
   if (origin.kind === "agent") return { kind: "agent", agentId: origin.agentId };
   /*
-   * 定时任务（schedule）：**只由服务端 runner 构造**，HTTP 入口造不出（`turn-origin.ts:109-110`），
-   * 而 `/api/schedules` 是 owner-only（未进 `PRINCIPAL_SCOPED`）→ 等价房主自己的自动化。
+   * 定时任务（schedule）——**主体 = 调度定义的创建者**（Task 0086 · 修 C520 提权）：
+   * - `createdBy.kind === "user"`：房主自己排的自动化 → owner（原语义，保留）；
+   * - `createdBy.kind === "agent"`：Agent 给自己排的活 → **它自己的身份**（Agent 能自建 schedule，
+   *   所以“定时任务 ⇒ 房主”是错的——那等于任何一个 Agent 都能通过排程拿到 owner 的文件权限）；
+   * - **缺省（存量 origin 没这个字段）** → 调度**所属** Agent（`origin.agentId`）——fail-closed：
+   *   不确定是谁排的，就给得少的那个（agent），绝不给 owner。
    */
-  if (origin.kind === "schedule") return { kind: "owner" };
+  if (origin.kind === "schedule") {
+    if (origin.createdBy?.kind === "user") return { kind: "owner" };
+    const createdByAgent = origin.createdBy?.kind === "agent" ? origin.createdBy.agentId : undefined;
+    const agentId = createdByAgent !== undefined && createdByAgent !== "" ? createdByAgent : origin.agentId;
+    return { kind: "agent", agentId };
+  }
   /*
    * 形状损坏（kind 不认识、batch 的 `origins` 不是数组）→ **最严**（none，落 viewer）。
    * 0065：这条是 fail-closed 的一部分——会话文件可被手工改坏，损坏值绝不能抛错、也不能放行。
