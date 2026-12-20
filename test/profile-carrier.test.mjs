@@ -39,6 +39,7 @@ async function booted() {
   return { server, base, home, ownerId: owner.id, close: async () => { await server.close(); await rm(home, { recursive: true, force: true }); } };
 }
 import { startOn } from "./server-harness.mjs";
+import { flushLogs } from "../src/logging.ts";
 
 const json = async (base, path, init = {}) => {
   const response = await fetch(`${base}${path}`, {

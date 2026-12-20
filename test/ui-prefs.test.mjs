@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 
 import { readUiPrefs, uiPrefsPath, writeUiPrefs } from "../src/ui-prefs.ts";
+import { flushLogs } from "../src/logging.ts";
 
 let home = "";
 
@@ -22,6 +23,7 @@ before(async () => {
 
 after(async () => {
   const { rm } = await import("node:fs/promises");
+  await flushLogs().catch(() => undefined);
   await rm(home, { recursive: true, force: true });
 });
 

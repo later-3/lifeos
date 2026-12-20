@@ -11,6 +11,7 @@ import { createAgent } from "../src/agents.ts";
 import { createTask } from "../src/tasks.ts";
 import { registerProject } from "../src/projects.ts";
 import { start, startOn } from "./server-harness.mjs";
+import { flushLogs } from "../src/logging.ts";
 
 test("overview：未知 Agent 与未知项目各自返回 404 + code（非 2xx 断言原因）", async () => {
   const { server, base } = await start();
@@ -37,7 +38,7 @@ test("overview：默认项目 path=null、isDefault=true、默认 Task 计入 ru
     assert.equal(body.path, null);
     assert.equal(body.isDefault, true);
     assert.deepEqual(body.tasks, { total: 1, running: 1 }, "默认 Task（进行中）计入 running");
-  } finally { await new Promise((resolve) => server.close(resolve)); await rm(home, { recursive: true, force: true, maxRetries: 3 }); }
+  } finally { await new Promise((resolve) => server.close(resolve)); await flushLogs().catch(() => undefined); await rm(home, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
 test("overview：外部项目计数正确（目录缺失=0、AGENTS.md 不计、knowledge 递归、tools/specs 只数目录）", async () => {
@@ -85,5 +86,5 @@ test("overview：外部项目计数正确（目录缺失=0、AGENTS.md 不计、
     const body = await (await fetch(`${base}/api/agents/${agent.id}/projects/${bound.project.id}/overview`)).json();
     assert.deepEqual(body.assets, { knowledge: 2, cases: 1, tools: 1, specs: 1 });
     assert.deepEqual(body.tasks, { total: 2, running: 1 }, "默认 Task 进行中 + 手工完成的那个不计 running");
-  } finally { await new Promise((resolve) => server.close(resolve)); await rm(home, { recursive: true, force: true, maxRetries: 3 }); }
+  } finally { await new Promise((resolve) => server.close(resolve)); await flushLogs().catch(() => undefined); await rm(home, { recursive: true, force: true, maxRetries: 3 }); }
 });
