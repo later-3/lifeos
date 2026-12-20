@@ -1,3 +1,11 @@
+// ⚠️ 本文件在**被沙箱的会话**里恒为 4/8（A2 / A3 / A9 / 0002-git-commit）——这不是回归，也不是通过。
+// 为什么：runInSandbox 走真实工具定义 → sandbox-exec 嵌套 apply 被**内核**拒绝（已沙箱进程不能再套沙箱，
+// 2026-12-20 实测 stderr "sandbox_apply: Operation not permitted"，与 profile 内容无关）——
+// 这 4 条需要"被包裹命令真的跑起来"才能验，会话内物理不可完成。
+// A1 与 A1-对照此时是**空洞通过**（命令失败恰好满足"python 被拒"断言），不要据它下结论。
+// 怎么才算真验过：在**无沙箱上下文**跑（宿主 server 进程内 / 架构师终端 / CI）——期望 8/8；
+// 0009 验证轮（89d2d4fe）已在无沙箱 runner 路径上真机走通 kill→start→verify。
+// 归档：#204（测试豁免通道）解决前的过渡口径。
 // 0068 · 真跑：spawnHook 沙箱（darwin only，非 darwin 上跳过并在报告里说明）。
 //
 // A1 python 读 config 失败（不是命令串匹配）/ A2 外网被网络策略拒、loopback 正常 /
