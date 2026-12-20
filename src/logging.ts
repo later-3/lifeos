@@ -62,6 +62,8 @@ function sanitize(details: Record<string, unknown> | undefined): Record<string, 
  * 对外的承诺是"永不拒绝"——调用方（`void log.××`）不会因此把测试/业务搞崩；
  * 失败仅打印 stderr 提示（logs 目录无法创建/权限失败等运维问题由用户处理）。 */
 let chain: Promise<unknown> = Promise.resolve();
+/** 进程内已补过 AGENTS.md 的目录（appendLine 高频，wx 每行试一次太浪费——每目录只试一次，失败静默）。 */
+const agentsNoteTried = new Set<string>();
 async function appendLine(file: string, row: Record<string, unknown>): Promise<void> {
   const previous = chain;
   // file 与它的目录都在【调用时】求值：`resolveHome()` 是进程级可变状态（测试/多 home 切换），
@@ -71,6 +73,12 @@ async function appendLine(file: string, row: Record<string, unknown>): Promise<v
   const dir = dirname(file);
   const work = previous.then(async () => {
     try { await mkdir(dir, { recursive: true, mode: 0o700 }); } catch { return; }
+    // Task 0004：懒创建路径（没走 initLogs 就先写日志）也必须补说明文件（协议 §5.2）——
+    // 否则留下无说明的 logs/，home-check 红。wx + 每目录只试一次 + 失败静默（与 ensureLogsDir 同口径）。
+    if (!agentsNoteTried.has(dir)) {
+      agentsNoteTried.add(dir);
+      await writeFile(join(dir, "AGENTS.md"), LOGS_NOTE, { flag: "wx", mode: 0o600 }).catch(() => undefined);
+    }
     await appendFile(file, JSON.stringify(row) + "\n", { encoding: "utf8", flag: "a" });
   });
   // chain 存的是**已处理**的 promise：一次写失败（磁盘满 / 权限 / 路径被占）
