@@ -186,3 +186,15 @@ test("0002 cwd 不在任何 git 仓库 → profile 不含任何 .git 写条目�
       `非 git 目录不得出现 .git 写条目：${JSON.stringify(writeLines)}`);
   } finally { rmSync(plain, { recursive: true, force: true }); }
 });
+
+test("0002 反向：写主区仍被拒——写允许集不含 LIFEOS 根与项目仓根之外的主区路径", () => {
+  const fx = gitFixture();
+  try {
+    const profile = gitProfileOf(fx.main);
+    const writeLines = profile.split("\n").filter((line) => line.startsWith("(allow file-write*"));
+    // git 放行只到 .git 目录（realpath 后），不含 LIFEOS 根、不含 main 仓根（工作区之外的主区文件仍拒）
+    assert.equal(writeLines.some((line) => line.includes(`(subpath "/fake/lifeos")`)), false, "LIFEOS 根不在写白名单");
+    assert.equal(writeLines.some((line) => line.includes(`(subpath "${fx.main}")`)), false,
+      "主仓根（工作区之外）不在写白名单——只有 .git 元数据被放行");
+  } finally { rmSync(fx.base, { recursive: true, force: true }); }
+});
