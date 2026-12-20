@@ -153,3 +153,27 @@ test("矩阵·访客行（HTTP）：访客 Bearer PUT /api/agents/:id → 403；
     void home;
   } finally { await server.close(); await rm(home, { recursive: true, force: true }); }
 });
+
+// 单次广播回归用例（architect 拍板）：新建 owner 实体 → **恰一次** agents_changed（防双广播回归）。
+// 对照：0006 中途形态（writeAgent 内置广播 + ensureOwnerEntity 显式）会发两次——该形态已被否。
+test("单次广播：新建 owner 实体恰一次 agents_changed；重复调用不再广播", async () => {
+  const { subscribeBus } = await import("../src/events.ts");
+  const home = await mkdtemp(join(tmpdir(), "lifeos-bcast-"));
+  process.env.LIFEOS_HOME = home;
+  await installHome(process.cwd(), home);
+  const events = [];
+  const bus = subscribeBus({
+    id: "agent-rename-bcast",
+    offer: (event) => { if (event.type === "agents_changed") events.push(event); return true; },
+    overflowed: () => undefined,
+  });
+  bus.ready();
+  try {
+    const owner = await ensureOwnerEntity(); // 首建（含 writeAgent）
+    assert.equal(events.length, 1, `首建恰一次广播（实得 ${events.length}）`);
+    const again = await ensureOwnerEntity(); // 已存在：原样返回，不再广播
+    assert.equal(again.created, false);
+    assert.equal(events.length, 1, "重复调用不广播");
+    assert.equal(owner.name, "owner", "全新家目录继承链兜底（identity username）");
+  } finally { bus.close(); await rm(home, { recursive: true, force: true }); }
+});

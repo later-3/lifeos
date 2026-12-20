@@ -183,6 +183,11 @@ export async function ensureOwnerEntity(): Promise<{ id: string; name: string; c
   // 已存在的一律不覆盖（用户改过的内容一个字都不动）。
   await ensureHumanSkeleton(agentDir(owner.id), record.name);
   // （写操作闭环广播由 writeAgent 本体承担——Task 0006：避免双广播。）
+  if (created) {
+    // 写操作闭环（Task 0006 · architect 单次广播用例）：首建**恰一次** agents_changed——
+    // writeAgent 本体已恢复静默（其调用方里只有改名路径需要广播），创建的广播在这里显式发。
+    broadcast({ type: "agents_changed" });
+  }
   return { id: record.id, name: record.name, created };
 }
 
