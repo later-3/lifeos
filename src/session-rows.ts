@@ -788,12 +788,35 @@ async function expandChildrenRows(loaded: { scanned: ScannedSession[]; rows: Ses
 
   /** 子会话 id → 它挂在哪条父会话下（同一子被多条边指向时取第一条，后面的忽略）。 */
   const parentOf = new Map<string, string>();
+  /**
+   * `origin==="tool"` 的边 → 声称的父（Task 0087）：工具派活只有在**真的新建了会话**时才有资格登记子边。
+   * 存量假边（把“互发消息/复用已有会话”也登记了）靠这一条不挂载。
+   */
+  const toolClaimOf = new Map<string, string>();
+  /** 本 Agent×项目内已扫到的会话 → 它自己的父（来自子会话第 1 轮 origin）。 */
+  const ownParentOf = new Map<string, string | undefined>(
+    scanned.map((item) => [item.sessionId, item.parentSessionId] as const),
+  );
   /** 需要跨 Agent 组装的（不在本列表里）。 */
   const groups = new Map<string, { agentId: string; projectId: string | undefined; ids: string[] }>();
   for (const item of scanned) {
     for (const link of item.childLinks ?? []) {
       if (link.sessionId === item.sessionId) continue;          // 自环：不记（挂到自己下面没有意义）
       if (parentOf.has(link.sessionId)) continue;                // 已经有边指过它：一条会话只挂一处
+      /*
+       * Task 0087：`origin==="tool"` 的边必须与**目标会话自己的答案**一致——
+       * 目标的第一轮 origin 记的父（`parentSessionId`）就得是这条边的父。
+       * 不一致 = 存量假边（发消息/复用已有会话时也登记了边），不挂载。
+       * `manual`/`backfill` 不设限：那是“用户想把它显示在哪”/一次性回填，本来就可能不同于首轮 origin。
+       */
+      if (link.origin === "tool") {
+        if (present.has(link.sessionId)) {
+          const ownParent = ownParentOf.get(link.sessionId);
+          if (ownParent !== item.sessionId) continue;
+        } else {
+          toolClaimOf.set(link.sessionId, item.sessionId);   // 跨 Agent：等子行加载后再核
+        }
+      }
       parentOf.set(link.sessionId, item.sessionId);
       if (present.has(link.sessionId)) continue;                 // 本列表里已有 → 只校正 parentSessionId
       const key = `${link.agentId}\u0000${link.projectId ?? ""}`;
@@ -826,6 +849,25 @@ async function expandChildrenRows(loaded: { scanned: ScannedSession[]; rows: Ses
     children.push(...childRows);
     for (const id of group.ids) {
       if (!got.has(id)) degraded.push(degradedRowOf({ sessionId: id, agentId: group.agentId, project: childProject, parentOf, lastActivityOf }));
+    }
+  }
+
+  /*
+   * Task 0087：跨 Agent 的 `tool` 边要拿**子行自己的** `parentSessionId` 复核（上一步只能看本项目的扫描结果）。
+   * 只有**读到了子行**且父不对才丢；降级行（读不到）保留，否则会与“护栏四：不隐藏”打架（S-4/S-11）。
+   */
+  if (toolClaimOf.size > 0) {
+    const loadedById = new Map(children.filter((row) => row.unreachable === undefined).map((row) => [row.sessionId, row] as const));
+    const drop = new Set<string>();
+    for (const [id, claimed] of toolClaimOf) {
+      const row = loadedById.get(id);
+      if (row !== undefined && row.parentSessionId !== claimed) drop.add(id);
+    }
+    if (drop.size > 0) {
+      for (const id of drop) parentOf.delete(id);
+      const keep = (row: SessionRow): boolean => !drop.has(row.sessionId);
+      children.splice(0, children.length, ...children.filter(keep));
+      degraded.splice(0, degraded.length, ...degraded.filter(keep));
     }
   }
 

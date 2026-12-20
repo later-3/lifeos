@@ -2093,13 +2093,20 @@ export function createAgentTools(ctx: ToolContext) {
       /*
        * 子边（Task 0005 · 跨 Agent 子树）：记在**我的会话**里，指向目标 Agent 下的那条会话。
        *
+       * **只在真的新建了会话时登记（Task 0087）**：`peer.conversation.created === false` 表示这条会话
+       * 早就存在（同一 lane 里复用）——那只是“互发了一条消息”，不是“开了一个子会话”。
+       * 旧行为不判它，于是 A 给 B 发过一条消息，B 的会话就被挂到 A 的树下（用户 2026-12-20 报的树 bug）。
+       * 读侧另有一道同名阑（目标自己的 `parentSessionId` 要等于这条边的父），存量假边因此不再挂载。
+       *
        * 与 `appendPeerCall` 并存而不是取代它：那一份是「这次工具调用的对端是谁」（前端工具块
        * 「查看对话过程」的句柄，按 toolCallId 配对）；这一份是「我的子树里有哪些会话」，
        * 两种用途、两种读法。读侧（`childLinksOf`）会把两者按 (agentId, sessionId) 去重。
        */
-      appendChildLink(ctx.sessionEntries, {
-        sessionId, agentId: targetAgent, projectId: projectIdParam, origin: "tool", toolCallId,
-      });
+      if (peer.conversation.created) {
+        appendChildLink(ctx.sessionEntries, {
+          sessionId, agentId: targetAgent, projectId: projectIdParam, origin: "tool", toolCallId,
+        });
+      }
       // 同一 lane 里第几条 → 标题带序号（T3：同对端多条会话时列表能区分）
       const ordinal = await laneCount(ctx.agentId, peer.conversation.agentId, ctx.projectId, taskId)
         .catch(() => 1);
