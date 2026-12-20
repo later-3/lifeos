@@ -177,3 +177,29 @@ test("单次广播：新建 owner 实体恰一次 agents_changed；重复调用�
     assert.equal(owner.name, "owner", "全新家目录继承链兜底（identity username）");
   } finally { bus.close(); await rm(home, { recursive: true, force: true }); }
 });
+
+
+// ---------- Task 0006 · architect 追加：「工具接上了」的判据 ----------
+// TOOL_POLICY 含 lifeos_agent_rename → effectiveToolsOf 对 lifeosagent 含它 →
+// guest 轮不含（guest 不是 admin 也没 grant，且 lifeos_agent_rename 是 all 档——
+// 但 guest 走 guest 域端点，不走 agent 工具集；此处钉的是 agent 轮的 effectiveToolsOf）。
+
+test("0006 工具接上：effectiveToolsOf(lifeosagent) 含 lifeos_agent_rename（TOOL_POLICY → 装配）", async () => {
+  const { effectiveToolsOf } = await import("../src/tool-policy.ts");
+  const tools = effectiveToolsOf({ id: "lifeosagent" }); // isToolAdmin：id === lifeosagent
+  assert.ok(tools.includes("lifeos_agent_rename"), "agent 轮的工具集必须含 lifeos_agent_rename（否则工具定义是死代码）");
+});
+
+test("0006 工具接上：非 admin agent（无 grant）不含 admin 档工具——rename 是 all 档不受影响", async () => {
+  const { effectiveToolsOf } = await import("../src/tool-policy.ts");
+  const tools = effectiveToolsOf({ id: "non-admin-agent" }); // 非 admin、无 grant
+  assert.ok(tools.includes("lifeos_agent_rename"), "lifeos_agent_rename 是 all 档：非 admin 也有");
+  assert.ok(!tools.includes("lifeos_agent_grant"), "admin 档工具非 admin 不出现（对照组）");
+});
+
+test("0006 工具接上：TOOL_POLICY 策略表本身含 lifeos_agent_rename（否则装配源头就没了）", async () => {
+  const { TOOL_POLICY } = await import("../src/tool-policy.ts");
+  assert.ok(TOOL_POLICY.some((entry) => entry.name === "lifeos_agent_rename"),
+    "TOOL_POLICY 是装配的源头——缺了这条工具永远不会进装配");
+});
+
