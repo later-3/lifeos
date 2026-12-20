@@ -17,6 +17,7 @@ import { closeGuestDb, openGuestDb } from "../src/guest/db.ts";
 import { clearSessionScanCache, ordinarySessionsOf, sessionRowsWithChildren } from "../src/session-rows.ts";
 import { dayIndex } from "../src/workbench.ts";
 import { flushLogs } from "../src/logging.ts";
+import { rmTree } from "./helpers/rm-tree.mjs";
 
 const AGENT = "lifeosagent";
 const SCOPE = { agentId: AGENT, projectId: "workspace" };
@@ -150,7 +151,7 @@ async function unitCleanup(home) {
   clearSessionScanCache();
   closeGuestDb();
   await flushLogs().catch(() => undefined);
-  await rm(home, { recursive: true, force: true });
+  await rmTree(home);
 }
 
 // —— T2 ids 点名可达：排除只作用于全量列表，按 id 精确取（访客详情/跨 Agent 子行）不滤 ——

@@ -36,10 +36,11 @@ async function booted() {
   const { server, base } = await startOn(home);
   const owner = ensureOwnerUser();
   await runIdentityMigration(home);
-  return { server, base, home, ownerId: owner.id, close: async () => { await server.close(); await rm(home, { recursive: true, force: true }); } };
+  return { server, base, home, ownerId: owner.id, close: async () => { await server.close(); await rmTree(home); } };
 }
 import { startOn } from "./server-harness.mjs";
 import { flushLogs } from "../src/logging.ts";
+import { rmTree } from "./helpers/rm-tree.mjs";
 
 const json = async (base, path, init = {}) => {
   const response = await fetch(`${base}${path}`, {
@@ -115,5 +116,5 @@ test("④ 全新家目录（无迁移前名）→ 继承链兜底 identity usern
     const owner = ensureOwnerUser(); // username = "owner"
     const entity = await ensureOwnerEntity();
     assert.equal(entity.name, owner.username, "继承链：无 user.json.name → identity username（'owner'）");
-  } finally { await rm(home, { recursive: true, force: true }); }
+  } finally { await rmTree(home); }
 });

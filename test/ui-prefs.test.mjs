@@ -14,6 +14,7 @@ import { after, before, test } from "node:test";
 
 import { readUiPrefs, uiPrefsPath, writeUiPrefs } from "../src/ui-prefs.ts";
 import { flushLogs } from "../src/logging.ts";
+import { rmTree } from "./helpers/rm-tree.mjs";
 
 let home = "";
 
@@ -24,7 +25,7 @@ before(async () => {
 after(async () => {
   const { rm } = await import("node:fs/promises");
   await flushLogs().catch(() => undefined);
-  await rm(home, { recursive: true, force: true });
+  await rmTree(home);
 });
 
 test("文件不存在 → 返回空对象（界面各自用默认值补齐）", async () => {
