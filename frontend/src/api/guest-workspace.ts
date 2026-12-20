@@ -69,6 +69,11 @@ export function sessionRowOf(row: GuestOwnerSessionRow): SessionRow {
     isDefault: row.isDefault === true,
     // T2 · 0061：访客会话的属主都是 AI（人的实体先只做 owner），这里显式给 ai。
     entityKind: "ai",
+    // 参与者事实（Task 0082）：访客会话 = 访客发起 ↔ 属主 agent；username 缺 → userId（guest.ts 同一回落）。
+    participants: ([
+      { kind: "guest", id: row.guest?.userId ?? "", name: row.guest?.username ?? row.guest?.userId ?? "" },
+      { kind: "agent", id: row.agentId, name: row.agentId },
+    ] as SessionRow["participants"]).filter((participant) => participant.id !== ""),
   };
 }
 
