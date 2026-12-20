@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { ensureOwnerUser } from "../identity.ts";
 import { agentKindOf } from "../agents.ts";
 import { countByEntity, insertEntityOrigin } from "../entity-origin.ts";
+import { writeTextAtomic } from "../atomic-file.ts";
 
 const USERS_DIR = "users";
 const LEGACY_PREFIX = "LEGACY-";
@@ -31,12 +32,11 @@ export type MigrationResult = {
 
 const userJsonPath = (home: string, id: string) => join(home, USERS_DIR, id, "user.json");
 
-/** user.json 原子写（Task 0003 · M3-3）：同目录 tmp + rename，失败不留半份。 */
+/** user.json 原子写（Task 0003 · M3-3）：**复用 writeTextAtomic**（随机 tmp 后缀，并发安全——
+ * reviewer 0005 · P7-a：固定 .tmp 两路并发互相踩，8 路并发抛 7 个 ENOENT）。
+ * 不要在此自写 tmp+rename。 */
 async function writeUserJsonAtomic(home: string, id: string, raw: Record<string, unknown>): Promise<void> {
-  const final = userJsonPath(home, id);
-  const tmp = join(home, USERS_DIR, `.${id}.user.json.tmp`);
-  await writeFile(tmp, JSON.stringify(raw, null, 2) + "\n", "utf8");
-  await rename(tmp, final);
+  await writeTextAtomic(userJsonPath(home, id), JSON.stringify(raw, null, 2) + "\n");
 }
 
 /**
@@ -160,10 +160,11 @@ async function inheritEntityName(home: string): Promise<{ changed: boolean }> {
   if (userName === undefined || userName === entity.name) return { changed: false };
   // 只在实体还是旧默认名 "owner" 时写入——用户此后经 PUT /api/profile 改的名（≠ owner）不被覆盖
   if (entity.name !== "owner") return { changed: false };
-  entity.name = userName;
-  const tmp = join(home, "agents", owner.id, ".agent.json.tmp");
-  await writeFile(tmp, JSON.stringify(entity, null, 2) + "\n", "utf8");
-  await rename(tmp, entityPath);
+  // 实体写走 **writeAgent**（原子 + LEGACY 字段剥离；architect 指名，不要自己 writeFile）
+  const { readAgent, writeAgent } = await import("../agents.ts");
+  const record = await readAgent(owner.id);
+  if (record === undefined) return { changed: false };
+  await writeAgent({ ...record, name: userName });
   return { changed: true };
 }
 
