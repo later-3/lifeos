@@ -12,6 +12,7 @@ import { mkdtemp, rm, mkdir, readFile, writeFile, readdir } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installHome } from "../src/home.ts";
+import { flushLogs } from "../src/logging.ts";
 import { createAgentTools } from "../src/agent-tools.ts";
 import { ensureOwnerEntity, readAgent } from "../src/agents.ts";
 import { ensureOwnerUser } from "../src/identity.ts";
@@ -47,7 +48,7 @@ test("矩阵·工具行：life agent 用 lifeos_agent_rename 改自己 → 成�
     assert.equal(rows.length, 1, "审计恰一行");
     assert.equal(rows[0].actor, "lifeosagent");
     assert.match(rows[0].detail ?? "", /old=Life Agent,new=Life Agent II/);
-  } finally { await rm(home, { recursive: true, force: true }); }
+  } finally { await flushLogs().catch(() => undefined); await rmTree(home); }
 });
 
 test("矩阵·工具行：human 实体不可经工具改名（not_ai_entity → 走 /api/profile）", async () => {
@@ -67,7 +68,7 @@ test("矩阵·工具行：human 实体不可经工具改名（not_ai_entity → 
     // 实体名未被改
     const after = await readAgent(owner.id);
     assert.equal(after?.name, "owner", "实体名保持不变（未被工具改掉）");
-  } finally { await rm(home, { recursive: true, force: true }); }
+  } finally { await flushLogs().catch(() => undefined); await rmTree(home); }
 });
 
 test("矩阵·升级攻击①：avatar 工具伪造 agentId（改别人的头像）→ forbidden", async () => {
@@ -86,7 +87,7 @@ test("矩阵·升级攻击①：avatar 工具伪造 agentId（改别人的头像
     );
     // 自己的 mediaId 不合法仍然走原校验（参数校验顺序不回归）
     await assert.rejects(() => avatarSet.execute("a2", { mediaId: "bad-media", agentId: ctx.agentId }), /Invalid media id|No media/);
-  } finally { await rm(home, { recursive: true, force: true }); }
+  } finally { await flushLogs().catch(() => undefined); await rmTree(home); }
 });
 
 test("矩阵·升级攻击②+闸：访客 Bearer 打 PUT /api/agents/:id → 403；apiAccessOf 钉默认 owner", async () => {
@@ -107,7 +108,7 @@ test("审计：agent_renamed 在闭集里（写进库、读得出——覆盖闭
     const rows = listAudit({ action: "agent_renamed" });
     assert.equal(rows.length, 1, "写进库后读得出（闭集若不一致会静默丢）");
     assert.equal(rows[0].actor, "lifeosagent", "actor 列读回");
-  } finally { await rm(home, { recursive: true, force: true }); }
+  } finally { await flushLogs().catch(() => undefined); await rmTree(home); }
 });
 
 test("normalizeAgentName：32/60 截断一致 + 空白折叠", async () => {
@@ -151,7 +152,7 @@ test("矩阵·访客行（HTTP）：访客 Bearer PUT /api/agents/:id → 403；
     const ownerPut = await api(`/api/agents/lifeosagent`, { method: "PUT", body: JSON.stringify({ name: "Owner Renamed" }) });
     assert.equal(ownerPut.status, 200, `owner 不受影响：${JSON.stringify(ownerPut.body)}`);
     void home;
-  } finally { await server.close(); await rm(home, { recursive: true, force: true }); }
+  } finally { await server.close(); await rmTree(home); }
 });
 
 // 单次广播回归用例（architect 拍板）：新建 owner 实体 → **恰一次** agents_changed（防双广播回归）。
@@ -175,7 +176,7 @@ test("单次广播：新建 owner 实体恰一次 agents_changed；重复调用�
     assert.equal(again.created, false);
     assert.equal(events.length, 1, "重复调用不广播");
     assert.equal(owner.name, "owner", "全新家目录继承链兜底（identity username）");
-  } finally { bus.close(); await rm(home, { recursive: true, force: true }); }
+  } finally { bus.close(); await rmTree(home); }
 });
 
 
@@ -213,6 +214,7 @@ test("0006 工具接上：TOOL_POLICY 策略表本身含 lifeos_agent_rename（�
 // ③ 处理器不重复判（闸在 authorize/routes.ts 默认 owner 分类）——apiAccessOf 断言钉住（已有用例）。
 
 import { TOOL_SETS, toolNamesForRole } from "../src/authorize/tool.ts";
+import { rmTree } from "./helpers/rm-tree.mjs";
 
 test("0006 可见性①：TOOL_SETS 每个角色都不含 lifeos_agent_rename（guest 结构性免疫的用例钉）", () => {
   for (const role of Object.keys(TOOL_SETS)) {

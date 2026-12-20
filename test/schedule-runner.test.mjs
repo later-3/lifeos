@@ -19,6 +19,7 @@ import { join } from "node:path";
 import { installHome } from "../src/home.ts";
 import { flushLogs } from "../src/logging.ts";
 import { startOn } from "./server-harness.mjs";
+import { rmTree } from "./helpers/rm-tree.mjs";
 
 const TASK = { projectId: "workspace", featureId: "f-default", taskId: "0001" };
 
@@ -37,8 +38,8 @@ afterEach(async () => {
     server = undefined;
   }
   if (home !== undefined) {
-    await flushLogs().catch(() => undefined); // C515：后台日志链收完再删（ENOTEMPTY 竞态）
-    await rm(home, { recursive: true, force: true });
+    await flushLogs().catch(() => undefined); // C515：后台日志链收完再删
+    await rmTree(home);
     home = undefined;
   }
   delete process.env.LIFEOS_HOME;
