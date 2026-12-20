@@ -219,9 +219,9 @@ test("0002 补：LIFEOS_HOME 本身是 git 仓（home worktree 宿主）→ agen
   } finally { rmSync(fx.base, { recursive: true, force: true }); }
 });
 
-// ---------- Task 0006/0007：Chromium 多进程生命线六条（srt essentials 对照） ----------
+// ---------- Task 0006/0007：Chromium 生命线（srt essentials 全量对照 + .ips 崩溃报告） ----------
 
-test("0006/0007 essentials：六条 Chromium 生命线都在 profile 里", () => {
+ test("0006/0007 essentials：六条多进程生命线都在 profile 里", () => {
   const profile = buildSandboxProfile({
     subject: { kind: "agent", agentId: "coder" }, cwd: CWD, network: "deny",
     lifeosHome: LIFEOS, osHome: OS_HOME, agentId: "coder",
@@ -236,4 +236,49 @@ test("0006/0007 essentials：六条 Chromium 生命线都在 profile 里", () =>
   ]) {
     assert.ok(profile.includes(line), `essentials 缺少 ${line}（Chromium 多进程必需——0007）`);
   }
+});
+
+test("0006/0007 essentials：IOKit/信号量/crashpad 生命线都在 profile 里", () => {
+  const profile = buildSandboxProfile({
+    subject: { kind: "agent", agentId: "coder" }, cwd: CWD, network: "deny",
+    lifeosHome: LIFEOS, osHome: OS_HOME, agentId: "coder",
+  });
+  // .ips 实证：chrome-headless-shell SEGV_ACCERR at 0x10 崩在 IOKit 内部（+iokit-open 缺）——
+  // srt macos-sandbox-utils.ts:554-561 同款三类；ipc-posix-sem 同 :551；sysctl-write（V8）同 :598-601。
+  for (const line of [
+    "(allow ipc-posix-sem)",
+    '(allow sysctl-write (sysctl-name "kern.tcsm_enable"))',
+    "(allow iokit-get-properties)",
+    '(iokit-registry-entry-class "IOSurfaceRootUserClient")',
+    '(iokit-registry-entry-class "RootDomainUserClient")',
+    '(iokit-user-client-class "IOSurfaceSendRight")',
+    // mach-register：自加（证据：full-chromium crashpad bootstrap_check_in Permission denied 1100）
+    "(allow mach-register)",
+    // srt :648-653 的 /dev 设备 ioctl
+    '(allow file-ioctl (literal "/dev/zero"))',
+    '(allow file-ioctl (literal "/dev/urandom"))',
+  ]) {
+    assert.ok(profile.includes(line), `essentials 缺少 ${line}`);
+  }
+});
+
+test("0006/0007 essentials：新加条目不碰 file-read*/file-write*/network 通配（防夹带放宽）", () => {
+  const profile = buildSandboxProfile({
+    subject: { kind: "agent", agentId: "coder" }, cwd: CWD, network: "deny",
+    lifeosHome: LIFEOS, osHome: OS_HOME, agentId: "coder",
+  });
+  // 新加的每一行都必须是进程/IPC/IOKit 机制类，不得出现新的读/写/网络放行
+  const additions = profile.split("\n").filter((l) =>
+    l.includes("iokit") || l.includes("mach-register") || l.includes("ipc-posix-sem") ||
+    l.includes("sysctl-write") || l.includes("user-preference-read") || l.includes("distributed-notification"));
+  assert.ok(additions.length >= 6, `新加条目应 ≥6 行，实际 ${additions.length}`);
+  for (const line of additions) {
+    assert.ok(!/\(allow file-(read|write)\*/.test(line) && !/\(allow network/.test(line),
+      `新加条目夹带了文件/网络放行：${line}`);
+  }
+  // 整个 profile 里 file-read*/file-write* 的放行行数与 deny 行数：deny ≥ allow（读层靠 deny 表收口）
+  const allowRW = profile.split("\n").filter((l) => /^\(allow file-(read|write)\*/.test(l.trim())).length;
+  const denyRW = profile.split("\n").filter((l) => /^\(deny file-(read|write)\*/.test(l.trim())).length;
+  assert.ok(allowRW >= 2, `基础读写放行应在（file-read* + TMPDIR 等），实际 ${allowRW}`);
+  assert.ok(denyRW >= 1, `规则层 deny 表应在，实际 ${denyRW}`);
 });

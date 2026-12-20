@@ -68,10 +68,12 @@ function coverageOf(rule: PathRule, subject: PathSubject): "allow" | "deny" | "s
   return "deny";
 }
 
-/** essentials：抄 srt 的类别（Chrome 沙箱同源，macos-sandbox-utils.ts:489–549）。
- *  0006/0007 追加六条：Chromium 多进程生命线（ipc-posix-shm / mach-priv-task-port /
- *  process-info* / user-preference-read 缺一 → Renderer/GPU/Browser SIGSEGV）。
- *  `(allow process*)` 在 SBPL 不是通配——srt 用显式 process-exec / process-fork，我们也补。
+/** essentials：抄 srt 的类别（Chrome 沙箱同源，macos-sandbox-utils.ts:489–660 全量）。
+ *  0006/0007 逐轮补齐：Chromium headless 在 `(deny default)` 下缺一类就崩——
+ *  首轮六条（多进程生命线）不够，真机验证后按 srt 全量补齐：
+ *  - iokit-open IOSurfaceRootUserClient：图形表面分配，缺了 SEGV_ACCERR（0007 真机实测）；
+ *  - ipc-posix-sem：进程同步信号量；sysctl-write kern.tcsm_enable：V8 线程计算；
+ *  - /dev/urandom 等 ioctl：熵源；mach-register：crashpad bootstrap_check_in。
  */
 const ESSENTIALS = [
   "(allow process*)",
@@ -79,16 +81,30 @@ const ESSENTIALS = [
   "(allow process-fork)",
   "(allow process-info* (target same-sandbox))",
   "(allow mach-priv-task-port (target same-sandbox))",
+  "(allow mach-register)",
   "(allow ipc-posix-shm)",
+  "(allow ipc-posix-sem)",
   "(allow user-preference-read)",
   "(allow signal)",
   "(allow file-read*)",
   "(allow sysctl-read)",
+  "(allow sysctl-write (sysctl-name \"kern.tcsm_enable\"))",
   "(allow mach-lookup)",
   "(allow ipc-posix*)",
   "(allow system-socket)",
+  "(allow distributed-notification-post)",
+  "(allow iokit-get-properties)",
+  "(allow iokit-open",
+  "  (iokit-registry-entry-class \"IOSurfaceRootUserClient\")",
+  "  (iokit-registry-entry-class \"RootDomainUserClient\")",
+  "  (iokit-user-client-class \"IOSurfaceSendRight\")",
+  ")",
   '(allow file-write* (literal "/dev/null"))',
   '(allow file-ioctl (literal "/dev/null"))',
+  '(allow file-ioctl (literal "/dev/zero"))',
+  '(allow file-ioctl (literal "/dev/random"))',
+  '(allow file-ioctl (literal "/dev/urandom"))',
+  '(allow file-ioctl (literal "/dev/dtracehelper"))',
   '(allow file-write* (literal "/dev/tty"))',
 ];
 
