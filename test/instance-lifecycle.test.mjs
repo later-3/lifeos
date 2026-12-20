@@ -21,6 +21,7 @@ function fakeIo(overrides = {}) {
     pidOnPort: () => 7918,
     parentCommandOf: () => "zsh -c pnpm start",                 // 默认 bare
     supervisorPidOf: () => 45223,
+    runtimeBootId: () => "b-fake",
     runDoctor: () => OK_REPORT,
     exec: async (command, args) => { calls.push(["exec", command, ...args]); return { ok: true, output: "main" }; },
     spawnWarmup: ({ tempPort }) => {

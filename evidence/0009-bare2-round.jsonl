@@ -1,0 +1,18 @@
+{"ts":1797776019170,"task":"0009","step":"install-skipped","mode":"bare","startedAt":1797776016255,"reason":"node_modules 是软链（worktree）：install 会重装主仓依赖，已跳过"}
+{"ts":1797776025824,"task":"0009","step":"build","mode":"bare","startedAt":1797776016255}
+{"ts":1797776025963,"task":"0009","step":"warm-up","mode":"bare","startedAt":1797776016255,"tempPort":43151}
+{"ts":1797776025963,"task":"0009","step":"drain","mode":"bare","startedAt":1797776016255}
+{"ts":1797776026097,"task":"0009","mode":"bare-restart","step":"runner-start","root":"/Users/xulater/.lifeos/agents/coder/projects/lifeos/features/f-7oehg56ofam8/tasks/0009-实例生命周期工具箱：lifeos_instance_restart-+-doctor（life-agent-专属）/repo","port":43150,"oldPid":71463}
+{"ts":1797776026207,"task":"0009","mode":"bare-restart","step":"kill","detail":"安全闸通过（cwd + bootId 自证（HTTP /api/runtime）——本仓 server）；SIGTERM"}
+{"ts":1797776026430,"task":"0009","mode":"bare-restart","step":"stopped","detail":"旧实例 71463 已停，端口已释放"}
+{"ts":1797776026432,"task":"0009","mode":"bare-restart","step":"start","detail":"新实例 pid=78223（detached）"}
+{"ts":1797776027573,"task":"0009","mode":"bare-restart","step":"verify","state":"failed","detail":"D1 不是 ok"}
+{"ts":1797776057250,"task":"0009","step":"install-skipped","mode":"bare","startedAt":1797776054397,"reason":"node_modules 是软链（worktree）：install 会重装主仓依赖，已跳过"}
+{"ts":1797776063959,"task":"0009","step":"build","mode":"bare","startedAt":1797776054397}
+{"ts":1797776064089,"task":"0009","step":"warm-up","mode":"bare","startedAt":1797776054397,"tempPort":43151}
+{"ts":1797776064089,"task":"0009","step":"drain","mode":"bare","startedAt":1797776054397}
+{"ts":1797776064219,"task":"0009","mode":"bare-restart","step":"runner-start","root":"/Users/xulater/.lifeos/agents/coder/projects/lifeos/features/f-7oehg56ofam8/tasks/0009-实例生命周期工具箱：lifeos_instance_restart-+-doctor（life-agent-专属）/repo","port":43150,"oldPid":78223}
+{"ts":1797776064330,"task":"0009","mode":"bare-restart","step":"kill","detail":"安全闸通过（cwd + bootId 自证（HTTP /api/runtime）——本仓 server）；SIGTERM"}
+{"ts":1797776064552,"task":"0009","mode":"bare-restart","step":"stopped","detail":"旧实例 78223 已停，端口已释放"}
+{"ts":1797776064553,"task":"0009","mode":"bare-restart","step":"start","detail":"新实例 pid=79191（detached）"}
+{"ts":1797776065700,"task":"0009","mode":"bare-restart","step":"verify","state":"ok","detail":"新实例 79191 在 43150 上运行，D1 ok"}

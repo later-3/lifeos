@@ -4,18 +4,26 @@ import { SERVER_PATTERNS } from "../src/instance-doctor.ts";
 
 /**
  * kill 安全闸（02-design §三；硬约束：不碰用户实例以外的任何进程）。
- * cwd 相等是**主判据**（== 仓根 realpath，大小写/尾斜杠归一）；命令行特征是辅判据（三选一即可）。
+ * cwd 相等是**主判据**（== 仓根 realpath）；身份证据二选一：
+ *  - 命令行含本仓 server 特征（src/main.ts 优先）；
+ *  - **bootId 自证**：旧实例 /api/runtime 亲口报出的 bootId 与编排方记录的一致（P4 补强——
+ *    会话沙箱内 ps 的 execve 被平台拒（受限二进制），而 argv 本可被 exec -a 伪造，
+ *    cwd+bootId 组合反而更严）。
  * 任一不过 → 拒杀（refused_kill），宁可少杀不可错杀。
  */
-export function killGate({ cwd, command, repoRoot, patterns = SERVER_PATTERNS }) {
+export function killGate({ cwd, command, repoRoot, patterns = SERVER_PATTERNS, bootId }) {
   const norm = (p) => (typeof p === "string" ? p.replace(/\/+$/, "") : undefined);
   if (cwd === undefined || norm(cwd) !== norm(repoRoot)) {
     return { allow: false, reason: `refused_kill: cwd 不匹配（${cwd ?? "读不到"} ≠ ${repoRoot}）` };
   }
-  if (command === undefined || !patterns.some((p) => command.includes(p))) {
-    return { allow: false, reason: `refused_kill: 命令行不是本仓 server（${command ?? "读不到"}）` };
+  const commandOk = command !== undefined && patterns.some((p) => command.includes(p));
+  if (commandOk) return { allow: true, reason: "cwd 与命令行均为本仓 server" };
+  const bootIdOk = bootId?.expected !== undefined && bootId.expected === bootId.actual;
+  if (bootIdOk) return { allow: true, reason: "cwd + bootId 自证（HTTP /api/runtime）——本仓 server" };
+  if (command === undefined) {
+    return { allow: false, reason: `refused_kill: 命令行读不到且 bootId 不匹配或缺失（expected=${bootId?.expected ?? "无"} actual=${bootId?.actual ?? "无"}）` };
   }
-  return { allow: true, reason: "cwd 与命令行均为本仓 server" };
+  return { allow: false, reason: `refused_kill: 命令行不是本仓 server（${command}）` };
 }
 
 /**

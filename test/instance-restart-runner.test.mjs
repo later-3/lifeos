@@ -97,3 +97,18 @@ test("H3：failedLatest 必带 state=failed + reason + finishedAt", () => {
   assert.match(latest.reason, /超时/);
   assert.ok(latest.finishedAt >= latest.startedAt);
 });
+
+test("kill 闸 v2：命令行读不到时 bootId 自证（expected==actual）→ 允许；不匹配 → 拒", () => {
+  const ok = killGate({ cwd: "/repo", command: undefined, repoRoot: "/repo", bootId: { expected: "b-1", actual: "b-1" } });
+  assert.equal(ok.allow, true);
+  assert.match(ok.reason, /bootId 自证/);
+  const mismatch = killGate({ cwd: "/repo", command: undefined, repoRoot: "/repo", bootId: { expected: "b-1", actual: "b-2" } });
+  assert.equal(mismatch.allow, false);
+  assert.match(mismatch.reason, /bootId 不匹配或缺失/);
+  const noBoot = killGate({ cwd: "/repo", command: undefined, repoRoot: "/repo" });
+  assert.equal(noBoot.allow, false);
+  // 命令行可读但不是本仓，即便 bootId 匹配也不许过（argv 可伪造，但它不是本仓特征就是不过？——
+  // 不：bootId 是旧实例亲口自证，比 argv 强。语义：命令行 OK → 过；否则 bootId OK → 过。）
+  const cmdForeign = killGate({ cwd: "/repo", command: "node /tmp/x.js", repoRoot: "/repo", bootId: { expected: "b-1", actual: "b-1" } });
+  assert.equal(cmdForeign.allow, true);
+});
