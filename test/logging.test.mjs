@@ -122,3 +122,25 @@ test("T5e 一次写失败不毒化后续：报一次 stderr，恢复后下一条
   assert.equal(rows[0].msg, "第二条：失败之后的写");
   await rm(join(home, "logs"), { recursive: true });
 });
+
+// ---------- Task 0004：懒创建（appendLine 直写）也必须补 AGENTS.md ----------
+//
+// 缺陷（home-check 红 5 条的根因）：`appendLine` 只 mkdir 不写说明文件——
+// 「没走 initLogs 就先写日志」的路径（tool-guard / protocol-flow 等首条日志先于 main 启动）
+// 会留下无说明的 `logs/`，违反协议 §5.2。修法：mkdir 后补写（wx + 进程内每目录只试一次 + 静默）。
+// 活性：删掉 appendLine 里的补写块 → 本用例必红（AGENTS.md 不存在）。
+
+test("0004 appendLine 懒创建：不 initLogs 也留下 AGENTS.md（协议 §5.2）", async () => {
+  const home = await mkdtemp(join(tmpdir(), "lifeos-logging-"));
+  process.env.LIFEOS_HOME = home;
+  try {
+    await log.info("backend", "0004", "第一条日志（未 initLogs）");
+    await flushLogs();
+    const note = await readFile(join(logsDir(), "AGENTS.md"), "utf8");
+    assert.match(note, /运行日志/, "说明文件必须在懒创建路径也落盘（wx，进程内每目录一次）");
+    // 幂等：再写一条不报错（wx + 每目录只试一次）
+    await log.info("backend", "0004", "第二条");
+    await flushLogs();
+    assert.equal((await readFile(join(logsDir(), "AGENTS.md"), "utf8")).slice(0, 8), note.slice(0, 8));
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
