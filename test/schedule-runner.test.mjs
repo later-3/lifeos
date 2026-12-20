@@ -17,6 +17,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installHome } from "../src/home.ts";
+import { flushLogs } from "../src/logging.ts";
 import { startOn } from "./server-harness.mjs";
 
 const TASK = { projectId: "workspace", featureId: "f-default", taskId: "0001" };
@@ -36,6 +37,7 @@ afterEach(async () => {
     server = undefined;
   }
   if (home !== undefined) {
+    await flushLogs().catch(() => undefined); // C515：后台日志链收完再删（ENOTEMPTY 竞态）
     await rm(home, { recursive: true, force: true });
     home = undefined;
   }
