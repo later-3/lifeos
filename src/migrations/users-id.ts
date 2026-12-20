@@ -110,6 +110,8 @@ async function migrateUsersDir(home: string): Promise<Omit<MigrationResult, "e1B
           await rename(join(usersRoot, sourceDir, entry.name), join(usersRoot, owner.id, entry.name)).catch(() => undefined);
         }
         await writeUserJsonAtomic(home, owner.id, { ...sourceRaw, id: owner.id });
+        // LEGACY 指针：新建标记文件，不要求原子写——失败只会导致回滚不可达、不破坏既有数据；
+        // 且回滚可从 user.json 的旧 id 反推源目录名兑底。非遗漏（0005 验收时 architect 确认）。
         await writeFile(join(usersRoot, `${LEGACY_PREFIX}${sourceDir}`), owner.id, "utf8");
         await rm(join(usersRoot, sourceDir), { recursive: true, force: true });
         return { status: "repaired", to: owner.id, skipped, adoptedFrom: sourceDir };
@@ -122,6 +124,7 @@ async function migrateUsersDir(home: string): Promise<Omit<MigrationResult, "e1B
       const oldId = String(raw.id);
       raw.id = owner.id;
       await writeUserJsonAtomic(home, owner.id, raw);
+      // LEGACY 指针：新建标记文件，不要求原子写（同上说明——回滚可达性标记，不破坏数据）。
       await writeFile(join(usersRoot, `${LEGACY_PREFIX}${oldId}`), owner.id, "utf8");
       repaired = true;
     }
@@ -152,6 +155,7 @@ async function migrateUsersDir(home: string): Promise<Omit<MigrationResult, "e1B
   await rename(join(usersRoot, source.dir), join(usersRoot, owner.id));
   const migrated = { ...source.raw, id: owner.id };
   await writeUserJsonAtomic(home, owner.id, migrated);
+  // LEGACY 指针：新建标记文件，不要求原子写（同上说明——回滚可达性标记，不破坏数据）。
   await writeFile(join(usersRoot, `${LEGACY_PREFIX}${source.dir}`), owner.id, "utf8");
   return { status: "migrated", from: source.dir, to: owner.id, skipped };
 }
