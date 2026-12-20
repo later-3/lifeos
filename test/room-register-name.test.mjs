@@ -41,9 +41,16 @@ before(async () => {
   home = await mkdtemp(join(tmpdir(), "lifeos-room-regname-"));
   await installHome(process.cwd(), home);
   ({ server, base } = await startOn(home));
-  // 房主显示名显式写（B5：owner 的 @ 名 = profile 名；rooms.test.mjs 同口径）
-  const { writeProfile } = await import("../src/profile.ts");
-  await writeProfile(home, { name: "Xu Later" });
+  // 房主显示名显式写（0001 载体唯一：唯一写入口 = PUT /api/profile → human 实体）
+  const { createAgentTools } = await import("../src/agent-tools.ts");
+  const owner = (await import("../src/identity.ts")).ensureOwnerUser();
+  const agentId2 = `reg-name-${Date.now()}`;
+  void agentId2;
+  // 直接经 agents.ts 的实体写（与 PUT /api/profile 同一落点：writeAgent），不经 HTTP（夹具层）
+  const { readAgent, writeAgent, ensureOwnerEntity } = await import("../src/agents.ts");
+  await ensureOwnerEntity();
+  const record = await readAgent(owner.id);
+  await writeAgent({ ...record, name: "Xu Later" });
 });
 
 after(async () => {

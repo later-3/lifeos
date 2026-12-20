@@ -171,8 +171,8 @@ export async function existingUserId(home: string): Promise<string | undefined> 
   return undefined;
 }
 
-/** 读某个用户实体（不存在 → undefined）。 */
-async function readUserEntity(home: string, id: string): Promise<UserProfile | undefined> {
+/** 读某个用户实体（不存在 → undefined）。**导出**（Task 0001：GET /api/profile 的 avatar 仍读 users/<id>/ 载体，P0-E 才换实体）。 */
+export async function readUserEntity(home: string, id: string): Promise<UserProfile | undefined> {
   const text = await readFile(userJson(home, id), "utf8").catch(() => undefined);
   if (text === undefined) return undefined;
   try {

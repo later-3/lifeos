@@ -15,7 +15,6 @@
 import { randomUUID } from "node:crypto";
 import { listAgents, readAgent } from "../agents.ts";
 import { resolveHome } from "../home.ts";
-import { readProfile } from "../profile.ts";
 import { log } from "../logging.ts";
 import { nowIso, num, openGuestDb, text, tx } from "../guest/db.ts";
 import { parseMentions, type MentionMember, type MentionResult } from "./mentions.ts";
@@ -198,8 +197,10 @@ export async function userDisplayNameOf(userId: string): Promise<string | undefi
     | undefined;
   let ownerProfileName: string | undefined;
   if (row?.kind === "owner") {
-    const profile = await readProfile(resolveHome()).catch(() => undefined);
-    const name = profile?.name?.trim();
+    // 0001（P0-D）：owner 显示名读 **human 实体**（载体唯一）——不再读 user.json 档案。
+    // readAgent 已在本文件导入（只读，无 ensure 副作用）；读不到 → 回落 username（不空手）。
+    const entity = await readAgent(userId).catch(() => undefined);
+    const name = entity?.name?.trim();
     ownerProfileName = name !== undefined && name !== "" ? name : undefined;
   }
   return userDisplayNameOfRow(row, ownerProfileName);
@@ -242,8 +243,9 @@ async function memberDisplayNamesOf(members: RoomMember[]): Promise<Map<string, 
       const row = userRows.get(member.principalId);
       if (row?.kind === "owner" && !profileRead) {
         profileRead = true;
-        const profile = await readProfile(resolveHome()).catch(() => undefined);
-        const name = profile?.name?.trim();
+        // 0001（P0-D）：与单查同源——owner 显示名读 **human 实体**（载体唯一），不再读 user.json 档案。
+        const entity = await readAgent(member.principalId).catch(() => undefined);
+        const name = entity?.name?.trim();
         ownerProfileName = name !== undefined && name !== "" ? name : undefined;
       }
       resolved = userDisplayNameOfRow(row, ownerProfileName);
@@ -563,7 +565,7 @@ export function assertNoDuplicateName(
  * ——检查放 INSERT 之后返回错误 = 半个用户落库）。
  *
  * 残余竞态（如实留档）：最后一次事实读（guest_users/room_members 的 sync 查询）与调用方落库之间，
- * 若房内有 owner 成员还有一次 readProfile 的 fs 读可被并发同名写入插队——毫秒级窗口、需要
+ * 若房内有 owner 成员还有一次实体的 fs 读可被并发同名写入插队——毫秒级窗口、需要
  * 两个不同邀请码同房同名同 tick 竞争；同邀请码并发已由 guest_users UNIQUE(invite_id, username_norm)
  * 兜底。低于当前威胁模型，不加锁（协议 §3.13：无参考实现、无实测必要性，不自创约束）。
  */

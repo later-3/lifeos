@@ -20,6 +20,7 @@ import { LIFE_AGENT_ID } from "./tool-policy.ts";
 import { ensureAgentLayer, ensureAgentProjectLayer } from "./project-skeleton.ts";
 import { ensureDefaultTask } from "./tasks.ts";
 import { ensureOwnerUser } from "./identity.ts";
+import { insertEntityOrigin } from "./entity-origin.ts";
 import { ensureHumanSkeleton } from "./human-skeleton.ts";
 
 /**
@@ -167,7 +168,14 @@ export async function ensureOwnerEntity(): Promise<{ id: string; name: string; c
     record = existing;
   } else {
     await mkdir(agentDir(owner.id), { recursive: true, mode: 0o700 });
-    record = { schemaVersion: 1, id: owner.id, name: owner.username, kind: "human" };
+    // 继承链（Task 0001 · P0-D）：有 user.json 的 name 用之（真实显示名，迁移后仍在）→
+    // 否则 identity username（'owner'）——一次性继承，之后实体是唯一载体、user.json 停写 name。
+    let name = owner.username;
+    try {
+      const inherited = JSON.parse(await readFile(join(resolveHome(), "users", owner.id, "user.json"), "utf8")) as Record<string, unknown>;
+      if (typeof inherited.name === "string" && inherited.name.trim() !== "") name = inherited.name.trim();
+    } catch { /* 无 user.json / 坏 JSON：走 identity username */ }
+    record = { schemaVersion: 1, id: owner.id, name, kind: "human" };
     await writeAgent(record);
     created = true;
   }
@@ -239,6 +247,10 @@ export async function createAgent(input: CreateAgentInput): Promise<
       defaultProjectId: "workspace",
     };
     await writeJson(join(dir, "agent.json"), record);
+    // E1 拥有关系（Task 0001 · P0-B/C）：agent.json 落盘成功后**立刻** insert；
+    // insert 失败会抛进外层 catch → 实体目录被整体回滚（同生共死，不留无主实体）。
+    // 仅 ai：createAgent 只建 ai（human 实体走 ensureOwnerEntity，不打 E1）。
+    insertEntityOrigin(id, ensureOwnerUser().id);
     // identity.md = Agent 结构的一部分，**只装骨架**（用户没批准过"传身份内容"的入口——见 C029）
     await writeFile(join(dir, "identity.md"), identitySkeleton(name), { encoding: "utf8", mode: 0o600 });
     await ensureAgentLayer(dir);
@@ -285,6 +297,9 @@ export async function writeAgent(agent: AgentDefinition): Promise<void> {
 
 /** 归档一个 Agent（= "删除"，可恢复）：写 archivedAt，目录与数据全部保留。 */
 export async function archiveAgent(id: string): Promise<{ archived: string } | AgentError> {
+  // E1（Task 0001 · P0-C）：归档**不删** entity_origin——归档可恢复，恢复时归属仍在；
+  // 只有硬删实体才涉及 E1（本仓现无硬删入口）。此行为由 entity-origin 测试钉住。
+
   if (!isSlug(id)) return { code: "not_found", message: "找不到这个 Agent", status: 404 };
   const path = join(agentDir(id), "agent.json");
   const raw = await readJson(path);

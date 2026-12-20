@@ -19,7 +19,6 @@ import { startOn } from "./server-harness.mjs";
 import { resetRateLimits } from "../src/guest/rate-limit.ts";
 import { closeGuestDb, openGuestDb } from "../src/guest/db.ts";
 import { getSession } from "../src/agent-host.ts";
-import { readProfile } from "../src/profile.ts";
 
 const AGENT = "lifeosagent";
 const SCOPE = { agentId: AGENT, projectId: "workspace" };
@@ -134,8 +133,9 @@ test("验收 2：主人自己的会话里，user 消息 author=user/profile 名�
   assert.ok(sent.status === 200 || sent.status === 202, JSON.stringify(sent.body));
   await waitFor(() => prompts.length === 1, "回合进入 prompt");
 
-  const profile = await readProfile(home);
-  assert.ok(profile.name.trim() !== "", "临时 HOME 的 profile 有兜底名");
+  // 0001 载体唯一：author 与 **GET /api/profile** 同源（id = identity users.id、name = human 实体名）
+  const profile = (await api("/api/profile")).body;
+  assert.ok(profile.name.trim() !== "", "profile 有名字（实体继承链：user.json name → identity username）");
   const detail = await api(`/api/agents/${AGENT}/sessions/${sessionId}`);
   assert.equal(detail.status, 200);
   const turn = detail.body.messages.find((m) => m.role === "user" && m.text === "主人的问题");

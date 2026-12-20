@@ -11,7 +11,7 @@ import { installHome } from "../src/home.ts";
 import { closeGuestDb, openGuestDb } from "../src/guest/db.ts";
 import { createAgent, listAgents } from "../src/agents.ts";
 import { ensureOwnerUser } from "../src/identity.ts";
-import { writeProfile } from "../src/profile.ts";
+import { readAgent, writeAgent, ensureOwnerEntity } from "../src/agents.ts";
 import { parseOriginInput } from "../src/turn-origin.ts";
 import {
   appendRoomMessage,
@@ -68,7 +68,12 @@ before(async () => {
 
   // owner 显示名显式设 profile（B5：owner 的 @ 名 = profile 名）：
   // 不设的话回落 defaultProfileName()（id -F 全名，机器相关），断言不可复现。
-  await writeProfile(home, { name: "Test Owner" });
+  // 0001 载体唯一：owner 显示名的唯一写入口 = human 实体（与 rooms/store 同源）
+  await ensureOwnerEntity();
+  {
+    const record = await readAgent(ensureOwnerUser().id);
+    await writeAgent({ ...record, name: "Test Owner" });
+  }
 
   setRoomTurnDependencies({
     executor: async (input) => {
