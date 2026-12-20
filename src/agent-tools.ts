@@ -80,6 +80,9 @@ import {
   type RunState, type Schedule, type ScheduleSession, type ScheduleTask, type ScheduleTrigger,
 } from "./schedules.ts";
 import { itemInDoc, readScheduleDoc } from "./schedule-doc.ts";
+import { runDoctor, createDoctorWorld, preflightAllows } from "./instance-doctor.ts";
+import { executeRestart, restartAllowed, buildRestartPlan, type RestartIo } from "./instance-lifecycle.ts";
+import { createNodeRestartIo } from "./instance-restart-io.ts";
 import { assertCanSchedule } from "./schedule-permission.ts";
 import { fireManualSchedule } from "./schedule-fire.ts";
 import { isSafeSegment } from "./safe-segment.ts";
@@ -1361,6 +1364,67 @@ export function createAgentTools(ctx: ToolContext) {
    * 语义完全复用 `mergeTask`（主区脏则拒；冲突回滚并报冲突文件，**不自动解**）。
    * **只做 git**：不 build、不重启——产物构建仍归用户，否则主区会跑出与进程错版的产物。
    */
+  // —— 实例生命周期工具箱（Task 0009，life agent 专属）——
+
+  const instanceDoctorTool = defineTool({
+    name: "lifeos_instance_doctor",
+    label: "Doctor the Life OS instance (read-only)",
+    description:
+      "Read-only health check of the running instance: version drift / port ownership / orphan worktree instances / "
+      + "leftover processes / unmerged dev branches / dirty main / lockfile consistency. "
+      + "Each check reports ok|warn|fail + evidence + advice. Never writes anything — run it before restart.",
+    promptSnippet: "Read-only instance health check (admin only)",
+    parameters: Type.Object({}),
+    async execute(_toolCallId, _params) {
+      const report = runDoctor(createDoctorWorld({ repoRoot: process.cwd() }));
+      const gate = preflightAllows(report);
+      const lines = report.checks.map((c) =>
+        `- ${c.id} [${c.state}] ${c.evidence}\n  建议：${c.advice}`);
+      return {
+        content: [{ type: "text" as const, text:
+          `${report.summary}\npreflight：${gate.ok ? "通过" : `被 ${gate.blockers.join(",")} 阻断`}\n\n${lines.join("\n")}` }],
+        details: { ...report, preflight: gate },
+      };
+    },
+  });
+
+  const instanceRestartTool = defineTool({
+    name: "lifeos_instance_restart",
+    label: "Restart the Life OS instance (life agent only)",
+    description:
+      "Orchestrated restart: preflight (doctor) → merge source into main → install → build (bare only) → "
+      + "warm-up on a temp port → drain → stop old / restart via supervisor (SIGHUP) → verify. "
+      + "Hard rules: a failed warm-up never stops the running instance; the kill step validates the pid "
+      + "belongs to this repo; every step is journaled to state/instance-restarts.jsonl. "
+      + "Double gate: TOOL_POLICY admin + hard check that the caller is the life agent.",
+    promptSnippet: "Restart the instance safely (life agent only, double-gated)",
+    parameters: Type.Object({
+      source: Type.Optional(Type.String({ description: 'Branch to merge into main before restarting (default "main" = use main as-is).' })),
+      skipBuild: Type.Optional(Type.Boolean({ description: "Skip pnpm build (bare mode only; supervised runs src directly and never builds)." })),
+      dryRun: Type.Optional(Type.Boolean({ description: "Run preflight + print the plan; no writes, no restart." })),
+    }),
+    async execute(_toolCallId, params) {
+      // 双闸之二：执行层硬校验（TOOL_POLICY admin 是第一道；admin 被授予他人也不能用这个）
+      const gate = restartAllowed({ toolAccess: "admin", agentId: ctx.agentId });
+      if (!gate.ok) throw new Error(gate.reason);
+      const source = (params.source ?? "main").trim() || "main";
+      const skipBuild = params.skipBuild === true;
+      const dryRun = params.dryRun === true;
+      const portArg = process.argv.find((arg) => arg.startsWith("--port="));
+      const port = portArg === undefined ? 43120 : Number(portArg.slice("--port=".length));
+      const io: RestartIo & { port: number } = createNodeRestartIo({ port, repoRoot: process.cwd() });
+      const result = await executeRestart(io, { source, skipBuild, dryRun, port, repoRoot: process.cwd() });
+      void log.info("agent-tools", "instance-restart", result.ok ? "编排推进" : "编排阻断", {
+        agentId: ctx.agentId,
+        details: { mode: result.mode, ok: result.ok, dryRun, source, oldPid: result.oldPid, supervisorPid: result.supervisorPid, runnerPid: result.runnerPid },
+      });
+      return {
+        content: [{ type: "text" as const, text: (result.ok ? "重启编排：" : "重启编排未继续：") + result.message }],
+        details: result,
+      };
+    },
+  });
+
   const mergeTaskTool = defineTool({
     name: "lifeos_merge",
     label: "Merge a task's worktrees into main",
@@ -4262,7 +4326,7 @@ export function createAgentTools(ctx: ToolContext) {
   // 注册与权限是两件事（Task 0072）：工具**一律注册**；「这个 Agent 能不能用」由策略表算出的
   // active set 决定（`access` + `tools.granted/denied`，见 agent-host.ts:369）。
   // 建 Task 路径同理（Task 0001）：跨 Agent 建 task = 有没有 `lifeos_task_create_other` 这把工具。
-  const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, roomDm, mediaCatalog, mediaAvatarSet, featureCreate, agentRename];
+  const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, instanceDoctorTool, instanceRestartTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, roomDm, mediaCatalog, mediaAvatarSet, featureCreate, agentRename];
   all.push(featureAddMember, featureAddTask);
   // 注册顺序与 TOOL_POLICY 对齐（Task 0006 实测：分组 push 的历史顺序与策略表漂移——
   // feature/grant 错位被 rename 的首个红遮蔽；agent-tools.test 的「顺序与全集一致」断言会查）。

@@ -1,0 +1,151 @@
+// Task 0009 P3 UT：编排顺序 / dryRun / preflight 停 / warm-up 失败不停旧 / supervised 夹具 / 权限双闸。
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { executeRestart, restartAllowed, buildRestartPlan } from "../src/instance-lifecycle.ts";
+
+const OK_REPORT = {
+  state: "ok",
+  checks: [{ id: "D1", state: "ok", evidence: "e", advice: "a" }, { id: "D2", state: "ok", evidence: "e", advice: "a" },
+    { id: "D3", state: "ok", evidence: "e", advice: "a" }, { id: "D4", state: "ok", evidence: "e", advice: "a" },
+    { id: "D5", state: "warn", evidence: "e", advice: "a" }, { id: "D6", state: "ok", evidence: "e", advice: "a" },
+    { id: "D7", state: "ok", evidence: "e", advice: "a" }],
+  summary: "warn only",
+};
+
+/** fake io：记录调用序列。 */
+function fakeIo(overrides = {}) {
+  const calls = [];
+  const io = {
+    port: 43120,
+    now: () => 1000,
+    pidOnPort: () => 7918,
+    parentCommandOf: () => "zsh -c pnpm start",                 // 默认 bare
+    supervisorPidOf: () => 45223,
+    runDoctor: () => OK_REPORT,
+    exec: async (command, args) => { calls.push(["exec", command, ...args]); return { ok: true, output: "main" }; },
+    spawnWarmup: ({ tempPort }) => {
+      calls.push(["warmup", tempPort]);
+      return { waitExit: async () => {}, stop: () => calls.push(["warmup-stop"]), tail: () => "log-tail" };
+    },
+    waitForRuntime: async () => { calls.push(["runtime-ok"]); return true; },
+    spawnRunner: (args) => { calls.push(["runner", ...args]); return 4242; },
+    writeTicket: (ticket) => calls.push(["ticket", ticket]),
+    signalSupervisor: (pid) => calls.push(["sighup", pid]),
+    setDraining: (v) => calls.push(["drain", v]),
+    recordJsonl: (e) => calls.push(["jsonl", e.step]),
+    ...overrides,
+  };
+  return { io, calls };
+}
+
+const BASE = { source: "main", skipBuild: false, dryRun: false, port: 43120, repoRoot: "/repo" };
+
+test("验收① 编排顺序：bare = preflight→install→build→warm-up→drain→runner（无 merge，source=main）", async () => {
+  const { io, calls } = fakeIo();
+  const result = await executeRestart(io, BASE);
+  assert.equal(result.ok, true);
+  assert.equal(result.mode, "bare");
+  const kinds = calls.map((c) => (c[0] === "exec" ? `exec:${c[1]}` : c[0]));
+  assert.deepEqual(kinds, [
+    "exec:pnpm",        // install（source=main 无 merge）
+    "jsonl",            // 留痕：install
+    "exec:pnpm",        // build
+    "jsonl",            // 留痕：build
+    "warmup", "runtime-ok", "warmup-stop",
+    "jsonl",            // 留痕：warm-up
+    "drain",
+    "jsonl",            // 留痕：drain
+    "runner",
+  ]);
+  // plan 的步骤号严格递增 0→8
+  const steps = result.plan.map((s) => s.step);
+  assert.deepEqual(steps, [0, 2, 3, 4, 5, 6, 7, 8].filter((s) => s !== 1));
+});
+
+test("验收② dryRun：只有 preflight，零副作用（不 exec 不 warmup 不 drain 不 runner）", async () => {
+  const { io, calls } = fakeIo();
+  const result = await executeRestart(io, { ...BASE, dryRun: true });
+  assert.equal(result.ok, true);
+  assert.match(result.message, /dryRun/);
+  assert.equal(calls.length, 0, `dryRun 不得有副作用，实际：${JSON.stringify(calls)}`);
+});
+
+test("验收③ preflight 失败即停：doctor 有 fail → 后续步骤零调用", async () => {
+  const { io, calls } = fakeIo({
+    runDoctor: () => ({ ...OK_REPORT, state: "fail", checks: OK_REPORT.checks.map((c) => (c.id === "D1" ? { ...c, state: "fail" } : c)) }),
+  });
+  const result = await executeRestart(io, BASE);
+  assert.equal(result.ok, false);
+  assert.match(result.message, /preflight 不通过：D1/);
+  assert.equal(calls.length, 0);
+});
+
+test("验收③ 补：D5/D6 warn 不阻断（在途分支与脏 main 不挡重启）", async () => {
+  const { io } = fakeIo();
+  const result = await executeRestart(io, BASE);
+  assert.equal(result.ok, true);
+});
+
+test("验收④ warm-up 失败：不动旧实例（无 runner / 无 drain / 无 ticket / 无 SIGHUP），返回日志尾", async () => {
+  const { io, calls } = fakeIo({ waitForRuntime: async () => false });
+  const result = await executeRestart(io, BASE);
+  assert.equal(result.ok, false);
+  assert.match(result.message, /warm-up 失败/);
+  assert.match(result.message, /旧实例未动/);
+  assert.match(result.message, /log-tail/);
+  const forbidden = calls.filter((c) => c[0] === "runner" || c[0] === "drain" || c[0] === "ticket" || c[0] === "sighup");
+  assert.deepEqual(forbidden, []);
+  assert.ok(calls.some((c) => c[0] === "warmup-stop"), "临时实例要被 kill");
+});
+
+test("验收④b merge 冲突：abort + 停（不进 install）", async () => {
+  const { io, calls } = fakeIo({
+    exec: async (command, args) => {
+      calls.push(["exec", command, ...args]);
+      if (args[0] === "merge" && args[1] !== "--abort") return { ok: false, output: "CONFLICT" };
+      return { ok: true, output: "main" };
+    },
+  });
+  const result = await executeRestart(io, { ...BASE, source: "dev/x" });
+  assert.equal(result.ok, false);
+  assert.match(result.message, /merge 冲突：已回滚/);
+  assert.equal(calls.filter((c) => c[1] === "pnpm").length, 0, "不进 install");
+});
+
+test("验收5b supervised 夹具：父进程是 dev-supervisor → 不 kill 不自起，走 票据+SIGHUP+verify runner", async () => {
+  const { io, calls } = fakeIo({
+    parentCommandOf: () => "node scripts/dev-supervisor.mjs --port=43120",
+  });
+  const result = await executeRestart(io, { ...BASE, skipBuild: true });
+  assert.equal(result.ok, true);
+  assert.equal(result.mode, "supervised");
+  assert.equal(result.supervisorPid, 45223);
+  // 没有 kill（runner 不该是 bare-restart 模式）
+  const runnerCall = calls.find((c) => c[0] === "runner");
+  assert.ok(runnerCall !== undefined);
+  assert.equal(runnerCall[2], "--mode");
+  assert.equal(runnerCall[3], "verify-supervised");
+  // 顺序：票 → runner → SIGHUP；无 build（supervised）
+  const order = calls.map((c) => c[0]);
+  assert.ok(order.indexOf("ticket") < order.indexOf("runner"));
+  assert.ok(order.indexOf("runner") < order.indexOf("sighup"));
+  assert.equal(calls.filter((c) => c[0] === "exec" && c[2] === "build").length, 0, "supervised 不 build");
+});
+
+test("权限双闸：admin+lifeosagent → 过；非 life agent（即使 admin）→ forbidden_not_life_agent；非 admin → forbidden_not_admin", () => {
+  assert.deepEqual(restartAllowed({ toolAccess: "admin", agentId: "lifeosagent" }), { ok: true });
+  const notLife = restartAllowed({ toolAccess: "admin", agentId: "coder" });
+  assert.equal(notLife.ok, false);
+  assert.match(notLife.reason ?? "", /forbidden_not_life_agent/);
+  const notAdmin = restartAllowed({ toolAccess: "all", agentId: "lifeosagent" });
+  assert.equal(notAdmin.ok, false);
+  assert.match(notAdmin.reason ?? "", /forbidden_not_admin/);
+});
+
+test("plan 顺序：supervised 无 build 步；bare 有；source≠main 时 merge 是第 1 步", () => {
+  const bare = buildRestartPlan({ mode: "bare", skipBuild: false, source: "dev/x" });
+  assert.deepEqual(bare.map((s) => s.step), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.equal(bare[1]?.kind, "merge");
+  const supervised = buildRestartPlan({ mode: "supervised", skipBuild: false, source: "main" });
+  assert.equal(supervised.some((s) => s.kind === "build"), false);
+});
