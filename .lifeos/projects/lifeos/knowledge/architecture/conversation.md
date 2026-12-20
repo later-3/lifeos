@@ -513,6 +513,27 @@ A 的列表天然看不到它。前端的会话树只认 `SessionRow.parentSessi
   调 `sessionRowsOf(..., { ids })`。四条护栏（边=授权 / 行组装一处 / 对方数据只读 / 不可达是结局）
   写在 `src/session-rows.ts` 的头注里，测试在 `test/session-rows-subtree.test.mjs`。
 
+## 16d 行头参与者：后端产出 `participants`，前端只渲染（2026-12-20 · Task 0082）
+
+会话行头的叠头像（两个参与者）由**会话自身事实**决定，不再按“当前侧栏 Agent”位置推断。
+旧规则（T17，“有对端 → me = 侧栏”）在跨 Agent 子树上线后失效：列表里混着别人的会话
+（实测 127/164 条子行属于别人），位置推断把它们拼成同一个人的两个头像（用户实测，C512）。
+
+- **唯一实现**：`src/session-rows.ts` 的 `participantsOf()`。行对象 `SessionRow.participants: RowParticipant[]`，
+  `RowParticipant = { kind: "agent"|"user"|"guest"; id; name; avatar? }`（kind 是**渲染通道**：agent →
+  `/api/agents/:id/avatar`，user → `/api/profile/avatar`，guest 无档案 → 首字母）。
+- **组成**：属主恒在；对手方 = 扫全部 `lifeos_turn_origin`（`receipt:true` 回执轮与 `schedule` 唤醒轮排除，
+  `batch` 递归收 origins）；老会话无 origin → 回落 `lifeos_peer`；两者都无 → 只属主，**不编第二个身份**。
+- **顺序**：第一轮发起方在前、属主在后（用户会话与现状“用户在左”一致；派活子行读成方向链）；
+  去重键 `kind\u0000id`；属主是用户本人实体（human 同 id）时 user origin 不重复第二个头像。
+- **前端纪律**：`ParticipantToken { participants }` 只渲染（1 个单头像 / 2 个叠放 / >2 前 2 + `+N` 且 title 列全名）；
+  `rowMeParticipantOf`（位置推断）已整条删除；**不许**按 sidebarAgent 补位、**不许**用 id 前缀猜 kind。
+  锚点：`data-participant-id`（可区分断言用）+ `data-kind`（旧契约延续）。
+- **header 同源修正**：头部 agent 段原取侧栏名，跨 Agent 子行下与 peer 段去重抵消 → 属主消失；
+  改取**打开会话的属主**（`agentFor(rowAgentIdOf(currentSessionItem))`），草稿态回落侧栏。
+- **测试**：`test/session-rows.test.mjs` PT 系列（组装事实）、`test/session-rows-subtree.test.mjs` S-19/S-20、
+  `frontend/test/session-row-avatar.mjs`（界面契约，夹具是“属主 ≠ 侧栏”形态——旧夹具绕过缺陷，见 testing 2.35）。
+
 ## 16b 房间时间线的回合终态行 —— **已随 room 停用删除**（2026-12-07 · Task 0005）
 
 这一节原来描述「房间关联的会话每轮终态后往房间时间线追加一行系统事实」
