@@ -7,7 +7,7 @@ import { writeTextAtomic } from "./atomic-file.ts";
 import { createBoundedSink } from "./bounded-sink.ts";
 import { MAX_WATCHING, setFocusOf, subscribeBus } from "./events.ts";
 import { peerMarkerOf } from "./peer.ts";
-import { bootId, drainingForMs, expireDrainIfStale, expireFreezeIfStale, FREEZE_TTL_MS, frozenForMs, isDraining, isFrozen, releaseId, runningOf, setDraining, setFrozen } from "./session-runtime.ts";
+import { bootId, drainingForMs, expireDrainIfStale, expireFreezeIfStale, FREEZE_TTL_MS, frozenForMs, frozenTtlMs, isDraining, isFrozen, releaseId, runningOf, setDraining, setFrozen } from "./session-runtime.ts";
 import { sessionRowsWithChildren, sessionsByTask } from "./session-rows.ts";
 
 import { sessionViewsOf } from "./session-views.ts";
@@ -1525,6 +1525,7 @@ app.use(async (c, next) => {
     draining: isDraining(),
     ...(drainingForMs() !== undefined ? { drainingForMs: drainingForMs() } : {}),
     frozen: isFrozen(),
+    ...(frozenTtlMs() !== undefined ? { freezeTtlMs: frozenTtlMs() } : {}),
     bootId,
     releaseId: releaseId(),
   }));
@@ -1574,12 +1575,23 @@ app.use(async (c, next) => {
    * 顺序硬：**先同步置位，再读两个数**——响应里的数就是冻结生效之后的数。
    * `starting` 必须算进去（已受理未开跑）：只等在跑数归零会杀掉界面显示「已受理」的那一轮。
    */
-  app.post("/api/runtime/freeze", (c) => {
-    setFrozen(true);
+  app.post("/api/runtime/freeze", async (c) => {
+    // 可选 `{ ttlMs }`（2026-12-18 · Task 0070）：缺省 = 60s（旧语义不变）；`0` = 不自动过期
+    // （多端切换要让非活跃端长期冻结）。非法值→ 400，不静默当缺省（backend 2.5）。
+    const body = await c.req.json().catch(() => undefined) as { ttlMs?: unknown } | undefined;
+    let ttlMs = FREEZE_TTL_MS;
+    if (body !== undefined && body.ttlMs !== undefined) {
+      if (typeof body.ttlMs !== "number" || !Number.isFinite(body.ttlMs) || body.ttlMs < 0) {
+        const error = problem("invalid_request", "ttlMs 需为非负数（毫秒；0 = 不自动过期）", 400);
+        return c.json(error.body, error.status);
+      }
+      ttlMs = Math.floor(body.ttlMs);
+    }
+    setFrozen(true, ttlMs);
     const running = globalSnapshot().running.length;
     const starting = startingAll().length;
-    void log.info("session-runtime", "freeze", "已冻结", { details: { running, starting } });
-    return c.json({ frozen: true, running, starting });
+    void log.info("session-runtime", "freeze", "已冻结", { details: { running, starting, ttlMs } });
+    return c.json({ frozen: true, running, starting, ttlMs });
   });
 
   /* 解冻：幂等；日志里带已冻结时长（宿主死在冻结之后时，这是唯一线索）。 */
