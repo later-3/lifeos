@@ -20,7 +20,7 @@
 import type { ReactNode } from "react";
 import { AgentAvatar } from "./agent-avatar";
 import { UserAvatar } from "./user-avatar";
-import { userAvatarOf, type RowParticipant, type RowParticipantAvatar } from "../api/session-row-participants";
+import { overflowOf, participantNamesOf, userAvatarOf, type RowParticipant } from "../api/session-row-participants";
 import { Button, IconButton, Label, Row, SessionRow, ClickableRow } from "../design/ui";
 import { avatarOverlapOffset } from "../api/avatar-style";
 import { AppIcon } from "../design/icons";
@@ -140,78 +140,82 @@ export function GroupBody({ children }: { children: ReactNode }) {
   return <div className="pb-1">{children}</div>; // 水平 padding 下沉到行内（选中背景满宽）
 }
 
-/** 参与者叠放双头像（会话行第一行的锚点）：表达"这条是两个参与者在谈"。 */
 /**
- * 会话行**第二行**开头的参与者头像（Task 0015 · T17 修订，用户 2026-11-02）。
+ * 参与者叠放头像（会话行第二行开头）：**只渲染后端 `participants` 事实，不推断身份**（Task 0082）。
  *
- * 为什么从"第一行大叠放头像"改成"第二行小头像"：
- * - 左侧 Agent 列已经表达了"我在跟哪个 Agent 干活"，第一行再放 24px 头像等于**每行重画一次同一个 Agent**；
- * - 会话行的第一行应该只回答"是哪件事"，"和谁"属于元信息（与 Task、状态、时间同一行）；
- * - 放到第二行后，第一行标题不再被头像挤占（可用宽度回到满格）。
+ * 历史：本组件原签名是 `{me, them, showMe}`（Task 0015 · T17 修订，用户 2026-11-02）——
+ * 那时"只有 Agent↔Agent 才叠第二个"的理由（"用户↔Agent 的对端就是当前 Agent，左边那列已经写着了"）
+ * 被跨 Agent 子树推翻（0005 之后列表混着别人的会话，位置不再可靠，实测 127 条子行拼成同一个人两个头像）。
+ * 现在吃后端的 `participants`（属主 + 每轮 origin 事实，老数据回落 peer）。
  *
- * 尺寸 16 = 与第二行的 `micro` 字号同高的行内档（`design-language.md` §5.3 图标 16 档），
- * 不新增尺寸；只有 **Agent ↔ Agent** 的会话才叠第二个（用户 ↔ Agent 的对端就是当前 Agent，
- * 左边那列已经写着了，不重复）。
+ * 形态：1 个 → 单头像；2 个 → 叠放（第一个 = 第一轮发起方，第二个 = 属主，几何沿用 `avatarOverlapOffset`）；
+ * >2 → 前 2 叠放 + `+N`，`title` 恒列全部名字（不静默丢信息）。
+ * 16 = 与第二行 micro 字号同高的行内档（design-language §5.3），不新增尺寸。
  */
-export function ParticipantToken({ me, them, showMe, size = 16, ringClass }: {
-  me: RowParticipant;
-  them: { id: string; name: string; avatar?: RowParticipantAvatar } | undefined;
-  showMe: boolean;
+export function ParticipantToken({ participants, size = 16, ringClass }: {
+  /** 参与者事实（后端 SessionRow.participants；后端唯一产出，前端只渲染）。 */
+  participants: RowParticipant[];
   size?: number;
   ringClass: string;
 }) {
-  if (them === undefined) {
-    return <span className="shrink-0" aria-hidden><MeAvatar spec={me} size={size} /></span>;
-  }
-  if (!showMe) {
+  if (participants.length === 0) return null;   // 降级安全：没有事实就不画，不编头像
+  const names = participantNamesOf(participants);
+  const shown = participants.slice(0, 2);
+  const extra = overflowOf(participants);
+  const first = shown[0]!;
+  const second = shown[1];
+  if (second === undefined) {
     return (
-      <span className="shrink-0" aria-hidden>
-        <ThemAvatar id={them.id} name={them.name} {...(them.avatar !== undefined ? { avatar: them.avatar } : {})} size={size} />
+      <span className="shrink-0" aria-hidden data-participant-count={participants.length} title={names}>
+        <ParticipantAvatar participant={first} size={size} />
       </span>
     );
   }
   // 叠放：第二个左移 60%，描边随行底色（避免两层圆叠死）
   const gap = avatarOverlapOffset(size);
   return (
-    <span className="relative shrink-0" style={{ width: size + gap, height: size }} aria-hidden>
-      <span className="absolute left-0 top-0"><MeAvatar spec={me} size={size} /></span>
+    <span
+      className="relative shrink-0"
+      style={{ width: size + gap, height: size }}
+      aria-hidden
+      data-participant-count={participants.length}
+      title={names}
+    >
+      <span className="absolute left-0 top-0"><ParticipantAvatar participant={first} size={size} /></span>
       <span className={`absolute top-0 ${ringClass}`} style={{ left: gap, borderRadius: "var(--radius-full)" }}>
-        <ThemAvatar id={them.id} name={them.name} {...(them.avatar !== undefined ? { avatar: them.avatar } : {})} size={size} />
+        <ParticipantAvatar participant={second} size={size} />
       </span>
+      {extra > 0 && (
+        <span
+          className="absolute top-0 flex items-center font-medium tabular-nums text-nav-muted"
+          style={{ left: size + gap, height: size, fontSize: Math.max(9, Math.round(size * 0.55)), marginLeft: 2 }}
+        >+{extra}</span>
+      )}
     </span>
   );
 }
 
 /**
- * me 一侧的头像（2026-12-10 用户拍板 · Task 0009）。
- *
- * **头像只有唯一的来源**：这里不再自己画字母块，而是把实体头像交给与 them 相同的组件——
- * agent → `AgentAvatar`（图片优先，无图才 id 派生色 + 首字母）、user → `UserAvatar`。
- * 同一实体在不同位置**只是 size 不同**，渲染实现只有一套；
- * 曾经这里手画 `bg-accent` 字母，于是同一 Agent 在会话行是字母、在聊天区是图像（用户实测）。
- *
- * `data-kind` 保留：它是 testing 2.15 的语义锚点（Task 0002 补充缺陷的回归锁靠它区分两种形态），
- * 换实现不换契约。
+ * 单个参与者的头像（Task 0082）。**头像只有唯一的来源**（2026-12-10 用户拍板 · Task 0009）：
+ * agent → `AgentAvatar`（图片优先，无图才 id 派生色 + 首字母）；user → `UserAvatar`；
+ * guest（访客无档案）→ 同 `AgentAvatar` 的无图形态（id 派生色 + 首字母，与聊天区同一判据）。
+ * 同一实体在不同位置**只是 size 不同**，渲染实现只有一套。
+ * `data-kind` / `data-participant-id` 保留：testing 2.15 的语义锚点（SRA 回归锁靠它断言两侧不同）。
  */
-function MeAvatar({ spec, size }: { spec: RowParticipant; size: number }) {
-  if (spec.kind === "user") {
+function ParticipantAvatar({ participant, size }: { participant: RowParticipant; size: number }) {
+  if (participant.kind === "user") {
     return (
-      <span data-kind="user" className="contents">
-        <UserAvatar profile={{ id: spec.id, name: spec.name, avatar: userAvatarOf(spec.avatar) }} size={size} />
+      <span data-kind="user" data-participant-id={participant.id} className="contents">
+        <UserAvatar profile={{ id: participant.id, name: participant.name, avatar: userAvatarOf(participant.avatar) }} size={size} />
       </span>
     );
   }
   return (
-    <span data-kind="agent" className="contents">
-      <AgentAvatar id={spec.id} name={spec.name} {...(spec.avatar !== undefined ? { avatar: spec.avatar } : {})} size={size} />
+    <span data-kind={participant.kind} data-participant-id={participant.id} className="contents">
+      <AgentAvatar id={participant.id} name={participant.name} {...(participant.avatar !== undefined ? { avatar: participant.avatar } : {})} size={size} />
     </span>
   );
 }
-
-function ThemAvatar({ id, name, avatar, size }: { id: string; name: string; avatar?: RowParticipantAvatar; size: number }) {
-  return <AgentAvatar id={id} name={name} avatar={avatar} size={size} />;
-}
-
 
 /**
  * 日期组头（拍板 D2）：micro 标签 + 数量 + 折叠箭头；比项目分组头轻一级

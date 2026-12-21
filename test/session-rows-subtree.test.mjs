@@ -438,3 +438,39 @@ test("S-19 【Task 0087】正向对照：tool 边与第一轮 origin 一致 → 
   const map = byId(rows);
   assert.equal(map.get("s-c")?.parentSessionId, "s-p", "真边（确实由 s-p 开出）照旧挂载");
 });
+
+// ==== Task 0082：participants 在跨 Agent 子行上的事实（本次缺陷的形态锁）====
+
+test("S-19 跨 Agent 子行的 participants = [发起方, 属主]，两个不同的 id（0082 缺陷回归锁）", async () => {
+  await fixture([
+    { agentId: "alpha", projectId: "workspace", id: "s-parent", name: "父会话",
+      entries: [
+        userEntry(),
+        childLink({ sessionId: "s-child", agentId: "beta", projectId: "lifeos", origin: "tool", toolCallId: "tc-1" }),
+      ] },
+    { agentId: "beta", projectId: "lifeos", id: "s-child", name: "子会话",
+      entries: [agentOrigin("s-parent"), userEntry()] },
+  ]);
+  // 以 alpha 打开列表（侧栏 = alpha ≠ 子行属主 beta）——旧实现按位置推断 me=侧栏，
+  // 拼成 alpha+alpha 两个相同头像；现在两侧都来自会话自身事实。
+  const rows = await sessionRowsWithChildren("alpha", "workspace");
+  const child = byId(rows).get("s-child");
+  assert.ok(child !== undefined);
+  assert.deepEqual(child.participants.map((p) => `${p.kind}:${p.id}`), ["agent:coder", "agent:beta"],
+    "子会话第 1 轮 origin 的发起方（agentOrigin 默认 coder）在前、属主在后；两侧 id 不等");
+  assert.notEqual(child.participants[0].id, child.participants[1].id,
+    "叠头像里两个 data-participant-id 不等——127 条『同一个人两个头像』的反向锁");
+});
+
+test("S-20 降级行的 participants = [属主单头像]（不读对方实体，不编名字，前端不崩）", async () => {
+  await fixture([
+    { agentId: "alpha", projectId: "workspace", id: "s-parent", name: "父",
+      entries: [childLink({ sessionId: "s-gone", agentId: "beta", projectId: "lifeos", origin: "tool", toolCallId: "tc" })] },
+    // s-gone 不存在 → 降级行
+  ]);
+  const rows = await sessionRowsWithChildren("alpha", "workspace");
+  const gone = byId(rows).get("s-gone");
+  assert.ok(gone !== undefined && gone.unreachable !== undefined);
+  assert.deepEqual(gone.participants, [{ kind: "agent", id: "beta", name: "beta" }],
+    "没有会话内容就不编参与者；name=id（读不到实体定义，与 peerOf 同口径）");
+});

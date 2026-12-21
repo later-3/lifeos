@@ -81,7 +81,7 @@ import { groupedEntriesOf, sessionEntryOf } from "./api/session-grouping";
 import { treeOf, blocksOf, subtreeCountsOf, visibleRowsOf, ancestorsOf, withAncestorsExpanded } from "./api/session-tree";
 import { readExpandedIds, writeExpandedIds } from "./api/session-tree-fold";
 import { anomalyLogEntriesOf } from "./api/session-tree-log";
-import { rowMeParticipantOf } from "./api/session-row-participants";
+import { agentParticipantOf, userParticipantOf } from "./api/session-row-participants";
 import { runningAgentsOf } from "./api/run-facts";
 import { layout } from "./design/layout";
 import { useFilePanel } from "./useFilePanel";
@@ -5048,6 +5048,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
           project: { id: project.id, name: project.name },
           text,
           at: new Date().toISOString(),
+          // 参与者事实（Task 0082）：首条消息是用户发的，乐观行同样带真实参与者。
+          ...(profile !== undefined && human !== undefined ? {
+            participants: [userParticipantOf(profile), agentParticipantOf(human)].filter((p) => p !== undefined),
+          } : {}),
         });
         optimisticRows.current.set(sid, { row: optimistic, expiresAt: Date.now() + OPTIMISTIC_TTL_MS });
         setGroups((previous) => insertRow(previous, optimistic));
@@ -5196,6 +5200,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
             project: { id: createdProject.id, name: createdProject.name },
             text,
             at: new Date().toISOString(),
+            // 参与者事实（Task 0082）：首条消息是用户发的，乐观行同样带真实参与者。
+            ...(profile !== undefined && agent !== undefined ? {
+              participants: [userParticipantOf(profile), agentParticipantOf(agent)].filter((p) => p !== undefined),
+            } : {}),
           });
           optimisticRows.current.set(sid, { row: optimistic, expiresAt: Date.now() + OPTIMISTIC_TTL_MS });
           setGroups((previous) => insertRow(previous, optimistic));
@@ -5901,28 +5909,16 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   /** 当前打开的会话：上面 `findSessionRow(groups, sessionId)` 已算好（跨项目查找，唯一一处）。 */
 
   /*
-   * 会话列表里的"我"这一方（Task 0015 · T17 修订 → Task 0002 补充缺陷再修订）：
-   * 原实现恒传用户本人——它假设"所有会话 = 用户↔对端"。但 Agent↔Agent 会话
-   * （coder 派活给 fd 产生）的两方是两个 Agent，用户没参与——叠头像却显出用户头像
-   * （2026-12-06 用户实测截图）。判定抽成纯函数 rowMeParticipantOf：
-   * 有对端（peer !== null）→ me = 当前侧栏 Agent；用户会话 → 用户本人（现状不变）。
-   * 不引入"用户 Agent"实体——用户就是用户（Task 0014 已定，不变）。
-   */
-
-  /**
-   * 会话的对端是谁（Task 0015 · T17）。
+   * 会话的对端（Task 0015 · T17；Task 0082 修订）。
    *
-   * 两种会话都要能显示"和谁在谈"：
-   * - **Agent ↔ Agent**：后端已把 `lifeos_peer` 解析成对端 id/name/avatar；
-   * - **用户 ↔ Agent**：对端就是**这个会话所属的 Agent**（会话存在 `agents/<agentId>/` 下）——
-   *   这不是猜，是存储事实（目录即归属）。
+   * 行对象的 `peer` 是**后端 join 好的对端事实**（`lifeos_peer`），对象或 null。
+   * 原来这里还有一步“回落当前侧栏 Agent”（用户↔Agent 的对端 = 会话属主，T17）——
+   * 跨 Agent 子行（0005）出现后，位置推断身份不再可靠（0082 的缺陷现场）；
+   * 且两个消费点（行 meta、header peer 段）都有 `peer != null` 守卫，回落分支从未被真正需要。删除。
+   * 行头叠头像已改读 `item.participants`（后端事实），不再经过这里。
    */
-  const peerOfSession = (sid: string) => {
-    // 任务 0005：行对象的 `peer` 是**对象或 null**（不再一处字符串一处对象）
-    const explicit = groups.flatMap((group) => group.sessions).find((item) => item.sessionId === sid)?.peer;
-    if (explicit !== null && explicit !== undefined) return explicit;
-    return agent === undefined ? undefined : { id: agent.id, name: agent.name, ...(agent.avatar !== undefined ? { avatar: agent.avatar } : {}) };
-  };
+  const peerOfSession = (sid: string) =>
+    groups.flatMap((group) => group.sessions).find((item) => item.sessionId === sid)?.peer;
 
   const folded = box.folded;
   // 图标轨常驻（VS Code Activity Bar 范式）：高亮 = 该列展开；点当前图标 = 收起；点未展开的 = 展开。
@@ -6482,13 +6478,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                               onRenameCommit={(value) => void commitRename(item, value)}
                               onRenameCancel={() => setRenaming(undefined)}
                               participants={<ParticipantToken
-                                me={rowMeParticipantOf({
-                                  hasPeer: item.peer !== null,
-                                  ...(agent !== undefined ? { sidebarAgent: { id: agent.id, name: agent.name, avatar: agent.avatar } } : {}),
-                                  ...(profile !== undefined ? { profile: { id: profile.id, name: profile.name, avatar: profile.avatar } } : {}),
-                                })}
-                                them={peer === undefined ? undefined : { id: peer.id, name: peer.name, ...(peer.avatar !== undefined ? { avatar: peer.avatar } : {}) }}
-                                showMe={item.peer !== null}
+                                participants={item.participants}
                                 ringClass={item.sessionId === sessionId ? "ring-2 ring-surface" : "ring-2 ring-sunken"} />}
                               meta={
                                 <>
@@ -6865,7 +6855,10 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 一条 lifeos 的会话会显示成 `workspace`，task 标题也拿 workspace 去查、于是只剩裸 id。
    */
   const headerSegments = buildHeaderSegments({
-    agentName: agent?.name ?? "",
+    // Task 0082（顺带核对结论）：agent 段取**打开会话的属主**，不再是侧栏 Agent。
+    // 旧取法（侧栏）在跨 Agent 子行下与 peer 相等 → peer 段被去重（peerName !== agent）→
+    // 属主从头部消失（同一处“位置推断身份”错误）。草稿态（无会话）仍回落侧栏。
+    agentName: (currentSessionItem !== undefined ? agentFor(rowAgentIdOf(currentSessionItem)) : agent)?.name ?? "",
     // 只有 Agent↔Agent 的会话才有对端（用户↔Agent 的对端就是当前 Agent，写了是重复）
     ...(currentSessionItem?.peer != null ? { peerName: currentSessionItem.peer.name } : {}),
     projectName: headerProjectName,

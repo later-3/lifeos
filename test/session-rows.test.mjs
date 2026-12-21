@@ -675,3 +675,191 @@ test("T28b 【P1-2】第 1 轮 agent origin 没有 initiatorSessionId → 父为
   const row = rows.find((r) => r.sessionId === "s-noaddr");
   assert.equal(row.parentSessionId, undefined, "没有 initiatorSessionId 就没有父（不猜）");
 });
+
+// ==== Task 0082：participants（会话行参与者的唯一事实源；前端只渲染）====
+//
+// 背景：行头「我」一侧原来按位置取（有对端 → me = 侧栏 Agent），跨 Agent 子行被拼成
+// 同一个人的两个头像（architect 列表 127 条，用户报「全是你的头像」）。
+// 现在参与者由后端从会话自身事实产出：属主恒在；对手方 = 每轮 lifeos_turn_origin
+// （排除回执轮与 schedule 轮）；老数据回落 peer；两者都无 → 只属主，不编第二个身份。
+
+const originEntry = (data, at = "2026-11-01T00:00:40.000Z") => ({
+  type: "custom", timestamp: at, customType: "lifeos_turn_origin", data,
+});
+const userMessageEntry = (at, text = "你好") => ({
+  type: "message", timestamp: at, message: { role: "user", content: [{ type: "text", text }] },
+});
+/** 属主的实体定义（readAgent 的名字/头像来源；缺这个文件时 name=id，不编）。 */
+async function writeAgentDef(home, id, extra = {}) {
+  const dir = join(home, "agents", id);
+  await mkdir(dir, { recursive: true });
+  const fileName = ["agent", "json"].join(".");
+  await writeFile(join(dir, fileName),
+    JSON.stringify({ schemaVersion: 1, id, name: extra.name ?? id, ...extra }), "utf8");
+}
+/** 用户实体（readProfile 的第一级：users/<id>/ 下的实体文件）。 */
+async function writeUserProfile(home, profile) {
+  const dir = join(home, "users", profile.id);
+  await mkdir(dir, { recursive: true });
+  const fileName = ["user", "json"].join(".");
+  await writeFile(join(dir, fileName), JSON.stringify({ schemaVersion: 1, ...profile }), "utf8");
+}
+
+test("PT-1 【老数据】无 origin 无 peer → 只有属主，不编第二个身份", async () => {
+  const { home, projectId } = await fixture([
+    { fileName: "2026-11-01T00-00-00-000Z_s-plain.jsonl",
+      content: sessionLines({ id: "s-plain", name: "普通会话", entries: [userEntry("2026-11-01T00:01:00.000Z")] }) },
+  ]);
+  await writeAgentDef(home, "lifeosagent", { name: "Host" });   // 覆写模板实体：断言与夹具自洽
+  const rows = await sessionRowsOf("lifeosagent", projectId);
+  const row = rows.find((r) => r.sessionId === "s-plain");
+  assert.deepEqual(row.participants, [{ kind: "agent", id: "lifeosagent", name: "Host" }],
+    "名字来自实体定义；实体不存在时 name=id（与 peerOf 同口径，不编名字）");
+});
+
+test("PT-2 【老数据】无 origin 有 peer → [peer, 属主]（peer 是『另一方』的既有事实）", async () => {
+  const { home, projectId } = await fixture([
+    { fileName: "2026-11-01T00-00-00-000Z_s-peer.jsonl",
+      content: sessionLines({ id: "s-peer", entries: [
+        { type: "custom", timestamp: "2026-11-01T00:00:30.000Z", customType: "lifeos_peer", data: { peerAgentId: "architect" } },
+        userEntry("2026-11-01T00:01:00.000Z"),
+      ] }) },
+  ]);
+  await writeAgentDef(home, "architect", { name: "Architect", avatar: { kind: "image", file: "avatar.webp", revision: 7 } });
+  await writeAgentDef(home, "lifeosagent", { name: "Host" });
+  clearSessionScanCache();
+  const rows = await sessionRowsOf("lifeosagent", projectId);
+  const row = rows.find((r) => r.sessionId === "s-peer");
+  assert.deepEqual(row.participants, [
+    { kind: "agent", id: "architect", name: "Architect", avatar: { kind: "image", file: "avatar.webp", revision: 7 } },
+    { kind: "agent", id: "lifeosagent", name: "Host" },
+  ], "发起方在前、属主在后；实体名与头像来自实体定义（唯一来源）");
+});
+
+test("PT-3 用户会话（origin kind=user）→ [用户实体, 属主]，用户在前；名字/头像来自 users/", async () => {
+  const { home, projectId } = await fixture([
+    { fileName: "2026-11-01T00-00-00-000Z_s-user.jsonl",
+      content: sessionLines({ id: "s-user", entries: [
+        originEntry({ kind: "user" }),
+        userMessageEntry("2026-11-01T00:01:00.000Z"),
+      ] }) },
+  ]);
+  await writeUserProfile(home, { id: "u-xu", name: "xu", avatar: { kind: "image", file: "avatar.png", revision: 5 } });
+  await writeAgentDef(home, "lifeosagent", { name: "Host" });
+  clearSessionScanCache();
+  const rows = await sessionRowsOf("lifeosagent", projectId);
+  const row = rows.find((r) => r.sessionId === "s-user");
+  assert.deepEqual(row.participants, [
+    { kind: "user", id: "u-xu", name: "xu", avatar: { kind: "image", file: "avatar.png", revision: 5 } },
+    { kind: "agent", id: "lifeosagent", name: "Host" },
+  ], "T17 的『对端=当前 Agent 不重复』已被 0082 取代（用户拍板）：用户会话行显示 用户+属主 两个头像");
+});
+
+test("PT-4 派活子会话：第 1 轮 agent 发起 + 第 2 轮另一 agent → [第一发起方, 属主, 其余]，去重保序", async () => {
+  const { home, projectId } = await fixture([
+    { fileName: "2026-11-01T00-00-00-000Z_s-child.jsonl",
+      content: sessionLines({ id: "s-child", entries: [
+        originEntry({ kind: "agent", agentId: "architect", via: "lifeos_send", initiatorSessionId: "p1", callId: "c1" }),
+        userMessageEntry("2026-11-01T00:01:00.000Z"),
+        originEntry({ kind: "agent", agentId: "reviewer", via: "lifeos_send", initiatorSessionId: "p2", callId: "c2" }, "2026-11-01T00:05:00.000Z"),
+        userMessageEntry("2026-11-01T00:06:00.000Z"),
+      ] }) },
+  ]);
+  await writeAgentDef(home, "architect", { name: "Architect" });
+  await writeAgentDef(home, "reviewer", { name: "Reviewer" });
+  clearSessionScanCache();
+  const rows = await sessionRowsOf("lifeosagent", projectId);
+  const row = rows.find((r) => r.sessionId === "s-child");
+  assert.deepEqual(row.participants.map((p) => p.id), ["architect", "lifeosagent", "reviewer"],
+    "方向链：派活方 → 执行者（属主第二位），后续对手方跟在属主后");
+  assert.equal(row.participants[0].name, "Architect", "名字来自实体名册（origin.name 只是缓存，实体缺失才回落）");
+});
+
+test("PT-5 回执轮（receipt:true）与 schedule 轮都不是对话方 → 排除后按回落规则", async () => {
+  const { home, projectId } = await fixture([
+    { fileName: "2026-11-01T00-00-00-000Z_s-receiptonly.jsonl",
+      content: sessionLines({ id: "s-receiptonly", entries: [
+        // 只有回执轮 + schedule 唤醒轮：两者都不产生参与者 → otherSides 空 → 老数据回落（无 peer → 只属主）
+        originEntry({ kind: "agent", agentId: "architect", via: "lifeos_send", initiatorSessionId: "p1", callId: "c1", receipt: true }),
+        originEntry({ kind: "schedule", agentId: "lifeosagent", scheduleId: "sc1", itemId: "S1",
+          task: { projectId: "workspace", featureId: "f1", taskId: "0001" }, seq: 1 }, "2026-11-01T00:04:00.000Z"),
+        userMessageEntry("2026-11-01T00:01:00.000Z"),
+      ] }) },
+  ]);
+  await writeAgentDef(home, "lifeosagent", { name: "Host" });   // 覆写模板实体，断言自洽
+  const rows = await sessionRowsOf("lifeosagent", projectId);
+  const row = rows.find((r) => r.sessionId === "s-receiptonly");
+  assert.deepEqual(row.participants, [{ kind: "agent", id: "lifeosagent", name: "Host" }],
+    "回执是路过（Task 0057）、唤醒源不是对话方（T1）；全排除后只剩属主，不编");
+});
+
+test("PT-6 去重：发起方就是属主自己（回声会话）→ 只剩属主一个头像", async () => {
+  const { home, projectId } = await fixture([
+    { fileName: "2026-11-01T00-00-00-000Z_s-echo.jsonl",
+      content: sessionLines({ id: "s-echo", entries: [
+        originEntry({ kind: "agent", agentId: "lifeosagent", via: "lifeos_send", initiatorSessionId: "p1", callId: "c1" }),
+        userMessageEntry("2026-11-01T00:01:00.000Z"),
+      ] }) },
+  ]);
+  await writeAgentDef(home, "lifeosagent", { name: "Host" });
+  const rows = await sessionRowsOf("lifeosagent", projectId);
+  const row = rows.find((r) => r.sessionId === "s-echo");
+  assert.deepEqual(row.participants, [{ kind: "agent", id: "lifeosagent", name: "Host" }],
+    "同一实体去重——0082 的缺陷形态就是『同一实体两个头像』，这里反向锁死");
+});
+
+test("PT-7 batch 轮递归收 origins：user + agent 都收、schedule 不收", async () => {
+  const { home, projectId } = await fixture([
+    { fileName: "2026-11-01T00-00-00-000Z_s-batch.jsonl",
+      content: sessionLines({ id: "s-batch", entries: [
+        originEntry({ kind: "batch", origins: [
+          { kind: "user" },
+          { kind: "agent", agentId: "coder", via: "room" },
+          { kind: "schedule", agentId: "lifeosagent", scheduleId: "sc1", itemId: "S1",
+            task: { projectId: "workspace", featureId: "f1", taskId: "0001" }, seq: 1 },
+        ] }),
+        userMessageEntry("2026-11-01T00:01:00.000Z"),
+      ] }) },
+  ]);
+  await writeUserProfile(home, { id: "u-xu", name: "xu" });
+  await writeAgentDef(home, "coder", { name: "Coder" });
+  clearSessionScanCache();
+  const rows = await sessionRowsOf("lifeosagent", projectId);
+  const row = rows.find((r) => r.sessionId === "s-batch");
+  assert.deepEqual(row.participants.map((p) => `${p.kind}:${p.id}`), ["user:u-xu", "agent:lifeosagent", "agent:coder"],
+    "这一批里真实说过话的人都算（房间/队列合并轮），唤醒源不算");
+});
+
+test("PT-8 guest 轮 → kind:guest，username 优先、缺则 userId（不猜真名）", async () => {
+  const { home, projectId } = await fixture([
+    { fileName: "2026-11-01T00-00-00-000Z_s-guest.jsonl",
+      content: sessionLines({ id: "s-guest", entries: [
+        originEntry({ kind: "guest", userId: "gu-1", inviteId: "inv-1" }),
+        userMessageEntry("2026-11-01T00:01:00.000Z"),
+      ] }) },
+  ]);
+  await writeAgentDef(home, "lifeosagent", { name: "Host" });
+  const rows = await sessionRowsOf("lifeosagent", projectId);
+  const row = rows.find((r) => r.sessionId === "s-guest");
+  assert.deepEqual(row.participants, [
+    { kind: "guest", id: "gu-1", name: "gu-1" },
+    { kind: "agent", id: "lifeosagent", name: "Host" },
+  ], "访客没有档案（渲染首字母）；username 缺失 → userId，不编");
+});
+
+test("PT-9 属主是用户本人的实体（human 同 id）→ user origin 不重复第二个头像", async () => {
+  const { home, projectId } = await fixture([
+    { fileName: "2026-11-01T00-00-00-000Z_s-human.jsonl",
+      content: sessionLines({ id: "s-human", entries: [
+        originEntry({ kind: "user" }),
+        userMessageEntry("2026-11-01T00:01:00.000Z"),
+      ] }) },
+  ]);
+  await writeUserProfile(home, { id: "lifeosagent", name: "主人" });
+  await writeAgentDef(home, "lifeosagent", { kind: "human", name: "主人" });
+  clearSessionScanCache();
+  const rows = await sessionRowsOf("lifeosagent", projectId);
+  const row = rows.find((r) => r.sessionId === "s-human");
+  assert.deepEqual(row.participants.map((p) => `${p.kind}:${p.id}`), ["agent:lifeosagent"],
+    "用户在自己实体名下的会话：对手方就是属主，同一实体只画一个（否则又造出双头像缺陷）");
+});

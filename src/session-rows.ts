@@ -20,6 +20,7 @@ import { classifyFailure, type FailureKind } from "./failure.ts";
 import { readGlobalProject } from "./project-registry.ts";
 import { listTasks, localDateOfIso } from "./tasks.ts";
 import { agentKindOf, readAgent } from "./agents.ts";
+import { readProfile } from "./profile.ts";
 import { runningOf } from "./session-runtime.ts";
 import { sessionViewsOf } from "./session-views.ts";
 import { findSessionFile, pendingSessions, projectIdOfSession } from "./agent-host.ts";
@@ -58,6 +59,17 @@ export type RowTask = {
   featureTitle?: string;
 };
 export type RowPeer = { kind: "agent"; id: string; name: string; avatar?: RowAvatar };
+/**
+ * 参与者（Task 0082）：会话行头叠头像的身份事实，**后端是唯一产出**，前端只渲染。
+ *
+ * 为什么在行对象上而不是让前端 join：peer 本来就是后端 join 的（同一职责）；
+ * `/api/entities` 是 owner-only，前端 join 在访客态直接失效。
+ * kind 是**渲染通道**不是哲学身份：
+ * - `"agent"`：实体在 `agents/<id>/`（含 human 实体，entityKind:"human"；头像端点同为 /api/agents/:id/avatar）；
+ * - `"user"`：用户本人（users/<id>/，头像端点 /api/profile/avatar）；
+ * - `"guest"`：外部访客（无档案，渲染首字母；聊天区 authorKind 已有同一先例）。
+ */
+export type RowParticipant = { kind: "agent" | "user" | "guest"; id: string; name: string; avatar?: RowAvatar };
 export type RowCounts = { user: number; assistant: number; toolResult: number; system: number; total: number };
 
 export type RowTime = {
@@ -115,6 +127,15 @@ export type SessionRow = {
    * 恒下发（服务端在读侧从 `agent.json` 的 `kind` 派生，缺省 ai）；类型可选只为兼容旧夹具构造点。
    */
   entityKind?: "ai" | "human";
+  /**
+   * 参与者（Task 0082）：行头叠头像的身份事实，**后端唯一产出、前端只渲染**。
+   *
+   * 组成（唯一实现在本文件的 `participantsOf()`）：属主恒在；对手方来自
+   * 每一轮 `lifeos_turn_origin`（排除回执轮与 schedule 唤醒轮）；老会话没有 origin 事实
+   * → 回落 peer；两者都无 → 只给属主，**不编第二个身份**。
+   * 顺序 = 第一轮发起方在前、属主在后（派活子行读起来是一条方向链；用户会话与现状“用户在左”一致）。
+   */
+  participants: RowParticipant[];
 };
 
 type RawEntry = {
@@ -140,6 +161,13 @@ export type ScannedSession = {
   childLinks?: ChildLink[];
   peerAgentId?: string;
   /**
+   * 每一轮**对手方**的去重清单（Task 0082，保序；空 = 没有任何 origin 事实的老会话）。
+   *
+   * 为什么在扫描时收：participants 是「这条会话里真实说过话的一方」，事实只存在于
+   * origin 条目里；同一趙扫描顺手收（不额外读盘）。排除规则见 `otherSidesOfOrigin()`。
+   */
+  otherSides?: Array<{ kind: "agent" | "user" | "guest"; id: string; name?: string }>;
+  /**
    * 房间内的 agent_session（R1-B4）：会话文件里带 `lifeos_room` custom entry（写侧是
    * `rooms/scheduler.ts` 首跑建会话时写入）。它是**事实**不是展示决定——
    * 列表取数处用它隐藏（`ordinarySessionsOf`），数据保留（按 id 精确取仍可达，R4 房间视图消费）。
@@ -160,6 +188,43 @@ export type ScannedSession = {
 };
 
 const emptyCounts = (): RowCounts => ({ user: 0, assistant: 0, toolResult: 0, system: 0, total: 0 });
+
+/** 一轮的对手方（Task 0082）：kind + id 去重键；`kind:"user"` 的 id 在组装时才解析（profile），这里用空串占位。 */
+type OtherSide = { kind: "agent" | "user" | "guest"; id: string; name?: string };
+
+/**
+ * 一条 origin 的对手方 → 收进清单（去重保序；纯函数）。
+ *
+ * 规则（02-design）：
+ * - `user` → 用户实体（id 组装时用 profile 填，空串占位去重——会话里用户侧恒只有一人）；
+ * - `agent` → 该 agentId；**`receipt:true` 的轮排除**（回执是“路过”，Task 0057）；
+ * - `guest` → 该访客（userId + username）；
+ * - `schedule` → **排除**（唤醒源不是对话方，T1：模型侧也不把它当用户/Agent）；
+ * - `batch` → 递归收 `origins`（这一批里真实说过话的人；内层排除规则同上）。
+ */
+function otherSidesOfOrigin(origin: TurnOrigin, out: OtherSide[]): void {
+  const push = (side: OtherSide): void => {
+    if (out.some((existing) => existing.kind === side.kind && existing.id === side.id)) return;
+    out.push(side);
+  };
+  if (origin.kind === "user") {
+    push({ kind: "user", id: "" });
+    return;
+  }
+  if (origin.kind === "guest") {
+    push({ kind: "guest", id: origin.userId, ...(origin.username !== undefined ? { name: origin.username } : {}) });
+    return;
+  }
+  if (origin.kind === "agent") {
+    if (origin.receipt === true) return;
+    push({ kind: "agent", id: origin.agentId, ...(origin.name !== undefined ? { name: origin.name } : {}) });
+    return;
+  }
+  if (origin.kind === "batch") {
+    for (const inner of origin.origins) otherSidesOfOrigin(inner, out);
+  }
+  // schedule：唤醒源不是对话方，不收（设计规则 + turn-origin.ts 的 T1 注释）。
+}
 
 function textOfContent(content: unknown): string {
   if (typeof content === "string") return content;
@@ -261,6 +326,8 @@ async function scanSessionFile(path: string): Promise<ScannedSession | undefined
    */
   let firstTurnOrigin: TurnOrigin | undefined;
   let sawFirstUserMessage = false;
+  // 每一轮对手方（Task 0082）：去重保序，规则见 `otherSidesOfOrigin()`。
+  const otherSides: Array<{ kind: "agent" | "user" | "guest"; id: string; name?: string }> = [];
   /*
    * 子会话边（Task 0005 · 跨 Agent 子树）：扫到就记下，循环结束后统一解析。
    *
@@ -297,11 +364,22 @@ async function scanSessionFile(path: string): Promise<ScannedSession | undefined
       }
       /*
        * 父会话：只记**首条 user 消息之前**的那条 origin（= 第 1 轮的发起方）。
-       * 已经见过 user 消息就不再覆盖 —— 那是后来的第 N 轮，与"这条会话是谁开的"无关。
+       * 已经见过 user 消息就不再覆盖 —— 那是后来的第 N 轮，与“这条会话是谁开的”无关。
        */
       if (entry.customType === TURN_ORIGIN_ENTRY && !sawFirstUserMessage) {
         const parsed = parseOrigin(entry.data as StoredOrigin | undefined);
         if (parsed !== undefined) firstTurnOrigin = parsed;
+      }
+      /*
+       * 参与者（Task 0082）：另起一段收**全部** origin 的对手方（去重保序，见 otherSidesOfOrigin）。
+       *
+       * 为什么不复用上面的 firstTurnOrigin：那只覆盖第 1 轮，遇到“用户先开会话、
+       * 后来又被别的 Agent 派过活”就漏；也不改它的 `!sawFirstUserMessage` 判据 ——
+       * 父会话/会话树（parentSessionId）依赖它（test/session-rows-subtree.test.mjs 是它的锁）。
+       */
+      if (entry.customType === TURN_ORIGIN_ENTRY) {
+        const parsed = parseOrigin(entry.data as StoredOrigin | undefined);
+        if (parsed !== undefined) otherSidesOfOrigin(parsed, otherSides);
       }
       if (entry.customType === PEER_ENTRY && typeof entry.data?.peerAgentId === "string") peerAgentId = entry.data.peerAgentId;
       // 房间内的 agent_session（R1-B4）：扫到就记 roomId。形状不对不猜（与 active_scope 同一纪律）。
@@ -385,6 +463,8 @@ async function scanSessionFile(path: string): Promise<ScannedSession | undefined
       ? { childLinks: childLinksOf(childLinkEntries, { ...(parentSessionId !== undefined ? { ownParentSessionId: parentSessionId } : {}) }) }
       : {}),
     ...(peerAgentId !== undefined ? { peerAgentId } : {}),
+    // 参与者事实（Task 0082）：有 origin 事实才带；老会话缺失 = 组装时走 peer 回落。
+    ...(otherSides.length > 0 ? { otherSides } : {}),
     ...(roomSessionOf !== undefined ? { roomId: roomSessionOf } : {}),
     ...(failing !== undefined ? { failure: failing } : {}),
   };
@@ -593,6 +673,16 @@ type RowAssembly = {
   unread: Map<string, { completedAt?: string; state?: string; failureKind?: string; failureDetail?: string }>;
   /** 属主实体种类（T2 · 0061）：一次组装读一次 agent.json 的 kind（缺省 ai）。 */
   entityKind: "ai" | "human";
+  /**
+   * 属主参与者（Task 0082）：名字/头像取自同一次 readAgent（缺名字 → id，不编）；
+   * kind 恒 "agent"（渲染通道：头像在 agents/<id>/，AgentAvatar 唯一来源——含 human 实体）。
+   */
+  owner: RowParticipant;
+  /**
+   * 用户实体参与者（Task 0082；readProfile 三级回落恒返回形状）。
+   * 属主就是用户本人的实体（human 且 id 相同）时省——同一实体不重复第二个头像。
+   */
+  userParticipant: RowParticipant | undefined;
   now: number;
 };
 
@@ -606,15 +696,23 @@ async function assemblyOf(agentId: string, projectId: string, now: number): Prom
   const project = await projectOf(projectId);
   if (project === undefined) return undefined;   // 项目目录异常（manifest 缺失）：不编一个 {id, name:id}
   const tasks = await taskIndexOf(agentId, projectId);
-  // 属主实体种类（T2 · 0061）：读一次 agent.json，缺省 ai（与 `agentKindOf` 同一判据，不在这里再写一份）。
-  const entityKind = agentKindOf(await readAgent(agentId).catch(() => undefined) ?? {});
+  // 属主实体（T2 · 0061 + Task 0082）：读一次 agent.json，kind 缺省 ai；名字/头像一并带出（参与者用）。
+  const ownerDef = await readAgent(agentId).catch(() => undefined);
+  const entityKind = agentKindOf(ownerDef ?? {});
+  const ownerAvatar = (ownerDef as { avatar?: RowAvatar } | undefined)?.avatar;
+  const owner: RowParticipant = { kind: "agent", id: agentId, name: ownerDef?.name ?? agentId, ...(ownerAvatar !== undefined ? { avatar: ownerAvatar } : {}) };
+  // 用户实体（Task 0082）：一次组装读一次；属主就是用户本人时省（同一实体不重复第二个头像）。
+  const profile = await readProfile(resolveHome());
+  const userParticipant: RowParticipant | undefined = entityKind === "human" && owner.id === profile.id
+    ? undefined
+    : { kind: "user", id: profile.id, name: profile.name, ...(profile.avatar !== undefined ? { avatar: profile.avatar } : {}) };
   const running = new Map(runningOf(agentId).map((entry) => [entry.sessionId, entry] as const));
   const unread = new Map(
     // 未读带 `state`：失败与成功分别判断（Task 0005 · 2026-11-04）。
     // 绝不能只用 `completedAt` —— 一个会话可能失败多次后成功，那样失败会被成功覆盖。
     sessionViewsOf().unread().map((item) => [`${item.agentId}\u0000${item.sessionId}`, item] as const),
   );
-  return { project, tasks, readFeatureTitle: createFeatureTitleReader(), running, unread, entityKind, now };
+  return { project, tasks, readFeatureTitle: createFeatureTitleReader(), running, unread, entityKind, owner, userParticipant, now };
 }
 
 /**
@@ -658,6 +756,57 @@ async function loadProjectRows(
   return { scanned, rows: await rowsOfScanned(agentId, assembly, scanned, options) };
 }
 
+/** peer 解析结果 → 参与者（渲染通道恒 agent；同一 peerCache，不产生第二处身份来源）。 */
+function participantFromPeer(peer: RowPeer): RowParticipant {
+  return { kind: "agent", id: peer.id, name: peer.name, ...(peer.avatar !== undefined ? { avatar: peer.avatar } : {}) };
+}
+
+/**
+ * 参与者的**唯一组装实现**（Task 0082；行头叠头像的事实源，前端只渲染）。
+ *
+ * | 有轮次事实（otherSides） | 有 peer | participants |
+ * |---|---|---|
+ * | 有 | — | 第一轮发起方 + 属主（去重后可能只剩属主） |
+ * | 无 | 有 | `[peer, 属主]`（peer 是“另一方”的既有事实） |
+ * | 无 | 无 | `[属主]`（只画一个，**不编第二个身份**） |
+ *
+ * 顺序 = 第一轮发起方在前、属主在后：用户会话与现状“用户在左”一致；派活子行读成方向链。
+ */
+async function participantsOf(input: {
+  scanned: Pick<ScannedSession, "otherSides" | "peerAgentId">;
+  owner: RowParticipant;
+  userParticipant: RowParticipant | undefined;
+  agentOf: (agentId: string) => Promise<RowPeer>;
+}): Promise<RowParticipant[]> {
+  const { owner, userParticipant, agentOf } = input;
+  const dedupe = (list: RowParticipant[]): RowParticipant[] => {
+    const seen = new Set<string>();
+    const out: RowParticipant[] = [];
+    for (const participant of list) {
+      const key = `${participant.kind}\u0000${participant.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(participant);
+    }
+    return out;
+  };
+  const others = input.scanned.otherSides ?? [];
+  if (others.length === 0) {
+    // 老数据回落：peer 是“另一方”的既有事实；两者都无 → 只属主（不编第二个身份）。
+    if (input.scanned.peerAgentId === undefined) return [owner];
+    return dedupe([participantFromPeer(await agentOf(input.scanned.peerAgentId)), owner]);
+  }
+  const resolved: RowParticipant[] = [];
+  for (const side of others) {
+    if (side.kind === "agent") resolved.push(participantFromPeer(await agentOf(side.id)));
+    else if (side.kind === "guest") resolved.push({ kind: "guest", id: side.id, name: side.name ?? side.id });
+    else if (userParticipant !== undefined) resolved.push(userParticipant);
+    // userParticipant === undefined：属主就是用户本人（human 且同 id），同一实体不重复第二个头像。
+  }
+  if (resolved.length === 0) return [owner];
+  return dedupe([resolved[0]!, owner, ...resolved.slice(1)]);
+}
+
 /** 扫描结果 → 行（唯一的行组装实现；本列表与跨 Agent 都走它）。 */
 async function rowsOfScanned(
   agentId: string,
@@ -665,7 +814,7 @@ async function rowsOfScanned(
   scanned: readonly ScannedSession[],
   options: SessionRowsOptions,
 ): Promise<SessionRow[]> {
-  const { project, tasks, readFeatureTitle, running, unread, entityKind, now } = assembly;
+  const { project, tasks, readFeatureTitle, running, unread, entityKind, owner, userParticipant, now } = assembly;
   const peerCache = new Map<string, RowPeer>();
   const rows: SessionRow[] = [];
   for (const item of scanned) {
@@ -705,6 +854,16 @@ async function rowsOfScanned(
         ? { ...taskEntry, featureId: taskFeatureId, ...(featureTitle !== undefined ? { featureTitle } : {}) }
         : null,
       peer: item.peerAgentId !== undefined ? await peerOf(item.peerAgentId, peerCache) : null,
+      /*
+       * 参与者（Task 0082）：事实驱动的行头叠头像身份，唯一实现在 participantsOf()。
+       * 同一趟组装内对手方 agent 解析与 peer 共用 peerCache（不逐行重读）。
+       */
+      participants: await participantsOf({
+        scanned: item,
+        owner,
+        userParticipant,
+        agentOf: (peerAgentId) => peerOf(peerAgentId, peerCache),
+      }),
       ...(item.parentSessionId !== undefined ? { parentSessionId: item.parentSessionId } : {}),
       counts: item.counts,
       time: {
@@ -929,6 +1088,8 @@ function degradedRowOf(input: {
     project: project ?? { id: "", name: "" },
     task: null,
     peer: null,
+    // 降级行没有会话内容 → 参与者只给属主，且不读它的实体（读不到，name=id 不编）；前端单头像不崩（Task 0082）。
+    participants: [{ kind: "agent", id: agentId, name: agentId }],
     ...(parent !== undefined ? { parentSessionId: parent } : {}),
     unreachable: `这条子会话（${agentId}）取不到：会话文件已被删除，或该 Agent 已归档`,
     counts: emptyCounts(),

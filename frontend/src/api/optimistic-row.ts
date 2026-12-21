@@ -50,6 +50,11 @@ export type OptimisticRowInput = {
   text: string;
   /** 这一行插入的时刻（ISO 字符串；`time.lastActivityAt` 用它，排序立刻到最前）。 */
   at: string;
+  /**
+   * 参与者事实（Task 0082）：乐观行的首条消息作者（用户发起）+ 属主。
+   * 调用点知道 profile/agent 实体时给出（与会话行头同一份事实）；缺省空数组（服务端行到达后整体替换）。
+   */
+  participants?: SessionItem["participants"];
 };
 
 /**
@@ -66,6 +71,8 @@ export function optimisticRowOf(input: OptimisticRowInput): SessionItem {
     project: { id: input.project.id, name: input.project.name, ...(input.project.icon !== undefined ? { icon: input.project.icon } : {}) },
     task: null,
     peer: null,
+    // 参与者事实（Task 0082）：调用点给真实实体时带上；空数组 = 还没有解析到实体，不编。
+    participants: input.participants ?? [],
     counts: { user: 0, assistant: 0, toolResult: 0, system: 0, total: 0 },
     time: { createdAt: input.at, lastActivityAt: input.at, fileModifiedAt: input.at },
     activity: { state: "idle" },
