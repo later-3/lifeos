@@ -6,6 +6,7 @@ import { bootstrapMemoryCoreFull } from "@memtensor/memos-local-plugin/dist/core
 import { resolveHome as memosResolveHome } from "@memtensor/memos-local-plugin/dist/core/config/index.js";
 import { memoryRuntimeConfig, writeMemoryConfig } from "./config.ts";
 import { roleKey, storeRoot, type MemoryRole } from "./roles.ts";
+import { assertRuntimeAccessAllowed } from "../migrations/scope.ts";
 
 // 记忆运行时目录（DB/日志/守护/技能缓存）是自动生成的，但协议要求每个目录有说明文件；
 // 由创建者补一份，避免 home:check 把"程序生成的数据目录"当成结构缺口。
@@ -25,6 +26,7 @@ export type MemoryStore = {
 const stores = new Map<string, Promise<MemoryStore>>();
 
 export function storeFor(role: MemoryRole): Promise<MemoryStore> {
+  assertRuntimeAccessAllowed("storeFor"); // files 迁移段不得碰记忆库（Task 0001 · P1）
   const key = roleKey(role);
   const existing = stores.get(key);
   if (existing !== undefined) return existing;

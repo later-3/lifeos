@@ -12,6 +12,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { resolveHome } from "../home.ts";
 import { log } from "../logging.ts";
+import { assertRuntimeAccessAllowed } from "../migrations/scope.ts";
 
 /** `state/` 的说明文件内容（已有则不覆盖：`wx`）。 */
 const STATE_NOTE = `# state/（运行数据）
@@ -159,6 +160,7 @@ export function guestDbPath(home: string = resolveHome()): string {
  * 由路由层转成 500 并记日志 —— 静默返回一个空库会让"邀请码突然全没了"变成不可解释的事故。
  */
 export function openGuestDb(home: string = resolveHome()): DatabaseSync {
+  assertRuntimeAccessAllowed("openGuestDb"); // files 迁移段不得打开运行库（Task 0001 · P1）
   const path = guestDbPath(home);
   if (opened !== undefined && opened.path === path) return opened.db;
   closeGuestDb();

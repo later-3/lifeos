@@ -35,7 +35,7 @@ async function booted() {
     JSON.stringify({ id: "xu", name: "改名之前", createdAt: "2026-12-01T00:00:00Z" }), "utf8");
   const { server, base } = await startOn(home);
   const owner = ensureOwnerUser();
-  await runIdentityMigration(home);
+  await runIdentityMigration(home, { ownerId: owner.id });
   return { server, base, home, ownerId: owner.id, close: async () => { await server.close(); await rmTree(home); } };
 }
 import { startOn } from "./server-harness.mjs";
