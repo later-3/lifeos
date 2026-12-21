@@ -28,6 +28,7 @@
 | 新参考场景 | `.lifeos/projects/lifeos/knowledge/references/baseline.md`：找不到场景行先补行（新项目同时登记进同目录 `index.md`），**不许用"行业惯例"当依据** |
 | **README / 配图 / 宣传片素材** | `scripts/readme-studio/MAINTAINING.md`（维护流程 + 门禁 + 5 个反面案例 + 症状→原因）→ `DIRECTOR.md`（素材怎么演）→ `AGENTS.md`（工具箱怎么跑、坑） |
 | 远程访问 | 公开机制 `.lifeos/projects/lifeos/knowledge/architecture/remote-access.md`；本机运维记录 `~/.lifeos/projects/lifeos/runbook/`（仅本机，不进仓库） |
+| 主机间同步 / 入口切换（Mac ↔ pop-os） | 脚本自带头注与判据 `scripts/host-sync.mjs`（双向三方对齐 + freeze 不杀）、`scripts/host-switch.mjs`（改 hk Caddy 的 /api 上游 + bootId 验证）；判定在 `*-core.mjs`，单测 `test/host-sync.test.mjs` / `test/host-switch.test.mjs`；设计与边界在 architect 的 0016 `02-design.md` §2.3/§2.4/§3.2/§3.3/§9 |
 | 还没实现的东西 | `.lifeos/projects/lifeos/todo/todo.md` 一句话登记；实现后删除登记，把事实写进对应文档 |
 | Task / 协作机制 | 协议 §3.7（Task 与类型）、§7（会话与指针）、§11（提升与维护）；类型规则在 `~/.lifeos/interaction-harness/task-types/<类型>/AGENTS.md` |
 | 代码规范总目录 | `.lifeos/projects/lifeos/specs/code/AGENTS.md`（五环节归口边界；按上表各行分别进入对应正文） |

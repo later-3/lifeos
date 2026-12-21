@@ -95,6 +95,8 @@ export function drainingForMs(): number | undefined {
 let frozen = false;
 /** 冻结开始的时刻：用于诊断与超时兜底。 */
 let frozenSince: number | undefined;
+/** 这一轮冻结的 TTL（默认借用排空的值；`0` = 不自动过期）。 */
+let frozenTtl: number = 0;
 
 /**
  * 冻结多久之后自动失效。**借用排空的值，不另造一个数**（协议 §3.13）：
@@ -103,9 +105,24 @@ let frozenSince: number | undefined;
  */
 export const FREEZE_TTL_MS = DRAIN_TTL_MS;
 
-export function setFrozen(value: boolean): void {
+/**
+ * 冻结。`ttlMs` 默认 `FREEZE_TTL_MS`（60s，发布窗口的旧语义不变）；**`0` = 不自动过期**。
+ *
+ * 为什么需要“不自动过期”（2026-12-18 · Task 0070 实测）：多端切换的单写者要求**非活跃端长期保持冻结**，
+ * 而 60s 兜底会让它一分钟后自己恢复受理 → 回落到两个写者（日志：
+ * `expireFreezeIfStale 冻结超时：没有进程来重启，已恢复受理 {ttlMs: 60000}`）。
+ * 旧的“闸没解除会把人卡在 503”这个担忧仍然成立，所以**默认值不动**，只有明确传入 `0` 的调用方（切换工具）
+ * 才承担“可能永远冻住”的责任——它同时提供了反序解冻（切回时 unfreeze）这条活路。
+ */
+export function setFrozen(value: boolean, ttlMs: number = FREEZE_TTL_MS): void {
   frozen = value;
   frozenSince = value ? Date.now() : undefined;
+  frozenTtl = value ? ttlMs : 0;
+}
+
+/** 当前冻结批准时长（`/api/runtime` 诊断用；未冻结时为 `undefined`）。 */
+export function frozenTtlMs(): number | undefined {
+  return frozen ? frozenTtl : undefined;
 }
 
 /** 纯查询：是否冻结（不做过期处理，过期由 expireFreezeIfStale 统一处理，便于记录日志）。 */
@@ -118,8 +135,9 @@ export function isFrozen(): boolean { return frozen; }
  */
 export function expireFreezeIfStale(now = Date.now()): number | undefined {
   if (!frozen || frozenSince === undefined) return undefined;
+  if (frozenTtl <= 0) return undefined; // 0 = 调用方明确要求“不自动过期”（切换工具冻非活跃端）
   const forMs = now - frozenSince;
-  if (forMs <= FREEZE_TTL_MS) return undefined;
+  if (forMs <= frozenTtl) return undefined;
   frozen = false;
   frozenSince = undefined;
   return forMs;

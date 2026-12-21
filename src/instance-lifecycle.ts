@@ -79,12 +79,12 @@ export interface RestartIo {
   /** node_modules 是否为软链（worktree 场景）——真机 P4 发现：此时 install 会试图重装主仓依赖，必须跳过。 */
   nodeModulesSymlinked(): boolean;
   /** 重启 pending（Task 0013）：杀进程前写，新实例启动时唤醒 life agent。 */
-  writePendingRestart(pending: { task: string | null; initiator: { kind: "agent" | "user"; id: string }; oldPid: number | null; at: number }): void;
+  writePendingRestart(pending: { task: string | null; initiator: { kind: "agent" | "user"; id: string }; oldPid: number | null; at: number; projectId?: string; featureId?: string; taskId?: string; initiatorAgentId?: string; initiatorSessionId?: string }): void;
 }
 
 export const WARMUP_TIMEOUT_MS = 20_000;
 
-export async function executeRestart(io: RestartIo, input: { source: string; skipBuild: boolean; dryRun: boolean; port: number; repoRoot: string; task?: string | null; initiator?: { kind: "agent" | "user"; id: string } }): Promise<RestartResult> {
+export async function executeRestart(io: RestartIo, input: { source: string; skipBuild: boolean; dryRun: boolean; port: number; repoRoot: string; task?: string | null; initiator?: { kind: "agent" | "user"; id: string }; projectId?: string; featureId?: string; taskId?: string; initiatorAgentId?: string; initiatorSessionId?: string }): Promise<RestartResult> {
   const mode = detectMode(io, input.port);
   const plan = buildRestartPlan({ mode, skipBuild: input.skipBuild, source: input.source });
   const startedAt = io.now();
@@ -171,6 +171,11 @@ export async function executeRestart(io: RestartIo, input: { source: string; ski
       initiator: input.initiator ?? { kind: "agent", id: "unknown" },
       oldPid: oldPid ?? null,
       at: io.now(),
+      ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+      ...(input.featureId !== undefined ? { featureId: input.featureId } : {}),
+      ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+      ...(input.initiatorAgentId !== undefined ? { initiatorAgentId: input.initiatorAgentId } : {}),
+      ...(input.initiatorSessionId !== undefined ? { initiatorSessionId: input.initiatorSessionId } : {}),
     });
     record("pending-written", { initiator: input.initiator ?? { kind: "agent", id: "unknown" }, oldPid: oldPid ?? null });
   } catch (error) {

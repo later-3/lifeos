@@ -13,8 +13,13 @@ export type PendingWakeDeps = {
   now(): number;
   /** 被唤醒的 Agent（life agent）。 */
   lifeAgentId: string;
-  /** 给它开一条会话来跑这次唤醒（一般是新建/复用 workspace 会话）。 */
-  createSession(lifeAgentId: string): Promise<string>;
+  /**
+   * 新建会话（**只在发起会话不可用时**）：必须落在同一 project/feature/task 坐标上。
+   * 第一个参数是 pending，调用方据此决定 cwd 与 scope。
+   */
+  createSession(lifeAgentId: string, pending: PendingRestart): Promise<string>;
+  /** 发起会话还在不在（Task 0016）：在就复用它，上下文与坐标都现成。 */
+  sessionExists?(lifeAgentId: string, sessionId: string): Promise<boolean>;
   /** 跑一轮（真实现 = `runTurn`）。 */
   runTurn(lifeAgentId: string, sessionId: string, text: string, input: { origin: { kind: "agent"; agentId: string } }): Promise<unknown>;
   /** 记一行 `instance-restarts.jsonl`（与 runner 同一个文件）。 */
@@ -42,7 +47,15 @@ export async function wakePendingRestart(deps: PendingWakeDeps): Promise<Pending
 
   // 先落"已唤醒"（幂等闸），再唤醒。
   markPendingWoken(deps.home, decision.pending, deps.now());
-  const sessionId = await deps.createSession(deps.lifeAgentId);
+  /*
+   * Task 0016：**优先复用发起会话**（`initiatorSessionId`）。旧行为是新建一个 workspace 会话——
+   * 上下文全空、project/feature/task 都不对，回执也落错地方。会话不可用才新建，且必须同坐标。
+   */
+  const wanted = decision.pending.initiatorSessionId;
+  const reusable = wanted !== undefined && deps.sessionExists !== undefined
+    ? await deps.sessionExists(deps.lifeAgentId, wanted).catch(() => false)
+    : false;
+  const sessionId = reusable ? wanted as string : await deps.createSession(deps.lifeAgentId, decision.pending);
   const text = pendingWakeText(decision.pending);
   const origin = decision.pending.initiator.kind === "agent"
     ? { kind: "agent" as const, agentId: decision.pending.initiator.id }
@@ -68,7 +81,21 @@ export async function wakePendingRestartAtStartup(home: string): Promise<void> {
     home,
     now: () => Date.now(),
     lifeAgentId: LIFE_AGENT_ID,
-    createSession: (agentId) => createSession(agentId, resolveHome(), "workspace"),
+    // 发起会话不可用才建：落在 pending 的坐标上（project/feature/task），不落到空 workspace。
+    createSession: async (agentId, pending) => createSession(
+      agentId,
+      resolveHome(),
+      pending.projectId ?? "workspace",
+      undefined,
+      // scope 要么两个都给、要么都不给（类型与坐标语义都要求成对）。
+      pending.featureId !== undefined && pending.taskId !== undefined
+        ? { featureId: pending.featureId, taskId: pending.taskId }
+        : undefined,
+    ),
+    sessionExists: async (agentId, sessionId) => {
+      const { sessionExists } = await import("./agent-host.ts");
+      return sessionExists(agentId, sessionId);
+    },
     runTurn: (agentId, sessionId, text, input) => runTurn(agentId, sessionId, text, input),
     record: (entry) => {
       try { appendFileSync(jsonl, JSON.stringify({ ts: Date.now(), task: "0013", ...entry }) + "\n"); } catch { /* 日志失败不阻断启动 */ }

@@ -54,6 +54,7 @@ export const TOOL_POLICY: readonly ToolPolicy[] = [
   all("lifeos_task_create", "建自己的 task 是默认能力；跨 Agent 建 task 是独立的 lifeos_task_create_other（admin 档、可授予）"),
   admin("lifeos_task_create_other", "跨 Agent 建 task 是越权动作 → 独立工具，默认只有管理员能用"),
   admin("lifeos_merge", "把工作区合回 main 并删工作区——对「合并只由用户触发」的受控例外"),
+  admin("lifeos_home_install", "家目录同步（模板 → 家目录）：默认 dry-run、单向；执行层另有 life agent 硬校验（Task 0015）"),
   admin("lifeos_instance_doctor", "实例体检（只读）：错版/端口/孤儿实例/残留进程——restart 的 preflight（Task 0009）"),
   admin("lifeos_instance_restart", "重启用户实例：能 kill 进程、能停服——执行层另有 life agent 硬校验（Task 0009）"),
   all("lifeos_task_list"),

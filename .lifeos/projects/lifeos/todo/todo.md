@@ -650,3 +650,19 @@
   要做（先量后改，不拍脑袋定数）：① 统计现有 schedule 的实际运行次数分布；② 给"检测类"调度加
   **最长运行次数/截止时间**（到期自动 paused + 通知创建者）；③ 文档写清"检测类调度应自带完成条件与自删除"，
   这条 FD 已经按纪律做了，缺的是**系统兜底**。触发：#204（测试豁免）落地后一起做。
+- [ ] #208（2026-12-18 · Agent 设计 feature 调研时发现）**装配漏了「Agent 默认 workspace 的 specs」——协议定了、代码没接**
+  **事实（A 类，两处可核）**：
+  - 协议说：`interaction-harness/protocol-reference.md:17`「Agent 本身不设飞轮和案例。它的经验与案例放在它的默认 workspace 下（§4.4）」；`:99`「默认 workspace 与其他项目的结构完全相同。飞轮、概念空间、案例、规范、工具、知识库、待办、默认 Task，都在它下面」。
+  - 代码做：`src/assembly.ts:194-205` 的 `specRoots` 只有五条——共享 workspace、共享 project（当前 pid）、Agent × 当前项目、feature、Task。**没有 `agents/ID/projects/workspace/specs`**。
+  - 后果：在 lifeos 项目里干活时，Agent 默认 workspace 的 specs 一份都不加载。实测代价：为 architect 写的 `requirement-flow` 正文放在默认 workspace，在 lifeos 项目里读不到，只能再在 `agents/architect/projects/lifeos/specs/` 放一份指针。
+  **同族第 3 次**：① feature 层 specs（Task 0064 修）② `agents/ID/skills/` 不在 Pi 扫描位置（0 装配，旧 #81）③ 本条。
+  **根因（不是"又漏一条"，是对账断了）**：承载位清单有两份——协议文本（§4.3/§4.4 说有哪些层）与代码数组（`specRoots` 手写），两者之间没有门禁对账 → 必然漂移。
+  **要做什么**：
+  1. `specRoots` 补一条「Agent 默认 workspace」→ `agents/ID/projects/workspace/specs`；顺序按协议 §4.3「私有优先」先与用户确认（候选：放在「Agent × 项目」之前）；
+  2. **加门禁（比补路径重要）**：`test/assembly-layers.test.mjs` 断言「协议 §4.3 声明的每一层都在 `specRoots` 里」——防第四次；
+  3. 顺带核对 `agents/ID/projects/workspace/` 下 `knowledge/ cases/ tools/ todo/` 是否也有同类「目录在、装配不给索引」的漂移（本次只确认 specs）。
+  **判据**：在 lifeos 项目里跑的会话，其装配输出能列出「Agent 默认 workspace」这一层；把该条从 `specRoots` 删掉 → 门禁用例必红。
+- [ ] #209（2026-12-18 · 同上，同族第 2 次未修）**`agents/ID/skills/` 不在 Pi 的扫描位置 → 11 篇 SKILL 0 装配**
+  事实：`ls ~/.lifeos/agents/*/skills/*/SKILL.md` → 11 篇；`grep -rn -i skill src/ --include=*.ts` → 6 条全是 memory runtime 路径；`src/agent-host.ts:272` 的 `agentDir` = `~/.lifeos/config`，那里没有 `skills/`；Pi 只扫 `~/.agents/skills/`、项目 `.agents/skills/`、agentDir 下的 `skills`（`pi-coding-agent/docs/skills.md`）。
+  **修法**：`createHostedResourceLoader` 用 Pi 的 `skillsOverride` 合并四来源（Agent 层 / Agent×项目 / 共享项目 / 共享 workspace），同名先到先得 + collision 日志；`home-check` 加一条「SKILL.md 能解析出 name + description」（Pi 规则：无 description 不加载）。
+  **判据**：新会话的 available_skills 能看到 Agent 层 skill；`/skill:name` 可用；摘掉 override → 用例必红。

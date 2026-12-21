@@ -34,6 +34,17 @@ export const SYNC_SCOPES = ["interaction-harness", "projects"] as const;
 /** 在 `projects/` 下**只**同步这一层子目录（其余的都在家目录里是活数据）。 */
 export const SYNC_PROJECT_SUBDIRS = ["specs"] as const;
 
+/**
+ * 项目层**单文件**白名单（Task 0017）：**装配/骨架会读、但改动只发生在家目录之外**的那几份。
+ *
+ * 为什么必须有它：`concept-space.md` / `flywheel.md` 此前不在同步范围 → 仓库里新增的词
+ * **装不进 `~/.lifeos`**，所有 Agent 都读不到（"写了 ≠ 被读到"的又一次，Task 0017）。
+ *
+ * 为什么不凭猜加：只收「模板里有、且 Agent 会读」的三份；`sessions/` `tasks/` `memory/` 等
+ * 是**家目录里的活数据**，绝不能同步（家目录的那份更新）。
+ */
+export const SYNC_PROJECT_FILES = ["AGENTS.md", "concept-space.md", "flywheel.md"] as const;
+
 export type SyncAction = "create" | "overwrite" | "same";
 
 export type SyncEntry = {
@@ -75,6 +86,12 @@ async function collectScoped(root: string): Promise<string[]> {
     if (!project.isDirectory()) continue;
     for (const sub of SYNC_PROJECT_SUBDIRS) {
       out.push(...await walk(root, join("projects", project.name, sub)));
+    }
+    // Task 0017：项目层单文件（concept-space / flywheel / AGENTS）也在同步面里。
+    for (const file of SYNC_PROJECT_FILES) {
+      const rel = join("projects", project.name, file);
+      const info = await stat(join(root, rel)).catch(() => undefined);
+      if (info?.isFile() === true) out.push(rel);
     }
   }
   return out;

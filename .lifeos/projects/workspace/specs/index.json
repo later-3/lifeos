@@ -10,6 +10,14 @@
       "path": "agent-universal/agent-universal.md"
     },
     {
+      "id": "user-questions",
+      "path": "agent-universal/user-questions.md"
+    },
+    {
+      "id": "async-return",
+      "path": "agent-universal/async-return.md"
+    },
+    {
       "id": "research",
       "path": "research/research.md"
     },

@@ -24,6 +24,14 @@ export type PendingRestart = {
   task: string | null;
   /** 发起方：origin 的 agentId 或 user。 */
   initiator: { kind: "agent" | "user"; id: string };
+  /* Task 0016：**全坐标** —— 唤醒要回到发起会话里，不能新建一个空 workspace 会话。 */
+  projectId?: string;
+  featureId?: string;
+  taskId?: string;
+  /** 发起这次重启的 Agent（= 调工具的那只），回执按它分流。 */
+  initiatorAgentId?: string;
+  /** 发起会话；可用时唤醒直接复用它（上下文/坐标都在）。 */
+  initiatorSessionId?: string;
   /** 被杀进程的 pid。 */
   oldPid: number | null;
   /** 写入时刻（ms）。 */
@@ -56,6 +64,11 @@ export function readPendingRestart(home: string): PendingRestart | undefined {
       schemaVersion: 1,
       task: typeof parsed.task === "string" && parsed.task.trim() !== "" ? parsed.task.trim() : null,
       initiator: { kind: initiator.kind, id: initiator.id.trim() },
+      ...(typeof parsed.projectId === "string" && parsed.projectId.trim() !== "" ? { projectId: parsed.projectId.trim() } : {}),
+      ...(typeof parsed.featureId === "string" && parsed.featureId.trim() !== "" ? { featureId: parsed.featureId.trim() } : {}),
+      ...(typeof parsed.taskId === "string" && parsed.taskId.trim() !== "" ? { taskId: parsed.taskId.trim() } : {}),
+      ...(typeof parsed.initiatorAgentId === "string" && parsed.initiatorAgentId.trim() !== "" ? { initiatorAgentId: parsed.initiatorAgentId.trim() } : {}),
+      ...(typeof parsed.initiatorSessionId === "string" && parsed.initiatorSessionId.trim() !== "" ? { initiatorSessionId: parsed.initiatorSessionId.trim() } : {}),
       oldPid: typeof parsed.oldPid === "number" && Number.isInteger(parsed.oldPid) ? parsed.oldPid : null,
       at: parsed.at,
       ...(typeof parsed.wokeAt === "number" && Number.isFinite(parsed.wokeAt) ? { wokeAt: parsed.wokeAt } : {}),
@@ -103,13 +116,16 @@ export function pendingWakeText(pending: PendingRestart): string {
     "【系统唤醒】上一次重启（instance_restart）在进程被杀前留下了未完成的回执。",
     `- 任务：${task}`,
     `- 发起方：${who}`,
+    `- 坐标：project=${pending.projectId ?? "未知"} feature=${pending.featureId ?? "未知"} task=${pending.taskId ?? "未知"}`,
     `- 旧 pid：${pending.oldPid ?? "未知"}；写入时刻：${new Date(pending.at).toISOString()}`,
     "",
-    "请做三件事：",
-    "1) 跑 lifeos_instance_doctor，确认实例健康（D1 版本错版应为 ok）；",
-    "2) 读 state/instance-restarts.jsonl 的最后一行，确认那次重启的终态（verify ok / failed）；",
-    `3) 用 lifeos_send({session:{kind:"back"}}) 把结论回执给发起方（${who}）。`,
+    "请做三件事（**只报事实与路径，不替请求方下“验收通过”的结论**）：",
+    "1) 跑 lifeos_instance_doctor，记录 D1/端口等实际结果；",
+    "2) 读重启记录文件的最后一行（路径见下），记录那次重启的终态原文（verify ok / failed + 原因）；",
+    "3) 用 lifeos_send({session:{kind:\"back\"}}) 把**事实与路径**回给发起方：新 pid、main sha、verify 原文、记录文件路径。",
     "",
+    "记录文件：<LIFEOS_HOME>/state/instance-restarts.jsonl",
+    "不要写“验收通过/升级成功”这类判断——那是请求方（或用户）看到事实后自己下。",
     "提醒：pending 只唤醒这一次；回执发出后系统会删除它。",
   ].join("\n");
 }
