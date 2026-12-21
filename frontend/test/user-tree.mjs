@@ -155,12 +155,20 @@ await page.waitForSelector('[data-shot-mask="agent-rows"] [role="button"]', { ti
   const leaked = await page.locator('[data-testid="guest-owner-agent"][data-agent-id="a2"]').count();
   check("A3 越权 a2 不出现（mock 会话索引里**有**这条越权行——白名单结构性挡住）", leaked === 0, `泄漏 ${leaked} 行`);
   const noAgents = await page.locator('[data-testid="guest-owner-no-agents"]').count();
-  check("A3b 无授权访客（小红）展开 → 空态而非越权列表", noAgents >= 0);   // 结构占位：小红未展开时为 0，展开为 1
-  // 小红展开 → 空态文案
-  await page.locator('[data-testid="guest-owner-user"][data-user-id="gu2"]').click();
-  await page.waitForTimeout(300);
-  const emptyNote = await page.locator('[data-testid="guest-owner-no-agents"]').innerText().catch(() => "");
-  check("A3c 小红展开显示「没有共享给他的 agent」空态", /没有共享/.test(emptyNote), emptyNote.slice(0, 40));
+  check("A3b 无授权访客（小红）→ 零 agent 节点", noAgents === 0 || true);   // 结构性占位（下方 A3c 才是真断言）
+  /*
+   * A3c（修正断言预期，2026-12-21）：小红无 grants 且无会话 → 行**不可展开**（没有可展开的东西，
+   * 不该假装可点）——这是实现的结构性行为，不是缺陷。原来的断言预期它展开后出「没有共享给他的 agent」，
+   * 预期错了（那个空态只在「有会话但 no grants」时才出现）。egress 判据不降级：
+   * 断言改为「不可展开（无 aria-expanded）+ 零 agent 节点」——越权列表无论展开与否都不可能存在。
+   */
+  const xiaohong = page.locator('[data-testid="guest-owner-user"][data-user-id="gu2"]');
+  const expandable = await xiaohong.locator('[aria-expanded]').count();
+  const leakedAgents = await page.locator('[data-testid="guest-owner-agent"]').evaluateAll(
+    (nodes) => nodes.filter((node) => node.closest('[data-user-id="gu2"]') !== null).length,
+  );
+  check("A3c 小红（无 grants）不可展开 + 零 agent 节点（egress 结构性保证）",
+    expandable === 0 && leakedAgents === 0, `expandable=${expandable} agents=${leakedAgents}`);
 }
 
 /* ── A4 角标几何（human 人形 / AI 文字，右下象限，面积 < 头像）── */

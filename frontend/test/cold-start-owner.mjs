@@ -39,7 +39,12 @@ const PROJECT = "workspace";
 const PARENT_ID = "s-parent-0045";
 const CHILD_ID = "s-child-0045";
 const USER_SESSION_ID = "s-user-0045";
-const TS = "2026-12-20T00:00:00.000Z";
+/**
+ * 夹具时间用**相对现在**（2026-12-21 修）：写死日期会在跨零点后落进「昨天」桶，
+ * 而日期桶默认折叠（`collapsedDateBuckets ?? (bucket === "today")`）→ COLD-0 假红、会话又不影响直接开。
+ * 相对时间保证任何时候都在「今天」桶（同时保持「子会话是最近活跃」这个复现前提）。
+ */
+const TS = new Date(Date.now() - 60 * 60 * 1000).toISOString();
 /** 隔离实例的家目录（main 里赋值；夹具函数在模块级引用它）。 */
 let HOME = "";
 
@@ -89,7 +94,7 @@ function seedFixture() {
   writeSession(OWNER, PARENT_ID, "父会话（派活方）", [userMessage("派个活"), childLink()]);
   // 跨 Agent 子会话（coder 名下）：**它要成为列表里最近活跃的一条**（复现条件）
   writeSession(EXECUTOR, CHILD_ID, "子会话（执行方）", [originAgent(OWNER, PARENT_ID), userMessage("收到，开始干活")]);
-  // architect 自己的会话（更早）
+  // architect 自己的会话（更早，仍在今天桶）
   writeSession(OWNER, USER_SESSION_ID, "和 Architect 的日常对话", [originUser(), userMessage("你好")]);
 }
 
@@ -97,15 +102,22 @@ function seedFixture() {
 
 async function main() {
   const t0 = Date.now();
-  const instance = await launchIsolated({ seed: true, backend: true });
+  /*
+   * 夹具必须在**后端启动前**写入：会话索引在后端启动时扫描（2026-12-21 合入的新基层）；
+   * 启动后再写文件不会进 /groups 列表 —— COLD-0 会红而会话又能直接打开。
+   * launchIsolated 提供 prepare 钩子（seed:true 的固定种子之后、后端 spawn 之前）。
+   */
+  const instance = await launchIsolated({ seed: true, backend: true, prepare: (home) => { HOME = home; seedFixture(); } });
   console.log(`[cold-start] 隔离实例就绪 ${instance.appUrl}（后端 ${instance.backendUrl ?? "无"}，起实例 ${(Date.now() - t0) / 1000 | 0}s）`);
   try {
     HOME = instance.home;
-    seedFixture();
-    // 夹具写入晚于实例启动：重启后端让会话索引重新扫描
-    if (typeof instance.restart === "function") await instance.restart();
 
     const browser = await chromium.launch({ headless: true, timeout: 30000 });
+    // 先问后端要一次列表（夹具有效性直判；前端 rows=[] 时用它区分“数据没进去” vs “界面没画”）。
+    const probe = await fetch(`${instance.backendUrl}/api/agents/${OWNER}/groups?project=${PROJECT}`)
+      .then((r) => r.json()).catch(() => undefined);
+    const probeIds = (probe?.items ?? probe?.groups ?? []).flatMap((g) => (g.sessions ?? []).map((s) => s.sessionId));
+    console.log("[cold-start] 后端 /groups 行：", JSON.stringify(probeIds));
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
     const pageErrors = [];
     page.on("pageerror", (e) => pageErrors.push(String(e.message).slice(0, 160)));
@@ -128,7 +140,7 @@ async function main() {
     await page.waitForTimeout(3000);
 
     const childRow = page.locator(`[data-testid="${CHILD_ID}"]`);
-    check("COLD-0 跨 Agent 子行出现在 architect 列表（夹具成立）", (await childRow.count()) === 1);
+    check("COLD-0 跨 Agent 子行出现在 architect 列表（夹具成立）", (await childRow.count()) === 1, `count=${await childRow.count()} rows=${JSON.stringify(await page.locator('[data-testid^="s-"]').evaluateAll((ns) => ns.map((n) => n.getAttribute("data-testid"))))} 面板文本=${(await page.locator('[data-testid="groups-panel"]').innerText().catch(() => "?")).replace(/\n/g, " | ").slice(0, 160)}`);
 
     console.log("HTTP>=400:", JSON.stringify(notFound));
     check("COLD-1 无任何 HTTP>=400（用错属主必然 404 四连）", notFound.length === 0, notFound.slice(0, 4).join(" | "));

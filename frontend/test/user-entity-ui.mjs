@@ -26,7 +26,7 @@ const check = (name, ok, detail = "") => {
 
 const NOW = new Date().toISOString();
 const AI = { schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" };
-const HUMAN = { schemaVersion: 1, id: "u-owner", name: "owner", kind: "human" };
+const HUMAN = { schemaVersion: 1, id: "u-owner", name: "owner", kind: "human", isSelf: true };   // 0001：isSelf 由后端下发（0006），显示名读实体 + 「· 我」小标
 const HUMAN_SESSION = "hs_1";
 
 const browser = await chromium.launch({ headless: true });
@@ -57,6 +57,23 @@ await page.route((url) => new URL(url).pathname.startsWith("/api/"), async (rout
   if (/^\/api\/agents\/[^/]+\/queue/.test(path)) return json(route, { items: [] });
   // AI 助手：projects + groups（一条无消息会话即可，不点开它）
   if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [{ id: "workspace", name: "workspace", isDefault: true }] });
+  // 0003：人走 /groups（与 Agent 同一套）——夹具给 workspace 组，里面放那条既有会话（否则点了人没有可打开的会话）
+  if (path === `/api/agents/${HUMAN.id}/groups`) {
+    return json(route, { items: [{ project: { id: "workspace", name: "workspace", isDefault: true }, sessions: [{
+      sessionId: HUMAN_SESSION, agentId: HUMAN.id, entityKind: "human",
+      title: { raw: "给owner的会话", display: "给owner的会话" },
+      project: { id: "workspace", name: "workspace" },
+      task: null, peer: null,
+      counts: { user: 1, assistant: 0, toolResult: 0, system: 0, total: 1 },
+      time: { createdAt: NOW, lastMessageAt: NOW, lastActivityAt: NOW, fileModifiedAt: NOW },
+      activity: { state: "idle" }, isDefault: false,
+    }] }] });
+  }
+  // 0003：人发消息按项目建会话（新契约）；旧 /sessions POST 保留无害
+  if (new RegExp(`^/api/agents/${HUMAN.id}/projects/[^/]+/sessions$`).test(path) && method === "POST") {
+    calls.push(`CREATE-PROJECT ${path}`);
+    return json(route, { sessionId: "hs_new" }, 201);
+  }
   if (/^\/api\/agents\/[^/]+\/groups$/.test(path)) {
     return json(route, { items: [{ project: { id: "workspace", name: "workspace", isDefault: true }, sessions: [] }] });
   }
