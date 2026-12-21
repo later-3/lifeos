@@ -78,11 +78,13 @@ export interface RestartIo {
   recordJsonl(entry: Record<string, unknown>): void;
   /** node_modules 是否为软链（worktree 场景）——真机 P4 发现：此时 install 会试图重装主仓依赖，必须跳过。 */
   nodeModulesSymlinked(): boolean;
+  /** 重启 pending（Task 0013）：杀进程前写，新实例启动时唤醒 life agent。 */
+  writePendingRestart(pending: { task: string | null; initiator: { kind: "agent" | "user"; id: string }; oldPid: number | null; at: number }): void;
 }
 
 export const WARMUP_TIMEOUT_MS = 20_000;
 
-export async function executeRestart(io: RestartIo, input: { source: string; skipBuild: boolean; dryRun: boolean; port: number; repoRoot: string }): Promise<RestartResult> {
+export async function executeRestart(io: RestartIo, input: { source: string; skipBuild: boolean; dryRun: boolean; port: number; repoRoot: string; task?: string | null; initiator?: { kind: "agent" | "user"; id: string } }): Promise<RestartResult> {
   const mode = detectMode(io, input.port);
   const plan = buildRestartPlan({ mode, skipBuild: input.skipBuild, source: input.source });
   const startedAt = io.now();
@@ -157,6 +159,23 @@ export async function executeRestart(io: RestartIo, input: { source: string; ski
   record("warm-up", { tempPort });
 
   // —— 5 drain ——
+  /*
+   * Task 0013（#210）：**杀进程前**把"还有一件事没交代"落盘（放在 drain 之前：drain 一开就是“准备走”）。
+   * 旧实例即将消失，工具调用栈也一起消失——“我完成了”这句回执永远发不出去。
+   * 新实例启动时扫它并主动唤醒 life agent（见 `instance-pending-wake.ts`）。
+   * 写失败不阻断重启（回执是跳责用的，重启是用户等的事）。
+   */
+  try {
+    io.writePendingRestart({
+      task: input.task ?? null,
+      initiator: input.initiator ?? { kind: "agent", id: "unknown" },
+      oldPid: oldPid ?? null,
+      at: io.now(),
+    });
+    record("pending-written", { initiator: input.initiator ?? { kind: "agent", id: "unknown" }, oldPid: oldPid ?? null });
+  } catch (error) {
+    record("pending-write-failed", { message: error instanceof Error ? error.message : String(error) });
+  }
   io.setDraining(true);
   record("drain");
 

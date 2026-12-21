@@ -35,6 +35,7 @@ function fakeIo(overrides = {}) {
     setDraining: (v) => calls.push(["drain", v]),
     nodeModulesSymlinked: () => false,
     recordJsonl: (e) => calls.push(["jsonl", e.step]),
+    writePendingRestart: (p) => calls.push(["pending", p]),
     ...overrides,
   };
   return { io, calls };
@@ -55,6 +56,8 @@ test("验收① 编排顺序：bare = preflight→install→build→warm-up→dr
     "jsonl",            // 留痕：build
     "warmup", "runtime-ok", "warmup-stop",
     "jsonl",            // 留痕：warm-up
+    "pending",          // Task 0013：杀进程前写回执票据（pending）
+    "jsonl",            // 留痕：pending-written
     "drain",
     "jsonl",            // 留痕：drain
     "runner",
@@ -159,4 +162,18 @@ test("真机发现闸：node_modules 是软链（worktree）→ install 跳过�
   const execs = calls.filter((c) => c[0] === "exec");
   assert.equal(execs.some((c) => c[1] === "pnpm" && c[2] === "install"), false, "不得跑 pnpm install");
   assert.ok(calls.some((c) => c[0] === "jsonl" && c[1] === "install-skipped"), "要留痕");
+});
+
+test("0013：杀进程前写 pending（任务号/发起方/旧 pid/时刻），drain 之前", async () => {
+  const { io, calls } = fakeIo();
+  const result = await executeRestart(io, { ...BASE, initiator: { kind: "agent", id: "architect" } });
+  assert.equal(result.ok, true);
+  const pendingCall = calls.find((call) => call[0] === "pending");
+  assert.ok(pendingCall !== undefined, "必须把 pending 落盘（否则重启后没人知道回执没发）");
+  assert.deepEqual(pendingCall[1].initiator, { kind: "agent", id: "architect" });
+  assert.equal(pendingCall[1].oldPid, 7918, "旧 pid 来自 pidOnPort");
+  assert.equal(typeof pendingCall[1].at, "number");
+  const pendingIndex = calls.findIndex((call) => call[0] === "pending");
+  const drainIndex = calls.findIndex((call) => call[0] === "drain");
+  assert.ok(pendingIndex < drainIndex, "pending 必须在 drain（随后就是被杀）之前写");
 });
