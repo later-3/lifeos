@@ -320,3 +320,25 @@ test("0083 不放水：unix 放行不含 network*；guest 主体（deny 网络�
     assert.ok(!profile.includes("(allow network*)"), `${subject.kind} 主体不应有外网通配`);
   }
 });
+
+
+// ---------- Task 0084：外部工具状态目录进写允许集 ----------
+
+test("0084：agent 主体的写允许集包含 LIFEOS 家目录下的 state/ext（外部工具的 HOME）", () => {
+  const profile = buildSandboxProfile({
+    subject: { kind: "agent", agentId: "coder" }, cwd: CWD, network: "allow",
+    lifeosHome: LIFEOS, osHome: OS_HOME, agentId: "coder",
+  });
+  assert.ok(profile.includes(join(LIFEOS, "state", "ext")), "agent 的写允许集要含 state/ext");
+});
+
+test("0084：guest 主体的写允许集不含 state/ext（guest 用不了外部工具状态）", () => {
+  const profile = buildSandboxProfile({
+    subject: { kind: "guest" }, cwd: CWD, network: "allow",
+    lifeosHome: LIFEOS, osHome: OS_HOME,
+  });
+  // 注意：guest 的 profile 里会**出现** state/ext 字符串（那是 deny 规则的 regex）。
+  // 要断言的是"没有 allow file-write* 指向它"。
+  const allowLine = `(allow file-write* (subpath "${join(LIFEOS, "state", "ext")}"))`;
+  assert.ok(!profile.includes(allowLine), "guest 不得写 state/ext");
+});
