@@ -36,6 +36,8 @@ export const AUDIT_ACTIONS = [
   "reply_approved",
   "reply_rejected",
   "agent_renamed",
+  // Task 0085：外部工具包装层的每一次调用（actor=执行 agent；detail 只记 action/规模，不记正文）
+  "ext_tool_run",
 ] as const;
 
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];
