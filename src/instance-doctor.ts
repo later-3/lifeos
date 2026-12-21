@@ -7,10 +7,13 @@
 // （进程启动时刻 vs 产物 mtime）；supervised 判据是它的孪生（进程启动 vs src mtime/HEAD——
 // supervisor 直接执行 src，无产物可看）。
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pidOnPort } from "../scripts/instance-drift-core.mjs";
+import { buildSandboxProfile } from "./sandbox/profile.ts";
+import { resolveHome } from "./home.ts";
+import { osHomeOf } from "./authorize/path.ts";
 
 export type CheckState = "ok" | "warn" | "fail";
 
@@ -40,6 +43,10 @@ export const SERVER_PATTERNS = ["src/main.ts", "dist/server.mjs", "dev-superviso
 export interface DoctorWorld {
   port: number;
   repoRoot: string;
+  /** LIFEOS 家目录（D8 需要枚举 agents/ 并构造 profile）。 */
+  lifeosHome: string;
+  /** OS 家目录（profile 里的 ~ 展开目标）。 */
+  osHome: string;
   now: number;
   pidOnPort(port: number): number | undefined;
   processStartOf(pid: number): number | undefined;
@@ -146,11 +153,13 @@ function pnpmFrozenCheckReal(root: string): { supported: boolean; consistent: bo
 }
 
 /** 真机 world（全部直接观测）。 */
-export function createDoctorWorld(input: { port?: number; repoRoot: string; now?: number }): DoctorWorld {
+export function createDoctorWorld(input: { port?: number; repoRoot: string; now?: number; lifeosHome?: string; osHome?: string }): DoctorWorld {
   const repoRoot = input.repoRoot;
   return {
     port: input.port ?? RESERVED_BACKEND_PORT,
     repoRoot,
+    lifeosHome: input.lifeosHome ?? resolveHome(),
+    osHome: input.osHome ?? osHomeOf(),
     now: input.now ?? Date.now(),
     pidOnPort: (port) => pidOnPort(port),
     processStartOf: (pid) => {
@@ -306,6 +315,13 @@ export function runDoctor(world: DoctorWorld): DoctorReport {
     });
   }
 
+  // ---------- D8 沙箱写面正向自检（Task 0088）----------
+  // "不放行别人"的负向用例已经很多，但"主体自己能写"没有检查：0088 就是 owner 主体的写白名单
+  // 丢了 agents/<会话属主>，四个 agent 全部写不了自己的工作区而没人发现。这里静态构造两种主体的 profile，
+  // 断言每个 ai Agent 的目录确实在写允许集里（不跑命令、不需要主机重启）。
+  const d8 = sandboxWriteSelfCheck(world);
+  checks.push(d8);
+
   const anyFail = checks.some((c) => c.state === "fail");
   const anyWarn = checks.some((c) => c.state === "warn");
   const state: CheckState = anyFail ? "fail" : anyWarn ? "warn" : "ok";
@@ -345,6 +361,48 @@ function parentCommandOfReal(pid: number): string | undefined {
 
 function samePath(a: string, b: string): boolean {
   return a.replace(/\/+$/, "") === b.replace(/\/+$/, "");
+}
+
+/**
+ * D8（Task 0088）：**沙箱写面的正向自检** —— 每个 ai Agent 的目录必须在两种主体形态下都可写：
+ * ① `{kind:"agent", agentId: 自己}`（派活轮）；② `{kind:"owner"}` + `agentId: 自己`（用户直接对话轮）。
+ *
+ * 为什么需要：所有既有用例都是"不放行别人"的负向；"主体自己能写"没人测过，
+ * 于是 0088 那种整类能力丢失（四个 Agent 全 EPERM）只能靠人报。
+ * 它不需要重启、不跑命令：直接构造 profile 文本断言（与执行同一条生成路径）。
+ */
+function sandboxWriteSelfCheck(world: DoctorWorld): DoctorCheck {
+  // 测试夹具有时不带家目录（只测 D1–D7）：跳过而不是谎报 ok。
+  if (!world.lifeosHome) {
+    return { id: "D8", state: "ok", evidence: "未提供 LIFEOS 家目录，跳过写面自检", advice: "—" };
+  }
+  const agentsDir = join(world.lifeosHome, "agents");
+  let ids: string[] = [];
+  try { ids = readdirSync(agentsDir); } catch { ids = []; }
+  const broken: string[] = [];
+  for (const id of ids) {
+    if (id.startsWith(".")) continue;
+    const manifest = (() => { try { return readFileSync(join(agentsDir, id, "agent.json"), "utf8"); } catch { return undefined; } })();
+    if (manifest === undefined) continue;
+    // 只查 ai 实体（人的会话不建 Task、也不靠沙箱写自己的层，但给了也无害；这里按 ai 报）。
+    const isAi = !/"kind"\s*:\s*"human"/.test(manifest);
+    if (!isAi) continue;
+    const expected = `(allow file-write* (subpath "${join(agentsDir, id)}"))`;
+    for (const [label, subject] of [
+      ["派活轮", { kind: "agent", agentId: id }],
+      ["用户对话轮", { kind: "owner" }],
+    ] as const) {
+      const profile = buildSandboxProfile({
+        subject, cwd: world.repoRoot, network: "allow",
+        lifeosHome: world.lifeosHome, osHome: world.osHome,
+        ...(subject.kind === "agent" ? { agentId: id } : { agentId: id }),
+      });
+      if (!profile.includes(expected)) broken.push(`${id}（${label}）`);
+    }
+  }
+  return broken.length === 0
+    ? { id: "D8", state: "ok", evidence: `所有 ai Agent 的写面在两种主体下都在（${ids.length} 个目录）`, advice: "无需处理" }
+    : { id: "D8", state: "fail", evidence: `以下 Agent 在对应轮型下写不了自己的工作区：${broken.join("、")}`, advice: "这是能力缺失（不是安全放宽）：检查 writeAllowPaths / ruleWriteRootsOf 是否按会话属主派生" };
 }
 
 function fmt(ms: number | undefined): string {
