@@ -22,6 +22,7 @@ import { runIdentityMigration, findHumanOwnerIds } from "../src/migrations/users
 import { activeMigrationScope, withMigrationScope } from "../src/migrations/scope.ts";
 import { ensureOwnerUser } from "../src/identity.ts";
 import { closeGuestDb, openGuestDb } from "../src/guest/db.ts";
+import { flushLogs } from "../src/logging.ts";
 import { storeFor } from "../src/memory/store.ts";
 
 const SCRIPT = join(process.cwd(), "scripts", "migrate-identity.mjs");
@@ -219,6 +220,38 @@ test("库级 scope=all：两段连续跑（E1 回填 + state/ 建立），与 fi
     assert.equal(result.e1Backfilled, 1, "唯一 ai 实体回填一行（human 0 行）");
     assert.equal(existsSync(join(home, "state", "guest.db")), true, "all 段会写运行库");
   } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test("CLI --scope=all（显式 owner-id）：两段连续跑，E1 回填 + state 建立", async () => {
+  const home = await makeHome({ ai: true });
+  try {
+    const r = cli(["--scope=all", `--owner-id=${OWNER}`], home);
+    assert.equal(r.code, 0, r.stderr);
+    const out = outOf(r);
+    assert.equal(out.users, "migrated", "files 段跑了");
+    assert.equal(out.e1Backfilled, 1, "runtime 段跑了（唯一 ai 一行）");
+    assert.equal(out.runtime.stateAfter, true);
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test("CLI --scope=runtime 不传 owner-id：读 state 里已有 owner（不新建、不猜）", async () => {
+  const home = await makeHome({ legacy: null, ai: true });
+  process.env.LIFEOS_HOME = home;
+  try {
+    const owner = ensureOwnerUser(); // 夹具：运行库里先有 owner（真机主区的形状）
+    closeGuestDb();
+    await flushLogs(); // 先把日志写盘，避免与清理竞态
+    const r = cli(["--scope=runtime"], home);
+    assert.equal(r.code, 0, r.stderr);
+    const out = outOf(r);
+    assert.equal(out.ownerId, owner.id);
+    assert.equal(out.users, "not-run", "runtime-only 不跑 files 段");
+    assert.equal(out.e1Backfilled, 1);
+  } finally {
+    closeGuestDb();
+    await flushLogs();
+    await rm(home, { recursive: true, force: true });
+  }
 });
 
 test("库级：home 与 LIFEOS_HOME 不一致 → 抛错（防迁 A 写 B）", async () => {
