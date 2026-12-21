@@ -23,6 +23,12 @@ export type SandboxProfileInput = {
   cwd: string;
   /** 主体是 agent 时的 agentId（写允许集里"自己的层"要用）。 */
   agentId?: string;
+  /**
+   * 本轮的 **Task 工作区**（Task 0011）：会话指针指向某个 Task 时由 `wrapBashCommand` 传入；
+   * 写根里加它，才能让"会话 cwd = 主仓、但工作在 Task 里"的轮次写得进自己的工作区。
+   * 无 Task（默认 Task 之外的普通会话 / 没有指针）→ undefined，不加任何路径。
+   */
+  taskWorktree?: string;
   network: SandboxNetwork;
   lifeosHome: string;
   osHome: string;
@@ -168,6 +174,11 @@ export function ruleWriteRootsOf(input: SandboxProfileInput): string[] {
   if (subjectAgent !== "") roots.push(resolve(input.lifeosHome, "agents", subjectAgent));
   if (input.subject.kind === "owner" && sessionAgent !== "" && sessionAgent !== subjectAgent) {
     roots.push(resolve(input.lifeosHome, "agents", sessionAgent));
+  }
+  // 本 Task 工作区（Task 0011）：只有 agent/owner 给；guest/none 保持空。
+  if (input.subject.kind === "agent" || input.subject.kind === "owner") {
+    const worktree = (input.taskWorktree ?? "").trim();
+    if (worktree !== "") roots.push(worktree);
   }
   // 外部工具状态目录（ext-state 对 owner/agent 是 rw；guest/none 是 none → 不给）。
   if (input.subject.kind === "owner" || input.subject.kind === "agent") {

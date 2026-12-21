@@ -22,7 +22,11 @@ import type { Role } from "./grants.ts";
 import { currentOriginOf, isRoomSession, roleForTurn, type TurnRole } from "./tool-guard.ts";
 import { reduceTurnOrigin } from "./turn-actor.ts";
 import { pathSubjectOfActor } from "./authorize/path.ts";
-import { setSandboxSubject } from "./sandbox/wrap.ts";
+import { setSandboxSubject, setSandboxTaskWorktree } from "./sandbox/wrap.ts";
+import { activeScopeOf } from "./session-scope.ts";
+import { resolveTaskDir } from "./tasks.ts";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import type { TurnOrigin } from "./turn-origin.ts";
 
 /**
@@ -98,6 +102,34 @@ export function createLifeOsToolLoadoutExtension(agentId: string): InlineExtensi
          * 沙箱按 agent 放宽"这种最坏组合。取不到 origin 时 `reduceTurnOrigin` 已经回 none（最严）。
          */
         setSandboxSubject(ctx.sessionManager?.getSessionId?.(), pathSubjectOfActor(reduceTurnOrigin(origin)));
+        /*
+         * Task 0011：本轮的 **Task 工作区**也在这里算（与主体同一入口——spawnHook 拿不到 scope）。
+         * 只有会话指针真的指向某个 Task 时才加；算不出来 → **清掉**（上一个会话的残留比没有更危险）。
+         * 取 `repo/`（存在时）而不是整个 task 目录：写根越小越好；Task 目录属于它的上层，
+         * 由 `agents/<id>` 那条覆盖。
+         */
+        {
+          const sessionId = ctx.sessionManager?.getSessionId?.();
+          let worktree: string | undefined;
+          try {
+            // scope 条目自带 projectId；只有老会话没有 scope 时才用 "workspace" 兜（activeScopeOf 的 fallback 参数）。
+            const scope = ctx.sessionManager === undefined ? undefined : activeScopeOf(ctx.sessionManager, "workspace");
+            if (scope !== undefined && scope.taskId !== undefined && scope.taskId !== "") {
+              const taskDir = await resolveTaskDir({ agentId, projectId: scope.projectId }, scope.taskId, scope.featureId);
+              if (taskDir !== undefined) {
+                // 只有真有工作区的 Task（repo/ 或 home/）才算；默认 Task 只有骨架 → 不加写根。
+                const repo = join(taskDir, "repo");
+                const homeWt = join(taskDir, "home");
+                worktree = existsSync(repo) ? repo : existsSync(homeWt) ? homeWt : undefined;
+              }
+            }
+          } catch (error) {
+            void log.warn("agent-host", "toolLoadout", "本轮 Task 工作区解析失败（写根不含它）", {
+              agentId, details: { message: error instanceof Error ? error.message : String(error) },
+            });
+          }
+          setSandboxTaskWorktree(sessionId, worktree);
+        }
         const roomContext = isRoomSession(branch);
         if (origin === undefined && !reportedNoOrigin) {
           reportedNoOrigin = true;

@@ -1,6 +1,6 @@
 // 进程内 Agent 宿主：会话 id 用 Pi 生成的 id；一轮的输出进“按 Agent 的事件流”（带序号，可续传）。
 // 默认会话不是运行时生成的：出厂即随模板预置在 workspace/sessions/（协议 §12.2），这里只负责加载。
-import { statSync } from "node:fs";
+import { statSync, existsSync } from "node:fs";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, sessionEntryToContextMessages, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { planElision } from "./image-budget.ts";
 import { isSlimmable, slimArguments } from "./tool-payload.ts";
@@ -10,7 +10,7 @@ import type { ImageAttachment } from "./image-input.ts";
 import { readLimits, recordObservedToFile, resolveBudget, type Budget } from "./payload-limit.ts";
 import { buildPromptParts, createLifeOsImageBudgetExtension, createLifeOsPromptExtension, createLifeOsReadPathExtension, resolveModelChoice } from "./assembly.ts";
 
-import { ensureDailyShard, ensureDefaultTask, listTasks } from "./tasks.ts";
+import { ensureDailyShard, ensureDefaultTask, listTasks, resolveTaskDir } from "./tasks.ts";
 import { cwdOfProject, readProjectManifests } from "./projects.ts";
 import { ensureAgentProjectLayer } from "./project-skeleton.ts";
 import { guestOwnerPrincipals } from "./guest/session-ids.ts";
@@ -719,11 +719,58 @@ export async function sessionHeaderCwdOf(agentId: string, sessionId: string): Pr
  * 就能给出家目录，所以真实数据里第 4 步实际上走不到 —— 但写出来才能在下次改动时不被静默改错。
  */
 export async function cwdForSession(agentId: string, sessionId: string): Promise<string> {
-  const fromProject = await resolveSessionCwd(agentId, sessionId);
-  if (fromProject !== undefined) return fromProject;
-  const fromHeader = await sessionHeaderCwdOf(agentId, sessionId);
-  if (fromHeader !== undefined && fromHeader !== "") return fromHeader;
-  return sessionCwd(agentId, sessionId) ?? resolveHome();
+  const info = await cwdInfoOf(agentId, sessionId);
+  return info.cwd;
+}
+
+/**
+c * cwd 的**来源**（Task 0011）：`task-worktree` / `session-header` / `process-fallback`。
+ *
+ * 为什么必须可见：上一版是多级回落，落到最后一档（启动目录/家目录）**没有任何信号**——
+ * 0082 的定位里我读了 4 份 profile 全对不上，就是因为在查一份"未被采用"的 profile。
+ * 落到 `process-fallback` 一律 **warn**：那是“没算出来”，不是“算出来就是家目录”。
+ */
+export type CwdSource = "task-worktree" | "project" | "session-header" | "process-fallback";
+
+export async function cwdInfoOf(agentId: string, sessionId: string): Promise<{ cwd: string; source: CwdSource }> {
+  // ① 本 Task 工作区（有指针且真的存在）
+  const loaded = stateOf(agentId).sessions.get(sessionId);
+  if (loaded !== undefined) {
+    try {
+      const scope = activeScopeOf(loaded.session.sessionManager, projectIdOf(loaded));
+      if (scope.taskId !== undefined && scope.taskId !== "") {
+        const taskDir = await resolveTaskDir({ agentId, projectId: scope.projectId }, scope.taskId, scope.featureId);
+        if (taskDir !== undefined) {
+          /*
+           * 只有**真有工作区**的 Task 才改 cwd/写根（`repo/` 或 `home/` 存在）。
+           * 默认 Task（`0001-default`）只有骨架、没有工作区，它不是“在哪个目录干活”的答案——
+           * 否则所有普通会话的 cwd 都会变成 task 目录（既有契约：外部项目 = manifest.path）。
+           */
+          const repo = join(taskDir, "repo");
+          const homeWt = join(taskDir, "home");
+          const worktree = existsSync(repo) ? repo : existsSync(homeWt) ? homeWt : undefined;
+          if (worktree !== undefined) return { cwd: worktree, source: "task-worktree" };
+        }
+      }
+    } catch { /* 下面继续回落（不把异常当“算出来了”） */ }
+  }
+  // ② 项目身份（既有契约：外部项目 = manifest.path，workspace = 家目录）——**保持它在会话头之前**，
+  //    否则“会话头里的旧目录”会盖过项目当前的真实目录（既有用例：与后端启动目录无关）。
+  const fromProject = await resolveSessionCwd(agentId, sessionId).catch(() => undefined);
+  if (fromProject !== undefined) return { cwd: fromProject, source: "project" };
+  // ③ 会话头里的 cwd（“当时真的用过哪个目录”的事实）
+  const header = await sessionHeaderCwdOf(agentId, sessionId).catch(() => undefined);
+  if (header !== undefined && header !== "") return { cwd: header, source: "session-header" };
+  // ④ 回落：显式标出来 + warn（这是“没算出来”，不是正常路径）
+  void log.warn("agent-host", "cwdInfo", "会话 cwd 落到 process-fallback（未能解析出项目/Task/会话头）", {
+    agentId, sessionId,
+  });
+  return { cwd: sessionCwd(agentId, sessionId) ?? resolveHome(), source: "process-fallback" };
+}
+
+/** 内存态里这条会话属于哪个项目（没落盘时用 pending；已加载时用会话目录）。 */
+function projectIdOf(loaded: { session: { sessionManager: { getSessionDir(): string } } }): string {
+  return projectOfSessionDir(loaded.session.sessionManager.getSessionDir()) ?? "workspace";
 }
 
 /** 会话所属项目：由会话文件所在目录决定（`agents/<id>/projects/<pid>/sessions/*.jsonl`）—— 文件位置即事实。 */

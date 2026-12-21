@@ -21,7 +21,7 @@ import { locateTaskDir } from "./tasks.ts";
 import {
   abortRetryOf, abortSession, annotationsOf, appendAnnotation, consumeAnnotations, toStoredAnnotation,
   applyAgentDefaultModel, broadcast, compactSession, createSession, deleteSession, getSession, displayMessagesOf, sessionImageBytesOf, pendingSessions,
-  applyAgentDefaultThinking, cwdForSession, pruneSessionViewsOnce, resumeQueue, sendQueuedItemNow, sessionExists, sessionIntegrity, turnLastOf, queueSessionInput, readSessionEntries, renameSession, sessionCwd, sessionMeta, payloadMetaOf,
+  applyAgentDefaultThinking, cwdForSession, cwdInfoOf, pruneSessionViewsOnce, resumeQueue, sendQueuedItemNow, sessionExists, sessionIntegrity, turnLastOf, queueSessionInput, readSessionEntries, renameSession, sessionCwd, sessionMeta, payloadMetaOf,
   setSessionModel, setSessionThinking, globalSnapshot, startingAll, THINKING_LEVELS, markSessionViewed, projectIdOfSession,
 } from "./agent-host.ts";
 import { browse, listTree, readContent, readRoots, registerRoot } from "./fs.ts";
@@ -841,8 +841,13 @@ app.use(async (c, next) => {
       },
       guestName: (userId) => userDisplayNameOf(userId),
     });
+    // Task 0011：把工具根的**来源**一并下发（task-worktree / session-header / process-fallback）。
+    // 落到 fallback 时 `cwdInfoOf` 已经 warn；前端/诊断可以直接看到“这一轮到底在哪个目录跑”。
+    const cwdInfo = await cwdInfoOf(agent.id, c.req.param("sessionId"));
     return c.json({
       sessionId: c.req.param("sessionId"),
+      cwd: cwdInfo.cwd,
+      cwdSource: cwdInfo.source,
       messages,
       // 分页元信息：`total` = 全会话条数，`tailStart` = 这次返回的**首条正文**在全会话里的下标
       //（补回队首的压缩标记不算正文，否则缓存键里的下标会跟着标记数量漂）

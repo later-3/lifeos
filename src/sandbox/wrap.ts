@@ -19,6 +19,21 @@ import { buildSandboxProfile, type SandboxNetwork } from "./profile.ts";
 
 /** 每轮主体（`tool-loadout` 写、spawnHook 读）。键 = Pi 会话 id。 */
 const subjectBySession = new Map<string, PathSubject>();
+/**
+ * 每轮的 **Task 工作区**（Task 0011）：`spawnHook` 同样拿不到会话 scope，
+ * 所以与主体一起由 `tool-loadout` 每轮写入（两个值同一归约入口，不分家）。
+ */
+const taskWorktreeBySession = new Map<string, string>();
+
+export function setSandboxTaskWorktree(sessionId: string | undefined, worktree: string | undefined): void {
+  if (sessionId === undefined || sessionId === "") return;
+  if (worktree === undefined || worktree.trim() === "") { taskWorktreeBySession.delete(sessionId); return; }
+  taskWorktreeBySession.set(sessionId, worktree);
+}
+
+export function sandboxTaskWorktreeOfSession(sessionId: string | undefined): string | undefined {
+  return sessionId === undefined ? undefined : taskWorktreeBySession.get(sessionId);
+}
 
 export function setSandboxSubject(sessionId: string | undefined, subject: PathSubject): void {
   if (sessionId === undefined || sessionId === "") return;
@@ -33,6 +48,7 @@ export function sandboxSubjectOfSession(sessionId: string | undefined): PathSubj
 /** 只给测试：清空每轮主体（家目录/会话切换时避免串）。 */
 export function resetSandboxSubjects(): void {
   subjectBySession.clear();
+  taskWorktreeBySession.clear();
 }
 
 export type SandboxConfig = { network: SandboxNetwork };
@@ -122,11 +138,13 @@ export function wrapBashCommand(
   const osHome = options.osHome ?? osHomeOf();
   const sessionId = typeof input.env.PI_SESSION_ID === "string" ? input.env.PI_SESSION_ID : undefined;
   const subject = (options.subjectOf ?? (() => sandboxSubjectOfSession(sessionId)))(input.env);
+  const taskWorktree = sandboxTaskWorktreeOfSession(sessionId);
   const config = readSandboxConfig(home);
   let profile: string;
   try {
     profile = (options.buildProfile ?? buildSandboxProfile)({
       subject, cwd: input.cwd, ...(options.agentId !== undefined ? { agentId: options.agentId } : {}),
+      ...(taskWorktree !== undefined ? { taskWorktree } : {}),
       network: config.network, lifeosHome: home, osHome,
     });
   } catch (error) {

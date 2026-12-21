@@ -64,7 +64,10 @@ export async function setSessionScope(
 }
 
 /** 读作用域：新 scope 优先；否则旧 active_task + Feature: 行；都没有 → f-default。只读，不写盘。 */
-export function activeScopeOf(manager: ReturnType<typeof SessionManager.open>, projectId: string): ScopeRead {
+export function activeScopeOf(
+  manager: { getBranch(): ReadonlyArray<{ type?: unknown; customType?: unknown; data?: unknown }> },
+  projectId: string,
+): ScopeRead {
   const branch = manager.getBranch();
   for (let i = branch.length - 1; i >= 0; i -= 1) {
     const e = branch[i];

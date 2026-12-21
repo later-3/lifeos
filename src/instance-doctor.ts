@@ -388,6 +388,9 @@ function sandboxWriteSelfCheck(world: DoctorWorld): DoctorCheck {
     const isAi = !/"kind"\s*:\s*"human"/.test(manifest);
     if (!isAi) continue;
     const expected = `(allow file-write* (subpath "${join(agentsDir, id)}"))`;
+    // Task 0011：本 Task 工作区也必须在写根里（有 Task 的轮次）；用固定形状的合成路径即可检出派生缺失。
+    const taskWorktree = join(agentsDir, id, "projects", "workspace", "features", "f-default", "tasks", "0001-default", "repo");
+    const expectedTask = `(allow file-write* (subpath "${taskWorktree}"))`;
     for (const [label, subject] of [
       ["派活轮", { kind: "agent", agentId: id }],
       ["用户对话轮", { kind: "owner" }],
@@ -395,9 +398,11 @@ function sandboxWriteSelfCheck(world: DoctorWorld): DoctorCheck {
       const profile = buildSandboxProfile({
         subject, cwd: world.repoRoot, network: "allow",
         lifeosHome: world.lifeosHome, osHome: world.osHome,
-        ...(subject.kind === "agent" ? { agentId: id } : { agentId: id }),
+        agentId: id,
+        taskWorktree,
       });
       if (!profile.includes(expected)) broken.push(`${id}（${label}）`);
+      if (!profile.includes(expectedTask)) broken.push(`${id}（${label}·Task 工作区）`);
     }
   }
   return broken.length === 0
