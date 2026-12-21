@@ -429,3 +429,42 @@ export class DefaultTaskFailed extends Error {
     this.projectId = projectId;
   }
 }
+
+/**
+ * 跨 Agent 派活的**项目校验**（Task 0012 · C525）——判据唯一实现，两个工具都调它。
+ *
+ * 为什么需要：`projectId` 省略时旧代码取**调用方当前项目**，但那个 id 不代表对方参与了它。
+ * 实测后果：派活把 Task 建进对方没参与的项目，云起左栏于是出现一个它不该有的 `lifeos` 组。
+ *
+ * 规则（与用户 2026-12-21 拍板一致）：
+ * - **同 Agent**（`target === caller`）：不校验，保持现状（自派活不受影响）；
+ * - **跨 Agent 且 projectId 为空** → `project_required`：「缺省 = 你当前项目」不是对方的事实；
+ * - **跨 Agent 且对方未参与** → `agent_not_in_project`，错误里**列出它实际参与的项目**，
+ *   让派活方一眼知道该传什么（不给"猜一个"的机会）。
+ */
+export async function dispatchTargetVerdict(
+  callerAgentId: string,
+  targetAgentId: string,
+  projectId: string | undefined,
+): Promise<{ ok: true; projectId: string } | { ok: false; code: "project_required" | "agent_not_in_project"; message: string }> {
+  const wanted = (projectId ?? "").trim();
+  if (targetAgentId === callerAgentId) return { ok: true, projectId: wanted === "" ? "workspace" : wanted };
+  if (wanted === "") {
+    return {
+      ok: false,
+      code: "project_required",
+      message: `跨 Agent 派活必须显式给 projectId：默认值是你的当前项目（${callerAgentId} 的），不代表 ${targetAgentId} 参与了它。`
+        + `先用 lifeos_project_list（agent=${targetAgentId}）看它参与的项目。`,
+    };
+  }
+  const theirs = await listAgentProjects(targetAgentId).catch(() => []);
+  const ids = theirs.map((item) => item.id);
+  if (!ids.includes(wanted)) {
+    return {
+      ok: false,
+      code: "agent_not_in_project",
+      message: `Agent "${targetAgentId}" 没有参与项目 "${wanted}"。它实际参与：${ids.length > 0 ? ids.join(", ") : "（没有任何项目）"}。`,
+    };
+  }
+  return { ok: true, projectId: wanted };
+}
