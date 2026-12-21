@@ -151,8 +151,14 @@ export function gitDirsOf(cwd: string): { privateGitDir: string; commonGitDir: s
  */
 function writeAllowPaths(input: SandboxProfileInput): string[] {
   const paths = [canonical(input.cwd)];
-  if (input.subject.kind === "agent" && input.agentId !== undefined && input.agentId !== "") {
-    paths.push(canonical(resolve(input.lifeosHome, "agents", input.agentId)));
+  /*
+   * 写白名单按**沙箱主体**给（Task 0086 P1-b）：`input.agentId` 是**会话属主**，而主体可能不同
+   * （`lifeos_schedule_other` 之后可以造出"创建者 ≠ 会话属主"）。用会话属主算 → 创建者身份
+   * + 受害者 agents 目录的写权限 = 提权。
+   * 实测（architect）：subject=architect + agentId=coder 时旧代码只 allow `agents/coder`。
+   */
+  if (input.subject.kind === "agent" && input.subject.agentId !== "") {
+    paths.push(canonical(resolve(input.lifeosHome, "agents", input.subject.agentId)));
     // Task 0084：外部工具状态目录（ext-state 规则的写侧落点）——"不 deny"不够，写允许集要显式包含。
     paths.push(canonical(resolve(input.lifeosHome, "state", "ext")));
   }
