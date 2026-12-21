@@ -86,8 +86,10 @@ function waitFor(child, stream, pattern, timeoutMs, label) {
  * @param {object} opts
  * @param {boolean} opts.seed    家目录里种 6 条固定会话（test:ui 要；纯前端页不需要）
  * @param {boolean} opts.backend 起隔离后端（vite 代理指向它；不起则 vite 无后端可用）
+ * @param {(home: string) => void | Promise<void>} [opts.prepare]
+ *   后端启动**前**的自定义播种（2026-12-21：会话索引在后端启动时扫描，启动后再写文件不进列表）。
  */
-export async function launchIsolated({ seed = false, backend = false } = {}) {
+export async function launchIsolated({ seed = false, backend = false, prepare } = {}) {
   if (!existsSync(VITE_BIN)) {
     throw new Error(`找不到 vite：${VITE_BIN}（先在仓库根跑 pnpm install）`);
   }
@@ -127,6 +129,7 @@ export async function launchIsolated({ seed = false, backend = false } = {}) {
 
   try {
     if (seed) await prepareSeedHome(home);
+    if (prepare !== undefined) await prepare(home);
 
     let backendPort = null;
     if (backend) {
