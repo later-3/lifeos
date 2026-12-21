@@ -2093,20 +2093,22 @@ export function createAgentTools(ctx: ToolContext) {
       /*
        * 子边（Task 0005 · 跨 Agent 子树）：记在**我的会话**里，指向目标 Agent 下的那条会话。
        *
-       * **只在真的新建了会话时登记（Task 0087）**：`peer.conversation.created === false` 表示这条会话
-       * 早就存在（同一 lane 里复用）——那只是“互发了一条消息”，不是“开了一个子会话”。
-       * 旧行为不判它，于是 A 给 B 发过一条消息，B 的会话就被挂到 A 的树下（用户 2026-12-20 报的树 bug）。
-       * 读侧另有一道同名阑（目标自己的 `parentSessionId` 要等于这条边的父），存量假边因此不再挂载。
+       * **写侧一律登记（Task 0087 修订，2026-12-21）**：`peer.conversation.created` 在**写时**分不开两种情形——
+       * ① 同一 lane 里复用自己的会话（合法：`lifeos_send` 指定 sessionId 继续对话，`B-2` 契约要求留边）；
+       * ② 给一条陌生会话发消息（用户报的树 bug）。两者都是 `created === false`。
+       * 判别信息**只存在于目标会话自己的第一轮 origin**（`parentSessionId`），所以闸放在读侧：
+       * `session-rows.ts` 对 `origin === "tool"` 的边要求目标自己的 `parentSessionId === 该父`，
+       * 不等就不挂载（存量假边因此自愈），manual/backfill 不设限。
+       *
+       * 教训（案例 C522）：**写侧没有判别信息时，不要在写侧猜**——会把合法情形一起挡掉。
        *
        * 与 `appendPeerCall` 并存而不是取代它：那一份是「这次工具调用的对端是谁」（前端工具块
        * 「查看对话过程」的句柄，按 toolCallId 配对）；这一份是「我的子树里有哪些会话」，
        * 两种用途、两种读法。读侧（`childLinksOf`）会把两者按 (agentId, sessionId) 去重。
        */
-      if (peer.conversation.created) {
-        appendChildLink(ctx.sessionEntries, {
-          sessionId, agentId: targetAgent, projectId: projectIdParam, origin: "tool", toolCallId,
-        });
-      }
+      appendChildLink(ctx.sessionEntries, {
+        sessionId, agentId: targetAgent, projectId: projectIdParam, origin: "tool", toolCallId,
+      });
       // 同一 lane 里第几条 → 标题带序号（T3：同对端多条会话时列表能区分）
       const ordinal = await laneCount(ctx.agentId, peer.conversation.agentId, ctx.projectId, taskId)
         .catch(() => 1);
