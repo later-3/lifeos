@@ -1481,6 +1481,7 @@ export function createAgentTools(ctx: ToolContext) {
     },
   });
 
+
   const instanceDoctorTool = defineTool({
     name: "lifeos_instance_doctor",
     label: "Doctor the Life OS instance (read-only)",
@@ -1530,12 +1531,8 @@ export function createAgentTools(ctx: ToolContext) {
       const io: RestartIo & { port: number } = createNodeRestartIo({ port, repoRoot: process.cwd() });
       const result = await executeRestart(io, {
         source, skipBuild, dryRun, port, repoRoot: process.cwd(),
-        // Task 0013/0016：回执收件人 = 调工具的那只 Agent；坐标 + 发起会话随 pending 落盘，
-        // 唤醒要回到发起会话（不能新建一个空 workspace 会话）。
-        initiator: { kind: "agent", id: ctx.agentId },
-        projectId: ctx.projectId,
-        initiatorAgentId: ctx.agentId,
-        ...(ctx.sessionId !== undefined ? { initiatorSessionId: ctx.sessionId } : {}),
+        // Task 0013/0016/0018：坐标 + 发起会话随 pending 落盘（唯一取值点 = `restartCoordsOf`）。
+        ...restartCoordsOf(ctx),
       });
       void log.info("agent-tools", "instance-restart", result.ok ? "编排推进" : "编排阻断", {
         agentId: ctx.agentId,
@@ -4482,4 +4479,28 @@ export function createAgentTools(ctx: ToolContext) {
   const order = new Map(LIFEOS_TOOL_NAMES.map((name, index) => [name, index]));
   all.sort((a, b) => (order.get(a.name) ?? order.size) - (order.get(b.name) ?? order.size));
   return all;
+}
+
+/**
+ * restart 的 pending 坐标（Task 0018 · T2）：**从 ToolContext 取，三坐标一个都不能丢**。
+ * 抽成纯函数是为了让"调用点有没有传"可测（旧 bug 就是调用点没传，而下游字段都齐）。
+ */
+export function restartCoordsOf(ctx: { agentId: string; projectId: string; featureId?: string | undefined; taskId?: string | undefined; sessionId?: string | undefined }): {
+  initiator: { kind: "agent"; id: string };
+  projectId: string;
+  featureId?: string;
+  taskId?: string;
+  task: string | null;
+  initiatorAgentId: string;
+  initiatorSessionId?: string;
+} {
+  return {
+    initiator: { kind: "agent" as const, id: ctx.agentId },
+    projectId: ctx.projectId,
+    ...(ctx.featureId !== undefined ? { featureId: ctx.featureId } : {}),
+    ...(ctx.taskId !== undefined ? { taskId: ctx.taskId } : {}),
+    task: ctx.taskId ?? null,
+    initiatorAgentId: ctx.agentId,
+    ...(ctx.sessionId !== undefined ? { initiatorSessionId: ctx.sessionId } : {}),
+  };
 }

@@ -137,6 +137,25 @@ function listenersInRangeReal(lo: number, hi: number): { port: number; pid: numb
   }
 }
 
+
+/**
+ * 把 `pnpm install --frozen-lockfile` 的**失败**分成两类（Task 0018 · T1）：
+ *
+ * - **明确的锁不匹配** → `false`（D7 fail）：pnpm 报 lockfile 与 package.json 不一致；
+ * - **其余**（ETIMEDOUT / ENOENT / spawn 失败 / 未知）→ `undefined`（D7 **warn**）。
+ *
+ * 旧行为：除 "Unknown option" 外一律 `false` → 一次 `spawnSync pnpm ETIMEDOUT`（比如 pnpm 卡住 60s）
+ * 被判成"锁不一致"，doctor 于是 fail，重启被 preflight 拦住。
+ */
+export function classifyFrozenCheckFailure(message: string): boolean | undefined {
+  if (/ERR_PNPM_OUTDATED_LOCKFILE|frozen-lockfile.*(not|in)?consistent|lockfile.*(outdated|not up to date)|Cannot install with "frozen-lockfile"/i.test(message)) {
+    return false;
+  }
+  // 否定判断：超时/缺失/未知都不是"锁不匹配"的证据。
+  if (/ETIMEDOUT|ENOENT|spawn|EACCES|EPERM|timed? ?out/i.test(message)) return undefined;
+  return undefined;
+}
+
 function pnpmFrozenCheckReal(root: string): { supported: boolean; consistent: boolean | undefined; output: string } {
   try {
     const out = execFileSync("pnpm", ["install", "--frozen-lockfile", "--dry-run"], {
@@ -148,7 +167,7 @@ function pnpmFrozenCheckReal(root: string): { supported: boolean; consistent: bo
     if (/Unknown option|unknown option/.test(message)) {
       return { supported: false, consistent: undefined, output: "pnpm 不支持 --dry-run" };
     }
-    return { supported: true, consistent: false, output: message.slice(-400) };
+    return { supported: true, consistent: classifyFrozenCheckFailure(message), output: message.slice(-400) };
   }
 }
 
@@ -309,8 +328,13 @@ export function runDoctor(world: DoctorWorld): DoctorReport {
     });
   } else {
     checks.push({
-      id: "D7", state: frozen.consistent === true ? "ok" : "fail",
-      evidence: frozen.consistent === true ? "pnpm install --frozen-lockfile --dry-run 通过" : `frozen-lockfile 校验失败：${frozen.output}`,
+      id: "D7",
+      evidence: frozen.consistent === true
+        ? "pnpm install --frozen-lockfile --dry-run 通过"
+        : frozen.consistent === false
+          ? `frozen-lockfile 校验失败（锁与 package.json 不一致）：${frozen.output}`
+          : `无法判定锁是否一致（pnpm 未给出明确结论，保留原文）：${frozen.output}`,
+      state: frozen.consistent === true ? "ok" : frozen.consistent === false ? "fail" : "warn",
       advice: frozen.consistent === true ? "无需处理" : adviceOf.d7,
     });
   }

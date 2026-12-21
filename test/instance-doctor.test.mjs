@@ -154,3 +154,32 @@ test("真机 world 冒烟：createDoctorWorld 在本仓可跑（不 assert 状�
     assert.ok(c.evidence.length > 0, `${c.id} 缺证据`);
   }
 });
+
+// ─────────── Task 0018 · T1：D7 只有"明确锁不匹配"才 fail ───────────
+
+test("0018 T1 分类：超时/缺失/未知 → undefined（D7 warn）；明确锁不匹配 → false（D7 fail）", async () => {
+  const { classifyFrozenCheckFailure } = await import("../src/instance-doctor.ts");
+  for (const message of [
+    "spawnSync pnpm ETIMEDOUT",
+    "spawnSync pnpm ENOENT",
+    "Error: spawn pnpm EACCES",
+    "pnpm exited with an unknown error",
+  ]) {
+    assert.equal(classifyFrozenCheckFailure(message), undefined, `不应判成锁不一致：${message}`);
+  }
+  for (const message of [
+    "ERR_PNPM_OUTDATED_LOCKFILE  Cannot install with \"frozen-lockfile\" because pnpm-lock.yaml is not up to date",
+    "Cannot install with \"frozen-lockfile\" as pnpm-lock.yaml is not consistent with package.json",
+  ]) {
+    assert.equal(classifyFrozenCheckFailure(message), false, `应判成锁不一致：${message}`);
+  }
+});
+
+test("0018 T1 D7：无法判定 → warn（不是 fail，不拦 preflight）", () => {
+  const report = runDoctor(baseWorld({
+    pnpmFrozenCheck: () => ({ supported: true, consistent: undefined, output: "spawnSync pnpm ETIMEDOUT" }),
+  }));
+  const d7 = checkOf(report, "D7");
+  assert.equal(d7.state, "warn", "无法判定锁状态时只能是 warn");
+  assert.match(d7.evidence, /ETIMEDOUT/, "要保留原文");
+});

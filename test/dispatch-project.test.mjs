@@ -97,3 +97,15 @@ test("0012 工具层：lifeos_send 跨 Agent 传错项目 → 抛 agent_not_in_p
     /agent_not_in_project/,
   );
 });
+
+// ─────────── Task 0018 · T2：restart 的 pending 坐标来自 ToolContext ───────────
+
+test("0018 T2：restartCoordsOf 从 ctx 带出三坐标（task 非空）", async () => {
+  const { restartCoordsOf } = await import("../src/agent-tools.ts");
+  const coords = restartCoordsOf({ agentId: "lifeosagent", projectId: "lifeos", featureId: "f-7oehg56ofam8", taskId: "0018", sessionId: "s-1" });
+  assert.equal(coords.projectId, "lifeos");
+  assert.equal(coords.featureId, "f-7oehg56ofam8");
+  assert.equal(coords.taskId, "0018", "taskId 必须非空（T2 的判据）");
+  assert.equal(coords.task, "0018");
+  assert.equal(coords.initiatorSessionId, "s-1");
+});
