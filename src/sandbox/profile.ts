@@ -150,6 +150,18 @@ export function gitDirsOf(cwd: string): { privateGitDir: string; commonGitDir: s
 }
 
 /**
+ * 写操作的四类（Task 0014）：`git merge` 要 unlink 旧文件 + rename 临时文件，
+ * 只放 create/data 时它会在 `unable to unlink old …` 上停住（创建可以、替换不行）。
+ */
+export const WRITE_OPERATION_CLASSES = [
+  "file-write-create",
+  "file-write-data",
+  "file-write-unlink",
+  "file-write-mode",
+  "file-write-times",
+] as const;
+
+/**
  * **规则派生的可写根**（Task 0088，判据唯一）：
  *
  * | 主体 | 可写根 | 依据 |
@@ -248,7 +260,23 @@ export function buildSandboxProfile(input: SandboxProfileInput): string {
   }
 
   profile.push("", "; 规则：写（allow-only）");
-  for (const path of writeAllowPaths(input)) profile.push(`(allow file-write* (subpath ${q(path)}))`);
+  /*
+   * Task 0014：写根必须覆盖 **四类操作**（create / data / unlink / rename）。
+   *
+   * 为什么不能只写 `(allow file-write* …)`：实测 `git merge` 报
+   * `unable to unlink old '<file>': Operation not permitted` —— **创建/追加可以，替换/删除不行**，
+   * 而 merge 的本质就是 rename 临时文件 + unlink 旧文件。所以四类逐条显式列出
+   * （`file-write*` 仍保留，它兑其余子操作：flags/ioctl 等）。
+   *
+   * 判据仍**单点派生**：可写根只来自 `writeAllowPaths()`（内部的 `ruleWriteRootsOf`），
+   * 这里不手写任何目录。
+   */
+  for (const path of writeAllowPaths(input)) {
+    profile.push(`(allow file-write* (subpath ${q(path)}))`);
+    for (const operation of WRITE_OPERATION_CLASSES) {
+      profile.push(`(allow ${operation} (subpath ${q(path)}))`);
+    }
+  }
   for (const rule of rules) {
     if (coverageOf(rule, input.subject) === "allow") continue;
     profile.push(...regexRule("file-write*", sandboxRegexOf(rule, { home, osHome }), rule.id));
