@@ -177,3 +177,13 @@ test("0013：杀进程前写 pending（任务号/发起方/旧 pid/时刻），d
   const drainIndex = calls.findIndex((call) => call[0] === "drain");
   assert.ok(pendingIndex < drainIndex, "pending 必须在 drain（随后就是被杀）之前写");
 });
+
+test("0018 T2：restart 调用点把三坐标写进 pending（taskId 非空）", async () => {
+  const { io, calls } = fakeIo();
+  await executeRestart(io, { ...BASE, projectId: "lifeos", featureId: "f-x", taskId: "0018", task: "0018", initiator: { kind: "agent", id: "architect" } });
+  const pending = calls.find((call) => call[0] === "pending")?.[1];
+  assert.ok(pending !== undefined, "必须写 pending");
+  assert.equal(pending.taskId, "0018", "taskId 必须非空（T2 的判据）");
+  assert.equal(pending.featureId, "f-x");
+  assert.equal(pending.projectId, "lifeos");
+});
