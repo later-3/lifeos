@@ -4265,13 +4265,14 @@ export function createAgentTools(ctx: ToolContext) {
     name: "lifeos_message_owner",
     label: "Message the owner",
     description:
-      "Send a message to the owner's personal thread with you (one persistent conversation per agent). "
+      "Send a message to the owner's personal thread with you (one persistent conversation per agent **per project**). "
       + "It appends only: no model runs, nothing replies automatically, and the message shows up for the owner as unread. "
       + "Use it for results the owner should read later. Unlike lifeos_send this is one-way (no receipt) and "
       + "cannot target other agents — guests cannot use it at all.",
     promptSnippet: "Leave a one-way message for the owner (no model run)",
     promptGuidelines: [
-      "Repeated calls reuse the same thread with the owner — do not create a new conversation each time.",
+      "Repeated calls in the same project reuse the same thread with the owner — do not create a new conversation each time.",
+      "The thread is scoped to your current project (ctx.projectId): the owner sees it under that project.",
       "Use lifeos_send for other agents; this tool is only for the human owner.",
     ],
     annotations: { destructiveHint: false, readOnlyHint: false, idempotentHint: false, openWorldHint: false },
@@ -4286,12 +4287,13 @@ export function createAgentTools(ctx: ToolContext) {
         fromAgentId: ctx.agentId,
         fromName: me?.name ?? ctx.agentId,
         text,
+        projectId: ctx.projectId,
       });
       if (!delivered.ok) throw new Error(`${delivered.code}: ${delivered.message}`);
       return {
         content: [{ type: "text" as const, text:
           `Delivered to the owner (${delivered.ownerId}) in session ${delivered.sessionId}${delivered.created ? " (new thread)" : ""}; it is unread until they open it.` }],
-        details: { ownerId: delivered.ownerId, sessionId: delivered.sessionId, messageId: delivered.messageId, created: delivered.created },
+        details: { ownerId: delivered.ownerId, sessionId: delivered.sessionId, messageId: delivered.messageId, created: delivered.created, projectId: delivered.projectId },
       };
     },
   });
