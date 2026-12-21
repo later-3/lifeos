@@ -81,6 +81,7 @@ import {
 } from "./schedules.ts";
 import { itemInDoc, readScheduleDoc } from "./schedule-doc.ts";
 import { runDoctor, createDoctorWorld, preflightAllows } from "./instance-doctor.ts";
+import { runExtTool, renderExtResult, type ExtToolSpec } from "./ext-tools.ts";
 import { executeRestart, restartAllowed, buildRestartPlan, type RestartIo } from "./instance-lifecycle.ts";
 import { createNodeRestartIo } from "./instance-restart-io.ts";
 import { assertCanSchedule } from "./schedule-permission.ts";
@@ -1365,6 +1366,60 @@ export function createAgentTools(ctx: ToolContext) {
    * **只做 git**：不 build、不重启——产物构建仍归用户，否则主区会跑出与进程错版的产物。
    */
   // —— 实例生命周期工具箱（Task 0009，life agent 专属）——
+
+  /*
+   * 外部工具包装层（Task 0085）：`lifeos_ext_agent_reach`。
+   *
+   * 单个包装只声明**差异**（二进制、白名单、安装提示）；六条统一处理在 `src/ext-tools.ts` 的
+   * `runExtTool` 里（HOME 重定向 / 白名单 / 审计 / 错误归一 / 超时 / 截断）。
+   * 白名单外（`login` / `add` / `update`）→ 拒：那些动作要用户在场，不能由 Agent 代做。
+   */
+  const EXT_AGENT_REACH: ExtToolSpec = {
+    name: "agent-reach",
+    bin: "agent-reach",
+    allowedActions: ["channels", "search", "read", "doctor"],
+    installHint: "安装见 ~/.agents/skills/agent-reach/SKILL.md；或用 `pipx install agent-reach`。",
+  };
+
+  const extAgentReachTool = defineTool({
+    name: "lifeos_ext_agent_reach",
+    label: "Run agent-reach (wrapped external tool)",
+    description:
+      "Run the external tool `agent-reach` **through Life OS**: its state lives in LIFEOS_HOME/state/ext/agent-reach "
+      + "(HOME is redirected), every call is audited (ext_tool_run), output is truncated to 32KB and the timeout is bounded. "
+      + "Allowed actions: channels / search / read / doctor. "
+      + "Actions that need the user (login / add / update) are rejected — ask the owner to run them.",
+    promptSnippet: "Run agent-reach through the Life OS wrapper (audited, state in Life OS)",
+    promptGuidelines: [
+      "Never call agent-reach directly via bash — always use this tool so the run is audited and its state stays inside Life OS.",
+      "If it returns ext_not_installed, report the install hint to the user instead of trying to install it yourself.",
+    ],
+    parameters: Type.Object({
+      action: Type.String({ description: "Sub-command: channels | search | read | doctor." }),
+      args: Type.Optional(Type.Array(Type.String(), { description: "Arguments passed to the sub-command (count and length are bounded)." })),
+      timeoutMs: Type.Optional(Type.Number({ description: "Timeout in ms (default 60000, max 300000)." })),
+    }),
+    async execute(_toolCallId, params) {
+      const result = await runExtTool(EXT_AGENT_REACH, {
+        action: params.action,
+        args: params.args ?? [],
+        ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+        actor: ctx.agentId,
+      }, {
+        lifeosHome: resolveHome(),
+        audit: (entry) => recordAudit({ action: "ext_tool_run", ...(entry.actor !== undefined ? { actor: entry.actor } : {}), detail: entry.detail }),
+      });
+      void log.info("agent-tools", "ext-tool", result.ok ? "外部工具调用成功" : "外部工具调用失败", {
+        agentId: ctx.agentId,
+        details: { tool: result.tool, action: result.action, exitCode: result.exitCode, durationMs: result.durationMs, error: result.error },
+      });
+      return {
+        content: [{ type: "text" as const, text: renderExtResult(result) }],
+        details: result,
+        ...(result.ok ? {} : { isError: true }),
+      };
+    },
+  });
 
   const instanceDoctorTool = defineTool({
     name: "lifeos_instance_doctor",
@@ -4335,7 +4390,7 @@ export function createAgentTools(ctx: ToolContext) {
   // 注册与权限是两件事（Task 0072）：工具**一律注册**；「这个 Agent 能不能用」由策略表算出的
   // active set 决定（`access` + `tools.granted/denied`，见 agent-host.ts:369）。
   // 建 Task 路径同理（Task 0001）：跨 Agent 建 task = 有没有 `lifeos_task_create_other` 这把工具。
-  const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, instanceDoctorTool, instanceRestartTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, roomDm, mediaCatalog, mediaAvatarSet, featureCreate, agentRename];
+  const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, extAgentReachTool, instanceDoctorTool, instanceRestartTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, roomDm, mediaCatalog, mediaAvatarSet, featureCreate, agentRename];
   all.push(featureAddMember, featureAddTask);
   // 注册顺序与 TOOL_POLICY 对齐（Task 0006 实测：分组 push 的历史顺序与策略表漂移——
   // feature/grant 错位被 rename 的首个红遮蔽；agent-tools.test 的「顺序与全集一致」断言会查）。

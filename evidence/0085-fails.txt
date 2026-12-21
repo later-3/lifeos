@@ -1,0 +1,9 @@
+✖ 内容变矮时不补偿（不做反向拖动）
+✖ 部分更新：只给 badges 时，已有 theme 与 display 必须保留（第三键也要进部分更新语义）
+✖ 0002 worktree 里真 git commit 成功（沙箱放行 git 元数据）
+✖ A2 网络：guest 外网被拒（不是 200），loopback 仍然通
+✖ A3 项目内正常命令：git status 与 node -e 不受影响（agent 主体）
+✖ A9 agent 读 ~/.ssh 被拒；guest 读 cwd 可以、读 LIFEOS 其它不行
+✖ B-2 back 全链路（排队路径）：路由到派活方会话、不新建；origin 三件套 + name 都是发起方/执行者自己
+✖ G1 reduceTurnOrigin：guest / user / agent / batch 四支 + 最弱 guest + 不可解标记
+✖ G5 访客轮：角色按 user grants（editor 用户可 write 不可 bash）；房间上下文封顶 viewer
