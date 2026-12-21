@@ -37,7 +37,8 @@ const jsonOf = async (path) => JSON.parse(await readFile(path, "utf8"));
 test("0010 往返：registerGlobalProject 写 owner → 读 → 再读（三次都带 owner）", async () => {
   const dir = join(home, "code", "alpha");
   await mkdir(dir, { recursive: true });
-  const project = await registerGlobalProject(dir);
+  const owner = { kind: "user", id: (await ensureOwnerEntity()).id };
+  const project = await registerGlobalProject(dir, undefined, owner);
   assert.equal(project.owner?.kind, "user", "写入时就要带 owner");
   assert.ok(project.owner?.id, "owner.id 不能为空");
 
@@ -100,7 +101,8 @@ test("0010 人的项目 = 拥有的全部（派生，不是扫物化目录）+ �
 
   const dir = join(home, "code", "beta");
   await mkdir(dir, { recursive: true });
-  const project = await registerGlobalProject(dir);
+  const requester = { kind: "user", id: (await ensureOwnerEntity()).id };
+  const project = await registerGlobalProject(dir, undefined, requester);
 
   // 人没有任何物化目录时也能看到全部项目（含刚注册的）
   const humanProjects = await listAgentProjects(humanAgent.id);
@@ -123,7 +125,8 @@ test("0010 cwdOfProject(human, pid) = 全局项目 path（不需要绑定目录�
   const humanAgent = await readAgent((await ensureOwnerEntity()).id);
   const dir = join(home, "code", "gamma");
   await mkdir(dir, { recursive: true });
-  const project = await registerGlobalProject(dir);
+  const owner = { kind: "user", id: (await ensureOwnerEntity()).id };
+  const project = await registerGlobalProject(dir, undefined, owner);
 
   const target = await cwdOfProject(humanAgent.id, project.id);
   assert.equal(target.ok, true, JSON.stringify(target));

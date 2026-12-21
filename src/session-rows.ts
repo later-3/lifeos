@@ -406,6 +406,12 @@ async function scanSessionFile(path: string): Promise<ScannedSession | undefined
 export type TaskIndex = { byKey: Map<string, RowTask>; byId: Map<string, RowTask[]> };
 
 async function taskIndexOf(agentId: string, projectId: string): Promise<TaskIndex> {
+  /*
+   * Task 0010（docs/07 §2）：**人没有 Task**——人不建 daily Task，所以这里不查盘，
+   * 直接给空索引（行的 task 标题/feature 名保持 null）。判据与 `createSession` 同一处（实体 kind）。
+   */
+  const owner = await readAgent(agentId).catch(() => undefined);
+  if (owner !== undefined && agentKindOf(owner) === "human") return { byKey: new Map(), byId: new Map() };
   const tasks = await listTasks({ agentId, projectId }).catch(() => []);
   const byKey = new Map<string, RowTask>();
   const byId = new Map<string, RowTask[]>();

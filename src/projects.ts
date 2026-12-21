@@ -80,7 +80,7 @@ export async function readProjectManifests(agentId: string): Promise<Map<string,
     const manifest = await readProjectManifest(agentId, dir);
     if (manifest !== undefined) {
       await ensureAgentProjectLayer(join(agentProjectsRoot(agentId), dir));
-      const global = await ensureGlobalProject(manifest.path, manifest.id);
+      const global = await ensureGlobalProject(manifest.path, manifest.id, requesterOwner());
       out.set(global.id === manifest.id ? manifest.id : dir, global.id === manifest.id ? manifest : { ...manifest, id: dir });
     }
   }
@@ -119,6 +119,7 @@ export async function listAgentProjects(agentId: string): Promise<ProjectItem[]>
    * （对 ai agent 不这样算：它的参与物化已经等于它该看到的，另起一份来源就是第二份真相。）
    */
   if (agentKindOf(agent) === "human") return await listHumanOwnedProjects(agent);
+  // `hiddenProjectIds` 只对 ai 生效（docs/07 §3）：人拥有全部项目，隐藏清单对它没有意义（上面已提前返回）。
   const defaultId = agent.defaultProjectId ?? "workspace";
   const manifests = await readProjectManifests(agentId);
   const hidden = new Set(agent.hiddenProjectIds ?? []);
@@ -266,6 +267,14 @@ export async function cwdOfProject(agentId: string, pid: string): Promise<{ ok: 
   return { ok: false, code: "project_not_found", message: `找不到项目 "${pid}"（Agent "${agentId}" 下既没有绑定目录，也没有同名全局项目）` };
 }
 
+/**
+ * 当前创建入口的**归属**（Task 0010 · docs/08）：Life Agent 代用户建项目 → 归属是用户。
+ * 这是"请求者"的唯一判定点：以后 Agent 自建时，从调用方传入 `{kind:"agent", id}` 即可，不改注册路径。
+ */
+function requesterOwner(): { kind: "user" | "agent"; id: string } {
+  return { kind: "user", id: ensureOwnerUser().id };
+}
+
 /** 项目概览（Task 0010）：分组头计数药丸点开的概览卡数据。 */
 export type ProjectOverview = {
   /** 项目外部路径；默认项目（workspace）无 path → null。path 本就在 /projects 列表返回，无新增暴露。 */
@@ -369,13 +378,15 @@ export async function registerProject(agentId: string, path: string): Promise<{ 
   for (const project of existing.values()) {
     if (project.path === target) {
       // 已有绑定：确保全局注册表有同 path 的条目，并让 Agent 的绑定目录名 = 全局 id
-      const global = await ensureGlobalProject(project.path, project.id);
+      const global = await ensureGlobalProject(project.path, project.id, requesterOwner());
       const bound = await bindAgentProject(agentId, project.id, global);
       return { project: bound.manifest, created: false, defaultTask: bound.defaultTask };
     }
   }
   const name = basename(target) || target;
-  const global = await ensureGlobalProject(target, sanitizeSegment(name));   // 目录名 = 项目名（可读）
+  // 注意：这里**不传 executorAgentId**——绑定本身即参与物化（bindAgentProject 建目录并保证回滚）；
+  // 若注册时先物化，ensureDefaultTask 失败的回滚会把它当成"本来就在"，留下半绑定目录（project-bind 422 用例抓到的）。
+  const global = await ensureGlobalProject(target, sanitizeSegment(name), requesterOwner());   // 目录名 = 项目名（可读）
   const bound = await bindAgentProject(agentId, undefined, global);
   return { project: bound.manifest, created: true, defaultTask: bound.defaultTask };
 }

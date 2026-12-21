@@ -342,3 +342,16 @@ test("0084：guest 主体的写允许集不含 state/ext（guest 用不了外部
   const allowLine = `(allow file-write* (subpath "${join(LIFEOS, "state", "ext")}"))`;
   assert.ok(!profile.includes(allowLine), "guest 不得写 state/ext");
 });
+
+test("0086 P1-b：写白名单按沙箱主体（subject.agentId），不按会话属主（input.agentId）", () => {
+  // 反例形状：创建者/主体 = architect，而会话属主 = coder（lifeos_schedule_other 之后可能出现）
+  const profile = buildSandboxProfile({
+    subject: { kind: "agent", agentId: "architect" }, cwd: CWD, network: "deny",
+    lifeosHome: LIFEOS, osHome: OS_HOME, agentId: "coder",
+  });
+  assert.ok(profile.includes(`agents/architect`), "主体自己的 agents 目录要可写");
+  assert.ok(
+    !profile.includes(`(allow file-write* (subpath "${LIFEOS}/agents/coder"))`),
+    "会话属主的 agents 目录不得因为它而放行（否则创建者能写受害者目录）",
+  );
+});

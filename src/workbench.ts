@@ -16,7 +16,7 @@ import { listAgents } from "./agents.ts";
 import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
 import { scanProjectDirs } from "./projects.ts";
-import { readGlobalProject } from "./project-registry.ts";
+import { ownerOf, readGlobalProject } from "./project-registry.ts";
 import { scanProject, ordinarySessionsOf } from "./session-rows.ts";
 import { guestOwnedSessionIds } from "./guest/session-ids.ts";
 import { displayTitleOf } from "./row-activity.ts";
@@ -85,6 +85,8 @@ export type GlobalProject = {
   name: string;
   path?: string;
   icon?: string;
+  /** 归属（Task 0010）：1:1 事实；`agentIds` 只是绑定视图，两者不可互相推导。 */
+  owner?: { kind: "user" | "agent"; id: string };
   agentIds: string[];
 };
 
@@ -138,6 +140,11 @@ export async function globalProjects(): Promise<GlobalProject[]> {
       name,
       ...(manifest.path !== undefined ? { path: manifest.path } : {}),
       ...(manifest.icon !== undefined ? { icon: manifest.icon } : {}),
+      /*
+       * Task 0010（docs/07 §3）：下发 owner —— 否则"owner 是人、没人绑定"的项目 agentIds 为空，
+       * 前端会把它误读成"没有归属"。owner 是 1:1 事实，agentIds 只是绑定视图。
+       */
+      owner: ownerOf(manifest),
       agentIds: [...new Set(bindings.get(id) ?? [])].sort(),
     });
   }

@@ -139,10 +139,21 @@ async function canonical(path: string): Promise<string> {
  * - 不同 path 同名 → `<name>-2`、`<name>-3`；
  * - `preferredName` 用来让已有 Agent 的目录名尽量保持不变。
  */
+/**
+ * 注册一个目录为全局项目（Task 0010 · docs/08）：**owner 必须由调用方显式给出**。
+ *
+ * 归属 = **请求者**，不是执行者：用户让 Life Agent 建 → `{kind:"user", id:用户}`；
+ * 将来 Agent 自建 → `{kind:"agent", id:该 Agent}`。同一段代码、参数不同——
+ * **不许在这里"从全局推断本机主人"**（那是第二份判据；缺省只在老数据没有 owner 时由 `ownerOf` 兜底）。
+ *
+ * `executorAgentId`（可选）= 实际执行注册的 Agent：代建时它也要参与物化
+ * （否则它进不去自己刚建的项目）。
+ */
 export async function registerGlobalProject(
   path: string,
-  preferredName?: string,
-  ownerInput?: ProjectOwner,
+  preferredName: string | undefined,
+  owner: ProjectOwner,
+  executorAgentId?: string,
 ): Promise<GlobalProject> {
   const target = resolve(path);                       // 存用户看到的路径（不把 /tmp 变成 /private/tmp）
   const canonicalTarget = await canonical(target);    // 匹配用 canonical（符号链接也视为同一目录）
@@ -162,7 +173,6 @@ export async function registerGlobalProject(
   const base = generated.ok ? generated.id : opaqueProjectId(canonicalTarget);
   const taken = new Set((await readdir(registryRoot()).catch(() => [] as string[])).filter((name) => !name.startsWith(".")));
   const id = uniqueId(base, taken);
-  const owner = ownerInput ?? defaultProjectOwner();
   const project: GlobalProject = { schemaVersion: 1, id, name: displayName || id, path: target, owner };
   await ensureSharedLayer(join(registryRoot(), id), project);
   /*
@@ -172,8 +182,11 @@ export async function registerGlobalProject(
    * 当前所有创建入口的 owner 都是 user（人建项目），所以这条今天不会触发；
    * 放在注册路径里，是为了"将来 Agent 自建项目"时不需要再改第二处（一条 UT 占住行为）。
    */
-  if (owner.kind === "agent" && owner.id.trim() !== "") {
-    await ensureAgentProjectLayer(join(resolveHome(), "agents", owner.id, "projects", id));
+  const participants = new Set<string>();
+  if (owner.kind === "agent" && owner.id.trim() !== "") participants.add(owner.id);   // 创建者即参与者
+  if (executorAgentId !== undefined && executorAgentId.trim() !== "") participants.add(executorAgentId); // 执行者自动参与（代建）
+  for (const agentId of participants) {
+    await ensureAgentProjectLayer(join(resolveHome(), "agents", agentId, "projects", id));
   }
   // 用户侧同步补齐（Task 0035 · P14：用户给 Agent 添加的项目，用户自己也有一份，§4.2.1）。
   // 放在**全局注册**而不是 Agent 绑定：用户拿到的是全局项目；绑定是另一件事
@@ -205,6 +218,6 @@ async function ensureUserProjectLayerSafely(home: string, pid: string): Promise<
 }
 
 /** 读全局项目；兼容旧调用（没有就按 path 注册）。 */
-export async function ensureGlobalProject(path: string, preferredName?: string): Promise<GlobalProject> {
-  return registerGlobalProject(path, preferredName);
+export async function ensureGlobalProject(path: string, preferredName: string | undefined, owner: ProjectOwner, executorAgentId?: string): Promise<GlobalProject> {
+  return registerGlobalProject(path, preferredName, owner, executorAgentId);
 }
