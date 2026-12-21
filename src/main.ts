@@ -17,6 +17,7 @@ import { backfillOwnerPrincipal } from "./guest/sessions.ts";
 import { startScheduleRunner } from "./schedule-runner.ts";
 import { readSandboxConfig } from "./sandbox/wrap.ts";
 import { backfillPublicRoomSessions, backfillRoomProjects } from "./rooms/store.ts";
+import { backfillProjectOwner } from "./migrations/project-owner.ts";
 
 const portArg = process.argv.find((arg) => arg.startsWith("--port="));
 const port = portArg === undefined ? 43120 : Number(portArg.slice("--port=".length));
@@ -57,6 +58,15 @@ try {
 //   ② 从 room_turns.session_id 补 room_sessions(kind=public) —— 否则存量公屏会话都会落进
 //      「未登记 → 按 private」，房间公屏列表与未读全错。
 // 两者都是幂等的（只处理缺的），重复启动自然 0 行。
+// 项目归属回填（Task 0010）：给存量 project.json 补 owner（幂等；缺省规则在 ownerOf，这里只落盘）。
+try {
+  const ownerBackfill = await backfillProjectOwner();
+  if (ownerBackfill.updated > 0) console.log(`项目归属回填：补 ${ownerBackfill.updated} 个 project.json 的 owner（已有一致 ${ownerBackfill.kept}）`);
+} catch (error) {
+  void log.warn("main", "startup", "项目归属回填失败（不影响启动；ownerOf 读侧缺省仍在）", {
+    details: { message: error instanceof Error ? error.message : String(error) },
+  });
+}
 try {
   const roomsBackfill = await backfillRoomProjects();
   if (roomsBackfill.updated > 0) console.log(`房间项目回填：补 ${roomsBackfill.updated} 个房间的 project_id`);

@@ -7,10 +7,18 @@ import { basename, join, resolve } from "node:path";
 import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
 import { existingUserId, userProjectDirOf } from "./profile.ts";
+import { ensureOwnerUser } from "./identity.ts";
 import { entityId, sanitizeSegment, uniqueId } from "./segments.ts";
-import { ensureSharedLayer, ensureUserProjectLayer } from "./project-skeleton.ts";
+import { ensureAgentProjectLayer, ensureSharedLayer, ensureUserProjectLayer } from "./project-skeleton.ts";
 
-export type GlobalProject = { schemaVersion: 1; id: string; name: string; path?: string; icon?: string };
+/**
+ * 项目归属（Task 0010 · `docs/06-归属规则补充.md`）：**1:1 属性**，落在 `project.json.owner`。
+ * - `user`：本机主人（当前所有项目都是这一档）；
+ * - `agent`：Agent 自建（将来才有创建入口）；创建者自动成为参与者（物化由注册路径做）。
+ */
+export type ProjectOwner = { kind: "user" | "agent"; id: string };
+
+export type GlobalProject = { schemaVersion: 1; id: string; name: string; path?: string; icon?: string; owner?: ProjectOwner };
 
 /** `icon` 的形态（任务 0005 · 用户 2026-11-03 拍板）：
  *  **一个 emoji 或一个内置图标名**，不是图片文件。
@@ -43,15 +51,39 @@ function opaqueProjectId(canonicalPath: string): string {
 }
 const manifestPath = (id: string) => join(registryRoot(), id, "project.json");
 
+/** owner 形状解析（坏值 → undefined，走缺省规则；不静默编一个 id）。 */
+export function parseProjectOwner(value: unknown): ProjectOwner | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const record = value as { kind?: unknown; id?: unknown };
+  if (record.kind !== "user" && record.kind !== "agent") return undefined;
+  if (typeof record.id !== "string" || record.id.trim() === "") return undefined;
+  return { kind: record.kind, id: record.id.trim() };
+}
+
+/**
+ * 缺省规则 —— **唯一实现**（Task 0010）：没有 `owner` 的老项目属于本机主人。
+ * 为什么只做一处：调用方各补一遍 = 第二份判定，哪天真要改缺省（如 Agent 自建）就会漏。
+ */
+export function ownerOf(project: Pick<GlobalProject, "owner">): ProjectOwner {
+  return project.owner ?? { kind: "user", id: ensureOwnerUser().id };
+}
+
+/** 新建项目时的 owner：当前 = 本机主人（Agent 自建入口本单不做）。 */
+export function defaultProjectOwner(): ProjectOwner {
+  return { kind: "user", id: ensureOwnerUser().id };
+}
+
 const parse = (raw: string): GlobalProject | undefined => {
   try {
     const parsed = JSON.parse(raw) as Partial<GlobalProject>;
     if (typeof parsed.id !== "string" || typeof parsed.name !== "string") return undefined;
     const icon = normalizeIcon(parsed.icon);
+    const owner = parseProjectOwner(parsed.owner);
     return {
       schemaVersion: 1, id: parsed.id, name: parsed.name,
       ...(typeof parsed.path === "string" && parsed.path !== "" ? { path: parsed.path } : {}),
       ...(icon !== undefined ? { icon } : {}),
+      ...(owner !== undefined ? { owner } : {}),
     };
   } catch { return undefined; }
 };
@@ -60,7 +92,7 @@ const parse = (raw: string): GlobalProject | undefined => {
 export const SHARED_WORKSPACE_ID = "workspace";
 
 export async function ensureSharedWorkspace(): Promise<GlobalProject> {
-  const project: GlobalProject = { schemaVersion: 1, id: SHARED_WORKSPACE_ID, name: "workspace" };
+  const project: GlobalProject = { schemaVersion: 1, id: SHARED_WORKSPACE_ID, name: "workspace", owner: defaultProjectOwner() };
   await ensureSharedLayer(join(registryRoot(), SHARED_WORKSPACE_ID), project);
   return project;
 }
@@ -107,7 +139,11 @@ async function canonical(path: string): Promise<string> {
  * - 不同 path 同名 → `<name>-2`、`<name>-3`；
  * - `preferredName` 用来让已有 Agent 的目录名尽量保持不变。
  */
-export async function registerGlobalProject(path: string, preferredName?: string): Promise<GlobalProject> {
+export async function registerGlobalProject(
+  path: string,
+  preferredName?: string,
+  ownerInput?: ProjectOwner,
+): Promise<GlobalProject> {
   const target = resolve(path);                       // 存用户看到的路径（不把 /tmp 变成 /private/tmp）
   const canonicalTarget = await canonical(target);    // 匹配用 canonical（符号链接也视为同一目录）
   // 特殊：注册 home 等于共享 workspace；返回同一个 workspace 身份。
@@ -126,8 +162,19 @@ export async function registerGlobalProject(path: string, preferredName?: string
   const base = generated.ok ? generated.id : opaqueProjectId(canonicalTarget);
   const taken = new Set((await readdir(registryRoot()).catch(() => [] as string[])).filter((name) => !name.startsWith(".")));
   const id = uniqueId(base, taken);
-  const project: GlobalProject = { schemaVersion: 1, id, name: displayName || id, path: target };
+  const owner = ownerInput ?? defaultProjectOwner();
+  const project: GlobalProject = { schemaVersion: 1, id, name: displayName || id, path: target, owner };
   await ensureSharedLayer(join(registryRoot(), id), project);
+  /*
+   * docs/06 派生规则 2：**创建者自动成为参与者** —— owner 是 Agent 时立刻物化它的项目层
+   * （位于 agents 目录下的该 Agent 项目目录），不用再"邀请自己"。
+   *
+   * 当前所有创建入口的 owner 都是 user（人建项目），所以这条今天不会触发；
+   * 放在注册路径里，是为了"将来 Agent 自建项目"时不需要再改第二处（一条 UT 占住行为）。
+   */
+  if (owner.kind === "agent" && owner.id.trim() !== "") {
+    await ensureAgentProjectLayer(join(resolveHome(), "agents", owner.id, "projects", id));
+  }
   // 用户侧同步补齐（Task 0035 · P14：用户给 Agent 添加的项目，用户自己也有一份，§4.2.1）。
   // 放在**全局注册**而不是 Agent 绑定：用户拿到的是全局项目；绑定是另一件事
   // （同一项目可以多个 Agent 绑、也可以没人绑）。同一路径的幂等返回（上面那个 for）不回补——

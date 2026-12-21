@@ -93,7 +93,14 @@ test("A0：人实体建会话只长出既有骨架（projects/workspace 与 AI �
 
   const humanTree = await treeOf(join(humanDir, "projects", "workspace"));
   const aiTree = await treeOf(join(home, "agents", peer.id, "projects", "workspace"));
-  assert.deepEqual(humanTree, aiTree, "人的 workspace 骨架必须与 AI 的逐文件一致（没有多出来的东西）");
+  /*
+   * Task 0010（docs/06 §7.2 ②）：**人不建 daily Task** —— 人的会话只需要 scope 指针，
+   * 不物化 `features/f-default/` 与 `tasks/0001-default/`。所以这里比较的是"人 = AI 减去默认 Task 的产物"，
+   * 多出来的任何东西仍然算错。
+   */
+  const aiWithoutDefaultTask = aiTree.filter((path) => !path.startsWith("features/"));
+  assert.deepEqual(humanTree, aiWithoutDefaultTask, "人的 workspace 骨架 = AI 骨架减去默认 Task 产物（不得有别的差异）");
+  assert.ok(!humanTree.some((path) => path.startsWith("features/")), "人不得有 features/f-default（不建 daily Task）");
   assert.ok(humanTree.some((path) => path.startsWith("sessions/")), "夹具前提：sessions/ 存在（否则这条断言是空气）");
 
   const report = await checkHome(home);

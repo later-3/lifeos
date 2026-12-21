@@ -25,7 +25,7 @@ import { sandboxedBashToolDefinition } from "./sandbox/wrap.ts";
 import { createLifeOsToolGuardExtension } from "./tool-guard.ts";
 import { userRoleOf } from "./guest/users.ts";
 import { ALL_TOOL_NAMES, effectiveToolsOf, LIFEOS_TOOL_NAMES } from "./tool-policy.ts";
-import { readAgent } from "./agents.ts";
+import { agentKindOf, readAgent } from "./agents.ts";
 import { createLifeOsToolLoadoutExtension } from "./tool-loadout.ts";
 import { peerSessionIdOf, toolResultImages, toStreamEvent, type StreamEvent } from "./stream-events.ts";
 import { peerCallsOf } from "./peer-call.ts";
@@ -541,6 +541,9 @@ async function canonicalProjectId(agentId: string, projectId: string): Promise<s
  * 定时任务的 `{kind:"new"}` 首次唤醒必须落**被调度的 Task**，而不是默认的 `f-default/默认 task`。
  * 不传 = 与改动前逐字一致（旧调用方零改动）；传了但校验不过 → throw（会话建了但指针没落对是静默错误，不能吞）。
  */
+/** 人的会话 scope 占位 Task id（Task 0010）：**只是指针**，不物化 `tasks/0001-default/`。 */
+const HUMAN_SCOPE_TASK_ID = "0001-default";
+
 export async function createSession(
   agentId: string,
   cwd: string,
@@ -553,10 +556,16 @@ export async function createSession(
     // 内置 workspace 兜底注册（每个 Agent 天然有默认 project，agent.md §5.6）；外部项目 manifest 在共用层，不在此处理。
     await ensureAgentProjectLayer(join(resolveHome(), "agents", agentId, "projects", "workspace"));
   }
-  // 默认 Task（协议 §6.1）：每个 Agent × 项目一个。分片不在这里建：只有真正发起对话（每轮）才按当天日期建。
+  // 默认 Task（协议 §6.1）：每个 **Agent** × 项目一个。分片不在这里建：只有真正发起对话（每轮）才按当天日期建。
   // 传了 scope 时仍调用：它幂等，且默认 Task 的登记/骨架也要齐（不因定时任务绕过结构）。
-  const task = await ensureDefaultTask({ agentId, projectId });
-  const initialTaskId = scope?.taskId ?? task.id;
+  /*
+   * Task 0010（docs/06 §7.2 ②）：**人**不建 daily Task——人的会话只需要 scope 指针（f-default + 占位 id），
+   * 不需要一个 `tasks/0001-default/` 的目录骨架。判据是实体 kind（不是调用方），所有建会话入口一致。
+   */
+  const ownerAgent = await readAgent(agentId).catch(() => undefined);
+  const isHumanOwner = ownerAgent !== undefined && agentKindOf(ownerAgent) === "human";
+  const task = isHumanOwner ? undefined : await ensureDefaultTask({ agentId, projectId });
+  const initialTaskId = scope?.taskId ?? task?.id ?? HUMAN_SCOPE_TASK_ID;
   const manager = SessionManager.create(cwd, sessionDir(agentId, projectId));
   // 落盘工具集（C3）：恢复时靠它还原，而不是靠"创建时传没传"。
   if (toolNames !== undefined) {

@@ -13,10 +13,11 @@ import { mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from "no
 import { basename, join, resolve } from "node:path";
 import { resolveHome } from "./home.ts";
 import { sanitizeSegment } from "./segments.ts";
-import { ensureGlobalProject, readGlobalProject, type GlobalProject } from "./project-registry.ts";
+import { ensureGlobalProject, listGlobalProjects, ownerOf, readGlobalProject, type GlobalProject } from "./project-registry.ts";
+import { ensureOwnerUser } from "./identity.ts";
 import { ensureAgentProjectLayer } from "./project-skeleton.ts";
 import { ensureDefaultTask, listTasks, type TaskSummary } from "./tasks.ts";
-import { readAgent, writeAgent } from "./agents.ts";
+import { agentKindOf, readAgent, writeAgent } from "./agents.ts";
 import { broadcast } from "./events.ts";
 
 // id = 目录名 = **可读名**（用户会直接翻文件系统，2026-10-19 定）：中文允许；
@@ -110,6 +111,14 @@ export async function scanProjectDirs(agentId: string): Promise<string[]> {
 export async function listAgentProjects(agentId: string): Promise<ProjectItem[]> {
   const agent = await readAgent(agentId);
   if (agent === undefined) return [];
+  /*
+   * 人的项目 = **它拥有的**（Task 0010 · docs/06 派生规则 2）。
+   *
+   * 为什么不能扫 `users/<uid>/projects/`：那是**物化**（会话/任务落在哪儿），删掉目录不代表
+   * 项目不再是他的。判据是 `project.json.owner`——所以"删掉物化目录后列表仍在"是本条的活性用例。
+   * （对 ai agent 不这样算：它的参与物化已经等于它该看到的，另起一份来源就是第二份真相。）
+   */
+  if (agentKindOf(agent) === "human") return await listHumanOwnedProjects(agent);
   const defaultId = agent.defaultProjectId ?? "workspace";
   const manifests = await readProjectManifests(agentId);
   const hidden = new Set(agent.hiddenProjectIds ?? []);
@@ -130,6 +139,33 @@ export async function listAgentProjects(agentId: string): Promise<ProjectItem[]>
     const icon = global?.icon;
     const path = dir === "workspace" ? undefined : manifest?.path ?? join(agentProjectsRoot(agentId), dir);
     items.push({ id: dir, name, isDefault: dir === defaultId, ...(path !== undefined ? { path } : {}), ...(icon !== undefined ? { icon } : {}) });
+  }
+  items.sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || a.name.localeCompare(b.name));
+  return items;
+}
+
+/**
+ * human 拥有的项目（Task 0010）：全部全局项目里 `owner` 指向本机主人的那些，外加 workspace。
+ * 排序与 ai 分支同口径（默认项目在前，再按名字）。
+ */
+async function listHumanOwnedProjects(agent: Awaited<ReturnType<typeof readAgent>>): Promise<ProjectItem[]> {
+  if (agent === undefined) return [];
+  const ownerId = ensureOwnerUser().id;
+  const defaultId = agent.defaultProjectId ?? "workspace";
+  const items: ProjectItem[] = [
+    { id: "workspace", name: "workspace", isDefault: defaultId === "workspace" },
+  ];
+  for (const project of (await listGlobalProjects()).values()) {
+    if (project.id === "workspace") continue;
+    const owner = ownerOf(project);
+    if (!(owner.kind === "user" && owner.id === ownerId)) continue;
+    items.push({
+      id: project.id,
+      name: project.name.trim() !== "" ? project.name.trim() : project.id,
+      isDefault: project.id === defaultId,
+      ...(project.path !== undefined ? { path: project.path } : {}),
+      ...(project.icon !== undefined ? { icon: project.icon } : {}),
+    });
   }
   items.sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || a.name.localeCompare(b.name));
   return items;
@@ -204,6 +240,18 @@ export async function cwdOfProject(agentId: string, pid: string): Promise<{ ok: 
    */
   const global = await readGlobalProject(pid).catch(() => undefined);
   if (global !== undefined) {
+    /*
+     * Task 0010（docs/06 派生规则 2）：**owner 是人的项目不需要绑定目录**——
+     * 它没有 `agents/<id>/projects/<pid>/project.json`，cwd 直接取全局项目的 path。
+     * 判据是 owner（不是"目录在不在"）：人拥有全部项目，不该为每个项目各绑一次。
+     */
+    const owner = ownerOf(global);
+    const caller = await readAgent(agentId).catch(() => undefined);
+    const callerIsHuman = caller !== undefined && agentKindOf(caller) === "human";
+    if (callerIsHuman && owner.kind === "user" && owner.id === ensureOwnerUser().id) {
+      if (global.path !== undefined) return { ok: true, cwd: global.path };
+      return { ok: true, cwd: resolveHome() };     // 无 path 的全局项目（workspace 类）= 家目录
+    }
     const info = await stat(join(agentProjectsRoot(agentId), pid)).then((item) => item.isDirectory(), () => false);
     return {
       ok: false,
