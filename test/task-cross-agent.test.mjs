@@ -99,7 +99,9 @@ async function taskOtherTool(agentId, projectId = "lifeos") {
   return tool;
 }
 
-const run = async (tool, params) => await tool.execute("test-call", params);
+// Task 0012：跨 Agent 建 task 现在**必须显式给 projectId**（缺省不再代表目标的项目）。
+// 本文件所有用例的目标都参与 "lifeos"，所以默认注入它；用例里显式传的 projectId 仍然优先。
+const run = async (tool, params) => await tool.execute("test-call", { projectId: "lifeos", ...params });
 
 /** task 目录是否在某个 Agent × project × feature 下（结构即事实）。 */
 async function taskDirsOf(agentId, projectId, featureId) {

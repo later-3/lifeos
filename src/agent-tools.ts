@@ -26,7 +26,7 @@ import { createTask, listTasks, locateTaskDir, resolveTaskCandidates, resolveTas
 import { addReply, pendingFor, readComments, setCommentState, upsertComment } from "./review-comments.ts";
 import { broadcast } from "./events.ts";
 import { formatReviewOverview, reviewOverviewOf } from "./review-overview.ts";
-import { bindProject, cwdOfProject, listAgentProjects, unbindProject } from "./projects.ts";
+import { bindProject, cwdOfProject, dispatchTargetVerdict, listAgentProjects, unbindProject } from "./projects.ts";
 import { sessionRowsOf, type SessionRow } from "./session-rows.ts";
 import { deleteMemory, recordMemory, searchMemory, searchMemoryScopes } from "./memory/index.ts";
 import { defaultReadOrder, roleLabel, type MemoryRole } from "./memory/roles.ts";
@@ -1085,6 +1085,8 @@ export function createAgentTools(ctx: ToolContext) {
     type?: string | undefined;
     goal?: string | undefined;
     featureId?: string | undefined;
+    /** 跨 Agent 时必须显式给（Task 0012 · C525）；同 Agent 忽略（用 ctx.projectId）。 */
+    projectId?: string | undefined;
   }) => {
     const isForeign = targetAgent !== ctx.agentId;
     if (isForeign) {
@@ -1093,8 +1095,16 @@ export function createAgentTools(ctx: ToolContext) {
       if (target === undefined) throw new Error(`unknown_agent: 找不到 Agent "${targetAgent}"（用 lifeos_agent_list 看可用的 id）`);
       if (target.archivedAt !== undefined) throw new Error(`unknown_agent: Agent "${targetAgent}" 已归档：先恢复它，或换一个目标`);
     }
-    // 目标 ctx：projectId 不变（feature 决定 project，调用方传的 featureId 必须在这个 project 里）。
-    const targetCtx = isForeign ? { agentId: targetAgent, projectId: ctx.projectId } : ctx;
+    /*
+     * 项目：**跨 Agent 时不得吃缺省**（Task 0012 · C525）。
+     * 旧代码 `projectId: ctx.projectId` —— 那个 id 是**调用方**当前项目，不代表对方参与了它，
+     * 于是 Task 落进对方没参与的项目（云起左栏多出一个不该有的组）。
+     * 判据只在 `dispatchTargetVerdict()` 一处，错误里带对方实际参与的项目清单。
+     */
+    const verdict = await dispatchTargetVerdict(ctx.agentId, targetAgent, input.projectId);
+    if ("code" in verdict) throw new Error(`${verdict.code}: ${verdict.message}`);
+    const projectId = isForeign ? verdict.projectId : ctx.projectId;
+    const targetCtx = isForeign ? { agentId: targetAgent, projectId } : ctx;
     const result = await createTask(targetCtx, {
       title: input.title,
       ...(input.type !== undefined ? { type: input.type } : {}),
@@ -1327,7 +1337,9 @@ export function createAgentTools(ctx: ToolContext) {
     label: "Create a Life OS task under another agent",
     description:
       "Create a numbered task under **another agent** (not yourself). Only the Life Agent has this tool by default; "
-      + "grant it to others with lifeos_agent_grant if they need to dispatch work that way. It does **not** switch your own pointer.",
+      + "grant it to others with lifeos_agent_grant if they need to dispatch work that way. It does **not** switch your own pointer. "
+      + "The task's project must be a project the target agent actually participates in (`projectId` is required for this tool — "
+      + "an omitted value never means 'the target's project').",
     promptSnippet: "Create a task under another agent (admin only)",
     promptGuidelines: ["Prefer dispatching with lifeos_send when the other agent can create its own task."],
     parameters: Type.Object({
@@ -1336,6 +1348,11 @@ export function createAgentTools(ctx: ToolContext) {
       category: Type.String({ description: "Category declared by the type template (e.g. A / B / C for development)." }),
       type: Type.Optional(Type.String({ description: "Task type folder name under task-types/ (default development)." })),
       featureId: Type.Optional(Type.String({ description: "Feature the task belongs to (omit = f-default)." })),
+      projectId: Type.Optional(Type.String({
+        description: "Project the task belongs to. **Required when the target agent is not you**: this tool creates under another agent, "
+          + "so an omitted value never means 'the target's project' (it would silently fall back to your current project). "
+          + "Use lifeos_project_list with that agent to see the projects it actually participates in.",
+      })),
       goal: Type.Optional(Type.String({ description: "One-line verifiable goal." })),
     }),
     async execute(_toolCallId, params) {
@@ -2010,7 +2027,9 @@ export function createAgentTools(ctx: ToolContext) {
       kind: Type.Union([Type.Literal("new"), Type.Literal("id"), Type.Literal("back")], { description: "'new' to start a fresh conversation, 'id' to continue a specific one, 'back' to deliver a receipt to the session that dispatched this one (no address parameters needed)." }),
       sessionId: Type.Optional(Type.String({ description: "Required when kind='id'; not used by kind='new'/'back'." })),
     }, { description: "Which conversation to deliver into. Required — there is no implicit 'reuse the latest'." }),
-    projectId: Type.Optional(Type.String({ description: "Project the feature lives in. Required for kind='new'/'id'; omit for kind='back'." })),
+    projectId: Type.Optional(Type.String({ description: "Project the feature lives in. Required for kind='new'/'id' (omit for kind='back'). "
+      + "**It is YOUR current project by default and does NOT mean the target participates in it** — for a cross-agent dispatch "
+      + "it must be given explicitly and the target must participate, otherwise agent_not_in_project lists the projects it actually has." })),
     featureId: Type.Optional(Type.String({ description: "Feature (需求) the task belongs to. Required for kind='new'/'id'; omit for kind='back'." })),
     task: Type.Optional(Type.Object({
       kind: Type.Union([Type.Literal("one"), Type.Literal("many")], { description: "'one' for a single task, 'many' to list several." }),
@@ -2116,9 +2135,11 @@ export function createAgentTools(ctx: ToolContext) {
       // ② agent
       const resolved = await resolvePeer(ctx.agentId, targetAgent);
       if (!resolved.ok) throw new Error(peerErrorText(resolved.code, targetAgent));
-      // ③ project：必须是发起方可见的项目（cwd 也由它决定 —— 那是目标 Agent 的工具根）
-      const cwd = await cwdOfProject(ctx.agentId, projectIdParam);
-      if (!cwd.ok) throw new Error(`project_not_found: ${projectIdParam}（${cwd.message}）`);
+      // ③ project：跨 Agent 时必须显式给、而且**对方必须参与**（Task 0012 · C525，判据在 dispatchTargetVerdict）
+      const projectVerdict = await dispatchTargetVerdict(ctx.agentId, targetAgent, projectIdParam);
+      if ("code" in projectVerdict) throw new Error(`${projectVerdict.code}: ${projectVerdict.message}`);
+      const cwd = await cwdOfProject(ctx.agentId, projectVerdict.projectId);
+      if (!cwd.ok) throw new Error(`project_not_found: ${projectVerdict.projectId}（${cwd.message}）`);
       // ④ feature + ⑤ task：一次读，逐条核对"在该 feature 里、owner 是对端"
       const scopeVerdict = await validateScope(
         { projectId: projectIdParam, featureId: featureIdParam, taskId: taskIds[0] ?? "" },
