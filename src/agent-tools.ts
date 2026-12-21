@@ -1487,8 +1487,12 @@ export function createAgentTools(ctx: ToolContext) {
       const io: RestartIo & { port: number } = createNodeRestartIo({ port, repoRoot: process.cwd() });
       const result = await executeRestart(io, {
         source, skipBuild, dryRun, port, repoRoot: process.cwd(),
-        // Task 0013：回执的收件人 = 本次调用的执行者（用户经 Life Agent 发起时就是那只 Agent）。
+        // Task 0013/0016：回执收件人 = 调工具的那只 Agent；坐标 + 发起会话随 pending 落盘，
+        // 唤醒要回到发起会话（不能新建一个空 workspace 会话）。
         initiator: { kind: "agent", id: ctx.agentId },
+        projectId: ctx.projectId,
+        initiatorAgentId: ctx.agentId,
+        ...(ctx.sessionId !== undefined ? { initiatorSessionId: ctx.sessionId } : {}),
       });
       void log.info("agent-tools", "instance-restart", result.ok ? "编排推进" : "编排阻断", {
         agentId: ctx.agentId,

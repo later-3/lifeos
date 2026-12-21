@@ -100,3 +100,44 @@ test("0013 写→读→消费：坏 initiator 当没有（不猜）", async () =
   consumePendingRestart(home);
   assert.equal(existsSync(pendingPath(home)), false);
 });
+
+// ─────────── Task 0016：唤醒回发起会话 + 只报事实 ───────────
+
+test("0016 ① 有发起会话且可用 → 复用它（不新建），回执落回原会话", async () => {
+  const { home, calls, deps } = await fixture(somePending({
+    initiatorSessionId: "s-origin", projectId: "lifeos", featureId: "f-x", taskId: "0016",
+  }));
+  const reused = { ...deps, sessionExists: async () => true };
+  const result = await wakePendingRestart(reused);
+  assert.equal(result.action, "woke");
+  assert.equal(result.action === "woke" ? result.sessionId : undefined, "s-origin", "必须复用发起会话");
+  assert.equal(calls.sessions, 0, "不得新建会话");
+  assert.equal(calls.turns[0].sessionId, "s-origin");
+});
+
+test("0016 ② 发起会话不可用 → 新建但落在同一坐标（带 pending 给创建方）", async () => {
+  const { home, calls, deps } = await fixture(somePending({
+    initiatorSessionId: "s-gone", projectId: "lifeos", featureId: "f-x", taskId: "0016",
+  }));
+  const created = [];
+  const fallback = {
+    ...deps,
+    sessionExists: async () => false,
+    createSession: async (_agentId, pending) => { created.push(pending); return "s-new"; },
+  };
+  const result = await wakePendingRestart(fallback);
+  assert.equal(result.action === "woke" ? result.sessionId : undefined, "s-new");
+  assert.equal(created.length, 1, "会话不可用才新建");
+  assert.equal(created[0].projectId, "lifeos", "新建必须带同一 project");
+  assert.equal(created[0].taskId, "0016");
+});
+
+test("0016 ③ 唤醒文本只报事实与路径（含坐标 / jsonl 路径 / 明确不替请求方下结论）", async () => {
+  const { calls, deps } = await fixture(somePending({ initiatorSessionId: "s-origin", projectId: "lifeos", featureId: "f-x", taskId: "0016" }));
+  await wakePendingRestart({ ...deps, sessionExists: async () => true });
+  const text = calls.turns[0].text;
+  assert.match(text, /project=lifeos/, "要带坐标");
+  assert.match(text, /instance-restarts\.jsonl/, "要给出记录文件路径");
+  assert.match(text, /不替请求方下/, "明确不替请求方下结论");
+  assert.match(text, /不要写“验收通过/, "要明确禁止替请求方宣告验收通过（而不是把禁令我写进去）");
+});
