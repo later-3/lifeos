@@ -1,0 +1,14 @@
+✖ 内容变矮时不补偿（不做反向拖动）
+✖ 目标 Agent 已有该项目时：不重复绑定（幂等）
+✖ 目标 Agent 没有该项目时：会被绑定同一个项目目录（不是建孤儿目录）
+✖ 部分更新：只给 badges 时，已有 theme 与 display 必须保留（第三键也要进部分更新语义）
+✖ 0002 worktree 里真 git commit 成功（沙箱放行 git 元数据）
+✖ A0：人实体建会话只长出既有骨架（projects/workspace 与 AI 逐文件一致），home:check 对人不报错
+✖ A2 网络：guest 外网被拒（不是 200），loopback 仍然通
+✖ A3 项目内正常命令：git status 与 node -e 不受影响（agent 主体）
+✖ A9 agent 读 ~/.ssh 被拒；guest 读 cwd 可以、读 LIFEOS 其它不行
+✖ G1 reduceTurnOrigin：guest / user / agent / batch 四支 + 最弱 guest + 不可解标记
+✖ G5 访客轮：角色按 user grants（editor 用户可 write 不可 bash）；房间上下文封顶 viewer
+✖ T-M19【P1-N1】共享层丢 path → cwdOfProject 报错，不回落家目录
+✖ T-M21【P1-N1】identity 残缺时 `ensurePeerProject` 不再说"已经绑了"
+✖ T-M26【P1-N3】项目身份残缺时：cwd 用**会话头里的**，不是家目录、也不是 `process.cwd()`

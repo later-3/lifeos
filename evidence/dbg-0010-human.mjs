@@ -1,0 +1,21 @@
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { installHome } from "../src/home.ts";
+import { createAgent, readAgent, agentKindOf } from "../src/agents.ts";
+import { registerGlobalProject, listGlobalProjects, ownerOf } from "../src/project-registry.ts";
+import { listAgentProjects } from "../src/projects.ts";
+
+const home = await mkdtemp(join(tmpdir(), "dbg-0010-"));
+await installHome(process.cwd(), home);
+process.env.LIFEOS_HOME = home;
+const created = await createAgent({ name: "Owner", kind: "human" }).catch((e) => ({ error: String(e) }));
+console.log("createAgent ->", JSON.stringify(created).slice(0, 200));
+const agent = created?.id !== undefined ? await readAgent(created.id) : await readAgent("owner");
+console.log("agent =", agent?.id, "kind =", agent === undefined ? "-" : agentKindOf(agent));
+const dir = join(home, "code", "beta");
+await registerGlobalProject(dir);
+const all = await listGlobalProjects();
+console.log("global projects =", [...all.keys()], "owners =", [...all.values()].map((p) => JSON.stringify(ownerOf(p))));
+const items = await listAgentProjects(agent.id);
+console.log("listAgentProjects =", items.map((i) => i.id));
