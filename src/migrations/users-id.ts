@@ -14,18 +14,30 @@
 //  b) 目标缺 user.json 时**先找可迁移源**再考虑造最小档案（源内容搬进目标、源目录吸收删除）；
 //  c) 目标修正时**补写 LEGACY 指针**（"rename 后写指针前崩溃"的场景，user.json 里的旧 id
 //     就是源目录名——指针 = LEGACY-<旧id>，回滚可达）。
+// Task 0001 · P1（2026-12-21）：入口可执行 + `--scope` 两段式——ownerId 由调用方**注入**
+// （不再 ensureOwnerUser()：没有 state/ 时会 insert 一个新 owner，把 users/ 改名到一个捏造的 id 上）；
+// files 段由 scope.ts 的护栏守着，只改 git 跟踪的文件，phase 2（写 state/）整段跳过。
 import { readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { ensureOwnerUser } from "../identity.ts";
+import { join, resolve } from "node:path";
+import { resolveHome } from "../home.ts";
 import { agentKindOf } from "../agents.ts";
 import { countByEntity, insertEntityOrigin } from "../entity-origin.ts";
 import { writeTextAtomic } from "../atomic-file.ts";
+import { type MigrationScope, withMigrationScope } from "./scope.ts";
+
+export type { MigrationScope };
 
 const USERS_DIR = "users";
 const LEGACY_PREFIX = "LEGACY-";
 
+export type MigrationStatus = "migrated" | "skipped" | "repaired" | "nothing" | "not-run";
+
 export type MigrationResult = {
-  status: "migrated" | "skipped" | "repaired" | "nothing";
+  /** 本次实际执行的段（runtime-only 时 status 为 not-run） */
+  scope: MigrationScope;
+  /** 注入的 owner id（users/ 的唯一合法目录名） */
+  ownerId: string;
+  status: MigrationStatus;
   from?: string;
   to?: string;
   /** M3-1：被跳过的目录与原因（不校验不迁移） */
@@ -36,7 +48,12 @@ export type MigrationResult = {
   adoptedFrom?: string;
   /** E1 回填的**新插入**行数（OR IGNORE 跳过的不计） */
   e1Backfilled: number;
+  /** 迁移后 users/ 里除 ownerId 外的目录（LEGACY-* 与说明文件除外）——非空 = 有目录被跳过 */
+  leftover: string[];
 };
+
+/** 迁移选项：ownerId **必填**（旧的 ensureOwnerUser() 兜底会捏造新 owner，已删）。 */
+export type MigrationOptions = { ownerId: string; scope?: MigrationScope };
 
 const userJsonPath = (home: string, id: string) => join(home, USERS_DIR, id, "user.json");
 
@@ -78,8 +95,9 @@ async function writeUserJsonAtomic(home: string, id: string, raw: Record<string,
  *   0005-c：修正时**补写 LEGACY 指针**（指针 = LEGACY-<旧id>，回滚可达）。
  * - LEGACY 指针一版（回滚依据）。
  */
-async function migrateUsersDir(home: string): Promise<Omit<MigrationResult, "e1Backfilled">> {
-  const owner = ensureOwnerUser();
+async function migrateUsersDir(home: string, ownerId: string): Promise<Omit<MigrationResult, "e1Backfilled" | "scope" | "ownerId" | "leftover">> {
+  // ownerId 由调用方注入（不再 ensureOwnerUser()）：最小档案的占位名保持旧的 "owner"
+  const owner = { id: ownerId, username: OWNER_PLACEHOLDER_NAME };
   const usersRoot = join(home, USERS_DIR);
   const entries = await readdir(usersRoot, { withFileTypes: true }).catch(() => []);
   const dirs = entries.filter((e) => e.isDirectory()).map((e) => e.name);
@@ -161,8 +179,7 @@ async function migrateUsersDir(home: string): Promise<Omit<MigrationResult, "e1B
 }
 
 /** 阶段 2：E1 回填——扫描 agents/ 下**全部**实体目录（含归档），仅 ai 打行。幂等（OR IGNORE）。 */
-async function backfillEntityOrigin(home: string): Promise<number> {
-  const owner = ensureOwnerUser();
+async function backfillEntityOrigin(home: string, ownerId: string): Promise<number> {
   const agentsRoot = join(home, "agents");
   const entries = await readdir(agentsRoot, { withFileTypes: true }).catch(() => []);
   let inserted = 0;
@@ -174,19 +191,111 @@ async function backfillEntityOrigin(home: string): Promise<number> {
       const record = JSON.parse(text) as Record<string, unknown>;
       if (agentKindOf(record as never) !== "ai") continue; // human 不打（评审关门决策）
       const before = countByEntity(entry.name);
-      insertEntityOrigin(entry.name, owner.id);
+      insertEntityOrigin(entry.name, ownerId);
       if (countByEntity(entry.name) > before) inserted += 1;
     } catch { /* 坏 agent.json：跳过（迁移不因单个坏实体失败） */ }
   }
   return inserted;
 }
 
-/** 迁移入口（两阶段顺序执行；幂等——重复跑是 no-op）。 */
-export async function runIdentityMigration(home: string): Promise<MigrationResult> {
-  const usersResult = await migrateUsersDir(home);
-  const e1Backfilled = await backfillEntityOrigin(home);
-  const inherited = await inheritEntityName(home);
-  return { ...usersResult, entityNameInherited: inherited.changed, e1Backfilled };
+const OWNER_ID_PREFIX = "u-";
+/** 最小档案的占位名（与旧 ensureOwnerUser().username 一致；真名由 inheritEntityName 继承）。 */
+const OWNER_PLACEHOLDER_NAME = "owner";
+
+/** users/ 下的目录名（排除 LEGACY-* 指针与点文件）。 */
+async function listUserDirs(home: string): Promise<string[]> {
+  const entries = await readdir(join(home, USERS_DIR), { withFileTypes: true }).catch(() => []);
+  return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name)
+    .filter((name) => !name.startsWith(LEGACY_PREFIX)).sort();
+}
+
+/** 事后断言（P1）：迁移后 users/ 里出现第二个 `u-*` 目录 = 有另一个 owner 被捏造出来 → 中止。 */
+async function assertNoSecondOwnerDir(home: string, ownerId: string): Promise<void> {
+  const strangers = (await listUserDirs(home)).filter((dir) => dir.startsWith(OWNER_ID_PREFIX) && dir !== ownerId);
+  if (strangers.length > 0) {
+    throw new Error(
+      `迁移后 users/ 出现第二个 owner 目录：${strangers.join(", ")}（期望只有 ${ownerId}）`
+      + "——立即中止：先查清多出来的 uuid 从哪来（旧版本在空 state/ 下跑会捏造一个）",
+    );
+  }
+}
+
+/** home 参数与 LIFEOS_HOME 必须一致：readAgent/writeAgent/openGuestDb 读的是 resolveHome()，不是入参。 */
+function assertHomeMatchesEnv(home: string): void {
+  const fromEnv = resolve(resolveHome());
+  const target = resolve(home);
+  if (target !== fromEnv) {
+    throw new Error(`home(${target}) 与 LIFEOS_HOME(${fromEnv}) 不一致：迁移的部分步骤经 resolveHome() 读写，两者必须相等`);
+  }
+}
+
+/** files 段的前置校验：owner id 必须由文件侧证据成立（**不查运行库**）。 */
+async function assertFilesOwnerEntity(home: string, ownerId: string): Promise<void> {
+  const path = join(home, "agents", ownerId, "agent.json");
+  const text = await readFile(path, "utf8").catch(() => undefined);
+  if (text === undefined) {
+    throw new Error(
+      "files 模式不得访问运行库（无法从 state/ 校验 owner id），"
+      + `而 agents/${ownerId}/agent.json 不存在：拒绝把 users/ 改名到一个没有实体的 id`,
+    );
+  }
+  let record: Record<string, unknown>;
+  try {
+    record = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    throw new Error(`agents/${ownerId}/agent.json 坏 JSON：无法校验 owner id`);
+  }
+  if (agentKindOf(record) !== "human") {
+    throw new Error(`agents/${ownerId}/agent.json 的 kind 是 ${String(record.kind)}，不是 human：owner id 取错了？`);
+  }
+}
+
+/** 从文件侧找 human 实体（files 段解析 owner id 的唯一来源；`agents/` 是 git 跟踪的）。 */
+export async function findHumanOwnerIds(home: string): Promise<string[]> {
+  const entries = await readdir(join(home, "agents"), { withFileTypes: true }).catch(() => []);
+  const ids: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+    const text = await readFile(join(home, "agents", entry.name, "agent.json"), "utf8").catch(() => undefined);
+    if (text === undefined) continue;
+    try {
+      const record = JSON.parse(text) as Record<string, unknown>;
+      if (agentKindOf(record) !== "human") continue;
+      if (typeof record.archivedAt === "string" && record.archivedAt !== "") continue;
+      ids.push(entry.name);
+    } catch { /* 坏 agent.json：跳过（与 backfillEntityOrigin 同口径，迁移不因单个坏实体失败） */ }
+  }
+  return ids.sort();
+}
+
+/**
+ * 迁移入口（段由 `scope` 决定；幂等——重复跑是 no-op）。
+ *
+ * - `files`：users/ 改名 + user.json.id + LEGACY 指针 + 实体名继承；**整段跳过 phase 2**（写 state/）；
+ * - `runtime`：只做 E1 回填（OR IGNORE 幂等），`status` 为 not-run（users 段不在本 scope）；
+ * - `all`：两段连续跑（仅主区；停服后使用）。
+ */
+export async function runIdentityMigration(home: string, options: MigrationOptions): Promise<MigrationResult> {
+  const ownerId = options.ownerId.trim();
+  if (ownerId === "") throw new Error("runIdentityMigration 需要显式 ownerId（不再自动创建 owner）");
+  const scope = options.scope ?? "all";
+  assertHomeMatchesEnv(home);
+  // files 段唯一的 owner id 证据是文件侧（它不查运行库）；runtime/all 的 owner 来自运行库或显式参数。
+  if (scope === "files") await assertFilesOwnerEntity(home, ownerId);
+  return withMigrationScope(scope, async () => {
+    let usersResult: Omit<MigrationResult, "e1Backfilled" | "scope" | "ownerId" | "leftover">;
+    if (scope === "runtime") {
+      usersResult = { status: "not-run" };
+    } else {
+      const migrated = await migrateUsersDir(home, ownerId);
+      await assertNoSecondOwnerDir(home, ownerId);
+      const inherited = await inheritEntityName(home, ownerId);
+      usersResult = { ...migrated, entityNameInherited: inherited.changed };
+    }
+    const e1Backfilled = scope === "files" ? 0 : await backfillEntityOrigin(home, ownerId);
+    const leftover = scope === "runtime" ? [] : (await listUserDirs(home)).filter((dir) => dir !== ownerId);
+    return { scope, ownerId, ...usersResult, e1Backfilled, leftover };
+  });
 }
 
 /** M2（Task 0003）：把 user.json.name 写进**已存在的 human 实体**（一次性继承）。
@@ -194,9 +303,8 @@ export async function runIdentityMigration(home: string): Promise<MigrationResul
  * 真机场景：实体在 0001 之前就已创建，name 是旧硬编码 "owner"——迁移把目录 id 修对了、
  * 实体仍叫 owner。幂等口径（architect 追加约束）：**只写占位名**（entity.name === "owner"）；
  * 实体名已被用户改过（≠ owner）→ 不覆盖。实体写走 **writeAgent**（原子 + LEGACY 剥离）。 */
-async function inheritEntityName(home: string): Promise<{ changed: boolean }> {
-  const owner = ensureOwnerUser();
-  const entityPath = join(home, "agents", owner.id, "agent.json");
+async function inheritEntityName(home: string, ownerId: string): Promise<{ changed: boolean }> {
+  const entityPath = join(home, "agents", ownerId, "agent.json");
   let entity: Record<string, unknown> | undefined;
   try {
     entity = JSON.parse(await readFile(entityPath, "utf8")) as Record<string, unknown>;
@@ -204,14 +312,14 @@ async function inheritEntityName(home: string): Promise<{ changed: boolean }> {
   if (entity?.kind !== "human") return { changed: false };
   let userName: string | undefined;
   try {
-    const userJson = JSON.parse(await readFile(userJsonPath(home, owner.id), "utf8")) as Record<string, unknown>;
+    const userJson = JSON.parse(await readFile(userJsonPath(home, ownerId), "utf8")) as Record<string, unknown>;
     userName = typeof userJson.name === "string" && userJson.name.trim() !== "" ? userJson.name.trim() : undefined;
   } catch { userName = undefined; }
   if (userName === undefined || userName === entity.name) return { changed: false };
   if (entity.name !== "owner") return { changed: false };
   // 实体写走 **writeAgent**（原子 + LEGACY 字段剥离；architect 指名，不要自己 writeFile）
   const { readAgent, writeAgent } = await import("../agents.ts");
-  const record = await readAgent(owner.id);
+  const record = await readAgent(ownerId);
   if (record === undefined) return { changed: false };
   await writeAgent({ ...record, name: userName });
   return { changed: true };

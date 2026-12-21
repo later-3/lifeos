@@ -30,7 +30,7 @@ async function legacyHome() {
 test("迁移：users/xu → users/<ownerId>，user.json 的 id 改写、name 保留、LEGACY 指针在", async () => {
   const { home, owner, legacyDir } = await legacyHome();
   try {
-    const result = await runIdentityMigration(home);
+    const result = await runIdentityMigration(home, { ownerId: owner.id });
     assert.equal(result.status, "migrated");
     assert.equal(result.from, "xu");
     assert.equal(result.to, owner.id);
@@ -49,9 +49,9 @@ test("迁移：users/xu → users/<ownerId>，user.json 的 id 改写、name 保
 test("幂等：重复跑是 no-op（迁移后 status=skipped，文件不动）", async () => {
   const { home, owner } = await legacyHome();
   try {
-    await runIdentityMigration(home);
+    await runIdentityMigration(home, { ownerId: owner.id });
     const before = await readFile(join(home, "users", owner.id, "user.json"), "utf8");
-    const again = await runIdentityMigration(home);
+    const again = await runIdentityMigration(home, { ownerId: owner.id });
     assert.equal(again.status, "skipped");
     assert.equal(await readFile(join(home, "users", owner.id, "user.json"), "utf8"), before, "重入不改文件");
     assert.equal(await readdir(join(home, "users")).then((names) => names.filter((n) => n.startsWith("LEGACY-")).length), 1, "指针仍恰一版");
@@ -59,9 +59,9 @@ test("幂等：重复跑是 no-op（迁移后 status=skipped，文件不动）",
 });
 
 test("回滚：按 LEGACY 指针反向 rename、指针删除", async () => {
-  const { home } = await legacyHome();
+  const { home, owner } = await legacyHome();
   try {
-    await runIdentityMigration(home);
+    await runIdentityMigration(home, { ownerId: owner.id });
     const { reverted } = await rollbackIdentityMigration(home);
     assert.equal(reverted, "xu");
     assert.equal(await readdir(join(home, "users")).then((names) => names.includes("xu")), true, "旧目录恢复");
@@ -71,12 +71,14 @@ test("回滚：按 LEGACY 指针反向 rename、指针删除", async () => {
   } finally { await rm(home, { recursive: true, force: true }); }
 });
 
-test("全新家目录（没有旧用户目录）→ status nothing，不造 users/ 子目录", async () => {
+test("全新家目录（没有旧用户目录）→ files 段 status nothing，不造 users/ 子目录", async () => {
   const home = await mkdtemp(join(tmpdir(), "lifeos-mig-empty-"));
   process.env.LIFEOS_HOME = home;
   await installHome(process.cwd(), home);
   try {
-    const result = await runIdentityMigration(home);
+    const { ensureOwnerEntity } = await import("../src/agents.ts");
+    const owner = await ensureOwnerEntity(); // files 段要求 human 实体存在（agent.json 文件侧校验）
+    const result = await runIdentityMigration(home, { ownerId: owner.id, scope: "files" });
     assert.equal(result.status, "nothing");
     const names = await readdir(join(home, "users")).catch(() => []);
     assert.equal(names.filter((n) => !n.startsWith("."))?.some((n) => n.startsWith("u-")), false, "不造空实体目录");
@@ -95,13 +97,13 @@ test("M2 继承：实体已存在且 name=owner → 迁移把 user.json.name 写
       schemaVersion: 1, id: owner.id, name: "owner", kind: "human", defaultProjectId: "workspace",
     }), "utf8");
 
-    const first = await runIdentityMigration(home);
+    const first = await runIdentityMigration(home, { ownerId: owner.id });
     assert.equal(first.entityNameInherited, true, "迁移把 user.json.name 继承进实体");
     const entity = JSON.parse(await readFile(join(agentsRoot, "agent.json"), "utf8"));
     assert.equal(entity.name, "小明", "实体不再是 owner（真机 M2 的核心）");
 
     // 幂等：重复跑不改（实体已非默认名）
-    const second = await runIdentityMigration(home);
+    const second = await runIdentityMigration(home, { ownerId: owner.id });
     assert.equal(second.entityNameInherited, false);
     assert.equal(JSON.parse(await readFile(join(agentsRoot, "agent.json"), "utf8")).name, "小明");
 
@@ -109,7 +111,7 @@ test("M2 继承：实体已存在且 name=owner → 迁移把 user.json.name 写
     await writeFile(join(agentsRoot, "agent.json"), JSON.stringify({
       schemaVersion: 1, id: owner.id, name: "用户新改的", kind: "human", defaultProjectId: "workspace",
     }), "utf8");
-    await runIdentityMigration(home);
+    await runIdentityMigration(home, { ownerId: owner.id });
     assert.equal(JSON.parse(await readFile(join(agentsRoot, "agent.json"), "utf8")).name, "用户新改的",
       "实体已非默认名 → 迁移不覆盖");
   } finally { await rm(home, { recursive: true, force: true }); }
@@ -125,7 +127,7 @@ test("M3-1 选源校验：假目录（无 user.json / id 不符）不误迁，�
     await mkdir(fake2, { recursive: true });
     await writeFile(join(fake2, "user.json"), JSON.stringify({ id: "别的id", name: "冒名" }), "utf8");
 
-    const result = await runIdentityMigration(home);
+    const result = await runIdentityMigration(home, { ownerId: owner.id });
     assert.equal(result.status, "migrated");
     assert.equal(result.from, "xu", "真目录被选中（假目录被校验拦下）");
     assert.equal((result.skipped ?? []).length, 2, "两个假目录都记入 skipped");
@@ -144,7 +146,7 @@ test("M3-2 目标已存在且 id 错误 → repaired（id 被修正，不是 ski
     await mkdir(target, { recursive: true });
     await writeFile(join(target, "user.json"), JSON.stringify({ id: "wrong-id", name: "旧名" }), "utf8");
 
-    const result = await runIdentityMigration(home);
+    const result = await runIdentityMigration(home, { ownerId: owner.id });
     assert.equal(result.status, "repaired", `目标存在必须修 id（M3-2）：${JSON.stringify(result)}`);
     const json = JSON.parse(await readFile(join(target, "user.json"), "utf8"));
     assert.equal(json.id, owner.id, "目标 user.json.id 被修正为 ownerId");
@@ -163,7 +165,7 @@ test("0005-b 目标缺档时吸收可迁移源：内容进 target、avatar 随�
     // 源目录带 avatar 文件——验证"源目录整体搬进目标"（不只搬 user.json）
     await writeFile(join(home, "users", "xu", "avatar.png"), "PNGBYTES");
 
-    const result = await runIdentityMigration(home);
+    const result = await runIdentityMigration(home, { ownerId: owner.id });
     assert.equal(result.status, "repaired");
     assert.equal(result.adoptedFrom, "xu", "吸收的可迁移源记录在案");
 
@@ -197,7 +199,7 @@ test("0005-c 目标 id 错误（rename 后写指针前崩溃的形状）→ repa
     await mkdir(dir, { recursive: true });
     await writeFile(join(dir, "user.json"), JSON.stringify({ id: "xu", name: "小明", createdAt: "2026-12-01T00:00:00Z" }), "utf8");
 
-    const result = await runIdentityMigration(home);
+    const result = await runIdentityMigration(home, { ownerId: owner.id });
     assert.equal(result.status, "repaired");
 
     // 指针必须补写（修正后有指针）——否则回滚找不到入口
@@ -218,7 +220,7 @@ test("0005-a 回滚在写失败（目录只读）下不破坏原文件；恢复�
   const { home, owner } = await legacyHome();
   const { chmod } = await import("node:fs/promises");
   try {
-    await runIdentityMigration(home);
+    await runIdentityMigration(home, { ownerId: owner.id });
     const file = join(home, "users", owner.id, "user.json");
     const before = await readFile(file, "utf8");
 

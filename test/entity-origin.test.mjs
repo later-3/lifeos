@@ -114,14 +114,14 @@ test("④ 迁移回填：含归档的全部 ai 都有行、human 不打、幂等
     await ensureOwnerEntity(); // human 实体（agents/<ownerId>/agent.json，kind:"human"）
     assert.equal(agentKindOf({ kind: "human" }), "human");
 
-    const first = await runIdentityMigration(home);
+    const first = await runIdentityMigration(home, { ownerId: owner.id });
     // 3 = 出厂 lifeosagent（installHome 种子）+ live-ai + archived-ai——全部 ai 各一行
     assert.equal(first.e1Backfilled, 3, `含归档的全部 ai 各回填一行：${JSON.stringify(first)}`);
     assert.equal(countByEntity("live-ai"), 1);
     assert.equal(countByEntity("archived-ai"), 1, "归档 ai 也要回填（归档不删 E1）");
     assert.equal(countByEntity(owner.id), 0, "human 零行");
 
-    const second = await runIdentityMigration(home);
+    const second = await runIdentityMigration(home, { ownerId: owner.id });
     assert.equal(second.e1Backfilled, 0, "幂等：重复跑零新增（OR IGNORE）");
   } finally { await rm(home, { recursive: true, force: true }); }
 });

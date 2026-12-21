@@ -25,6 +25,7 @@ import { nowIso, openGuestDb, text } from "./guest/db.ts";
 import { isGuestError } from "./guest/errors.ts";
 import { readGuestToken } from "./guest/auth.ts";
 import { TOKEN_COOKIE, verifyToken as verifyGuestTokenRaw } from "./guest/tokens.ts";
+import { assertRuntimeAccessAllowed } from "./migrations/scope.ts";
 
 export const SESSION_COOKIE = "lifeos_session";
 
@@ -165,6 +166,7 @@ export function readIdentityUser(id: string): IdentityUser | undefined {
  * 有一个现成的账号，而不是让用户面对空表。
  */
 export function ensureOwnerUser(): IdentityUser {
+  assertRuntimeAccessAllowed("ensureOwnerUser"); // files 迁移段不得写运行库（Task 0001 · P1）
   const existing = listIdentityUsers("owner")[0];
   if (existing !== undefined) return existing;
   const user: IdentityUser = {
