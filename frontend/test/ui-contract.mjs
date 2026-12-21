@@ -33,7 +33,9 @@ const HERE = dirname(fileURLToPath(import.meta.url));
  * 干净环境首次跑等于没测（与 `visual-matrix` 的注释同一条教训）。
  */
 const BASELINE_DIR = join(HERE, "baselines");
-const SHOT_DIR = join(HERE, "../../.ui-shots");
+// 截图目录可覆盖（沙箱形态：Agent 进程只被允许写会话 cwd 与 TMPDIR，默认目录在工作区里会 EPERM）。
+// 只影响产物落点，不放宽任何断言；默认行为不变。
+const SHOT_DIR = process.env.UI_SHOTS_DIR ?? join(HERE, "../../.ui-shots");
 const APP_URL = process.env.APP_URL ?? "http://localhost:5173";
 const UPDATE_BASELINE = process.argv.includes("--update-baseline");
 

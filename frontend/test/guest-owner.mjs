@@ -75,12 +75,12 @@ const ROWS = [
 
 /** 已注册用户（归属判据 = user.inviteId === invite.id，0039 唯一判据）。 */
 const USERS = [
-  { id: "gu1", inviteId: "gi_x", username: "小明", email: "ming@example.com", status: "active", createdAt: iso(30 * 24 * 60 * 60 * 1000), lastSeenAt: iso(10 * 60 * 1000) },
-  { id: "gu2", inviteId: "gi_y", username: "老张", email: "zhang@example.com", status: "active", createdAt: iso(20 * 24 * 60 * 60 * 1000), lastSeenAt: iso(5 * 60 * 60 * 1000) },
-  { id: "gu3", inviteId: "gi_z", username: "小陈", email: "chen@example.com", status: "active", createdAt: iso(2 * 24 * 60 * 60 * 1000) },
-  { id: "gu4", inviteId: "gi_w", username: "小李", email: "li@example.com", status: "active", createdAt: iso(1 * 24 * 60 * 60 * 1000) },
-  { id: "gu5", inviteId: "gi_x", username: "老周", email: "zhou@example.com", status: "disabled", createdAt: iso(5 * 24 * 60 * 60 * 1000), disabledAt: iso(1 * 24 * 60 * 60 * 1000) },
-  { id: "gu6", inviteId: "gi_y", username: "小吴", email: "wu@example.com", status: "pending", createdAt: iso(2 * 60 * 60 * 1000) },
+  { id: "gu1", inviteId: "gi_x", username: "小明", email: "ming@example.com", status: "active", createdAt: iso(30 * 24 * 60 * 60 * 1000), lastSeenAt: iso(10 * 60 * 1000), scopes: [{ agentId: "lifeosagent", projectId: "workspace" }], role: "viewer", rooms: [] },
+  { id: "gu2", inviteId: "gi_y", username: "老张", email: "zhang@example.com", status: "active", createdAt: iso(20 * 24 * 60 * 60 * 1000), lastSeenAt: iso(5 * 60 * 60 * 1000), scopes: [{ agentId: "lifeosagent", projectId: "workspace" }], role: "viewer", rooms: [] },
+  { id: "gu3", inviteId: "gi_z", username: "小陈", email: "chen@example.com", status: "active", createdAt: iso(2 * 24 * 60 * 60 * 1000), scopes: [{ agentId: "lifeosagent", projectId: "workspace" }], role: "viewer", rooms: [] },
+  { id: "gu4", inviteId: "gi_w", username: "小李", email: "li@example.com", status: "active", createdAt: iso(1 * 24 * 60 * 60 * 1000), scopes: [{ agentId: "ag3", projectId: "workspace" }], role: "viewer", rooms: [] },
+  { id: "gu5", inviteId: "gi_x", username: "老周", email: "zhou@example.com", status: "disabled", createdAt: iso(5 * 24 * 60 * 60 * 1000), disabledAt: iso(1 * 24 * 60 * 60 * 1000), scopes: [], role: "viewer", rooms: [] },
+  { id: "gu6", inviteId: "gi_y", username: "小吴", email: "wu@example.com", status: "pending", createdAt: iso(2 * 60 * 60 * 1000), scopes: [], role: "viewer", rooms: [] },
 ];
 /**
  * 邀请码（0039 join 用，0071 起 `name` 下发）：
@@ -125,7 +125,7 @@ async function bootstrap(page, { ownerFail = false, empty = false, createUser = 
     const path = new URL(route.request().url()).pathname;
     const method = route.request().method();
     if (path === "/api/agents") return json(route, { items: [AGENT, AGENT2, AGENT3] });
-    if (path === "/api/entities") return json(route, { items: [AGENT, AGENT2, AGENT3].map((entry) => ({ ...entry, kind: "ai" })) });
+    if (path === "/api/entities") return json(route, { items: [{ ...AGENT, kind: "ai" }, { schemaVersion: 1, id: "u-owner", name: "xu", kind: "human", isSelf: true }] });
     if (path === "/api/profile") return json(route, { id: "xu", name: "xu" });
     if (/^\/api\/agents\/[^/]+\/projects$/.test(path)) return json(route, { items: [PROJECT] });
     if (/\/groups$/.test(path)) return json(route, { items: [{ project: PROJECT, sessions: [row] }] });
@@ -203,14 +203,21 @@ async function bootstrap(page, { ownerFail = false, empty = false, createUser = 
   const pendingCount = await page.locator('[data-testid="guest-pending-count"]').innerText().catch(() => "");
   check("T-A5g 待批准全局（2 条）", pendingCount.trim() === "2", `count=${pendingCount}`);
 
-  /* 真形状回归（保留）：时间取 time.*；用户名来自注册表；空标题 → 「还没有消息」 */
+  /* 真形状回归（保留）：时间取 time.*；用户名来自注册表；空标题 → 「还没有消息」。
+   * 0001 后：树是两层（人 → 共享 agents → 会话）——先展人，再展它的第一个 agent。 */
   const xiaomingRow = await page.locator('[data-testid="guest-owner-user"]').filter({ hasText: "小明" }).first();
   await xiaomingRow.getByRole("button").first().click();
+  await page.waitForTimeout(300);
+  await page.locator('[data-testid="guest-owner-user"]').filter({ hasText: "小明" }).first()
+    .locator('[data-testid="guest-owner-agent"]').first().getByRole("button").first().click();
   await page.waitForTimeout(300);
   const sessionsText = await page.locator('[data-testid="guest-owner-group"]').innerText();
   check("T6a 会话时间来自 time.lastActivityAt", !/时间未知/.test(sessionsText) && /10分钟前/.test(sessionsText), sessionsText.replace(/\n/g, " | ").slice(0, 160));
   check("T6b 用户行显示注册表用户名", /小明/.test(sessionsText) && /老张/.test(sessionsText));
   await page.locator('[data-testid="guest-owner-user"]').filter({ hasText: "老张" }).first().getByRole("button").first().click();
+  await page.waitForTimeout(300);
+  await page.locator('[data-testid="guest-owner-user"]').filter({ hasText: "老张" }).first()
+    .locator('[data-testid="guest-owner-agent"]').first().getByRole("button").first().click();
   await page.waitForTimeout(300);
   const zhangText = await page.locator('[data-testid="guest-owner-group"]').innerText();
   check("T6c 空标题显示「还没有消息」而不是 sessionId", /还没有消息/.test(zhangText) && !/gs_b1/.test(zhangText), zhangText.replace(/\n/g, " | ").slice(0, 160));
@@ -218,6 +225,11 @@ async function bootstrap(page, { ownerFail = false, empty = false, createUser = 
   /* 点跨 Agent 会话（小李、ag3）→ 现有 session 视图（agentFor 反查属主） */
   const liRow = await page.locator('[data-testid="guest-owner-user"]').filter({ hasText: "小李" }).first();
   await liRow.getByRole("button").first().click();
+  await page.waitForTimeout(300);
+  // 0001 后两层：展小李 → 展它的 agent（ag3）→ 会话语在 agent 下
+  await page.locator('[data-testid="guest-owner-user"]').filter({ hasText: "小李" }).first()
+    .locator('[data-testid="guest-owner-agent"]').first().getByRole("button").first().click();
+  await page.waitForTimeout(300);
   await page.waitForTimeout(300);
   await page.locator('[data-testid="guest-owner-session"]').filter({ hasText: "房间里的讨论" }).first().click();
   await page.waitForTimeout(1200);
@@ -415,7 +427,7 @@ async function bootstrap(page, { ownerFail = false, empty = false, createUser = 
     const method = route.request().method();
     if (path === "/api/guest/invite/__probe__") return json(route, { valid: true, reason: null });
     if (path === "/api/agents" && method === "GET") return json(route, { items: [{ ...AGENT, external: { enabled } }] });
-    if (path === "/api/entities") return json(route, { items: [{ ...AGENT, external: { enabled } }].map((entry) => ({ ...entry, kind: "ai" })) });
+    if (path === "/api/entities") return json(route, { items: [{ ...AGENT, external: { enabled }, kind: "ai" }, { schemaVersion: 1, id: "u-owner", name: "xu", kind: "human", isSelf: true }] });
     if (/^\/api\/agents\/[^/]+\/external$/.test(path) && method === "PUT") {
       enabled = JSON.parse(route.request().postData() ?? "{}").enabled === true;
       return json(route, { ...AGENT, external: { enabled } });

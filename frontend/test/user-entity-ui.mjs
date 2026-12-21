@@ -26,7 +26,7 @@ const check = (name, ok, detail = "") => {
 
 const NOW = new Date().toISOString();
 const AI = { schemaVersion: 1, id: "lifeosagent", name: "Life Agent", defaultProjectId: "workspace" };
-const HUMAN = { schemaVersion: 1, id: "u-owner", name: "owner", kind: "human" };
+const HUMAN = { schemaVersion: 1, id: "u-owner", name: "owner", kind: "human", isSelf: true };   // 0001：isSelf 由后端下发（0006），显示名读实体 + 「· 我」小标
 const HUMAN_SESSION = "hs_1";
 
 const browser = await chromium.launch({ headless: true });
