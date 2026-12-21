@@ -3262,7 +3262,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 发送分支也不读它）；不取默认模型（openSession 对 human 清它，防头部串味）。
    * 无会话 → 草稿态，首条发送时建（sendHumanText 与 AI 的"直接发送=建会话"一致）。
    */
-  async function selectHuman(entity: Agent & { kind: "human" }) {
+  async function selectHuman(entity: Agent & { kind: "human" }, opts?: { openNewest?: boolean }) {
     setRoomsMode(false);
     if (!isOwner) return;   // 实体名册 owner-only：访客壳取不到 entities，防御性拦一道
     setAgent(entity);
@@ -3276,16 +3276,23 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
     setResolving(false);
     setShowGroups(true);
     setGroupsReady(false);
-    let rows: SessionItem[] = [];
-    try {
-      const payload = (await (await fetch(`/api/agents/${entity.id}/sessions`)).json()) as { items?: SessionItem[] };
-      rows = Array.isArray(payload.items) ? payload.items : [];
-    } catch { /* 失败：合成空组（会话列真空态），不发假错误——详情在打开单条时才要紧 */ }
-    setGroups([{ project: { id: "workspace", name: "workspace", isDefault: false }, sessions: rows }]);
+    /*
+     * 0003：人走**与 Agent 完全相同的取数**（`/api/agents/<id>/groups`）——
+     * 旧实现只调 `/sessions` 然后手动 `setGroups([workspace])`，于是“点我只看到一个项目”，
+     * 而实际上他拥有 8 个项目（空项目也是项目，要渲染成组头）。**前端不造数据**。
+     */
+    const fetched = await fetchGroups(entity.id);
+    const next = applyServerGroups(entity.id, fetched.groups);
+    rememberGroups(entity.id, fetched.groups);
+    syncSlotsFromRows(entity.id, next);
+    setGroups(next);
+    setGroupsFailure(fetched.failure);
     setGroupsReady(true);
     // 最新一条直接打开（与启动默认选中同一体验）；无行 → 草稿态。
-    const newest = [...rows].sort((a, b) =>
-      (b.time?.lastMessageAt ?? b.time?.createdAt ?? "").localeCompare(a.time?.lastMessageAt ?? a.time?.createdAt ?? ""))[0];
+    const newest = opts?.openNewest === false ? undefined : next
+      .flatMap((group) => group.sessions)
+      .sort((a, b) =>
+        (b.time?.lastMessageAt ?? b.time?.createdAt ?? "").localeCompare(a.time?.lastMessageAt ?? a.time?.createdAt ?? ""))[0];
     if (newest !== undefined) void openSession(entity, newest.sessionId);
   }
 
@@ -4689,6 +4696,18 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
          */
         setAgentsReady(true);
         if (!offline) { try { localStorage.setItem("lifeos.entities", JSON.stringify(entitiesAll)); } catch { /* 隐私模式 */ } }
+        /*
+         * 0003 · 冷启动 `?agent=<human>`：人也是实体（reviewer 指出的第 2 处消费点）——
+         * 旧代码在 ai 列表里找不到就落到第一个 AI，URL 被静默忽略。这里优先命中 human 实体，
+         * 走同一套 `/groups`；URL 点名了会话就开那一条（不额外开“最新”）。
+         */
+        const wantedHuman = wantAgent === null ? undefined : entitiesAll.find((entry): entry is Agent & { kind: "human" } => entry.id === wantAgent && entry.kind === "human");
+        if (wantedHuman !== undefined) {
+          await selectHuman(wantedHuman, { openNewest: false });
+          if (wantSession !== null && wantSession !== undefined) void openSession(wantedHuman, wantSession);
+          setResolving(false);
+          return;
+        }
         const found = items.find((item) => item.id === wantAgent)
           ?? items.find((item) => item.id === readLast(LAST_AGENT))
           ?? items[0];
@@ -5002,12 +5021,23 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
   async function sendHumanText(text: string) {
     const human = agent;
     if (human === undefined) return;
+    /*
+     * 0003：人发消息落在**当前选中的项目**（旧实现恒走 `/sessions` 回落默认项目）。
+     * 缺省顺序：已选项目 → groups 里 isDefault 的那个 → 第一个项目 → workspace。
+     * （不用 entity.defaultProjectId：human 实体不保证带它，groups 本身就是权威。）
+     */
+    const pid = selectedProjectId
+      ?? groups.find((group) => group.project.isDefault)?.project.id
+      ?? groups[0]?.project.id
+      ?? "workspace";
+    const project = groups.find((group) => group.project.id === pid)?.project
+      ?? { id: pid, name: pid, isDefault: false };
     let sid = sessionId;
     let createdJustNow = false;
     if (sid === undefined) {
       clearInput();
       try {
-        const created = await fetch(`/api/agents/${human.id}/sessions`, { method: "POST" });
+        const created = await fetch(`/api/agents/${human.id}/projects/${encodeURIComponent(pid)}/sessions`, { method: "POST" });
         if (!created.ok) {
           const body = await created.json().catch(() => ({}) as { error?: { message?: string } });
           throw new Error(body.error?.message ?? "新建会话失败");
@@ -5018,13 +5048,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         const optimistic = optimisticRowOf({
           sessionId: sid,
           agentId: human.id,
-          project: { id: "workspace", name: "workspace" },
+          project: { id: project.id, name: project.name },
           text,
           at: new Date().toISOString(),
         });
         optimisticRows.current.set(sid, { row: optimistic, expiresAt: Date.now() + OPTIMISTIC_TTL_MS });
         setGroups((previous) => insertRow(previous, optimistic));
         setSessionId(sid);
+        setSelectedProjectId(pid);
       } catch (cause) {
         toast(cause instanceof Error ? cause.message : "新建会话失败", "error");
         fillInputGuarded(text);
