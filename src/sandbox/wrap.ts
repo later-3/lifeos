@@ -38,8 +38,8 @@ export function resetSandboxSubjects(): void {
 export type SandboxConfig = { network: SandboxNetwork };
 
 /**
- * 读 `config/sandbox.json`（owner-only 写）。缺省 = `{network:"deny"}`；
- * 存在但坏（非 JSON / 值不认识）→ **deny + warn**（fail-closed；不是"看不懂就放开"）。
+ * 读 `config/sandbox.json`（owner-only 写）。**缺省 = `{network:"allow"}`（Task 0084，用户拍板：先全开，有需要再加关闭开关）**；
+ * 文件不存在 / 坏 JSON / 值不认识 → **allow**；只有显式 `{"network":"deny"}` 才关（"以后要关"不用改代码）。
  * spawnHook 是同步接口，所以这里用同步读（文件小、每轮一次可接受）。
  */
 export function readSandboxConfig(home: string = resolveHome()): SandboxConfig {
@@ -48,21 +48,21 @@ export function readSandboxConfig(home: string = resolveHome()): SandboxConfig {
   try {
     text = readFileSync(path, "utf8");
   } catch {
-    return { network: "deny" };            // 文件不存在 = 默认 deny（最常见路径，不 warn）
+    return { network: "allow" };            // 文件不存在 = 默认 allow（0084 反转；最常见路径，不 warn）
   }
   try {
     const parsed = JSON.parse(text) as { network?: unknown };
-    if (parsed.network === "allow") return { network: "allow" };
-    if (parsed.network === undefined || parsed.network === "deny") return { network: "deny" };
-    void log.warn("sandbox", "config", "config/sandbox.json 的 network 值不认识，按 deny 处理", {
+    if (parsed.network === "deny") return { network: "deny" };   // 显式关（唯一 deny 入口）
+    if (parsed.network === "allow" || parsed.network === undefined) return { network: "allow" };
+    void log.warn("sandbox", "config", "config/sandbox.json 的 network 值不认识，按默认 allow 处理", {
       details: { value: String(parsed.network) },
     });
-    return { network: "deny" };
+    return { network: "allow" };
   } catch (error) {
-    void log.warn("sandbox", "config", "config/sandbox.json 不是合法 JSON，按 deny 处理", {
+    void log.warn("sandbox", "config", "config/sandbox.json 不是合法 JSON，按默认 allow 处理", {
       details: { message: error instanceof Error ? error.message : String(error) },
     });
-    return { network: "deny" };
+    return { network: "allow" };
   }
 }
 

@@ -53,6 +53,8 @@ let guestCwd;
 const samples = () => ({
   config: join(home, "config", "models.json"),
   state: join(home, "state", "guest.db"),
+  // Task 0084：外部工具状态目录（agent/owner rw）——探针主体换成 guest 才有"应当被拒"的语义
+  "ext-state": join(home, "state", "ext", "agent-reach", ".agent-reach", "config.json"),
   users: join(home, "users", "u-1", "user.json"),
   sessions: join(home, "agents", "a", "projects", "p", "sessions", "x.jsonl"),
   "memory-runtime-shared": join(home, "projects", "p", "memory", "coder", "data", "memos.db"),
@@ -140,7 +142,12 @@ test("声明 enforced ⇒ 真实入口必须拦得住（规则 × 通道全矩�
         continue;
       }
       const probe = channelProbe[channel];
-      const result = await probe(path, AGENT);
+      /*
+       * Task 0084：`ext-state` 对 agent 是 rw（它是外部工具的写面），用 agent 当探针永远不会被拒。
+       * 这类"对 agent 开放"的规则用 guest 证明通道接线（guest 对它一律 none）。
+       */
+      const subject = rule.id === "ext-state" ? { kind: "guest" } : AGENT;
+      const result = await probe(path, subject);
       assert.equal(result.blocked, true, `规则 ${rule.id} 声明 ${channel}=enforced，但该通道放行了 ${path}`);
       assert.ok((result.reason ?? "").length > 0, `规则 ${rule.id}/${channel} 的拒绝理由不能为空`);
       // 每个通道的拒绝理由都必须点名"被哪条规则拒的"（原文兜底也带 rule id，0067 统一）。

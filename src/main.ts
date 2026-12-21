@@ -15,6 +15,7 @@ import { ensureOwnerUser } from "./identity.ts";
 import { backfillGuestGrants } from "./grants.ts";
 import { backfillOwnerPrincipal } from "./guest/sessions.ts";
 import { startScheduleRunner } from "./schedule-runner.ts";
+import { readSandboxConfig } from "./sandbox/wrap.ts";
 import { backfillPublicRoomSessions, backfillRoomProjects } from "./rooms/store.ts";
 
 const portArg = process.argv.find((arg) => arg.startsWith("--port="));
@@ -143,6 +144,11 @@ if (process.env.LIFEOS_WARMUP === "1") {
   console.log("[warm-up] LIFEOS_WARMUP=1：跳过定时执行器（验活实例不跑定时任务）");
 } else {
   startScheduleRunner();
+}
+// 沙箱网络状态可查（Task 0084）：默认放开（agent/owner；guest 永远只有 loopback），显式 deny 才关。
+{
+  const sandboxNetwork = readSandboxConfig().network;
+  void log.info("sandbox", "startup", sandboxNetwork === "allow" ? "沙箱网络=放开（默认）" : "沙箱网络=关闭（config/sandbox.json 显式 deny）");
 }
 server.listen(port, "0.0.0.0", () => {
   const info = server.address() as { port: number };

@@ -153,6 +153,8 @@ function writeAllowPaths(input: SandboxProfileInput): string[] {
   const paths = [canonical(input.cwd)];
   if (input.subject.kind === "agent" && input.agentId !== undefined && input.agentId !== "") {
     paths.push(canonical(resolve(input.lifeosHome, "agents", input.agentId)));
+    // Task 0084：外部工具状态目录（ext-state 规则的写侧落点）——"不 deny"不够，写允许集要显式包含。
+    paths.push(canonical(resolve(input.lifeosHome, "state", "ext")));
   }
   paths.push(canonical(process.env.TMPDIR ?? "/tmp"));
   const gitDirs = gitDirsOf(input.cwd);
