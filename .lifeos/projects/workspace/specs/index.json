@@ -10,6 +10,10 @@
       "path": "agent-universal/agent-universal.md"
     },
     {
+      "id": "user-questions",
+      "path": "agent-universal/user-questions.md"
+    },
+    {
       "id": "research",
       "path": "research/research.md"
     },
