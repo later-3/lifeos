@@ -72,7 +72,7 @@ export function appendHumanMessage(input: HumanSendInput): HumanSendResult {
   return { messageId, turnId };
 }
 
-/* ───────────────────────── T3：AI → owner 的 lane（每个 Agent 一条） ───────────────────────── */
+/* ───────────────── T3：AI → owner 的 lane（每个 Agent × 项目一条，Task 0008） ───────────────── */
 
 /**
  * 「这个 Agent ↔ owner」的 lane 标记（T3 · 0062）。
@@ -82,20 +82,24 @@ export function appendHumanMessage(input: HumanSendInput): HumanSendResult {
  */
 export const OWNER_LANE_ENTRY = "lifeos_owner_lane";
 
-/** lane 的坐标：owner 实体 × 固定 `workspace`（T3 拍板：不随发送方项目漂移）。 */
-const OWNER_LANE_PROJECT = "workspace";
+/**
+ * lane 的项目维（Task 0008）：**存量 marker 没有 `projectId` → 视为 workspace**。
+ * 这一句是"旧 lane 不被重建"的全部依据——不要在别处再判一次"有没有 projectId"。
+ */
+export const laneProjectOf = (marker: { projectId?: unknown }): string =>
+  typeof marker.projectId === "string" && marker.projectId.trim() !== "" ? marker.projectId.trim() : "workspace";
 
-/** 某会话文件里是否登记了"by 这个 Agent"的 owner lane（坏行跳过）。 */
-async function laneOwnerOf(file: string): Promise<string | undefined> {
+/** 某会话文件里登记的 owner lane（by + 项目；坏行跳过）。 */
+async function laneOwnerOf(file: string): Promise<{ by: string; projectId: string } | undefined> {
   let text: string;
   try { text = await readFile(file, "utf8"); } catch { return undefined; }
   for (const line of text.split("\n")) {
     if (line.trim() === "" || !line.includes(OWNER_LANE_ENTRY)) continue;
     try {
-      const entry = JSON.parse(line) as { type?: string; customType?: string; data?: { by?: unknown } };
+      const entry = JSON.parse(line) as { type?: string; customType?: string; data?: { by?: unknown; projectId?: unknown } };
       if (entry.type !== "custom" || entry.customType !== OWNER_LANE_ENTRY) continue;
       const by = entry.data?.by;
-      if (typeof by === "string" && by !== "") return by;
+      if (typeof by === "string" && by !== "") return { by, projectId: laneProjectOf(entry.data ?? {}) };
     } catch { /* 坏行跳过（append-only 有崩溃残行时） */ }
   }
   return undefined;
@@ -108,9 +112,16 @@ async function laneOwnerOf(file: string): Promise<string | undefined> {
  * （owner 的会话数量级是"个位数"，且命中通常在第一条；将来量大再引入索引，见 todo）。
  * 没有：`createSession(ownerId, cwd, "workspace")`（骨架由既有 ensure* 建，与 T2 同一路径）+ 写 lane 标记。
  */
-async function ownerLaneOf(senderAgentId: string): Promise<{ ownerId: string; sessionId: string; created: boolean }> {
+async function ownerLaneOf(
+  senderAgentId: string,
+  projectId: string,
+): Promise<{ ownerId: string; sessionId: string; created: boolean; projectId: string }> {
   const owner = await ensureOwnerEntity();
-  const dir = join(resolveHome(), "agents", owner.id, "projects", OWNER_LANE_PROJECT, "sessions");
+  /*
+   * 搜索范围 = **目标项目目录**（Task 0008）。同一 Agent 在不同项目各有自己的一条 lane，
+   * 因此不能跨项目找"最近那条"——那会把 A 项目写成 B 项目。
+   */
+  const dir = join(resolveHome(), "agents", owner.id, "projects", projectId, "sessions");
   const names = (await readdir(dir).catch(() => [] as string[])).filter((name) => name.endsWith(".jsonl"));
   const files = await Promise.all(names.map(async (name) => {
     const path = join(dir, name);
@@ -119,18 +130,24 @@ async function ownerLaneOf(senderAgentId: string): Promise<{ ownerId: string; se
   }));
   files.sort((a, b) => b.mtime - a.mtime);
   for (const file of files) {
-    if (await laneOwnerOf(file.path) === senderAgentId) {
+    const marker = await laneOwnerOf(file.path);
+    /*
+     * 判据（docs/05 §7.3.3）：`by === sender` **且** 该项目与目标项目一致。
+     * 即便已经按目录收窄了搜索范围，也**必须比较项目**——marker 是事实源，目录只是加速；
+     * 两者不一致（手工搬过文件/旧数据）时以 marker 为准，宁可新建也不投错项目。
+     */
+    if (marker !== undefined && marker.by === senderAgentId && marker.projectId === projectId) {
       // 文件名形如 `<时间戳>_<sessionId>.jsonl`（Pi 的落盘命名）。
       const sessionId = file.path.slice(dir.length + 1).replace(/\.jsonl$/, "").split("_").at(-1);
-      if (sessionId !== undefined && sessionId !== "") return { ownerId: owner.id, sessionId, created: false };
+      if (sessionId !== undefined && sessionId !== "") return { ownerId: owner.id, sessionId, created: false, projectId };
     }
   }
-  const cwd = await cwdOfProject(owner.id, OWNER_LANE_PROJECT);
-  if (!cwd.ok) throw new Error(`project_not_found: 人的 workspace 不可用（${cwd.message}）`);
-  const sessionId = await createSession(owner.id, cwd.cwd, OWNER_LANE_PROJECT);
+  const cwd = await cwdOfProject(owner.id, projectId);
+  if (!cwd.ok) throw new Error(`project_not_found: 人的项目 ${projectId} 不可用（${cwd.message}）`);
+  const sessionId = await createSession(owner.id, cwd.cwd, projectId);
   const state = await getSession(owner.id, sessionId);
-  state?.session.sessionManager.appendCustomEntry(OWNER_LANE_ENTRY, { by: senderAgentId });
-  return { ownerId: owner.id, sessionId, created: true };
+  state?.session.sessionManager.appendCustomEntry(OWNER_LANE_ENTRY, { by: senderAgentId, projectId });
+  return { ownerId: owner.id, sessionId, created: true, projectId };
 }
 
 export type OwnerDelivery = {
@@ -142,6 +159,8 @@ export type OwnerDelivery = {
   created: boolean;
   /** true = 主人此刻正停在该会话（已按既有规则标已读，不推假未读）。 */
   onSession: boolean;
+  /** 实际落到的项目（Task 0008：回真实 projectId，不再写死 workspace）。 */
+  projectId: string;
 };
 export type OwnerDeliveryError = { ok: false; code: "forbidden" | "invalid_request"; message: string };
 
@@ -158,6 +177,8 @@ export async function deliverToOwner(input: {
   fromAgentId: string;
   fromName: string;
   text: string;
+  /** 目标项目（Task 0008）：lane 的第三维。工具侧传 `ctx.projectId`；必填，不给缺省。 */
+  projectId: string;
 }): Promise<OwnerDelivery | OwnerDeliveryError> {
   const text = input.text.trim();
   if (text === "") return { ok: false, code: "invalid_request", message: "text 不能为空" };
@@ -165,7 +186,8 @@ export async function deliverToOwner(input: {
   if (sender === undefined || agentKindOf(sender) !== "ai") {
     return { ok: false, code: "forbidden", message: "只有同实例的 AI 实体能给主人投递消息" };
   }
-  const lane = await ownerLaneOf(input.fromAgentId);
+  const projectId = input.projectId.trim() === "" ? "workspace" : input.projectId.trim();
+  const lane = await ownerLaneOf(input.fromAgentId, projectId);
   // 刚建的会话已在内存（createSession 放进 stateOf）；已有 lane 要按会话自己的 cwd 装载。
   const state = lane.created
     ? await getSession(lane.ownerId, lane.sessionId)
@@ -181,6 +203,6 @@ export async function deliverToOwner(input: {
     session: state,
     origin: { kind: "agent", agentId: input.fromAgentId, name: input.fromName, via: "lifeos_message_owner" },
   });
-  const { onSession } = recordDeliveryUnread(lane.ownerId, lane.sessionId, OWNER_LANE_PROJECT);
-  return { ok: true, ownerId: lane.ownerId, sessionId: lane.sessionId, messageId: appended.messageId, created: lane.created, onSession };
+  const { onSession } = recordDeliveryUnread(lane.ownerId, lane.sessionId, lane.projectId);
+  return { ok: true, ownerId: lane.ownerId, sessionId: lane.sessionId, messageId: appended.messageId, created: lane.created, onSession, projectId: lane.projectId };
 }
