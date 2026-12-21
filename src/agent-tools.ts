@@ -82,6 +82,7 @@ import {
 import { itemInDoc, readScheduleDoc } from "./schedule-doc.ts";
 import { runDoctor, createDoctorWorld, preflightAllows } from "./instance-doctor.ts";
 import { runExtTool, renderExtResult, type ExtToolSpec } from "./ext-tools.ts";
+import { runHomeInstall } from "./home-install-tool.ts";
 import { executeRestart, restartAllowed, buildRestartPlan, type RestartIo } from "./instance-lifecycle.ts";
 import { createNodeRestartIo } from "./instance-restart-io.ts";
 import { assertCanSchedule } from "./schedule-permission.ts";
@@ -1434,6 +1435,48 @@ export function createAgentTools(ctx: ToolContext) {
         content: [{ type: "text" as const, text: renderExtResult(result) }],
         details: result,
         ...(result.ok ? {} : { isError: true }),
+      };
+    },
+  });
+
+  /*
+   * 家目录同步（Task 0015）：模板 → 家目录，单向、默认 dry-run、只有 Life Agent 能调。
+   * 双闸：TOOL_POLICY admin（第一道）+ 执行层 ctx.agentId === LIFE_AGENT_ID（第二道）。
+   */
+  const homeInstallTool = defineTool({
+    name: "lifeos_home_install",
+    label: "Sync the repo template into the Life OS home (life agent only)",
+    description:
+      "Sync **template → home** (the same implementation as `pnpm home:sync`): copies interaction-harness and "
+      + "project specs from the repo into LIFEOS_HOME. **Dry-run by default** — pass apply:true to write. "
+      + "Only template → home is allowed (arbitrary paths and reverse direction are rejected). Life agent only.",
+    promptSnippet: "Sync template → home (dry-run by default, life agent only)",
+    promptGuidelines: [
+      "Call it without apply first and show the user the plan; only apply when they asked for the sync.",
+      "It cannot sync any other path: the source is always this repo's template.",
+    ],
+    parameters: Type.Object({
+      apply: Type.Optional(Type.Boolean({ description: "false (default) = dry-run; true = write into LIFEOS_HOME." })),
+    }),
+    async execute(_toolCallId, params) {
+      // 双闸之二：执行层只认 Life Agent（admin 档被别人授予也调不动）。
+      const gate = restartAllowed({ toolAccess: "admin", agentId: ctx.agentId });
+      if (!gate.ok) throw new Error(gate.reason);
+      const result = await runHomeInstall({
+        templateRoot: process.cwd(),
+        home: resolveHome(),
+        apply: params.apply === true,
+      });
+      if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
+      if (result.applied) {
+        recordAudit({
+          action: "home_sync_applied", actor: ctx.agentId,
+          detail: `files=${result.written.length},create=${result.plan.entries.filter((e) => e.action === "create").length},overwrite=${result.plan.entries.filter((e) => e.action === "overwrite").length}`,
+        });
+      }
+      return {
+        content: [{ type: "text" as const, text: result.text }],
+        details: { applied: result.applied, written: result.written, entries: result.plan.entries },
       };
     },
   });
@@ -4421,7 +4464,7 @@ export function createAgentTools(ctx: ToolContext) {
   // 注册与权限是两件事（Task 0072）：工具**一律注册**；「这个 Agent 能不能用」由策略表算出的
   // active set 决定（`access` + `tools.granted/denied`，见 agent-host.ts:369）。
   // 建 Task 路径同理（Task 0001）：跨 Agent 建 task = 有没有 `lifeos_task_create_other` 这把工具。
-  const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, extAgentReachTool, instanceDoctorTool, instanceRestartTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, roomDm, mediaCatalog, mediaAvatarSet, featureCreate, agentRename];
+  const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, homeInstallTool, extAgentReachTool, instanceDoctorTool, instanceRestartTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, roomDm, mediaCatalog, mediaAvatarSet, featureCreate, agentRename];
   all.push(featureAddMember, featureAddTask);
   // 注册顺序与 TOOL_POLICY 对齐（Task 0006 实测：分组 push 的历史顺序与策略表漂移——
   // feature/grant 错位被 rename 的首个红遮蔽；agent-tools.test 的「顺序与全集一致」断言会查）。
