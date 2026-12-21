@@ -1468,7 +1468,11 @@ export function createAgentTools(ctx: ToolContext) {
       const portArg = process.argv.find((arg) => arg.startsWith("--port="));
       const port = portArg === undefined ? 43120 : Number(portArg.slice("--port=".length));
       const io: RestartIo & { port: number } = createNodeRestartIo({ port, repoRoot: process.cwd() });
-      const result = await executeRestart(io, { source, skipBuild, dryRun, port, repoRoot: process.cwd() });
+      const result = await executeRestart(io, {
+        source, skipBuild, dryRun, port, repoRoot: process.cwd(),
+        // Task 0013：回执的收件人 = 本次调用的执行者（用户经 Life Agent 发起时就是那只 Agent）。
+        initiator: { kind: "agent", id: ctx.agentId },
+      });
       void log.info("agent-tools", "instance-restart", result.ok ? "编排推进" : "编排阻断", {
         agentId: ctx.agentId,
         details: { mode: result.mode, ok: result.ok, dryRun, source, oldPid: result.oldPid, supervisorPid: result.supervisorPid, runnerPid: result.runnerPid },

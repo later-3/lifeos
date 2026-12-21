@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { runDoctor, createDoctorWorld, type DoctorReport } from "./instance-doctor.ts";
 import type { RestartIo } from "./instance-lifecycle.ts";
 import { setDraining } from "./session-runtime.ts";
+import { writePendingRestart } from "./instance-pending.ts";
 
 function execReal(command: string, args: string[], cwd: string): { ok: boolean; output: string } {
   try {
@@ -160,6 +161,7 @@ export function createNodeRestartIo(input: { port: number; repoRoot: string; hom
       }
     },
     recordJsonl,
+    writePendingRestart: (pending) => writePendingRestart(home, pending),
   };
   return io;
 }

@@ -176,4 +176,18 @@ server.listen(port, "0.0.0.0", () => {
   } else {
     console.log("出站未配置代理（没有 HTTP_PROXY/HTTPS_PROXY/ALL_PROXY 环境变量）");
   }
+  /*
+   * Task 0013（#210）：上一次重启可能留下一张**未发出的回执**（杀进程前写的 pending）。
+   * 服务已经能接请求了，这里主动唤醒 life agent 去核对并回执；
+   * **不 await**（与 schedule runner 同一范式：它不是启动前提）；失败只 warn，不影响服务。
+   */
+  if (process.env.LIFEOS_WARMUP !== "1") {
+    void import("./instance-pending-wake.ts")
+      .then(({ wakePendingRestartAtStartup }) => wakePendingRestartAtStartup(home))
+      .catch((error: unknown) => {
+        void log.warn("main", "startup", "重启 pending 唤醒失败（不影响服务）", {
+          details: { message: error instanceof Error ? error.message : String(error) },
+        });
+      });
+  }
 });
