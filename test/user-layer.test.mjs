@@ -8,6 +8,9 @@ import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installHome } from "../src/home.ts";
+
+// Task 0010：owner 必须由调用方显式给出（docs/08）
+const TEST_OWNER = { kind: "user", id: "u-test-owner" };
 import { checkHome } from "../src/home-check.ts";
 import { ensureUserLayer, ensureUserProjectLayer } from "../src/project-skeleton.ts";
 import { registerGlobalProject } from "../src/project-registry.ts";
@@ -101,8 +104,8 @@ test("S1.5-2 补齐后每个全局项目各一份（含 workspace），目录名
     const extA = await mkdtemp(join(tmpdir(), "ul-a-"));
     const extB = await mkdtemp(join(tmpdir(), "ul-b-"));
     try {
-      const a = await registerGlobalProject(extA);
-      const b = await registerGlobalProject(extB);
+      const a = await registerGlobalProject(extA, undefined, TEST_OWNER);
+      const b = await registerGlobalProject(extB, undefined, TEST_OWNER);
       // 出厂家目录本来就带 `lifeos` 与 `workspace` 两个全局项目；它们不会重走注册路径，
       // 所以由启动时的 `backfillUserLayer` 补齐（这就是"存量也要有"的机制）。
       await backfillUserLayer(home);
@@ -154,7 +157,7 @@ test("S1.5-4 注册新全局项目 → 用户侧自动出现对应目录（走 r
     await ensureUserLayer(dir);
     const ext = await mkdtemp(join(tmpdir(), "ul-new-"));
     try {
-      const project = await registerGlobalProject(ext);
+      const project = await registerGlobalProject(ext, undefined, TEST_OWNER);
       const userProjectDir = join(dir, "projects", project.id);
       const info = await stat(userProjectDir).catch(() => undefined);
       assert.ok(info?.isDirectory() === true, `注册后用户侧必须有 ${project.id}/：${userProjectDir}`);

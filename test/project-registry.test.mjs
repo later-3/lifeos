@@ -4,6 +4,9 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installHome } from "../src/home.ts";
+
+// Task 0010：owner 必须由调用方显式给出（docs/08）
+const TEST_OWNER = { kind: "user", id: "u-test-owner" };
 import { registerGlobalProject, readGlobalProject, listGlobalProjects } from "../src/project-registry.ts";
 import { registerProject, listAgentProjects } from "../src/projects.ts";
 
@@ -21,12 +24,12 @@ test("全局项目注册表：同 path 幂等、同名不同 path 加后缀、pr
   await mkdir(a, { recursive: true });
   await mkdir(b, { recursive: true });
 
-  const first = await registerGlobalProject(a);
-  const again = await registerGlobalProject(a);
+  const first = await registerGlobalProject(a, undefined, TEST_OWNER);
+  const again = await registerGlobalProject(a, undefined, TEST_OWNER);
   assert.equal(first.id, again.id, "同 path 必须复用同一个全局 id");
   assert.equal(first.path, a);
 
-  const second = await registerGlobalProject(b);
+  const second = await registerGlobalProject(b, undefined, TEST_OWNER);
   assert.equal(second.id, "same-2", "同名不同 path 加后缀");
   assert.notEqual(second.id, first.id);
 

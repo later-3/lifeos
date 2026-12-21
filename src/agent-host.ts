@@ -541,8 +541,11 @@ async function canonicalProjectId(agentId: string, projectId: string): Promise<s
  * 定时任务的 `{kind:"new"}` 首次唤醒必须落**被调度的 Task**，而不是默认的 `f-default/默认 task`。
  * 不传 = 与改动前逐字一致（旧调用方零改动）；传了但校验不过 → throw（会话建了但指针没落对是静默错误，不能吞）。
  */
-/** 人的会话 scope 占位 Task id（Task 0010）：**只是指针**，不物化 `tasks/0001-default/`。 */
-const HUMAN_SCOPE_TASK_ID = "0001-default";
+/**
+ * 人的会话 scope 占位 Task id（Task 0010 · docs/07 §2）：**只是指针**（`f-default` + `0001`），
+ * 不物化 `tasks/`；`taskIndexOf` 对 human 也不查盘——两处同一判据（实体 kind）。
+ */
+const HUMAN_SCOPE_TASK_ID = "0001";
 
 export async function createSession(
   agentId: string,

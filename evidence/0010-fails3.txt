@@ -1,0 +1,12 @@
+✖ 内容变矮时不补偿（不做反向拖动）
+✖ 部分更新：只给 badges 时，已有 theme 与 display 必须保留（第三键也要进部分更新语义）
+✖ 全局项目注册表：同 path 幂等、同名不同 path 加后缀、project.json 落盘
+✖ 绑定项目：默认 Task 建不出来时返回可读 422，且不留半绑定目录
+✖ 0002 worktree 里真 git commit 成功（沙箱放行 git 元数据）
+✖ A2 网络：guest 外网被拒（不是 200），loopback 仍然通
+✖ A3 项目内正常命令：git status 与 node -e 不受影响（agent 主体）
+✖ A9 agent 读 ~/.ssh 被拒；guest 读 cwd 可以、读 LIFEOS 其它不行
+✖ G1 reduceTurnOrigin：guest / user / agent / batch 四支 + 最弱 guest + 不可解标记
+✖ G5 访客轮：角色按 user grants（editor 用户可 write 不可 bash）；房间上下文封顶 viewer
+✖ S1.5-2 补齐后每个全局项目各一份（含 workspace），目录名 = project.json 的 id
+✖ S1.5-4 注册新全局项目 → 用户侧自动出现对应目录（走 registerGlobalProject 同一个 ensure 路径）
