@@ -106,7 +106,8 @@ test("S2 体积：3 个组的增量就是 3 行（线性，不设绝对值阈值
   await seed(home, 3);
   const prompt = (await buildPromptParts("lifeosagent", "workspace")).customPrompt;
   const delta = prompt.length - before;
-  const section = prompt.slice(prompt.indexOf("## 你参与的小组"), prompt.indexOf("</lifeos_identity>"));
+  const start = prompt.indexOf("## 你参与的小组");
+  const section = prompt.slice(start, prompt.indexOf("\n\n", start));
   const lines = section.split("\n").filter((row) => row.startsWith("- "));
   console.log(`S2 实测：3 个组 preamble 增量 = ${delta} 字符（每行 ≈ ${Math.round((delta - "## 你参与的小组\n\n".length) / 3)}）`);
   assert.equal(lines.length, 3, "3 个组 = 3 行（没有隐性放大）");
