@@ -15,9 +15,9 @@ export const PROMPT_REGIONS: Record<string, RegionSpec> = {
   preamble: {
     label: "身份区",
     owner: "lifeos",
-    assembledBy: "identity.md 包成 <lifeos_identity>，替换 Pi 默认「编码助手」前言",
+    assembledBy: "agent.json 的 name/description/kind 一行（`你是 <name>（id: <id>；<kind>）。<description>`）+ identity.md，一起包成 <lifeos_identity>，替换 Pi 默认「编码助手」前言",
     code: "src/assembly.ts · buildPromptParts → customPrompt",
-    editable: "agents/<id>/identity.md",
+    editable: "agents/<id>/agent.json ＋ agents/<id>/identity.md",
   },
   lifeos_interaction_harness: {
     label: "交互 harness 区",

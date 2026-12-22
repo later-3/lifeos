@@ -21,7 +21,11 @@ async function freshHome() {
 test("两区装配：customPrompt=交互 harness、appendSystemPrompt=identity（内容来自文件）", async () => {
   const home = await freshHome();
   const parts = await buildPromptParts("lifeosagent", "workspace");
+  // 强断言（Task 0004 · S1）：原来只有 `/^<lifeos_identity>[\s\S]+<\/lifeos_identity>$/`——
+  // **把任何内容放进标签内部都绿**，无法证明 preamble 里到底有什么。现在钉住“第一行是什么、后面接谁”。
   assert.match(parts.customPrompt, /^<lifeos_identity>[\s\S]+<\/lifeos_identity>$/, "customPrompt = identity（占 preamble）");
+  assert.match(parts.customPrompt, /^<lifeos_identity>\n你是 Life Agent（id: lifeosagent；AI Agent）。Life OS 的默认 Agent\n\n# Life Agent/,
+    "第一行是 agent.json 基本信息，随后是 identity.md 正文（不只是“标签里非空”）");
   assert.match(parts.harnessSection, /交互 harness 协议/, "harness 区含协议正文（来自 protocol.md）");
   assert.match(parts.harnessSection, /## 协议目录说明 · AGENTS\.md/, "协议目录说明常驻");
   assert.match(parts.harnessSection, /## 说明文件索引/, "其他层只给说明文件索引");

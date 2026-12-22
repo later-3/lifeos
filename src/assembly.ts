@@ -1,5 +1,5 @@
 // 系统提示装配与模型选择（2026-10-18 用户拍板，方案 E 定稿）：
-//  - customPrompt：identity.md → **替换 Pi 默认前言（preamble）**；
+//  - customPrompt：`agent.json` 基本信息一行（Task 0004 · S1）+ identity.md → **替换 Pi 默认前言（preamble）**；
 //  - harness：作为**独立自定义区域** `<lifeos_interaction_harness>`（经内联 extension 写入 systemPromptOptions.sections）；
 //  - Pi 的 `<tools>`/`<rules>` 由 extension 从「Pi 自己的默认渲染结果」原样抽取后回填——不手写、自动跟随 Pi 更新；
 //  - `<docs>`（Pi 文档指引）有意不保留。
@@ -19,6 +19,7 @@ import { resolveHome } from "./home.ts";
 import { readProjectManifest } from "./projects.ts";
 import { resolveTaskDocDir } from "./tasks.ts";
 import { sharedFeatureDirOf } from "./feature.ts";
+import { agentKindOf, readAgent, type AgentDefinition } from "./agents.ts";
 
 export type ModelChoice = { defaultProvider: string; defaultModel: string; defaultThinkingLevel?: string };
 
@@ -287,13 +288,43 @@ export async function buildPromptParts(agentId: string, projectId: string, taskI
     ...index,
   ].join("\n");
 
-  // identity 占 preamble（Pi 默认“编码 agent”前言被身份取代）。
+  /*
+   * identity 占 preamble（Pi 默认“编码 agent”前言被身份取代）。
+   * 第一行是 `agent.json` 的基本信息（Task 0004 · S1）：name / id / kind / description ——
+   * 让模型先知道“我是谁”，identity.md 的详细说明排在它之后，**同在一个标签里**。
+   * 边界：`agent.json` 不存在（或损坏、缺 name）→ 这一行整段跳过 + warn，**不阻断装配**；
+   * 只取这四个字段，`tools` 等权限设置不进 preamble。
+   */
+  const definition = await readAgent(agentId);
+  const identityLine = definition === undefined ? undefined : identityLineOf(definition);
+  if (identityLine === undefined) {
+    void log.warn("assembly", "buildPromptParts",
+      definition === undefined ? "agent.json 缺失：身份基本信息跳过（不阻断装配）" : "agent.json 缺 name：身份基本信息跳过",
+      { agentId, projectId });
+  }
   const identity = await readText(join(agentDir, "identity.md"));
-  const customPrompt = identity === undefined || identity.trim() === ""
-    ? ""
-    : `<lifeos_identity>\n${identity.trim()}\n</lifeos_identity>`;
+  const identityBody = [identityLine, identity?.trim()]
+    .filter((part): part is string => part !== undefined && part !== "")
+    .join("\n\n");
+  const customPrompt = identityBody === "" ? "" : `<lifeos_identity>\n${identityBody}\n</lifeos_identity>`;
 
   return { customPrompt, harnessSection, sources };
+}
+
+/**
+ * `agent.json` → preamble 第一行（Task 0004 · S1）。格式**逐字**：
+ * `你是 <name>（id: <id>；<kind 措辞>）。<description>`；
+ * `description` 空 → 第二个句子整句省略（不留空行）；`kind` 措辞按 `agentKindOf`（唯一判据）：
+ * `human` → 「用户实体」，其余（含缺省）→ 「AI Agent」。
+ * `name` 不是非空字符串（坏文件）→ `undefined`，由调用方 warn——不往 prompt 里写 `你是 undefined`。
+ */
+function identityLineOf(definition: AgentDefinition): string | undefined {
+  const name = typeof definition.name === "string" ? definition.name.trim() : "";
+  if (name === "") return undefined;
+  const kind = agentKindOf(definition) === "human" ? "用户实体" : "AI Agent";
+  const head = `你是 ${name}（id: ${definition.id}；${kind}）。`;
+  const description = typeof definition.description === "string" ? definition.description.trim() : "";
+  return description === "" ? head : `${head}${description}`;
 }
 
 /** 从 Pi 默认渲染结果中抽取具名段落（标签是 Pi 的公开契约："让后续能匹配更新"）。 */
