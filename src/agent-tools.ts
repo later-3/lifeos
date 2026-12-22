@@ -3357,14 +3357,14 @@ export function createAgentTools(ctx: ToolContext) {
     ],
     parameters: Type.Object({}),
     async execute() {
-      const { entries, warning } = await listMyGroups(ctx.agentId);
+      const { entries, shardExists, warning } = await listMyGroups(ctx.agentId);
       return {
         // 第一块必须是**纯 JSON**（可被 JSON.parse 的消费者直接用）；warning 单独一块，不污染数据。
         content: [
           { type: "text" as const, text: JSON.stringify(entries, null, 2) },
           ...(warning !== undefined ? [{ type: "text" as const, text: `⚠ ${warning}` }] : []),
         ],
-        details: { count: entries.length, ...(warning !== undefined ? { warning } : {}) },
+        details: { count: entries.length, shardExists, ...(warning !== undefined ? { warning } : {}) },
       };
     },
   });

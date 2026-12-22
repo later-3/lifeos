@@ -56,14 +56,23 @@ test("L1 改组后两方分片都更新", async () => {
   const tools = createAgentTools(ctxOf());
   const docPath = await createTaskVia(tools, "索引 L1");
   const taskId = await taskIdOf(docPath);
+  /*
+   * reviewer 2026-12-22：断言字段必须是**这个动作会改的**——`taskId`/`role` 在建 Task/自动建组时就已经是这个值，
+   * “跳过发起方、只更同伴”的变异会让它们仍然成立（C548）。所以 create 带新 name，断言**两方**分片的 `name` 都变了。
+   */
+  const name = "改名后的组";
   await byName(tools, "lifeos_group_create").execute("l1", {
-    projectId: "workspace", featureId: "f-default", taskId,
+    projectId: "workspace", featureId: "f-default", taskId, name,
     members: [{ kind: "agent", id: "lifeosagent", role: "lead" }, { kind: "agent", id: "coder", role: "member" }],
   });
   const own = await readShardEntries(home, "lifeosagent");
   const peer = await readShardEntries(home, "coder");
-  assert.ok(own.some((entry) => entry.taskId === taskId && entry.role === "lead"), "发起方分片有这条（lead）");
-  assert.ok(peer.some((entry) => entry.taskId === taskId && entry.role === "member"), "被加入的成员分片也有这条（L1 的核心）");
+  const ownEntry = own.find((entry) => entry.taskId === taskId);
+  const peerEntry = peer.find((entry) => entry.taskId === taskId);
+  assert.equal(ownEntry?.name, name, "发起方分片的 name 也被更新了（旧值是 task 标题）");
+  assert.equal(ownEntry?.role, "lead");
+  assert.equal(peerEntry?.name, name, "被加入成员的分片同样带新 name（L1 的核心）");
+  assert.equal(peerEntry?.role, "member");
 });
 
 // L2：list 读的是**自己的分片**（删掉分片 → 空；rebuild → 回来），字段齐。
@@ -80,7 +89,10 @@ test("L2 list 读自己的分片；删掉分片即空，rebuild 后回来", asyn
   }
   assert.equal(before[0].taskId, taskId);
   await rm(shard(home, "lifeosagent"));
-  assert.deepEqual(await list(), [], "删掉分片 → list 为空（证明它读分片，不是扫目录）");
+  const missing = await byName(tools, "lifeos_group_list").execute("l2m", {});
+  assert.deepEqual(JSON.parse(missing.content[0].text), [], "删掉分片 → list 为空（证明它读分片，不是扫目录）");
+  assert.equal(missing.details.shardExists, false, "分片不存在要说出来（不是静默 []）");
+  assert.match(missing.content[1].text, /分片还没建/);
   await byName(tools, "lifeos_group_rebuild").execute("l2r", {});
   assert.equal((await list()).length, 1, "rebuild 之后回来");
 });
@@ -144,6 +156,19 @@ test("L4 rebuild：扫描数 / 每成员条目数 / list 集合相等", async ()
   assert.equal(result.entries, 3, "条目数 3（A 组 2 成员 + coder 自己那件 1）");
   assert.deepEqual((await list()).map((entry) => entry.groupId).sort(), beforeOwn, "lifeosagent 的 list 集合相等");
   assert.deepEqual((await listCoder()).map((entry) => entry.groupId).sort(), beforeCoder, "coder 的 list 集合相等");
+  // 非 admin 只重建自己那份时，entries 也只算**实际写的**（reviewer 建议 ①）。
+  const scoped = await rebuildGroupIndex({ onlyAgentId: "coder" });
+  assert.equal(scoped.written, 1);
+  assert.equal(scoped.entries, beforeCoder.length, "entries = 实际写入那份的条目数，不是全库总数");
+  // 目录名不是 NNNN- 的（垃圾目录）要跳过，不能写出垃圾 taskId（reviewer 建议 ③）。
+  const junk = join(home, "agents", "lifeosagent", "projects", "workspace", "features", "f-default", "tasks", "junk-dir");
+  await mkdir(junk, { recursive: true });
+  await writeFile(join(junk, "group.json"), JSON.stringify({
+    schemaVersion: 1, groupId: "grp-junk-abcd", name: "垃圾",
+    members: [{ kind: "agent", id: "lifeosagent", role: "lead" }], createdAt: new Date().toISOString(),
+  }));
+  const afterJunk = await rebuildGroupIndex({});
+  assert.equal(afterJunk.scanned, result.scanned, "非 NNNN 目录被跳过（扫描数不变）");
 });
 
 // L5：分片损坏 → list 跳过并 warn，不崩。

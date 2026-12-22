@@ -57,16 +57,16 @@ function parseEntry(raw: unknown): GroupIndexEntry | undefined {
  * - 整个文件坏（非 JSON / 非数组）→ `corrupt:true`（`list` 据此跳过并 warn，不崩 —— L5）；
  * - 坏条目 → 丢掉并计入 `dropped`。
  */
-export async function readShard(agentId: string): Promise<{ entries: GroupIndexEntry[]; corrupt: boolean; dropped: number }> {
+export async function readShard(agentId: string): Promise<{ entries: GroupIndexEntry[]; corrupt: boolean; dropped: number; exists: boolean }> {
   const text = await readFile(shardPathOf(agentId), "utf8").catch(() => undefined);
-  if (text === undefined) return { entries: [], corrupt: false, dropped: 0 };
+  if (text === undefined) return { entries: [], corrupt: false, dropped: 0, exists: false };
   let raw: unknown;
   try {
     raw = JSON.parse(text);
   } catch {
-    return { entries: [], corrupt: true, dropped: 0 };
+    return { entries: [], corrupt: true, dropped: 0, exists: true };
   }
-  if (!Array.isArray(raw)) return { entries: [], corrupt: true, dropped: 0 };
+  if (!Array.isArray(raw)) return { entries: [], corrupt: true, dropped: 0, exists: true };
   const entries: GroupIndexEntry[] = [];
   let dropped = 0;
   for (const item of raw) {
@@ -74,7 +74,7 @@ export async function readShard(agentId: string): Promise<{ entries: GroupIndexE
     if (entry === undefined) dropped += 1;
     else entries.push(entry);
   }
-  return { entries, corrupt: false, dropped };
+  return { entries, corrupt: false, dropped, exists: true };
 }
 
 /** 原子写分片（tmp + rename、0600）；运行数据目录首次写入时补说明文件（协议 §5.2）。 */
@@ -108,37 +108,41 @@ export async function syncGroupIndex(coords: GroupCoords, group: TaskGroup): Pro
   const agentMembers = group.members.filter((member) => member.kind === "agent");
   if (agentMembers.length === 0) return undefined;
   const ids = [...new Set(agentMembers.map((member) => member.id))].sort();
+  /*
+   * 每个成员独立 try/catch（reviewer 2026-12-22 建议 ②）：一个坏分片不能中断后面成员的同步——
+   * 否则“A 坏了”会让 B 也停在旧状态，而调用方只看到一条 warning。错误汇总成一条 indexWarning。
+   */
+  const failures: string[] = [];
   const run = async (index: number): Promise<void> => {
     if (index >= ids.length) return;
     const agentId = ids[index]!;
-    await withKeyedLock(shardLockKey(agentId), async () => {
-      const shard = await readShard(agentId);
-      if (shard.corrupt) throw new Error(`分片损坏，未自动覆盖：${shardPathOf(agentId)}（手删后 rebuild）`);
-      const member = agentMembers.find((candidate) => candidate.id === agentId)!;
-      const next = sortEntries([
-        ...shard.entries.filter((entry) => !(entry.projectId === coords.projectId && entry.featureId === coords.featureId && entry.taskId === coords.taskId && entry.groupId === group.groupId)),
-        {
-          groupId: group.groupId,
-          name: group.name,
-          agentId,
-          projectId: coords.projectId,
-          featureId: coords.featureId,
-          taskId: coords.taskId,
-          role: member.role,
-          updatedAt: new Date().toISOString(),
-        },
-      ]);
-      await writeShard(agentId, next);
-    });
+    try {
+      await withKeyedLock(shardLockKey(agentId), async () => {
+        const shard = await readShard(agentId);
+        if (shard.corrupt) throw new Error(`分片损坏，未自动覆盖：${shardPathOf(agentId)}（手删后 rebuild）`);
+        const member = agentMembers.find((candidate) => candidate.id === agentId)!;
+        const next = sortEntries([
+          ...shard.entries.filter((entry) => !(entry.projectId === coords.projectId && entry.featureId === coords.featureId && entry.taskId === coords.taskId && entry.groupId === group.groupId)),
+          {
+            groupId: group.groupId,
+            name: group.name,
+            agentId,
+            projectId: coords.projectId,
+            featureId: coords.featureId,
+            taskId: coords.taskId,
+            role: member.role,
+            updatedAt: new Date().toISOString(),
+          },
+        ]);
+        await writeShard(agentId, next);
+      });
+    } catch (error) {
+      failures.push(`${agentId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
     await run(index + 1);
   };
-  try {
-    await run(0);
-    return undefined;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return message;
-  }
+  await run(0);
+  return failures.length === 0 ? undefined : failures.join("；");
 }
 
 /** 从 task 目录里读一份 group.json（rebuild 的唯一取数口；坏文件计入 `invalid`）。 */
@@ -187,6 +191,8 @@ export async function rebuildGroupIndex(options: { onlyAgentId?: string } = {}):
         const tasksRoot = join(featuresRoot, featureId, "tasks");
         const dirs = await readdir(tasksRoot, { withFileTypes: true }).then((entries) => entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name), () => [] as string[]);
         for (const dirName of dirs) {
+          // 目录名必须是 `NNNN-标题`（reviewer 2026-12-22 建议 ③）：否则 `slice(0,4)` 会写出垃圾 taskId。
+          if (!/^\d{4}/.test(dirName)) continue;
           const group = await groupOfTaskDir(join(tasksRoot, dirName), { agentId, projectId }, dirName);
           if (group !== undefined) add(agentId, projectId, featureId, dirName, group);
         }
@@ -195,6 +201,7 @@ export async function rebuildGroupIndex(options: { onlyAgentId?: string } = {}):
       const legacyRoot = join(projectsRoot, projectId, "tasks");
       const legacyDirs = await readdir(legacyRoot, { withFileTypes: true }).then((entries) => entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name), () => [] as string[]);
       for (const dirName of legacyDirs) {
+        if (!/^\d{4}/.test(dirName)) continue;
         const group = await groupOfTaskDir(join(legacyRoot, dirName), { agentId, projectId }, dirName);
         if (group !== undefined) add(agentId, projectId, DEFAULT_FEATURE_ID, dirName, group);
       }
@@ -204,20 +211,23 @@ export async function rebuildGroupIndex(options: { onlyAgentId?: string } = {}):
     ? [...byAgent.keys()].sort()
     : [options.onlyAgentId];
   let written = 0;
+  let entries = 0;
   for (const agentId of targets) {
-    const entries = sortEntries(byAgent.get(agentId) ?? []);
-    await withKeyedLock(shardLockKey(agentId), () => writeShard(agentId, entries));
+    const list = sortEntries(byAgent.get(agentId) ?? []);
+    await withKeyedLock(shardLockKey(agentId), () => writeShard(agentId, list));
     written += 1;
+    entries += list.length;
   }
-  const entries = [...byAgent.values()].reduce((sum, list) => sum + list.length, 0);
   return { scanned, written, entries };
 }
 
 /** `list` 的取数口：读自己的分片，损坏/坏条目都返回可读事实（不崩、不静默）。 */
-export async function listMyGroups(agentId: string): Promise<{ entries: GroupIndexEntry[]; warning?: string }> {
+export async function listMyGroups(agentId: string): Promise<{ entries: GroupIndexEntry[]; shardExists: boolean; warning?: string }> {
   const shard = await readShard(agentId);
   const parts: string[] = [];
   if (shard.corrupt) parts.push(`分片损坏已跳过：${shardPathOf(agentId)}（跑 lifeos_group_rebuild 重建）`);
+  // 不存在也要说（reviewer 2026-12-22 质量缺口 2）：静默 [] 与"你真的没组"不可分。
+  else if (!shard.exists) parts.push(`分片还没建：${shardPathOf(agentId)}（新成员或索引被删——跑 lifeos_group_rebuild 重建）`);
   if (shard.dropped > 0) parts.push(`跳过 ${shard.dropped} 条坏条目`);
-  return { entries: sortEntries(shard.entries), ...(parts.length > 0 ? { warning: parts.join("；") } : {}) };
+  return { entries: sortEntries(shard.entries), shardExists: shard.exists, ...(parts.length > 0 ? { warning: parts.join("；") } : {}) };
 }
