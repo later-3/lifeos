@@ -114,10 +114,11 @@ test("G4 非 owner 调 create → group_forbidden", async () => {
   const docPath = await createTaskVia(ownerTools, "越权测试");
   const taskId = /ID: (\d{4})/.exec(await readFile(join(docPath, "task.md"), "utf8"))[1];
   const coderTools = createAgentTools(ctxOf("coder"));
+  // 名单本身合法（lead = owner），所以唯一能拦住它的是 owner 判据——变异（去掉判据）会真写成功。
   await assert.rejects(
     () => byName(coderTools, "lifeos_group_create").execute("c6", {
       projectId: "workspace", featureId: "f-default", taskId,
-      members: [{ kind: "agent", id: "coder", role: "lead" }],
+      members: [{ kind: "agent", id: "lifeosagent", role: "lead" }, { kind: "agent", id: "coder", role: "member" }],
     }),
     /group_forbidden: .*task owner = lifeosagent/,
     "非 owner 写 → 拒绝，且文案写出真实 owner",
