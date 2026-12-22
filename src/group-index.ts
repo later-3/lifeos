@@ -81,6 +81,11 @@ export async function readShard(agentId: string): Promise<{ entries: GroupIndexE
 async function writeShard(agentId: string, entries: GroupIndexEntry[]): Promise<void> {
   const dir = shardsDirOf();
   await mkdir(dir, { recursive: true, mode: 0o700 });
+  /*
+   * 运行数据目录也要有说明文件（code/backend 2.13；home-check 要求 state/ 存在就必须有 AGENTS.md）。
+   * 模板里没有 state/，它是**懒创建**的——首次写分片时一起补，否则 `pnpm home:check` 会红。
+   */
+  await writeFile(join(resolveHome(), "state", "AGENTS.md"), `# state · 运行状态\n\n- 背景：程序专属的运行状态（数据库、索引、审计），用户不需要手改。\n- 内容：按子系统分子目录（如 \`groups/by-agent/\` = 小组分片索引，可重建）。\n- 何时读：排障；删掉不丢事实（索引类可 rebuild）。\n- 怎么用：不要手改；索引重建用对应工具（如 \`lifeos_group_rebuild\`）。\n`, { encoding: "utf8", mode: 0o600, flag: "wx" }).catch(() => undefined);
   await writeFile(join(groupsRoot(), "AGENTS.md"), `# groups · 小组分片索引\n\n- 背景：每个成员一份 \`by-agent/<agentId>.json\`（派生、可重建）；不存 members，成员读 \`group.json\`。\n- 内容：只存坐标（groupId/name/agentId/projectId/featureId/taskId/role/updatedAt），不存路径与带标题的目录名。\n- 何时读：\`lifeos_group_list\`；删了不影响事实，\`lifeos_group_rebuild\` 可重建。\n- 怎么用：不要手改。\n`, { encoding: "utf8", mode: 0o600, flag: "wx" }).catch(() => undefined);
   const path = shardPathOf(agentId);
   const tmp = `${path}.tmp`;

@@ -149,9 +149,10 @@ test("N5 活性：锁清理分支真的执行（P2-① 的死代码）", async (
   // 修后：存 `next`、比 `next`。这里不能直接读私有 Map，所以用**可观测后果**断言：
   // 跑 N 个不同的 feature 后，锁表不应无限增长 —— 用源码结构 + 行为两条一起守。
   const { readFile } = await import("node:fs/promises");
-  const source = await readFile(join(REPO, "src", "tasks.ts"), "utf8");
-  const lockFn = source.slice(source.indexOf("async function withNumberLock"), source.indexOf("async function allocateAndMaterialize"));
+  // Task 0006b：锁实现抽到 `src/keyed-lock.ts`（编号锁与分片索引共用一把）——结构断言跟着搬家。
+  const source = await readFile(join(REPO, "src", "keyed-lock.ts"), "utf8");
+  const lockFn = source.slice(source.indexOf("export async function withKeyedLock"));
   assert.match(lockFn, /const next = prev\.then\(/, "必须把 next 存下来（否则 delete 是死代码）");
-  assert.match(lockFn, /numberLocks\.set\(key, next\)/, "存的必须是 next，不是 prev.then(...) 的内联结果");
-  assert.match(lockFn, /if \(numberLocks\.get\(key\) === next\)/, "比较的必须是 next（拿 gate 比永远不相等）");
+  assert.match(lockFn, /locks\.set\(key, next\)/, "存的必须是 next，不是 prev.then(...) 的内联结果");
+  assert.match(lockFn, /if \(locks\.get\(key\) === next\)/, "比较的必须是 next（拿 gate 比永远不相等）");
 });
