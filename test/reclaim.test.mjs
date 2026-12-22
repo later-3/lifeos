@@ -7,7 +7,7 @@
 // 夹具全在临时 `LIFEOS_HOME`（testing 2.1）；rehearsal 的兄弟目录也落在临时 base 里，不碰真实家目录。
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, lstat, lutimes, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
@@ -59,7 +59,9 @@ async function ageTree(root, days) {
     if (info.isDirectory() && !info.isSymbolicLink()) {
       for (const entry of await readdir(path)) await walk(join(path, entry));
     }
-    await utimes(path, when, when);
+    // 符号链接用 lutimes（utimes 会跟随链接，改到目标上）
+    if (info.isSymbolicLink()) await lutimes(path, when, when);
+    else await utimes(path, when, when);
   };
   await walk(root);
 }
@@ -279,7 +281,20 @@ test("R6 任何 scope 都不碰永久排除目录（agents/projects/state/attach
   }
 });
 
-// ── R8：无默认值 ────────────────────────────────────────────────────────
+test("R6 树内符号链接只删链接本身：tmp 里的 latest 之外——指向 state/ 的链接不会带走源", async () => {
+  const home = await freshHome("r6b", { withTmp: true });
+  await put(join(home, "state", "guest.db"), "db\n");
+  const dir = await addTmp(home, "ocr", "20260101", { ageDays: 90 });
+  await symlink(join(home, "state"), join(dir, "state-link"));
+  await symlink(join(home, "state", "guest.db"), join(dir, "db-link"));
+  await ageTree(dir, 90); // 建链接会刷新 mtime：年龄锚点看"最迟写入"，链接自己也要老
+  const result = await runReclaim({ home, request: { scope: "tmp", apply: true, olderThanDays: 30 }, deps: { now: NOW } });
+  assert.equal(result.deleted.length, 1);
+  assert.ok(!existsSync(dir), "日期段目录整棵删");
+  assert.ok(existsSync(join(home, "state", "guest.db")), "链接指向的 state/ 必须原样在（不跟随）");
+});
+
+// ── R8：无默认值 ────────���───────────────────────────────────────────────
 
 test("R8 keep / olderThanDays 缺失：apply 直接拒，且不静默用默认值", async () => {
   const home = await freshHome("r8", { withTmp: true, withBackup: true });
