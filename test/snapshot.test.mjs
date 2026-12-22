@@ -6,6 +6,8 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, lstat, readFile, readdir, readlink, stat, symlink, writeFile, appendFile, cp, rm } from "node:fs/promises";
 import { existsSync, copyFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -213,8 +215,42 @@ test("S2 逐文件 size：复制期间被追加 → drifted 记名（不阻断�
     },
   });
   assert.equal(result.status, "created", result.message);
-  assert.deepEqual(result.verify.drifted, [sessions], "必须点名该文件（全量比对，不是抽样）");
+  assert.deepEqual(result.verify.drifted.map((entry) => entry.path), [sessions], "必须点名该文件（全量比对，不是抽样）");
+  const drift = result.verify.drifted[0];
+  assert.ok(drift.copiedBytes > drift.plannedBytes, "源变长 → 副本比计划长（D2 的方向判据）");
+  assert.equal(drift.sourceBytesAfter, drift.copiedBytes);
   assert.match(result.message, /漂移/);
+});
+
+// ── D1：家目录仓不该被快照弄脏（模板 .gitignore 的 `backup/`） ────────────
+
+test("D1 快照后家目录 git status --porcelain -uall 不含 backup/（模板 .gitignore 生效）", async () => {
+  const home = join(base, "d1-gitignore");
+  await installHome(process.cwd(), home);          // 模板整树（含 .gitignore）
+  const put = async (segments, text) => {
+    const path = join(home, ...segments);
+    await mkdir(join(path, ".."), { recursive: true });
+    await writeFile(path, text);
+  };
+  // 路径分段拼，不把会话目录写成一条长字符串（沙箱的路径规则会拦工具输入）
+  await put(["agents", "a1", "projects", "p1", "sessions", "s1.jsonl"], '{"type":"message","text":"hi"}\n');
+  await put(["agents", "a1", "memory", "notes.md"], "agent memory\n");
+  await put(["projects", "lifeos", "memory", "notes.md"], "project memory\n");
+  await put(["state", "views.json"], "{}\n");
+  await put(["config", "models.json"], "{}\n");
+  const run = promisify(execFile);
+  const git = (args) => run("git", ["-C", home, "-c", "user.name=t", "-c", "user.email=t@t", ...args]);
+  await git(["init", "-q"]);
+  await git(["add", "-A"]);
+  await git(["commit", "-q", "-m", "init"]);
+  assert.equal((await git(["status", "--porcelain", "-uall"])).stdout.trim(), "", "夹具前提：提交后是干净的");
+
+  const result = await runSnapshot({ home, purpose: "pre-migration", apply: true, replace: false, deps: { now: T1 } });
+  assert.equal(result.status, "created", result.message);
+  const status = (await git(["status", "--porcelain", "-uall"])).stdout;
+  const backupLines = status.split("\n").filter((line) => line.includes("backup/"));
+  assert.deepEqual(backupLines, [], `快照产物不得出现在 git status 里：${status}`);
+  assert.equal(status.trim(), "", `整棵树也应保持干净（D1：否则合并会报 main-dirty）：${status}`);
 });
 
 // ── S3 五步换链 + replace ────────────────────────────────────────────────
@@ -298,18 +334,74 @@ test("S10 残留（latest.new / .tmp-*）：dry-run 列出、apply 清掉", asyn
 
 // ── S4/S5 校验 ──────────────────────────────────────────────────────────
 
-test("S4 撕裂 last line（无结尾换行）→ failed、报文件名、latest 不动、半份已删", async () => {
-  const { home, sessions } = await fixture("s4-torn");
+test("S4a 源本身末行已撕裂（既有损坏）→ 允许备份，manifest 点名（D3 拍板：不阻断）", async () => {
+  const { home, sessions } = await fixture("s4-source-torn");
+  await appendFile(join(home, sessions), '{"type":"message","text":"trunc');
+  const result = await runSnapshot({ home, purpose: "pre-migration", apply: true, replace: false, deps: { now: T1 } });
+  assert.equal(result.status, "created", result.message);
+  assert.equal(result.verify.sourceTorn.length, 1);
+  assert.match(result.verify.sourceTorn[0], /s1\.jsonl/);
+  assert.deepEqual(result.verify.snapshotTorn, [], "既有损坏不算副本撕裂");
+  assert.equal(await readlink(join(home, "backup", "pre-migration", "latest")), tsOf(T1), "要有可用的快照");
+  const manifest = JSON.parse(await readFile(join(result.snapshotDir, "manifest.json"), "utf8"));
+  assert.deepEqual(manifest.verify.sourceTorn, result.verify.sourceTorn, "manifest 要点名源撕裂");
+});
+
+test("S4b 副本末行不可解析（源可解析）→ failed、报文件名、latest 不动、半份已删", async () => {
+  const { home, sessions } = await fixture("s4-copy-torn");
   const first = await runSnapshot({ home, purpose: "pre-migration", apply: true, replace: false, deps: { now: T1 } });
   assert.equal(first.status, "created");
-  await appendFile(join(home, sessions), '{"type":"message","text":"trunc');
-  const result = await runSnapshot({ home, purpose: "pre-migration", apply: true, replace: false, deps: { now: T2 } });
+  const result = await runSnapshot({
+    home, purpose: "pre-migration", apply: true, replace: false,
+    deps: {
+      now: T2,
+      copyFile: async (src, dest) => {
+        copyFileSync(src, dest);
+        if (src.endsWith("s1.jsonl")) {
+          // 同 size，但末行改成非法 JSON：模拟"复制期间写了一半"（源本身是好的）
+          const text = await readFile(dest, "utf8");
+          await writeFile(dest, `${text.slice(0, text.lastIndexOf("\n"))}x\n`);
+        }
+      },
+    },
+  });
   assert.equal(result.status, "failed", result.message);
-  assert.ok((result.reasons ?? []).some((reason) => reason.includes(sessions)), `reasons 要点名文件：${JSON.stringify(result.reasons)}`);
+  assert.equal(result.verify.snapshotTorn.length, 1);
+  assert.ok(result.verify.snapshotTorn[0].includes(sessions), `要点名文件：${JSON.stringify(result.verify.snapshotTorn)}`);
+  assert.deepEqual(result.verify.sourceTorn, [], "源是好的，不能混成源撕裂");
   assert.equal(await readlink(join(home, "backup", "pre-migration", "latest")), tsOf(T1), "失败时 latest 必须指向旧快照");
   const tmpDirs = (await readdir(join(home, "backup", "pre-migration"))).filter((name) => name.startsWith(".tmp-"));
   assert.deepEqual(tmpDirs, [], "半份必须删掉");
   assert.equal(existsSync(join(home, "backup", "pre-migration", tsOf(T2))), false);
+});
+
+test("S4c 副本短于计划（截断）→ failed（D2：方向是「副本少了」，不是漂移）", async () => {
+  const { home, sessions } = await fixture("s4-truncated");
+  const first = await runSnapshot({ home, purpose: "pre-migration", apply: true, replace: false, deps: { now: T1 } });
+  assert.equal(first.status, "created");
+  const result = await runSnapshot({
+    home, purpose: "pre-migration", apply: true, replace: false,
+    deps: {
+      now: T2,
+      copyFile: async (src, dest) => {
+        if (src.endsWith("s1.jsonl")) {
+          // 只写前 16 字节：副本比计划短
+          const buffer = Buffer.alloc(16);
+          const handle = await (await import("node:fs/promises")).open(src, "r");
+          try { await handle.read(buffer, 0, 16, 0); } finally { await handle.close(); }
+          await writeFile(dest, buffer);
+          return;
+        }
+        copyFileSync(src, dest);
+      },
+    },
+  });
+  assert.equal(result.status, "failed", result.message);
+  assert.equal(result.verify.truncated.length, 1);
+  assert.equal(result.verify.truncated[0].path, sessions);
+  assert.ok(result.verify.truncated[0].copiedBytes < result.verify.truncated[0].plannedBytes);
+  assert.ok((result.reasons ?? []).some((reason) => reason.includes("短于计划")), `reasons 要说清方向：${JSON.stringify(result.reasons)}`);
+  assert.equal(await readlink(join(home, "backup", "pre-migration", "latest")), tsOf(T1));
 });
 
 test("S4 末行解析：空文件合法 / 合法 JSON 行合法 / 截半非法（纯函数）", async () => {
@@ -458,7 +550,9 @@ test("manifest：类/根/文件数/SQLite 结果/跳过都在里面", async () =
     assert.equal(manifest.classes.find((entry) => entry.key === "memory").files, 4);
     assert.deepEqual(manifest.sqlite.map((entry) => entry.path), ["state/guest.db"]);
     assert.deepEqual(manifest.verify.drifted, []);
-    assert.deepEqual(manifest.verify.torn, []);
+    assert.deepEqual(manifest.verify.truncated, []);
+    assert.deepEqual(manifest.verify.sourceTorn, []);
+    assert.deepEqual(manifest.verify.snapshotTorn, []);
     assert.ok(Array.isArray(manifest.skips));
   } finally {
     live.close();

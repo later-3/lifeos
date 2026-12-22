@@ -70,6 +70,11 @@ export function isSqliteHeader(head: Buffer): boolean {
   return head.length >= 16 && head.toString("latin1", 0, 16) === "SQLite format 3\u0000";
 }
 
+/** 会话 JSONL：只有它们做"文件级末行解析"（其他文件没有 JSON 行语义）。 */
+function isSessionJsonl(file: { classKey: SnapshotClassKey; rel: string }): boolean {
+  return file.classKey === "sessions" && file.rel.endsWith(".jsonl");
+}
+
 /** 文件 → 家目录相对路径（统一用 `/`，与 git 习惯一致：它同时是清单键与逐文件比对的键）。 */
 function relOf(home: string, abs: string): string {
   return relative(home, abs).split(sep).join("/");
@@ -120,11 +125,40 @@ export type SnapshotPlan = {
 
 export type SnapshotStatus = "planned" | "created" | "rejected" | "failed";
 
+/** 源在复制期间**变长**（活文件被追加）：快照那份仍是它某一刻的完整前缀 → 记名，不阻断。 */
+export type SnapshotDrift = {
+  path: string;
+  /** 计划（复制前）的源大小。 */
+  plannedBytes: number;
+  /** 快照里那份的大小。 */
+  copiedBytes: number;
+  /** 复制后回读的源大小。 */
+  sourceBytesAfter: number;
+};
+
+/**
+ * 快照那份**短于计划**：要么复制被截断，要么源在复制期间被截短。
+ * 两种都不能当作"漂移"放过去（复制后看不见的那截数据没有别的副本）→ 失败（D2）。
+ */
+export type SnapshotTruncation = {
+  path: string;
+  plannedBytes: number;
+  copiedBytes: number;
+  sourceBytesAfter: number;
+};
+
 export type SnapshotVerify = {
-  /** 逐文件 size 比对：复制前后不等的文件（全量清单，不是抽样）。 */
-  drifted: string[];
-  /** 文件级末行不能解析的会话文件。 */
-  torn: string[];
+  /** 逐文件 size 比对里"源变长"的那些（全量清单，不是抽样）。 */
+  drifted: SnapshotDrift[];
+  /** 快照那份短于计划（失败）。 */
+  truncated: SnapshotTruncation[];
+  /**
+   * **源本身**末行已撕裂（既有损坏，本 feature 要防的形态）：D3 拍板"允许照样备份 + 点名"——
+   * 这份带缺陷的快照仍有诊断价值，阻断只会让人更晚发现。
+   */
+  sourceTorn: string[];
+  /** 快照那份末行不可解析、而源在复制前可解析 → 副本撕裂（失败）。 */
+  snapshotTorn: string[];
   /** SQLite 副本 `PRAGMA integrity_check` 不是 ok 的。 */
   sqliteBroken: string[];
   /** 过了 integrity 的 SQLite 数量。 */
@@ -594,9 +628,12 @@ function plannedMessage(plan: SnapshotPlan): string {
 
 class SnapshotFailure extends Error {
   readonly reasons: string[];
-  constructor(reasons: string[]) {
+  /** 失败时的校验明细（工具回执与排障要看"哪一条、差多少"）。 */
+  readonly verify: SnapshotVerify | undefined;
+  constructor(reasons: string[], verify?: SnapshotVerify) {
     super(reasons.join("；"));
     this.reasons = reasons;
+    this.verify = verify;
   }
 }
 
@@ -698,20 +735,36 @@ export async function runSnapshot(input: {
     const copy = input.deps?.copyFile ?? ((src: string, dest: string) => fs.copyFile(src, dest));
     const sqliteSizes: Array<{ path: string; sourceBytes: number; snapshotBytes: number }> = [];
     const copied: string[] = [];
+    const verify: SnapshotVerify = {
+      drifted: [], truncated: [], sourceTorn: [], snapshotTorn: [], sqliteBroken: [], sqliteChecked: 0,
+    };
+    /** 复制前源就已经撕裂的文件（D3：它决定"副本撕裂"是不是**既有损坏**）。 */
+    const sourceTornBefore = new Set<string>();
+    /** 复制后回读的源大小（D2：区分"源变长"与"副本被截断"）。 */
+    const sourceBytesAfterOf = new Map<string, number>();
     for (const file of plan.files) {
       const dest = join(tmpDir, ...file.rel.split("/"));
       await fs.mkdir(dirname(dest), { recursive: true, mode: 0o700 });
+      if (isSessionJsonl(file)) {
+        const verdict = await lastJsonLineOf(file.abs);
+        if (!verdict.ok) {
+          sourceTornBefore.add(file.rel);
+          verify.sourceTorn.push(`${file.rel}：${verdict.reason}`);
+        }
+      }
       if (file.sqlite) await vacuumInto(file.abs, dest);
       else await copy(file.abs, dest);
       await chmodQuiet(dest, 0o600);
       copied.push(file.rel);
       if (file.sqlite) {
         sqliteSizes.push({ path: file.rel, sourceBytes: file.sourceBytes, snapshotBytes: (await fs.stat(dest)).size });
+      } else {
+        const after = await fs.lstat(file.abs).catch(() => undefined);
+        sourceBytesAfterOf.set(file.rel, after?.size ?? file.sourceBytes);
       }
     }
 
-    // ② 校验：逐文件 size（全量）+ integrity + 文件级末行。
-    const verify: SnapshotVerify = { drifted: [], torn: [], sqliteBroken: [], sqliteChecked: 0 };
+    // ② 校验：逐文件 size（全量）+ integrity + 文件级末行（源与副本分开判，D2/D3）。
     for (const file of plan.files) {
       const dest = join(tmpDir, ...file.rel.split("/"));
       const info = await fs.stat(dest).catch(() => undefined);
@@ -719,20 +772,35 @@ export async function runSnapshot(input: {
       if (file.sqlite) {
         if (!integrityOkOf(dest)) verify.sqliteBroken.push(file.rel);
         else verify.sqliteChecked += 1;
-      } else if (info.size !== file.sourceBytes) {
-        // 活文件在复制期间被追加 = 常态，记名不阻断（`02-design.md` §9.3）。
-        verify.drifted.push(file.rel);
+      } else if (info.size < file.sourceBytes) {
+        // 副本比计划短：复制被截断，或源在复制期间被截短——两种都不能当"漂移"放过（D2）。
+        verify.truncated.push({
+          path: file.rel, plannedBytes: file.sourceBytes, copiedBytes: info.size,
+          sourceBytesAfter: sourceBytesAfterOf.get(file.rel) ?? file.sourceBytes,
+        });
+      } else if (info.size > file.sourceBytes) {
+        // 源在复制期间被追加 = 常态，记名不阻断（`02-design.md` §9.3）。
+        verify.drifted.push({
+          path: file.rel, plannedBytes: file.sourceBytes, copiedBytes: info.size,
+          sourceBytesAfter: sourceBytesAfterOf.get(file.rel) ?? file.sourceBytes,
+        });
       }
-      if (file.classKey === "sessions" && file.rel.endsWith(".jsonl")) {
+      if (isSessionJsonl(file)) {
         const verdict = await lastJsonLineOf(dest);
-        if (!verdict.ok) verify.torn.push(`${file.rel}：${verdict.reason}`);
+        // 源复制前就撕裂 → 副本跟着撕裂是**既有损坏**（D3 拍板：不阻断、点名）；
+        // 源可解析而副本不可解析 → 复制期间写了一半，失败。
+        if (!verdict.ok && !sourceTornBefore.has(file.rel)) {
+          verify.snapshotTorn.push(`${file.rel}：${verdict.reason}`);
+        }
       }
     }
-    if (verify.sqliteBroken.length > 0 || verify.torn.length > 0) {
+    if (verify.sqliteBroken.length > 0 || verify.snapshotTorn.length > 0 || verify.truncated.length > 0) {
       throw new SnapshotFailure([
         ...verify.sqliteBroken.map((path) => `${path}：PRAGMA integrity_check != ok`),
-        ...verify.torn,
-      ]);
+        ...verify.truncated.map((entry) =>
+          `${entry.path}：快照短于计划（计划 ${entry.plannedBytes} B，副本 ${entry.copiedBytes} B，复制后源 ${entry.sourceBytesAfter} B）——复制被截断或源被截短`),
+        ...verify.snapshotTorn,
+      ], verify);
     }
 
     const manifest = manifestOf({
@@ -788,10 +856,14 @@ export async function runSnapshot(input: {
       `latest → ${stamp}（相对符号链接；${LATEST} 与 ${snapshotDir} 同层）`,
       ...classLines(plan.classes),
       `合计：${copied.length} 个文件 / ${formatBytes(bytes)}`,
-      `校验：SQLite ${verify.sqliteChecked} 个 integrity=ok；末行解析 ${plan.files.filter((f) => f.classKey === "sessions" && f.rel.endsWith(".jsonl")).length} 个文件全过`,
+      `校验：SQLite ${verify.sqliteChecked} 个 integrity=ok；会话文件 ${plan.files.filter(isSessionJsonl).length} 个末行已解析`
+        + (verify.sourceTorn.length > 0 ? `（其中源本身已撕裂 ${verify.sourceTorn.length} 个，见下）` : ""),
       verify.drifted.length > 0
-        ? `漂移（复制期间被追加，仍是一致的文件）：${verify.drifted.length} 个 → ${verify.drifted.join(", ")}`
+        ? `漂移（复制期间被追加，快照仍是完整前缀）：${verify.drifted.length} 个 → ${verify.drifted.map((entry) => `${entry.path}（${entry.plannedBytes}→${entry.copiedBytes} B）`).join(", ")}`
         : "漂移：无",
+      verify.sourceTorn.length > 0
+        ? `源本身已撕裂（既有损坏，未阻断，manifest 已点名）：${verify.sourceTorn.join("；")}`
+        : "",
       plan.skips.length > 0 ? `跳过：${plan.skips.map((skip) => skip.path).join(", ")}` : "跳过：无",
       leftoversRemoved.length > 0 ? `已清残留：${leftoversRemoved.join(", ")}` : "",
       removed.length > 0 ? `replace：删掉旧快照 ${removed.join(", ")}` : "",
@@ -809,6 +881,7 @@ export async function runSnapshot(input: {
       ok: false, status: "failed", ...base,
       message: [`快照失败（半份已删，latest 未动）：${plan.target}/${stamp} 未发布`, ...reasons.map((reason) => `- ${reason}`)].join("\n"),
       reasons,
+      ...(error instanceof SnapshotFailure && error.verify !== undefined ? { verify: error.verify } : {}),
     };
   } finally {
     await lock.release();
@@ -826,6 +899,8 @@ export function snapshotAuditDetail(result: SnapshotResult, input: { apply: bool
     ...(result.files !== undefined ? { files: result.files } : {}),
     ...(result.bytes !== undefined ? { bytes: result.bytes } : {}),
     drifted: result.verify?.drifted.length ?? 0,
+    truncated: result.verify?.truncated.length ?? 0,
+    sourceTorn: result.verify?.sourceTorn.length ?? 0,
     skips: result.skips?.length ?? 0,
     ...(result.space !== undefined ? { spaceOk: result.space.ok } : {}),
     ...(result.reasons !== undefined ? { reasons: result.reasons.slice(0, 5) } : {}),
