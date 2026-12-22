@@ -406,6 +406,8 @@
   - **必须** 活性判据是"把新判据关掉时这些用例**必红**"——不会红说明它已经不守任何东西（2.34）；
   - **必须** 同时扫"清单外"的依赖者：只按任务书列的清单改，会漏掉同形的其他人
     （实测：清单点了 7 条，实际 8 条——`test/write-guard.test.mjs` 的 P5-V3 也靠过自动存档）。
-- 案例：2026-12-22 C531（取消「合入前自动存档」，7+1 条既有用例重造新形态）；
-  机器检查：`test/merge-dirty.test.mjs` M11（把存档放回去 → M1/M5 必红）、
-  `test/task-main-clean.test.mjs` MC-02″、`test/task-merge-guard.test.mjs` MG-01′/04′/07′/08′。
+- 案例：2026-12-22 C531（取消「合入前自动存档」，7 条断言相关 + 1 条清单外 + 5 条仅夹具，共 12 条用例重造形态）；
+  机器检查：`test/merge-dirty.test.mjs` M1/M5（闸门在）+ M2（主区不出现存档提交）、
+  `test/task-main-clean.test.mjs` MC-02″、`test/task-merge-guard.test.mjs` MG-01′/04′/07′/08′；
+  活性（**手动**，不能常驻：要临时改产品代码；记录见 Task `coder/lifeos/f-b75pwn5nnrer/0001` 的 `log.md` S6）：
+  把 `git add -A` 放回去 → M1/M5 必红。

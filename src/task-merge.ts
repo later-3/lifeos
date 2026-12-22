@@ -20,7 +20,13 @@
 // 为什么不是「缩小 add 范围」（`git add -u`）：新 Task 的**整个目录都是 untracked**，`add -u` 暂存为空
 // → 提交无事 → `merge` 返回 0 → `worktree remove --force` → **文档消失还报成功**。
 // 所以现在：不干净就**拒**（`worktree-dirty` / `main-dirty` + `dirtyFiles`），并在文案里写清谁该在
-// 哪个目录提交——Life Agent 写不进别人的工作区（`src/sandbox/profile.ts:208-236`）。
+// 哪个目录提交。为什么要点名到 agentId 而不是"替它写好"：工作区是它的私有上下文，
+// 替它提交会把署名算到别人名下（`<agentId> <agentId>@lifeos.local`）。注意事实边界——
+// **bash** 写不进别人的工作区（`src/sandbox/profile.ts:208-236` 的写允许集只管 bash），
+// 而编辑类工具能写；所以这里的理由是"不该替它写"，不是"技术上说不了"（2026-12-22 检视 O-3）。
+// （O-1 · 2026-12-22 检视）**先预检后动手**：两侧（项目仓 + 家目录）先各跑一道只读预检，
+// 有一侧不能合就**一个源都不动**（`held`）——合并不是原子的，先合一侧再发现另一侧不能合，
+// 会留下"main 已变但这一侧没合"的半合状态。
 import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import { join, sep } from "node:path";
@@ -40,12 +46,13 @@ export type MergeStep = {
   /**
    * merged = 已合入并删除工作区；skipped = 本来就没有；conflict = 冲突已回滚；
    * main-dirty = 主区有未提交改动；worktree-dirty = 工作区有未提交改动（**含 untracked**）；
-   * blocked = 差异改过 `agent.json` 的 `tools`（护栏；不 merge、不删工作区）；failed = 其他错误。
+   * blocked = 差异改过 `agent.json` 的 `tools`（护栏；不 merge、不删工作区）；failed = 其他错误；
+   * held = **本侧没动**：另一侧预检没通过，所以一个源都没合（见文件头 O-1）。
    *
    * `dirty` 已拆成两个（2026-12-22 · P1′）：一个词同时表示「主区脏」与「工作区脏」，
    * 用户看到 `dirty` 不知道该去哪提交。拆分是**删掉旧词**，不是加别名。
    */
-  status: "merged" | "skipped" | "conflict" | "main-dirty" | "worktree-dirty" | "blocked" | "failed";
+  status: "merged" | "skipped" | "conflict" | "main-dirty" | "worktree-dirty" | "blocked" | "failed" | "held";
   /** 给人看的一段话：哪些文件、谁该提交、怎么提交（拒绝时三样都要有）。 */
   message: string;
   /** conflict 时的冲突文件（相对路径）。 */
@@ -178,7 +185,8 @@ function blockedMessageOf(changes: AgentToolsChange[]): string {
   return [
     "agent.json 的工具权限变了，拒绝合入（没有改动任何东西）：",
     ...lines,
-    "下一步：改工具权限走 lifeos_agent_grant；要合入请先在工作区里把该文件还原成与 main 一致。",
+    "下一步：改工具权限走 lifeos_agent_grant；要合入请先在工作区里把该文件还原成与 main 一致**并提交**",
+    "（合入只认**提交**：只还原不提交，下一次合并会先撞 `worktree-dirty`，比这次更难懂）。",
   ].join("\n");
 }
 
@@ -243,14 +251,15 @@ function shellPath(path: string): string {
   return /^[A-Za-z0-9_./@+=:,-]+$/.test(path) ? path : `"${path.replace(/(["\\$`])/g, "\\$1")}"`;
 }
 
-/** 文案里最多列多少个文件（`dirtyFiles` 本身不截断；这里只控消息长度）。 */
-const MESSAGE_FILE_LIMIT = 30;
-
 /**
- * 拒绝文案（`worktree-dirty` / `main-dirty` 共用骨构）：**哪些文件 / 谁该提交 / 怎么提交**。
+ * 拒绝文案：**哪些文件 / 谁处理 / 怎么做**。两个场景分开写，因为“谁该动手”不同：
+ * - `worktree-dirty`：工作区是**属主 Agent 自己的**，所以点名请它自己提交（并给可直接粘贴的命令）；
+ * - `main-dirty`：主区的提交只有两个来源（用户的合并、系统自动存档，协议 §3.7），
+ *   **不给 Agent 侧的命令**——照抄会把用户的改动署成 Agent 的署名（2026-12-22 检视 P2-2）。
  *
- * 三样缺一，用户就得再问一轮；而 Life Agent 写不进别人的工作区（`src/sandbox/profile.ts:208-236`），
- * 不点名到具体 agentId，它只能回一句“提不了”。
+ * 三样缺一，用户就得再问一轮。为什么工作区那侧要点名到 agentId：`bash` 写不进别人的工作区
+ * （`src/sandbox/profile.ts:208-236` 的写允许集只管 bash；编辑类工具能写），但**不该替它写**——
+ * 那是它的私有上下文，替它提交会把署名算到别人名下（2026-12-22 检视 O-3）。
  *
  * 导出是为了让文案可**穷举单测**（backend 2.7：纯函数出独立模块、可测），
  * 而不是让每个入口各自拼一遍（那样改一处忘一处）。
@@ -261,21 +270,28 @@ export function dirtyMessageOf(
   files: string[],
   owner: string | undefined,
 ): string {
-  const shown = files.slice(0, MESSAGE_FILE_LIMIT).map((file) => `  ${file}`);
-  if (files.length > MESSAGE_FILE_LIMIT) shown.push(`  …另有 ${files.length - MESSAGE_FILE_LIMIT} 个（完整清单见 dirtyFiles）`);
-  const added = files.map(shellPath).join(" ");
+  // 清单就是动作输入（`git add --` 那行用的就是它），所以**不截断**：
+  // 只截清单、不截命令，等于既没控长度、又让人看不到全部文件（2026-12-22 检视 P3-1）。
+  const shown = files.map((file) => `  ${file}`);
   const who = owner === undefined ? "该 Task 的属主 Agent" : owner;
+  const header = [`未提交的文件（${String(files.length)}）：`, ...shown];
+  if (scope === "main") {
+    return [
+      "主区有未提交的改动，拒绝合并——`git merge` 会拒绝，硬合会把它们卷进去。",
+      ...header,
+      "下一步：这些改动归**用户**处理——主区的提交只有两个来源：用户的合并、系统的自动存档（协议 §3.7）。",
+      "  这里不给 Agent 侧的命令：主区里的东西通常是用户自己的手改，替它提交会把作者记成 Agent 的署名",
+      "  （`<agentId> <agentId>@lifeos.local`，可被机器解析）。",
+      `  请用户在 ${shellPath(dir)} 里提交或还原它们，再重试合并。`,
+    ].join("\n");
+  }
+  const added = files.map(shellPath).join(" ");
   const sign = owner === undefined ? "" : ` -c user.name=${owner} -c user.email=${owner}@lifeos.local`;
-  const where = scope === "worktree" ? "自己的工作区" : "主区（或该 Task 所属项目的仓）";
-  const head = scope === "worktree"
-    ? "工作区有未提交的改动（含未跟踪文件），拒绝合并——`git merge` 只认**提交**；\n"
-      + "而删工作区会把未提交的内容一起删掉，所以这里什么都不做。"
-    : "主区有未提交的改动，拒绝合并——`git merge` 会拒绝，硬合会把它们卷进去。";
   return [
-    head,
-    `未提交的文件（${String(files.length)}）：`,
-    ...shown,
-    `下一步：请 ${who} 在${where} \`git add … && git commit\`（Life Agent 写不进别人的工作区）：`,
+    "工作区有未提交的改动（含未跟踪文件），拒绝合并——`git merge` 只认**提交**；",
+    "而删工作区会把未提交的内容一起删掉，所以这里什么都不做。",
+    ...header,
+    `下一步：请 ${who} 在自己的工作区 \`git add … && git commit\`（由它自己提交：那是它的私有上下文，替它提交会把署名算到别人名下）：`,
     `  cd ${shellPath(dir)}`,
     `  git add -- ${added}`,
     `  git${sign} commit -m "…"`,
@@ -304,20 +320,32 @@ function ownerOfTaskDir(taskDir: string): string | undefined {
   return agentId === undefined || agentId === "" ? undefined : agentId;
 }
 
+/** 预检通过的一个源：合并阶段只需要这些字段（预检已经验过脏与护栏）。 */
+type PreparedMerge = { kind: "project" | "home"; worktree: string; repo: string; branch: string };
+
 /**
- * 合并一个工作区：两侧干净 → merge --no-ff → 删工作区。冲突则回滚并报冲突文件。
+ * 预检一个源（**只读**，不动任何东西）：仓/分支可解析 → 工作区干净 → 主区干净 → `agent.json` 护栏未命中。
  *
- * 顺序是硬约束：**先拒脏（工作区 → 主区）→ 再实体护栏（`agent.json`）→ 才 merge**。
- * 先护栏再拒脏的话，脏工作区会得到“工具权限变了”这个错误提示——而用户真正要做的是提交
- *（M7 守着这个顺序）。
+ * 返回 `{ ready }` 或 `{ step }`（后者就是要原样展示的拒绝/失败结果）。
+ *
+ * 顺序是硬约束：**先拒脏（工作区 → 主区）→ 再实体护栏**。先护栏再拒脏的话，脏工作区会得到
+ * “工具权限变了”这个错误提示——而用户真正要做的是提交（M7 守着这个顺序）。
+ *
+ * 为什么把预检独立出来（O-1 · 2026-12-22 检视）：`mergeTask` 逐源合并，如果每个源都是“检查完就合”，
+ * 会出现**半合**——项目仓已合入并删了工作区，家目录源才发现有未提交文件被拒，`ok:false` 但 main 已经变了。
+ * 合并不是原子的（没有跨仓事务），能做的是**把发现问题的时点放到动手之前**：两侧全部预检通过才逐个合。
  *
  * @param ownerHint 工作区没 marker 时的属主候选（`mergeTask` 从 taskDir 算出来）。
  */
-export async function mergeWorktree(kind: "project" | "home", worktree: string, ownerHint?: string): Promise<MergeStep> {
+async function precheckWorktree(
+  kind: "project" | "home",
+  worktree: string,
+  ownerHint?: string,
+): Promise<{ ready: PreparedMerge } | { step: MergeStep }> {
   const repo = await repoOf(worktree);
-  if (repo === undefined) return { kind, worktree, status: "failed", message: "读不到这个工作区所属的仓" };
+  if (repo === undefined) return { step: { kind, worktree, status: "failed", message: "读不到这个工作区所属的仓" } };
   const branch = (await git(worktree, ["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => "")).trim();
-  if (branch === "" || branch === "HEAD") return { kind, worktree, status: "failed", message: "工作区没有分支（detached HEAD），不知道该合什么" };
+  if (branch === "" || branch === "HEAD") return { step: { kind, worktree, status: "failed", message: "工作区没有分支（detached HEAD），不知道该合什么" } };
   const owner = (await ownerOfWorktree(worktree)) ?? ownerHint;
 
   /*
@@ -328,25 +356,29 @@ export async function mergeWorktree(kind: "project" | "home", worktree: string, 
    */
   const worktreeDirty = await dirtyPathsIn(worktree);
   if (worktreeDirty === undefined) {
-    return { kind, worktree, branch, status: "failed", message: "读不到工作区的 git 状态（它还是个合法的检出吗？）" };
+    return { step: { kind, worktree, branch, status: "failed", message: "读不到工作区的 git 状态（它还是个合法的检出吗？）" } };
   }
   if (worktreeDirty.length > 0) {
     return {
-      kind, worktree, branch, status: "worktree-dirty",
-      message: dirtyMessageOf("worktree", worktree, worktreeDirty, owner),
-      dirtyFiles: worktreeDirty,
+      step: {
+        kind, worktree, branch, status: "worktree-dirty",
+        message: dirtyMessageOf("worktree", worktree, worktreeDirty, owner),
+        dirtyFiles: worktreeDirty,
+      },
     };
   }
 
   const mainDirty = await dirtyPathsIn(repo);
   if (mainDirty === undefined) {
-    return { kind, worktree, branch, status: "failed", message: "读不到主区的 git 状态（仓还完整吗？）" };
+    return { step: { kind, worktree, branch, status: "failed", message: "读不到主区的 git 状态（仓还完整吗？）" } };
   }
   if (mainDirty.length > 0) {
     return {
-      kind, worktree, branch, status: "main-dirty",
-      message: dirtyMessageOf("main", repo, mainDirty, owner),
-      dirtyFiles: mainDirty,
+      step: {
+        kind, worktree, branch, status: "main-dirty",
+        message: dirtyMessageOf("main", repo, mainDirty, owner),
+        dirtyFiles: mainDirty,
+      },
     };
   }
 
@@ -357,10 +389,16 @@ export async function mergeWorktree(kind: "project" | "home", worktree: string, 
   if (base !== "") {
     const changes = await agentToolsChangesOf(repo, base, branch);
     if (changes.length > 0) {
-      return { kind, worktree, branch, status: "blocked", message: blockedMessageOf(changes) };
+      return { step: { kind, worktree, branch, status: "blocked", message: blockedMessageOf(changes) } };
     }
   }
 
+  return { ready: { kind, worktree, repo, branch } };
+}
+
+/** 真正动手（预检已过）：`merge --no-ff` → 删工作区。冲突回滚并列出冲突文件。 */
+async function mergePrepared(prepared: PreparedMerge): Promise<MergeStep> {
+  const { kind, worktree, repo, branch } = prepared;
   try {
     await git(repo, ["merge", "--no-ff", "--no-edit", branch]);
   } catch (error) {
@@ -383,21 +421,75 @@ export async function mergeWorktree(kind: "project" | "home", worktree: string, 
 }
 
 /**
+ * 合并**一个**工作区（单源入口：预检 + 动手）。`mergeTask` 走的是“先全部预检、再逐个动手”的批形态；
+ * 这个导出版本保留给“只关心一个源”的调用方与单源用例（write-guard 的合并前置判据）。
+ */
+export async function mergeWorktree(kind: "project" | "home", worktree: string, ownerHint?: string): Promise<MergeStep> {
+  const prechecked = await precheckWorktree(kind, worktree, ownerHint);
+  if ("step" in prechecked) return prechecked.step;
+  return await mergePrepared(prechecked.ready);
+}
+
+/**
  * 合并一个 Task 的所有工作区（用户触发，协议 §3.7）。
- * 一个源失败不影响另一个：两个仓互不相干。
+ *
+ * **先预检、后动手**（O-1 · 2026-12-22 检视）：两侧各跑一遍只读预检，有一侧不能合就**一个源都不动**
+ * （另一侧报 `held`）——否则会出现“项目仓已合入 + 家目录源被拒”的半合状态（`ok:false` 但 main 已变）。
+ * 预检通过之后才逐源 merge；merge 阶段的失败（冲突/其他错误）仍然**互不影响**：
+ * 那是运行期事实，不是“还能不能开始”的判断。
  */
 export async function mergeTask(taskDir: string): Promise<MergeResult> {
-  const steps: MergeStep[] = [];
-  const home = join(taskDir, HOME_DIR);
-  const project = join(taskDir, REPO_DIR);
-  // 拒绝文案里要点名“请谁去提交”——Life Agent 写不进别人的工作区。
   const owner = ownerOfTaskDir(taskDir);
+  const candidates: { kind: "project" | "home"; dir: string; missing: string }[] = [
+    { kind: "project", dir: join(taskDir, REPO_DIR), missing: "这个 Task 没有项目工作区（repo/）" },
+    { kind: "home", dir: join(taskDir, HOME_DIR), missing: "这个 Task 没有家目录工作区（home/）" },
+  ];
 
-  if (await isDir(project)) steps.push(await mergeWorktree("project", project, owner));
-  else steps.push({ kind: "project", status: "skipped", message: "这个 Task 没有项目工作区（repo/）" });
+  const byKind = new Map<"project" | "home", MergeStep>();
+  const present: { kind: "project" | "home"; dir: string }[] = [];
+  for (const candidate of candidates) {
+    if (await isDir(candidate.dir)) present.push({ kind: candidate.kind, dir: candidate.dir });
+    else byKind.set(candidate.kind, { kind: candidate.kind, status: "skipped", message: candidate.missing });
+  }
 
-  if (await isDir(home)) steps.push(await mergeWorktree("home", home, owner));
-  else steps.push({ kind: "home", status: "skipped", message: "这个 Task 没有家目录工作区（home/）" });
+  // ① 预检（只读）：全部源都跑一遍，不因为第一个不通过就跳过后面的——
+  //    用户一次就能看到“两侧各是什么状态”，而不是修好一个再撞一个。
+  const refusals: MergeStep[] = [];
+  const ready: PreparedMerge[] = [];
+  for (const source of present) {
+    const prechecked = await precheckWorktree(source.kind, source.dir, owner);
+    if ("step" in prechecked) {
+      refusals.push(prechecked.step);
+      byKind.set(source.kind, prechecked.step);
+    } else {
+      ready.push(prechecked.ready);
+    }
+  }
+
+  if (refusals.length > 0) {
+    // ② 有一侧不能合 → 一个源都不动；能合的那侧报 `held`（不是 `merged`、也不是 `skipped`）。
+    const reason = refusals.map((step) => `${step.kind}：${step.status}`).join("、");
+    for (const prepared of ready) {
+      byKind.set(prepared.kind, {
+        kind: prepared.kind,
+        worktree: prepared.worktree,
+        branch: prepared.branch,
+        status: "held",
+        message: `没有合并：预检没通过（${reason}），所以**一个源都没动**——合并不是原子的，`
+          + "先合一侧再发现另一侧不能合，会留下“main 已变但这一侧没合”的半合状态。清干净后重试。",
+      });
+    }
+  } else {
+    // ③ 全部预检通过 → 逐源 merge（运行期失败仍互不影响）。
+    for (const prepared of ready) byKind.set(prepared.kind, await mergePrepared(prepared));
+  }
+
+  // 逐源输出（顺序固定：项目仓 → 家目录仓）；每个 kind 到这里一定已经有结果。
+  const steps: MergeStep[] = [];
+  for (const candidate of candidates) {
+    const step = byKind.get(candidate.kind);
+    if (step !== undefined) steps.push(step);
+  }
 
   const ok = steps.every((step) => step.status === "merged" || step.status === "skipped");
   // 合并会改 tracked 集合（工作区里的提交进了 main）→ 写入守卫的缓存必须当场失效，

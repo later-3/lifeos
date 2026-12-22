@@ -13,7 +13,9 @@
 //   M7 工作区脏 **且** `agent.json` 有变更 → 报 `worktree-dirty`（先拒脏，护栏在后）
 //   M8 没有可合的东西 → 成功且**不产生空提交**
 //   M9 `git status` 解析（纯函数）：状态列、含空格路径、rename 两侧
-//   M10 拒绝文案三要素（纯函数）：哪些文件 / 谁该提交 / 怎么提交
+//   M10 拒绝文案三要素（纯函数）：哪些文件 / 谁处理 / 怎么做（主区段**不给 Agent 侧命令**）
+//   M12 跨源预检：一侧不能合 → 另一侧 `held`，两边 main 都不变（O-1）
+//   M13 护栏也算预检：`agent.json` 命中 → 另一侧 `held`（不是“先合一个再说”）
 //
 // M11（活性：把闸门改回 `git add -A` ⇒ M1/M5 必红）是**手动**的一次性验证，记录在 Task 的
 // `log.md` 与 MR 里——它不能常驻：那要求测试改产品代码。
@@ -22,7 +24,7 @@
 // 绝不读也不写这台机器真实的 `~/.gitconfig`。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFile } from "node:child_process";
@@ -31,7 +33,7 @@ import { installHome } from "../src/home.ts";
 import { createTask } from "../src/tasks.ts";
 import { createAgentTools } from "../src/agent-tools.ts";
 import { dirtyMessageOf, dirtyPathsOf, mergeTask } from "../src/task-merge.ts";
-import { HOME_DIR } from "../src/task-worktree.ts";
+import { HOME_DIR, REPO_DIR } from "../src/task-worktree.ts";
 
 const run = promisify(execFile);
 
@@ -79,7 +81,35 @@ async function commitWorktree(worktree, globalPath, message) {
 
 const exists = async (path) => (await stat(path).catch(() => undefined)) !== undefined;
 const homeStepOf = (result) => result.steps.find((step) => step.kind === "home");
-const commitCount = async (home, globalPath) => Number((await git(home, ["rev-list", "--count", "HEAD"], globalPath)).trim());
+const projectStepOf = (result) => result.steps.find((step) => step.kind === "project");
+const commitCount = async (repo, globalPath) => Number((await git(repo, ["rev-list", "--count", "HEAD"], globalPath)).trim());
+
+/**
+ * 两源 Task：一个真项目仓（有 `path` 且是 git 仓）+ 家目录仓。
+ *
+ * 项目仓自己的 `.gitignore` 要含 `.lifeos-worktree.json`——工作区标记就写在项目工作区里，
+ * 真实项目仓（本仓）就是这么忽略它的；不写就永远“脏”，闸门根本到不了要测的那一步。
+ */
+async function twoSourceTask(home, globalPath, base) {
+  useHome(home, globalPath);
+  const projectPath = join(base, "proj");
+  await mkdir(projectPath, { recursive: true });
+  await writeFile(join(projectPath, "README.md"), "# proj\n");
+  await writeFile(join(projectPath, ".gitignore"), ".lifeos-worktree.json\n");
+  await git(projectPath, ["init", "-q", "-b", "main"], globalPath);
+  await git(projectPath, ["add", "-A"], globalPath);
+  await git(projectPath, ["commit", "-q", "-m", "init"], globalPath);
+
+  await mkdir(join(home, "projects", "demo"), { recursive: true });
+  await writeFile(join(home, "projects", "demo", "project.json"),
+    JSON.stringify({ schemaVersion: 1, id: "demo", name: "demo", path: projectPath }), "utf8");
+  await mkdir(join(home, "agents", "lifeosagent", "projects", "demo"), { recursive: true });
+
+  const created = await createTask({ agentId: "lifeosagent", projectId: "demo" },
+    { title: "双工作区", type: "general", category: "G" });
+  assert.ok(!("code" in created), JSON.stringify(created));
+  return { task: created.task, projectPath };
+}
 
 test("M1 工作区有 untracked：拒（worktree-dirty），逐条列出，主区无该文件", async () => {
   const { home, globalPath } = await installedGitHome();
@@ -255,20 +285,79 @@ test("M9 dirtyPathsOf：状态列、含空格路径、rename 两侧都列（-z �
   assert.deepEqual(dirtyPathsOf("\0"), []);
 });
 
-test("M10 拒绝文案三要素：哪些文件 / 谁该提交 / 怎么提交", () => {
+test("M10 拒绝文案三要素：哪些文件 / 谁处理 / 怎么做（主区段不给 Agent 侧命令）", () => {
   const message = dirtyMessageOf("worktree", "/tmp/task/home", ["agents/x/a.md", "中文 目录/b.md"], "coder");
   // ① 哪些文件
   assert.match(message, /未提交的文件（2）/);
   assert.match(message, /agents\/x\/a\.md/);
-  // ② 谁该提交：Life Agent 写不进别人的工作区，必须点名
+  // ② 谁该提交：工作区是属主 Agent 的私有上下文，不替它写 → 点名到 agentId
   assert.match(message, /请 coder 在自己的工作区 `git add … && git commit`/);
+  assert.match(message, /由它自己提交/, "理由要写成“不该替它写”，不是“技术上写不了”（O-3）");
   // ③ 怎么提交：目录 + 路径（含空格的要能直接粘）+ 署名（协议 §3.7）
   assert.match(message, /cd \/tmp\/task\/home/);
   assert.match(message, /git add -- agents\/x\/a\.md "中文 目录\/b\.md"/);
   assert.match(message, /git -c user\.name=coder -c user\.email=coder@lifeos\.local commit/);
-  // 没有 agentId 时不能写出 “请 undefined”：退成一句人能看懂的话
-  const fallback = dirtyMessageOf("main", "/tmp/lifeos", ["dirty.txt"], undefined);
+
+  // 主区段（检视 P2-2）：主区的提交只归用户合并/系统存档 → 只报事实 + 指向用户，**不给命令**
+  const main = dirtyMessageOf("main", "/tmp/lifeos", ["dirty.txt"], "coder");
+  assert.match(main, /未提交的文件（1）/);
+  assert.match(main, /dirty\.txt/);
+  assert.match(main, /主区/);
+  assert.match(main, /用户的合并、系统的自动存档/);
+  assert.doesNotMatch(main, /-c user\.name=/, "不得给 Agent 侧的主区提交命令（署名会把用户的改动记成 Agent）");
+  assert.doesNotMatch(main, /git add --/, "主区段不给可照抄的提交命令");
+
+  // 没有 agentId 时不能写出 “undefined”：退成一句人能看懂的话
+  const fallback = dirtyMessageOf("worktree", "/tmp/task/home", ["a.md"], undefined);
   assert.match(fallback, /请\s*该 Task 的属主 Agent/);
   assert.doesNotMatch(fallback, /undefined/);
-  assert.match(fallback, /主区/);
+});
+
+test("M12 跨源预检：一侧脏 → 另一侧也不动（held），两边 main 都不变", async () => {
+  // O-1：“项目仓已合入 + 家目录源被拒”会留下半合状态（ok:false 但 main 已变）。
+  // 现在两侧先预检，一个源不通过就一个源都不动。
+  const { base, home, globalPath } = await installedGitHome();
+  const { task, projectPath } = await twoSourceTask(home, globalPath, base);
+  const projectWt = join(task.path, REPO_DIR);
+  const homeWt = join(task.path, HOME_DIR);
+  // 项目仓侧留一个 untracked（脏），家目录侧先提交干净
+  await writeFile(join(projectWt, "junk.tmp"), "探针\n");
+  await commitWorktree(homeWt, globalPath, "Task 文档");
+  const projectBefore = await commitCount(projectPath, globalPath);
+
+  const result = await mergeTask(task.path);
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(projectStepOf(result).status, "worktree-dirty", JSON.stringify(projectStepOf(result)));
+  const homeStep = homeStepOf(result);
+  assert.equal(homeStep.status, "held",
+    `家目录侧本身已干净，但项目仓侧不能合 → 本侧也必须不动（实际：${JSON.stringify(homeStep)}）`);
+  assert.match(homeStep.message, /worktree-dirty/, "held 的文案要说明是哪一侧、什么状态");
+  assert.match(homeStep.message, /一个源都没动/);
+  // 后置事实：项目仓 main 没变；两个工作区都还在；主区没出现这条 Task 的文档
+  assert.equal(await commitCount(projectPath, globalPath), projectBefore, "另一侧 main 不该被合入");
+  assert.equal(await exists(projectWt), true, "项目仓工作区必须还在");
+  assert.equal(await exists(homeWt), true, "家目录工作区也必须还在");
+  assert.equal(await exists(join(task.path, "task.md")), false, "主区不该出现这条 Task 的文档");
+});
+
+test("M13 护栏也是预检：agent.json 命中 → 另一侧 held（不是先合一个再说）", async () => {
+  const { base, home, globalPath } = await installedGitHome();
+  const { task, projectPath } = await twoSourceTask(home, globalPath, base);
+  const projectWt = join(task.path, REPO_DIR);
+  const homeWt = join(task.path, HOME_DIR);
+  // 家目录侧：改 agent.json 的 tools 并提交（护栏命中形态）；项目仓侧干净
+  const agentJson = join(homeWt, "agents", "lifeosagent", "agent.json");
+  const record = JSON.parse(await readFile(agentJson, "utf8"));
+  await writeFile(agentJson, `${JSON.stringify({ ...record, tools: { granted: ["lifeos_merge"] } }, null, 2)}\n`);
+  await commitWorktree(homeWt, globalPath, "改 tools（用例）");
+  const projectBefore = await commitCount(projectPath, globalPath);
+
+  const result = await mergeTask(task.path);
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(homeStepOf(result).status, "blocked", JSON.stringify(homeStepOf(result)));
+  assert.equal(projectStepOf(result).status, "held",
+    `护栏命中也在预检里：另一侧不能先合（实际：${JSON.stringify(projectStepOf(result))}）`);
+  assert.equal(await commitCount(projectPath, globalPath), projectBefore, "项目仓 main 不该被合入");
+  assert.equal(await exists(projectWt), true, "项目仓工作区必须还在");
+  assert.equal(await exists(homeWt), true, "命中护栏时不得删工作区");
 });
