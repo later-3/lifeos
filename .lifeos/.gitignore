@@ -17,6 +17,9 @@ attachments/
 cache/
 *.log
 venv-mlx/
+# 工具写的临时提交消息（`git commit -F <file>` 的稿子）。项目仓早已忽略它（`Code/lifeos/.gitignore`），
+# 家目录仓漏了；而合并现在按 `git status` 判干净（2026-12-22 · P1′），漏了它 = 一个临时文件就能卡住合并。
+.commitmsg-*
 
 # 会话原始记录（JSONL，每次对话都改，无 diff 价值）
 **/projects/*/sessions/
