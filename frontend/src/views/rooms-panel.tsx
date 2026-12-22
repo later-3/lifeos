@@ -47,6 +47,7 @@ import { AppIcon } from "../design/icons";
 import { AgentAvatar, type AgentAvatarSpec } from "./agent-avatar";
 import { UserAvatar, type UserProfile } from "./user-avatar";
 import { PanelEmpty } from "./groups-panel";
+import { ROOM_GROUP_LABEL, groupIdOf } from "../api/group-mark";
 import { RoomViewPortal, type RoomLiveEvents } from "./room-view";
 import { RoomSessionsList } from "./room-sessions-list";
 
@@ -159,6 +160,12 @@ function RoomRow({ item, selected, onSelect, agents, profile, leading }: {
    * 读不到就是整列失败，走列表顶部的失败横幅，行上不再有第三种说法（frontend 2.32）。
    */
   const time = item.lastMessage !== undefined ? timeAgo(item.lastMessage.createdAt) : "还没有消息";
+  /*
+   * 小组的讨论室（0006c2）：列表行也要看得出「这个房是小组的」，否则得进房才知道。
+   * 判据 = `groupIdOf(room)`（与房间头、任务侧同一份）；缺字段/空串 → 整段不出现（不写「（无）」）。
+   * 不碰 `RoomMembersToken`：行上的头像堆叠是房间成员，与组不同源（任务书 §2 行 4）。
+   */
+  const groupId = groupIdOf(room);
   return (
     <Row
       variant="two-line"
@@ -169,7 +176,14 @@ function RoomRow({ item, selected, onSelect, agents, profile, leading }: {
       titleLead={<AppIcon name="users" size={14} />}
       leading={leading}
       participants={<RoomMembersToken members={room.members} agents={agents} profile={profile} />}
-      meta={<>{room.members.length} 位成员 · {time}</>}
+      meta={<>{room.members.length} 位成员{groupId !== undefined && (
+        <>
+          <span> · </span>
+          <span data-testid={`room-group-${room.id}`} data-group-id={groupId}
+            title={`这个房间是小组的讨论室（${groupId}）；小组成员见该 Task 目录的 group.json`}
+            className="rounded-control bg-wash-chip px-1 text-micro text-ink-700">{ROOM_GROUP_LABEL}</span>
+        </>
+      )} · {time}</>}
       /* 未读徽标（R3-P3）：两个数**分开显示、不相加**（单位不同：条数 vs 会话数，store.ts:300）。
        * 0 不显示；aria/title 各自说明（「公屏 N 条未读」「私聊 M 个会话」）。
        * `unreadKnown === false`（未知）不显示数字 —— 未知 ≠ 0（#110a 起后端恒 true，非活分支）。 */

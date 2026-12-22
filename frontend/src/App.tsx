@@ -117,6 +117,7 @@ import { badgeTextOf, Button, ComposerButton, EmptyState, IconButton, Label, Row
 import { Modal } from "./design/overlay";
 import { SessionTreeToggle } from "./views/session-tree-toggle";
 import { buildHeaderSegments, findSessionRow, headerTaskOf, headerTitleOf, joinHeaderSegments, taskTitleKey } from "./api/header-strip";
+import { SAME_GROUP_LABEL, TASK_GROUP_LINE, groupIdOf, sameGroupOf } from "./api/group-mark";
 import { reviewPathFromCache, reviewSourcesPath, withReviewPath } from "./api/review-sources-url";
 import { shouldRequest } from "./api/task-title-cache";
 import { writeDraft } from "./api/composer-draft";
@@ -5807,6 +5808,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
    * 有 title → title、有 id 无 title → id、无 task → undefined 即段缺席）。
    */
   const headerFeatureName = featureLabelOf(currentSessionItem?.task)?.text;
+  /**
+   * 小组标记（0006c2）：当前会话的 Task 有没有组（判据只走 `groupIdOf` 一处）。
+   *
+   * 数据 = 会话行 `task` 上的 `groupId`（`group.json` 的投影）。缺字段 / 空串 → 不显示，
+   * 不写「（无）」——「未知」与「没有」都不是「有组」这个事实（任务书 §2 行 2）。
+   * 草稿态（无会话）不显示：默认 Task 的组还不在任何前端数据里，不能拿「没拿到」当结论。
+   */
+  const currentTaskGroupId = groupIdOf(currentSessionItem?.task);
 
   // 头部 task 段：有会话用**会话行自己的** Task（标题随行一起下发，不用再查），
   // 无会话用项目默认 Task（纯函数规则见 header-strip.ts 的 headerTaskOf）。
@@ -6442,6 +6451,13 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                           const failure = item.activity.failure;
                           /* feature 标签的四个分支只在 `featureLabelOf()` 一处（Task 0009）。 */
                           const feature = featureLabelOf(item.task);
+                          /*
+                           * 同组标记（0006c2）：与**当前打开的会话**同组才打标。
+                           * 判据只走 `sameGroupOf`：两边 groupId 非空且相等，且不是当前行自己
+                           * （父子关系已有缩进，不管组），**不列成员**（C491：不显示名字/头像/人数）。
+                           */
+                          const rowGroupId = groupIdOf(item.task);
+                          const sameGroup = sameGroupOf({ current: currentSessionItem?.task, row: item.task, self: item.sessionId === sessionId });
                           // 运行耗时**本地现算**（任务 0005 · D4）：服务端只给 `since`，
                           // 秒数由 `elapsedTick` 每秒推动，零网络。`elapsedTick` 参与计算是为了
                           // 让它成为这个渲染的依赖 —— 没有它，React 不知道要重算。
@@ -6497,6 +6513,14 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                                   {/* 任务 0005：Task 名现在直接来自行对象（一次请求即得），不再额外打 /tasks。
                                       编号 + 名字都给：编号用于对照 Task 文档，名字用于人读。 */}
                                   {item.task !== null && <span title={`${item.task.id} ${item.task.title}（${item.task.status}）`}>{item.task.id} {item.task.title}</span>}
+                                  {sameGroup && (
+                                    <>
+                                      <span> · </span>
+                                      <span data-testid={`session-group-${item.sessionId}`} data-group-id={rowGroupId}
+                                        title={`与当前会话同组（${rowGroupId}）；成员与组长见该 Task 目录的 group.json`}
+                                        className="shrink-0 rounded-control bg-wash-chip px-1 text-micro text-ink-700">{SAME_GROUP_LABEL}</span>
+                                    </>
+                                  )}
                                   {/* 失败态（结论 5）：红点 + 类别。"它挂了"和"它挂在哪"是两件事，
                                       只给红点用户不敢重试（不知道是网络抖还是需求本身有问题）。 */}
                                   {runNow && elapsedText !== "" && (
@@ -7124,6 +7148,19 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 后半段（模型 / 档位 / 任务）被截掉且没有悬停提示 = 信息不可达。 */}
             <p className="truncate text-micro text-ink-500" data-testid="header-meta" title={headerMetaText}>
               {headerMetaText}
+              {/*
+                以小组完成（0006c2）：这一行就是本仓的「任务信息区」——task 段在这里，
+                而仓里没有独立的 Task 详情面板（右栏只有文件/对端/检视）。
+                组不存在 / 字段缺 → 整块不渲染（不是空串、不是「（无）」）；**不列成员**（C491）。
+              */}
+              {currentTaskGroupId !== undefined && (
+                <>
+                  <span> · </span>
+                  <span data-testid="header-task-group" data-group-id={currentTaskGroupId}
+                    title={`这个 Task 以小组完成（${currentTaskGroupId}）；成员与组长见该 Task 目录的 group.json`}
+                    className="rounded-control bg-wash-chip px-1 text-micro text-ink-700">{TASK_GROUP_LINE}</span>
+                </>
+              )}
             </p>
           </div>
           <span className="ml-auto" />
