@@ -640,8 +640,12 @@ export async function runSnapshot(input: {
     return { ok: true, status: "planned", message: plannedMessage(plan), ...base };
   }
 
-  /** 预检（在动盘之前）：目标已存在 / latest 不是符号链接 / 空间不足。 */
+  /** 预检（在动盘之前）：四类为空 / 目标已存在 / latest 不是符号链接 / 空间不足。 */
   const reasons: string[] = [];
+  if (plan.totalFiles === 0) {
+    // 空快照 = 一份"看起来备份过了"的空目录：宁可拒，也不让人以为有保护。
+    reasons.push("四类范围内一个文件都没有（检查 LIFEOS_HOME 是否指错，或这台机器确实还没产生运行数据）");
+  }
   if (plan.latestNotSymlink) {
     reasons.push(`${plan.target}/latest 存在但不是符号链接（旧形态）：先由人确认并移除它，再跑快照`);
   }
@@ -656,11 +660,20 @@ export async function runSnapshot(input: {
   }
 
   const backupRoot = dirname(plan.target);
-  await ensureBackupNote(backupRoot);
-  await fs.mkdir(plan.target, { recursive: true, mode: 0o700 });
-  await chmodQuiet(plan.target, 0o700);
-
-  const lock = await acquireLock(plan.target, stamp);
+  let lock: LockHandle | undefined;
+  try {
+    await ensureBackupNote(backupRoot);
+    await fs.mkdir(plan.target, { recursive: true, mode: 0o700 });
+    await chmodQuiet(plan.target, 0o700);
+    lock = await acquireLock(plan.target, stamp);
+  } catch (error) {
+    // 建目录/取锁就失败（权限、路径被占）：同样走 failed 结果，不把异常甩给工具层。
+    return {
+      ok: false, status: "failed", ...base,
+      message: `快照失败（未开始复制）：${backupRoot} 不可写或不可用`,
+      reasons: [`${(error as NodeJS.ErrnoException).code ?? "error"}：${error instanceof Error ? error.message : String(error)}`],
+    };
+  }
   if (lock === undefined) {
     return {
       ok: false, status: "rejected", ...base,

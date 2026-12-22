@@ -146,6 +146,15 @@ test("S1 purpose 判据：合法/非法逐个（防路径注入）", () => {
   }
 });
 
+test("S1 四类全空 → rejected（不做一份“看起来备份过了”的空快照）", async () => {
+  const home = join(base, "s1-empty");
+  await mkdir(home, { recursive: true });
+  const result = await runSnapshot({ home, purpose: "pre-migration", apply: true, replace: false, deps: { now: T1 } });
+  assert.equal(result.status, "rejected");
+  assert.match(result.message, /一个文件都没有/);
+  assert.equal(existsSync(join(home, "backup")), false);
+});
+
 test("S1 非法 purpose 走 runSnapshot → rejected，且不建 backup/", async () => {
   const { home } = await fixture("s1-badpurpose");
   const result = await runSnapshot({ home, purpose: "../escape", apply: true, replace: false, deps: { now: T1 } });
