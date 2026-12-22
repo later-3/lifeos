@@ -20,9 +20,11 @@
 // 7. **权限两层 0700、文件 0600**（`<purpose>/` 与 `<ts>/` 都收），与 `installHome` 同一口径。
 //
 // 不做：`restore`（后置）；不删别的 purpose 的快照；不跟随符号链接（`lstat` 记名后跳过）。
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
+import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { isSafeSegment } from "./safe-segment.ts";
 
@@ -80,6 +82,33 @@ function relOf(home: string, abs: string): string {
   return relative(home, abs).split(sep).join("/");
 }
 
+/** 家目录仓对 `backup/` 的忽略状态（D9）：`not-a-repo` 时没有"提交进仓"的风险，不阻断。 */
+export type SnapshotIgnore = { state: "ignored" | "missing" | "not-a-repo" };
+
+const runGit = promisify(execFile);
+
+/** git 子进程的退出码（`check-ignore -q`：0 = 被忽略、1 = 未忽略、128 = 不是仓/出错）。 */
+async function gitExit(cwd: string, args: string[]): Promise<number> {
+  try {
+    await runGit("git", ["-C", cwd, ...args], { timeout: 15_000 });
+    return 0;
+  } catch (error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === "number" ? code : 1;
+  }
+}
+
+/**
+ * D9：真家目录的 `.gitignore` 不会从模板同步过来（`home.ts:76` create-only、`home-sync.ts:32` 不收根 dotfile），
+ * 而 `archiveIfDirty` 在建 Task 时把家目录的未跟踪文件**静默提交**——快照一旦没被忽略，manifest 就会进仓历史。
+ * 判据用 git 自己的 `check-ignore`（与忽略规则同一实现，不另写一套 glob）。
+ */
+export async function ignoreStateOf(home: string): Promise<SnapshotIgnore> {
+  const inside = await gitExit(home, ["rev-parse", "--is-inside-work-tree"]);
+  if (inside !== 0) return { state: "not-a-repo" };
+  return { state: (await gitExit(home, ["check-ignore", "-q", "backup/"])) === 0 ? "ignored" : "missing" };
+}
+
 export type SnapshotSkip = { path: string; reason: string };
 
 export type SnapshotFile = {
@@ -121,6 +150,8 @@ export type SnapshotPlan = {
   latestNotSymlink: boolean;
   /** 上次崩溃留下的残留（相对 `backup/<purpose>`）：`.tmp-*` 与 `latest.new`。 */
   leftovers: string[];
+  /** 家目录仓对 `backup/` 的忽略状态（D9）。 */
+  ignore: SnapshotIgnore;
 };
 
 export type SnapshotStatus = "planned" | "created" | "rejected" | "failed";
@@ -182,6 +213,7 @@ export type SnapshotResult = {
   classes?: SnapshotClassReport[];
   space?: { availableBytes: number | undefined; neededBytes: number; ok: boolean };
   leftovers?: string[];
+  ignore?: SnapshotIgnore;
   skips?: SnapshotSkip[];
   verify?: SnapshotVerify;
   /** 拒绝/失败的原因（逐条；不做部分成功）。 */
@@ -385,6 +417,7 @@ export async function planSnapshot(input: {
     targetExists: targetInfo !== undefined,
     latestNotSymlink: latestInfo !== undefined && !latestInfo.isSymbolicLink(),
     leftovers: await leftoversOf(target),
+    ignore: await ignoreStateOf(input.home),
   };
 }
 
@@ -611,6 +644,13 @@ function manifestOf(input: {
   }, null, 2)}\n`;
 }
 
+/** 家目录 `.gitignore` 那行（dry-run 与 apply 的拒绝文案共用一份措辞）。 */
+function ignoreLine(ignore: SnapshotIgnore): string {
+  if (ignore.state === "ignored") return "家目录 .gitignore：已忽略 backup/";
+  if (ignore.state === "not-a-repo") return "家目录不是 git 仓：跳过 .gitignore 预检（没有 archiveIfDirty 风险）";
+  return "⚠ 家目录 .gitignore 缺 backup/：真跑会把快照（含 manifest）提交进家目录仓——apply 会被拒";
+}
+
 function plannedMessage(plan: SnapshotPlan): string {
   const space = plan.availableBytes === undefined
     ? "空间：未预检（statfs 不可用，不阻断）"
@@ -621,6 +661,7 @@ function plannedMessage(plan: SnapshotPlan): string {
     `合计：${plan.totalFiles} 个文件 / ${formatBytes(plan.totalBytes)}`,
     space,
     plan.leftovers.length > 0 ? `残留（上次崩溃）：${plan.leftovers.join(", ")}（apply 时会先清）` : "残留：无",
+    ignoreLine(plan.ignore),
     plan.skips.length > 0 ? `跳过：${plan.skips.length} 个（符号链接 / 非普通文件 / SQLite sidecar）` : "跳过：无",
     "apply:true 才会落盘。",
   ].join("\n");
@@ -670,6 +711,7 @@ export async function runSnapshot(input: {
     classes: plan.classes,
     skips: plan.skips,
     leftovers: plan.leftovers,
+    ignore: plan.ignore,
     space: { availableBytes: plan.availableBytes, neededBytes: plan.neededBytes, ok: plan.spaceOk },
     ts: stamp,
   };
@@ -691,6 +733,10 @@ export async function runSnapshot(input: {
   }
   if (!plan.spaceOk) {
     reasons.push(`空间不足：可用 ${plan.availableBytes === undefined ? "未知" : formatBytes(plan.availableBytes)} < 预计 ${formatBytes(plan.neededBytes)}（含 1.2 余量）`);
+  }
+  if (plan.ignore.state === "missing") {
+    // D9：模板的忽略规则不会自动落到真家目录；不拦的话第一次真快照之后，建 Task 的存档会把 manifest 提交进仓。
+    reasons.push("家目录 .gitignore 缺 backup/：apply 会把快照提交进家目录仓（先在家目录的 .gitignore 里加一行 backup/，再重跑）");
   }
   if (reasons.length > 0) {
     return { ok: false, status: "rejected", message: `快照被拒（未动盘）：${reasons.join("；")}`, ...base, reasons };
@@ -773,11 +819,18 @@ export async function runSnapshot(input: {
         if (!integrityOkOf(dest)) verify.sqliteBroken.push(file.rel);
         else verify.sqliteChecked += 1;
       } else if (info.size < file.sourceBytes) {
-        // 副本比计划短：复制被截断，或源在复制期间被截短——两种都不能当"漂移"放过（D2）。
-        verify.truncated.push({
-          path: file.rel, plannedBytes: file.sourceBytes, copiedBytes: info.size,
-          sourceBytesAfter: sourceBytesAfterOf.get(file.rel) ?? file.sourceBytes,
-        });
+        const sourceAfter = sourceBytesAfterOf.get(file.rel) ?? file.sourceBytes;
+        if (info.size === sourceAfter) {
+          // D8：源在复制期间被**原子重写成更小的一份**，副本忠实于新状态（copied == sourceAfter）——这是 drift，不是截断。
+          verify.drifted.push({
+            path: file.rel, plannedBytes: file.sourceBytes, copiedBytes: info.size, sourceBytesAfter: sourceAfter,
+          });
+        } else {
+          // 副本既短于计划、也不等于复制后的源：复制被截断（D2）——失败。
+          verify.truncated.push({
+            path: file.rel, plannedBytes: file.sourceBytes, copiedBytes: info.size, sourceBytesAfter: sourceAfter,
+          });
+        }
       } else if (info.size > file.sourceBytes) {
         // 源在复制期间被追加 = 常态，记名不阻断（`02-design.md` §9.3）。
         verify.drifted.push({

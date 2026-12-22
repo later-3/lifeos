@@ -4,7 +4,7 @@
 // 用例编号对 feature `03-测试场景.md` §3 的 S1–S10，外加 N1 的三条（`06-修订二.md` §1）。
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, lstat, readFile, readdir, readlink, stat, symlink, writeFile, appendFile, cp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, lstat, readFile, readdir, readlink, rename, stat, symlink, writeFile, appendFile, cp, rm } from "node:fs/promises";
 import { existsSync, copyFileSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -251,6 +251,66 @@ test("D1 快照后家目录 git status --porcelain -uall 不含 backup/（模板
   const backupLines = status.split("\n").filter((line) => line.includes("backup/"));
   assert.deepEqual(backupLines, [], `快照产物不得出现在 git status 里：${status}`);
   assert.equal(status.trim(), "", `整棵树也应保持干净（D1：否则合并会报 main-dirty）：${status}`);
+  assert.equal(result.ignore.state, "ignored", "D9：装了模板规则的家目录应被识别为已忽略");
+});
+
+test("D9 家目录是 git 仓但 .gitignore 缺 backup/ → dry-run 点名、apply 拒绝", async () => {
+  const home = join(base, "d9-ignore");
+  await installHome(process.cwd(), home);
+  // 模拟真家目录：模板那行还没同步过去（home:install 是 create-only）
+  const ignorePath = join(home, ".gitignore");
+  const text = await readFile(ignorePath, "utf8");
+  await writeFile(ignorePath, text.replace(/^backup\/$/m, ""));
+  const put = async (segments, body) => {
+    const path = join(home, ...segments);
+    await mkdir(join(path, ".."), { recursive: true });
+    await writeFile(path, body);
+  };
+  await put(["agents", "a1", "projects", "p1", "sessions", "s1.jsonl"], '{"type":"message","text":"hi"}\n');
+  await put(["config", "models.json"], "{}\n");
+  const run = promisify(execFile);
+  const git = (args) => run("git", ["-C", home, "-c", "user.name=t", "-c", "user.email=t@t", ...args]);
+  await git(["init", "-q"]);
+  await git(["add", "-A"]);
+  await git(["commit", "-q", "-m", "init"]);
+
+  const dry = await runSnapshot({ home, purpose: "pre-migration", apply: false, replace: false, deps: { now: T1 } });
+  assert.equal(dry.status, "planned");
+  assert.equal(dry.ignore.state, "missing");
+  assert.match(dry.message, /缺 backup\//, "dry-run 要点名，不是默默通过");
+
+  const applied = await runSnapshot({ home, purpose: "pre-migration", apply: true, replace: false, deps: { now: T1 } });
+  assert.equal(applied.status, "rejected");
+  assert.match(applied.message, /backup\//);
+  assert.equal(existsSync(join(home, "backup")), false, "被拒时一个字节都不动");
+  assert.equal((await git(["status", "--porcelain", "-uall"])).stdout.trim(), "");
+});
+
+test("D8 源在复制期间被原子重写成更小的一份（副本忠实）→ drifted，不是 truncated", async () => {
+  const { home, sessions } = await fixture("d8-rewrite");
+  const smaller = `${JSON.stringify({ type: "message", text: "s" })}\n`;
+  const result = await runSnapshot({
+    home, purpose: "pre-migration", apply: true, replace: false,
+    deps: {
+      now: T1,
+      copyFile: async (src, dest) => {
+        if (src.endsWith("s1.jsonl")) {
+          // 原子替换成更小的一份（写临时文件 + rename），再复制新内容
+          const tmp = `${src}.rewrite`;
+          await writeFile(tmp, smaller);
+          await rename(tmp, src);
+        }
+        copyFileSync(src, dest);
+      },
+    },
+  });
+  assert.equal(result.status, "created", result.message);
+  assert.deepEqual(result.verify.truncated, [], "副本忠实于新状态 → 不是截断");
+  assert.equal(result.verify.drifted.length, 1);
+  const drift = result.verify.drifted[0];
+  assert.equal(drift.path, sessions);
+  assert.equal(drift.copiedBytes, drift.sourceBytesAfter, "D8 判据：copied == sourceAfter");
+  assert.ok(drift.copiedBytes < drift.plannedBytes, "确实比计划短");
 });
 
 // ── S3 五步换链 + replace ────────────────────────────────────────────────

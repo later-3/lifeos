@@ -1619,12 +1619,15 @@ export function createAgentTools(ctx: ToolContext) {
       + "The chain is: write `.tmp-<ts>/` → verify (per-file size + integrity_check + last-line parse) → "
       + "rename to `<ts>/` → symlink `latest.new` → rename to `latest`, so a crash never breaks the previous `latest`. "
       + "Nothing is hard-linked and nothing is incremental (sessions are append-only). "
-      + "**Dry-run by default** (`apply:false`): lists the four classes, bytes, space check and leftovers, and changes nothing.",
+      + "**Dry-run by default** (`apply:false`): lists the four classes, bytes, space check and leftovers, and changes nothing. "
+      + "It also checks with `git check-ignore` that the home repo ignores `backup/`: if it does not, the dry-run says so and "
+      + "`apply` is refused (otherwise a task-worktree archive would silently commit the snapshot manifest into the home repo).",
     promptSnippet: "Back up runtime data (sessions/state/memory/config) into backup/<purpose>; dry-run by default",
     promptGuidelines: [
       "Call it without apply first and show the user the counts and the space check; only apply when they asked for a backup.",
       "It never deletes other snapshots; `replace:true` keeps only the new snapshot of the same purpose.",
-      "If it reports `drifted` files, the snapshot is still usable — those session files were appended while being copied.",
+      "If it reports `drifted` files, the snapshot is still usable — those session files were appended or atomically rewritten while being copied.",
+      "If it reports the home `.gitignore` does not ignore `backup/`, add that line to the home repo first; `apply` stays refused until then.",
     ],
     parameters: Type.Object({
       purpose: Type.String({
