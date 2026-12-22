@@ -1,0 +1,539 @@
+// P4′+P5′ `lifeos_reclaim`（feature f-b75pwn5nnrer）：--report 只读采集 + 三 scope 回收。
+//
+// 用例编号对 04-plan 的 R1–R10；A-R1/A-R2 是活性锚点（变异见 Task 的 log.md）：
+//   A-R1 让 tmp 判据接受"无日期段" → R2 必红
+//   A-R2 把 latest 目标从禁删里拿掉 → R4 必红
+//
+// 夹具全在临时 `LIFEOS_HOME`（testing 2.1）；rehearsal 的兄弟目录也落在临时 base 里，不碰真实家目录。
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import {
+  RECLAIM_SCOPES, SCOPE_ENUM_CONTRACT, planReclaim, parseDateSegment, parseSnapshotSegment,
+  reclaimAuditDetail, runReclaim, validateReclaimRequest,
+} from "../src/reclaim.ts";
+import { effectiveToolsOf, policyOf } from "../src/tool-policy.ts";
+
+const DAY_MS = 86_400_000;
+const NOW = new Date("2026-12-22T12:00:00Z");
+
+let base;
+let savedHome;
+
+before(async () => {
+  base = await mkdtemp(join(tmpdir(), "lifeos-reclaim-"));
+  savedHome = process.env.LIFEOS_HOME;
+});
+after(async () => {
+  if (savedHome === undefined) delete process.env.LIFEOS_HOME;
+  else process.env.LIFEOS_HOME = savedHome;
+  await rm(base, { recursive: true, force: true });
+});
+
+const pad = (value, width = 2) => String(value).padStart(width, "0");
+
+/** 每个用例一个独立家目录：`<base>/<name>/home`（rehearsal 的兄弟目录就在 `<base>/<name>/` 下）。 */
+async function freshHome(name, { withTmp = false, withBackup = false } = {}) {
+  const home = join(base, name, "home");
+  await mkdir(home, { recursive: true });
+  if (withTmp) await mkdir(join(home, "tmp"), { recursive: true });
+  if (withBackup) await mkdir(join(home, "backup"), { recursive: true });
+  return home;
+}
+
+async function put(path, text = "content\n") {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, text);
+  return path;
+}
+
+/** 把整棵树（含目录）的 mtime 设成 `days` 天前——年龄判据看"最迟写入"，文件与目录都要老。 */
+async function ageTree(root, days) {
+  const when = new Date(NOW.getTime() - days * DAY_MS);
+  const walk = async (path) => {
+    const info = await lstat(path);
+    if (info.isDirectory() && !info.isSymbolicLink()) {
+      for (const entry of await readdir(path)) await walk(join(path, entry));
+    }
+    await utimes(path, when, when);
+  };
+  await walk(root);
+}
+
+/** `tmp/<purpose>/<segment>/**` 夹具。 */
+async function addTmp(home, purpose, segment, { ageDays = 45, bytes = 16 } = {}) {
+  const dir = join(home, "tmp", purpose, segment);
+  await put(join(dir, "payload.bin"), "x".repeat(bytes));
+  await put(join(dir, "nested", "more.txt"), "y");
+  await ageTree(dir, ageDays);
+  return dir;
+}
+
+/** `backup/<purpose>/<stamp>/` 夹具。 */
+async function addSnapshot(home, purpose, stamp, { ageDays = 10, bytes = 32 } = {}) {
+  const dir = join(home, "backup", purpose, stamp);
+  await put(join(dir, "manifest.json"), "{\"ok\":true}\n");
+  await put(join(dir, "sessions", "s.jsonl"), "z".repeat(bytes));
+  await ageTree(dir, ageDays);
+  return dir;
+}
+
+/** `<purpose>/latest`（相对符号链接），指向同 purpose 下的某一份。 */
+async function pointLatest(home, purpose, stamp) {
+  const link = join(home, "backup", purpose, "latest");
+  await rm(link, { force: true });
+  await symlink(stamp, link);
+}
+
+const stamps = (count) => Array.from({ length: count }, (_, index) => `202612${pad(index + 1)}-100000`);
+
+/** 盘面指纹：每个路径（含目录）的 mtime/size——report 前后必须一模一样。 */
+async function inventory(root) {
+  const rows = [];
+  const walk = async (path) => {
+    const info = await lstat(path);
+    rows.push(`${path}\t${info.mtimeMs}\t${info.isDirectory() ? "dir" : info.size}`);
+    if (info.isDirectory() && !info.isSymbolicLink()) {
+      for (const entry of await readdir(path)) await walk(join(path, entry));
+    }
+  };
+  await walk(root);
+  return rows.sort();
+}
+
+const scopeOf = (result, scope) => result.scopes.find((entry) => entry.scope === scope);
+
+// ── R1 / R7：report 的判据与只读 ─────────────────────────────────────────
+
+test("R1 report：tmp 有日期段且超龄 → 列入可删，并报出体积", async () => {
+  const home = await freshHome("r1", { withTmp: true });
+  await addTmp(home, "ocr", "20260101", { ageDays: 45, bytes: 64 });
+  const result = await runReclaim({ home, request: { report: true, olderThanDays: 30, keep: 5 }, deps: { now: NOW } });
+  assert.equal(result.status, "reported");
+  const tmp = scopeOf(result, "tmp");
+  assert.deepEqual(tmp.deletable.map((entry) => entry.display), ["tmp/ocr/20260101"]);
+  assert.ok(tmp.deletableBytes > 0, "可删量要有体积");
+  assert.match(result.message, /tmp\/ocr\/20260101/);
+  assert.match(result.message, /只读采集/, "report 的标题要写明只读");
+});
+
+test("R7 report 只读：盘面（含 mtime）一个字节都不变", async () => {
+  const home = await freshHome("r7", { withTmp: true, withBackup: true });
+  await addTmp(home, "ocr", "20260101", { ageDays: 45 });
+  await addSnapshot(home, "daily", "20261201-100000", { ageDays: 20 });
+  await put(join(home, "backup", "daily", "latest.new"), "");
+  const before = await inventory(home);
+  const result = await runReclaim({ home, request: { report: true, olderThanDays: 30, keep: 5 }, deps: { now: NOW } });
+  assert.equal(result.status, "reported");
+  assert.deepEqual(await inventory(home), before, "report 不建目录、不动 mtime、不删");
+});
+
+test("R7 report 不带阈值：可删量明说未计算（不偷偷套默认值）", async () => {
+  const home = await freshHome("r7b", { withTmp: true });
+  await addTmp(home, "ocr", "20260101", { ageDays: 45 });
+  const result = await runReclaim({ home, request: { report: true }, deps: { now: NOW } });
+  const tmp = scopeOf(result, "tmp");
+  assert.equal(tmp.computed, false, "没给 olderThanDays → 可删量未计算");
+  assert.equal(tmp.deletable.length, 0);
+  assert.equal(tmp.candidateCount, 1, "候选仍然报出来");
+  assert.match(result.message, /可删量未计算/);
+  assert.match(result.message, /没有默认值/);
+});
+
+// ── R2（A-R1 的锚点）：无日期段不自动删 ─────────────────────────────────
+
+test("R2 tmp 无日期段：只在报告里列，apply 也不删", async () => {
+  const home = await freshHome("r2", { withTmp: true });
+  const stray = await put(join(home, "tmp", "ocr", "notes.txt"), "keep me\n");
+  const archive = await put(join(home, "tmp", "home-clean-archive", "2026-12-17T10-00-00", "x.txt"), "archive\n");
+  await ageTree(join(home, "tmp", "home-clean-archive"), 90);
+
+  const report = await runReclaim({ home, request: { report: true, olderThanDays: 1, keep: 5 }, deps: { now: NOW } });
+  const tmp = scopeOf(report, "tmp");
+  assert.equal(tmp.deletable.length, 0, "无日期段不进删除清单");
+  assert.deepEqual(tmp.nonconforming.map((item) => item.display).sort(), [
+    "tmp/home-clean-archive/2026-12-17T10-00-00",
+    "tmp/ocr/notes.txt",
+  ]);
+  assert.match(report.message, /不符合命名约定/);
+
+  const applied = await runReclaim({ home, request: { scope: "tmp", apply: true, olderThanDays: 1 }, deps: { now: NOW } });
+  assert.equal(applied.status, "deleted");
+  assert.equal(applied.deleted.length, 0);
+  assert.ok(existsSync(stray), "tmp/ocr/notes.txt 必须还在");
+  assert.ok(existsSync(archive), "无日期段的目录必须还在（A-R1 变异后这条会红）");
+});
+
+// ── R3：backups 保留 K 份 ───────────────────────────────────────────────
+
+test("R3 backup 7 份 + keep:5 → 删最旧 2 份、保留 5", async () => {
+  const home = await freshHome("r3", { withBackup: true });
+  const all = stamps(7);
+  for (const [index, stamp] of all.entries()) await addSnapshot(home, "daily", stamp, { ageDays: 30 - index });
+  await pointLatest(home, "daily", all[6]);
+
+  const result = await runReclaim({ home, request: { scope: "backups", apply: true, keep: 5 }, deps: { now: NOW } });
+  assert.equal(result.status, "deleted");
+  assert.deepEqual(result.deleted.map((entry) => entry.name).sort(), [all[0], all[1]]);
+  for (const stamp of all.slice(2)) assert.ok(existsSync(join(home, "backup", "daily", stamp)), `保留 ${stamp}`);
+  assert.ok(!existsSync(join(home, "backup", "daily", all[0])));
+  assert.ok(existsSync(join(home, "backup", "daily", "latest")), "latest 链接本身不删");
+});
+
+test("R3 dry-run 与 apply 同一套判据：dry-run 列的就是 apply 删的", async () => {
+  const home = await freshHome("r3b", { withBackup: true });
+  const all = stamps(6);
+  for (const stamp of all) await addSnapshot(home, "daily", stamp);
+  await pointLatest(home, "daily", all[5]);
+  const dry = await runReclaim({ home, request: { scope: "backups", keep: 4 }, deps: { now: NOW } });
+  assert.equal(dry.status, "planned");
+  const applied = await runReclaim({ home, request: { scope: "backups", apply: true, keep: 4 }, deps: { now: NOW } });
+  assert.deepEqual(applied.deleted.map((entry) => entry.display), dry.deletable.map((entry) => entry.display));
+});
+
+// ── R4（A-R2 的锚点）：latest 目标拒绝删 ────────────────────────────────
+
+test("R4 backup 里 latest 指向的那份拒绝删（先换指）", async () => {
+  const home = await freshHome("r4", { withBackup: true });
+  const all = stamps(7);
+  for (const [index, stamp] of all.entries()) await addSnapshot(home, "daily", stamp, { ageDays: 30 - index });
+  await pointLatest(home, "daily", all[0]); // 人为把 latest 指向最旧的一份
+
+  const dry = await runReclaim({ home, request: { scope: "backups", keep: 6 }, deps: { now: NOW } });
+  const dryBackups = scopeOf(dry, "backups");
+  assert.equal(dryBackups.deletable.length, 0, "唯一可删的正好是 latest 目标 → 一个都不删");
+  assert.equal(dryBackups.skipped.length, 1);
+  assert.match(dryBackups.skipped[0].reason, /latest 指向它/);
+
+  const applied = await runReclaim({ home, request: { scope: "backups", apply: true, keep: 6 }, deps: { now: NOW } });
+  assert.equal(applied.deleted.length, 0);
+  assert.ok(existsSync(join(home, "backup", "daily", all[0])), "A-R2 变异后这条会红");
+});
+
+// ── R5：rehearsal 超龄 ──────────────────────────────────────────────────
+
+test("R5 rehearsal：超龄的删、没超龄的留；前缀之外的不碰", async () => {
+  const home = await freshHome("r5");
+  const oldDir = join(dirname(home), "lifeos-rehearsal-20260101");
+  const youngDir = join(dirname(home), "lifeos-rehearsal-20261220");
+  const otherDir = join(dirname(home), "lifeos-other-20260101");
+  await put(join(oldDir, "AGENTS.md"), "old\n");
+  await put(join(youngDir, "AGENTS.md"), "young\n");
+  await put(join(otherDir, "AGENTS.md"), "other\n");
+  await ageTree(oldDir, 60);
+  await ageTree(youngDir, 2);
+  await ageTree(otherDir, 60);
+
+  const report = await runReclaim({ home, request: { report: true, olderThanDays: 30, keep: 5 }, deps: { now: NOW } });
+  const rehearsal = scopeOf(report, "rehearsal");
+  assert.deepEqual(rehearsal.deletable.map((entry) => entry.name), ["lifeos-rehearsal-20260101"]);
+
+  const applied = await runReclaim({ home, request: { scope: "rehearsal", apply: true, olderThanDays: 30 }, deps: { now: NOW } });
+  assert.equal(applied.deleted.length, 1);
+  assert.ok(!existsSync(oldDir));
+  assert.ok(existsSync(youngDir), "没超龄的留");
+  assert.ok(existsSync(otherDir), "前缀之外的不碰");
+});
+
+test("R5 rehearsal 的符号链接（指向家目录内部）不跟随、不删", async () => {
+  const home = await freshHome("r5b");
+  const stateDir = join(home, "state");
+  await put(join(stateDir, "guest.db"), "db");
+  const link = join(dirname(home), "lifeos-rehearsal-evil");
+  await symlink(stateDir, link);
+
+  const applied = await runReclaim({ home, request: { scope: "rehearsal", apply: true, olderThanDays: 0 }, deps: { now: NOW } });
+  assert.equal(applied.deleted.length, 0);
+  assert.ok(existsSync(join(stateDir, "guest.db")), "永久排除目录里的东西必须还在");
+  assert.ok(existsSync(link), "连链接本身也不删（判据只认真实目录）");
+});
+
+// ── R6：永久排除 ────────────────────────────────────────────────────────
+
+test("R6 任何 scope 都不碰永久排除目录（agents/projects/state/attachments/media/interaction-harness/config）", async () => {
+  const home = await freshHome("r6", { withTmp: true, withBackup: true });
+  const never = ["agents", "projects", "state", "attachments", "media", "interaction-harness", "config"];
+  for (const name of never) await put(join(home, name, "keep.txt"), "keep\n");
+  await addTmp(home, "ocr", "20260101", { ageDays: 90 });
+  await addSnapshot(home, "daily", "20261201-100000", { ageDays: 90 });
+  await addSnapshot(home, "daily", "20261202-100000", { ageDays: 89 });
+  await pointLatest(home, "daily", "20261202-100000");
+  const rehearsal = join(dirname(home), "lifeos-rehearsal-old");
+  await put(join(rehearsal, "x.txt"), "x");
+  await ageTree(rehearsal, 90);
+
+  for (const request of [
+    { scope: "tmp", apply: true, olderThanDays: 1 },
+    { scope: "backups", apply: true, keep: 1 },
+    { scope: "rehearsal", apply: true, olderThanDays: 1 },
+  ]) {
+    const result = await runReclaim({ home, request, deps: { now: NOW } });
+    assert.ok(result.status === "deleted", `${request.scope} 应执行`);
+  }
+  for (const name of never) {
+    assert.ok(existsSync(join(home, name, "keep.txt")), `${name}/ 必须原样保留`);
+  }
+});
+
+// ── R8：无默认值 ────────────────────────────────────────────────────────
+
+test("R8 keep / olderThanDays 缺失：apply 直接拒，且不静默用默认值", async () => {
+  const home = await freshHome("r8", { withTmp: true, withBackup: true });
+  await addTmp(home, "ocr", "20260101", { ageDays: 90 });
+  await addSnapshot(home, "daily", "20261201-100000", { ageDays: 90 });
+
+  const noKeep = await runReclaim({ home, request: { scope: "backups", apply: true }, deps: { now: NOW } });
+  assert.equal(noKeep.status, "rejected");
+  assert.match(noKeep.message, /缺 keep/);
+  assert.match(noKeep.message, /没有默认值/);
+
+  const noAge = await runReclaim({ home, request: { scope: "tmp", apply: true }, deps: { now: NOW } });
+  assert.equal(noAge.status, "rejected");
+  assert.match(noAge.message, /缺 olderThanDays/);
+
+  assert.ok(existsSync(join(home, "tmp", "ocr", "20260101")), "被拒 = 一个字节都不删");
+  assert.ok(existsSync(join(home, "backup", "daily", "20261201-100000")));
+});
+
+test("R8 report + apply 互斥、apply 必须指定 scope、负数/非整数进参数被拒", async () => {
+  for (const [request, pattern] of [
+    [{ report: true, apply: true }, /互斥/],
+    [{ apply: true, keep: 5 }, /必须指定 scope/],
+    [{ scope: "tmp", apply: true, olderThanDays: -1 }, /不能是负数/],
+    [{ scope: "backups", apply: true, keep: 1.5 }, /必须是整数/],
+  ]) {
+    const verdict = validateReclaimRequest(request);
+    assert.equal(verdict.ok, false, JSON.stringify(request));
+  }
+  const verdict = validateReclaimRequest({ scope: "backups", apply: true, keep: 1.5 });
+  assert.match(verdict.reasons.join(" "), /必须是整数/);
+});
+
+// ── R9：references 不在枚举里（类型 + 运行时） ───────────────────────────
+
+test("R9 契约：scope 枚举恰好 tmp/rehearsal/backups，references 运行时被拒", async () => {
+  assert.deepEqual([...RECLAIM_SCOPES], ["tmp", "rehearsal", "backups"]);
+  assert.equal(SCOPE_ENUM_CONTRACT, true, "类型级断言（往枚举里加 references → typecheck 红）");
+  const verdict = validateReclaimRequest({ scope: "references", apply: true, olderThanDays: 1 });
+  assert.equal(verdict.ok, false);
+  assert.match(verdict.reasons.join(" "), /references 不在回收范围内/);
+  const result = await runReclaim({ home: join(base, "r9", "home"), request: { scope: "references", report: true }, deps: { now: NOW } });
+  assert.equal(result.status, "rejected");
+});
+
+// ── R10：中文路径 ───────────────────────────────────────────────────────
+
+test("R10 中文路径：tmp/工作/20260101 正常列入并删除", async () => {
+  const home = await freshHome("r10", { withTmp: true });
+  const dir = await addTmp(home, "临时工作", "20260101", { ageDays: 40 });
+  const report = await runReclaim({ home, request: { report: true, olderThanDays: 30, keep: 5 }, deps: { now: NOW } });
+  assert.deepEqual(scopeOf(report, "tmp").deletable.map((entry) => entry.display), ["tmp/临时工作/20260101"]);
+  const applied = await runReclaim({ home, request: { scope: "tmp", apply: true, olderThanDays: 30 }, deps: { now: NOW } });
+  assert.equal(applied.deleted.length, 1);
+  assert.ok(!existsSync(dir));
+});
+
+// ── snapshot 残留 / 命名约定 ────────────────────────────────────────────
+
+test("report 列 snapshot 残留（.tmp-* / latest.new / 悬空 latest / .lock），且 apply 不删它们", async () => {
+  const home = await freshHome("left", { withBackup: true });
+  await addSnapshot(home, "daily", "20261201-100000", { ageDays: 20 });
+  await pointLatest(home, "daily", "20261201-100000");
+  await mkdir(join(home, "backup", "daily", ".tmp-20261222-101500-123-ab12cd34"), { recursive: true });
+  await put(join(home, "backup", "daily", "latest.new"), "");
+  await put(join(home, "backup", "daily", ".lock"), "{\"pid\":123}\n");
+
+  const report = await runReclaim({ home, request: { report: true, olderThanDays: 30, keep: 5 }, deps: { now: NOW } });
+  const leftovers = scopeOf(report, "backups").leftovers;
+  const kinds = leftovers.map((item) => item.kind).sort();
+  assert.deepEqual(kinds, ["latest.new", "lock", "tmp-dir"]);
+  assert.match(report.message, /snapshot 残留/);
+
+  const applied = await runReclaim({ home, request: { scope: "backups", apply: true, keep: 0 }, deps: { now: NOW } });
+  assert.equal(applied.deleted.length, 0, "keep:0 时只剩 latest 目标，它也是禁删的");
+  assert.ok(existsSync(join(home, "backup", "daily", ".tmp-20261222-101500-123-ab12cd34")));
+  assert.ok(existsSync(join(home, "backup", "daily", "latest.new")));
+  assert.ok(existsSync(join(home, "backup", "daily", ".lock")));
+});
+
+test("悬空 latest 只报不删；不符合命名约定的快照目录永远不进删除清单", async () => {
+  const home = await freshHome("naming", { withBackup: true });
+  await addSnapshot(home, "daily", "20261201-100000", { ageDays: 20 });
+  await put(join(home, "backup", "daily", "manual-20261220", "x.txt"), "manual\n");
+  await pointLatest(home, "daily", "20261202-100000"); // 目标不存在 → 悬空
+
+  const report = await runReclaim({ home, request: { report: true, olderThanDays: 30, keep: 5 }, deps: { now: NOW } });
+  const backups = scopeOf(report, "backups");
+  assert.deepEqual(backups.nonconforming.map((item) => item.display), ["backup/daily/manual-20261220"]);
+  assert.ok(backups.leftovers.some((item) => item.kind === "dangling-latest" && item.display.endsWith("/latest")));
+  assert.equal(backups.deletable.length, 0, "keep:5 ≥ 1 份 → 不能删");
+
+  // latest 悬空 = 没有受保护的目标；keep:0 允许删掉那道快照，但不符合命名约定的目录永远不删。
+  const applied = await runReclaim({ home, request: { scope: "backups", apply: true, keep: 0 }, deps: { now: NOW } });
+  assert.equal(applied.deleted.length, 1);
+  assert.ok(!existsSync(join(home, "backup", "daily", "20261201-100000")));
+  assert.ok(existsSync(join(home, "backup", "daily", "manual-20261220")), "不符合命名约定的目录不会自动删");
+});
+
+test("latest 存在但不是符号链接（旧形态）→ 本 purpose 全部保留", async () => {
+  const home = await freshHome("oldform", { withBackup: true });
+  const all = stamps(3);
+  for (const stamp of all) await addSnapshot(home, "daily", stamp);
+  await put(join(home, "backup", "daily", "latest"), "not-a-symlink\n");
+
+  const report = await runReclaim({ home, request: { report: true, olderThanDays: 30, keep: 1 }, deps: { now: NOW } });
+  const backups = scopeOf(report, "backups");
+  assert.equal(backups.deletable.length, 0);
+  assert.ok(backups.nonconforming.some((item) => item.reason.includes("不是符号链接")));
+  assert.ok(backups.skipped.every((item) => item.reason.includes("latest")));
+});
+
+// ── 通用行为 ────────────────────────────────────────────────────────────
+
+test("apply 幂等：第二次跑没有可删项，状态仍 ok", async () => {
+  const home = await freshHome("idem", { withTmp: true });
+  await addTmp(home, "ocr", "20260101", { ageDays: 60 });
+  const first = await runReclaim({ home, request: { scope: "tmp", apply: true, olderThanDays: 30 }, deps: { now: NOW } });
+  assert.equal(first.deleted.length, 1);
+  const second = await runReclaim({ home, request: { scope: "tmp", apply: true, olderThanDays: 30 }, deps: { now: NOW } });
+  assert.equal(second.status, "deleted");
+  assert.equal(second.deleted.length, 0);
+});
+
+test("删前竞态：候选在 plan 之后变成符号链接 → 拒删并报失败原因", async () => {
+  const home = await freshHome("race", { withTmp: true });
+  const dir = await addTmp(home, "ocr", "20260101", { ageDays: 60 });
+  const outside = await freshHome("race-outside");
+  const result = await runReclaim({
+    home, request: { scope: "tmp", apply: true, olderThanDays: 30 }, deps: {
+      now: NOW,
+      beforeDelete: async (entry) => {
+        if (entry.path !== dir) return;
+        await rm(dir, { recursive: true, force: true });
+        await symlink(outside, dir);
+      },
+    },
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.failed.length, 1);
+  assert.match(result.failed[0].reason, /符号链接/);
+  assert.ok(existsSync(outside), "链接指向的目录必须还在");
+});
+
+test("注入口径：planReclaim 与 runReclaim 同一份判定（report 的 deletable 就是 apply 的清单）", async () => {
+  const home = await freshHome("parity", { withTmp: true, withBackup: true });
+  await addTmp(home, "ocr", "20260101", { ageDays: 60 });
+  await addSnapshot(home, "daily", "20261201-100000", { ageDays: 60 });
+  await addSnapshot(home, "daily", "20261202-100000", { ageDays: 59 });
+  await pointLatest(home, "daily", "20261202-100000");
+  const input = { mode: "apply", scopes: ["tmp", "backups"], olderThanDays: 30, keep: 1 };
+  const plan = await planReclaim({ home, input, now: NOW });
+  const applied = await runReclaim({ home, request: { scope: undefined, apply: true }, deps: { now: NOW } });
+  assert.equal(applied.status, "rejected", "apply 不给 scope 一律拒");
+  const appliedScoped = await runReclaim({
+    home,
+    request: { scope: "tmp", apply: true, olderThanDays: 30 },
+    deps: { now: NOW },
+  });
+  const plannedTmp = plan.scopes.find((report) => report.scope === "tmp").deletable.map((entry) => entry.display);
+  assert.deepEqual(appliedScoped.deleted.map((entry) => entry.display), plannedTmp);
+});
+
+test("审计 detail：结构化事实（mode/scopes/阈值/状态/条数/字节），不含正文", async () => {
+  const home = await freshHome("audit-detail", { withTmp: true });
+  await addTmp(home, "ocr", "20260101", { ageDays: 60 });
+  const result = await runReclaim({ home, request: { scope: "tmp", apply: true, olderThanDays: 30 }, deps: { now: NOW } });
+  const detail = JSON.parse(reclaimAuditDetail(result, { mode: "apply", scopes: ["tmp"], olderThanDays: 30 }));
+  assert.equal(detail.mode, "apply");
+  assert.deepEqual(detail.scopes, ["tmp"]);
+  assert.equal(detail.olderThanDays, 30);
+  assert.equal(detail.status, "deleted");
+  assert.equal(detail.deleted, 1);
+  assert.ok(detail.deletedBytes > 0);
+  assert.equal(detail.keep, undefined);
+});
+
+test("解析器：日期段/时间戳只认合法日历（20260230、20261301 都不算）", () => {
+  assert.ok(parseDateSegment("20260101") instanceof Date);
+  assert.equal(parseDateSegment("20260230"), undefined);
+  assert.equal(parseDateSegment("20261301"), undefined);
+  assert.equal(parseDateSegment("2026011"), undefined);
+  assert.equal(parseDateSegment("home-clean-archive"), undefined);
+  assert.ok(parseSnapshotSegment("20261201-100000") instanceof Date);
+  assert.ok(parseSnapshotSegment("20261201-1000") instanceof Date, "方案文档写 HHMM，也认");
+  assert.equal(parseSnapshotSegment("20261201-250000"), undefined);
+  assert.equal(parseSnapshotSegment("manual-20261220"), undefined);
+});
+
+// ── 工具层（真实入口） ──────────────────────────────────────────────────
+
+test("工具登记：策略表 admin 档 + 可授予 + 真的注册 + 描述写明只读优先/references 不可用", async () => {
+  assert.equal(policyOf("lifeos_reclaim")?.access, "admin", "删产物不可逆 → admin 档");
+  assert.ok(!effectiveToolsOf({ id: "reviewer" }).includes("lifeos_reclaim"), "普通 Agent 默认没有");
+  assert.ok(effectiveToolsOf({ id: "lifeosagent" }).includes("lifeos_reclaim"), "管理员有");
+  assert.ok(effectiveToolsOf({ id: "reviewer", tools: { granted: ["lifeos_reclaim"] } }).includes("lifeos_reclaim"), "授予后也有");
+  const { createAgentTools } = await import("../src/agent-tools.ts");
+  const tools = createAgentTools({ agentId: "lifeosagent", projectId: "workspace" });
+  const tool = tools.find((candidate) => candidate.name === "lifeos_reclaim");
+  assert.ok(tool !== undefined, "工具必须真的注册（不是只在策略表里）");
+  assert.match(tool.description, /references/);
+  assert.match(tool.description, /no defaults|No default|no default/);
+  assert.match(tool.description, /dry-run/i);
+  assert.deepEqual(tool.parameters.properties.scope.anyOf.map((item) => item.const), ["tmp", "rehearsal", "backups"],
+    "参数 schema 里也没有 references（类型级那一半）");
+});
+
+test("工具层：report 默认只读，details 透出计划；apply 缺 keep 被拒", async () => {
+  const home = await freshHome("tool", { withTmp: true, withBackup: true });
+  await addSnapshot(home, "daily", "20261201-100000", { ageDays: 30 });
+  process.env.LIFEOS_HOME = home;
+  const { createAgentTools } = await import("../src/agent-tools.ts");
+  const tool = createAgentTools({ agentId: "lifeosagent", projectId: "workspace" }).find((candidate) => candidate.name === "lifeos_reclaim");
+  assert.ok(tool !== undefined);
+
+  const report = await tool.execute("call-report", { report: true });
+  assert.equal(report.details.mode, "report");
+  assert.equal(report.details.status, "reported");
+
+  const refused = await tool.execute("call-apply", { scope: "backups", apply: true });
+  assert.equal(refused.details.status, "rejected");
+  assert.match(refused.content[0].text, /缺 keep/);
+  assert.ok(existsSync(join(home, "backup", "daily", "20261201-100000")));
+});
+
+test("审计：apply 记一条 reclaim（结构化 detail）；report 不记", async () => {
+  const home = await freshHome("audit", { withTmp: true });
+  await addTmp(home, "ocr", "20260101", { ageDays: 60 });
+  process.env.LIFEOS_HOME = home;
+  const { createAgentTools } = await import("../src/agent-tools.ts");
+  const tool = createAgentTools({ agentId: "lifeosagent", projectId: "workspace" }).find((candidate) => candidate.name === "lifeos_reclaim");
+  assert.ok(tool !== undefined);
+  await tool.execute("call-report", { report: true });
+  await tool.execute("call-apply", { scope: "tmp", apply: true, olderThanDays: 30 });
+
+  const db = new DatabaseSync(join(home, "state", "guest.db"), { readOnly: true });
+  try {
+    const rows = db.prepare("SELECT actor, detail FROM guest_audit WHERE action = 'reclaim'").all();
+    assert.equal(rows.length, 1, "report 不记审计，apply 记一条");
+    assert.equal(rows[0].actor, "lifeosagent");
+    const detail = JSON.parse(rows[0].detail);
+    assert.equal(detail.mode, "apply");
+    assert.equal(detail.status, "deleted");
+    assert.equal(detail.deleted, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test("夹具自检：临时家目录之外的真实目录没被碰（rehearsal 落在 base 内）", async () => {
+  const home = await freshHome("isolation");
+  assert.ok((await realpath(home)).startsWith(await realpath(base)), "home 必须在临时 base 里");
+  assert.equal(dirname(home).startsWith(base), true, "rehearsal 的兄弟目录也必须在临时 base 里");
+  await chmod(home, 0o700);
+  const info = await stat(home);
+  assert.ok(info.isDirectory());
+});

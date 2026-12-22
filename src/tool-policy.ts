@@ -57,6 +57,9 @@ export const TOOL_POLICY: readonly ToolPolicy[] = [
   // P3′（feature f-b75pwn5nnrer）：全量复制四类运行数据 + 五步换链发布 latest（dry-run 缺省）。
   // 快照里含 sessions 原文与 config/（明文 key）的副本 → 与 lifeos_merge 同档，默认只给出厂 Life Agent。
   admin("lifeos_snapshot", "备份运行数据（sessions/state/memory/config）：产物里含会话原文与 config 副本，属特权动作"),
+  // P4′+P5′（feature f-b75pwn5nnrer）：删运行产物（tmp / rehearsal / backups）。不可逆，且能删掉历史备份
+  // （latest 指向的那份另拒删）→ admin 档、默认 dry-run，`keep` / `olderThanDays` 无默认值。
+  admin("lifeos_reclaim", "删运行产物（tmp / rehearsal / backups）：不可逆，且能删掉历史备份——admin 档、默认 dry-run"),
   admin("lifeos_home_install", "家目录同步（模板 → 家目录）：默认 dry-run、单向；执行层另有 life agent 硬校验（Task 0015）"),
   admin("lifeos_instance_doctor", "实例体检（只读）：错版/端口/孤儿实例/残留进程——restart 的 preflight（Task 0009）"),
   admin("lifeos_instance_restart", "重启用户实例：能 kill 进程、能停服——执行层另有 life agent 硬校验（Task 0009）"),

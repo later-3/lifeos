@@ -421,7 +421,8 @@ export async function planSnapshot(input: {
   };
 }
 
-function formatBytes(bytes: number): string {
+/** 字节数的人读格式（reclaim 的报告与这里共用同一份，不写第二个）。 */
+export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   const units: readonly string[] = ["KB", "MB", "GB", "TB"];
   let value = bytes / 1024;
