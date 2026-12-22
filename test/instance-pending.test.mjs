@@ -24,7 +24,7 @@ const fixture = async (pending) => {
     now: () => 1_800_000_000_000,
     lifeAgentId: LIFE,
     createSession: async () => { calls.sessions += 1; return "s-wake-1"; },
-    runTurn: async (agentId, sessionId, text, input) => { calls.turns.push({ agentId, sessionId, text, input }); },
+    runTurn: async (agentId, sessionId, text, input) => { calls.turns.push({ agentId, sessionId, text, input }); return { ok: true }; },
     record: (entry) => calls.records.push(entry),
   };
   return { home, calls, deps };

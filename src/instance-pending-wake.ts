@@ -4,7 +4,7 @@
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  consumePendingRestart, markPendingWoken, pendingDecision, pendingWakeText, readPendingRestart,
+  clearPendingWoken, consumePendingRestart, markPendingWoken, pendingDecision, pendingWakeText, readPendingRestart,
   type PendingRestart,
 } from "./instance-pending.ts";
 
@@ -20,8 +20,16 @@ export type PendingWakeDeps = {
   createSession(lifeAgentId: string, pending: PendingRestart): Promise<string>;
   /** 发起会话还在不在（Task 0016）：在就复用它，上下文与坐标都现成。 */
   sessionExists?(lifeAgentId: string, sessionId: string): Promise<boolean>;
-  /** 跑一轮（真实现 = `runTurn`）。 */
-  runTurn(lifeAgentId: string, sessionId: string, text: string, input: { origin: { kind: "agent"; agentId: string } }): Promise<unknown>;
+  /**
+   * **把会话装载进内存**（Task 0004）。
+   *
+   * 为什么必需：`runTurn` 的**同步准入**要求会话已在 `state.sessions` 里（`agent-host.ts:1431`），
+   * 未装载就直接返回 `{ok:false, reason:"not_found"}` 且**不打日志**；
+   * 新进程刚启动时内存为空，所以“复用发起会话”这条路**永远** not_found。
+   */
+  loadSession?(lifeAgentId: string, sessionId: string): Promise<unknown>;
+  /** 跑一轮（真实现 = `runTurn`）；返回 ok 与否要让调用方看见（不得静默）。 */
+  runTurn(lifeAgentId: string, sessionId: string, text: string, input: { origin: { kind: "agent"; agentId: string } }): Promise<{ ok?: boolean; reason?: string } | void>;
   /** 记一行 `instance-restarts.jsonl`（与 runner 同一个文件）。 */
   record(entry: Record<string, unknown>): void;
 };
@@ -29,6 +37,7 @@ export type PendingWakeDeps = {
 export type PendingWakeResult =
   | { action: "none"; reason: "missing" | "corrupt" }
   | { action: "skip"; reason: "already-woken" | "stale" }
+  | { action: "failed"; reason: string }
   | { action: "woke"; pending: PendingRestart; sessionId: string };
 
 /**
@@ -56,11 +65,33 @@ export async function wakePendingRestart(deps: PendingWakeDeps): Promise<Pending
     ? await deps.sessionExists(deps.lifeAgentId, wanted).catch(() => false)
     : false;
   const sessionId = reusable ? wanted as string : await deps.createSession(deps.lifeAgentId, decision.pending);
+  /*
+   * Task 0004：**复用已有会话前必须先装载**。
+   * 实测（2026-12-22）：新进程启动时内存里一个会话都没有，`runTurn` 直接 `not_found` 返回、不打日志；
+   * 而调用方接着消费 pending —— 用户那边一句消息也没有，却看起来“已唤醒”。
+   */
+  if (reusable && deps.loadSession !== undefined) {
+    const loaded = await deps.loadSession(deps.lifeAgentId, sessionId).catch(() => undefined);
+    if (loaded === undefined) {
+      clearPendingWoken(deps.home, decision.pending);
+      deps.record({ step: "pending-wake-failed", reason: "session_not_loaded", sessionId, at: new Date(deps.now()).toISOString() });
+      return { action: "failed", reason: "session_not_loaded" };
+    }
+  }
   const text = pendingWakeText(decision.pending);
   const origin = decision.pending.initiator.kind === "agent"
     ? { kind: "agent" as const, agentId: decision.pending.initiator.id }
     : { kind: "agent" as const, agentId: deps.lifeAgentId };
-  await deps.runTurn(deps.lifeAgentId, sessionId, text, { origin });
+  const ran = await deps.runTurn(deps.lifeAgentId, sessionId, text, { origin });
+  /*
+   * Task 0004：**投递结果必须被看见**。`runTurn` 回报 `ok:false`（not_found / busy）时
+   * 不能当作已唤醒：抬回 wokeAt 闸、记一行失败（带 reason），留给下一次启动重试。
+   */
+  if (ran !== undefined && ran.ok !== true) {
+    clearPendingWoken(deps.home, decision.pending);
+    deps.record({ step: "pending-wake-failed", reason: ran.reason ?? "unknown", sessionId, at: new Date(deps.now()).toISOString() });
+    return { action: "failed", reason: ran.reason ?? "unknown" };
+  }
   // 回执那一轮跑完 → 消费 pending（回执是否真发出，在会话里可查；这里只保证"不再重复唤醒"）。
   consumePendingRestart(deps.home);
   deps.record({
@@ -96,6 +127,12 @@ export async function wakePendingRestartAtStartup(home: string): Promise<void> {
       const { sessionExists } = await import("./agent-host.ts");
       return sessionExists(agentId, sessionId);
     },
+    // Task 0004：装载先于投递（`runTurn` 要求会话已在内存）。
+    loadSession: async (agentId, sessionId) => {
+      const { getSession } = await import("./agent-host.ts");
+      return getSession(agentId, sessionId);
+    },
+    // 把 runTurn 的判决如实交回去（ok/reason），让上面能记账、能重试。
     runTurn: (agentId, sessionId, text, input) => runTurn(agentId, sessionId, text, input),
     record: (entry) => {
       try { appendFileSync(jsonl, JSON.stringify({ ts: Date.now(), task: "0013", ...entry }) + "\n"); } catch { /* 日志失败不阻断启动 */ }

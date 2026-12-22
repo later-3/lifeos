@@ -103,6 +103,19 @@ export function markPendingWoken(home: string, pending: PendingRestart, now: num
   writeFileSync(pendingPath(home), JSON.stringify({ ...pending, wokeAt: now }, null, 2) + "\n");
 }
 
+/**
+ * 撤销"已唤醒"标记（Task 0004）：**投递失败**时用。
+ *
+ * 为什么需要：唤醒前写 `wokeAt` 是幂等闸（防崩后重跑），但“闸”与“投递成功”是两件事。
+ * 2026-12-22 实测：`runTurn` 返回 `{ok:false, reason:"not_found"}`（会话尚未装载进内存），
+ * 而 jsonl 里记的却是 `pending-consumed` —— pending 被删 + wokeAt 已立，于是**一句没发、永不重试**。
+ * 失败时必须把闸抬回去，让下一次启动还能再试。
+ */
+export function clearPendingWoken(home: string, pending: PendingRestart): void {
+  const { wokeAt: _dropped, ...rest } = pending;
+  writeFileSync(pendingPath(home), JSON.stringify(rest, null, 2) + "\n");
+}
+
 /** 回执发出后消费掉 pending（删文件）。幂等：文件不在也不报错。 */
 export function consumePendingRestart(home: string): void {
   rmSync(pendingPath(home), { force: true });
