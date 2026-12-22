@@ -323,7 +323,7 @@ export async function buildPromptParts(agentId: string, projectId: string, taskI
    */
   const groupsSection = await groupsPointerOf(agentId, projectId);
   const identity = await readText(join(agentDir, "identity.md"));
-  const identityBody = [identityLine, groupsSection, identity?.trim()]
+  const identityBody = [identityLine, identity?.trim(), groupsSection]
     .filter((part): part is string => part !== undefined && part !== "")
     .join("\n\n");
   const customPrompt = identityBody === "" ? "" : `<lifeos_identity>\n${identityBody}\n</lifeos_identity>`;
@@ -358,11 +358,12 @@ async function groupsPointerOf(agentId: string, projectId: string): Promise<stri
   const home = resolveHome();
   const lines: string[] = [];
   for (const entry of entries) {
-    const docDir = await resolveTaskDocDir({ agentId: entry.agentId, projectId }, entry.taskId, entry.featureId);
+    // 用**条目自己的 projectId**（分片是全项目全局的）：用会话的 projectId 会让别的项目的组静默消失。
+    const docDir = await resolveTaskDocDir({ agentId: entry.agentId, projectId: entry.projectId }, entry.taskId, entry.featureId);
     if (docDir === undefined) continue; // 目录不在了（已删/工作区未建）→ 不写半截指针
     lines.push(`- ${entry.groupId} @ ${relative(home, join(docDir, "group.json"))}`);
   }
-  return lines.length === 0 ? undefined : `## 你参与的小组\n\n${lines.join("\n")}`;
+  return lines.length === 0 ? undefined : `## 你参与的小组（路径相对 \`~/.lifeos\`）\n\n${lines.join("\n")}`;
 }
 
 /** 从 Pi 默认渲染结果中抽取具名段落（标签是 Pi 的公开契约："让后续能匹配更新"）。 */

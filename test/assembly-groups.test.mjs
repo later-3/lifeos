@@ -51,7 +51,7 @@ test("A4 有组：preamble 出现「你参与的小组」+ groupId @ group.json 
   const home = await freshHome();
   const [entry] = await seed(home, 1);
   const parts = await buildPromptParts("lifeosagent", "workspace");
-  assert.match(parts.customPrompt, /## 你参与的小组\n\n- /, "段与列表都在");
+  assert.match(parts.customPrompt, /## 你参与的小组[^\n]*\n\n- /, "段与列表都在");
   const line = parts.customPrompt.split("\n").find((row) => row.startsWith(`- ${entry.groupId} @`));
   assert.ok(line !== undefined, `有一行是 ${entry.groupId} @ …`);
   assert.match(line, /@ agents\/lifeosagent\/projects\/workspace\/features\/f-default\/tasks\/0002-x\/group\.json$/,
@@ -89,6 +89,20 @@ test("A6 不给成员：指针行不含成员 id/名（3 个成员的组）", as
   }
 });
 
+// A8（reviewer 2026-12-22 缺陷 1 的守门人）：分片是全项目全局的——条目 projectId ≠ 装配参数时**仍要出现**。
+// 活性：改回用会话 projectId → 本用例必红（实测过：3 条只出 2 行、不报错）。
+test("A8 跨项目：装配参数 workspace，条目属于 lifeos → 仍出现（用 entry.projectId 还原路径）", async () => {
+  const home = await freshHome();
+  const dir = join(home, "agents", "lifeosagent", "projects", "lifeos", "features", "f-default", "tasks", "0005-x");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "task.md"), "# t\n\nID: 0005\n");
+  await mkdir(join(home, "state", "groups", "by-agent"), { recursive: true });
+  await writeFile(shardPath(home), JSON.stringify([{ ...entryOf(4), groupId: "grp-life-abcd", projectId: "lifeos", taskId: "0005" }]));
+  const parts = await buildPromptParts("lifeosagent", "workspace");
+  assert.match(parts.customPrompt, /- grp-life-abcd @ agents\/lifeosagent\/projects\/lifeos\/features\/f-default\/tasks\/0005-x\/group\.json/,
+    "别的项目的组也要出现在 workspace 会话里");
+});
+
 // A7：分片损坏 → 不崩、按无组处理。
 test("A7 分片损坏：按无组处理，不抛", async () => {
   const home = await freshHome();
@@ -107,13 +121,15 @@ test("S2 体积：3 个组的增量就是 3 行（线性，不设绝对值阈值
   const prompt = (await buildPromptParts("lifeosagent", "workspace")).customPrompt;
   const delta = prompt.length - before;
   const all = prompt.split("\n");
-  const at = all.findIndex((row) => row === "## 你参与的小组");
+  const at = all.findIndex((row) => row.startsWith("## 你参与的小组"));
   const lines = [];
   for (let i = at + 1; i < all.length; i += 1) {
     if (all[i].startsWith("- ")) lines.push(all[i]);
     else if (lines.length > 0) break;
   }
-  console.log(`S2 实测：3 个组 preamble 增量 = ${delta} 字符（每行 ≈ ${Math.round((delta - "## 你参与的小组\n\n".length) / 3)}）`);
+  // 锯齿公式：delta = 段标题 + 空行 + 各行 + 1 个段间空行（"\n\n"）
+  const expected = `## 你参与的小组（路径相对 \`~/.lifeos\`）\n\n${lines.join("\n")}\n\n`.length;
+  console.log(`S2 实测：3 个组 preamble 增量 = ${delta} 字符（每行 ≈ ${Math.round((delta - 36) / 3)}）`);
   assert.equal(lines.length, 3, "3 个组 = 3 行（没有隐性放大）");
-  assert.ok(delta > 0);
+  assert.equal(delta, expected, "增量公式：标题 + 3 行 + 段间空行（每行变长也要对）");
 });
