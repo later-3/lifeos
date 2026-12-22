@@ -60,6 +60,8 @@ export interface DoctorWorld {
   listenersInRange(lo: number, hi: number): { port: number; pid: number }[];
   git(root: string, args: string[]): string | undefined;
   pnpmFrozenCheck(root: string): { supported: boolean; consistent: boolean | undefined; output: string };
+  /** 读文本文件（D9 需要；读不到返回 undefined 而不是抛）。 */
+  readTextFile?(path: string): string | undefined;
 }
 
 const adviceOf = {
@@ -71,6 +73,7 @@ const adviceOf = {
   d5: "在途工作不是故障；合并由 lifeos_merge/restart(source) 处理，不自动动分支",
   d6: "重启前人工确认：这些改动是要保留的工作，还是可丢弃的临时态。不自动 stash",
   d7: "lockfile 与 package.json 可能不同步：跑 pnpm install --frozen-lockfile 看结果（会写 node_modules，属写操作）",
+  d9: "重启记录说这次重启**没成**：先看 jsonl 末行的 reason，再跑一次 restart（失败不影响在跑的旧实例？裸模式请先确认新实例是否起来）",
 } as const;
 
 /** 读进程 cwd（lsof）；读不到 undefined（权限/已退出）。 */
@@ -205,6 +208,9 @@ export function createDoctorWorld(input: { port?: number; repoRoot: string; now?
       }
     },
     pnpmFrozenCheck: pnpmFrozenCheckReal,
+    readTextFile: (path) => {
+      try { return readFileSync(path, "utf8"); } catch { return undefined; }
+    },
   };
 }
 
@@ -346,6 +352,9 @@ export function runDoctor(world: DoctorWorld): DoctorReport {
   const d8 = sandboxWriteSelfCheck(world);
   checks.push(d8);
 
+  // ---------- D9 最近一次重启终态（Task 0005）----------
+  checks.push(lastRestartCheck(world));
+
   const anyFail = checks.some((c) => c.state === "fail");
   const anyWarn = checks.some((c) => c.state === "warn");
   const state: CheckState = anyFail ? "fail" : anyWarn ? "warn" : "ok";
@@ -360,16 +369,57 @@ export function runDoctor(world: DoctorWorld): DoctorReport {
   };
 }
 
-/** preflight 门：fail 阻断；warn（D5 在途分支 / D6 脏 main 等）只提示不阻断（02-design §五）。 */
-export function preflightAllows(report: DoctorReport): { ok: boolean; blockers: string[]; warns: string[] } {
+/** preflight 门：fail 阻断；warn（D5 在途分支 / D6 脏 main 等）只提示不阻断（02-design §五）。 */export function preflightAllows(report: DoctorReport): { ok: boolean; blockers: string[]; warns: string[] } {
   const blockers = report.checks.filter((c) => c.state === "fail").map((c) => c.id);
   const warns = report.checks.filter((c) => c.state === "warn").map((c) => c.id);
   return { ok: blockers.length === 0, blockers, warns };
 }
 
+/**
+ * D9 最近一次重启终态（Task 0005）。
+ *
+ * 为什么需要：agent 主体**读不到** `state/**`（PATH_RULES `state`：程序专属），而重启的
+ * verify 结论 / 耗时 / interruptedTurns 全在那里——于是“重启到底成没成”只能猜或问用户。
+ * doctor 跑在服务进程里（能读），把结果**只读回显**出来，agent 就有正当入口自证。
+ */
+export function restartRecordSummary(latestText: string | undefined, lastLine: string | undefined): { state: CheckState; evidence: string } {
+  if (latestText === undefined) return { state: "warn", evidence: "没有重启记录（从未用 restart 工具重启过）" };
+  let latest: { state?: unknown; oldPid?: unknown; newPid?: unknown; durationMs?: unknown; interruptedTurns?: unknown };
+  try {
+    latest = JSON.parse(latestText) as typeof latest;
+  } catch {
+    return { state: "warn", evidence: "重启记录损坏：instance-restart-latest.json 不是合法 JSON" };
+  }
+  const st = typeof latest.state === "string" ? latest.state : "unknown";
+  const seconds = typeof latest.durationMs === "number" ? `${Math.round(latest.durationMs / 1000)}s` : "?";
+  const tail = lastLine === undefined ? "（jsonl 无末行）" : lastLine.trim().slice(0, 300);
+  return {
+    state: st === "ok" ? "ok" : "fail",
+    evidence: `state=${st} · pid ${String(latest.oldPid ?? "?")}→${String(latest.newPid ?? "?")} · 耗时 ${seconds} · interruptedTurns=${String(latest.interruptedTurns ?? "?")} · jsonl 末行：${tail}`,
+  };
+}
+
+/** jsonl 末行（文件几 KB，读整文件取最后一个非空行）。 */
+function lastLineOf(text: string | undefined): string | undefined {
+  if (text === undefined) return undefined;
+  return text.split("\n").filter((line) => line.trim() !== "").at(-1);
+}
+
+function lastRestartCheck(world: DoctorWorld): DoctorCheck {
+  const read = world.readTextFile;
+  if (read === undefined || !world.lifeosHome) {
+    return { id: "D9", state: "ok", evidence: "未提供家目录/读能力，跳过重启终态自检", advice: "—" };
+  }
+  const stateDir = join(world.lifeosHome, "state");
+  const summary = restartRecordSummary(
+    read(join(stateDir, "instance-restart-latest.json")),
+    lastLineOf(read(join(stateDir, "instance-restarts.jsonl"))),
+  );
+  return { id: "D9", state: summary.state, evidence: summary.evidence, advice: summary.state === "ok" ? "无需处理" : adviceOf.d9 };
+}
+
 /** 进程模式判定：supervised（父是 dev-supervisor）| bare。 */
-export function modeOf(world: DoctorWorld, pid: number): "supervised" | "bare" {
-  const parent = (world.parentCommandOf ?? parentCommandOfReal)(pid);
+export function modeOf(world: DoctorWorld, pid: number): "supervised" | "bare" {  const parent = (world.parentCommandOf ?? parentCommandOfReal)(pid);
   return parent !== undefined && parent.includes(SUPERVISOR_PATTERN) ? "supervised" : "bare";
 }
 

@@ -147,9 +147,9 @@ test("modeOf：父进程含 dev-supervisor → supervised；否则 bare", () => 
 test("真机 world 冒烟：createDoctorWorld 在本仓可跑（不 assert 状态，只 assert 结构）", () => {
   const world = createDoctorWorld({ repoRoot: process.cwd() });
   const report = runDoctor(world);
-  assert.equal(report.checks.length, 8, "D1–D8 八项（0088 加了 D8 写面正向自检）");
+  assert.equal(report.checks.length, 9, "D1–D9 九项（0088 加 D8 写面正向自检；0005 加 D9 最近一次重启终态）");
   for (const c of report.checks) {
-    assert.ok(["D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8"].includes(c.id), `未知检查 id ${c.id}`);
+    assert.ok(["D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9"].includes(c.id), `未知检查 id ${c.id}`);
     assert.ok(["ok", "warn", "fail"].includes(c.state));
     assert.ok(c.evidence.length > 0, `${c.id} 缺证据`);
   }
