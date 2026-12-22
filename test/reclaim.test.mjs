@@ -115,7 +115,7 @@ async function inventory(root) {
 
 const scopeOf = (result, scope) => result.scopes.find((entry) => entry.scope === scope);
 
-// ── R1 / R7：report 的判据与只读 ─────────────────────────────────────────
+// ── R1 / R7 / R8b：report 的判据与只读（含无阈值的汇总行） ─────────────────────────────────────────
 
 test("R1 report：tmp 有日期段且超龄 → 列入可删，并报出体积", async () => {
   const home = await freshHome("r1", { withTmp: true });
@@ -183,7 +183,7 @@ test("R2 tmp 无日期段：只在报告里列，apply 也不删", async () => {
   assert.ok(existsSync(archive), "无日期段的目录必须还在（A-R1 变异后这条会红）");
 });
 
-// ── R3：backups 保留 K 份 ───────────────────────────────────────────────
+// ── R3 / R3b / R5b：backups 保留 K 份（每 purpose）与 dry-run 同一判据 ───────────────────────────────────────────────
 
 test("R3 backup 7 份 + keep:5 → 删最旧 2 份、保留 5", async () => {
   const home = await freshHome("r3", { withBackup: true });
@@ -231,7 +231,7 @@ test("R5b dry-run 与 apply 同一套判据：dry-run 列的就是 apply 删的"
   assert.deepEqual(applied.deleted.map((entry) => entry.display), dry.deletable.map((entry) => entry.display));
 });
 
-// ── R4（A-R2 的锚点）：latest 目标拒绝删 ────────────────────────────────
+// ── S11（A-R2 的锚点）：latest 目标拒绝删 ────────────────────────────────
 
 test("R5 dry-run 不改盘：盘面指纹一个字节都不变（X1 硬要求）", async () => {
   const home = await freshHome("r5-dry", { withTmp: true, withBackup: true });
@@ -268,7 +268,7 @@ test("S11 latest 目标拒绝删（先换指）", async () => {
   assert.ok(existsSync(join(home, "backup", "daily", all[0])), "A-R2 变异后这条会红");
 });
 
-// ── R5：rehearsal 超龄 ──────────────────────────────────────────────────
+// ── R4：rehearsal 超龄 ──────────────────────────────────────────────────
 
 test("R4 rehearsal：超龄的删、没超龄的留；前缀之外的不碰", async () => {
   const home = await freshHome("r5");
@@ -346,7 +346,7 @@ test("R6b 树内符号链接只删链接本身：日期段目录里指向 state/
   assert.ok(existsSync(join(home, "state", "guest.db")), "链接指向的 state/ 必须原样在（不跟随）");
 });
 
-// ── R8：无默认值 ────────���───────────────────────────────────────────────
+// ── R8 / R8c：无默认值（apply）与参数分支 ────────────────────────────────────────
 
 test("R8 keep / olderThanDays 缺失：apply 直接拒，且不静默用默认值", async () => {
   const home = await freshHome("r8", { withTmp: true, withBackup: true });
@@ -392,7 +392,7 @@ test("R9 契约：scope 枚举恰好 tmp/rehearsal/backups，references 运行�
   assert.equal(result.status, "rejected");
 });
 
-// ── R10：中文路径 ───────────────────────────────────────────────────────
+// ── N1：中文路径 ───────────────────────────────────────────────────────
 
 test("N1 中文路径：tmp/工作/20260101 正常列入并删除", async () => {
   const home = await freshHome("r10", { withTmp: true });
@@ -404,7 +404,7 @@ test("N1 中文路径：tmp/工作/20260101 正常列入并删除", async () => 
   assert.ok(!existsSync(dir));
 });
 
-// ── snapshot 残留 / 命名约定 ────────────────────────────────────────────
+// ── R7b / R7c：snapshot 残留 / 命名约定 ────────────────────────────────────────────
 
 test("R7b report 列 snapshot 残留（.tmp-* / latest.new / 悬空 latest / .lock），且 apply 不删它们", async () => {
   const home = await freshHome("left", { withBackup: true });
@@ -459,7 +459,7 @@ test("S11b latest 旧形态（不是符号链接）→ 本 purpose 全部保留"
   assert.ok(backups.skipped.every((item) => item.reason.includes("latest")));
 });
 
-// ── 通用行为 ────────────────────────────────────────────────────────────
+// ── N2–N6、N11：通用行为（幂等 / 竞态 / 同一判据 / 审计 / 解析器） ────────────────────────────────────────────────────────────
 
 test("N2 apply 幂等：第二次跑没有可删项，状态仍 ok", async () => {
   const home = await freshHome("idem", { withTmp: true });
@@ -561,7 +561,7 @@ test("N6 解析器：日期段/时间戳只认合法日历（20260230、20261301
   assert.equal(parseSnapshotSegment("manual-20261220"), undefined);
 });
 
-// ── 工具层（真实入口） ──────────────────────────────────────────────────
+// ── N7–N10：工具层（真实入口）/ 审计落库 / 夹具自检 ──────────────────────────────────────────────────
 
 test("N7 工具登记：策略表 admin 档 + 可授予 + 真的注册 + 描述写明只读优先/references 不可用", async () => {
   assert.equal(policyOf("lifeos_reclaim")?.access, "admin", "删产物不可逆 → admin 档");
