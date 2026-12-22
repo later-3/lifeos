@@ -201,7 +201,7 @@
 
 | 区 | 内容 |
 |---|---|
-| `preamble` | `agent.json` 的 `name`/`description`/`kind` 一行（`你是 <name>（id: <id>；AI Agent|用户实体）。<description>`，Task 0004 · S1）+ `identity.md`（一起包 `<lifeos_identity>`）→ **替换** Pi 默认的"编码 agent"前言；`agent.json` 缺失/缺 name → 该行跳过 + warn，不阻断装配 |
+| `preamble` | `agent.json` 的 `name`/`description`/`kind` 一行（`你是 <name>（id: <id>；AI Agent|用户实体）。<description>`，Task 0004 · S1）+ **「你参与的小组」段**（Task 0004 · S2：`listMyGroups` 读索引、`resolveTaskDocDir` 还原路径，一行 `- <groupId> @ group.json 相对路径`，**不含成员**；无组/分片缺失或损坏→整段不出现）+ `identity.md`（一起包 `<lifeos_identity>`）→ **替换** Pi 默认的"编码 agent"前言；`agent.json` 缺失/缺 name → 该行跳过 + warn，不阻断装配 |
 | `lifeos_interaction_harness` | 协议正文 · 协议目录说明 · **规范层**（Agent 本身 → 共享 workspace → 共享项目 → Agent × 项目 → Task，逐层追加）· **当前 Task 的 `AGENTS.md` 与 `task.md`** 与类型规则（`task-types/<类型>/AGENTS.md`，只有指针指向的那一个）· **说明文件索引**（只列位置与内容，不注入正文）· 项目仓库 `AGENTS.md`（外部项目）。记忆规则并入协议 §3.11，不再单独注入 |
 | `lifeos_current_speaker` | 本轮发起方身份（Task 0014）：每轮从最新 `lifeos_turn_origin` 重算；Agent 轮带任务归属（Task 0052）：back 回执透传执行者当时的 `initiatorTaskId`，显示「· 回执自 task NNNN」，缺省不显示不猜；派活轮（Agent 轮且非回执）带回执要求（工具-120 · Task 0031）：`expectsReceipt` 为 required 写「完成后必须 back」，none/老 origin 写「不要求 + OR 判定」——两种情况都写，回执轮（`receipt:true`）不写；**定时任务轮（`kind:"schedule"`，T1）**写「本轮由定时任务触发……不是用户本人、也不是 Agent 派活；不要向发起方发回执（没有回执地址）；按消息里给出的 schedules.md 执行」，不渲染任何回执要求句与「另一个 Agent」措辞 |
 | `tools` / `rules` | Pi 默认渲染结果**原样回填**（不手写，自动跟随 Pi 更新）；`<docs>` 有意舍弃 |
