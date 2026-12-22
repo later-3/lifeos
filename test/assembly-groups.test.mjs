@@ -103,6 +103,27 @@ test("A8 跨项目：装配参数 workspace，条目属于 lifeos → 仍出现�
     "别的项目的组也要出现在 workspace 会话里");
 });
 
+// A9（reviewer 2026-12-22）：真实形状——文档在**工作区**里（taskDir 下多一层 home/ 嵌套）。
+// 直建目录的夹具一直没覆盖它；这里只多一层嵌套，断言路径与增量公式在真实形状下同样成立。
+test("A9 真实形状：文档在工作区嵌套目录下，路径与 delta 公式都成立", async () => {
+  const home = await freshHome();
+  const rel = join("agents", "lifeosagent", "projects", "workspace", "features", "f-default", "tasks", "0002-x");
+  const taskDir = join(home, rel);
+  const docDir = join(taskDir, "home", rel);
+  await mkdir(docDir, { recursive: true });
+  await writeFile(join(docDir, "task.md"), "# t\n\nID: 0002\n");
+  const before = (await buildPromptParts("lifeosagent", "workspace")).customPrompt;
+  await mkdir(join(home, "state", "groups", "by-agent"), { recursive: true });
+  await writeFile(shardPath(home), JSON.stringify([{ ...entryOf(0), groupId: "grp-real-abcd", taskId: "0002" }]));
+  const prompt = (await buildPromptParts("lifeosagent", "workspace")).customPrompt;
+  const line = prompt.split("\n").find((row) => row.startsWith("- grp-real-abcd @"));
+  assert.ok(line !== undefined, "真实形状也要出指针行");
+  assert.match(line, /tasks\/0002-x\/home\/agents\/lifeosagent\/projects\/workspace\/features\/f-default\/tasks\/0002-x\/group\.json$/,
+    "路径落在工作区文档根（taskDocRootOf 读侧能穿透）");
+  const expected = (`## 你参与的小组（路径相对 \`~/.lifeos\`）\n\n${line}\n\n`).length;
+  assert.equal(prompt.length - before.length, expected, "真实形状下增量公式仍逐字符成立");
+});
+
 // A7：分片损坏 → 不崩、按无组处理。
 test("A7 分片损坏：按无组处理，不抛", async () => {
   const home = await freshHome();
