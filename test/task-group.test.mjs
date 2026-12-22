@@ -168,6 +168,19 @@ test("G6 规则 2/3/6 与边界 5/6：两个 lead、用户当组长、成员不�
   ]), /duplicate_member: .*agent lifeosagent/);
 });
 
+// G9（reviewer 2026-12-22 可选小改）：create 在“自己不持有且谁也没有这条”时给 task_not_found，而不是 group_forbidden。
+test("G9 create 目标 task 根本不存在 → task_not_found（不是 403）", async () => {
+  await freshHome();
+  const tools = createAgentTools(ctxOf());
+  await assert.rejects(
+    () => byName(tools, "lifeos_group_create").execute("g9", {
+      projectId: "workspace", featureId: "f-default", taskId: "9999",
+      members: [{ kind: "agent", id: "lifeosagent", role: "lead" }],
+    }),
+    /task_not_found: workspace\/f-default\/9999 不存在/,
+  );
+});
+
 // G7：show 返回全文（任何人）；损坏文件 → 明确错误，不返回半份。
 test("G7 show：任何人可读全文；损坏 → group_invalid", async () => {
   const home = await freshHome();

@@ -3305,12 +3305,13 @@ export function createAgentTools(ctx: ToolContext) {
       // ① 先定位**自己**那条：命中即用，不进歧义判断（同 feature 同号是常态，见上方注释）。
       const ref = await ownGroupTask(projectId, params.featureId, params.taskId);
       if (ref === undefined) {
-        // ② 自己不持有它 → 扫一遍只为把 owner 写进 403 文案（写入永远不会落到这里）。
+        // ② 自己不持有它 → 扫一遍只为分清「别人的 task」与「压根没有这条」：
+        //    前者是 group_forbidden（写入永远不会落到这里），后者是 task_not_found（reviewer 2026-12-22 建议）。
         const hits = await scanGroupTasks(projectId, params.featureId, params.taskId);
-        const ownerText = hits.length === 0
-          ? `Task ${params.taskId} 不在你名下`
-          : `task owner = ${hits.map((hit) => hit.owner).join("、")}`;
-        throw new Error(`group_forbidden: 只有组长（${ownerText}）可以改小组，${ctx.agentId} 只读——让 owner 改，或由用户决定`);
+        if (hits.length === 0) {
+          throw new Error(`task_not_found: ${projectId}/${params.featureId.trim()}/${params.taskId} 不存在（含已归档 Agent）——确认 taskId 与 featureId`);
+        }
+        throw new Error(`group_forbidden: 只有组长（task owner = ${hits.map((hit) => hit.owner).join("、")}）可以改小组，${ctx.agentId} 只读——让 owner 改，或由用户决定`);
       }
       const existing = await readTaskGroup(ref.docDir);
       const current = "group" in existing ? existing.group : undefined;
