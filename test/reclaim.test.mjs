@@ -135,10 +135,17 @@ test("R7 report 只读：盘面（含 mtime）一个字节都不变，并输出�
   await put(join(home, "tmp", "ocr", "notes.txt"), "not a date segment\n");
   await addSnapshot(home, "daily", "20261201-100000", { ageDays: 20 });
   await put(join(home, "backup", "daily", "latest.new"), "");
-  const before = await inventory(home);
+  // rehearsal 在家目录的兄弟位置：指纹必须覆盖它，否则 R7 只证明了"home 没变"。
+  const rehearsal = join(dirname(home), "lifeos-rehearsal-20260101");
+  await put(join(rehearsal, "AGENTS.md"), "old\n");
+  await ageTree(rehearsal, 90);
+  const scopeRoot = dirname(home);
+  const before = await inventory(scopeRoot);
+  assert.ok(before.some((row) => row.includes("lifeos-rehearsal-20260101")), "指纹必须先证明自己看得见兄弟位置的 rehearsal");
   const result = await runReclaim({ home, request: { report: true, olderThanDays: 30, keep: 5 }, deps: { now: NOW } });
   assert.equal(result.status, "reported");
-  assert.deepEqual(await inventory(home), before, "report 不建目录、不动 mtime、不删");
+  assert.equal(scopeOf(result, "rehearsal").candidateCount, 1, "兄弟位置的 rehearsal 确实被扫到");
+  assert.deepEqual(await inventory(scopeRoot), before, "report 不建目录、不动 mtime、不删");
   assert.ok(scopeOf(result, "tmp").nonconforming.some((item) => item.display.endsWith("tmp/ocr/notes.txt")), "R7 要输出不符合约定的清单");
   assert.match(result.message, /不符合命名约定/);
   assert.match(result.message, /tmp\/ocr\/notes\.txt/);
@@ -156,6 +163,16 @@ test("R8b report 不带阈值：可删量明说未计算，末行不打「0 项 
   assert.match(result.message, /没有默认值/);
   // D2（P2 复核）：末行不能是「合计可删：0 项 / 0 B」——那与上一行自相矛盾。
   assert.match(result.message, /合计可删：未计算（缺阈值，没有默认值：tmp）/);
+  assert.doesNotMatch(result.message, /合计可删：0 项/);
+});
+
+test("R8d 混合态末行：已算的部分写出来，缺阈值的单独点名（P2 复核③）", async () => {
+  const home = await freshHome("r8d", { withTmp: true, withBackup: true });
+  await addTmp(home, "ocr", "20260101", { ageDays: 60 });
+  await addSnapshot(home, "daily", "20261201-100000", { ageDays: 20 });
+  // 给了 olderThanDays、没给 keep：tmp 算了（1 项），backups 缺阈值。
+  const result = await runReclaim({ home, request: { report: true, olderThanDays: 30 }, deps: { now: NOW } });
+  assert.match(result.message, /合计可删：未算全（已算 tmp 1 项 \/ [^；]+；缺阈值：backups）/);
   assert.doesNotMatch(result.message, /合计可删：0 项/);
 });
 
@@ -233,22 +250,30 @@ test("R5b dry-run 与 apply 同一套判据：dry-run 列的就是 apply 删的"
 
 // ── S11（A-R2 的锚点）：latest 目标拒绝删 ────────────────────────────────
 
-test("R5 dry-run 不改盘：盘面指纹一个字节都不变（X1 硬要求）", async () => {
+test("R5 dry-run 不改盘：盘面指纹一个字节都不变（X1 硬要求；含兄弟位置的 rehearsal）", async () => {
   const home = await freshHome("r5-dry", { withTmp: true, withBackup: true });
   await addTmp(home, "ocr", "20260101", { ageDays: 60 });
   await addSnapshot(home, "daily", "20261201-100000", { ageDays: 20 });
   await addSnapshot(home, "daily", "20261202-100000", { ageDays: 19 });
   await pointLatest(home, "daily", "20261202-100000");
-  const before = await inventory(home);
+  // rehearsal 候选不在 home 里（在家目录的兄弟位置）：指纹必须覆盖它，否则 R5 只守住了半个盘面。
+  const rehearsal = join(dirname(home), "lifeos-rehearsal-20260101");
+  await put(join(rehearsal, "AGENTS.md"), "old\n");
+  await ageTree(rehearsal, 90);
+  const scopeRoot = dirname(home);
+  const before = await inventory(scopeRoot);
+  assert.ok(before.some((row) => row.includes("lifeos-rehearsal-20260101")), "指纹必须先证明自己看得见兄弟位置的 rehearsal（否则 R5 是假断言）");
+
   const dry = await runReclaim({ home, request: { scope: "tmp", olderThanDays: 30 }, deps: { now: NOW } });
   assert.equal(dry.status, "planned");
   assert.equal(dry.deletable.length, 1, "dry-run 必须列出会删什么");
-  assert.deepEqual(await inventory(home), before, "dry-run 不建目录、不动 mtime、不删");
+  assert.deepEqual(await inventory(scopeRoot), before, "dry-run 不建目录、不动 mtime、不删");
 
-  // 不带阈值的全 scope dry-run：同样一个字节都不改。
+  // 不带阈值的全 scope dry-run（含 rehearsal）：同样一个字节都不改。
   const bare = await runReclaim({ home, request: { apply: false }, deps: { now: NOW } });
   assert.equal(bare.status, "planned");
-  assert.deepEqual(await inventory(home), before, "不带阈值的 dry-run 同样不改盘");
+  assert.equal(scopeOf(bare, "rehearsal").candidateCount, 1, "兄弟位置的 rehearsal 确实被扫到");
+  assert.deepEqual(await inventory(scopeRoot), before, "不带阈值的 dry-run 同样不改盘");
 });
 
 test("S11 latest 目标拒绝删（先换指）", async () => {

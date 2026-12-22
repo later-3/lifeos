@@ -683,15 +683,22 @@ function planMessage(plan: ReclaimPlan, input: ReclaimInput): string {
 
   // 只有"有候选却没给阈值"的 scope 才值得点名；0 候选的 scope 计不计算都改不了结果。
   const uncomputed = plan.scopes.filter((report) => !report.missing && !report.computed && report.candidateCount > 0);
+  // 已算且真算出东西的 scope（0 候选的不往末行堆，否则"已算 rehearsal 0 项"只是噪声）。
+  const computedScopes = plan.scopes.filter((report) => !report.missing && report.computed && (report.candidateCount > 0 || report.deletable.length > 0));
   if (uncomputed.length > 0) {
-    lines.push(`说明：${uncomputed.map((report) => report.scope).join(" / ")} 未给阈值，可删量未计算。`
+    lines.push(`说明：${uncomputed.map((report) => report.scope).join(" / ")} 未给阈值，那一部分未计算。`
       + "阈值没有默认值（§3.13）；补上再跑一次，`apply` 时才真的删。");
   }
   if (plan.mode !== "apply") {
     // D2（P2 复核）：缺阈值时不能打"合计 0 项 / 0 B"——那与上一行"未计算"自相矛盾。
-    lines.push(uncomputed.length > 0
-      ? `合计可删：未计算（缺阈值，没有默认值：${uncomputed.map((report) => report.scope).join(" / ")}）`
-      : `合计可删：${plan.deletable.length} 项 / ${formatBytes(plan.deletableBytes)}（未动盘；要删加 apply:true，且必须给 scope 与阈值）`);
+    // 混合态（P2 复核③）：已算的部分要写出来，缺的单独点名；既不得用 0 冒充，也不得丢掉已算的。
+    if (uncomputed.length === 0) {
+      lines.push(`合计可删：${plan.deletable.length} 项 / ${formatBytes(plan.deletableBytes)}（未动盘；要删加 apply:true，且必须给 scope 与阈值）`);
+    } else if (computedScopes.length === 0) {
+      lines.push(`合计可删：未计算（缺阈值，没有默认值：${uncomputed.map((report) => report.scope).join(" / ")}）`);
+    } else {
+      lines.push(`合计可删：未算全（已算 ${computedScopes.map((report) => `${report.scope} ${report.deletable.length} 项 / ${formatBytes(report.deletableBytes)}`).join("；")}；缺阈值：${uncomputed.map((report) => report.scope).join(" / ")}）`);
+    }
   }
   return lines.join("\n");
 }
