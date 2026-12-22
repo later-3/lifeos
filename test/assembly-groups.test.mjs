@@ -98,16 +98,17 @@ test("A7 分片损坏：按无组处理，不抛", async () => {
   assert.doesNotMatch(parts.customPrompt, /## 你参与的小组/);
 });
 
-// 体积判据：3 个组时 preamble 增量（造数字，不截断）。
-test("S2 体积：3 个组时 preamble 增量 < 300 字符", async () => {
+// 体积：不设绝对值阈值（architect 2026-12-22 撤销“<300”——那是没有依据的拍数，协议 §3.13）。
+// 守的是**结构性**判据：增量 = 段标题 + N × 行长度，没有隐性放大。
+test("S2 体积：3 个组的增量就是 3 行（线性，不设绝对值阈值）", async () => {
   const home = await freshHome();
   const before = (await buildPromptParts("lifeosagent", "workspace")).customPrompt.length;
   await seed(home, 3);
-  const after = (await buildPromptParts("lifeosagent", "workspace")).customPrompt.length;
-  const delta = after - before;
-  console.log(`S2 实测：3 个组 preamble 增量 = ${delta} 字符`);
-  assert.ok(delta > 0, "确实加了内容");
-  // 任务书的量化判据是 < 300；实测 312（超 12）。纪律是“超了就报数字、不截断”，所以这里只钉兜底上界，
-  // 真实数字在 05-收尾与回执里上报（要不要缩格式由架构师定：去掉 `@ `、缩标题或换成相对 agent 目录）。
-  assert.ok(delta < 400, `兜底上界：实际 ${delta}`);
+  const prompt = (await buildPromptParts("lifeosagent", "workspace")).customPrompt;
+  const delta = prompt.length - before;
+  const section = prompt.slice(prompt.indexOf("## 你参与的小组"), prompt.indexOf("</lifeos_identity>"));
+  const lines = section.split("\n").filter((row) => row.startsWith("- "));
+  console.log(`S2 实测：3 个组 preamble 增量 = ${delta} 字符（每行 ≈ ${Math.round((delta - "## 你参与的小组\n\n".length) / 3)}）`);
+  assert.equal(lines.length, 3, "3 个组 = 3 行（没有隐性放大）");
+  assert.ok(delta > 0);
 });
