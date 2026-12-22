@@ -23,6 +23,7 @@ import { recordAudit } from "./guest/audit.ts";
 import { log } from "./logging.ts";
 import { resolveHome } from "./home.ts";
 import { dirtyMessageOf, dirtyPathsIn } from "./task-merge.ts";
+import { failureDetailOf } from "./worktree-identity.ts";
 import {
   HOME_DIR, boundProjectsOf, createHomeWorktree, homeWorktreeBranchOf, isRegisteredWorktree, withRepoLock,
 } from "./task-worktree.ts";
@@ -312,12 +313,13 @@ export async function gitRmInTask(input: GitRmInput): Promise<GitRmResult> {
     try {
       return await runInTask(input, task, root, scope.paths, reason);
     } catch (error) {
-      const detail = error instanceof Error ? error.message.split("\n")[0] ?? "" : String(error);
+      // backend 2.24：失败原因带子进程的原生 stderr，不能只剩 `Command failed: …` 一行。
+      const detail = failureDetailOf(error);
       void log.error("task-git-rm", "execute", "删除失败", {
         agentId: input.callerId,
         details: { task: `${task.agentId}/${task.featureId}/${task.taskId}`, reason: detail.slice(0, 200) },
       });
-      return { ok: false, status: "failed", task, message: `删除没有完成：${detail.slice(0, 400)}` };
+      return { ok: false, status: "failed", task, message: `删除没有完成：${detail}` };
     }
   });
 }
