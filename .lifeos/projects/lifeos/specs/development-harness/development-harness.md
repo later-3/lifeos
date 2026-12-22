@@ -140,6 +140,9 @@
 
 - **必须** 不在主区直接改：文档改 `<taskDir>/home/…`，代码改 `<taskDir>/repo/…`；主区 `git status` 应恒为空。
 - **必须** 合并只由用户触发（检视通过）：`git -C <仓> merge --no-ff <分支>` → `git worktree remove` → `git worktree prune`。冲突就停，不替用户解。
+- **必须** 合并前**工作区与主区都干净**（含 untracked）：不干净就拒绝（`worktree-dirty` / `main-dirty` + `dirtyFiles`），
+  文案点名「请 `<agentId>` 在自己工作区 `git add … && git commit`」（2026-12-22 · P1′ 取消「合入前存档」：
+  旧实现会在合入前 `git add -A` 把 untracked 一起带进主区，真出过事——一次合并收进了 `.probe.md` 与 `projects/` 副本）。
 - **必须** 家目录工作区按 Agent 可见范围裁剪（协议 §3.7）：自己的 + 共享 workspace + 绑定的 project；其他 Agent 与未绑定 project 不在里面。绑定关系变了要重算裁剪。
 
 **提交署名**（2026-11-16 增补，协议 §3.7「提交与署名」）：

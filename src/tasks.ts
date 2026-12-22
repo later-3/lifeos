@@ -693,8 +693,9 @@ export async function ensureDefaultTask(ctx: TaskContext): Promise<TaskSummary> 
  * 分片落在主区时，以系统身份只提交这一条路径（架构规范 2.8：程序写进主区的数据当场收干净）。
  *
  * 只处理「文档读根就是主区」这一档：
- * - 有家目录工作区的默认 Task，分片写在工作区（`docPath !== path`），由合并时的「合入前存档」收尾，
- *   不在主区留痕；这里**不碰**（否则会拿主区里不存在的路径去 add，白报一次失败）。
+ * - 有家目录工作区的默认 Task，分片写在工作区（`docPath !== path`），**不归这里管**：
+ *   合并不再存档（2026-12-22 · P1′），那一份得由该 Agent 在合并前自己提交，否则会报 `worktree-dirty`；
+ *   这里不碰（否则会拿主区里不存在的路径去 add，白报一次失败）。
  * - 家目录不是 git 仓时没有合并可谈（`mergeWorktree` 也无从进行），不产生提交。
  *
  * 每次都调，而不是只在「本次新建了文件」时调：`commitMainPaths` 无改动时是 no-op，
@@ -727,7 +728,8 @@ async function commitShardInMain(
  * **程序写主区 → 当场收干净**（架构规范 2.8）：默认 Task 没有家目录工作区时（存量形态，
  * 也是合并后工作区被删的稳态），`docPath` 就是主区；分片写完必须立刻以系统身份提交这一条路径，
  * 否则 `mergeWorktree` 的 `git status --porcelain` 会把它算脏，下一次合并直接报 `dirty`（缺陷 H6）。
- * 有工作区时写工作区、不在主区留痕，不归本函数提交（工作区那条由「合入前存档」收尾）。
+ * 有工作区时写工作区、不在主区留痕，不归本函数提交（那一份由 Agent 在合并前自己提交：
+ * 合并不再存档，P1′）。
  * 失败不阻断：内容已经写下，原因走 `commitSkipped` + 日志（backend 2.9）。
  */
 export async function ensureDailyShard(

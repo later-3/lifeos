@@ -6,19 +6,27 @@
 //   <taskDir>/repo/  → 被开发项目仓的 main
 //
 // 四条纪律（都在实测里踩过）：
-// 1. **主区必须干净**才合并：main 有未提交改动时 git 会拒绝，硬合会把没提交的东西卷进去。
+// 1. **两侧都必须干净**才合并（含 untracked）：main 有未提交改动时 git 会拒绝，硬合会把没提交的东西卷进去。
 // 2. **冲突就回滚并报出来**，不替用户解：`git merge --abort` 把仓恢复原样，再把冲突文件列出来。
 //    留下一个冲突中的仓，用户下一次操作全是坑。
 // 3. **先合、后删工作区**：合完再 `worktree remove --force` + `prune`；反过来会把还没合的东西删掉。
 // 4. 一个源失败**不影响另一个源**：两个仓互不相干，把各自结果原样报出来，不隐瞒。
-// 5. **`agent.json` 的 `tools` 变了就不合**（护栏，2026-12-09）：工作区里的 `agent.json` 是可编辑的，
-//    「合入前存档」会把它提交，再合进主区就当场生效。改工具权限的正道是 `lifeos_agent_grant`（直接落主区），
-//    不是绕经工作区合并；命中时这一源 blocked、不 merge、不删工作区，交给用户决定下一步。
+// 5. **`agent.json` 的 `tools` 变了就不合**（护栏，2026-12-09）：改工具权限的正道是 `lifeos_agent_grant`
+//    （直接落主区），不是绕经工作区合并；命中时这一源 blocked、不 merge、不删工作区，交给用户决定下一步。
+//
+// **不再「合入前存档」**（2026-12-22 · feature f-b75pwn5nnrer · P1′）：旧实现在 merge 前跑
+// `git add -A` + 自动 commit，把工作区里**所有** untracked 一起合进主区——2026-12-21 一次合并因此把
+// `.probe.md` 与一份 `projects/` 副本（提交 `43e0a946`，3 文件 +97 行）收进 main。
+// 为什么不是「缩小 add 范围」（`git add -u`）：新 Task 的**整个目录都是 untracked**，`add -u` 暂存为空
+// → 提交无事 → `merge` 返回 0 → `worktree remove --force` → **文档消失还报成功**。
+// 所以现在：不干净就**拒**（`worktree-dirty` / `main-dirty` + `dirtyFiles`），并在文案里写清谁该在
+// 哪个目录提交——Life Agent 写不进别人的工作区（`src/sandbox/profile.ts:208-236`）。
 import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { promisify } from "node:util";
-import { HOME_DIR, REPO_DIR, removeWorktree } from "./task-worktree.ts";
+import { MARKER_FILE, HOME_DIR, REPO_DIR, removeWorktree } from "./task-worktree.ts";
+import { resolveHome } from "./home.ts";
 import { resetWriteGuardCaches } from "./write-guard.ts";
 
 const run = promisify(execFile);
@@ -30,14 +38,20 @@ export type MergeStep = {
   /** 分支名。 */
   branch?: string;
   /**
-   * merged = 已合入并删除工作区；skipped = 本来就没有；conflict = 冲突已回滚；dirty = 主区不干净；
+   * merged = 已合入并删除工作区；skipped = 本来就没有；conflict = 冲突已回滚；
+   * main-dirty = 主区有未提交改动；worktree-dirty = 工作区有未提交改动（**含 untracked**）；
    * blocked = 差异改过 `agent.json` 的 `tools`（护栏；不 merge、不删工作区）；failed = 其他错误。
+   *
+   * `dirty` 已拆成两个（2026-12-22 · P1′）：一个词同时表示「主区脏」与「工作区脏」，
+   * 用户看到 `dirty` 不知道该去哪提交。拆分是**删掉旧词**，不是加别名。
    */
-  status: "merged" | "skipped" | "conflict" | "dirty" | "blocked" | "failed";
-  /** 给人看的一句话。 */
+  status: "merged" | "skipped" | "conflict" | "main-dirty" | "worktree-dirty" | "blocked" | "failed";
+  /** 给人看的一段话：哪些文件、谁该提交、怎么提交（拒绝时三样都要有）。 */
   message: string;
   /** conflict 时的冲突文件（相对路径）。 */
   conflicts?: string[];
+  /** main-dirty / worktree-dirty 时的脏文件（相对路径，按 `git status` 的输出顺序；rename 两侧都列）。 */
+  dirtyFiles?: string[];
 };
 
 export type MergeResult = { ok: boolean; steps: MergeStep[] };
@@ -179,39 +193,172 @@ async function repoOf(worktree: string): Promise<string | undefined> {
   }
 }
 
-/** 合并一个工作区：主区干净 → merge --no-ff → 删工作区。冲突则回滚并报冲突文件。 */
-export async function mergeWorktree(kind: "project" | "home", worktree: string): Promise<MergeStep> {
+/**
+ * `git status --porcelain -z -uall` 的输出 → 脏文件清单（相对路径，保持 git 给的顺序）。
+ *
+ * 为什么用 `-z` 而不是按行切：**路径里可以有空格、中文、引号、制表符、换行**。非 `-z` 的格式
+ * 会给这类路径加双引号 + C 转义（实测 `?? "探针 文件.md"`、`"has\"quote.md"`），要拿回原名
+ * 就得自己实现一遍 unquote；`-z` 是 git 官方给机器用的格式：字段用 NUL 分隔、**不做任何引号与转义**。
+ *
+ * 三个细节都是实测的：
+ * - 每项是「两个状态字节 + 一个空格 + 路径」：不能 `trim()` 后按空格切（` M` 的前导空格是信息）。
+ * - rename / copy 的项后面**紧跟**一个裸字段，是被改前的路径（`-z` 把顺序倒成 `to` 先、`from` 后）；
+ *   两侧都列——`old` 的删除与 `new` 的新增都是待提交内容（一条 `git add -- <old> <new>` 收干净）。
+ * - 调用方必须带 `-uall`：默认 `-unormal` 把整个未跟踪目录折成一项，清单里就没有文件名可 add。
+ */
+export function dirtyPathsOf(porcelainZ: string): string[] {
+  const paths: string[] = [];
+  const fields = porcelainZ.split("\0");
+  for (let index = 0; index < fields.length; index += 1) {
+    const field = fields[index];
+    if (field === undefined || field.length < 4) continue;   // 末尾 NUL 后的空串、字段残缺的残行
+    const status = field.slice(0, 2);
+    const path = field.slice(3);
+    if (!status.startsWith("R") && !status.startsWith("C")) {
+      paths.push(path);
+      continue;
+    }
+    const from = fields[index + 1] ?? "";
+    index += 1;
+    if (from !== "") paths.push(from);
+    paths.push(path);
+  }
+  return paths;
+}
+
+/**
+ * 一个目录当前是否干净：`git status --porcelain -z -uall` 的脏路径。
+ * 读不到状态时返回 `undefined`（**不当干净**）——“不知道”与“没有改动”必须是两回事。
+ */
+async function dirtyPathsIn(dir: string): Promise<string[] | undefined> {
+  try {
+    return dirtyPathsOf(await git(dir, ["status", "--porcelain", "-z", "-uall"]));
+  } catch {
+    return undefined;
+  }
+}
+
+/** 一格能直接粘进终端的壳参数（含空格/中文/`$` 都加引号）。 */
+function shellPath(path: string): string {
+  return /^[A-Za-z0-9_./@+=:,-]+$/.test(path) ? path : `"${path.replace(/(["\\$`])/g, "\\$1")}"`;
+}
+
+/** 文案里最多列多少个文件（`dirtyFiles` 本身不截断；这里只控消息长度）。 */
+const MESSAGE_FILE_LIMIT = 30;
+
+/**
+ * 拒绝文案（`worktree-dirty` / `main-dirty` 共用骨构）：**哪些文件 / 谁该提交 / 怎么提交**。
+ *
+ * 三样缺一，用户就得再问一轮；而 Life Agent 写不进别人的工作区（`src/sandbox/profile.ts:208-236`），
+ * 不点名到具体 agentId，它只能回一句“提不了”。
+ *
+ * 导出是为了让文案可**穷举单测**（backend 2.7：纯函数出独立模块、可测），
+ * 而不是让每个入口各自拼一遍（那样改一处忘一处）。
+ */
+export function dirtyMessageOf(
+  scope: "worktree" | "main",
+  dir: string,
+  files: string[],
+  owner: string | undefined,
+): string {
+  const shown = files.slice(0, MESSAGE_FILE_LIMIT).map((file) => `  ${file}`);
+  if (files.length > MESSAGE_FILE_LIMIT) shown.push(`  …另有 ${files.length - MESSAGE_FILE_LIMIT} 个（完整清单见 dirtyFiles）`);
+  const added = files.map(shellPath).join(" ");
+  const who = owner === undefined ? "该 Task 的属主 Agent" : owner;
+  const sign = owner === undefined ? "" : ` -c user.name=${owner} -c user.email=${owner}@lifeos.local`;
+  const where = scope === "worktree" ? "自己的工作区" : "主区（或该 Task 所属项目的仓）";
+  const head = scope === "worktree"
+    ? "工作区有未提交的改动（含未跟踪文件），拒绝合并——`git merge` 只认**提交**；\n"
+      + "而删工作区会把未提交的内容一起删掉，所以这里什么都不做。"
+    : "主区有未提交的改动，拒绝合并——`git merge` 会拒绝，硬合会把它们卷进去。";
+  return [
+    head,
+    `未提交的文件（${String(files.length)}）：`,
+    ...shown,
+    `下一步：请 ${who} 在${where} \`git add … && git commit\`（Life Agent 写不进别人的工作区）：`,
+    `  cd ${shellPath(dir)}`,
+    `  git add -- ${added}`,
+    `  git${sign} commit -m "…"`,
+  ].join("\n");
+}
+
+/** 工作区的属主：marker（建工作区的动作写的机器可读事实）优先，不为旧形态猜路径名。 */
+async function ownerOfWorktree(worktree: string): Promise<string | undefined> {
+  const raw = await fs.readFile(join(worktree, MARKER_FILE), "utf8").catch(() => undefined);
+  if (raw === undefined) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== "object") return undefined;
+    const agentId = (parsed as { agentId?: unknown }).agentId;
+    return typeof agentId === "string" && agentId.trim() !== "" ? agentId.trim() : undefined;
+  } catch {
+    return undefined;   // marker 坏了就当作没有：文案退成“该 Task 的属主 Agent”，不报错
+  }
+}
+
+/** `taskDir`（`<home>/agents/<agentId>/projects/<pid>/features/<fid>/tasks/<dir>`）→ agentId。 */
+function ownerOfTaskDir(taskDir: string): string | undefined {
+  const prefix = join(resolveHome(), "agents") + sep;
+  if (!taskDir.startsWith(prefix)) return undefined;
+  const [agentId] = taskDir.slice(prefix.length).split(sep);
+  return agentId === undefined || agentId === "" ? undefined : agentId;
+}
+
+/**
+ * 合并一个工作区：两侧干净 → merge --no-ff → 删工作区。冲突则回滚并报冲突文件。
+ *
+ * 顺序是硬约束：**先拒脏（工作区 → 主区）→ 再实体护栏（`agent.json`）→ 才 merge**。
+ * 先护栏再拒脏的话，脏工作区会得到“工具权限变了”这个错误提示——而用户真正要做的是提交
+ *（M7 守着这个顺序）。
+ *
+ * @param ownerHint 工作区没 marker 时的属主候选（`mergeTask` 从 taskDir 算出来）。
+ */
+export async function mergeWorktree(kind: "project" | "home", worktree: string, ownerHint?: string): Promise<MergeStep> {
   const repo = await repoOf(worktree);
   if (repo === undefined) return { kind, worktree, status: "failed", message: "读不到这个工作区所属的仓" };
   const branch = (await git(worktree, ["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => "")).trim();
   if (branch === "" || branch === "HEAD") return { kind, worktree, status: "failed", message: "工作区没有分支（detached HEAD），不知道该合什么" };
+  const owner = (await ownerOfWorktree(worktree)) ?? ownerHint;
 
-  // 先把工作区里未提交的改动存档：`git merge` 只认**提交**，而 Agent 平时不一定提交。
-  // 不存档的后果有两个，且都很糟：合并“合了个空”，而 `worktree remove --force` 会把那些
-  // 未提交的改动一起删掉——用户检视过、点过确认的内容就没了。
-  const worktreeDirty = (await git(worktree, ["status", "--porcelain"]).catch(() => "")).trim();
-  if (worktreeDirty !== "") {
-    await git(worktree, ["add", "-A"]);
-    await git(worktree, [
-      "-c", "user.name=Life OS", "-c", "user.email=lifeos@localhost",
-      "commit", "-q", "-m", "chore: 合入前存档（自动）",
-    ]);
+  /*
+   * 脏门（2026-12-22 · P1′）：`git merge` 只认**提交**。旧实现在这里跑 `git add -A` 自动存档，
+   * 于是工作区里的 untracked 垃圾一起进主区（提交 `43e0a946`）；而“少存档”（`add -u`）更糟：
+   * 新 Task 整个目录 untracked → 暂存为空 → 提交无事 → merge 返回 0 → `worktree remove --force`
+   * → **文档消失还报成功**。所以两侧都必须**完全干净**（含 untracked）：不干净就拒，且什么都不动。
+   */
+  const worktreeDirty = await dirtyPathsIn(worktree);
+  if (worktreeDirty === undefined) {
+    return { kind, worktree, branch, status: "failed", message: "读不到工作区的 git 状态（它还是个合法的检出吗？）" };
+  }
+  if (worktreeDirty.length > 0) {
+    return {
+      kind, worktree, branch, status: "worktree-dirty",
+      message: dirtyMessageOf("worktree", worktree, worktreeDirty, owner),
+      dirtyFiles: worktreeDirty,
+    };
   }
 
-  // 护栏（2026-12-09）：工作区里改过的 `agent.json` 已经在上面被存档成一个提交，现在比较
-  // 「基线（merge-base）」与「分支 HEAD」两棵树。命中就这一源 blocked：不 merge、不删工作区。
-  // 位置硬约束：在存档之后（未提交的改动也看得见）、`git merge` 之前（不能先把事情做了再报）。
+  const mainDirty = await dirtyPathsIn(repo);
+  if (mainDirty === undefined) {
+    return { kind, worktree, branch, status: "failed", message: "读不到主区的 git 状态（仓还完整吗？）" };
+  }
+  if (mainDirty.length > 0) {
+    return {
+      kind, worktree, branch, status: "main-dirty",
+      message: dirtyMessageOf("main", repo, mainDirty, owner),
+      dirtyFiles: mainDirty,
+    };
+  }
+
+  // 护栏（2026-12-09）：比较「基线（merge-base）」与「分支 HEAD」两棵树。命中就这一源 blocked：
+  // 不 merge、不删工作区。位置硬约束：在脏门**之后**（到这里的改动全部已提交，两棵树就是全部事实）、
+  // `git merge` 之前（不能先把事情做了再报）。
   const base = (await git(repo, ["merge-base", "HEAD", branch]).catch(() => "")).trim();
   if (base !== "") {
     const changes = await agentToolsChangesOf(repo, base, branch);
     if (changes.length > 0) {
       return { kind, worktree, branch, status: "blocked", message: blockedMessageOf(changes) };
     }
-  }
-
-  const dirty = (await git(repo, ["status", "--porcelain"]).catch(() => "")).trim();
-  if (dirty !== "") {
-    return { kind, worktree, branch, status: "dirty", message: "主区有未提交的改动，先处理再合并（git 会拒绝，硬合会把它们卷进去）" };
   }
 
   try {
@@ -243,11 +390,13 @@ export async function mergeTask(taskDir: string): Promise<MergeResult> {
   const steps: MergeStep[] = [];
   const home = join(taskDir, HOME_DIR);
   const project = join(taskDir, REPO_DIR);
+  // 拒绝文案里要点名“请谁去提交”——Life Agent 写不进别人的工作区。
+  const owner = ownerOfTaskDir(taskDir);
 
-  if (await isDir(project)) steps.push(await mergeWorktree("project", project));
+  if (await isDir(project)) steps.push(await mergeWorktree("project", project, owner));
   else steps.push({ kind: "project", status: "skipped", message: "这个 Task 没有项目工作区（repo/）" });
 
-  if (await isDir(home)) steps.push(await mergeWorktree("home", home));
+  if (await isDir(home)) steps.push(await mergeWorktree("home", home, owner));
   else steps.push({ kind: "home", status: "skipped", message: "这个 Task 没有家目录工作区（home/）" });
 
   const ok = steps.every((step) => step.status === "merged" || step.status === "skipped");

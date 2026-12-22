@@ -1127,10 +1127,36 @@ export type TaskCandidateView = {
  */
 export type MergeStepView = {
   kind: "project" | "home";
-  status: "merged" | "skipped" | "conflict" | "dirty" | "blocked" | "failed";
+  /**
+   * `main-dirty` / `worktree-dirty` 是 2026-12-22 从旧的 `dirty` 拆出来的：
+   * 一个词同时指“主区脏”与“工作区脏”，用户不知道该去哪里提交。
+   */
+  status: "merged" | "skipped" | "conflict" | "main-dirty" | "worktree-dirty" | "blocked" | "failed";
   message: string;
   conflicts?: string[];
+  /** main-dirty / worktree-dirty 时的脏文件（后端的机器清单；渲染以 `message` 为准）。 */
+  dirtyFiles?: string[];
 };
+
+/**
+ * 状态 → 给人看的词。**穷举 switch + `never` 兜底**：后端加一型而这里没跟上时，
+ * `tsc` 当场红（旧写法是把 status 直接插进字符串，加一型静默变成一个看不懂的英文词）。
+ */
+export function mergeStatusLabel(status: MergeStepView["status"]): string {
+  switch (status) {
+    case "merged": return "已合入";
+    case "skipped": return "无工作区";
+    case "conflict": return "冲突已回滚";
+    case "main-dirty": return "主区有未提交改动，已拒绝";
+    case "worktree-dirty": return "工作区有未提交改动，已拒绝";
+    case "blocked": return "改过 agent.json 的工具权限，已拒绝";
+    case "failed": return "失败";
+    default: {
+      const exhaustive: never = status;
+      return exhaustive;
+    }
+  }
+}
 
 type MergeButtonState = {
   phase: "idle" | "confirm" | "running";
@@ -2989,7 +3015,7 @@ export function ReviewPanel({ taskDir, data, loading, failed, onReload, onClose,
           {merge.result.steps.map((step) => (
             <div key={step.kind} className="mt-0.5">
               <span className="font-mono">{step.kind === "project" ? "项目仓" : "家目录仓"}</span>
-              {" · "}{step.status}{" · "}{step.message}
+              {" · "}{mergeStatusLabel(step.status)}{" · "}{step.message}
               {step.conflicts !== undefined && step.conflicts.length > 0 && (
                 <span className="ml-1 font-mono text-ink-500">{step.conflicts.slice(0, 5).join(", ")}{step.conflicts.length > 5 ? " …" : ""}</span>
               )}

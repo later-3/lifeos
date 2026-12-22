@@ -689,9 +689,9 @@ test("P5-3 已合并（工作区摘除）：taskDocRootOf 返回主区", async (
   // 真要断言"合并后有文档"，必须真跑 mergeTask，那会违反"不真合并任何 Task"。
 });
 
-test("P5-V3 旧形态的合并前置判据仍生效：主区脏 → status=dirty（不真合并）", async () => {
+test("P5-V3 旧形态的合并前置判据仍生效：主区脏 → status=main-dirty（不真合并）", async () => {
   // 纪律 4：**不真合并任何 Task**。这里只验合并的**前置判据**——主区不干净时
-  // `mergeWorktree` 必须返回 `dirty` 并且**不动工作区**（不提交、不删除）。
+  // `mergeWorktree` 必须返回 `main-dirty` 并且**不动工作区**（不提交、不删除）。
   const home = await gitHome();
   const created = await createTask(ctx, { title: "合并前置", type: "general", category: "G" });
   assert.ok(!("code" in created), JSON.stringify(created));
@@ -701,6 +701,11 @@ test("P5-V3 旧形态的合并前置判据仍生效：主区脏 → status=dirty
   // 前提：工作区是活的 git 检出
   assert.equal(await (await import("node:fs/promises")).stat(join(wt, ".git")).then(() => true, () => false), true);
 
+  // 工作区先收干净（旧形态靠合并前的自动存档，随 P1′ 废弃）：
+  // 不然先命中的是 worktree-dirty，测不到“主区脏”这一态。
+  await git(wt, ["add", "-A"]);
+  await git(wt, ["commit", "-q", "-m", "Task 文档"]);
+
   // 把主区弄脏（这就是"主区必须干净才合并"要拦的状态）。
   // 注意 `users/` 在安装骨架里不一定存在——先建目录，否则是 ENOENT 而不是"主区脏"。
   await (await import("node:fs/promises")).mkdir(join(home, "users"), { recursive: true });
@@ -708,11 +713,12 @@ test("P5-V3 旧形态的合并前置判据仍生效：主区脏 → status=dirty
 
   const { mergeWorktree } = await import("../src/task-merge.ts");
   const step = await mergeWorktree("home", wt);
-  assert.equal(step.status, "dirty", `主区脏时必须返回 dirty，实际：${step.status} / ${step.message}`);
+  assert.equal(step.status, "main-dirty", `主区脏时必须返回 main-dirty，实际：${step.status} / ${step.message}`);
+  assert.ok((step.dirtyFiles ?? []).includes("users/dirty-probe.md"), JSON.stringify(step.dirtyFiles));
 
-  // 关键：**工作区没被删除**（dirty 是"什么都不做"，不是"合到一半"）
+  // 关键：**工作区没被删除**（拒绝是"什么都不做"，不是"合到一半"）
   assert.equal(await (await import("node:fs/promises")).stat(wt).then((s) => s.isDirectory(), () => false), true,
-    "dirty 时不该删除工作区");
+    "main-dirty 时不该删除工作区");
   // 主区仍然是脏的（没被"顺手提交"）。
   // `-uall` 不能省：`users/` 整目录未跟踪时默认只显示 `?? users/`，
   // 断言文件名会恒假（同一族坑：这是第四次，前三次是空集断言 / quotePath / 弱子串断言）。
