@@ -43,6 +43,9 @@
 - 开发类（`development`）：A 改产品行为、B 改协作规范、C 只出结论；必需文档见模板 `template.json`；
 - 普通类（`general`）：只有背景与步骤，没有 `log.md`；
 - 日常类（`daily`）只属于默认 Task，由系统维护，不手动新建。
+- **开工前核基座**（必须）：工作区是**建 Task 那一刻**的提交；如果本 Task 依赖别的阶段（如 P1′ 合入 main），
+  先跑 `git log --oneline -3 main` 与 `git merge-base --is-ancestor main HEAD` 确认已包含它，否则**先 rebase 再写**。
+  反例见案例 C541：靠「文件里有、函数在」判断依赖是否已就位，写了两小时才发现基座早于前置阶段。
 
 ## 4 装配：这些内容怎样进入 Agent 的 prompt（协议 §9）
 
