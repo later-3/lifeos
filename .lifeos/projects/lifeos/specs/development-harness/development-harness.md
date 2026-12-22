@@ -99,6 +99,7 @@
 
 - **必须** 不占、不 kill、不写主实例的三样东西：43120/5173、`~/.lifeos`、主 worktree。冲突时改开发实例自己的一侧。
 - **必须** 开发实例四件套齐全才算隔离：worktree + 独立 `LIFEOS_HOME` + 独立端口 + 独立日志（缺一即 C160 那种串线）。
+- **必须** 动代码前先确认所在目录**就是本 Task 的 worktree**：`git -C <repo> branch --show-current` 应为 `dev/<agent>/<project>/<feature>/<NNNN>`（家目录工作区是 `task/…`）。同一 Agent × feature 下常有多个 Task 的工作区同时存在：切完 Task 写错一个文件，就会落在别的 Task 的 diff 里；写错之后环境未必让你删（实测 `rm`/`mv`/`node unlink` 全 EPERM），该工作区变脏 → 合并被拒（2026-12-22 案例 C545）。
 - **必须** 端口只从工具取，不抄示例数字：`node scripts/dev-port.mjs claim --worktree "<本 Task 工作区>"`；收工 `release`。
   登记键是 **`<agentId>/<projectId>/<featureId>/<NNNN>`**（Task 0032 / Task 0055）：Task ID 只在 Agent × Project × feature 内唯一，裸编号或三段键都会让同号 Task 撞同一组端口（真实事故：同一 Agent 两个 feature 下的 `0003`）。
 - **必须** 首次在新 worktree 里装独立家目录，不复制用户真实会话（C117）。
