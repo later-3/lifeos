@@ -276,7 +276,8 @@ function ageDaysOf(now: Date, newestMs: number): number {
 
 function formatAge(days: number): string {
   if (days >= 1) return `${days >= 10 ? Math.round(days) : days.toFixed(1)} 天`;
-  return `${Math.max(1, Math.round(days * 24))} 小时`;
+  if (days * 24 >= 1) return `${Math.round(days * 24)} 小时`;
+  return "不到 1 小时";
 }
 
 function toEntry(scope: ReclaimScope, home: string, path: string, name: string, stat: TreeStat, now: Date, extra: { purpose?: string; stamp?: string }): ReclaimEntry {
@@ -583,7 +584,7 @@ async function exclusionHit(home: string, path: string): Promise<string | undefi
 
 async function deleteEntry(home: string, entry: ReclaimEntry): Promise<{ ok: true } | { ok: false; reason: string }> {
   const expected = expectedPathOf(home, entry);
-  if (expected === undefined || resolve(entry.path) !== expected) {
+  if (expected === undefined || resolve(entry.path) !== resolve(expected)) {
     return { ok: false, reason: "路径与判据重建不一致（拒删）" };
   }
   const info = await statOrUndefined(entry.path);
@@ -614,7 +615,7 @@ function modeTitle(mode: ReclaimMode): string {
 
 function scopeLines(report: ReclaimScopeReport, input: ReclaimInput): string[] {
   const head = report.missing
-    ? `- ${report.scope}｜${report.rule}：根不存在（跳过）`
+    ? `- ${report.scope}｜${report.rule}：根不存在（或读不到，跳过）`
     : `- ${report.scope}｜${report.rule}：`
       + (report.computed
         ? `可删 ${report.deletable.length} 项 / ${formatBytes(report.deletableBytes)}`
