@@ -1,8 +1,14 @@
 // P4′+P5′ `lifeos_reclaim`（feature f-b75pwn5nnrer）：--report 只读采集 + 三 scope 回收。
 //
-// 用例编号对 04-plan 的 R1–R10；A-R1/A-R2 是活性锚点（变异见 Task 的 log.md）：
+// 用例编号对齐 feature `03-测试场景.md` §4 的 R1–R10（不是 04-plan）。该表之外的分三类：
+//   S11（§3 快照组）：latest 目标禁删；b/c 后缀 = 同一验收的第二个/第三个形态；
+//   N（补充场景）：中文路径 / 解析器 / 竞态 / 审计 / 工具层 / 夹具自检。
+// 活性（feature R10 的形态；变异见 Task 的 log.md）：
 //   A-R1 让 tmp 判据接受"无日期段" → R2 必红
-//   A-R2 把 latest 目标从禁删里拿掉 → R4 必红
+//   A-R2 把 latest 目标从禁删里拿掉 → S11 必红
+//   A-K  把 per-purpose K 改成全局预算 → R3b 必红
+//   A-D2 末行改回无条件打数字 → R8b 必红
+//   A-L  删前不再复核 latest → N11 必红
 //
 // 夹具全在临时 `LIFEOS_HOME`（testing 2.1）；rehearsal 的兄弟目录也落在临时 base 里，不碰真实家目录。
 import { test, before, after } from "node:test";
@@ -123,18 +129,22 @@ test("R1 report：tmp 有日期段且超龄 → 列入可删，并报出体积",
   assert.match(result.message, /只读采集/, "report 的标题要写明只读");
 });
 
-test("R7 report 只读：盘面（含 mtime）一个字节都不变", async () => {
+test("R7 report 只读：盘面（含 mtime）一个字节都不变，并输出不符合约定的目录清单", async () => {
   const home = await freshHome("r7", { withTmp: true, withBackup: true });
   await addTmp(home, "ocr", "20260101", { ageDays: 45 });
+  await put(join(home, "tmp", "ocr", "notes.txt"), "not a date segment\n");
   await addSnapshot(home, "daily", "20261201-100000", { ageDays: 20 });
   await put(join(home, "backup", "daily", "latest.new"), "");
   const before = await inventory(home);
   const result = await runReclaim({ home, request: { report: true, olderThanDays: 30, keep: 5 }, deps: { now: NOW } });
   assert.equal(result.status, "reported");
   assert.deepEqual(await inventory(home), before, "report 不建目录、不动 mtime、不删");
+  assert.ok(scopeOf(result, "tmp").nonconforming.some((item) => item.display.endsWith("tmp/ocr/notes.txt")), "R7 要输出不符合约定的清单");
+  assert.match(result.message, /不符合命名约定/);
+  assert.match(result.message, /tmp\/ocr\/notes\.txt/);
 });
 
-test("R7 report 不带阈值：可删量明说未计算（不偷偷套默认值）", async () => {
+test("R8b report 不带阈值：可删量明说未计算，末行不打「0 项 / 0 B」（D2）", async () => {
   const home = await freshHome("r7b", { withTmp: true });
   await addTmp(home, "ocr", "20260101", { ageDays: 45 });
   const result = await runReclaim({ home, request: { report: true }, deps: { now: NOW } });
@@ -144,6 +154,9 @@ test("R7 report 不带阈值：可删量明说未计算（不偷偷套默认值�
   assert.equal(tmp.candidateCount, 1, "候选仍然报出来");
   assert.match(result.message, /可删量未计算/);
   assert.match(result.message, /没有默认值/);
+  // D2（P2 复核）：末行不能是「合计可删：0 项 / 0 B」——那与上一行自相矛盾。
+  assert.match(result.message, /合计可删：未计算（缺阈值，没有默认值：tmp）/);
+  assert.doesNotMatch(result.message, /合计可删：0 项/);
 });
 
 // ── R2（A-R1 的锚点）：无日期段不自动删 ─────────────────────────────────
@@ -186,7 +199,7 @@ test("R3 backup 7 份 + keep:5 → 删最旧 2 份、保留 5", async () => {
   assert.ok(existsSync(join(home, "backup", "daily", "latest")), "latest 链接本身不删");
 });
 
-test("R3 每个 purpose 各自保留 K 份（不是全局 K）：两个 purpose 各留最新 1 份", async () => {
+test("R3b 每个 purpose 各自保留 K 份（不是全局 K）：两个 purpose 各留最新 1 份", async () => {
   // 这条锁 architect 2026-12-22 拍板的口径（feature 02 §4、本 Task 02-design §9.2）。
   // 夹具必须让"全局 K"与"per-purpose K"给出不同结果：pre-migration 的 latest 人为指向它的旧一份，
   // 于是 per-purpose K=1 → 保留新的一份、旧的一份被 latest 保护；全局 K=1 的预算被 daily 吃掉，
@@ -207,7 +220,7 @@ test("R3 每个 purpose 各自保留 K 份（不是全局 K）：两个 purpose 
   assert.ok(existsSync(join(home, "backup", "daily", "20261202-100000")));
 });
 
-test("R3 dry-run 与 apply 同一套判据：dry-run 列的就是 apply 删的", async () => {
+test("R5b dry-run 与 apply 同一套判据：dry-run 列的就是 apply 删的", async () => {
   const home = await freshHome("r3b", { withBackup: true });
   const all = stamps(6);
   for (const stamp of all) await addSnapshot(home, "daily", stamp);
@@ -220,7 +233,25 @@ test("R3 dry-run 与 apply 同一套判据：dry-run 列的就是 apply 删的",
 
 // ── R4（A-R2 的锚点）：latest 目标拒绝删 ────────────────────────────────
 
-test("R4 backup 里 latest 指向的那份拒绝删（先换指）", async () => {
+test("R5 dry-run 不改盘：盘面指纹一个字节都不变（X1 硬要求）", async () => {
+  const home = await freshHome("r5-dry", { withTmp: true, withBackup: true });
+  await addTmp(home, "ocr", "20260101", { ageDays: 60 });
+  await addSnapshot(home, "daily", "20261201-100000", { ageDays: 20 });
+  await addSnapshot(home, "daily", "20261202-100000", { ageDays: 19 });
+  await pointLatest(home, "daily", "20261202-100000");
+  const before = await inventory(home);
+  const dry = await runReclaim({ home, request: { scope: "tmp", olderThanDays: 30 }, deps: { now: NOW } });
+  assert.equal(dry.status, "planned");
+  assert.equal(dry.deletable.length, 1, "dry-run 必须列出会删什么");
+  assert.deepEqual(await inventory(home), before, "dry-run 不建目录、不动 mtime、不删");
+
+  // 不带阈值的全 scope dry-run：同样一个字节都不改。
+  const bare = await runReclaim({ home, request: { apply: false }, deps: { now: NOW } });
+  assert.equal(bare.status, "planned");
+  assert.deepEqual(await inventory(home), before, "不带阈值的 dry-run 同样不改盘");
+});
+
+test("S11 latest 目标拒绝删（先换指）", async () => {
   const home = await freshHome("r4", { withBackup: true });
   const all = stamps(7);
   for (const [index, stamp] of all.entries()) await addSnapshot(home, "daily", stamp, { ageDays: 30 - index });
@@ -239,7 +270,7 @@ test("R4 backup 里 latest 指向的那份拒绝删（先换指）", async () =>
 
 // ── R5：rehearsal 超龄 ──────────────────────────────────────────────────
 
-test("R5 rehearsal：超龄的删、没超龄的留；前缀之外的不碰", async () => {
+test("R4 rehearsal：超龄的删、没超龄的留；前缀之外的不碰", async () => {
   const home = await freshHome("r5");
   const oldDir = join(dirname(home), "lifeos-rehearsal-20260101");
   const youngDir = join(dirname(home), "lifeos-rehearsal-20261220");
@@ -262,7 +293,7 @@ test("R5 rehearsal：超龄的删、没超龄的留；前缀之外的不碰", as
   assert.ok(existsSync(otherDir), "前缀之外的不碰");
 });
 
-test("R5 rehearsal 的符号链接（指向家目录内部）不跟随、不删", async () => {
+test("R4b rehearsal 的符号链接（指向家目录内部）不跟随、不删", async () => {
   const home = await freshHome("r5b");
   const stateDir = join(home, "state");
   await put(join(stateDir, "guest.db"), "db");
@@ -302,7 +333,7 @@ test("R6 任何 scope 都不碰永久排除目录（agents/projects/state/attach
   }
 });
 
-test("R6 树内符号链接只删链接本身：tmp 里的 latest 之外——指向 state/ 的链接不会带走源", async () => {
+test("R6b 树内符号链接只删链接本身：日期段目录里指向 state/ 的链接不会带走源", async () => {
   const home = await freshHome("r6b", { withTmp: true });
   await put(join(home, "state", "guest.db"), "db\n");
   const dir = await addTmp(home, "ocr", "20260101", { ageDays: 90 });
@@ -335,7 +366,7 @@ test("R8 keep / olderThanDays 缺失：apply 直接拒，且不静默用默认�
   assert.ok(existsSync(join(home, "backup", "daily", "20261201-100000")));
 });
 
-test("R8 report + apply 互斥、apply 必须指定 scope、负数/非整数进参数被拒", async () => {
+test("R8c 参数校验的其余分支：report+apply 互斥、apply 必须给 scope、负数/非整数被拒", async () => {
   for (const [request, pattern] of [
     [{ report: true, apply: true }, /互斥/],
     [{ apply: true, keep: 5 }, /必须指定 scope/],
@@ -363,7 +394,7 @@ test("R9 契约：scope 枚举恰好 tmp/rehearsal/backups，references 运行�
 
 // ── R10：中文路径 ───────────────────────────────────────────────────────
 
-test("R10 中文路径：tmp/工作/20260101 正常列入并删除", async () => {
+test("N1 中文路径：tmp/工作/20260101 正常列入并删除", async () => {
   const home = await freshHome("r10", { withTmp: true });
   const dir = await addTmp(home, "临时工作", "20260101", { ageDays: 40 });
   const report = await runReclaim({ home, request: { report: true, olderThanDays: 30, keep: 5 }, deps: { now: NOW } });
@@ -375,7 +406,7 @@ test("R10 中文路径：tmp/工作/20260101 正常列入并删除", async () =>
 
 // ── snapshot 残留 / 命名约定 ────────────────────────────────────────────
 
-test("report 列 snapshot 残留（.tmp-* / latest.new / 悬空 latest / .lock），且 apply 不删它们", async () => {
+test("R7b report 列 snapshot 残留（.tmp-* / latest.new / 悬空 latest / .lock），且 apply 不删它们", async () => {
   const home = await freshHome("left", { withBackup: true });
   await addSnapshot(home, "daily", "20261201-100000", { ageDays: 20 });
   await pointLatest(home, "daily", "20261201-100000");
@@ -396,7 +427,7 @@ test("report 列 snapshot 残留（.tmp-* / latest.new / 悬空 latest / .lock�
   assert.ok(existsSync(join(home, "backup", "daily", ".lock")));
 });
 
-test("悬空 latest 只报不删；不符合命名约定的快照目录永远不进删除清单", async () => {
+test("R7c 悬空 latest 只报不删；不符合命名约定的快照目录永远不进删除清单", async () => {
   const home = await freshHome("naming", { withBackup: true });
   await addSnapshot(home, "daily", "20261201-100000", { ageDays: 20 });
   await put(join(home, "backup", "daily", "manual-20261220", "x.txt"), "manual\n");
@@ -415,7 +446,7 @@ test("悬空 latest 只报不删；不符合命名约定的快照目录永远不
   assert.ok(existsSync(join(home, "backup", "daily", "manual-20261220")), "不符合命名约定的目录不会自动删");
 });
 
-test("latest 存在但不是符号链接（旧形态）→ 本 purpose 全部保留", async () => {
+test("S11b latest 旧形态（不是符号链接）→ 本 purpose 全部保留", async () => {
   const home = await freshHome("oldform", { withBackup: true });
   const all = stamps(3);
   for (const stamp of all) await addSnapshot(home, "daily", stamp);
@@ -430,7 +461,7 @@ test("latest 存在但不是符号链接（旧形态）→ 本 purpose 全部保
 
 // ── 通用行为 ────────────────────────────────────────────────────────────
 
-test("apply 幂等：第二次跑没有可删项，状态仍 ok", async () => {
+test("N2 apply 幂等：第二次跑没有可删项，状态仍 ok", async () => {
   const home = await freshHome("idem", { withTmp: true });
   await addTmp(home, "ocr", "20260101", { ageDays: 60 });
   const first = await runReclaim({ home, request: { scope: "tmp", apply: true, olderThanDays: 30 }, deps: { now: NOW } });
@@ -440,7 +471,7 @@ test("apply 幂等：第二次跑没有可删项，状态仍 ok", async () => {
   assert.equal(second.deleted.length, 0);
 });
 
-test("删前竞态：候选在 plan 之后变成符号链接 → 拒删并报失败原因", async () => {
+test("N3 删前竞态：候选在 plan 之后变成符号链接 → 拒删并报失败原因", async () => {
   const home = await freshHome("race", { withTmp: true });
   const dir = await addTmp(home, "ocr", "20260101", { ageDays: 60 });
   const outside = await freshHome("race-outside");
@@ -460,7 +491,32 @@ test("删前竞态：候选在 plan 之后变成符号链接 → 拒删并报失
   assert.ok(existsSync(outside), "链接指向的目录必须还在");
 });
 
-test("注入口径：planReclaim 与 runReclaim 同一份判定（report 的 deletable 就是 apply 的清单）", async () => {
+test("N11 latest 改指竞态：plan 之后指向要删的那份 → 删前复核拦住、跳过并报原因", async () => {
+  const home = await freshHome("n11", { withBackup: true });
+  const all = stamps(3);
+  for (const stamp of all) await addSnapshot(home, "daily", stamp);
+  await pointLatest(home, "daily", all[2]);
+
+  const result = await runReclaim({
+    home,
+    request: { scope: "backups", apply: true, keep: 1 },
+    deps: {
+      now: NOW,
+      beforeDelete: async (entry) => {
+        if (entry.name !== all[0]) return;
+        await pointLatest(home, "daily", all[0]); // 删除窗口里把 latest 改指到它
+      },
+    },
+  });
+  assert.deepEqual(result.skippedAtApply.map((item) => item.display), ["backup/daily/20261201-100000"]);
+  assert.match(result.skippedAtApply[0].reason, /latest 指向它/);
+  assert.ok(existsSync(join(home, "backup", "daily", all[0])), "刚被指向的那份不能删");
+  assert.deepEqual(result.deleted.map((entry) => entry.name), [all[1]]);
+  assert.equal(result.status, "deleted");
+  assert.match(result.message, /跳过/);
+});
+
+test("N4 注入口径：planReclaim 与 runReclaim 同一份判定（report 的 deletable 就是 apply 的清单）", async () => {
   const home = await freshHome("parity", { withTmp: true, withBackup: true });
   await addTmp(home, "ocr", "20260101", { ageDays: 60 });
   await addSnapshot(home, "daily", "20261201-100000", { ageDays: 60 });
@@ -479,7 +535,7 @@ test("注入口径：planReclaim 与 runReclaim 同一份判定（report 的 del
   assert.deepEqual(appliedScoped.deleted.map((entry) => entry.display), plannedTmp);
 });
 
-test("审计 detail：结构化事实（mode/scopes/阈值/状态/条数/字节），不含正文", async () => {
+test("N5 审计 detail：结构化事实（mode/scopes/阈值/状态/条数/字节），不含正文", async () => {
   const home = await freshHome("audit-detail", { withTmp: true });
   await addTmp(home, "ocr", "20260101", { ageDays: 60 });
   const result = await runReclaim({ home, request: { scope: "tmp", apply: true, olderThanDays: 30 }, deps: { now: NOW } });
@@ -493,7 +549,7 @@ test("审计 detail：结构化事实（mode/scopes/阈值/状态/条数/字节�
   assert.equal(detail.keep, undefined);
 });
 
-test("解析器：日期段/时间戳只认合法日历（20260230、20261301 都不算）", () => {
+test("N6 解析器：日期段/时间戳只认合法日历（20260230、20261301 都不算）", () => {
   assert.ok(parseDateSegment("20260101") instanceof Date);
   assert.equal(parseDateSegment("20260230"), undefined);
   assert.equal(parseDateSegment("20261301"), undefined);
@@ -507,7 +563,7 @@ test("解析器：日期段/时间戳只认合法日历（20260230、20261301 �
 
 // ── 工具层（真实入口） ──────────────────────────────────────────────────
 
-test("工具登记：策略表 admin 档 + 可授予 + 真的注册 + 描述写明只读优先/references 不可用", async () => {
+test("N7 工具登记：策略表 admin 档 + 可授予 + 真的注册 + 描述写明只读优先/references 不可用", async () => {
   assert.equal(policyOf("lifeos_reclaim")?.access, "admin", "删产物不可逆 → admin 档");
   assert.ok(!effectiveToolsOf({ id: "reviewer" }).includes("lifeos_reclaim"), "普通 Agent 默认没有");
   assert.ok(effectiveToolsOf({ id: "lifeosagent" }).includes("lifeos_reclaim"), "管理员有");
@@ -523,7 +579,7 @@ test("工具登记：策略表 admin 档 + 可授予 + 真的注册 + 描述写�
     "参数 schema 里也没有 references（类型级那一半）");
 });
 
-test("工具层：report 默认只读，details 透出计划；apply 缺 keep 被拒", async () => {
+test("N8 工具层：report 默认只读，details 透出计划；apply 缺 keep 被拒", async () => {
   const home = await freshHome("tool", { withTmp: true, withBackup: true });
   await addSnapshot(home, "daily", "20261201-100000", { ageDays: 30 });
   process.env.LIFEOS_HOME = home;
@@ -541,7 +597,7 @@ test("工具层：report 默认只读，details 透出计划；apply 缺 keep �
   assert.ok(existsSync(join(home, "backup", "daily", "20261201-100000")));
 });
 
-test("审计：apply 记一条 reclaim（结构化 detail）；report 不记", async () => {
+test("N9 审计：apply 记一条 reclaim（结构化 detail）；report 不记", async () => {
   const home = await freshHome("audit", { withTmp: true });
   await addTmp(home, "ocr", "20260101", { ageDays: 60 });
   process.env.LIFEOS_HOME = home;
@@ -565,7 +621,7 @@ test("审计：apply 记一条 reclaim（结构化 detail）；report 不记", a
   }
 });
 
-test("夹具自检：临时家目录之外的真实目录没被碰（rehearsal 落在 base 内）", async () => {
+test("N10 夹具自检：临时家目录之外的真实目录没被碰（rehearsal 落在 base 内）", async () => {
   const home = await freshHome("isolation");
   assert.ok((await realpath(home)).startsWith(await realpath(base)), "home 必须在临时 base 里");
   assert.equal(dirname(home).startsWith(base), true, "rehearsal 的兄弟目录也必须在临时 base 里");

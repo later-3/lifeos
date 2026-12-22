@@ -201,6 +201,8 @@ export type ReclaimResult = {
   deletableBytes: number;
   deleted: ReclaimEntry[];
   failed: { display: string; reason: string }[];
+  /** apply 时才发现"不该删了"的项（如 latest 在 plan 之后被改指）——跳过、不算失败，但要说出来。 */
+  skippedAtApply: { display: string; reason: string }[];
   reasons?: string[];
 };
 
@@ -582,24 +584,45 @@ async function exclusionHit(home: string, path: string): Promise<string | undefi
   return undefined;
 }
 
-async function deleteEntry(home: string, entry: ReclaimEntry): Promise<{ ok: true } | { ok: false; reason: string }> {
+async function deleteEntry(home: string, entry: ReclaimEntry): Promise<{ ok: true } | { ok: false; reason: string; skip: boolean }> {
   const expected = expectedPathOf(home, entry);
   if (expected === undefined || resolve(entry.path) !== resolve(expected)) {
-    return { ok: false, reason: "路径与判据重建不一致（拒删）" };
+    return { ok: false, reason: "路径与判据重建不一致（拒删）", skip: false };
   }
   const info = await statOrUndefined(entry.path);
-  if (info === undefined) return { ok: false, reason: "已不存在（无须删）" };
-  if (info.isSymbolicLink()) return { ok: false, reason: "已变成符号链接（不跟随；拒删）" };
-  if (!info.isDirectory()) return { ok: false, reason: "已不是目录（拒删）" };
+  if (info === undefined) return { ok: false, reason: "已不存在（无须删）", skip: false };
+  if (info.isSymbolicLink()) return { ok: false, reason: "已变成符号链接（不跟随；拒删）", skip: false };
+  if (!info.isDirectory()) return { ok: false, reason: "已不是目录（拒删）", skip: false };
+  // plan 与删之间有时间窗：`latest` 可能在中间被改指（P2 复核 D2）。删前再读一次。
+  const latestGuard = await latestMovedTo(home, entry);
+  if (latestGuard !== undefined) return { ok: false, reason: latestGuard, skip: true };
   const hit = await exclusionHit(home, entry.path);
-  if (hit !== undefined) return { ok: false, reason: hit };
+  if (hit !== undefined) return { ok: false, reason: hit, skip: false };
   try {
     await rm(entry.path, { recursive: true, force: false });
     return { ok: true };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code ?? "error";
-    return { ok: false, reason: `${code}：${error instanceof Error ? error.message : String(error)}` };
+    return { ok: false, reason: `${code}：${error instanceof Error ? error.message : String(error)}`, skip: false };
   }
+}
+
+/**
+ * 删前重读 `backup/<purpose>/latest`：它现在指向这一份 → 跳过（原因可读）；形态变了 → 也跳过。
+ * 不存在（链接被删）或指向别份 → undefined（可以删）。只对 backups 生效。
+ */
+async function latestMovedTo(home: string, entry: ReclaimEntry): Promise<string | undefined> {
+  if (entry.scope !== "backups" || entry.purpose === undefined) return undefined;
+  const purposePath = join(home, "backup", entry.purpose);
+  const latestPath = join(purposePath, LATEST);
+  const info = await statOrUndefined(latestPath);
+  if (info === undefined) return undefined;
+  if (!info.isSymbolicLink()) return "latest 已不是符号链接（plan 之后形态变了）→ 跳过";
+  const raw = await readlink(latestPath).catch(() => undefined);
+  const target = raw === undefined ? undefined : resolve(purposePath, raw);
+  if (target === undefined || dirname(target) !== purposePath) return "latest 指向 purpose 之外（plan 之后变了）→ 跳过";
+  const name = target.slice(purposePath.length + 1);
+  return name === entry.name ? "latest 指向它（plan 之后被改指）→ 跳过" : undefined;
 }
 
 // ── 输出 ────────────────────────────────────────────────────────────────
@@ -658,13 +681,17 @@ function planMessage(plan: ReclaimPlan, input: ReclaimInput): string {
     skipped.map((item) => `- ${item.display} —— ${item.reason}`),
     ""));
 
-  const uncomputed = plan.scopes.filter((report) => !report.missing && !report.computed);
+  // 只有"有候选却没给阈值"的 scope 才值得点名；0 候选的 scope 计不计算都改不了结果。
+  const uncomputed = plan.scopes.filter((report) => !report.missing && !report.computed && report.candidateCount > 0);
   if (uncomputed.length > 0) {
     lines.push(`说明：${uncomputed.map((report) => report.scope).join(" / ")} 未给阈值，可删量未计算。`
       + "阈值没有默认值（§3.13）；补上再跑一次，`apply` 时才真的删。");
   }
   if (plan.mode !== "apply") {
-    lines.push(`合计可删：${plan.deletable.length} 项 / ${formatBytes(plan.deletableBytes)}（未动盘；要删加 apply:true，且必须给 scope 与阈值）`);
+    // D2（P2 复核）：缺阈值时不能打"合计 0 项 / 0 B"——那与上一行"未计算"自相矛盾。
+    lines.push(uncomputed.length > 0
+      ? `合计可删：未计算（缺阈值，没有默认值：${uncomputed.map((report) => report.scope).join(" / ")}）`
+      : `合计可删：${plan.deletable.length} 项 / ${formatBytes(plan.deletableBytes)}（未动盘；要删加 apply:true，且必须给 scope 与阈值）`);
   }
   return lines.join("\n");
 }
@@ -687,7 +714,7 @@ export async function runReclaim(input: { home: string; request: ReclaimRequest;
     return {
       ok: false, status: "rejected", mode: input.request.apply === true ? "apply" : "report",
       message: [`回收被拒（未动盘）：`, ...verdict.reasons.map((reason) => `- ${reason}`)].join("\n"),
-      scopes: [], deletable: [], deletableBytes: 0, deleted: [], failed: [], reasons: verdict.reasons,
+      scopes: [], deletable: [], deletableBytes: 0, deleted: [], failed: [], skippedAtApply: [], reasons: verdict.reasons,
     };
   }
   const mode = verdict.input.mode;
@@ -696,26 +723,30 @@ export async function runReclaim(input: { home: string; request: ReclaimRequest;
     return {
       ok: true, status: mode === "report" ? "reported" : "planned", mode,
       message: planMessage(plan, verdict.input),
-      scopes: plan.scopes, deletable: plan.deletable, deletableBytes: plan.deletableBytes, deleted: [], failed: [],
+      scopes: plan.scopes, deletable: plan.deletable, deletableBytes: plan.deletableBytes, deleted: [], failed: [], skippedAtApply: [],
     };
   }
 
   const deleted: ReclaimEntry[] = [];
   const failed: { display: string; reason: string }[] = [];
+  const skippedAtApply: { display: string; reason: string }[] = [];
   for (const entry of plan.deletable) {
     await input.deps?.beforeDelete?.(entry);
     const outcome = await deleteEntry(input.home, entry);
     if (outcome.ok) deleted.push(entry);
+    else if (outcome.skip) skippedAtApply.push({ display: entry.display, reason: outcome.reason });
     else failed.push({ display: entry.display, reason: outcome.reason });
   }
   const deletedBytes = deleted.reduce((sum, entry) => sum + entry.bytes, 0);
+  const skipText = skippedAtApply.length > 0 ? `，跳过 ${skippedAtApply.length} 项` : "";
   const lines = [
     failed.length === 0
-      ? `回收完成（apply：${verdict.input.scopes.join(" / ")}，${verdict.input.scopes.map((scope) => thresholdText(scope, verdict.input)).join("，")}）：删 ${deleted.length} 项 / ${formatBytes(deletedBytes)}`
-      : `回收${deleted.length === 0 ? "失败" : "部分完成"}（apply：${verdict.input.scopes.join(" / ")}）：删 ${deleted.length} 项 / ${formatBytes(deletedBytes)}，失败 ${failed.length} 项`,
+      ? `回收完成（apply：${verdict.input.scopes.join(" / ")}，${verdict.input.scopes.map((scope) => thresholdText(scope, verdict.input)).join("，")}）：删 ${deleted.length} 项 / ${formatBytes(deletedBytes)}${skipText}`
+      : `回收${deleted.length === 0 ? "失败" : "部分完成"}（apply：${verdict.input.scopes.join(" / ")}）：删 ${deleted.length} 项 / ${formatBytes(deletedBytes)}，失败 ${failed.length} 项${skipText}`,
   ];
   for (const entry of deleted.slice(0, MAX_LIST)) lines.push(`- 已删 ${entry.display}（${formatBytes(entry.bytes)}，${entry.files} 个文件）`);
   if (deleted.length > MAX_LIST) lines.push(`- ……另有 ${deleted.length - MAX_LIST} 项已删`);
+  for (const item of skippedAtApply.slice(0, MAX_LIST)) lines.push(`- 跳过 ${item.display} —— ${item.reason}`);
   for (const item of failed.slice(0, MAX_LIST)) lines.push(`- 未删 ${item.display} —— ${item.reason}`);
   if (failed.length > MAX_LIST) lines.push(`- ……另有 ${failed.length - MAX_LIST} 项未删`);
 
@@ -728,7 +759,7 @@ export async function runReclaim(input: { home: string; request: ReclaimRequest;
     ok: failed.length === 0,
     status: failed.length === 0 ? "deleted" : deleted.length === 0 ? "failed" : "partial",
     mode, message: lines.join("\n"),
-    scopes: plan.scopes, deletable: plan.deletable, deletableBytes: plan.deletableBytes, deleted, failed,
+    scopes: plan.scopes, deletable: plan.deletable, deletableBytes: plan.deletableBytes, deleted, failed, skippedAtApply,
   };
   if (failed.length > 0) result.reasons = failed.map((item) => `${item.display}：${item.reason}`);
   return result;
@@ -747,6 +778,7 @@ export function reclaimAuditDetail(result: ReclaimResult, input: ReclaimInput): 
     deleted: result.deleted.length,
     deletedBytes: result.deleted.reduce((sum, entry) => sum + entry.bytes, 0),
     failed: result.failed.length,
+    skippedAtApply: result.skippedAtApply.length,
     nonconforming: result.scopes.reduce((sum, report) => sum + report.nonconforming.length, 0),
     leftovers: result.scopes.reduce((sum, report) => sum + report.leftovers.length, 0),
     skipped: result.scopes.reduce((sum, report) => sum + report.skipped.length, 0),
