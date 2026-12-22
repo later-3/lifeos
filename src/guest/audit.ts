@@ -38,6 +38,9 @@ export const AUDIT_ACTIONS = [
   "agent_renamed",
   // Task 0085：外部工具包装层的每一次调用（actor=执行 agent；detail 只记 action/规模，不记正文）
   "ext_tool_run",
+  // P3′（feature f-b75pwn5nnrer）：运行数据快照（actor=执行 agent；detail 是结构化的
+  // {purpose,apply,replace,status,ts,files,bytes,drifted,skips,spaceOk,reasons}，不记路径之外的正文）
+  "snapshot",
   // Task 0015：家目录同步（模板 → 家目录）落地时记一条（谁/何时/写了哪些文件）
   "home_sync_applied",
 ] as const;

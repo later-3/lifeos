@@ -143,6 +143,12 @@ export const PATH_RULES: readonly PathRule[] = [
     why: "会话文件是**程序专属**（含主人）：里面是对话原文，读会话请用 lifeos_session_read 或界面",
   },
   {
+    id: "backup", pattern: "backup/**",
+    allow: { owner: "rw", agent: "none", guest: "none", none: "none" },
+    channels: enforcedChannels(),
+    why: "运行数据快照（lifeos_snapshot 的产物）：里面是 sessions 原文与 config/ 的**副本**，与源目录同等级——给 Agent 读就等于绕过了 sessions/config 两条规则",
+  },
+  {
     id: "memory-runtime-shared", pattern: "projects/*/memory/**/{data,daemon,skills,logs}/**",
     allow: { owner: "rw", agent: "none", guest: "none", none: "none" },
     channels: enforcedChannels(),

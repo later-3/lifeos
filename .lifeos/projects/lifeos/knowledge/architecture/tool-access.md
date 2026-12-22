@@ -21,9 +21,10 @@
 - `src/tool-policy.ts` 的 `TOOL_POLICY`：每个工具一条 `{ name, source, access, why }`。
   `access` 两档：`all` 默认全员可用；`admin` 默认只有出厂 Life Agent。`why` 写为什么是这个档位，防以后随手升降。
 - 从策略表派生两份名单，别处不另写：`ALL_TOOL_NAMES`（建会话时注册，`src/agent-host.ts:334`）、`LIFEOS_TOOL_NAMES`。
-- 规模：39 个 = Pi 内置 8 + Life OS 自有 31；`all` 31、`admin` 8。
-  admin 档：`lifeos_task_create_other`、`lifeos_merge`、`lifeos_project_add`、`lifeos_project_remove`、
+- 规模：40 个 = Pi 内置 8 + Life OS 自有 32；`all` 31、`admin` 9。
+  admin 档：`lifeos_task_create_other`、`lifeos_merge`、`lifeos_snapshot`、`lifeos_project_add`、`lifeos_project_remove`、
   `lifeos_feature_create`、`lifeos_feature_add_member`、`lifeos_feature_add_task`、`lifeos_agent_grant`。
+  （P3′ 的 `lifeos_snapshot` 已计入；P2′ 的 `lifeos_git_rm` 合入后各 +1，见 feature `f-b75pwn5nnrer`。）
 - 要改档位：改那一条的 `access` 与 `why`。
 
 ## 3 管理员
@@ -84,6 +85,7 @@
 | `lifeos_session_read` | 没有 Agent 边界：任何 Agent 可读任何会话 | `src/session-read.ts:47-48` |
 | `lifeos_media_avatar_set` | 没有判据：任何 Agent 能改任何 Agent 的头像（只动头像字段） | `src/agent-tools.ts:1568-1601` |
 | `lifeos_agent_delete` | 全员档；归档出厂 Agent 目前没有被禁止。修复中：coder `f-zczrijefjxbh/0002` | `src/agents.ts:203-215` |
+| `lifeos_snapshot` | 拿到工具也只能备到 `backup/<purpose>/`：`purpose` 必须匹配 `^[a-z0-9][a-z0-9-]*$`；范围写死四类（sessions/state/memory 四根/config），不收 attachments/media/reference/logs/tmp；dry-run 缺省；同一 purpose 并发写由 `.lock`（pid 判活）拦 | `src/snapshot.ts`（`validatePurpose` / `snapshotRoots` / `acquireLock`） |
 
 ## 8 边界立场
 

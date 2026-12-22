@@ -54,6 +54,9 @@ export const TOOL_POLICY: readonly ToolPolicy[] = [
   all("lifeos_task_create", "建自己的 task 是默认能力；跨 Agent 建 task 是独立的 lifeos_task_create_other（admin 档、可授予）"),
   admin("lifeos_task_create_other", "跨 Agent 建 task 是越权动作 → 独立工具，默认只有管理员能用"),
   admin("lifeos_merge", "把工作区合回 main 并删工作区——对「合并只由用户触发」的受控例外"),
+  // P3′（feature f-b75pwn5nnrer）：全量复制四类运行数据 + 五步换链发布 latest（dry-run 缺省）。
+  // 快照里含 sessions 原文与 config/（明文 key）的副本 → 与 lifeos_merge 同档，默认只给出厂 Life Agent。
+  admin("lifeos_snapshot", "备份运行数据（sessions/state/memory/config）：产物里含会话原文与 config 副本，属特权动作"),
   admin("lifeos_home_install", "家目录同步（模板 → 家目录）：默认 dry-run、单向；执行层另有 life agent 硬校验（Task 0015）"),
   admin("lifeos_instance_doctor", "实例体检（只读）：错版/端口/孤儿实例/残留进程——restart 的 preflight（Task 0009）"),
   admin("lifeos_instance_restart", "重启用户实例：能 kill 进程、能停服——执行层另有 life agent 硬校验（Task 0009）"),
