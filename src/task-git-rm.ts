@@ -175,6 +175,8 @@ export type GitRmStatus =
   | "deleted"    // 删了（committed 说明有没有产生提交）
   | "skipped"    // 没有可删的东西（幂等重放 / 路径本就不存在）
   | "out-of-scope"
+  | "wrong-segment"   // 路径写错了段（D3）：在另一段上存在 → 应写进另一个参数
+  | "branch-mismatch" // 工作区 HEAD 不在它自己的分支上（D2）：提交会落到别的分支
   | "main-dirty"
   | "worktree-dirty"
   | "branch-exists"
@@ -191,6 +193,8 @@ export type GitRmResult = {
   branch?: string;
   /** 这次是工作区建的（apply 时才会建）。 */
   worktreeCreated?: boolean;
+  /** 工作区 HEAD 实际所在的分支（`branch-mismatch` 时给出来源；detached 时是 `HEAD`）。 */
+  currentBranch?: string;
   /** 清单是在哪棵树上量的：工作区，还是（工作区不存在时）主区。 */
   inspectedIn?: "worktree" | "main";
   items?: GitRmItem[];
@@ -355,7 +359,13 @@ export function assertScopes(
 async function planScoped(input: {
   cwd: string; container: string; taskBase: string; rootRel: string;
   paths: string[]; worktreePaths: string[];
-}): Promise<{ items: GitRmItem[]; escapes: string[] }> {
+}): Promise<{
+  items: GitRmItem[];
+  escapes: string[];
+  /** 实参里的“放错段”（D3）：在本段里不存在、却在另一段上存在——直接说清应该写进哪个参数。 */
+  misplaced: { path: string; should: "paths" | "worktreePaths" }[];
+  realTaskRoot: string;
+}> {
   const realContainer = await fs.realpath(input.container).catch(() => undefined);
   const realTaskRoot = await fs.realpath(input.taskBase).catch(() => undefined);
   if (realContainer === undefined || realTaskRoot === undefined) {
@@ -363,6 +373,9 @@ async function planScoped(input: {
   }
   const items: GitRmItem[] = [];
   const escapes: string[] = [];
+  const misplaced: { path: string; should: "paths" | "worktreePaths" }[] = [];
+  const existsAt = (base: string, path: string): Promise<boolean> =>
+    fs.lstat(join(base, ...path.split("/"))).then(() => true, () => false);
 
   for (const path of input.paths) {
     const abs = join(input.taskBase, ...path.split("/"));
@@ -372,6 +385,11 @@ async function planScoped(input: {
       continue;
     }
     const exists = await fs.lstat(abs).then(() => true, () => false);
+    // 放错段：Task 目录里没有它，工作区根上却有 → 它属于 `worktreePaths`。
+    if (!exists && await existsAt(input.container, path)) {
+      misplaced.push({ path, should: "worktreePaths" });
+      continue;
+    }
     items.push({
       path, base: "task", abs, exists,
       tracked: await trackedOf(input.cwd, `${input.rootRel}/${path}`),
@@ -387,6 +405,11 @@ async function planScoped(input: {
       continue;
     }
     const exists = await fs.lstat(abs).then(() => true, () => false);
+    // 反向的放错段：工作区根上没有它，Task 目录里却有 → 它属于 `paths`。
+    if (!exists && await existsAt(input.taskBase, path)) {
+      misplaced.push({ path, should: "paths" });
+      continue;
+    }
     items.push({
       path, base: "worktree", abs, exists,
       tracked: await trackedOf(input.cwd, path),
@@ -394,7 +417,67 @@ async function planScoped(input: {
     });
   }
 
-  return { items, escapes };
+  return { items, escapes, misplaced, realTaskRoot };
+}
+
+/** 目标层判定的两种结局：可继续 / 拒（带状态与一段话）。 */
+type TargetVerdict =
+  | { ok: true; items: GitRmItem[] }
+  | { ok: false; status: "out-of-scope" | "wrong-segment"; message: string };
+
+/**
+ * **同一套判据**（D1）：dry-run 与 apply 都只走这一个函数，两边结论必须一致。
+ *
+ * 判据顺序（全部在**动盘之前**，所以“被拒”等于“一个字节都没动”）：
+ * 落点（realpath）→ 放错段（D3）→ 段内 tracked 规矩。
+ */
+async function evaluateTargets(input: {
+  cwd: string; container: string; taskBase: string; rootRel: string;
+  paths: string[]; worktreePaths: string[];
+}): Promise<TargetVerdict> {
+  const planned = await planScoped(input);
+  if (planned.escapes.length > 0) {
+    return {
+      ok: false, status: "out-of-scope",
+      message: ["这些路径会落出作用域（一个都没删）：", ...planned.escapes.map((issue) => `- ${issue}`)].join("\n"),
+    };
+  }
+  if (planned.misplaced.length > 0) {
+    return {
+      ok: false, status: "wrong-segment",
+      message: [
+        "这些路径写错了段（一个都没删）：",
+        ...planned.misplaced.map((item) => `- ${item.path}：它在${item.should === "paths" ? ` Task 目录（${input.rootRel}）` : `该 Task 的工作区根（${input.container}）`}上，`
+          + `应写进 \`${item.should}\`（${item.should === "paths" ? "相对 Task 目录" : "相对工作区根"}）`),
+      ].join("\n"),
+    };
+  }
+  /*
+   * **tracked 的规矩按位置定**（用户拍板）：Task 目录内 tracked 可删；目录之外只收 untracked/ignored——
+   * 那里可能落着别的 Task 或共享层的正文。位置用 **realpath 解析后的落点**判（软链会把落点搬走）。
+   */
+  const trackedOutside: string[] = [];
+  for (const item of planned.items) {
+    if (!item.tracked) continue;
+    const resolved = await realResolveOf(item.abs);
+    if (resolved === undefined || !isUnder(planned.realTaskRoot, resolved)) trackedOutside.push(item.path);
+  }
+  if (trackedOutside.length > 0) {
+    return {
+      ok: false, status: "out-of-scope",
+      message: [
+        "Task 目录之外只允许删**未跟踪/被忽略**的残留（一个都没删）：",
+        ...trackedOutside.map((path) => `- ${path}：已被 git 跟踪；那个位置可能落着别的 Task 或共享层的正文`),
+        "要删已跟踪内容，把它写进 `paths`（相对 Task 目录）——那属于该 Task 自己的改动。",
+      ].join("\n"),
+    };
+  }
+  return { ok: true, items: planned.items };
+}
+
+/** 工作区 HEAD 的分支名（detached 时是字面量 `HEAD`——那就是“不在任何分支上”，同样该拒）。 */
+async function headBranchOf(worktree: string): Promise<string> {
+  return (await git(worktree, ["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => "")).trim();
 }
 
 /**
@@ -455,6 +538,28 @@ async function runInTask(
   let worktreeCreated = false;
   const present = await isRegisteredWorktree(worktree);
 
+  /*
+   * **D2：工作区在不在它自己的分支上**——必须在动任何东西之前校验。
+   * 不同分支时提交会落在另一个分支（或 detached HEAD）上，而回执照写 Task 分支名：`lifeos_merge` 合的是分支 X、
+   * 删除却在 Y 上——“静默成功”。
+   * 期望分支名用 `homeWorktreeBranchOf`（与建工作区同一份实现），不另拼一份。
+   */
+  if (present) {
+    const current = await headBranchOf(worktree);
+    if (current !== root.branch) {
+      return {
+        ok: false, status: "branch-mismatch", task, worktree, branch: root.branch, currentBranch: current,
+        message: [
+          "工作区没在它自己的分支上，拒绝删除（一个字节都没动）：",
+          `- 当前分支：${current === "" ? "（读不到）" : current}`,
+          `- 期望分支：${root.branch}`,
+          "删除的提交必须落在 Task 的那条分支上，否则 lifeos_merge 合的是分支 X、删除却在 Y——删除看起来“没生效”。",
+          `切回来：git -C ${worktree} checkout ${root.branch}`,
+        ].join("\n"),
+      };
+    }
+  }
+
   if (!present) {
     /*
      * 建工作区之前**先看主区**（设计 §3）：
@@ -498,16 +603,12 @@ async function runInTask(
           message: `主区里没有这个 Task 目录：${mainBase}（Task 定位到了，但它的目录不在家目录仓里）`,
         };
       }
-      const planned = await planScoped({ cwd: container, container, taskBase: mainBase, rootRel: root.rel, paths, worktreePaths });
-      if (planned.escapes.length > 0) {
-        return {
-          ok: false, status: "out-of-scope", task,
-          message: ["这些路径会落出作用域（一个都没删）：", ...planned.escapes.map((issue) => `- ${issue}`)].join("\n"),
-        };
-      }
+      // D1：dry-run 与 apply 走**同一个** `evaluateTargets`（同一套判据），只是树不同。
+      const verdict = await evaluateTargets({ cwd: container, container, taskBase: mainBase, rootRel: root.rel, paths, worktreePaths });
+      if (!verdict.ok) return { ok: false, status: verdict.status, task, message: verdict.message };
       return {
-        ok: true, status: "planned", task, branch: root.branch, inspectedIn: "main", items: planned.items,
-        message: planMessage(planned.items, `主区 ${container}（工作区不存在：apply 时会先建，branchMode:${input.branchMode}）`),
+        ok: true, status: "planned", task, branch: root.branch, inspectedIn: "main", items: verdict.items,
+        message: planMessage(verdict.items, `主区 ${container}（工作区不存在：apply 时会先建，branchMode:${input.branchMode}）`),
       };
     }
     const made = await createHomeWorktree({
@@ -531,44 +632,12 @@ async function runInTask(
       message: `工作区里没有这个 Task 目录：${taskBase}（工作区在分支 ${root.branch} 上；它的检出里缺这条 Task）`,
     };
   }
-  const planned = await planScoped({ cwd: worktree, container: worktree, taskBase, rootRel: root.rel, paths, worktreePaths });
-  if (planned.escapes.length > 0) {
-    return {
-      ok: false, status: "out-of-scope", task, worktree, branch: root.branch, worktreeCreated,
-      message: ["这些路径会落出作用域（一个都没删）：", ...planned.escapes.map((issue) => `- ${issue}`)].join("\n"),
-    };
+  // D1：与上面那条 dry-run 支路走**同一个**判据函数，只是树不同。
+  const verdict = await evaluateTargets({ cwd: worktree, container: worktree, taskBase, rootRel: root.rel, paths, worktreePaths });
+  if (!verdict.ok) {
+    return { ok: false, status: verdict.status, task, worktree, branch: root.branch, worktreeCreated, message: verdict.message };
   }
-  const items = planned.items;
-
-  /*
-   * **tracked 的规矩按位置定**（用户拍板）：Task 目录内 tracked 可删（那是这个 Task 的内容）；
-   * Task 目录之外只收 untracked/ignored——工作区里剩下的东西本来就是它的残留，
-   * 而“Task 目录外”可能落着别的 Task 或共享层的正文。
-   * 位置用 **realpath 解析后的落点**判，不用字符串前缀（软链会把落点搬走）。
-   */
-  const realTaskRoot = await fs.realpath(taskBase).catch(() => undefined);
-  if (realTaskRoot === undefined) {
-    return {
-      ok: false, status: "failed", task, worktree, branch: root.branch, worktreeCreated,
-      message: `读不到 Task 目录的真实路径：${taskBase}`,
-    };
-  }
-  const trackedOutside: string[] = [];
-  for (const item of items) {
-    if (!item.tracked) continue;
-    const resolved = await realResolveOf(item.abs);
-    if (resolved === undefined || !isUnder(realTaskRoot, resolved)) trackedOutside.push(item.path);
-  }
-  if (trackedOutside.length > 0) {
-    return {
-      ok: false, status: "out-of-scope", task, worktree, branch: root.branch, worktreeCreated,
-      message: [
-        "Task 目录之外只允许删**未跟踪/被忽略**的残留（一个都没删）：",
-        ...trackedOutside.map((path) => `- ${path}：已被 git 跟踪；那个位置可能落着别的 Task 或共享层的正文`),
-        "要删已跟踪内容，把它写进 `paths`（相对 Task 目录）——那属于该 Task 自己的改动。",
-      ].join("\n"),
-    };
-  }
+  const items = verdict.items;
 
   if (!input.apply) {
     return {

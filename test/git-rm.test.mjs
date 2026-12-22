@@ -417,3 +417,72 @@ test("工具外壳：按 Task 定位（三态）并回报目标坐标", async ()
   // 前置：工作区仍是那条 Task 的工作区（上面 dry-run 没动它）。
   assert.equal(await exists(worktree), true);
 });
+
+// ── 检视后的三条修订（D1 / D2 / D3）────────────────────────────────────────
+
+test("D1 dry-run 与 apply 同参数结论必须一致（工作区不存在时也跑同一套判据）", async () => {
+  const { home, worktree, docRoot, coords, root } = await fixture();
+  // 夹具形态 = E1：文件在**分支**与**主区**两边都已被跟踪（两份树内容一致，才能比结论）。
+  await writeFile(join(worktree, "root-tracked.md"), "别人的正文\n");
+  await git(worktree, ["add", "--", "root-tracked.md"]);
+  await git(worktree, ["commit", "-q", "-m", "tracked at worktree root (branch)"]);
+  await writeFile(join(home, "root-tracked.md"), "别人的正文\n");
+  await git(home, ["add", "--", "root-tracked.md"]);
+  await git(home, ["commit", "-q", "-m", "same file at home root (main)"]);
+  // 关掉工作区（已合并关闭的 Task 形态）→ dry-run 只能在主区上量。
+  await removeWorktree(home, worktree);
+  assert.equal(await exists(worktree), false);
+
+  const dry = await rm(coords, undefined, { worktreePaths: ["root-tracked.md"], apply: false });
+  const applied = await rm(coords, undefined, { worktreePaths: ["root-tracked.md"], apply: true });
+  assert.equal(dry.status, "out-of-scope", "dry-run 也必须跑“目录外 tracked 必拒”这条（D1 的缺陷点）");
+  assert.equal(applied.status, dry.status, "同参数下 dry-run 与 apply 的结论必须一致");
+  assert.match(dry.message, /只允许删/, "两个回执说的是同一条规矩");
+  assert.match(applied.message, /只允许删/);
+  assert.equal(await exists(join(home, "root-tracked.md")), true, "两边都不许动它");
+});
+
+test("D2 工作区 HEAD 不在它自己的分支上 → 拒（不是“提交到别处还报成功”）", async () => {
+  const { worktree, docRoot, coords, root } = await fixture();
+  await writeFile(join(docRoot, "gone.md"), "删掉\n");
+  await git(worktree, ["add", "--", `${root.rel}/gone.md`]);
+  await git(worktree, ["commit", "-q", "-m", "add gone"]);
+  await git(worktree, ["checkout", "-q", "-b", "side-branch"]);
+  const before = await head(worktree);
+
+  const refused = await rm(coords, ["gone.md"], { apply: true });
+  assert.equal(refused.status, "branch-mismatch");
+  assert.equal(refused.currentBranch, "side-branch");
+  assert.equal(refused.branch, root.branch, "回执里的“期望分支”是 Task 的那条（与建工作区同一实现）");
+  assert.match(refused.message, /当前分支：side-branch/);
+  assert.match(refused.message, new RegExp(`期望分支：${root.branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.match(refused.message, /checkout/, "要给出怎么切回来");
+  assert.equal(await exists(join(docRoot, "gone.md")), true, "被拒时一个字节不动");
+  assert.equal(await head(worktree), before, "被拒时不产生提交");
+
+  // 切回来之后同一批能删——证明拒的是“分支不对”，不是别的。
+  await git(worktree, ["checkout", "-q", root.branch]);
+  const applied = await rm(coords, ["gone.md"], { apply: true });
+  assert.equal(applied.status, "deleted");
+  assert.equal(applied.branch, root.branch);
+  assert.equal(await exists(join(docRoot, "gone.md")), false);
+});
+
+test("D3 放错段 → 明说该写进哪个参数，且**不给** commit 建议（那会让人把错的段提交掉）", async () => {
+  const { worktree, coords } = await fixture();
+  await writeFile(join(worktree, "x.tmp"), "probe\n");   // 工作区根上的 untracked 残留
+  const before = await head(worktree);
+
+  const wrong = await rm(coords, ["x.tmp"], { apply: true });   // 写进了 paths（相对 Task 目录）
+  assert.equal(wrong.status, "wrong-segment");
+  assert.match(wrong.message, /应写进 `worktreePaths`/, "要指出它属于另一段");
+  assert.match(wrong.message, /工作区根/, "要说明另一段的基是什么");
+  assert.doesNotMatch(wrong.message, /git add|git commit|&& commit/, "不能给 commit 建议");
+  assert.equal(await exists(join(worktree, "x.tmp")), true, "被拒时一个字节不动");
+  assert.equal(await head(worktree), before);
+
+  // 放对段就能删——证明拒的是“段”，不是这个路径本身。
+  const applied = await rm(coords, undefined, { worktreePaths: ["x.tmp"], apply: true });
+  assert.equal(applied.status, "deleted");
+  assert.equal(await exists(join(worktree, "x.tmp")), false);
+});
