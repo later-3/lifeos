@@ -79,52 +79,63 @@ const FORBIDDEN_SEGMENTS: ReadonlySet<string> = new Set(["state", "sessions", ".
  * 五种拒绝（设计 §3 的文案在下面各自的 `issues.push` 里）：
  * 绝对路径 / `..` / 通配 / 禁删目录 / 空输入；另外两条是实现细节但同样致命：
  * - **以 `:` 开头**：那是 git pathspec 魔法（`:(glob)**` 能匹配一切），与通配同性质；
- * - **就是 Task 根自己**：删根不是“删 Task 目录内的路径”，且它会把工作区整条提交清空。
+ * - **就是根本身**：删根不是“删根内的路径”。
  *
- * `root` 只用于文案（作用域写出来，调用方才知道正确形状），不做任何拼接。
+ * `where` 决定“根”是哪一段（P2′ 作用域两段）：
+ * - `task`（缺省）：`paths`，根 = 该 Task 目录；
+ * - `worktree`：`worktreePaths`，根 = 该 Task 的 home 工作区根。
+ * **注意**：单个列表只管“能不能写出来”；**tracked 能不能删**由解析后的位置决定（见 `runInTask`），
+ * 不按列表分——否则同一个文件换个列表就换条规矩（不可预期）。
+ *
+ * `scope.root` 只用于文案（作用域写出来，调用方才知道正确形状），不做任何拼接。
  */
-export function assertInScope(paths: unknown, scope: { taskId: string; root: string }): ScopeVerdict {
+export function assertInScope(paths: unknown, scope: { taskId: string; root: string; where?: "task" | "worktree" }): ScopeVerdict {
+  const where = scope.where ?? "task";
+  /** 越界那句的唯一拼法：两种根只在“Task 目录内 / 工作区内”这几个字上不同。 */
+  const outside = where === "task" ? `不在 Task ${scope.taskId} 目录内` : "不在该 Task 的工作区内";
   if (!Array.isArray(paths) || paths.length === 0) {
-    return { ok: false, issues: ["paths 必填：至少给一条**相对 Task 目录**的路径（空数组不删任何东西）"] };
+    return { ok: false, issues: [`${where === "task" ? "paths" : "worktreePaths"} 必填：至少给一条**相对${where === "task" ? " Task 目录" : "该 Task 工作区根"}**的路径（空数组不删任何东西）`] };
   }
   const issues: string[] = [];
   const accepted: string[] = [];
   for (const raw of paths) {
     if (typeof raw !== "string") {
-      issues.push(`paths 里有一条不是字符串：${JSON.stringify(raw)}`);
+      issues.push(`路径里有一条不是字符串：${JSON.stringify(raw)}`);
       continue;
     }
     let value = raw.trim();
     if (value === "") {
-      issues.push("paths 里有一条空路径");
+      issues.push("路径里有一条空字符串");
       continue;
     }
     if (value.includes("\0")) {
-      issues.push(`paths 里有一条含 NUL 的路径：${JSON.stringify(value)}`);
+      issues.push(`路径里含 NUL：${JSON.stringify(value)}`);
       continue;
     }
     if (value.startsWith("/")) {
-      issues.push(`${value} 是绝对路径，不在 Task ${scope.taskId} 目录内（作用域：${scope.root}）`);
+      issues.push(`${value} 是绝对路径，${outside}（作用域：${scope.root}）`);
       continue;
     }
     if (value.startsWith(":")) {
-      issues.push(`paths 不接受 git pathspec 魔法（以 : 开头）：${value}`);
+      issues.push(`路径不接受 git pathspec 魔法（以 : 开头）：${value}`);
       continue;
     }
     if (WILDCARD.test(value)) {
-      issues.push(`paths 不接受通配符：${value}`);
+      issues.push(`路径不接受通配符：${value}`);
       continue;
     }
     while (value.startsWith("./")) value = value.slice(2);
     value = value.replace(/\/+$/, "");
     if (value === "" || value === ".") {
-      issues.push(`${raw.trim()} 就是 Task ${scope.taskId} 的根目录；paths 必须指向它内部的路径`);
+      issues.push(where === "task"
+        ? `${raw.trim()} 就是 Task ${scope.taskId} 的根目录；paths 必须指向它内部的路径`
+        : `${raw.trim()} 就是该 Task 工作区的根目录（不能整个删；要删里面的路径就逐条写）`);
       continue;
     }
     const segments = value.split("/");
     const bad = segments.find((segment) => segment === "" || segment === "." || segment === "..");
     if (bad === "..") {
-      issues.push(`${raw.trim()} 不在 Task ${scope.taskId} 目录内（含 ".."；作用域：${scope.root}）`);
+      issues.push(`${raw.trim()} ${outside}（含 ".."；作用域：${scope.root}）`);
       continue;
     }
     if (bad !== undefined) {
@@ -146,8 +157,10 @@ export function assertInScope(paths: unknown, scope: { taskId: string; root: str
 }
 
 export type GitRmItem = {
-  /** 规范化后的仓内 Task 相对路径（用户给的那条）。 */
+  /** 规范化后的（相对列表基）路径（用户给的那条）。 */
   path: string;
+  /** 它属于哪一段作用域：`task` = Task 目录内；`worktree` = 工作区根之下、Task 目录之外。 */
+  base: "task" | "worktree";
   /** 绝对路径（在将被执行的那棵树里）。 */
   abs: string;
   exists: boolean;
@@ -208,40 +221,41 @@ async function trackedOf(cwd: string, repoRel: string): Promise<boolean> {
 }
 
 /**
- * 真实落点是否还在 Task 根之下（设计 §2 步骤 2）。
+ * 真实落点（设计 §2 步骤 2）：从目标往上找**第一个存在**的祖先做 `realpath`，再把剩下的段接回去。
  *
- * 做法：从目标往上找到**第一个存在**的祖先，对它 `realpath`，再把剩下的段接回去。
- * 目标本身不存在时也必须查——它的父目录完全可能是软链，落点照样在作用域外；
+ * 目标本身不存在时也必须算——它的父目录完全可能是软链，落点照样在作用域外；
  * 只对存在的路径做 `realpath` 会漏掉“新建路径穿过软链”这一整类。
+ * 一路到根都没有（理论上不会）→ `undefined`，由调用方当“拒”处理。
  */
-async function escapeIssueOf(realRoot: string, abs: string, path: string, rootLabel: string): Promise<string | undefined> {
+async function realResolveOf(abs: string): Promise<string | undefined> {
   let probe = abs;
   const rest: string[] = [];
   for (;;) {
     const real = await fs.realpath(probe).catch(() => undefined);
-    if (real !== undefined) {
-      const resolved = rest.length === 0 ? real : join(real, ...rest);
-      if (resolved === realRoot || !resolved.startsWith(realRoot + sep)) {
-        return `${path} 的真实落点不在 Task 目录内（realpath：${resolved}；作用域：${rootLabel}）`;
-      }
-      return undefined;
-    }
+    if (real !== undefined) return rest.length === 0 ? real : join(real, ...rest);
     const parent = dirname(probe);
-    if (parent === probe) return `${path} 的真实落点解析不到（一路到根都没有它）`;
+    if (parent === probe) return undefined;
     rest.unshift(basename(probe));
     probe = parent;
   }
 }
 
+/** 真实落点是否在 `realRoot` 之下（严格子路径：根本身不算）。 */
+function isUnder(realRoot: string, resolved: string): boolean {
+  return resolved !== realRoot && resolved.startsWith(realRoot + sep);
+}
+
 /** 量一份清单（只读）：存在 / 被跟踪 / 体积。dry-run 的输出就是它。 */
-async function planItems(input: { cwd: string; base: string; rootRel: string; paths: string[] }): Promise<GitRmItem[]> {
+async function planItems(input: {
+  cwd: string; base: string; paths: string[]; baseOf: "task" | "worktree"; repoRelOf: (path: string) => string;
+}): Promise<GitRmItem[]> {
   const items: GitRmItem[] = [];
   for (const path of input.paths) {
     const abs = join(input.base, ...path.split("/"));
     const exists = await fs.lstat(abs).then(() => true, () => false);
     items.push({
-      path, abs, exists,
-      tracked: await trackedOf(input.cwd, `${input.rootRel}/${path}`),
+      path, base: input.baseOf, abs, exists,
+      tracked: await trackedOf(input.cwd, input.repoRelOf(path)),
       bytes: await sizeOf(abs),
     });
   }
@@ -273,12 +287,115 @@ export type GitRmInput = {
   coords: { agentId: string; projectId: string; featureId: string; taskId: string; taskDirName: string; taskDir: string };
   /** 用户给的原始值（校验在 `assertInScope` 里，所以这里故意是 unknown）。 */
   paths: unknown;
+  /**
+   * 第二段作用域（P2′ 用户拍板）：相对**该 Task 的 home 工作区根**。
+   * 这一段里**只收未跟踪/被忽略的残留**（工作区里剩下的东西本来就是它的残留）；
+   * 被跟踪的内容一律拒——Task 目录之外可能落着别的 Task / 共享层的正文。
+   * 解析后落回 Task 目录内的路径按第一段规则（tracked 也可删），不按“它在哪个列表”分。
+   */
+  worktreePaths?: unknown;
   reason: unknown;
   apply: boolean;
   branchMode: "reuse" | "create";
   /** 执行者（提交署名与审计 actor）：谁在这件事上动手。 */
   callerId: string;
 };
+
+/**
+ * 「定位工作区 → 校验 → 清单/删除 → 一个提交」的全链（**不含合并**）。
+ *
+ * 拒绝的前后顺序是有理由的：**先参数、再作用域、再工作区状态**——
+ * 参数或作用域不合法时根本不碰 git（也不建工作区），这样“被拒”等于“一个字节都没动”。
+ */
+/**
+ * 两段作用域的合校（P2′ 用户拍板）：任一不合法就**整批拒**（不做部分执行）。
+ *
+ * 两段的基不同，所以分开校验：
+ * - `paths` → 相对 **Task 目录**（沿用原契约）；
+ * - `worktreePaths` → 相对 **该 Task 的 home 工作区根**（用来清工作区根上的残留，如 `x.tmp`、`.probe-*`）。
+ *
+ * **tracked 能不能删不在这里判**：它由解析后的**位置**决定（见 `runInTask`），
+ * 不能按“写在哪个列表”分——同一个文件换个列表就换条规矩，是最难解释的行为。
+ */
+export function assertScopes(
+  paths: unknown,
+  worktreePaths: unknown,
+  scope: { taskId: string; root: string },
+): { ok: true; paths: string[]; worktreePaths: string[] } | { ok: false; issues: string[] } {
+  const empty = (value: unknown): boolean => value === undefined || (Array.isArray(value) && value.length === 0);
+  const taskEmpty = empty(paths);
+  const worktreeEmpty = empty(worktreePaths);
+  if (taskEmpty && worktreeEmpty) {
+    return {
+      ok: false,
+      issues: ["paths / worktreePaths 必填：至少给一条（`paths` 相对 Task 目录，`worktreePaths` 相对该 Task 的工作区根）"],
+    };
+  }
+  const issues: string[] = [];
+  const taskVerdict = taskEmpty ? undefined : assertInScope(paths, { taskId: scope.taskId, root: scope.root });
+  if (taskVerdict !== undefined && !taskVerdict.ok) issues.push(...taskVerdict.issues);
+  const worktreeVerdict = worktreeEmpty
+    ? undefined
+    : assertInScope(worktreePaths, { taskId: scope.taskId, root: "该 Task 的 home 工作区根", where: "worktree" });
+  if (worktreeVerdict !== undefined && !worktreeVerdict.ok) issues.push(...worktreeVerdict.issues);
+  if (issues.length > 0) return { ok: false, issues };
+  return {
+    ok: true,
+    paths: taskVerdict !== undefined && taskVerdict.ok ? taskVerdict.paths : [],
+    worktreePaths: worktreeVerdict !== undefined && worktreeVerdict.ok ? worktreeVerdict.paths : [],
+  };
+}
+
+/**
+ * 两段一起量清单（只读）：存在 / 被跟踪 / 体积，并顺带做**落点校验**。
+ *
+ * 落点校验的根是 `realpath` 出来的（不是字符串前缀）：`paths` 必须落在 Task 目录之下，
+ * `worktreePaths` 必须落在工作区根之下——两边都不许穿过软链溜出去。
+ */
+async function planScoped(input: {
+  cwd: string; container: string; taskBase: string; rootRel: string;
+  paths: string[]; worktreePaths: string[];
+}): Promise<{ items: GitRmItem[]; escapes: string[] }> {
+  const realContainer = await fs.realpath(input.container).catch(() => undefined);
+  const realTaskRoot = await fs.realpath(input.taskBase).catch(() => undefined);
+  if (realContainer === undefined || realTaskRoot === undefined) {
+    throw new Error(`读不到作用域根的真实路径：${input.taskBase}`);
+  }
+  const items: GitRmItem[] = [];
+  const escapes: string[] = [];
+
+  for (const path of input.paths) {
+    const abs = join(input.taskBase, ...path.split("/"));
+    const resolved = await realResolveOf(abs);
+    if (resolved === undefined || !isUnder(realTaskRoot, resolved)) {
+      escapes.push(`${path} 的真实落点不在 Task 目录内（realpath：${resolved ?? "解析不到"}）`);
+      continue;
+    }
+    const exists = await fs.lstat(abs).then(() => true, () => false);
+    items.push({
+      path, base: "task", abs, exists,
+      tracked: await trackedOf(input.cwd, `${input.rootRel}/${path}`),
+      bytes: await sizeOf(abs),
+    });
+  }
+
+  for (const path of input.worktreePaths) {
+    const abs = join(input.container, ...path.split("/"));
+    const resolved = await realResolveOf(abs);
+    if (resolved === undefined || !isUnder(realContainer, resolved)) {
+      escapes.push(`${path} 的真实落点不在该 Task 的工作区内（realpath：${resolved ?? "解析不到"}）`);
+      continue;
+    }
+    const exists = await fs.lstat(abs).then(() => true, () => false);
+    items.push({
+      path, base: "worktree", abs, exists,
+      tracked: await trackedOf(input.cwd, path),
+      bytes: await sizeOf(abs),
+    });
+  }
+
+  return { items, escapes };
+}
 
 /**
  * 「定位工作区 → 校验 → 清单/删除 → 一个提交」的全链（**不含合并**）。
@@ -293,7 +410,7 @@ export async function gitRmInTask(input: GitRmInput): Promise<GitRmResult> {
     agentId: coords.agentId, projectId: coords.projectId, featureId: coords.featureId,
     taskId: coords.taskId, taskDirName: coords.taskDirName,
   });
-  const scope = assertInScope(input.paths, { taskId: coords.taskId, root: root.rel });
+  const scope = assertScopes(input.paths, input.worktreePaths, { taskId: coords.taskId, root: root.rel });
   if (!scope.ok) {
     return {
       ok: false, status: "out-of-scope", task,
@@ -311,7 +428,7 @@ export async function gitRmInTask(input: GitRmInput): Promise<GitRmResult> {
   const taskKey = `git-rm:${coords.taskDir}`;
   return await withRepoLock(taskKey, async () => {
     try {
-      return await runInTask(input, task, root, scope.paths, reason);
+      return await runInTask(input, task, root, scope.paths, scope.worktreePaths, reason);
     } catch (error) {
       // backend 2.24：失败原因带子进程的原生 stderr，不能只剩 `Command failed: …` 一行。
       const detail = failureDetailOf(error);
@@ -330,6 +447,7 @@ async function runInTask(
   task: GitRmResult["task"],
   root: TaskRoot,
   paths: string[],
+  worktreePaths: string[],
   reason: string,
 ): Promise<GitRmResult> {
   const coords = input.coords;
@@ -368,20 +486,28 @@ async function runInTask(
     if (!input.apply) {
       /*
        * dry-run 不建工作区：`git worktree add` 会在仓里登记一条新工作区（并检出一整棵树），
-       * 那已经不是“一个字节都不动”了。清单改在主区上量——同一份 Task 目录、同一套判据，
-       * 只是树不同；回执里写明 `inspectedIn: "main"`，apply 时才建工作区。
+       * 那已经不是“一个字节都不动”了。清单改在主区上量——同一套判据、只是树不同；
+       * 回执里写明 `inspectedIn: "main"`，apply 时才建工作区。
+       * 工作区根那一段在主区上就是**家目录仓根**（`worktreePaths` 的基与它同构）。
        */
-      const mainBase = join(homeOf(), ...root.rel.split("/"));
+      const container = homeOf();
+      const mainBase = join(container, ...root.rel.split("/"));
       if (!await isDir(mainBase)) {
         return {
           ok: false, status: "failed", task,
           message: `主区里没有这个 Task 目录：${mainBase}（Task 定位到了，但它的目录不在家目录仓里）`,
         };
       }
-      const items = await planItems({ cwd: homeOf(), base: mainBase, rootRel: root.rel, paths });
+      const planned = await planScoped({ cwd: container, container, taskBase: mainBase, rootRel: root.rel, paths, worktreePaths });
+      if (planned.escapes.length > 0) {
+        return {
+          ok: false, status: "out-of-scope", task,
+          message: ["这些路径会落出作用域（一个都没删）：", ...planned.escapes.map((issue) => `- ${issue}`)].join("\n"),
+        };
+      }
       return {
-        ok: true, status: "planned", task, branch: root.branch, inspectedIn: "main", items,
-        message: planMessage(items, `主区 ${homeOf()}（工作区不存在：apply 时会先建，branchMode:${input.branchMode}）`),
+        ok: true, status: "planned", task, branch: root.branch, inspectedIn: "main", items: planned.items,
+        message: planMessage(planned.items, `主区 ${container}（工作区不存在：apply 时会先建，branchMode:${input.branchMode}）`),
       };
     }
     const made = await createHomeWorktree({
@@ -398,33 +524,52 @@ async function runInTask(
     worktreeCreated = true;
   }
 
-  const base = join(worktree, ...root.rel.split("/"));
-  if (!await isDir(base)) {
+  const taskBase = join(worktree, ...root.rel.split("/"));
+  if (!await isDir(taskBase)) {
     return {
       ok: false, status: "failed", task, worktree, branch: root.branch, worktreeCreated,
-      message: `工作区里没有这个 Task 目录：${base}（工作区在分支 ${root.branch} 上；它的检出里缺这条 Task）`,
+      message: `工作区里没有这个 Task 目录：${taskBase}（工作区在分支 ${root.branch} 上；它的检出里缺这条 Task）`,
     };
   }
-  const realRoot = await fs.realpath(base).catch(() => undefined);
-  if (realRoot === undefined) {
-    return {
-      ok: false, status: "failed", task, worktree, branch: root.branch, worktreeCreated,
-      message: `读不到 Task 目录的真实路径：${base}`,
-    };
-  }
-  const escapes: string[] = [];
-  for (const path of paths) {
-    const issue = await escapeIssueOf(realRoot, join(base, ...path.split("/")), path, root.rel);
-    if (issue !== undefined) escapes.push(issue);
-  }
-  if (escapes.length > 0) {
+  const planned = await planScoped({ cwd: worktree, container: worktree, taskBase, rootRel: root.rel, paths, worktreePaths });
+  if (planned.escapes.length > 0) {
     return {
       ok: false, status: "out-of-scope", task, worktree, branch: root.branch, worktreeCreated,
-      message: ["这些路径会落出 Task 目录（一个都没删）：", ...escapes.map((issue) => `- ${issue}`)].join("\n"),
+      message: ["这些路径会落出作用域（一个都没删）：", ...planned.escapes.map((issue) => `- ${issue}`)].join("\n"),
+    };
+  }
+  const items = planned.items;
+
+  /*
+   * **tracked 的规矩按位置定**（用户拍板）：Task 目录内 tracked 可删（那是这个 Task 的内容）；
+   * Task 目录之外只收 untracked/ignored——工作区里剩下的东西本来就是它的残留，
+   * 而“Task 目录外”可能落着别的 Task 或共享层的正文。
+   * 位置用 **realpath 解析后的落点**判，不用字符串前缀（软链会把落点搬走）。
+   */
+  const realTaskRoot = await fs.realpath(taskBase).catch(() => undefined);
+  if (realTaskRoot === undefined) {
+    return {
+      ok: false, status: "failed", task, worktree, branch: root.branch, worktreeCreated,
+      message: `读不到 Task 目录的真实路径：${taskBase}`,
+    };
+  }
+  const trackedOutside: string[] = [];
+  for (const item of items) {
+    if (!item.tracked) continue;
+    const resolved = await realResolveOf(item.abs);
+    if (resolved === undefined || !isUnder(realTaskRoot, resolved)) trackedOutside.push(item.path);
+  }
+  if (trackedOutside.length > 0) {
+    return {
+      ok: false, status: "out-of-scope", task, worktree, branch: root.branch, worktreeCreated,
+      message: [
+        "Task 目录之外只允许删**未跟踪/被忽略**的残留（一个都没删）：",
+        ...trackedOutside.map((path) => `- ${path}：已被 git 跟踪；那个位置可能落着别的 Task 或共享层的正文`),
+        "要删已跟踪内容，把它写进 `paths`（相对 Task 目录）——那属于该 Task 自己的改动。",
+      ].join("\n"),
     };
   }
 
-  const items = await planItems({ cwd: worktree, base, rootRel: root.rel, paths });
   if (!input.apply) {
     return {
       ok: true, status: "planned", task, worktree, branch: root.branch, worktreeCreated, inspectedIn: "worktree", items,
@@ -433,7 +578,7 @@ async function runInTask(
   }
 
   /*
-   * 脏门：工作区里**除了本次 paths 以外**的未提交改动（含 untracked）→ 拒（P1′ 同一道门、同一份文案）。
+   * 脏门：工作区里**除了本次目标以外**的未提交改动（含 untracked）→ 拒（P1′ 同一道门、同一份文案）。
    * 目标自己当然可能是 untracked（正是这个工具的主场景），所以要把目标从脏清单里排掉；
    * 剩下的任何一条都说明“这个工作区里还有别人的活儿”，提交会把它连同删除一起带走。
    */
@@ -444,7 +589,7 @@ async function runInTask(
       message: "读不到工作区的 git 状态（它还是个合法的检出吗？）",
     };
   }
-  const targets = paths.map((path) => `${root.rel}/${path}`);
+  const targets = items.map((item) => (item.base === "task" ? `${root.rel}/${item.path}` : item.path));
   const other = dirty.filter((path) => !withinTargets(path, targets));
   if (other.length > 0) {
     return {
@@ -453,7 +598,10 @@ async function runInTask(
     };
   }
 
-  const trackedPaths = items.filter((item) => item.tracked).map((item) => `${root.rel}/${item.path}`);
+  // 到这里的 tracked 项一定落在 Task 目录内（上面刚筛过）→ 走 `git rm`；其余走文件删除。
+  const trackedPaths = items
+    .filter((item) => item.tracked)
+    .map((item) => (item.base === "task" ? `${root.rel}/${item.path}` : item.path));
   if (trackedPaths.length > 0) {
     // `-f`：目标本身被改过也照删（调用方指名要删）；工作区里**其它**改动已在脏门拒掉了。
     await git(worktree, ["rm", "-r", "-f", "--", ...trackedPaths]);
@@ -469,14 +617,14 @@ async function runInTask(
   if (outside.length > 0) {
     return {
       ok: false, status: "failed", task, worktree, branch: root.branch, worktreeCreated, inspectedIn: "worktree", items,
-      message: `索引里有不属于本次 paths 的改动（不该发生，已停手未提交）：${outside.join(", ")}`,
+      message: `索引里有不属于本次目标的改动（不该发生，已停手未提交）：${outside.join(", ")}`,
     };
   }
 
-  const deleted = items.filter((item) => item.exists || item.tracked).length;
+  const deleted = items.filter((item) => item.exists || item.tracked);
   if (staged.length === 0) {
     // 只删掉了 untracked（或有路径本就不存在）：索引没变 → 不提交（不制造空提交）。
-    if (deleted === 0) {
+    if (deleted.length === 0) {
       return {
         ok: true, status: "skipped", committed: false, task, worktree, branch: root.branch, worktreeCreated, inspectedIn: "worktree", items,
         message: "没有可删的东西：这些路径在工作区里都不存在、也没有被跟踪（不产生提交，一个字节没动）。",
@@ -485,7 +633,7 @@ async function runInTask(
     return {
       ok: true, status: "deleted", committed: false, task, worktree, branch: root.branch, worktreeCreated, inspectedIn: "worktree", items,
       message: [
-        `已删除 ${String(deleted)} 条路径的落盘内容；索引没有变化 → **不产生提交**（不制造空提交）。`,
+        `已删除 ${String(deleted.length)} 条路径的落盘内容；索引没有变化 → **不产生提交**（不制造空提交）。`,
         "合并仍由 lifeos_merge 做；未跟踪内容的删除不需要合并（它本来就不在版本里）。",
       ].join("\n"),
     };
@@ -494,21 +642,21 @@ async function runInTask(
   const before = (await git(worktree, ["rev-parse", "--short", "HEAD"]).catch(() => "")).trim();
   await git(worktree, [
     "-c", `user.name=${input.callerId}`, "-c", `user.email=${input.callerId}@lifeos.local`,
-    "commit", "-q", "-m", commitMessageOf({ callerId: input.callerId, reason, paths, coords: task }),
+    "commit", "-q", "-m", commitMessageOf({ callerId: input.callerId, reason, paths: deleted.map((item) => item.path), coords: task }),
   ]);
   const sha = (await git(worktree, ["rev-parse", "--short", "HEAD"])).trim();
   void log.info("task-git-rm", "commit", "删除并提交", {
     agentId: input.callerId,
     details: {
       task: `${task.agentId}/${task.featureId}/${task.taskId}`,
-      before, sha, paths: paths.length,
+      before, sha, paths: paths.length + worktreePaths.length,
     },
   });
   return {
     ok: true, status: "deleted", committed: true, commit: sha, task, worktree, branch: root.branch, worktreeCreated, inspectedIn: "worktree", items,
     message: [
-      `已删除 ${String(deleted)} 条路径并提交 ${sha}（分支 ${root.branch}）：`,
-      ...items.filter((item) => item.exists || item.tracked).map((item) => `- ${item.path}（${item.tracked ? "已跟踪" : "未跟踪"}，${bytesText(item.bytes)}）`),
+      `已删除 ${String(deleted.length)} 条路径并提交 ${sha}（分支 ${root.branch}）：`,
+      ...deleted.map((item) => `- ${item.path}（${item.tracked ? "已跟踪" : "未跟踪"}，${bytesText(item.bytes)}${item.base === "worktree" ? "，工作区根" : ""}）`),
       "",
       "**没有合并**：要把这些删除带回 main，另调 lifeos_merge（它是合并的唯一入口）。",
     ].filter((line) => line !== "").join("\n"),
@@ -545,8 +693,11 @@ export function bytesText(bytes: number): string {
 /** dry-run 的清单（一个字节不动时给人看的那份）。 */
 function planMessage(items: GitRmItem[], where: string): string {
   const lines = items.map((item) => {
-    const state = item.tracked ? "已跟踪（git rm）" : item.exists ? "未跟踪（删文件）" : "不存在（跳过）";
-    return `- ${item.path}：${state}，${bytesText(item.bytes)}`;
+    const state = item.tracked
+      ? "已跟踪（git rm）"
+      : item.exists ? "未跟踪（删文件）" : "不存在（跳过）";
+    const base = item.base === "worktree" ? "，工作区根 / Task 目录外" : "";
+    return `- ${item.path}：${state}，${bytesText(item.bytes)}${base}`;
   });
   return [
     `dry-run：${String(items.length)} 条路径，在 ${where} 上量（**未改动任何东西**）。`,
@@ -557,14 +708,18 @@ function planMessage(items: GitRmItem[], where: string): string {
 
 /** 审计（旁路事实）：`action` 进闭集，`detail` 是结构化 JSON 短串（不写正文）。 */
 export function auditOf(input: {
-  callerId: string; task: GitRmResult["task"]; paths: unknown; reason: unknown; apply: boolean; result: GitRmResult;
+  callerId: string; task: GitRmResult["task"];
+  paths: unknown; worktreePaths: unknown; reason: unknown; apply: boolean; result: GitRmResult;
 }): { action: "git_rm"; actor: string; agentId: string; projectId: string; detail: string } {
+  const listOf = (value: unknown): string[] =>
+    Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
   const detail = {
     featureId: input.task.featureId,
     taskId: input.task.taskId,
     apply: input.apply,
     status: input.result.status,
-    paths: Array.isArray(input.paths) ? input.paths.filter((path): path is string => typeof path === "string") : [],
+    paths: listOf(input.paths),
+    worktreePaths: listOf(input.worktreePaths),
     reason: typeof input.reason === "string" ? input.reason.slice(0, 200) : "",
     committed: input.result.committed === true,
     ...(input.result.commit !== undefined ? { commit: input.result.commit } : {}),
@@ -576,7 +731,8 @@ export function auditOf(input: {
 export async function gitRm(input: GitRmInput): Promise<GitRmResult> {
   const result = await gitRmInTask(input);
   const entry = auditOf({
-    callerId: input.callerId, task: result.task, paths: input.paths, reason: input.reason, apply: input.apply, result,
+    callerId: input.callerId, task: result.task,
+    paths: input.paths, worktreePaths: input.worktreePaths, reason: input.reason, apply: input.apply, result,
   });
   recordAudit(entry);
   return result;

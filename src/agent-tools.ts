@@ -1613,22 +1613,33 @@ export function createAgentTools(ctx: ToolContext) {
     name: "lifeos_git_rm",
     label: "Delete paths inside one task directory",
     description:
-      "Remove paths **inside one task's directory only** and record the removal as exactly one commit. "
+      "Remove paths **inside one task's scope** and record the removal as exactly one commit. "
+      + "Two segments: `paths` are relative to the **task directory** (tracked + untracked may be deleted); "
+      + "`worktreePaths` are relative to the task's **home worktree root** and only **untracked/ignored** residue may be deleted there "
+      + "(tracked content outside the task directory is refused — it may belong to another task or the shared layer). "
       + "Tracked paths go through `git rm`; untracked ones are deleted from disk; when nothing changes it commits nothing. "
       + "Dry-run by default (`apply:false`): lists each path with existence / tracked / size and touches nothing. "
-      + "It never merges (call lifeos_merge for that), never touches state/, sessions/, .git/, never crosses task boundaries, "
+      + "It never merges (call lifeos_merge for that), never touches state/, sessions/, .git/, never crosses into the repo worktree, "
       + "and never rewrites history (roll back with git revert).",
-    promptSnippet: "Delete paths inside one task directory (git rm + one commit; dry-run by default)",
+    promptSnippet: "Delete residue inside one task's directory (or untracked residue in its home worktree); dry-run by default",
     promptGuidelines: [
-      "Use it only for residue or misfiled files inside a task directory — product code and docs are changed, not deleted.",
+      "Use it only for residue or misfiled files — product code and docs are changed, not deleted.",
       "Show the dry-run list to the user before applying; if the deletion must reach main, call lifeos_merge separately.",
-      "Paths are relative to the task directory; wildcards, '..', absolute paths and state/, sessions/, .git/ are refused.",
+      "`paths` are relative to the task directory; `worktreePaths` are relative to its home worktree root (untracked only).",
+      "Wildcards, '..', absolute paths and state/, sessions/, .git/ are refused in both segments.",
     ],
     parameters: Type.Object({
       taskId: Type.String({ description: "Four-digit task id (e.g. 0011); the full directory name is also accepted." }),
-      paths: Type.Array(Type.String(), {
-        description: "Paths relative to the task directory (1..N). No wildcards, no '..', no absolute paths.",
-      }),
+      paths: Type.Optional(Type.Array(Type.String(), {
+        description:
+          "Paths relative to the task directory (tracked or untracked). No wildcards, no '..', no absolute paths. "
+          + "At least one of `paths` / `worktreePaths` is required.",
+      })),
+      worktreePaths: Type.Optional(Type.Array(Type.String(), {
+        description:
+          "Paths relative to the task's home worktree root, for residue sitting **outside** the task directory "
+          + "(e.g. 'x.tmp'). Only untracked/ignored entries are deletable there; tracked ones are refused.",
+      })),
       reason: Type.String({ description: "Why these paths are removed (goes into the commit message and the audit row)." }),
       apply: Type.Optional(Type.Boolean({ description: "false/omitted = dry-run (list only). true = delete + exactly one commit." })),
       branchMode: Type.Optional(Type.Union([Type.Literal("reuse"), Type.Literal("create")], {
@@ -1666,6 +1677,7 @@ export function createAgentTools(ctx: ToolContext) {
       const result = await gitRm({
         coords: { agentId: ownerId, projectId: ownerProject, featureId: entry.featureId, taskId, taskDirName: entry.dirName, taskDir: entry.dir },
         paths: params.paths,
+        ...(params.worktreePaths !== undefined ? { worktreePaths: params.worktreePaths } : {}),
         reason: params.reason,
         apply: params.apply === true,
         // 缺省 reuse（设计 §2：分支已存在时 checkout，不 `-b` 硬建）；只认显式 "create"。

@@ -5,7 +5,7 @@
 // 为什么先写这一层：作用域是这把工具唯一的边界，边界判定错了，后面删得再对也没意义。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { assertInScope, bytesText, commitMessageOf, resolveTaskRoot } from "../src/task-git-rm.ts";
+import { assertInScope, assertScopes, bytesText, commitMessageOf, resolveTaskRoot } from "../src/task-git-rm.ts";
 
 const SCOPE = {
   taskId: "0011",
@@ -68,7 +68,7 @@ test("GR-S5 空输入 / 非字符串 / 空串 / NUL / 空段 都拒", () => {
   assert.match(rejected([])[0], /paths 必填/);
   assert.match(rejected("x.tmp")[0], /paths 必填/, "不是数组也按“没给”处理，不隐式转型");
   assert.match(rejected([42])[0], /不是字符串/);
-  assert.match(rejected(["   "])[0], /空路径/);
+  assert.match(rejected(["   "])[0], /空字符串/);
   assert.match(rejected(["a\0b"])[0], /NUL/);
   assert.match(rejected(["a//b"])[0], /不是规范路径/);
 });
@@ -113,4 +113,33 @@ test("GR-S10 体积文案是给人看的（B / KiB / MiB 三档）", () => {
   assert.equal(bytesText(1023), "1023 B");
   assert.equal(bytesText(2048), "2.0 KiB");
   assert.equal(bytesText(5 * 1024 * 1024), "5.0 MiB");
+});
+
+test("GR-S11 第二段（工作区根）：根自己 / 绝对 / `..` / 通配 都拒，文案说的是“工作区”而不是“Task 目录”", () => {
+  const wt = { taskId: "0011", root: "该 Task 的 home 工作区根", where: "worktree" };
+  const issues = (paths) => {
+    const verdict = assertInScope(paths, wt);
+    assert.equal(verdict.ok, false, `这条必须被拒：${JSON.stringify(paths)}`);
+    return verdict.ok === false ? verdict.issues : [];
+  };
+  assert.match(issues(["."])[0], /工作区的根目录（不能整个删/, "工作区根不能在第二段里被整个删");
+  assert.match(issues(["/etc/passwd"])[0], /不在该 Task 的工作区内/);
+  assert.match(issues(["../x.tmp"])[0], /不在该 Task 的工作区内（含 "\.\."/);
+  assert.match(issues(["**/*.tmp"])[0], /通配符/);
+  assert.match(issues([])[0], /worktreePaths 必填/, "第二段的空数组提示要点名 worktreePaths");
+});
+
+test("GR-S12 两段合校：都空必拒；一段不合法整批拒；只给第二段也行", () => {
+  const both = assertScopes([], [], SCOPE);
+  assert.equal(both.ok, false);
+  assert.match(both.ok === false ? both.issues[0] : "", /paths \/ worktreePaths 必填/);
+
+  const mixed = assertScopes(["x.tmp"], ["../escape"], SCOPE);
+  assert.equal(mixed.ok, false, "一段坏就整批拒（不做部分执行）");
+  assert.equal(mixed.ok === false ? mixed.issues.length : 0, 1);
+
+  const onlyWorktree = assertScopes(undefined, ["x.tmp"], SCOPE);
+  assert.equal(onlyWorktree.ok, true);
+  assert.deepEqual(onlyWorktree.ok === true ? onlyWorktree.paths : null, [], "paths 可以不给（只清工作区根残留）");
+  assert.deepEqual(onlyWorktree.ok === true ? onlyWorktree.worktreePaths : null, ["x.tmp"]);
 });

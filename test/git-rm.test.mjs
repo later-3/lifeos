@@ -70,6 +70,7 @@ async function rm(coords, paths, extra = {}) {
   return await gitRm({
     coords, paths, reason: extra.reason ?? "测试：删残留", apply: extra.apply === true,
     branchMode: extra.branchMode ?? "reuse", callerId: extra.callerId ?? "lifeosagent",
+    ...(extra.worktreePaths !== undefined ? { worktreePaths: extra.worktreePaths } : {}),
   });
 }
 
@@ -183,7 +184,7 @@ test("G5/G6/G7 越界/通配/空输入被拒，且工作区与 HEAD 完全不变
 
   const empty = await rm(coords, [], { apply: true });
   assert.equal(empty.status, "out-of-scope");
-  assert.match(empty.message, /paths 必填/);
+  assert.match(empty.message, /paths \/ worktreePaths 必填/);
 
   const noReason = await rm(coords, ["keep.md"], { apply: true, reason: "  " });
   assert.equal(noReason.status, "out-of-scope");
@@ -192,6 +193,75 @@ test("G5/G6/G7 越界/通配/空输入被拒，且工作区与 HEAD 完全不变
   assert.equal(await exists(join(docRoot, "keep.md")), true, "被拒之后文件必须还在");
   assert.equal(await head(worktree), before, "被拒之后不产生提交");
   assert.equal((await git(home, ["status", "--porcelain"])).trim(), stateBefore, "被拒时连工作区都不该建/动");
+});
+
+test("G15 工作区根（Task 目录外）：untracked 残留可删、不产生提交 —— `x.tmp` / `.probe-*` 的形态", async () => {
+  const { worktree, coords } = await fixture();
+  await writeFile(join(worktree, "x.tmp"), "probe\n");
+  await writeFile(join(worktree, ".probe-write-tool"), "probe\n");
+  const before = await head(worktree);
+
+  const planned = await rm(coords, undefined, { worktreePaths: ["x.tmp", ".probe-write-tool"], apply: false });
+  assert.equal(planned.status, "planned", "只给 worktreePaths 也要能干活（paths 可省）");
+  assert.deepEqual(
+    planned.items.map((item) => [item.path, item.base, item.exists, item.tracked]),
+    [["x.tmp", "worktree", true, false], [".probe-write-tool", "worktree", true, false]],
+    "清单里标明哪一段（base）与是否存在/被跟踪",
+  );
+
+  const applied = await rm(coords, undefined, { worktreePaths: ["x.tmp", ".probe-write-tool"], apply: true });
+  assert.equal(applied.status, "deleted");
+  assert.equal(applied.committed, false, "未跟踪删除不进索引 → 不提交");
+  assert.equal(await exists(join(worktree, "x.tmp")), false);
+  assert.equal(await exists(join(worktree, ".probe-write-tool")), false);
+  assert.equal(await head(worktree), before, "HEAD 不能动");
+});
+
+// **新边界的反例**（用户 2026-12-22 拍板）：工作区根之下、Task 目录之外，tracked 一律拒。
+// 那里可能落着别的 Task 或共享层的正文；允许删它 = 把“清理残留”偷成“改别人的内容”。
+test("G16 【反例】Task 目录之外删 **tracked** 文件必须被拒（一个字节不动、不提交）", async () => {
+  const { worktree, coords } = await fixture();
+  await writeFile(join(worktree, "tracked-at-root.md"), "可能是别人的正文\n");
+  await git(worktree, ["add", "--", "tracked-at-root.md"]);
+  await git(worktree, ["commit", "-q", "-m", "add tracked at root"]);
+  const before = await head(worktree);
+
+  const result = await rm(coords, undefined, { worktreePaths: ["tracked-at-root.md"], apply: true });
+  assert.equal(result.status, "out-of-scope");
+  assert.match(result.message, /Task 目录之外只允许删/, "文案要直接说出这条规矩");
+  assert.match(result.message, /已被 git 跟踪/);
+  assert.match(result.message, /写进 `paths`/, "要给下一步：要删已跟踪内容就写进 paths（相对 Task 目录）");
+  assert.equal(await exists(join(worktree, "tracked-at-root.md")), true, "被拒时文件必须还在");
+  assert.equal(await head(worktree), before, "被拒时不能产生提交");
+});
+
+test("G17 工作区根那一段同样拒绝对路径 / `..` / 通配（且不动任何东西）", async () => {
+  const { worktree, coords } = await fixture();
+  await writeFile(join(worktree, "x.tmp"), "probe\n");
+  const before = await head(worktree);
+  for (const path of ["/etc/passwd", "../x.tmp", "*.tmp", ":(glob)**"]) {
+    const result = await rm(coords, undefined, { worktreePaths: [path], apply: true });
+    assert.equal(result.status, "out-of-scope", `${path} 必须被拒：${result.message}`);
+  }
+  assert.equal(await exists(join(worktree, "x.tmp")), true);
+  assert.equal(await head(worktree), before);
+});
+
+test("G18 dry-run 两段一起列（base 标明哪一段），一个字节不动", async () => {
+  const { worktree, docRoot, coords } = await fixture();
+  await writeFile(join(docRoot, "inside.md"), "task dir\n");
+  await writeFile(join(worktree, "root.tmp"), "worktree root\n");
+  const before = await head(worktree);
+
+  const planned = await rm(coords, ["inside.md"], { worktreePaths: ["root.tmp"], apply: false });
+  assert.equal(planned.status, "planned");
+  assert.deepEqual(
+    planned.items.map((item) => [item.path, item.base]),
+    [["inside.md", "task"], ["root.tmp", "worktree"]],
+  );
+  assert.equal(await exists(join(docRoot, "inside.md")), true);
+  assert.equal(await exists(join(worktree, "root.tmp")), true);
+  assert.equal(await head(worktree), before);
 });
 
 test("G9 幂等：同一批再跑一次 → skipped，不报错、不产生提交", async () => {
@@ -230,6 +300,7 @@ test("G10 审计：dry-run 与 apply 各一行 git_rm，detail 是结构化 JSON
   assert.equal(detail.apply, true);
   assert.equal(detail.status, "deleted");
   assert.equal(detail.committed, false);
+  assert.deepEqual(detail.worktreePaths, [], "两段都要进 detail（第二段空也要是可预期的空数组）");
   assert.equal(rows[1].detail.includes("预演一下"), true, "dry-run 那一行也记 reason（谁看谁知道为什么）");
   assert.equal(await exists(join(worktree, ".git")), true, "前置：工作区仍是 git 检出");
 });
@@ -318,7 +389,9 @@ test("G8 非 admin 不在有效集；工具已注册，描述写明 dry-run、�
   assert.ok(tool !== undefined, "工具必须注册（能不能用由 active set 决定）");
   assert.match(tool.description, /Dry-run by default/i, "描述必须写明缺省 dry-run");
   assert.match(tool.description, /never merges/i, "描述必须写明不合并");
-  assert.match(tool.description, /inside one task's directory only/i, "描述必须写明作用域");
+  assert.match(tool.description, /inside one task's scope/i, "描述必须写明作用域");
+  assert.match(tool.description, /home worktree root/i, "描述必须写明第二段（工作区根）");
+  assert.match(tool.description, /untracked/i, "描述必须写明那段只收 untracked");
   assert.equal(tool.annotations?.destructiveHint, true, "删除类工具要带 destructive 标注");
 });
 
