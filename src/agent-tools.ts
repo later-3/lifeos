@@ -24,6 +24,7 @@ import { setSessionScope, validateScope } from "./session-scope.ts";
 import { readPeerSession } from "./session-read.ts";
 import { createTask, listTasks, locateTaskDir, resolveTaskCandidates, resolveTaskDir, resolveTaskDocDir } from "./tasks.ts";
 import { readTaskGroup, writeTaskGroup, type GroupMember } from "./group.ts";
+import { listMyGroups, rebuildGroupIndex, syncGroupIndex } from "./group-index.ts";
 import { addReply, pendingFor, readComments, setCommentState, upsertComment } from "./review-comments.ts";
 import { broadcast } from "./events.ts";
 import { formatReviewOverview, reviewOverviewOf } from "./review-overview.ts";
@@ -3323,10 +3324,73 @@ export function createAgentTools(ctx: ToolContext) {
         ...(params.members !== undefined ? { members: params.members as GroupMember[] } : {}),
       });
       if ("code" in result) throw new Error(`${result.code}: ${result.message}`);
+      /*
+       * 分片索引（Task 0006b · L1）：**所有成员**的分片都要更新，不只发起方。
+       * 失败不把这次写说成失败（P2：group.json 已是事实），只带 `indexWarning`。
+       */
+      const indexWarning = await syncGroupIndex(
+        { agentId: ref.owner, projectId, featureId: params.featureId.trim(), taskId: params.taskId.trim() },
+        result.group,
+      );
       const who = result.group.members.map((member) => `${member.id}（${member.role}）`).join("、");
       return {
-        content: [{ type: "text" as const, text: `Group ${result.group.groupId} for ${ref.owner}/${projectId}/${params.featureId}/${params.taskId}: ${who} → ${result.path}` }],
-        details: { groupId: result.group.groupId, path: result.path, members: result.group.members, name: result.group.name },
+        content: [{
+          type: "text" as const,
+          text: `Group ${result.group.groupId} for ${ref.owner}/${projectId}/${params.featureId}/${params.taskId}: ${who} → ${result.path}`
+            + (indexWarning !== undefined ? `\n⚠ 索引未更新：${indexWarning}（group.json 已写入，可 lifeos_group_rebuild 重建）` : ""),
+        }],
+        details: { groupId: result.group.groupId, path: result.path, members: result.group.members, name: result.group.name, ...(indexWarning !== undefined ? { indexWarning } : {}) },
+      };
+    },
+  });
+
+  const groupList = defineTool({
+    name: "lifeos_group_list",
+    label: "List my groups",
+    description:
+      "List the groups I belong to, read from my own shard (state/groups/by-agent/<me>.json) — no full-library scan. "
+      + "Each entry is a coordinate (groupId/name/projectId/featureId/taskId/role); read group.json for the member list. "
+      + "A corrupted shard is skipped with a warning (rebuild can restore it).",
+    promptSnippet: "List the groups I am in (my shard; rebuild restores it)",
+    promptGuidelines: [
+      "Use instead of scanning tasks when you need \"which groups am I in\". Missing or corrupted shard → lifeos_group_rebuild.",
+    ],
+    parameters: Type.Object({}),
+    async execute() {
+      const { entries, warning } = await listMyGroups(ctx.agentId);
+      return {
+        // 第一块必须是**纯 JSON**（可被 JSON.parse 的消费者直接用）；warning 单独一块，不污染数据。
+        content: [
+          { type: "text" as const, text: JSON.stringify(entries, null, 2) },
+          ...(warning !== undefined ? [{ type: "text" as const, text: `⚠ ${warning}` }] : []),
+        ],
+        details: { count: entries.length, ...(warning !== undefined ? { warning } : {}) },
+      };
+    },
+  });
+
+  const groupRebuild = defineTool({
+    name: "lifeos_group_rebuild",
+    label: "Rebuild group shard index",
+    description:
+      "Rebuild the per-agent group shards from all group.json files (a derived cache; safe to delete and rebuild). "
+      + "Admins rebuild every shard; a non-admin rebuilds only their own shard (that member's entries).",
+    promptSnippet: "Rebuild group index shards from group.json (admins: all; others: own)",
+    promptGuidelines: [
+      "Use after shard files were deleted/corrupted, or to verify the index against the facts.",
+      "Admins rebuild all members; other agents rebuild only their own shard.",
+    ],
+    parameters: Type.Object({}),
+    async execute() {
+      const admin = await holdsTool("lifeos_group_rebuild");
+      const result = await rebuildGroupIndex(admin ? {} : { onlyAgentId: ctx.agentId });
+      return {
+        content: [{
+          type: "text" as const,
+          text: `Rebuilt ${result.scanned} group.json → ${result.written} shard(s) · ${result.entries} entries`
+            + (admin ? "" : "（非 admin：只重建了你自己的分片）"),
+        }],
+        details: { ...result, scope: admin ? "all" : "self" },
       };
     },
   });
@@ -4615,7 +4679,7 @@ export function createAgentTools(ctx: ToolContext) {
   const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, homeInstallTool, extAgentReachTool, instanceDoctorTool, instanceRestartTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, roomDm, mediaCatalog, mediaAvatarSet, featureCreate, agentRename];
   all.push(featureAddMember, featureAddTask);
   // 小组两件（协议 §3.15 · Task 0006a）：排序由 LIFEOS_TOOL_NAMES 决定，这里只需入列。
-  all.push(groupShow, groupCreate);
+  all.push(groupShow, groupCreate, groupList, groupRebuild);
   // 注册顺序与 TOOL_POLICY 对齐（Task 0006 实测：分组 push 的历史顺序与策略表漂移——
   // feature/grant 错位被 rename 的首个红遮蔽；agent-tools.test 的「顺序与全集一致」断言会查）。
   // 排序按 LIFEOS_TOOL_NAMES 的 index——新工具进策略表后无须再对数组顺序。

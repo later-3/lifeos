@@ -93,9 +93,13 @@ async function writeGroupFile(taskDocDir: string, group: TaskGroup): Promise<voi
  * 建 Task 时自动生成（规则 5；幂等：**已存在就不动**——用户改过的组不能被重建冲掉）。
  * 返回 `created:false` 表示已有文件被保留。
  */
-export async function ensureTaskGroup(input: { taskDocDir: string; ownerAgentId: string; name: string }): Promise<{ created: boolean }> {
+export async function ensureTaskGroup(input: { taskDocDir: string; ownerAgentId: string; name: string }): Promise<{ created: boolean; group?: TaskGroup }> {
   const exists = await stat(groupPathOf(input.taskDocDir)).then((info) => info.isFile(), () => false);
-  if (exists) return { created: false };
+  if (exists) {
+    // 已存在：把现有组带回去（调用方可能要同步索引）；坏文件只报 created:false，不让建 Task 失败。
+    const current = await readTaskGroup(input.taskDocDir);
+    return "group" in current ? { created: false, group: current.group } : { created: false };
+  }
   const group: TaskGroup = {
     schemaVersion: 1,
     groupId: newGroupId(),
@@ -110,7 +114,7 @@ export async function ensureTaskGroup(input: { taskDocDir: string; ownerAgentId:
       if (error.code === "EEXIST") { created = false; return; }
       throw error;
     });
-  return { created };
+  return { created, group };
 }
 
 /**
