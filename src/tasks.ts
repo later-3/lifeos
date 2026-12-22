@@ -13,6 +13,7 @@ import { log } from "./logging.ts";
 import { readProjectManifest, sanitizeSegment } from "./projects.ts";
 import { ensureTaskSkeleton, skeletonText, ensureFeatureLayer, ensureFeatureRoot, ensureDefaultFeature } from "./project-skeleton.ts";
 import { appendFeatureTaskEntry } from "./features.ts";
+import { ensureTaskGroup } from "./group.ts";
 import { commitMainPaths, createTaskWorktrees, isGitRepo } from "./task-worktree.ts";
 import { taskDocRootOf } from "./task-doc-path.ts";
 import {
@@ -461,6 +462,12 @@ async function materialize(ctx: TaskContext, input: {
     await writeFile(join(doc, docTemplate.file), docSkeleton(docTemplate.title, docTemplate.sections), { encoding: "utf8", mode: 0o600, flag: "wx" })
       .catch(() => { /* 已存在：不覆盖 */ });
   }
+  /*
+   * 小组（协议 §3.15 · Task 0006a）：每个新建 Task 自带 group.json（单成员、owner 就是组长）。
+   * - 写**文档根**（工作区里那份，与 task.md 同目录）；
+   * - 幂等：已存在就不动——用户改过的组不能被重建冲掉（G2）。
+   */
+  await ensureTaskGroup({ taskDocDir: doc, ownerAgentId: ctx.agentId, name: input.title });
   return {
     id, dirName: input.dirName, number: input.number, title: input.title,
     type: input.type, category: input.categoryLabel, status: "进行中", goal: input.goal, featureId, path: dir, docPath: doc,
