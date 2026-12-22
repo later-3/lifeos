@@ -21,7 +21,8 @@ const run = promisify(execFile);
 /** Agent 身份的邮箱域：本地部分就是 agentId，机器可解析出"谁写的"。 */
 export const IDENTITY_DOMAIN = "lifeos.local";
 
-/** 系统自动存档的身份（建工作区前存档、合入前存档）：**不得**冒充 Agent。 */
+/** 系统自动存档的身份（建工作区前存档、Task 登记、daily 分片）：**不得**冒充 Agent。
+ *  注：合入前存档已于 2026-12-22（P1′）取消，不再有这个用途。 */
 export const SYSTEM_IDENTITY = { name: "Life OS", email: "lifeos@localhost" };
 
 export type Identity = { name: string; email: string };

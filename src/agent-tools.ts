@@ -1584,9 +1584,11 @@ export function createAgentTools(ctx: ToolContext) {
       const result = await mergeTask(taskDir);
       void log.info("agent-tools", "merge", "合并工作区", {
         agentId: ctx.agentId,
-        details: { ownerId, taskId: params.taskId, taskDir, ok: result.ok, steps: result.steps.map((step) => ({ kind: step.kind, status: step.status })) },
+        details: { ownerId, taskId: params.taskId, taskDir, ok: result.ok, steps: result.steps.map((step) => ({ kind: step.kind, status: step.status, dirty: step.dirtyFiles?.length ?? 0 })) },
       });
       const lines = result.steps.map((step) =>
+        // `dirtyFiles` 逐条列在 `step.message` 里（`dirtyMessageOf` 是唯一实现）：这里再拼一遍
+        // 就会有两份文案，改一处忘另一处（backend 2.6）。回执里只补 message 放不下的结构字段。
         `- ${step.kind}: ${step.status} — ${step.message}`
         + (step.conflicts !== undefined && step.conflicts.length > 0 ? `\n  冲突文件：${step.conflicts.join(", ")}` : ""));
       return {

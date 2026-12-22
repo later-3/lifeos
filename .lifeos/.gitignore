@@ -17,6 +17,9 @@ attachments/
 cache/
 *.log
 venv-mlx/
+# `git commit -F <文件>` 的稿子（Agent 的提交习惯，不是产品代码写的：全仓无一处写它）。项目仓早已忽略，
+# 家目录仓漏了；而合并现在按 `git status` 判干净（2026-12-22 · P1′），漏了它 = 一个临时文件就能卡住合并。
+.commitmsg-*
 
 # 会话原始记录（JSONL，每次对话都改，无 diff 价值）
 **/projects/*/sessions/

@@ -92,7 +92,9 @@
 - 事实：本地 HTTP API 监听 `127.0.0.1`（`src/main.ts:84`）且没有鉴权（`src/server.ts` 的写路由里，与鉴权相关的只有 `:100` 的日志脱敏正则）；
   `bash` / `powershell` 是全员档；bash 守卫自述「不是安全边界，真正的边界是检视」（`src/write-guard.ts:450-453`、`:565`）。
 - 所以有 `bash` 的 Agent 理论上能绕过工具层。用户 2026-12-09 拍板：不做本地 API 令牌、不搬权限存储、不做 bash 沙箱。
-- 另一条路：`agent.json` 在 Agent 自己的 Task 家目录工作区里可编辑，合并后生效。合并前检查——修复中（`f-zczrijefjxbh`）。
+- 另一条路：`agent.json` 在 Agent 自己的 Task 家目录工作区里可编辑，**提交后合并**才生效。
+  合并前有护栏：差异里 `agent.json` 的 `tools.granted/denied` 变过就不合（`blocked`，`src/task-merge.ts`
+  的 `agentToolsChangesOf`；机器检查 `test/task-merge-guard.test.mjs` 的 MG-01′/04′/07′/08′）。
 
 ## 9 可见性
 

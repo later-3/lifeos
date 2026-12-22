@@ -79,7 +79,9 @@
     这是本条**唯一**允许 `-A` 的地方；**必须不** 把它当成通用写法抄到新增写入里。
   - 两类**必须** 共用**一处**提交实现 `commitStaged`（`src/task-worktree.ts:183-197`：身份
     `Life OS <lifeos@localhost>`、暂存区为空不提交、失败不抛）；新用途导出/复用它，
-    **必须不** 另写一份 `git commit`。`task-merge.ts` 的「合入前存档」提交的是**工作区**，不属本条。
+    **必须不** 另写一份 `git commit`。**合并不再存档**（2026-12-22 · P1′）：`task-merge.ts` 删掉了
+    合入前的 `git add -A`+commit，现在两侧不干净就**拒**（`worktree-dirty` / `main-dirty`）——
+    所以“工作区里的改动由合并顺手收掉”这条预期不再成立，Agent 必须自己提交。
   - **必须** 失败不阻断主流程（数据已经写下），但原因**必须**走 `skipped` 之类的可见通道
     （`specs/code/backend/code.md` 2.9：不静默吞错）。
 - 为什么两条并存：它们的目的**相反**——新增写入要**可归因**（谁写的谁提交，不替别人收），
@@ -96,7 +98,7 @@
   **不是**让存档放弃 `-A`。
 - 不属本条：`src/review.ts:266,557` 的 `-A` 是把工作区快照进**临时 index**（`GIT_INDEX_FILE`），
   不产生提交、不碰主区提交历史。
-- 机器检查：`test/task-main-clean.test.mjs`（MC-01 连建两条后主区为空、MC-02 紧接着合并不是 dirty、
-  MC-03 登记失败不造空提交、MC-05 只提交给定路径）；
+- 机器检查：`test/task-main-clean.test.mjs`（MC-01 连建两条后主区为空、MC-02′ 提交后紧接合并能合入、
+  MC-02″ 未提交被拒（worktree-dirty）、MC-03 登记失败不造空提交、MC-05 只提交给定路径）；
   `test/daily-commit.test.mjs`（DL-1 写分片后主区为空、DL-2 紧接着合并 `merged`、DL-3 只提交分片、
   DL-4 提交失败可见不阻断、DL-5 工作区形态不误提交）。

@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { installHome } from "../src/home.ts";
+import { HOME_DIR } from "../src/task-worktree.ts";
 
 const REPO = process.cwd();
 const run = promisify(execFile);
@@ -104,7 +105,7 @@ test("MC-01 连建三条 Task（不同 feature）后主区为空，且有三次�
   }
 });
 
-test("MC-02 建完立刻合并：家目录源不再是 dirty", async () => {
+test("MC-02′ 建完提交后合并：家目录源合入，合并后主区干净", async () => {
   const { home, featureIds } = await freshHome();
   const { createTask } = await import("../src/tasks.ts");
   const { mergeTask } = await import("../src/task-merge.ts");
@@ -113,12 +114,46 @@ test("MC-02 建完立刻合并：家目录源不再是 dirty", async () => {
   assert.ok(!("code" in created), `createTask 失败：${JSON.stringify(created)}`);
   assert.equal(await exists(join(created.task.docPath, "task.md")), true, "前置：task.md 应存在");
 
+  // 旧形态随 P1′ 废弃，由 MC-02′ 覆盖：旧行为是“建 Task 后立刻合并就能合入”——
+  // 那是因为合并前偷偷跑了一次 git add -A 存档。现在合并只认**提交**，
+  // 所以提交这一步必须显式做（MC-02″ 守着“不提交就被拒”）。
+  const worktree = join(created.task.path, HOME_DIR);
+  await git(worktree, ["add", "-A"]);
+  await git(worktree, ["commit", "-q", "-m", "Task 文档"]);
+
   const result = await mergeTask(created.task.path);
   const homeStep = result.steps.find((step) => step.kind === "home");
   assert.ok(homeStep !== undefined, `mergeTask 必须给出家目录源的结果：${JSON.stringify(result)}`);
-  assert.equal(homeStep.status, "merged",
-    `建 Task 后立刻合并应能合入（修前是 dirty）—— 家目录源：${JSON.stringify(homeStep)}`);
+  assert.equal(homeStep.status, "merged", `提交后应能合入 —— 家目录源：${JSON.stringify(homeStep)}`);
   assert.equal((await git(home, ["status", "--porcelain"])).trim(), "", "合并后主区也应干净");
+  // 文档真的进了主区（不是“合了个空还报成功”）
+  assert.equal(await exists(join(created.task.path, "task.md")), true, "合并后主区应有 Task 文档");
+});
+
+test("MC-02″ 建完不提交就合并：worktree-dirty，主区不出现文档、工作区不删", async () => {
+  const { home, featureIds } = await freshHome();
+  const { createTask } = await import("../src/tasks.ts");
+  const { mergeTask } = await import("../src/task-merge.ts");
+
+  const created = await createTask(ctx, { title: "不提交就合", type: "general", category: "G", featureId: featureIds[0] });
+  assert.ok(!("code" in created), `createTask 失败：${JSON.stringify(created)}`);
+  const worktree = join(created.task.path, HOME_DIR);
+  const before = (await git(home, ["rev-list", "--count", "HEAD"])).trim();
+
+  const result = await mergeTask(created.task.path);
+  const homeStep = result.steps.find((step) => step.kind === "home");
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(homeStep.status, "worktree-dirty", `未提交必须被拒 —— 家目录源：${JSON.stringify(homeStep)}`);
+
+  // 清单必须逐文件列出（porcelain 默认把整个未跟踪目录折成一行 `?? <dir>/`，
+  // 那样用户拿不到文件名，没法逐条 git add —— 所以闸门用的是 -uall）
+  const relTaskDir = created.task.docPath.slice(worktree.length + 1);
+  assert.ok(homeStep.dirtyFiles.includes(`${relTaskDir}/task.md`),
+    `清单里必须有 task.md（实际：${JSON.stringify(homeStep.dirtyFiles)}）`);
+  // 三条后置事实：没合入 / 没删工作区 / 没替用户造提交
+  assert.equal(await exists(join(created.task.path, "task.md")), false, "没合入：主区不该出现文档");
+  assert.equal(await exists(worktree), true, "被拒时工作区必须还在");
+  assert.equal((await git(home, ["rev-list", "--count", "HEAD"])).trim(), before, "不得替用户造提交");
 });
 
 test("MC-03 登记失败：不产生登记提交，skipped 说清原因", async () => {

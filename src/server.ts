@@ -1939,8 +1939,10 @@ app.use(async (c, next) => {
       const error = problem("task_dir_not_found", `Task 目录不存在：${basename(taskDir)}`, 404); return c.json(error.body, error.status);
     }
     const result = await mergeTask(taskDir);
+    // 日志只改这一行：把两态与脏文件**数量**记下来（清单在 `MergeStep.dirtyFiles` 里，不进日志）；
+    // 下一行的 `c.json(result)` 是 HTTP 响应，原样透传（改它就是改契约）。
     log.info("tasks", "merge", "合并 Task 工作区", {
-      details: { taskDir, ok: result.ok, steps: result.steps.map((step) => ({ kind: step.kind, status: step.status })) },
+      details: { taskDir, ok: result.ok, steps: result.steps.map((step) => ({ kind: step.kind, status: step.status, dirty: step.dirtyFiles?.length ?? 0 })) },
     });
     // 失败也是 200：这是"操作跑了，结果在这里"，不是请求错误（错误形状留给 404/400）。
     return c.json(result);

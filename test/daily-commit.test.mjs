@@ -84,14 +84,19 @@ test("DL-1 写 daily 后主区干净，且是一条只含该分片的系统身�
     "提交正文要写明来源（哪一家的哪一天）");
 });
 
-test("DL-2 写完分片立刻合并：家目录源不再报 dirty（修前必红）", async () => {
+test("DL-2′ 写完分片 + 工作区已提交，合并：家目录源合入（修前是 dirty）", async () => {
   const { home } = await mainOnlyHome();
   // 先造一条**有工作区**的待合并 Task，再写分片——顺序反了会被建 Task 的自动存档顺手收掉，
   // 缺陷就复现不出来（现场两次也是"另触发一次自动存档才解开"）。
   const probe = await createTask(ctx, { title: "合并探针", type: "general", category: "G" });
   assert.ok(!("code" in probe), `前置：合并探针应建出来：${JSON.stringify(probe)}`);
   assert.equal(await exists(join(probe.task.docPath, "task.md")), true, "前置：探针文档在工作区里");
-  await writeFile(join(probe.task.path, HOME_DIR, "projects", "workspace", "flywheel.md"), "# 飞轮\n\nMARK-MERGE\n");
+  const worktree = join(probe.task.path, HOME_DIR);
+  await writeFile(join(worktree, "projects", "workspace", "flywheel.md"), "# 飞轮\n\nMARK-MERGE\n");
+  // 旧形态随 P1′ 废弃，由 DL-2′ 覆盖：旧用例不提交、靠合并前的自动存档把这条改动提交掉。
+  // 现在合并要求工作区干净（含 untracked），所以提交这一步必须显式做。
+  await git(worktree, ["add", "-A"]);
+  await git(worktree, ["commit", "-q", "-m", "探针改动"]);
 
   const { file } = await ensureDailyShard(ctx, SHARD_DATE);
   assert.equal(await exists(file), true, "前置：分片应写出来");
@@ -102,6 +107,8 @@ test("DL-2 写完分片立刻合并：家目录源不再报 dirty（修前必红
   assert.equal(homeStep.status, "merged",
     `写完分片后合并应能合入（修前是 dirty）—— 家目录源：${JSON.stringify(homeStep)}`);
   assert.equal((await git(home, ["status", "--porcelain"])).trim(), "", "合并后主区也应干净");
+  // 探针的改动真的进了主区（不是“合了个空”）
+  assert.match(await readFile(join(home, "projects", "workspace", "flywheel.md"), "utf8"), /MARK-MERGE/);
 });
 
 test("DL-3 主区还有别的脏文件时写分片：只提交分片，别人的改动原样留着", async () => {

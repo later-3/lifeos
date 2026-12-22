@@ -1,7 +1,8 @@
 // 合并护栏：`agent.json` 的 `tools` 变了就不合（Task 0003 · 后端 `src/task-merge.ts`）。
 //
 // 要证明的**行为**（不是实现）：
-//   MG-01 工作区里加的 `tools.granted` 会被「合入前存档」提交上去 —— 合并必须 blocked，主区不变、工作区不删
+//   MG-01 工作区里加的 `tools.granted` **提交之后**仍然 blocked —— 主区不变、工作区不删
+//         （旧形态是“只写不提交、靠合并前存档把它变成提交”，随 P1′ 取消存档而废弃；由 MG-01′ 覆盖）
 //   MG-02 只改 `description` 照常合并（误伤）
 //   MG-03 `tools` 的集合没变、只改缩进与键顺序，照常合并（误伤）
 //   MG-04 把文件还原成与 main 一致后再合，照常合并
@@ -65,11 +66,24 @@ const exists = async (path) => (await stat(path).catch(() => undefined)) !== und
 const readJson = async (path) => JSON.parse(await readFile(path, "utf8"));
 const AGENT_JSON = join("agents", "lifeosagent", "agent.json");
 
-/** 在家目录工作区里给 `agents/lifeosagent/agent.json` 加上 tools.granted（不提交）。 */
-async function grantInWorktree(worktree, granted) {
+/**
+ * 工作区里**提交全部改动**（含未跟踪文件）。
+ *
+ * 旧形态（随 P1′ 废弃）：这些用例只 `writeFile`、不提交，靠合并前的「合入前存档」把它变成提交。
+ * 现在合并要求工作区**完全干净**（含 untracked），所以形态必须由用例自己造：写完就提交。
+ * 这里 `add -A` 是把**本次用例真造出来的**那一两个文件收干净，不是产品行为。
+ */
+async function commitWorktree(worktree, globalPath, message) {
+  await git(worktree, ["add", "-A"], globalPath);
+  await git(worktree, ["commit", "-q", "-m", message], globalPath);
+}
+
+/** 在家目录工作区里给 `agents/lifeosagent/agent.json` 加上 tools.granted，**并提交**。 */
+async function grantInWorktree(worktree, granted, globalPath) {
   const path = join(worktree, AGENT_JSON);
   const record = await readJson(path);
   await writeFile(path, `${JSON.stringify({ ...record, tools: { granted } }, null, 2)}\n`);
+  await commitWorktree(worktree, globalPath, "改 tools（用例）");
 }
 
 /** 一套空的临时仓（没有 Task 工作区；用来单测「两棵树差异」的判据）。 */
@@ -95,7 +109,8 @@ test("MG-01：工作区里加的 tools.granted 被拒合（blocked），主区�
   const mainAgentJson = join(home, AGENT_JSON);
   const beforeRaw = await readFile(mainAgentJson, "utf8");
 
-  await grantInWorktree(worktree, ["lifeos_merge"]);
+  // 旧形态随 B 废弃，由 MG-01′ 覆盖：提交后再合 —— 护栏看的是两棵树，不是工作区脏不脏。
+  await grantInWorktree(worktree, ["lifeos_merge"], globalPath);
 
   const result = await mergeTask(task.path);
   const homeStep = result.steps.find((step) => step.kind === "home");
@@ -122,6 +137,7 @@ test("MG-02：只改 description 照常合并（不误伤）", async () => {
   const path = join(worktree, AGENT_JSON);
   const record = await readJson(path);
   await writeFile(path, `${JSON.stringify({ ...record, description: "改过的描述" }, null, 2)}\n`);
+  await commitWorktree(worktree, globalPath, "改描述（用例）");
 
   const result = await mergeTask(task.path);
   assert.equal(result.ok, true, JSON.stringify(result));
@@ -154,6 +170,7 @@ test("MG-03：tools 集合没变、只改缩进与键顺序，照常合并（不
     tools: { denied: [], granted: [...record.tools.granted].reverse() },
   };
   await writeFile(path, `${JSON.stringify(reformatted, null, 4)}\n`);
+  await commitWorktree(worktree, globalPath, "只改格式（用例）");
 
   const result = await mergeTask(task.path);
   assert.equal(result.ok, true, JSON.stringify(result));
@@ -171,12 +188,14 @@ test("MG-04：把文件还原成与 main 一致后再合，照常合并", async 
   const path = join(worktree, AGENT_JSON);
   const original = await readFile(path, "utf8");
 
-  await grantInWorktree(worktree, ["lifeos_merge"]);
+  // 旧形态随 B 废弃，由 MG-04′ 覆盖：第一次提交后仍被挡；第二次还原并**提交**后才放行。
+  await grantInWorktree(worktree, ["lifeos_merge"], globalPath);
   const first = await mergeTask(task.path);
   assert.equal(first.steps.find((step) => step.kind === "home").status, "blocked", "第一次必须被挡住");
 
-  // 用户按 message 的下一步把文件还原（工作区里不提交，交给「合入前存档」）
+  // 用户按 message 的下一步把文件还原并提交（现在合并只认提交：不提交它会先撞 worktree-dirty）
   await writeFile(path, original);
+  await commitWorktree(worktree, globalPath, "还原 agent.json（用例）");
   const second = await mergeTask(task.path);
   assert.equal(second.ok, true, JSON.stringify(second));
   assert.equal(second.steps.find((step) => step.kind === "home").status, "merged");
@@ -227,7 +246,8 @@ test("MG-06：新增带 tools / 新增不带 tools / 删除带 tools 的 agent.j
 test("MG-07：工具入口 lifeos_merge 也 blocked（同一个实现）", async () => {
   const { home, globalPath } = await installedGitHome();
   const task = await newTask(home, globalPath, "工具入口");
-  await grantInWorktree(join(task.path, "home"), ["lifeos_merge"]);
+  // 旧形态随 B 废弃，由 MG-07′ 覆盖：提交后仍 blocked。
+  await grantInWorktree(join(task.path, "home"), ["lifeos_merge"], globalPath);
 
   const tool = createAgentTools({ agentId: "lifeosagent", projectId: "workspace" })
     .find((candidate) => candidate.name === "lifeos_merge");
@@ -243,7 +263,8 @@ test("MG-07：工具入口 lifeos_merge 也 blocked（同一个实现）", async
 test("MG-08：HTTP 入口 POST /api/tasks/merge 也 blocked（200 + ok:false）", async () => {
   const { home, globalPath } = await installedGitHome();
   const task = await newTask(home, globalPath, "HTTP 入口");
-  await grantInWorktree(join(task.path, "home"), ["lifeos_merge"]);
+  // 旧形态随 B 废弃，由 MG-08′ 覆盖：提交后仍 blocked。
+  await grantInWorktree(join(task.path, "home"), ["lifeos_merge"], globalPath);
 
   const { server, base } = await startOn(home);
   try {
