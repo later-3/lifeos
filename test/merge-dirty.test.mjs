@@ -298,7 +298,7 @@ test("M10 拒绝文案三要素：哪些文件 / 谁处理 / 怎么做（主区�
   assert.match(message, /git add -- agents\/x\/a\.md "中文 目录\/b\.md"/);
   assert.match(message, /git -c user\.name=coder -c user\.email=coder@lifeos\.local commit/);
 
-  // 主区段（检视 P2-2）：主区的提交只归用户合并/系统存档 → 只报事实 + 指向用户，**不给命令**
+  // 主区段（检视 P2-2 / A 版定稿）：只报事实 + 把缺口明说出来，**不把执行交给用户**、也不给 Agent 命令
   const main = dirtyMessageOf("main", "/tmp/lifeos", ["dirty.txt"], "coder");
   assert.match(main, /未提交的文件（1）/);
   assert.match(main, /dirty\.txt/);
@@ -306,6 +306,10 @@ test("M10 拒绝文案三要素：哪些文件 / 谁处理 / 怎么做（主区�
   assert.match(main, /用户的合并、系统的自动存档/);
   assert.doesNotMatch(main, /-c user\.name=/, "不得给 Agent 侧的主区提交命令（署名会把用户的改动记成 Agent）");
   assert.doesNotMatch(main, /git add --/, "主区段不给可照抄的提交命令");
+  assert.match(main, /系统\*\*没有\*\*让 Agent 在主区提交或还原的通道/, "缺口要显式说出来，不能只说归用户");
+  assert.match(main, /已登记 todo/);
+  assert.match(main, /主区在 \/tmp\/lifeos/);
+  assert.doesNotMatch(main, /请用户[^。]*?(提交|还原)/, "不得把执行交给用户（privileged-actions §4/§7 第 1 问）");
 
   // 没有 agentId 时不能写出 “undefined”：退成一句人能看懂的话
   const fallback = dirtyMessageOf("worktree", "/tmp/task/home", ["a.md"], undefined);
@@ -331,7 +335,8 @@ test("M12 跨源预检：一侧脏 → 另一侧也不动（held），两边 mai
   const homeStep = homeStepOf(result);
   assert.equal(homeStep.status, "held",
     `家目录侧本身已干净，但项目仓侧不能合 → 本侧也必须不动（实际：${JSON.stringify(homeStep)}）`);
-  assert.match(homeStep.message, /worktree-dirty/, "held 的文案要说明是哪一侧、什么状态");
+  assert.match(homeStep.message, /项目仓：工作区有未提交的改动/, "held 的文案要用中文说明是哪一侧、什么原因");
+  assert.doesNotMatch(homeStep.message, /worktree-dirty/, "不拼英文枚举（那个词对用户没用）");
   assert.match(homeStep.message, /一个源都没动/);
   // 后置事实：项目仓 main 没变；两个工作区都还在；主区没出现这条 Task 的文档
   assert.equal(await commitCount(projectPath, globalPath), projectBefore, "另一侧 main 不该被合入");

@@ -3017,7 +3017,7 @@ export function ReviewPanel({ taskDir, data, loading, failed, onReload, onClose,
           {merge.result.steps.map((step) => (
             /* `whitespace-pre-wrap`：拒绝文案是多行的（文件清单 + cd/add/commit 三条可直接粘贴的命令）。
                不保留换行就会被窄栏压成一行，恰好丢掉的是“下一步怎么做”的结构（检视 P2-3）。 */
-            <div key={step.kind} className="mt-0.5 whitespace-pre-wrap">
+            <div key={step.kind} className="mt-0.5 whitespace-pre-wrap break-words">
               <span className="font-mono">{step.kind === "project" ? "项目仓" : "家目录仓"}</span>
               {" · "}{mergeStatusLabel(step.status)}{" · "}{step.message}
               {step.conflicts !== undefined && step.conflicts.length > 0 && (
