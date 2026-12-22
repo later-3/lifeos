@@ -1,0 +1,346 @@
+// `lifeos_git_rm`（feature f-b75pwn5nnrer · P2′）：Task 目录内的窄删除 + 一个提交。
+//
+// 覆盖需求文档 `03-测试场景.md` 的 G 组（G1–G12）与本任务 `04-plan.md` 的 S2–S4：
+//   G1 dry-run 不改盘 · G2 删已跟踪只产生一个提交 · G3 删未跟踪不产生空提交
+//   G4/G12 工作区已被删、分支还在 → 复用分支（不 `-b` 硬建）
+//   G5/G6/G7 越界/通配/空输入被拒且什么都没动 · G8 非 admin 不在有效集
+//   G9 幂等 · G10 审计 · G11 中文路径
+// 另外三条是本实现自己的边界（也应被守）：脏门、`realpath` 逃逸、主区脏、dry-run 不建工作区。
+//
+// 隔离（testing 2.1）：临时家目录 + 临时 git 仓；真实 `~/.lifeos` 只读。
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, stat, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { installHome } from "../src/home.ts";
+import { HOME_DIR, removeWorktree } from "../src/task-worktree.ts";
+import { resolveTaskRoot } from "../src/task-git-rm.ts";
+
+const REPO = process.cwd();
+const run = promisify(execFile);
+
+async function git(cwd, args) {
+  // `core.quotePath=false`：中文路径默认是八进制转义，任何按路径内容的断言都会永远为假。
+  return (await run("git", ["-C", cwd, "-c", "core.quotePath=false", "-c", "user.email=t@t", "-c", "user.name=t", ...args], { timeout: 60_000 })).stdout;
+}
+
+const exists = async (path) => (await stat(path).catch(() => undefined)) !== undefined;
+
+/**
+ * 夹具：临时家目录（git 仓）+ Life Agent + 一条 general Task（带家目录工作区），
+ * 并把该 Task 的文档**提交**进工作区——P1′ 之后“工作区干净”是能动手的前提。
+ */
+async function fixture(title = "冒烟：删残留") {
+  const base = await mkdtemp(join(tmpdir(), "lifeos-git-rm-"));
+  const home = join(base, "home");
+  await installHome(REPO, home);
+  await git(home, ["init", "-q", "-b", "main"]);
+  await writeFile(join(home, ".gitignore"), await readFile(join(REPO, ".lifeos", ".gitignore"), "utf8"));
+  await git(home, ["add", "-A"]);
+  await git(home, ["commit", "-q", "-m", "init"]);
+
+  process.env.LIFEOS_HOME = home;
+  const { createAgent } = await import("../src/agents.ts");
+  await createAgent({ id: "lifeosagent", name: "Life Agent" });
+  const { createTask } = await import("../src/tasks.ts");
+  const ctx = { agentId: "lifeosagent", projectId: "workspace" };
+  const created = await createTask(ctx, { title, type: "general", category: "G" });
+  assert.ok(!("code" in created), `前置：Task 建失败 ${JSON.stringify(created)}`);
+  const task = created.task;
+
+  const worktree = join(task.path, HOME_DIR);
+  await git(worktree, ["add", "-A"]);
+  await git(worktree, ["commit", "-q", "-m", "task docs"]);
+
+  const coords = {
+    agentId: "lifeosagent", projectId: "workspace", featureId: task.featureId,
+    taskId: task.id, taskDirName: task.dirName, taskDir: task.path,
+  };
+  const root = resolveTaskRoot(coords);
+  const docRoot = join(worktree, ...root.rel.split("/"));
+  return { home, task, worktree, docRoot, coords, root };
+}
+
+/** 调一次工具（业务入口）：默认 apply=false。 */
+async function rm(coords, paths, extra = {}) {
+  const { gitRm } = await import("../src/task-git-rm.ts");
+  return await gitRm({
+    coords, paths, reason: extra.reason ?? "测试：删残留", apply: extra.apply === true,
+    branchMode: extra.branchMode ?? "reuse", callerId: extra.callerId ?? "lifeosagent",
+  });
+}
+
+const head = async (cwd) => (await git(cwd, ["rev-parse", "HEAD"])).trim();
+
+test("G1 dry-run：列出存在/被跟踪/体积，文件仍在、HEAD 不动、工作区仍干净", async () => {
+  const { worktree, docRoot, coords, root } = await fixture();
+  assert.equal(docRoot, join(worktree, ...root.rel.split("/")), "作用域根就是文档所在的那个 Task 目录");
+  await writeFile(join(docRoot, "x.tmp"), "probe\n");
+  await writeFile(join(docRoot, "tracked.md"), "会被删的已跟踪文件\n");
+  await git(worktree, ["add", "--", `${root.rel}/tracked.md`]);
+  await git(worktree, ["commit", "-q", "-m", "add tracked"]);
+  const before = await head(worktree);
+
+  const result = await rm(coords, ["x.tmp", "tracked.md"], { apply: false });
+  assert.equal(result.status, "planned");
+  assert.equal(result.inspectedIn, "worktree");
+  const byPath = new Map(result.items.map((item) => [item.path, item]));
+  assert.equal(byPath.get("x.tmp")?.exists, true);
+  assert.equal(byPath.get("x.tmp")?.tracked, false, "x.tmp 是未跟踪的");
+  assert.equal(byPath.get("tracked.md")?.tracked, true, "tracked.md 已进索引");
+  assert.ok((byPath.get("tracked.md")?.bytes ?? 0) > 0, "体积要量出来（给人看的那一列）");
+
+  assert.equal(await exists(join(docRoot, "x.tmp")), true, "dry-run 一个字节都不能动");
+  assert.equal(await exists(join(docRoot, "tracked.md")), true);
+  assert.equal(await head(worktree), before, "dry-run 不产生提交");
+});
+
+test("G2 删已跟踪：文件消失、只有一个提交、git show 可见删除", async () => {
+  const { worktree, docRoot, coords, root } = await fixture();
+  await writeFile(join(docRoot, "keep.md"), "留着\n");
+  await writeFile(join(docRoot, "gone.md"), "删掉\n");
+  await git(worktree, ["add", "--", `${root.rel}/keep.md`, `${root.rel}/gone.md`]);
+  await git(worktree, ["commit", "-q", "-m", "add two"]);
+  const before = await head(worktree);
+
+  const result = await rm(coords, ["gone.md"], { apply: true });
+  assert.equal(result.status, "deleted");
+  assert.equal(result.committed, true);
+  assert.ok(typeof result.commit === "string" && result.commit.length >= 7, "回执要给提交号");
+  assert.equal(await exists(join(docRoot, "gone.md")), false, "文件必须真的没了");
+  assert.equal(await exists(join(docRoot, "keep.md")), true, "没点名的不能动");
+
+  assert.equal(await git(worktree, ["rev-list", "--count", `${before}..HEAD`]).then((out) => out.trim()), "1", "只产生一个提交");
+  const names = await git(worktree, ["show", "--name-only", "--format=", "HEAD"]);
+  assert.match(names, new RegExp(`${root.rel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/gone\\.md`), "提交里能看到这条删除");
+  assert.doesNotMatch(names, /keep\.md/, "一个提交只包含本次 paths");
+  const author = (await git(worktree, ["log", "-1", "--format=%an <%ae>"])).trim();
+  assert.equal(author, "lifeosagent <lifeosagent@lifeos.local>", "提交署名调用者（协议 §3.7 的署名约定）");
+});
+
+test("G3 删未跟踪：删掉但不产生提交（不制造空提交）", async () => {
+  const { worktree, docRoot, coords } = await fixture();
+  await writeFile(join(docRoot, ".probe.md"), "垃圾\n");
+  const before = await head(worktree);
+
+  const result = await rm(coords, [".probe.md"], { apply: true });
+  assert.equal(result.status, "deleted");
+  assert.equal(result.committed, false, "索引没变化 → 不提交");
+  assert.equal(await exists(join(docRoot, ".probe.md")), false);
+  assert.equal(await head(worktree), before, "HEAD 不能动");
+  assert.equal((await git(worktree, ["status", "--porcelain"])).trim(), "", "删完之后工作区回到干净");
+});
+
+test("G4/G12 工作区已被删、分支还在：缺省 branchMode=reuse 复用分支，删 + 提交成功", async () => {
+  const { home, worktree, docRoot, coords, root } = await fixture();
+  await writeFile(join(docRoot, "residue.md"), "残留\n");
+  await git(worktree, ["add", "--", `${root.rel}/residue.md`]);
+  await git(worktree, ["commit", "-q", "-m", "add residue"]);
+  // 合并会删工作区但**不删分支**（`removeWorktree`）——这正是 `-b` 硬建会炸的那个形态。
+  await removeWorktree(home, worktree);
+  assert.equal(await exists(worktree), false);
+  assert.equal((await git(home, ["rev-parse", "--verify", "--quiet", root.branch])).trim().length, 40, "前置：分支还在");
+
+  const result = await rm(coords, ["residue.md"], { apply: true });
+  assert.equal(result.status, "deleted", `不许报 branch already exists：${result.message}`);
+  assert.equal(result.committed, true);
+  assert.equal(result.worktreeCreated, true);
+  assert.equal(result.branch, root.branch);
+  assert.equal(await exists(worktree), true, "工作区被重建出来了");
+  assert.equal((await git(worktree, ["rev-parse", "--abbrev-ref", "HEAD"])).trim(), root.branch, "检出的是原来那条分支");
+  assert.equal(await exists(join(worktree, ...root.rel.split("/"), "residue.md")), false, "删除落在该分支上");
+});
+
+test("branchMode:\"create\" + 分支已存在 → 明确拒绝，不硬建、不删", async () => {
+  const { home, worktree, coords, root } = await fixture();
+  await removeWorktree(home, worktree);
+  const result = await rm(coords, ["whatever.md"], { apply: true, branchMode: "create" });
+  assert.equal(result.status, "branch-exists");
+  assert.match(result.message, /branchMode:"create" 不覆盖/);
+  assert.match(result.message, /reuse/, "文案要给下一步（缺省就是 reuse）");
+  assert.equal(await exists(worktree), false, "拒绝时不建工作区");
+});
+
+test("G5/G6/G7 越界/通配/空输入被拒，且工作区与 HEAD 完全不变", async () => {
+  const { home, worktree, docRoot, coords } = await fixture();
+  await writeFile(join(docRoot, "keep.md"), "留着\n");
+  await git(worktree, ["add", "-A"]);
+  await git(worktree, ["commit", "-q", "-m", "add keep"]);
+  const before = await head(worktree);
+  const stateBefore = (await git(home, ["status", "--porcelain"])).trim();
+
+  const outside = await rm(coords, ["/Users/xulater/.lifeos/state/guest.db", "../0002-别的任务/task.md"], { apply: true });
+  assert.equal(outside.status, "out-of-scope");
+  assert.match(outside.message, /绝对路径/);
+  assert.match(outside.message, /不在 Task .* 目录内/);
+
+  const wildcard = await rm(coords, ["**/*.md"], { apply: true });
+  assert.equal(wildcard.status, "out-of-scope");
+  assert.match(wildcard.message, /通配符/);
+
+  const empty = await rm(coords, [], { apply: true });
+  assert.equal(empty.status, "out-of-scope");
+  assert.match(empty.message, /paths 必填/);
+
+  const noReason = await rm(coords, ["keep.md"], { apply: true, reason: "  " });
+  assert.equal(noReason.status, "out-of-scope");
+  assert.match(noReason.message, /reason 必填/);
+
+  assert.equal(await exists(join(docRoot, "keep.md")), true, "被拒之后文件必须还在");
+  assert.equal(await head(worktree), before, "被拒之后不产生提交");
+  assert.equal((await git(home, ["status", "--porcelain"])).trim(), stateBefore, "被拒时连工作区都不该建/动");
+});
+
+test("G9 幂等：同一批再跑一次 → skipped，不报错、不产生提交", async () => {
+  const { worktree, docRoot, coords, root } = await fixture();
+  await writeFile(join(docRoot, "gone.md"), "删掉\n");
+  await git(worktree, ["add", "--", `${root.rel}/gone.md`]);
+  await git(worktree, ["commit", "-q", "-m", "add"]);
+  const first = await rm(coords, ["gone.md"], { apply: true });
+  assert.equal(first.status, "deleted");
+  const after = await head(worktree);
+
+  const second = await rm(coords, ["gone.md"], { apply: true });
+  assert.equal(second.status, "skipped");
+  assert.equal(second.committed, false);
+  assert.equal(await head(worktree), after, "第二次不能产生空提交");
+});
+
+test("G10 审计：dry-run 与 apply 各一行 git_rm，detail 是结构化 JSON（不写正文）", async () => {
+  const { worktree, docRoot, coords } = await fixture();
+  await writeFile(join(docRoot, "x.tmp"), "probe\n");
+  await rm(coords, ["x.tmp"], { apply: false, reason: "预演一下" });
+  const applied = await rm(coords, ["x.tmp"], { apply: true, reason: "删探针" });
+  assert.equal(applied.status, "deleted");
+
+  const { listAudit } = await import("../src/guest/audit.ts");
+  const rows = listAudit({ action: "git_rm", limit: 10 });
+  assert.equal(rows.length, 2, "预演与执行都留痕（特权动作的第一条纪律）");
+  const latest = rows[0];
+  assert.equal(latest.actor, "lifeosagent");
+  assert.equal(latest.agentId, "lifeosagent");
+  const detail = JSON.parse(latest.detail);
+  assert.equal(detail.taskId, coords.taskId);
+  assert.equal(detail.featureId, coords.featureId);
+  assert.deepEqual(detail.paths, ["x.tmp"]);
+  assert.equal(detail.reason, "删探针");
+  assert.equal(detail.apply, true);
+  assert.equal(detail.status, "deleted");
+  assert.equal(detail.committed, false);
+  assert.equal(rows[1].detail.includes("预演一下"), true, "dry-run 那一行也记 reason（谁看谁知道为什么）");
+  assert.equal(await exists(join(worktree, ".git")), true, "前置：工作区仍是 git 检出");
+});
+
+test("G11 中文 Task 目录 + 中文文件名：dry-run 与 apply 都正常", async () => {
+  const { worktree, docRoot, coords, root } = await fixture("冒烟：中文路径下的窄删除");
+  await writeFile(join(docRoot, "探针 文件.md"), "中文\n");
+  await writeFile(join(docRoot, "已跟踪.md"), "已跟踪\n");
+  await git(worktree, ["add", "--", `${root.rel}/已跟踪.md`]);
+  await git(worktree, ["commit", "-q", "-m", "add 中文"]);
+
+  const planned = await rm(coords, ["探针 文件.md", "已跟踪.md"], { apply: false });
+  assert.equal(planned.status, "planned");
+  assert.deepEqual(planned.items.map((item) => item.path), ["探针 文件.md", "已跟踪.md"], "中文路径原样进出");
+
+  const applied = await rm(coords, ["探针 文件.md", "已跟踪.md"], { apply: true });
+  assert.equal(applied.status, "deleted");
+  assert.equal(applied.committed, true);
+  assert.equal(await exists(join(docRoot, "探针 文件.md")), false);
+  const names = await git(worktree, ["show", "--name-only", "--format=", "HEAD"]);
+  assert.match(names, /已跟踪\.md/, "中文路径在提交里也能读到（core.quotePath=false）");
+});
+
+test("脏门：工作区里有 paths 以外的未提交改动 → 拒，并列出那些文件", async () => {
+  const { worktree, docRoot, coords } = await fixture();
+  await writeFile(join(docRoot, "x.tmp"), "要删的\n");
+  await writeFile(join(docRoot, "别人的活儿.md"), "不是本次要删的\n");
+  const before = await head(worktree);
+
+  const result = await rm(coords, ["x.tmp"], { apply: true });
+  assert.equal(result.status, "worktree-dirty");
+  assert.deepEqual(result.dirtyFiles, [`agents/lifeosagent/projects/workspace/features/f-default/tasks/${coords.taskDirName}/别人的活儿.md`]);
+  assert.match(result.message, /请 lifeosagent 在自己的工作区/, "文案要点名谁该提交（与 P1′ 同一份）");
+  assert.equal(await exists(join(docRoot, "x.tmp")), true, "被拒时目标也不能动");
+  assert.equal(await head(worktree), before);
+});
+
+test("软链逃逸：Task 目录里的软链指向外部 → 拒（realpath 判据，不是字符串判据）", async () => {
+  const { worktree, docRoot, coords } = await fixture();
+  const outside = await mkdtemp(join(tmpdir(), "lifeos-git-rm-outside-"));
+  await mkdir(join(outside, "secret"), { recursive: true });
+  await writeFile(join(outside, "secret", "data.md"), "别人的文件\n");
+  await symlink(join(outside, "secret"), join(docRoot, "escape"));
+
+  const result = await rm(coords, ["escape/data.md"], { apply: true });
+  assert.equal(result.status, "out-of-scope");
+  assert.match(result.message, /真实落点不在 Task 目录内/);
+  assert.equal(await exists(join(outside, "secret", "data.md")), true, "作用域外的文件一个字节都不能动");
+  assert.equal((await git(worktree, ["status", "--porcelain"])).trim().includes("escape"), true, "前置：软链确实在工作区里（否则这条用例没测到东西）");
+});
+
+test("dry-run 不建工作区；主区脏时 apply 直接拒（main-dirty），不建工作区", async () => {
+  const { home, worktree, coords } = await fixture();
+  await removeWorktree(home, worktree);
+  assert.equal(await exists(worktree), false);
+
+  // ① dry-run：工作区不存在时清单在主区上量，且**不建**工作区（“一个字节都不动”）。
+  const planned = await rm(coords, ["x.tmp"], { apply: false });
+  assert.equal(planned.status, "planned");
+  assert.equal(planned.inspectedIn, "main");
+  assert.equal(await exists(worktree), false, "dry-run 不许建工作区");
+
+  // ② 主区脏：`git worktree add` 只从 commit 检出，脏主区里“要删的东西”在工作区里看不见
+  //    → 先拒（报事实 + 缺口，不把命令塞给用户），并且不建工作区。
+  await writeFile(join(home, "uncommitted.md"), "主区的未提交改动\n");
+  const refused = await rm(coords, ["x.tmp"], { apply: true });
+  assert.equal(refused.status, "main-dirty");
+  assert.deepEqual(refused.dirtyFiles, ["uncommitted.md"]);
+  assert.match(refused.message, /主区的提交只有两个来源/);
+  assert.equal(await exists(worktree), false, "主区脏时也不建工作区");
+});
+
+test("G8 非 admin 不在有效集；工具已注册，描述写明 dry-run、只删、不合并", async () => {
+  const { effectiveToolsOf, policyOf } = await import("../src/tool-policy.ts");
+  assert.equal(policyOf("lifeos_git_rm")?.access, "admin", "删版本内容属特权动作 → admin 档");
+  assert.ok(!effectiveToolsOf({ id: "reviewer" }).includes("lifeos_git_rm"), "普通 Agent 默认没有");
+  assert.ok(effectiveToolsOf({ id: "lifeosagent" }).includes("lifeos_git_rm"), "出厂 Life Agent 有");
+  assert.ok(
+    effectiveToolsOf({ id: "reviewer", tools: { granted: ["lifeos_git_rm"] } }).includes("lifeos_git_rm"),
+    "可以授予（与 lifeos_merge 同形）；但作用域不随授权放宽",
+  );
+
+  const { createAgentTools } = await import("../src/agent-tools.ts");
+  const tool = createAgentTools({ agentId: "lifeosagent", projectId: "workspace" })
+    .find((candidate) => candidate.name === "lifeos_git_rm");
+  assert.ok(tool !== undefined, "工具必须注册（能不能用由 active set 决定）");
+  assert.match(tool.description, /Dry-run by default/i, "描述必须写明缺省 dry-run");
+  assert.match(tool.description, /never merges/i, "描述必须写明不合并");
+  assert.match(tool.description, /inside one task's directory only/i, "描述必须写明作用域");
+  assert.equal(tool.annotations?.destructiveHint, true, "删除类工具要带 destructive 标注");
+});
+
+test("工具外壳：按 Task 定位（三态）并回报目标坐标", async () => {
+  const { worktree, docRoot, task } = await fixture();
+  await writeFile(join(docRoot, "x.tmp"), "probe\n");
+  const { createAgentTools } = await import("../src/agent-tools.ts");
+  const tool = createAgentTools({ agentId: "lifeosagent", projectId: "workspace" })
+    .find((candidate) => candidate.name === "lifeos_git_rm");
+  assert.ok(tool !== undefined);
+
+  const ok = await tool.execute("t1", { taskId: task.id, paths: ["x.tmp"], reason: "外壳用例", apply: false, featureId: task.featureId });
+  assert.equal(ok.details.status, "planned");
+  assert.deepEqual(ok.details.task, {
+    agentId: "lifeosagent", projectId: "workspace", featureId: task.featureId, taskId: task.id,
+  }, "details 指向目标 Task 的完整坐标");
+
+  await assert.rejects(
+    () => tool.execute("t2", { taskId: "9999", paths: ["x.tmp"], reason: "外壳用例" }),
+    /task_not_found/,
+    "找不到就报 task_not_found，不静默取第一条",
+  );
+  // 前置：工作区仍是那条 Task 的工作区（上面 dry-run 没动它）。
+  assert.equal(await exists(worktree), true);
+});
