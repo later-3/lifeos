@@ -103,13 +103,14 @@ export async function ensureTaskGroup(input: { taskDocDir: string; ownerAgentId:
     members: defaultMembersOf(input.ownerAgentId),
     createdAt: new Date().toISOString(),
   };
-  // `wx`：与上面的存在性检查之间若有人抢先写入，宁可 EEXIST 报错也不覆盖（"已存在则跳过"的第二道）。
+  // `wx`：与上面的存在性检查之间若有人抢先写入 → 当“已存在”处理（created:false），**不覆盖**。
+  let created = true;
   await writeFile(groupPathOf(input.taskDocDir), JSON.stringify(group, null, 2) + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" })
     .catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "EEXIST") return;
+      if (error.code === "EEXIST") { created = false; return; }
       throw error;
     });
-  return { created: true };
+  return { created };
 }
 
 /**
@@ -162,7 +163,10 @@ export async function writeTaskGroup(input: {
 }): Promise<{ group: TaskGroup; path: string } | GroupError> {
   const existing = await readTaskGroup(input.taskDocDir);
   const current = "group" in existing ? existing.group : undefined;
-  if ("code" in existing && existing.code === "group_invalid") return existing;
+  if ("code" in existing && existing.code === "group_invalid") {
+    // 损坏的组不自动覆盖（可能含用户手写的成员）：给可做到的下一步。
+    return { code: existing.code, message: `${existing.message}——修好或手删 group.json 后重试（不会自动覆盖损坏的组）` };
+  }
   const members = input.members ?? current?.members ?? defaultMembersOf(input.ownerAgentId);
   const validated = await validateMembers(members, input.ownerAgentId);
   if ("code" in validated) return validated;

@@ -13,7 +13,7 @@
 import { Type } from "typebox";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { readFileSync, readFile, writeFile } from "node:fs";
-import { readFile as readFileP, writeFile as writeFileP } from "node:fs/promises";
+import { readFile as readFileP, writeFile as writeFileP, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { archiveAgent, createAgent, ensureOwnerEntity, readAgent, writeAgent, agentKindOf, listAgents } from "./agents.ts";
@@ -3185,26 +3185,51 @@ export function createAgentTools(ctx: ToolContext) {
   /*
    * 小组（协议 §3.15 · Task 0006a）：一个 task 一份 `group.json`，成员集合只回答「这个 task 由谁一起完成」。
    *
-   * 参数是**四元组** `{projectId, featureId, taskId}`：Task 编号不带 feature 就不唯一（协议 §3.7），
-   * 只给 `taskId` 无法定位。跨 Agent 定位 = 逐个 Agent 走 `locateTaskDir`（同一份定位实现）；
-   * 同一 feature 下同号多条 → 报候选（§6.5「同号不猜」），不默默取第一条。
+   * 参数是**四元组** `{projectId, featureId, taskId}`：Task 编号不带 feature 就不唯一（协议 §3.7）。
+   *
+   * **定位顺序必须“先自己、后跨 Agent”**（reviewer 2026-12-22 指出）：本 feature 的编号分布实测
+   * `0001×3 / 0002×3 / 0003×2 / 0004×2`——5/7 个编号同号，**同号是常态**。若先遍历全体再按歧义拒绝，
+   * 就等于把唯一合法的路径（“我自己那条”）也挡了。所以：
+   *   ① 先按 `ctx.agentId` 定位——命中即用，根本不进入歧义判断；
+   *   ② `show` 自己那条未命中才跨 Agent 扫（保留“看别人组”），且可用 `ownerAgentId` 指定看谁；
+   *   ③ `create` 不把“扫”当作可行路径：只有 owner 能写；扫描只在失败时用来把 owner 写进 403 文案。
+   * 扫描按 `agents/` 目录枚举（含已归档实体：归档的 task 仍在，报 task_not_found 会是误导）。
    */
-  const resolveGroupTask = async (projectId: string, featureId: string, taskId: string): Promise<{ owner: string; docDir: string }> => {
+  const assertGroupCoords = (featureId: string, taskId: string): { id: string; feature: string } => {
     const id = taskId.trim();
-    if (!/^\d{4}$/.test(id)) throw new Error(`invalid_task_id: taskId 应为四位编号（如 0002），实际 ${id || "（空）"}`);
+    if (!/^\d{4}$/.test(id)) throw new Error(`invalid_task_id: taskId 应为四位编号（如 0002），实际 ${id || "（空）"}——完整目录名不在这里用，跨 Agent 请传 ownerAgentId`);
     const feature = featureId.trim();
     if (feature === "") throw new Error("invalid_feature_id: featureId 不能为空——Task 只在 feature 内唯一，只给 taskId 定不了位");
+    return { id, feature };
+  };
+
+  /** ① 自己名下那条（不跨 Agent、无歧义）。 */
+  const ownGroupTask = async (projectId: string, featureId: string, taskId: string): Promise<{ owner: string; docDir: string } | undefined> => {
+    const { id, feature } = assertGroupCoords(featureId, taskId);
+    const docDir = await resolveTaskDocDir({ agentId: ctx.agentId, projectId }, id, feature);
+    return docDir === undefined ? undefined : { owner: ctx.agentId, docDir };
+  };
+
+  /** 指定某个 Agent 名下那条（`show` 的 `ownerAgentId`）。 */
+  const ownedGroupTask = async (owner: string, projectId: string, featureId: string, taskId: string): Promise<{ owner: string; docDir: string } | undefined> => {
+    const { id, feature } = assertGroupCoords(featureId, taskId);
+    const docDir = await resolveTaskDocDir({ agentId: owner.trim(), projectId }, id, feature);
+    return docDir === undefined ? undefined : { owner: owner.trim(), docDir };
+  };
+
+  /** 跨 Agent 扫（产物只用于“看别人的组”与 403 文案；`agents/` 目录枚举，含已归档）。 */
+  const scanGroupTasks = async (projectId: string, featureId: string, taskId: string): Promise<Array<{ owner: string; docDir: string }>> => {
+    const { id, feature } = assertGroupCoords(featureId, taskId);
+    const ids = await readdir(join(resolveHome(), "agents")).then(
+      (entries) => entries.filter((entry) => !entry.startsWith(".")),
+      () => [] as string[],
+    );
     const hits: Array<{ owner: string; docDir: string }> = [];
-    for (const agent of await listAgents()) {
-      const docDir = await resolveTaskDocDir({ agentId: agent.id, projectId }, id, feature);
-      if (docDir !== undefined) hits.push({ owner: agent.id, docDir });
+    for (const owner of ids) {
+      const docDir = await resolveTaskDocDir({ agentId: owner, projectId }, id, feature);
+      if (docDir !== undefined) hits.push({ owner, docDir });
     }
-    if (hits.length === 0) throw new Error(`task_not_found: ${projectId}/${feature} 下找不到 Task ${id}`);
-    if (hits.length > 1) {
-      const candidates = hits.map((hit) => `${hit.owner}/${projectId}/${feature}/${id}`).join("、");
-      throw new Error(`task_ambiguous: ${projectId}/${feature}/${id} 命中 ${hits.length} 条（${candidates}）——同号不猜，请带上完整目录名或换一个 feature`);
-    }
-    return hits[0]!;
+    return hits;
   };
 
   const groupShow = defineTool({
@@ -3212,19 +3237,37 @@ export function createAgentTools(ctx: ToolContext) {
     label: "Show a task's group",
     description:
       "Read a task's group.json (the group that works on this task, protocol §3.15). "
-      + "Returns the full JSON text. Readable by anyone; the file lives next to task.md in the task directory.",
-    promptSnippet: "Read the group of a task (project + feature + task id)",
+      + "Returns the full JSON text. Readable by anyone; the file lives next to task.md. "
+      + "Looks up YOUR own task first (same task id exists for several agents — that is normal); pass ownerAgentId to read another agent's task.",
+    promptSnippet: "Read the group of a task (own task first; ownerAgentId for someone else's)",
     promptGuidelines: [
-      "Use when you need to know who is working on a task together. Params are the quadruple {projectId, featureId, taskId} — a task id alone is ambiguous.",
+      "Use when you need to know who is working on a task together. Params are the quadruple {projectId, featureId, taskId}.",
+      "Your own task is found first — a shared task id is not ambiguous for you. To read another agent's task with the same id, pass ownerAgentId.",
       "A corrupted group.json returns a clear error, never a partial object.",
     ],
     parameters: Type.Object({
       projectId: Type.String({ description: "Project id." }),
       featureId: Type.String({ description: "Feature (需求) id the task belongs to." }),
       taskId: Type.String({ description: "Four-digit task id, e.g. 0002." }),
+      ownerAgentId: Type.Optional(Type.String({ description: "Whose task to read (another agent's id). Omit = your own task first, then look across agents." })),
     }),
     async execute(_toolCallId, params) {
-      const ref = await resolveGroupTask(params.projectId.trim(), params.featureId, params.taskId);
+      const projectId = params.projectId.trim();
+      let ref = params.ownerAgentId !== undefined
+        ? await ownedGroupTask(params.ownerAgentId, projectId, params.featureId, params.taskId)
+        : await ownGroupTask(projectId, params.featureId, params.taskId);
+      if (ref === undefined && params.ownerAgentId !== undefined) {
+        throw new Error(`task_not_found: ${String(params.ownerAgentId)}/${projectId}/${params.featureId}/${params.taskId} 不存在`);
+      }
+      if (ref === undefined) {
+        // 自己名下没有 → 才跨 Agent 扫（看别人的组）。同号多条是常态，命中多条时给可做到的下一步。
+        const hits = await scanGroupTasks(projectId, params.featureId, params.taskId);
+        if (hits.length === 1) ref = hits[0]!;
+        else if (hits.length === 0) throw new Error(`task_not_found: ${projectId}/${params.featureId} 下找不到 Task ${params.taskId}（含已归档 Agent）`);
+        else {
+          throw new Error(`task_ambiguous: ${projectId}/${params.featureId}/${params.taskId} 命中 ${hits.length} 条（${hits.map((hit) => hit.owner).join("、")}）——用 ownerAgentId 指定属于哪个 Agent（完整目录名不在这里用），或换一个 featureId`);
+        }
+      }
       const read = await readTaskGroup(ref.docDir);
       if ("code" in read) throw new Error(`${read.code}: ${read.message}`);
       return {
@@ -3258,9 +3301,16 @@ export function createAgentTools(ctx: ToolContext) {
       }), { description: "Full member list (replaces the existing one)." })),
     }),
     async execute(_toolCallId, params) {
-      const ref = await resolveGroupTask(params.projectId.trim(), params.featureId, params.taskId);
-      if (ref.owner !== ctx.agentId) {
-        throw new Error(`group_forbidden: 只有组长（task owner = ${ref.owner}）可以改小组，${ctx.agentId} 只读——让 ${ref.owner} 改，或由用户决定`);
+      const projectId = params.projectId.trim();
+      // ① 先定位**自己**那条：命中即用，不进歧义判断（同 feature 同号是常态，见上方注释）。
+      const ref = await ownGroupTask(projectId, params.featureId, params.taskId);
+      if (ref === undefined) {
+        // ② 自己不持有它 → 扫一遍只为把 owner 写进 403 文案（写入永远不会落到这里）。
+        const hits = await scanGroupTasks(projectId, params.featureId, params.taskId);
+        const ownerText = hits.length === 0
+          ? `Task ${params.taskId} 不在你名下`
+          : `task owner = ${hits.map((hit) => hit.owner).join("、")}`;
+        throw new Error(`group_forbidden: 只有组长（${ownerText}）可以改小组，${ctx.agentId} 只读——让 owner 改，或由用户决定`);
       }
       const existing = await readTaskGroup(ref.docDir);
       const current = "group" in existing ? existing.group : undefined;
@@ -3274,7 +3324,7 @@ export function createAgentTools(ctx: ToolContext) {
       if ("code" in result) throw new Error(`${result.code}: ${result.message}`);
       const who = result.group.members.map((member) => `${member.id}（${member.role}）`).join("、");
       return {
-        content: [{ type: "text" as const, text: `Group ${result.group.groupId} for ${ref.owner}/${params.projectId.trim()}/${params.featureId}/${params.taskId}: ${who} → ${result.path}` }],
+        content: [{ type: "text" as const, text: `Group ${result.group.groupId} for ${ref.owner}/${projectId}/${params.featureId}/${params.taskId}: ${who} → ${result.path}` }],
         details: { groupId: result.group.groupId, path: result.path, members: result.group.members, name: result.group.name },
       };
     },

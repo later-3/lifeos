@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { installHome } from "../src/home.ts";
 import { createAgentTools } from "../src/agent-tools.ts";
 import { ensureTaskGroup } from "../src/group.ts";
+import { createTask, ensureDefaultTask } from "../src/tasks.ts";
 
 async function freshHome() {
   const home = await mkdtemp(join(tmpdir(), "lifeos-group-"));
@@ -193,4 +194,47 @@ test("G7 show：任何人可读全文；损坏 → group_invalid", async () => {
     () => byName(ownerTools, "lifeos_group_show").execute("c11", { projectId: "workspace", featureId: "f-default", taskId }),
     /group_invalid: .*members/,
   );
+  // 损坏时 create 不自动覆盖（给“手删后重试”的下一步）
+  await assert.rejects(
+    () => byName(ownerTools, "lifeos_group_create").execute("c12", {
+      projectId: "workspace", featureId: "f-default", taskId,
+      members: [{ kind: "agent", id: "lifeosagent", role: "lead" }],
+    }),
+    /group_invalid: .*手删 group\.json 后重试/,
+  );
+});
+
+// G8（reviewer 2026-12-22 缺陷 1）：同一 feature 下**同号是常态**（本 feature 实测 5/7 个编号同号）。
+// 自己那条必须先命中；看别人用 ownerAgentId。旧实现“先遍历全体再报歧义”会挡住唯一合法路径。
+test("G8 同 feature 同号两条：各自命中自己那条；ownerAgentId 可看指定 Agent", async () => {
+  const home = await freshHome();
+  await addAgent(home, "coder");
+  await mkdir(join(home, "agents", "coder", "projects", "workspace"), { recursive: true });
+  // 两个 Agent 先各有一个默认 Task（0001），所以各自第一件新 Task 都拿到 0002 —— 夹具才能确定性造出同号。
+  await ensureDefaultTask({ agentId: "coder", projectId: "workspace" });
+  const ownerTools = createAgentTools(ctxOf());
+  const ownDoc = await createTaskVia(ownerTools, "同号 A");
+  const coderResult = await createTask({ agentId: "coder", projectId: "workspace" }, { title: "coder 同号", type: "general", category: "G" });
+  assert.ok(!("code" in coderResult), JSON.stringify(coderResult));
+  const ownId = /ID: (\d{4})/.exec(await readFile(join(ownDoc, "task.md"), "utf8"))[1];
+  assert.equal(coderResult.task.id, ownId, "夹具确实造出同号（同一 feature 下两个 Agent 各一份）");
+  const coderDoc = coderResult.task.docPath;
+  const show = async (tools, extra = {}) => JSON.parse((await byName(tools, "lifeos_group_show").execute("g8", {
+    projectId: "workspace", featureId: "f-default", taskId: ownId, ...extra,
+  })).content[0].text);
+  const ownView = await show(ownerTools);
+  assert.equal(ownView.name, "同号 A", "自己那条先命中（不被同号歧义挡住）");
+  assert.equal(ownView.members[0].id, "lifeosagent");
+  const coderView = await show(createAgentTools(ctxOf("coder")));
+  assert.equal(coderView.name, "coder 同号", "coder 也先命中自己那条");
+  const specified = await show(ownerTools, { ownerAgentId: "coder" });
+  assert.equal(specified.name, "coder 同号", "ownerAgentId 能看指定 Agent 的组");
+  // coder 写自己那条 → 成功；lifeosagent 那份一字不动
+  const ownBefore = await readFile(groupFile(ownDoc), "utf8");
+  await byName(createAgentTools(ctxOf("coder")), "lifeos_group_create").execute("g8w", {
+    projectId: "workspace", featureId: "f-default", taskId: ownId,
+    members: [{ kind: "agent", id: "coder", role: "lead" }, { kind: "agent", id: "lifeosagent", role: "member" }],
+  });
+  assert.equal(JSON.parse(await readFile(groupFile(coderDoc), "utf8")).members.length, 2, "coder 改的是自己那条");
+  assert.equal(await readFile(groupFile(ownDoc), "utf8"), ownBefore, "lifeosagent 那份一字不动");
 });
