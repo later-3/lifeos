@@ -293,11 +293,23 @@ export async function buildPromptParts(agentId: string, projectId: string, taskI
    * 第一行是 `agent.json` 的基本信息（Task 0004 · S1）：name / id / kind / description ——
    * 让模型先知道“我是谁”，identity.md 的详细说明排在它之后，**同在一个标签里**。
    * 边界：`agent.json` 不存在（或损坏、缺 name）→ 这一行整段跳过 + warn，**不阻断装配**；
+   * **读失败也不得抛**：`readAgent` 会给旧字段做一次性写回，权限/磁盘问题会让它 reject，
+   * 而装配是每轮每个会话的必经路径——这里一抛 = 会话起不来（reviewer 2026-12-22 指出）。
+   * 吞掉但**留日志**（code/backend 2.9：catch 要么处理、要么升级为可观察）。
    * 只取这四个字段，`tools` 等权限设置不进 preamble。
    */
-  const definition = await readAgent(agentId);
+  let identityReadFailed = false;
+  const definition = await readAgent(agentId).catch((error: unknown) => {
+    identityReadFailed = true;
+    void log.warn("assembly", "buildPromptParts", "读 agent.json 失败：身份基本信息跳过（不阻断装配）", {
+      agentId,
+      projectId,
+      details: { message: error instanceof Error ? error.message : String(error) },
+    });
+    return undefined;
+  });
   const identityLine = definition === undefined ? undefined : identityLineOf(definition);
-  if (identityLine === undefined) {
+  if (identityLine === undefined && !identityReadFailed) {
     void log.warn("assembly", "buildPromptParts",
       definition === undefined ? "agent.json 缺失：身份基本信息跳过（不阻断装配）" : "agent.json 缺 name：身份基本信息跳过",
       { agentId, projectId });

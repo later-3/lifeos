@@ -8,7 +8,7 @@
 // 全部基于临时家目录与文件断言——不调用模型（specs/code/testing 2.25 / 2.1）。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installHome } from "../src/home.ts";
@@ -27,6 +27,14 @@ const identityPath = (home) => join(home, "agents", "lifeosagent", "identity.md"
 
 async function writeAgentJson(home, record) {
   await writeFile(agentJsonPath(home), JSON.stringify(record, null, 2) + "\n");
+}
+
+/** 读今天的 backend 日志（断言“错误可见”：缺失/读失败都留 warn）。 */
+async function backendLog(home) {
+  await flushLogs();
+  const date = new Date();
+  const stamp = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  return readFile(join(logsDir(), `backend-${stamp}.jsonl`), "utf8");
 }
 
 // A1：name + description 进 preamble；且排在 identity.md 正文**之前**（活性：去掉读 agent.json → 必红）。
@@ -103,9 +111,27 @@ test("A7 agent.json 缺失：跳过该行、identity 仍在、记一条 warn", a
   const parts = await buildPromptParts("lifeosagent", "workspace");
   assert.doesNotMatch(parts.customPrompt, /你是 /, "没有基本信息一行");
   assert.match(parts.customPrompt, /^<lifeos_identity>\n# Life Agent/, "identity.md 仍在 preamble 里（不阻断装配）");
-  await flushLogs();
-  const date = new Date();
-  const stamp = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-  const logText = await readFile(join(logsDir(), `backend-${stamp}.jsonl`), "utf8");
+  const logText = await backendLog(home);
   assert.match(logText, /"level":"warn".*agent\.json 缺失/, "缺失要留一条 warn（错误可见，不静默）");
+});
+
+// A8（reviewer 2026-12-22 验出的真缺陷）：`readAgent` 会在旧字段写回时落盘，写失败会 reject——
+// 装配是每轮必经路径，这里 reject = 会话起不来。本用例让“写回失败”真的发生（目录只读）。
+test("A8 读 agent.json 抛错（旧字段写回失败）：装配不得 reject，只少该行并记 warn", async () => {
+  const home = await freshHome();
+  // boundProjectIds 是 LEGACY_AGENT_FIELDS → readAgent 会 writeAgent(clean) 落盘；目录只读 → 写失败。
+  await writeAgentJson(home, { schemaVersion: 1, id: "lifeosagent", name: "Life Agent", boundProjectIds: ["workspace"] });
+  const agentDir = join(home, "agents", "lifeosagent");
+  await chmod(agentDir, 0o555);
+  let result;
+  try {
+    result = await buildPromptParts("lifeosagent", "workspace").then((parts) => ({ parts }), (error) => ({ error }));
+  } finally {
+    await chmod(agentDir, 0o755);
+  }
+  assert.equal(result.error, undefined,
+    `装配不得因读 agent.json 失败而 reject：${result.error instanceof Error ? result.error.message : ""}`);
+  assert.doesNotMatch(result.parts.customPrompt, /你是 /, "写回失败时该行跳过");
+  assert.match(result.parts.customPrompt, /^<lifeos_identity>\n# Life Agent/, "identity.md 仍在（不阻断装配）");
+  assert.match(await backendLog(home), /"level":"warn".*读 agent\.json 失败/, "失败要留 warn（不是静默吞）");
 });
