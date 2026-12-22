@@ -186,6 +186,27 @@ test("R3 backup 7 份 + keep:5 → 删最旧 2 份、保留 5", async () => {
   assert.ok(existsSync(join(home, "backup", "daily", "latest")), "latest 链接本身不删");
 });
 
+test("R3 每个 purpose 各自保留 K 份（不是全局 K）：两个 purpose 各留最新 1 份", async () => {
+  // 这条锁 architect 2026-12-22 拍板的口径（feature 02 §4、本 Task 02-design §9.2）。
+  // 夹具必须让"全局 K"与"per-purpose K"给出不同结果：pre-migration 的 latest 人为指向它的旧一份，
+  // 于是 per-purpose K=1 → 保留新的一份、旧的一份被 latest 保护；全局 K=1 的预算被 daily 吃掉，
+  // → pre-migration 一份都不保，新的一份会被删（这才是两者结果不同的形态）。
+  const home = await freshHome("r3c", { withBackup: true });
+  await addSnapshot(home, "daily", "20261201-100000", { ageDays: 5 });
+  await addSnapshot(home, "daily", "20261202-100000", { ageDays: 4 });
+  await pointLatest(home, "daily", "20261202-100000");
+  await addSnapshot(home, "pre-migration", "20251201-100000", { ageDays: 400 });
+  await addSnapshot(home, "pre-migration", "20251202-100000", { ageDays: 399 });
+  await pointLatest(home, "pre-migration", "20251201-100000");
+
+  const applied = await runReclaim({ home, request: { scope: "backups", apply: true, keep: 1 }, deps: { now: NOW } });
+  assert.deepEqual(applied.deleted.map((entry) => entry.name), ["20261201-100000"], "只删 daily 里超出的那一份");
+  assert.ok(existsSync(join(home, "backup", "pre-migration", "20251202-100000")),
+    "每个 purpose 各留最近 1 份：全局 K 会把这份删掉（它的 latest 又指向旧的 A）");
+  assert.ok(existsSync(join(home, "backup", "pre-migration", "20251201-100000")), "latest 目标（旧的一份）也保留");
+  assert.ok(existsSync(join(home, "backup", "daily", "20261202-100000")));
+});
+
 test("R3 dry-run 与 apply 同一套判据：dry-run 列的就是 apply 删的", async () => {
   const home = await freshHome("r3b", { withBackup: true });
   const all = stamps(6);
