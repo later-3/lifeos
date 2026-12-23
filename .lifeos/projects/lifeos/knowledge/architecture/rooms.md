@@ -407,4 +407,4 @@ Hono 同名参数取值不按段，实测四个用例同红一个根因）。用
   计数同步）；处理器判 `isOwnerPrincipal(viewer.principal) || room?.ownerUserId === viewer.userId`，
   不满足一律 403（房间在不在都 403，不泄存在性）；只有授权者路径可达 404。不新增事件类型（无消费方）。
 - **用例**：`test/room-group-archive.test.mjs`（R1–R7 + 失败路径；夹具先 `DROP COLUMN group_id` + 5 间老房
-  再重开服务验旧库迁移与幂等）。
+  再重开服务验旧库迁移与幂等）。迁移带 DEFAULT 会把老行填成假归属：案例 C551（2026-12-23）。
