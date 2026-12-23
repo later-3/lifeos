@@ -41,13 +41,67 @@ test("规范分层：共享 workspace 常驻；项目/Agent/Task 层只加载可
 
   const partsA = await buildPromptParts("lifeosagent", pa.project.id);
   assert.match(partsA.harnessSection, /项目 A 规范/, "当前项目共享 specs 要加载");
-  // 协议 §4.3：Agent × 项目（默认项目 = workspace）的规范只在它自己的项目里加载，不跨项目注入
-  assert.doesNotMatch(partsA.harnessSection, /Agent 跨项目规范/, "Agent 默认 workspace 的规范不跨项目注入");
+  /*
+   * 2026-12-23 · Task 0008（architect 拍板）：Agent 默认 workspace 的 specs 是**跨项目**层。
+   * 协议 §4.4 明写「Agent 跨项目的经验也放在这里」——写在协议指定位置的规范，装配必须读。
+   * 旧断言（“不跨项目注入”）编码的是 §4.3 层清单与 §4.4 之间的旧读法；按拍板改为注入。
+   */
+  assert.match(partsA.harnessSection, /Agent 跨项目规范/, "Agent 默认 workspace 的规范要跨项目注入（§4.4）");
+  assert.match(partsA.harnessSection, /规范 · Agent 默认 workspace · agent-wide/, "注入时标出层名（可追溯来源）");
 
   const partsB = await buildPromptParts("lifeosagent", pb.project.id);
   assert.doesNotMatch(partsB.harnessSection, /项目 A 规范/, "不能跨项目注入 A 的规范");
   const partsWs = await buildPromptParts("lifeosagent", "workspace");
   assert.match(partsWs.harnessSection, /Agent 跨项目规范/, "Agent 默认 workspace 的规范在 workspace 项目里加载");
+});
+
+/*
+ * Task 0008 的三条用例（S1 活性 / S2 不重复 / S3 不存在也不报错）。
+ * 关键事实：`agents/<id>/projects/workspace/specs` 在 `pid === "workspace"` 时与
+ * 「Agent × 项目 workspace」**指向同一目录**——同一份正文只能出现一次（协议 §4.3「同一份正文只加载一次」）。
+ */
+const countOf = (haystack, needle) => haystack.split(needle).length - 1;
+
+async function freshProject(agentId) {
+  const dir = await mkdtemp(join(tmpdir(), "lifeos-spec-0008-"));
+  const registered = await registerProject(agentId, dir);
+  assert.ok(!("code" in registered), `注册项目失败：${JSON.stringify(registered)}`);
+  return registered.project.id;
+}
+
+test("S1（Task 0008）：pid≠workspace 时，Agent 默认 workspace 的 specs 进装配", async () => {
+  const home = await freshHome();
+  const pid = await freshProject("lifeosagent");
+  await writeSpec(join(home, "agents", "lifeosagent", "projects", "workspace", "specs"), "agent-wide-0008", "# 跨项目标记 S1\n");
+
+  const parts = await buildPromptParts("lifeosagent", pid);
+  assert.match(parts.harnessSection, /跨项目标记 S1/, "Agent 默认 workspace 的规范必须在具体项目里可见");
+  assert.ok(
+    parts.sources.includes(join(home, "agents", "lifeosagent", "projects", "workspace", "specs", "agent-wide-0008", "AGENTS.md")),
+    "sources 里要留下来源路径",
+  );
+});
+
+test("S2（Task 0008）：pid=workspace 时同一份正文只出现一次（不重复注入）", async () => {
+  const home = await freshHome();
+  await writeSpec(join(home, "agents", "lifeosagent", "projects", "workspace", "specs"), "agent-wide-0008", "# 跨项目标记 S2\n");
+
+  const parts = await buildPromptParts("lifeosagent", "workspace");
+  assert.equal(countOf(parts.harnessSection, "跨项目标记 S2"), 1, "pid=workspace 时两个层指向同一目录，正文只能出现一次");
+  assert.equal(
+    countOf(parts.harnessSection, "规范 · Agent"),
+    1,
+    "正文标题也只能有一条（重复会让规范出现两遍）",
+  );
+});
+
+test("S3（Task 0008）：Agent 没有默认 workspace 的 specs 目录 → 不报错，装配照常", async () => {
+  await freshHome();
+  const pid = await freshProject("lifeosagent");
+
+  const parts = await buildPromptParts("lifeosagent", pid);
+  assert.match(parts.harnessSection, /以下是用户与该项目的交互 harness/, "装配照常产出");
+  assert.doesNotMatch(parts.harnessSection, /Agent 默认 workspace · /, "没有目录就不该有该层的正文标题");
 });
 
 test("默认 Task（协议 §6.1）：每 Agent×项目一个；当天分片按需创建；会话引用默认 Task 并注入其说明与状态", async () => {

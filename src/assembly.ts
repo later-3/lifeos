@@ -149,7 +149,7 @@ async function layerIndex(label: string, root: string): Promise<string[]> {
 /**
  * 装配（协议 §9）：
  * - 常驻：协议正文、协议目录说明；
- * - 规范：按 §4.3 顺序逐层追加（Agent × 项目 → 共享 workspace → 共享项目 → Agent × 项目 → Task），不覆盖、不扫描其他层；
+ * - 规范：按 §4.3 顺序逐层追加（共享 workspace → Agent 默认 workspace → 共享项目 → feature → Agent × 项目 → Task），不覆盖、不扫描其他层；
  * - 当前 Task：只加载指针指向的那一个的 `AGENTS.md`、`task.md` 与类型规则；
  * - 其余层只给说明文件索引。
  * identity.md 单独作为 customPrompt（Agent 本身）。
@@ -193,6 +193,18 @@ export async function buildPromptParts(agentId: string, projectId: string, taskI
   // 规范：逐层追加，同一份正文只加载一次
   const specRoots: Array<{ label: string; root: string }> = [
     { label: "共享 workspace", root: join(sharedWorkspace, "specs") },
+    /*
+     * Agent 默认 workspace（Task 0008 · 2026-12-23）：`agents/<id>/projects/workspace/specs/` 是
+     * **这个 Agent 的跳项目规范/经验**——协议 §4.4 明写「Agent 跳项目的经验也放在这里」。
+     * 它此前不在 specRoots 里，于是“协议指定放这里”的规范在具体项目的会话里**读不到**（缺陷，不是取舍）。
+     *
+     * 位置：共享 workspace 之后、共享项目之前（通用 → 具体收窄）。
+     * `projectId === "workspace"` 时不加：那时它与下一层的「Agent × 项目 workspace」**指向同一个目录**，
+     * 同一份正文只能出现一次（§4.3）。
+     */
+    ...(projectId !== "workspace"
+      ? [{ label: "Agent 默认 workspace", root: join(agentDir, "projects", "workspace", "specs") }]
+      : []),
     ...(projectId !== "workspace" ? [{ label: `共享项目 ${projectId}`, root: join(sharedProject, "specs") }] : []),
     { label: `Agent × 项目 ${projectId}`, root: join(projectDir, "specs") },
     /*
