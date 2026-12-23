@@ -17,7 +17,7 @@ import { bashReadVerdict, readPathVerdict } from "../src/tool-guard.ts";
 import { spawnSync } from "node:child_process";
 import { sandboxBinaryOf } from "../src/authorize/path.ts";
 import { wrapBashCommand } from "../src/sandbox/wrap.ts";
-import { decideBash, decideWrite } from "../src/write-guard.ts";
+import { decideBash, decideWriteEntry } from "../src/write-guard.ts";
 
 const AGENT = { kind: "agent", agentId: "coder" };
 
@@ -80,7 +80,7 @@ const channelProbe = {
     return { blocked: verdict !== undefined, ...(verdict !== undefined ? { reason: verdict.reason } : {}) };
   },
   "tool-write": async (path, subject) => {
-    const verdict = await decideWrite({ home, scope, taskId: undefined, target: path, subject });
+    const verdict = await decideWriteEntry({ home, scope, taskId: undefined, raw: path, cwd: "/", subject });
     return { blocked: !verdict.allow, ...(verdict.reason !== undefined ? { reason: verdict.reason } : {}) };
   },
   "api-fs": (path) => {

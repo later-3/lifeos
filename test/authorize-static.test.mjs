@@ -24,7 +24,7 @@ import { promisify } from "node:util";
 import ts from "typescript";
 import { installHome } from "../src/home.ts";
 import { createTask } from "../src/tasks.ts";
-import { decideWrite, resetWriteGuardCaches, trackedFilesOf } from "../src/write-guard.ts";
+import { decideWriteEntry, resetWriteGuardCaches, trackedFilesOf } from "../src/write-guard.ts";
 import { PATH_RULES, RUNTIME_DATA_RULES, WRITABLE_PREFIXES, grantedPrefixesOf, pathPolicy, writableAreaOf } from "../src/authorize/path.ts";
 import { gitignoreIgnoresDir, ignoreStateOf } from "../src/snapshot.ts";
 
@@ -76,7 +76,7 @@ const newTask = async (title) => {
   return created.task;
 };
 
-const decide = (home, taskId, target, subject = AGENT) => decideWrite({ home, scope: ctx, taskId, target, subject });
+const decide = (home, taskId, target, subject = AGENT) => decideWriteEntry({ home, scope: ctx, taskId, raw: target, cwd: "/", subject });
 
 // ── S 组：结构（测纪律）────────────────────────────────────────────────
 

@@ -16,30 +16,65 @@
 // realpath 报的是 ENOENT，和"普通的不存在"长得一样；可往悬空链接里写，文件会建在**链接指向的地方**。
 // 靠 `lstat` 分辨：链接本身在（lstat 成功）而 realpath 失败，就不是"不存在"。ELOOP / EACCES / ENOTDIR 同理——
 // realpath 过不去的路径，写成文件也过不去，拒了不会误伤。
-import { realpath as realpathCallback } from "node:fs";
-import { lstat } from "node:fs/promises";
+//
+// **同步**（coder 0008）：读守卫（`read/grep/find/ls`）与 `decideToolCall` 是同步接口。若保留 async，
+// 就得再写一份同步实现——同一个算法两处实现（`specs/code/api/api.md` 2.7）。路径解析只是每段一次
+// `realpath`/`lstat`（亚毫秒），同步不会把事件循环卡住到可观测的程度。
+import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
-/** `fs.realpath.native`（只有回调形态）：注意**不是** `fs/promises` 的 `realpath`——那个是 JS 实现，不解大小写与归一化。 */
-const realpathNative = (path: string): Promise<string> => new Promise((resolve, reject) => {
-  realpathCallback.native(path, "utf8", (error, resolved) => (error === null ? resolve(resolved) : reject(error)));
-});
+/**
+ * **真实落点**的品牌类型（coder 0008）：只有 `realPathOf` 能产出它。
+ *
+ * 为什么用类型而不是注释：入口（`write`/`edit`/`bash`/读工具）必须先用 `resolveEntryPathOf` 解析，
+ * 再交给判据。类型不匹配 = `pnpm typecheck` **编译错误**，不靠"记得调一下"。
+ */
+export type RealPath = string & { readonly __realPathBrand: "RealPath" };
 
 /**
  * `path` 的真实落点；存在却解析不了时返回 `undefined`。
  * 不改动 `path` 之外的任何东西（纯读盘：每一段至多一次 realpath 与一次 lstat）。
  */
-export async function realPathOf(path: string): Promise<string | undefined> {
+export function realPathOf(path: string): RealPath | undefined {
   let probe = path;
   const rest: string[] = [];
   for (;;) {
-    const real = await realpathNative(probe).catch(() => undefined);
-    if (real !== undefined) return rest.length === 0 ? real : join(real, ...rest);
-    const stat = await lstat(probe).catch((error: NodeJS.ErrnoException) => error);
-    if (!(stat instanceof Error) || stat.code !== "ENOENT") return undefined;   // 在，却解析不了
+    const real = realpathNative(probe);
+    if (real !== undefined) return (rest.length === 0 ? real : join(real, ...rest)) as RealPath;
+    const stat = lstatOf(probe);
+    if (stat === undefined) return undefined;             // 在，却解析不了
+    if (stat.code !== "ENOENT") return undefined;
     const parent = dirname(probe);
-    if (parent === probe) return undefined;                                       // 到根了还解析不了
+    if (parent === probe) return undefined;               // 到根了还解析不了
     rest.unshift(basename(probe));
     probe = parent;
+  }
+}
+
+/** `realpathSync.native`（**不是** JS 实现——JS 版不解大小写与归一化）。取不到 → `undefined`。 */
+function realpathNative(path: string): string | undefined {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/** `lstat` 的失败对象（只用来读 `code`）；成功时返回 `undefined`。 */
+function lstatOf(path: string): NodeJS.ErrnoException | undefined {
+  try {
+    lstatSync(path);
+    return undefined;
+  } catch (error) {
+    return error as NodeJS.ErrnoException;
+  }
+}
+
+/** 路径本身是不是符号链接（不跟随）。用于"工作区挂载点必须是真目录"（coder 0008）。 */
+export function isSymlink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
   }
 }

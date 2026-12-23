@@ -15,7 +15,7 @@ import { promisify } from "node:util";
 import { installHome } from "../src/home.ts";
 import { createTask } from "../src/tasks.ts";
 import {
-  createLifeOsWriteGuardExtension, decideBash, decideWrite, resetWriteGuardCaches,
+  createLifeOsWriteGuardExtension, decideBash, decideWriteEntry, resetWriteGuardCaches,
   trackedFilesOf, writeGuardStats,
 } from "../src/write-guard.ts";
 import { HOME_DIR, REPO_DIR } from "../src/task-worktree.ts";
@@ -55,7 +55,7 @@ const originBranch = (kind = "agent") => [{
   data: kind === "agent" ? { kind: "agent", agentId: ctx.agentId } : { kind },
 }];
 const sessionCtx = (cwd, kind = "agent") => ({ cwd, sessionManager: { getBranch: () => originBranch(kind) } });
-const decide = (home, taskId, target, subject = AGENT_SUBJECT) => decideWrite({ home, scope: ctx, taskId, target, subject });
+const decide = (home, taskId, target, subject = AGENT_SUBJECT) => decideWriteEntry({ home, scope: ctx, taskId, raw: target, cwd: "/", subject });
 const bash = (home, taskId, command, cwd = home, subject = AGENT_SUBJECT) => decideBash({ home, scope: ctx, taskId, command, cwd, subject });
 
 // ── 五条判据 ────────────────────────────────────────────────────────────
@@ -382,15 +382,15 @@ test("A1 写 config/** 按身份判：guest 拒（rule id=config）、agent 拒�
   const home = await gitHome();
   const target = join(home, "config", "x.json");
 
-  const guest = await decideWrite({ home, scope: ctx, taskId: undefined, target, subject: { kind: "guest" } });
+  const guest = await decideWriteEntry({ home, scope: ctx, taskId: undefined, raw: target, cwd: "/", subject: { kind: "guest" } });
   assert.equal(guest.allow, false, "访客（含 editor 角色）写 config 必须拒——这是 0067 修的真洞");
   assert.match(guest.reason ?? "", /命中规则 config/);
 
-  const agent = await decideWrite({ home, scope: ctx, taskId: undefined, target, subject: AGENT_SUBJECT });
+  const agent = await decideWriteEntry({ home, scope: ctx, taskId: undefined, raw: target, cwd: "/", subject: AGENT_SUBJECT });
   assert.equal(agent.allow, false, "agent 写 config 仍拒（表里 agent: none）");
   assert.match(agent.reason ?? "", /命中规则 config/);
 
-  const owner = await decideWrite({ home, scope: ctx, taskId: undefined, target, subject: { kind: "owner" } });
+  const owner = await decideWriteEntry({ home, scope: ctx, taskId: undefined, raw: target, cwd: "/", subject: { kind: "owner" } });
   assert.equal(owner.allow, true, "主人写 config 按表放行（表里 owner: rw；这是修主体带来的既有语义恢复）");
 });
 
