@@ -35,6 +35,8 @@ export type RoomRecord = {
   speakMode: string;
   /** 房间绑定的项目（R3-P2 · Task 0050）：DM 的 cwd 取自它；空串 = 未绑定（由迁移回填）。 */
   projectId: string;
+  /** 房间的小组归属（0006c1）：非空 = 属于该小组（`grp-…`）；NULL = 普通房间（省略键，不给默认值）。 */
+  groupId?: string;
   createdAt: string;
   archivedAt?: string;
   members: RoomMember[];
@@ -292,18 +294,30 @@ export function roomIdsOfPrincipal(principalType: "user" | "agent", principalId:
     .map((row) => String((row as Record<string, unknown>).room_id));
 }
 
-export function readRoom(roomId: string): RoomRecord | undefined {
-  const row = openGuestDb().prepare("SELECT * FROM rooms WHERE id = ? AND archived_at IS NULL").get(roomId) as
-    | Record<string, unknown>
-    | undefined;
+/**
+ * 读房间（默认 = **活的房间**，排除归档）。
+ *
+ * 归档语义（0006c1）：归档房仍可读详情/消息 → 传 `{ includeArchived: true }`（roomFor 用这一档）；
+ * **默认排除归档**在取数入口内收敛（backend 2.28）：`publicInvite` 的「归档房省略」等既有调用者
+ * 不依赖调用方记得传参就能保住旧语义。
+ */
+export function readRoom(
+  roomId: string,
+  options: { includeArchived?: boolean } = {},
+): RoomRecord | undefined {
+  const row = openGuestDb()
+    .prepare(options.includeArchived === true ? "SELECT * FROM rooms WHERE id = ?" : "SELECT * FROM rooms WHERE id = ? AND archived_at IS NULL")
+    .get(roomId) as Record<string, unknown> | undefined;
   if (row === undefined) return undefined;
   const archivedAt = text(row, "archived_at");
+  const groupId = text(row, "group_id");
   return {
     id: String(row.id),
     title: String(row.title),
     ownerUserId: String(row.owner_user_id),
     speakMode: text(row, "speak_mode") ?? "open",
     projectId: text(row, "project_id") ?? "",
+    ...(groupId !== undefined ? { groupId } : {}),
     createdAt: String(row.created_at),
     ...(archivedAt !== undefined ? { archivedAt } : {}),
     members: readMembers(roomId),
@@ -321,6 +335,8 @@ export type RoomListItem = {
   ownerUserId: string;
   speakMode: string;
   createdAt: string;
+  /** 房间的小组归属（0006c1）：非空 = 属于该小组；普通房间不带键（NULL 不落键，老房形状不变）。 */
+  groupId?: string;
   members: Array<RoomMember & { displayName: string }>;
   /** #110a 契约 5 字段 + 0039 起可选 via（加法：旧字段不动，无 via 不落键）。 */
   lastMessage?: Pick<RoomMessage, "seq" | "authorType" | "authorId" | "text" | "createdAt" | "via">;
@@ -352,22 +368,32 @@ export type RoomListItem = {
  * 入参是**查看者身份**（R3-P2 · Task 0050）：私聊归属与「我的私聊未读」都要它。
  * `isOwner` 决定房主口径：房主的私聊 = private 且 `guest_sessions` 无行（P2-1：归属只认
  * `guest_sessions.owner_principal`）；成员/访客 = `owner_principal` 命中自己。
+ *
+ * 按组过滤（0006c1）：`options.groupId` 缺省 = 全部（现行为）；空串 = 无组（`group_id IS NULL`）；
+ * 非空 = 该组。过滤落在 rooms 的**同一条**查询上（SQL 条数仍不随房数增长，backend 2.26）。
  */
-export async function listRoomItems(viewer: { userId: string; isOwner: boolean }): Promise<RoomListItem[]> {
+export async function listRoomItems(
+  viewer: { userId: string; isOwner: boolean },
+  options: { groupId?: string } = {},
+): Promise<RoomListItem[]> {
   const viewerUserId = viewer.userId;
   const db = openGuestDb();
-  const rooms = (
-    db.prepare("SELECT * FROM rooms WHERE archived_at IS NULL ORDER BY created_at, id").all() as Array<
-      Record<string, unknown>
-    >
-  ).map((row) => {
+  const groupId = options.groupId;
+  const roomRows = groupId === undefined
+    ? db.prepare("SELECT * FROM rooms WHERE archived_at IS NULL ORDER BY created_at, id").all()
+    : groupId === ""
+      ? db.prepare("SELECT * FROM rooms WHERE archived_at IS NULL AND group_id IS NULL ORDER BY created_at, id").all()
+      : db.prepare("SELECT * FROM rooms WHERE archived_at IS NULL AND group_id = ? ORDER BY created_at, id").all(groupId);
+  const rooms = (roomRows as Array<Record<string, unknown>>).map((row) => {
     const archivedAt = text(row, "archived_at");
+    const rowGroupId = text(row, "group_id");
     return {
       id: String(row.id),
       title: String(row.title),
       ownerUserId: String(row.owner_user_id),
       speakMode: text(row, "speak_mode") ?? "open",
       projectId: text(row, "project_id") ?? "",
+      ...(rowGroupId !== undefined ? { groupId: rowGroupId } : {}),
       createdAt: String(row.created_at),
       ...(archivedAt !== undefined ? { archivedAt } : {}),
     };
@@ -472,6 +498,7 @@ export async function listRoomItems(viewer: { userId: string; isOwner: boolean }
         speakMode: room.speakMode,
         createdAt: room.createdAt,
         projectId: room.projectId,
+        ...(room.groupId !== undefined ? { groupId: room.groupId } : {}),
         ...(room.archivedAt !== undefined ? { archivedAt: room.archivedAt } : {}),
         members,
         ...(last !== undefined
@@ -928,6 +955,11 @@ export async function createRoom(input: {
    * `defaultProjectId`，再取不到 → `workspace`（建 DM 时若 cwdOfProject 解析失败会明确报错）。
    */
   projectId?: string;
+  /**
+   * 房间的小组归属（0006c1）：写入 `rooms.group_id`；缺省 = 普通房间（落 NULL）。
+   * **不校验组是否存在**（组是 task 的属性，room 侧不做跨模块校验 —— 01-background §5）。
+   */
+  groupId?: string;
 }): Promise<{ ok: true; room: RoomRecord } | { ok: false; code: string; message: string }> {
   const title = input.title.trim();
   if (title === "") return { ok: false, code: "invalid_request", message: "title 不能为空" };
@@ -953,10 +985,12 @@ export async function createRoom(input: {
   const projectId = input.projectId?.trim() !== undefined && input.projectId.trim() !== ""
     ? input.projectId.trim()
     : await defaultProjectIdOf(input.agentIds);
+  // 小组归属（0006c1）：缺省/空串 = 普通房间（NULL）；给了就落库，不校验组存在。
+  const groupId = input.groupId?.trim();
   const db = openGuestDb();
   tx(db, () => {
-    db.prepare("INSERT INTO rooms(id, title, owner_user_id, speak_mode, project_id, created_at) VALUES(?, ?, ?, 'open', ?, ?)").run(
-      id, title, input.ownerUserId, projectId, at,
+    db.prepare("INSERT INTO rooms(id, title, owner_user_id, speak_mode, project_id, group_id, created_at) VALUES(?, ?, ?, 'open', ?, ?, ?)").run(
+      id, title, input.ownerUserId, projectId, groupId !== undefined && groupId !== "" ? groupId : null, at,
     );
     // 成员写入走唯一入口（0033）：upsertMember 用 DO NOTHING，新建房不可能撞主键，语义不变。
     upsertMember({ roomId: id, principalType: "user", principalId: input.ownerUserId, role: "owner", joinedAt: at });
@@ -966,6 +1000,38 @@ export async function createRoom(input: {
   });
   const room = readRoom(id);
   if (room === undefined) throw new Error(`房间刚建就读不到：${id}`);
+  return { ok: true, room };
+}
+
+/**
+ * 归档房间（0006c1 → 01-background §2）：写 `archived_at`——**全仓唯一写入点**
+ * （列早已在 `guest/db.ts`，此前没有写入点）。幂等：只在 `archived_at IS NULL` 时写，
+ * 重复归档不刷首次时间。不存在 → not_found；权限（主人或房主）由 HTTP 外壳判（本层不 import authorize）。
+ */
+export function archiveRoom(
+  roomId: string,
+): { ok: true; room: RoomRecord } | { ok: false; code: string; message: string } {
+  const result = openGuestDb()
+    .prepare("UPDATE rooms SET archived_at = ? WHERE id = ? AND archived_at IS NULL")
+    .run(nowIso(), roomId);
+  const room = readRoom(roomId, { includeArchived: true });
+  if (room === undefined) return { ok: false, code: "not_found", message: "房间不存在" };
+  if (Number(result.changes) > 0) {
+    void log.info("rooms", "archiveRoom", "房间已归档（列表隐藏，详情/消息仍可读）", { details: { roomId } });
+  }
+  return { ok: true, room };
+}
+
+/** 恢复归档房间（0006c1）：清 `archived_at`（幂等）；恢复后回到 GET /api/rooms 列表。 */
+export function restoreRoom(
+  roomId: string,
+): { ok: true; room: RoomRecord } | { ok: false; code: string; message: string } {
+  const result = openGuestDb().prepare("UPDATE rooms SET archived_at = NULL WHERE id = ?").run(roomId);
+  const room = readRoom(roomId, { includeArchived: true });
+  if (room === undefined) return { ok: false, code: "not_found", message: "房间不存在" };
+  if (Number(result.changes) > 0) {
+    void log.info("rooms", "restoreRoom", "房间已从归档恢复", { details: { roomId } });
+  }
   return { ok: true, room };
 }
 

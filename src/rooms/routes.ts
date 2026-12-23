@@ -14,6 +14,7 @@ import { problem } from "../problem.ts";
 import {
   addRoomMember,
   appendRoomMessage,
+  archiveRoom,
   createRoom,
   listRoomMessages,
   listRoomItems,
@@ -21,6 +22,7 @@ import {
   readRoom,
   readRoomState,
   removeMember,
+  restoreRoom,
   setRoomMemberRole,
   setUserCursor,
   type RoomMessageVia,
@@ -66,17 +68,24 @@ function ownerOf(c: Context): { userId: string } | undefined {
   return { userId: viewer.userId };
 }
 
-/** 房间可见性兜底：404（不存在）与 404（存在但不是你的）统一 —— 防探测，不泄漏存在性（backend 2.5）。 */
+/** 房间可见性兜底：404（不存在）与 404（存在但不是你的）统一 —— 防探测，不泄漏存在性（backend 2.5）。
+ *  0006c1：归档房仍可读详情/消息 → `includeArchived: true`（列表另由 SQL 排除）；
+ *  默认 live-only 留给其它模块（publicInvite 的「归档房省略」等旧语义由默认值保住，backend 2.28）。 */
 function roomFor(c: Context, roomId: string): RoomRecord | undefined {
   const viewer = viewerOf(c);
   if (viewer === undefined) return undefined; // 授权闸放行了 anonymous；兜底按 404 处理
-  const room = readRoom(roomId);
+  const room = readRoom(roomId, { includeArchived: true });
   if (room === undefined) return undefined;
   if (!canSeeRoom(room, viewer.principal)) return undefined;
   return room;
 }
 
 const invalid = (c: Context, message: string) => c.json(problem("invalid_request", message, 400).body, 400);
+
+/** 房间详情形状（api 2.7 一处组装）：`GET /api/rooms/:id` 与 `POST /api/rooms/:id/archive` 共用。 */
+async function roomDetailOf(room: RoomRecord) {
+  return { ...room, members: await memberRowsOf(room.members) };
+}
 
 /**
  * 客户端自报名清洗（0039，任务书授权"你定"）。纯函数，只塑形不判定 —— **结果永不参与授权**（铁律）。
@@ -112,7 +121,9 @@ export function registerRoomRoutes(app: Hono): void {
   app.post("/api/rooms", async (c) => {
     const owner = ownerOf(c);
     if (owner === undefined) return c.json(problem("forbidden", "只有主人能建房", 403).body, 403);
-    const body = (await c.req.json().catch(() => undefined)) as { title?: unknown; agentIds?: unknown; projectId?: unknown } | undefined;
+    const body = (await c.req.json().catch(() => undefined)) as {
+      title?: unknown; agentIds?: unknown; projectId?: unknown; groupId?: unknown;
+    } | undefined;
     if (body === undefined || typeof body.title !== "string") return invalid(c, "需要 title 字段（非空字符串）");
     if (body.agentIds !== undefined && (!Array.isArray(body.agentIds) || body.agentIds.some((id) => typeof id !== "string"))) {
       return invalid(c, "agentIds 需要字符串数组");
@@ -121,11 +132,20 @@ export function registerRoomRoutes(app: Hono): void {
     if (typeof body.projectId !== "string" || body.projectId.trim() === "") {
       return invalid(c, "需要 projectId 字段（房间绑定的项目；DM 的目录与归属取它）");
     }
+    // 0006c1：可选 groupId（缺省/null = 普通房间；给了必须非空字符串；不校验组是否存在）。
+    let groupId: string | undefined;
+    if (body.groupId !== undefined && body.groupId !== null) {
+      if (typeof body.groupId !== "string" || body.groupId.trim() === "") {
+        return invalid(c, "groupId 需要非空字符串（不给 = 普通房间）");
+      }
+      groupId = body.groupId.trim();
+    }
     const created = await createRoom({
       title: body.title,
       agentIds: (body.agentIds as string[] | undefined) ?? [],
       ownerUserId: owner.userId,
       projectId: body.projectId,
+      ...(groupId !== undefined ? { groupId } : {}),
     });
     if (!created.ok) return invalid(c, created.message);
     return c.json({ room: created.room }, 201);
@@ -134,10 +154,16 @@ export function registerRoomRoutes(app: Hono): void {
   app.get("/api/rooms", async (c) => {
     const viewer = viewerOf(c);
     if (viewer === undefined) return c.json(problem("forbidden", "只有主人能看房间", 403).body, 403);
+    // 0006c1：?groupId= 过滤——不传 = 全部（现行为）；空串 = 无组（group_id IS NULL）；非空 = 该组。
+    const groupIdRaw = c.req.query("groupId");
+    const groupId = groupIdRaw === undefined ? undefined : groupIdRaw.trim();
     // R2-1：返回原始列表后按 roomVisibleFilter 过滤（与 canSeeRoom 同文件同判据；ownerId/memberKey
     // 一次解析、全列表内存命中，SQL 条数不随房数增长）—— 房主看到自己建的全部房间（行为零变化），
     // 成员看到自己加入的房间。#110a：列表就地聚合末条/未读/成员显示名 —— 前端不再发 2N 条补充读。
-    const items = await listRoomItems({ userId: viewer.userId, isOwner: isOwnerPrincipal(viewer.principal) });
+    const items = await listRoomItems(
+      { userId: viewer.userId, isOwner: isOwnerPrincipal(viewer.principal) },
+      groupId !== undefined ? { groupId } : {},
+    );
     return c.json({ items: items.filter(roomVisibleFilter(viewer.principal)) });
   });
 
@@ -201,7 +227,29 @@ export function registerRoomRoutes(app: Hono): void {
   app.get("/api/rooms/:id", async (c) => {
     const room = roomFor(c, c.req.param("id"));
     if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
-    return c.json({ room: { ...room, members: await memberRowsOf(room.members) } });
+    return c.json({ room: await roomDetailOf(room) });
+  });
+
+  /*
+   * 归档/恢复房间（0006c1）：写 `archived_at`（列早就在 `guest/db.ts`，此前全仓无写入点）。
+   * 权限 = **主人或房主**（进 PRINCIPAL_SCOPED）：非授权者 403，且房间在不在都同一响应（不泄存在性）；
+   * 只有主人/房主路径可达 404。恢复 = `?restore=true`（false/缺省 = 归档；其它值 400，不静默当成 false）；
+   * 不提供 DELETE；响应 `{ room }` 与 GET /:id 同形（roomDetailOf 一处组装）。
+   */
+  app.post("/api/rooms/:id/archive", async (c) => {
+    const viewer = viewerOf(c);
+    if (viewer === undefined) return c.json(problem("forbidden", "只有主人或房主能归档房间", 403).body, 403);
+    const room = readRoom(c.req.param("id"), { includeArchived: true });
+    const allowed = isOwnerPrincipal(viewer.principal) || (room !== undefined && room.ownerUserId === viewer.userId);
+    if (!allowed) return c.json(problem("forbidden", "只有主人或房主能归档房间", 403).body, 403);
+    if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
+    const restoreRaw = c.req.query("restore");
+    if (restoreRaw !== undefined && restoreRaw !== "true" && restoreRaw !== "false") {
+      return invalid(c, "restore 只接受 true 或 false（缺省 = 归档）");
+    }
+    const result = restoreRaw === "true" ? restoreRoom(room.id) : archiveRoom(room.id);
+    if (!result.ok) return c.json(problem(result.code, result.message, 404).body, 404);
+    return c.json({ room: await roomDetailOf(result.room) });
   });
 
   // 成员名单（0058 · G1）：放行到"房间成员"——**判据复用 roomFor → canSeeRoom**（唯一判据，
