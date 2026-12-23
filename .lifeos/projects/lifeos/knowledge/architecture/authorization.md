@@ -234,7 +234,7 @@ profile **由同一张 `PATH_RULES` 生成**（`src/sandbox/profile.ts`）——
   对 owner 的可写面因此 = 声明前缀 ∪ 这 4 条。不派生的：`users`、`memory`（没被忽略的文档区）、四条 `memory-runtime`（记忆库的运行时存储，走 `lifeos_memory_*`）——
   表里的 owner `rw` 说的是**特权通道**（`PUT /api/profile`、`lifeos_memory_*`）能做什么，不是 owner 这一轮的 `write` 工具能直写主区（架构师裁决）；
   `worktree-marker`（注册标记，拍板收紧）、`credentials-*`（家目录之外）。
-  （第一版按 `rw` 自动派生，让 owner 多出两处可写——2026-12-23 交叉核对 D1，案例 C553；W6 逐条机器验证“被模板 .gitignore 忽略”）；
+  （第一版按 `rw` 自动派生，让 owner 多出两处可写——2026-12-23 交叉核对 D1，案例 C554；W6 逐条机器验证“被模板 .gitignore 忽略”）；
 - 未进表的忽略项保持拒（架构师裁决；逐条理由在 `authorize/path.ts` 该节注释）：`attachments/`、`cache/`（走各自的模块通道）、散落的 `*.log`（不该由 Agent 写进家目录）、
   根级 `tasks/**/reference/`（过程资料，走 Task 工作区）、`.DS_Store`。唯一放开 `.commitmsg-*`（Agent 的 `git commit -F` 稿子）——它是“段内通配”，用 `namePrefix`（最后一段以它开头，任意深度）表达，不去扩共用的模式引擎。
 - `lifeos_snapshot` 的 D9 自检同病同治：读 `<home>/.gitignore` 文本（`gitignoreIgnoresDir`，只认恰好忽略该目录的四种写法），不经 git；

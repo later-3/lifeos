@@ -512,7 +512,7 @@ export const WRITABLE_PREFIXES: readonly WritablePrefix[] = [
 ];
 
 /**
- * 规则派生只收**运行数据类**的规则——白名单，**默认不收**（架构师 2026-12-23 裁决；案例 C553）。
+ * 规则派生只收**运行数据类**的规则——白名单，**默认不收**（架构师 2026-12-23 裁决；案例 C554）。
  *
  * 为什么不是"表里给了 rw 就派生"：`PATH_RULES` 里 `users` / `memory` 给 owner `rw`，说的是"主人**能改自己的资料**"——
  * 那是 `PUT /api/profile`、`lifeos_memory_*` 这些**特权通道**的事，不是"owner 这一轮的 `write` 工具能直写主区文档"。
