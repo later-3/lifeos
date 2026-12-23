@@ -295,7 +295,16 @@ function step(
   while (start < tokens.length && ASSIGNMENT.test(tokens[start]!)) start += 1;
   const words = tokens.slice(start);
   if (words.length === 0) return undefined;
-  const command = words[0]!;
+  // 重定向不属于“命令词”：`pushd d >/dev/null` 的 `>/dev/null` 不能被当成 pushd 的第二个参数
+  const commandWords: string[] = [];
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i]!;
+    if (/^\d*(>>?|<)$/.test(word)) { i += 1; continue; }
+    if (/^\d*(>>?|<)/.test(word)) continue;
+    commandWords.push(word);
+  }
+  if (commandWords.length === 0) return undefined;
+  const command = commandWords[0]!;
 
   // fail-closed：不认识的“会改变状态”的构造
   if (FORBIDDEN_COMMANDS.has(command)) {
@@ -325,12 +334,12 @@ function step(
   };
 
   // 读事件：命令词之后的每个非旗标 token（含裸名，D5）
-  for (const token of words.slice(1)) emitRead(token);
+  for (const token of commandWords.slice(1)) emitRead(token);
 
   // 写事件：重定向 / 写类命令 / sed -i / dd / 解释器引号
   for (const target of redirectTargets(expanded)) emitWrite(target);
   if (WRITE_COMMANDS.has(command)) {
-    const args = words.slice(1).filter((token) => !token.startsWith("-"));
+    const args = commandWords.slice(1).filter((token) => !token.startsWith("-"));
     if (["mv", "cp", "ln", "install"].includes(command)) {
       const dest = args.at(-1);
       if (dest !== undefined) emitWrite(dest);
@@ -338,19 +347,19 @@ function step(
       for (const arg of args) emitWrite(arg);
     }
     if (command === "mkdir") recordCreatedDirs(args, state, osHome);
-    if (command === "ln" && words.some((token) => /^-[a-zA-Z]*s/.test(token))) {
+    if (command === "ln" && commandWords.some((token) => /^-[a-zA-Z]*s/.test(token))) {
       state.createdLinks.push(...createdSymlinksFor(segment.text, physicalCwd, osHome));
     }
   }
   if (/(^|\s)sed\s+(-[a-zA-Z]*i|--in-place)/.test(expanded) || /(^|\s)perl\s+-[a-zA-Z]*i/.test(expanded)) {
-    const last = words.at(-1);
+    const last = commandWords.at(-1);
     if (last !== undefined) emitWrite(last);
   }
   for (const match of expanded.matchAll(/of=("[^"]+"|'[^']+'|\S+)/g)) {
     const raw = match[1]?.replace(/^["']|["']$/g, "");
     if (raw !== undefined) emitWrite(raw);
   }
-  if (INTERPRETER.test(command) && words.some((token) => token === "-c" || token === "-e" || token === "--eval")) {
+  if (INTERPRETER.test(command) && commandWords.some((token) => token === "-c" || token === "-e" || token === "--eval")) {
     for (const raw of quotedPaths(segment.text)) emitWrite(raw);
   }
 
@@ -365,14 +374,14 @@ function step(
 
   // 改变 cwd 的内建：cd / pushd / popd
   if (command === "cd" || command === "pushd" || command === "popd") {
-    const update = applyCwdCommand(command, words.slice(1), state, osHome);
+    const update = applyCwdCommand(command, commandWords.slice(1), state, osHome);
     if (typeof update === "string") return update;
     return undefined;
   }
 
   // 嵌套 shell：`bash script` / `bash -c '…'`（子进程：事件保留，状态不回流）
   if (SHELLS.has(command)) {
-    const rest = words.slice(1);
+    const rest = commandWords.slice(1);
     const flagWithC = rest.find((token) => /^-[a-zA-Z]*c/.test(token));
     if (flagWithC !== undefined) {
       const inner = rest.filter((token) => !token.startsWith("-")).at(0);

@@ -500,6 +500,9 @@ test("M2 pushd/popd/cd -：状态同款更新 → `pushd d && cat ../leak` 拒�
   }
   // 正对照：pushd 后 popd 回原目录、cd - 回 OLDPWD → 读自己的工作区文件允许
   assert.equal(bashReadVerdict({ home, cwd, command: "pushd d && popd && cat doc.md", subject: AGENT }), undefined);
+  assert.equal(bashReadVerdict({ home, cwd, command: "pushd d >/dev/null && popd && cat doc.md", subject: AGENT }), undefined);
+  // 重定向不是参数：`pushd d >/dev/null` 必须被建模（ok:true），不能因为多一个 token 就 fail-closed
+  assert.equal(walkCommand({ command: "pushd d >/dev/null && popd", cwd: join(home, "tmp") }).ok, true);
   assert.equal(bashReadVerdict({ home, cwd, command: "cd d && cd - && cat doc.md", subject: AGENT }), undefined);
   // 同一状态机也判写：pushd 后写穿链接 → 拒
   const write = await decideBash({ home, scope: ctx, taskId: task.id, command: "pushd d && printf PWNED > ../leak", cwd, subject: AGENT });
