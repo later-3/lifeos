@@ -415,10 +415,16 @@
   real 那遍配 real 基准（home / OS home 先 realpath）；display 那遍配**与 display 同形的基准**（原样 home / OS home）。
   **不得**用“real 那遍兜住了”降级 display 那遍（N4）；**不因 `display===real` 跳过第二遍**；real 先判（带得出 rule id），display 后判。
 - **必须**：`/api/fs` 这类 guest 可达的外部路径入口也必须走同一解析（含真实落点与真实根）：只在工具侧收口不算。
-- **必须**：bash 的当前目录**跟两个值**：`logicalPwd`（`$PWD` 字符串，`cd` 参数与 `..` 的词法折叠基准）与
-  `physicalCwd = realpath(logicalPwd)`（相对 token 的打开基准）；`cd` 失败时 PWD 不变（N1）。
-  同命令 `ln -s` 要跟踪（判的时候链接还不存在）；`git -C` / 递归脚本按 physical cwd；工作区挂载点是软链时只认
-  “指向本 Task 的注册工作区”；**裸名 token 也判**（`cd ~ && cat .netrc`）。
+- **必须**：bash 侧用**一个命令状态机**（`src/command-walk.ts`）：按执行顺序维护
+  `{logicalPwd, physicalCwd, oldPwd, dirStack, createdDirs, createdLinks}`；`cd` 参数与 `..` 按 logicalPwd 词法折叠、
+  相对 token 按 physicalCwd；`cd` 失败 PWD 不变；`mkdir`（含 `-p`）建出的目录可被后续 `cd` 认（M1）；
+  `pushd`/`popd`/`cd -` 同款更新（M2）；同命令 `ln -s` 跟踪；`git -C` / 递归脚本按 physical cwd（N1）。
+  工作区挂载点是软链时只认“指向本 Task 的注册工作区”；**裸名 token 也判**（`cd ~ && cat .netrc`）。
+- **必须**：**认不出来且会改变状态的构造一律 fail-closed**（默认从“不认识当没发生”翻转）：子 shell、命令替换/反引号、
+  `eval`/`source`/`.`/`exec`、`cd`/`pushd` 到变量展开目标、控制结构、管道里的 `cd`。
+  不改变状态的普通命令（`ls`/`echo`/`grep`）照常放行；`mkdir d && cd d && 写自己工作区` 必须允许（正对照）。
+- **必须**：读/写守卫只消费状态机的 `read`/`write`/`git-write` 事件，**不得各自解析命令**；
+  结构测试锁“状态字段只在 command-walk.ts 更新”。
 - **必须**：给入口配结构测试——`@` / `file://` / `fileURLToPath` / Unicode 空白归一 / `realpath` 只允许出现在解析模块；
   扫描必须**递归**覆盖 `src/**/*.ts`（只扫顶层会漏子目录：N3 在 `src/authorize/path.ts` 注入仍全绿），
   并对“注入必红”写自测；**所有“把外部串变成文件操作”的模块**（含 `fs.ts`）都要导入口解析；

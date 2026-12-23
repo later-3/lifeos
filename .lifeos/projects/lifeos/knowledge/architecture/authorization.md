@@ -262,16 +262,24 @@ A 组攻击复现（四个来源真改掉仍拒）、W 组表自洽、R 组真�
 - **类型约束**：`RealPath` 是 brand，只有 `realPathOf` 能产出；`decideWrite` 的入参是 `{target: string; real: RealPath}`——
   入口不解析就交给判据 = 编译错误。`decideWriteEntry` 是写工具的唯一入口（`semantics` **必填、无默认值**；缺省/undefined 一律 fail-closed，N2）；
   读侧 `readPathVerdict`/`bashReadVerdict` 内部走同一解析。
-- **bash**：**同时跟 logicalPwd（`$PWD` 字符串，供 `cd` 与 `..` 的词法折叠）与 physicalCwd = realpath(logicalPwd)（相对 token 的打开基准）**——
-  只跟 physical 时 `cd link && cd ..` 会与 bash 错位（N1 实测：守卫 ALLOW、真 bash 读/写到受保护文件）；`cd` 失败时 PWD 不变；
-  同命令 `ln -s` 跟踪（目标按 physical cwd 解析）；`git -C` / 递归脚本按 physical cwd；**裸名 token 也判**（`cd ~ && cat .netrc`）。
+- **bash = 命令状态机（`src/command-walk.ts`，M1/M2 修订）**：按**执行顺序**走一遍，维护
+  `{logicalPwd, physicalCwd, oldPwd, dirStack, createdDirs, createdLinks}`：
+  - `mkdir`（含 `-p`）建出的目录进 `createdDirs`，后续 `cd` **认它**（M1 根因 = 只认已存在）；
+    “穿过未落盘目录”的路径用 createdDirs 物理解析（`realPathOf` 在 `<cwd>/d/../leak` 上会因为 `d` 不存在而失败）；
+  - `pushd` / `popd` / `cd -` / `cd -L` / `cd -P` 同款更新（M2）；`cd` 失败时 PWD 不变；
+  - 同命令 `ln -s` 跟踪；`git -C` / 递归脚本按 physical cwd；`bash script` / `bash -c` 递归走同一状态机（状态不回流）；
+  - **认不出来且会改变状态的构造一律 fail-closed**：子 shell `( … )`、命令替换 `$( … )` / 反引号、
+    `eval` / `source` / `.` / `exec`、`cd`/`pushd` 到变量展开目标（`cd "$D"`）、控制结构（`for`/`if`/…）、
+    管道里的 `cd`、嵌套超深。默认从“不认识当没发生”反转为“不认识 = 拒”。
+  - 读守卫与写守卫**只消费状态机的事件**（`read` / `write` / `git-write`），不各自解析命令（结构测试 S5）。
 - **工作区挂载点**：`<taskDir>/repo`（与 `home`）是软链时，只允许指向**本 Task** 的注册工作区（marker 的 `taskId` + `kind`）；
   指向主区文档区 / 别的 Task → 拒。
 - **残留（如实）**：硬链接（`realpath` 分不出）；判完之后链接被换（TOCTOU）；Pi 读工具的 NFD / 弯引号回退只在“给定名字不存在、变体存在”时有差；
   shell 仍不是硬边界；裸名判定会让“参数恰好是受保护目录名”的命令被误拒（与原文字面兜底同一类，登记 todo）。
-- **怎么验**：`test/path-bypass.test.mjs` P1–P7 + D1–D5 + T1–T4 + N1/N2/N4（双向）+ S1–S4（结构：入口解析只有一处、Pi/shell landing 只在 entry-path、
-  `realpath.native` 只在 real-path、`decideWrite` 只收 brand、**S1 递归扫描 `src/**/*.ts`（顶层 124 / 递归 168）+ S1b 活性自测**）；
-  reviewer 复现脚本 `reviewer/lifeos/f-zczrijefjxbh/0003/evidence/repro-*.mjs` 与 `recheck-*.mjs` 改前红→改后绿。
+- **怎么验**：`test/path-bypass.test.mjs` P1–P7 + D1–D5 + T1–T4 + N1/N2/N4 + M1/M2 + fail-closed（双向）+ S1–S5（结构：入口解析只有一处、
+  Pi/shell landing 只在 entry-path、`realpath.native` 只在 real-path、`decideWrite` 只收 brand、**状态字段只在 command-walk.ts 更新**、
+  S1 递归扫描 `src/**/*.ts` + S1b 活性自测）；reviewer 脚本 `reviewer/lifeos/f-zczrijefjxbh/0003/evidence/repro-*.mjs` /
+  `recheck-*.mjs` 改前红→改后绿；fail-closed 活性：摘掉判定 → fail-closed 用例红。
 
 ## 6d 生效性（D3）
 
