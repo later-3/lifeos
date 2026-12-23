@@ -37,7 +37,8 @@ import type { Role } from "./grants.ts";
 import { inviteRoleOf } from "./guest/invites.ts";
 import { userRoleOf } from "./guest/users.ts";
 import type { TurnOrigin } from "./turn-origin.ts";
-import { segmentsOf, expandVariables, literalAssignments } from "./write-guard.ts";
+import { walkFailureReason } from "./write-guard.ts";
+import { walkCommand } from "./command-walk.ts";
 import {
   createdSymlinksOf, decideEntryPath, expandCreatedSymlinks, isExistingDirectory, resolveEntryPathOf, shellLandingPathOf,
   type CreatedSymlink,
@@ -169,53 +170,22 @@ export function bashReadVerdict(input: {
   home: string; cwd: string; command: string; toolName?: string; subject: PathSubject;
 }): ToolVerdict {
   const toolName = input.toolName ?? "bash";
-  const vars = new Map<string, string>();
-  // **N1：logical PWD 与 physical cwd 两个都跟**（与 decideBash 同口径）：
-  // `cd` 的参数 / `..` 按 logicalPwd 词法折叠；相对 token 由内核按 physicalCwd 打开。
-  let logicalPwd = input.cwd;
-  let physicalCwd = realPathOf(input.cwd) ?? input.cwd;
-  // guest 的授权根 = **会话初始 cwd**（不随 cd 漂移）；真实拼写由 decideEntryPath 内部补。
-  const guestRoots = input.subject.kind === "guest" ? [input.cwd] : undefined;
-  const createdLinks: CreatedSymlink[] = [];
-  const judge = (landing: string): ToolVerdict => {
-    // 同命令 `ln -s` 创建的前缀先替换（P1 的读方向同形：`ln -s ~/.ssh link; cat link/id_rsa`）
-    const entry = resolveEntryPathOf(expandCreatedSymlinks(landing, createdLinks), "/", { semantics: "shell" });
-    if (entry.real === undefined) return { block: true, reason: entry.reason ?? "拒绝执行：入口路径没有真实落点（fail-closed）" };
-    const decision = decideEntryPath(input.subject, "read", entry, { home: input.home, ...(guestRoots !== undefined ? { roots: guestRoots } : {}) });
-    return decision.allowed ? undefined : { block: true, reason: pathDeniedReason(entry.display, toolName, decision.reason) };
-  };
-  for (const rawSegment of segmentsOf(input.command)) {
-    const segment = expandVariables(rawSegment, vars);
-    for (const [name, value] of literalAssignments(segment)) vars.set(name, value);
-    // 原文判一次：`$HOME/config/...`、通配、被引号包住的路径（解析不出的段按原文命中处理）
+  // **同一个状态机**（coder 0008 · M1/M2）：顺序走命令；认不出的构造 fail-closed（可能改变 cwd / FS）。
+  const walk = walkCommand({ command: input.command, cwd: input.cwd });
+  if (!walk.ok) return { block: true, reason: walkFailureReason(walk.reason, walk.segment) };
+  // 原文兜底：`$HOME/config/...`、通配、受保护名字的字面量（含 heredoc 的 unquoted body）
+  for (const segment of walk.scans) {
     const rawBlocked = rawPathRuleBlock(segment, input.subject, toolName, input.home);
     if (rawBlocked !== undefined) return rawBlocked;
-    const cd = /^cd\s+("[^"]+"|'[^']+'|\S+)\s*$/.exec(segment);
-    if (cd !== null) {
-      const landing = shellLandingPathOf((cd[1] ?? "").replace(/^["']|["']$/g, ""), logicalPwd);
-      const verdict = judge(landing);
-      if (verdict !== undefined) return verdict;
-      // bash 的 `cd` 是 logical：先按 logicalPwd 词法折 `..`，再 chdir（跟链接）得 physical；失败则 PWD 不变。
-      const newLogical = resolve(landing);
-      const expanded = expandCreatedSymlinks(newLogical, createdLinks);
-      if (isExistingDirectory(expanded)) {
-        logicalPwd = newLogical;
-        physicalCwd = realPathOf(expanded) ?? expanded;
-      }
-      continue;
-    }
-    for (const token of segment.split(/\s+/).slice(1)) {
-      const cleaned = token.replace(/^["']|["']$/g, "");
-      if (cleaned === "" || cleaned.startsWith("-")) continue;
-      // 0008 修订 D5：**裸名也要判**——cwd 可被 `cd` 改，裸名 + cwd 就是完整路径。
-      // 之前"无 `/` 就跳过"让 `cd ~ && cat .netrc` 绕过了 `credentials-netrc`。
-      // 相对 token 由内核按 **physical cwd** 打开（N1）
-      const landing = shellLandingPathOf(cleaned, physicalCwd);
-      const verdict = judge(landing);
-      if (verdict !== undefined) return verdict;
-    }
-    // `ln -s` 创建的链接对**后续段**生效（执行时链接已存在，而判的时候还没有）；目标按 physical cwd 解析
-    createdLinks.push(...createdSymlinksOf(segment, physicalCwd));
+  }
+  // guest 的授权根 = 会话初始 cwd（不随 cd 漂移）；真实拼写由 decideEntryPath 内部补。
+  const guestRoots = input.subject.kind === "guest" ? [input.cwd] : undefined;
+  for (const event of walk.events) {
+    if (event.kind !== "read") continue;
+    const entry = resolveEntryPathOf(event.raw, event.cwd, { semantics: "shell" });
+    if (entry.real === undefined) return { block: true, reason: entry.reason ?? "拒绝执行：入口路径没有真实落点（fail-closed）" };
+    const decision = decideEntryPath(input.subject, "read", entry, { home: input.home, ...(guestRoots !== undefined ? { roots: guestRoots } : {}) });
+    if (!decision.allowed) return { block: true, reason: pathDeniedReason(entry.display, toolName, decision.reason) };
   }
   return undefined;
 }

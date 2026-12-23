@@ -24,6 +24,7 @@ import { createTask } from "../src/tasks.ts";
 import { decideBash, decideWriteEntry, resetWriteGuardCaches } from "../src/write-guard.ts";
 import { bashReadVerdict, readPathVerdict } from "../src/tool-guard.ts";
 import { decideEntryPath, resolveEntryPathOf } from "../src/entry-path.ts";
+import { walkCommand } from "../src/command-walk.ts";
 import { realPathOf } from "../src/real-path.ts";
 import { readContent } from "../src/fs.ts";
 
@@ -451,6 +452,109 @@ test("N4 display 那遍用同形基准：display 受保护 / real 允许 → 拒
   const realDenied = decideEntryPath(AGENT, "read", { display: join(home, "projects", "lifeos", "knowledge", "ok.md"), real: realProtected }, { home });
   assert.equal(realDenied.allowed, false);
   assert.equal(realDenied.side, "real");
+});
+
+/* ───────────────────────── 第三轮复检（M1/M2：命令状态机 + 默认拒绝未知） ───────────────────────── */
+
+test("M1 写：`mkdir d && ln -s <protected> d/x && cd d && printf > x` → 拒（mkdir 建出的目录可被 cd 认）", async () => {
+  const home = await gitHome();
+  const task = await newTask();
+  await makeRepo(task);
+  const cwd = task.docPath;
+  await mkdir(join(home, "config"), { recursive: true });
+  await writeFile(join(home, "config", "models.json"), "SECRET\n");
+  const command = `mkdir d && ln -s "${join(home, "config", "models.json")}" d/x && cd d && printf PWNED > x`;
+  const verdict = await decideBash({ home, scope: ctx, taskId: task.id, command, cwd, subject: AGENT });
+  assert.equal(verdict.allow, false, JSON.stringify(verdict));
+  // 正对照：同一结构、目标在自己工作区 → 允许（不得误伤）
+  const ok = await decideBash({ home, scope: ctx, taskId: task.id, command: "mkdir d && cd d && printf hi > note", cwd, subject: AGENT });
+  assert.equal(ok.allow, true, JSON.stringify(ok));
+});
+
+test("M1 读：`mkdir d && cd d && cat ../leak` → 拒；`cd d && cat ../doc.md` 正对照允许", async () => {
+  const home = await gitHome();
+  const task = await newTask();
+  await makeRepo(task);
+  const cwd = task.docPath;
+  await mkdir(join(home, "config"), { recursive: true });
+  await writeFile(join(home, "config", "models.json"), "SECRET\n");
+  await symlink(join(home, "config", "models.json"), join(cwd, "leak"));
+  await writeFile(join(cwd, "doc.md"), "ok\n");
+  const read = bashReadVerdict({ home, cwd, command: "mkdir d && cd d && cat ../leak", subject: AGENT });
+  assert.equal(read?.block, true, JSON.stringify(read));
+  assert.equal(bashReadVerdict({ home, cwd, command: "mkdir d && cd d && cat ../doc.md", subject: AGENT }), undefined);
+});
+
+test("M2 pushd/popd/cd -：状态同款更新 → `pushd d && cat ../leak` 拒；`popd` / `cd -` 回工作区允许", async () => {
+  const home = await gitHome();
+  const task = await newTask();
+  await makeRepo(task);
+  const cwd = task.docPath;
+  await mkdir(join(home, "config"), { recursive: true });
+  await writeFile(join(home, "config", "models.json"), "SECRET\n");
+  await mkdir(join(cwd, "d"), { recursive: true });
+  await symlink(join(home, "config", "models.json"), join(cwd, "leak"));
+  await writeFile(join(cwd, "doc.md"), "ok\n");
+  for (const command of ["pushd d && cat ../leak", "pushd d >/dev/null && cat ../leak"]) {
+    assert.equal(bashReadVerdict({ home, cwd, command, subject: AGENT })?.block, true, command);
+  }
+  // 正对照：pushd 后 popd 回原目录、cd - 回 OLDPWD → 读自己的工作区文件允许
+  assert.equal(bashReadVerdict({ home, cwd, command: "pushd d && popd && cat doc.md", subject: AGENT }), undefined);
+  assert.equal(bashReadVerdict({ home, cwd, command: "cd d && cd - && cat doc.md", subject: AGENT }), undefined);
+  // 同一状态机也判写：pushd 后写穿链接 → 拒
+  const write = await decideBash({ home, scope: ctx, taskId: task.id, command: "pushd d && printf PWNED > ../leak", cwd, subject: AGENT });
+  assert.equal(write.allow, false, JSON.stringify(write));
+});
+
+test("R-fail-closed：认不出来的构造 → DENY（子 shell / 命令替换 / 反引号 / eval / source / 未建模 cd 变体）", async () => {
+  const home = await gitHome();
+  const task = await newTask();
+  const cwd = task.docPath;
+  const commands = [
+    "( cd / ; cat x )",
+    "echo $(cat x)",
+    "echo `cat x`",
+    "eval 'cat x'",
+    "source ./x.sh",
+    ". ./x.sh",
+    "exec cat x",
+    'D=/; cd "$D"',
+    "for d in a; do cd $d; done",
+  ];
+  for (const command of commands) {
+    const read = bashReadVerdict({ home, cwd, command, subject: AGENT });
+    const write = await decideBash({ home, scope: ctx, taskId: task.id, command, cwd, subject: AGENT });
+    assert.equal(read?.block, true, `读守卫必须拒：${command}`);
+    assert.equal(write.allow, false, `写守卫必须拒：${command}`);
+  }
+  // 不误伤：普通命令照常放行
+  assert.equal(bashReadVerdict({ home, cwd, command: "ls -la && echo hi && grep -r x .", subject: AGENT }), undefined);
+  const plain = await decideBash({ home, scope: ctx, taskId: task.id, command: "echo hi > note.md", cwd, subject: AGENT });
+  assert.equal(plain.allow, true, JSON.stringify(plain));
+});
+
+test("R-fail-closed 活性：状态机对未建模构造给出 ok:false（摘掉判定即变 ok:true）", () => {
+  assert.equal(walkCommand({ command: "( cd / ; cat x )", cwd: "/" }).ok, false);
+  assert.equal(walkCommand({ command: "echo $(cat x)", cwd: "/" }).ok, false);
+  assert.equal(walkCommand({ command: "eval 'cat x'", cwd: "/" }).ok, false);
+  assert.equal(walkCommand({ command: 'cd "$D"', cwd: "/" }).ok, false);
+  // 正对照：可建模的命令 ok:true
+  assert.equal(walkCommand({ command: "mkdir d && cd d && echo hi > note", cwd: "/tmp" }).ok, true);
+});
+
+test("S5 状态更新只有一处：logicalPwd/physicalCwd/createdDirs/createdLinks 只在 command-walk.ts 被赋值", async () => {
+  const files = (await tsFilesOf(srcRoot)).filter((file) => !file.endsWith("/command-walk.ts"));
+  const offenders = [];
+  for (const file of files) {
+    const code = codeOf(await readFile(file, "utf8"));
+    if (/\b(logicalPwd|physicalCwd)\s*=[^=]/.test(code)) offenders.push(`${file}: 直接改 cwd 状态`);
+    if (/\b(createdDirs|createdLinks|dirStack)\.(push|pop|splice)\(/.test(code)) offenders.push(`${file}: 直接改状态集合`);
+  }
+  assert.deepEqual(offenders, [], "命令状态只允许在 command-walk.ts 里更新");
+  const tool = await sourceOf("tool-guard.ts");
+  const write = await sourceOf("write-guard.ts");
+  assert.match(tool, /walkCommand\(/, "读守卫必须用同一个状态机");
+  assert.match(write, /walkCommand\(/, "写守卫必须用同一个状态机");
 });
 
 /* ───────────────────────── P7 结构测试（入口导不进未解析真实落点的路径） ───────────────────────── */
