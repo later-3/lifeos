@@ -104,8 +104,11 @@ const MAX_REASON = 300;
  * git 把原因写在 stderr（第二行起），截掉之后回执与日志都只剩「命令失败了」——
  * 2026-12-09 的 G1 就是这么漏掉的：现场只看到 `Command failed: … config extensions.worktreeConfig true`，
  * 真正的一句 `error: could not lock config file .git/config: File exists` 没有被任何人看到。
+ *
+ * **导出**是因为 backend 2.24 要求“每个子进程失败都要带原生 stderr”——`task-git-rm.ts`（P2′）
+ * 的建工作区失败也走它，不各自再写一份“取 stderr”的小函数（两份的口径一定漂）。
  */
-function failureDetailOf(error: unknown): string {
+export function failureDetailOf(error: unknown): string {
   const stderr = (error as { stderr?: unknown }).stderr;
   if (typeof stderr === "string" && stderr.trim() !== "") return stderr.trim().slice(0, MAX_REASON);
   const message = error instanceof Error ? error.message : String(error);

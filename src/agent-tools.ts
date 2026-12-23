@@ -72,6 +72,7 @@ import { log } from "./logging.ts";
 import { effectiveToolsOf, GRANT_TOOL_NAME, LIFEOS_TOOL_NAMES } from "./tool-policy.ts";
 import { setAgentToolGrants } from "./tool-grants.ts";
 import { mergeTask } from "./task-merge.ts";
+import { gitRm } from "./task-git-rm.ts";
 import { findEntry, isMediaId, readCatalog, readMediaBytes, searchEntries, type MediaEntry } from "./media.ts";
 import { setAgentAvatar } from "./avatar.ts";
 import {
@@ -1598,6 +1599,99 @@ export function createAgentTools(ctx: ToolContext) {
           + (result.ok ? "\n\n**还需要用户构建并重启**：工具只做 git，不改产物。" : "") }],
         details: result,
       };
+    },
+  });
+
+  /**
+   * `lifeos_git_rm`（P2′ · feature f-b75pwn5nnrer）：Task 目录内的窄删除 + 一次提交。
+   *
+   * 业务全在 `src/task-git-rm.ts`（同一份实现将来给 HTTP 用），这里只是外壳（backend 2.6）：
+   * 定位 Task（三态：找到 / 没有 / 同号多条，backend 2.7）+ 把结果原样回报。
+   * **不合并**：合并只有 `lifeos_merge` 一个入口（设计 §2 步骤 5）。
+   */
+  const gitRmTool = defineTool({
+    name: "lifeos_git_rm",
+    label: "Delete paths inside one task directory",
+    description:
+      "Remove paths **inside one task's scope** and record the removal as exactly one commit. "
+      + "Two segments: `paths` are relative to the **task directory** (tracked + untracked may be deleted); "
+      + "`worktreePaths` are relative to the task's **home worktree root** and only **untracked/ignored** residue may be deleted there "
+      + "(tracked content outside the task directory is refused — it may belong to another task or the shared layer). "
+      + "Tracked paths go through `git rm`; untracked ones are deleted from disk; when nothing changes it commits nothing. "
+      + "Dry-run by default (`apply:false`): lists each path with existence / tracked / size and touches nothing. "
+      + "It never merges (call lifeos_merge for that), never touches state/, sessions/, .git/, never crosses into the repo worktree, "
+      + "and never rewrites history (roll back with git revert).",
+    promptSnippet: "Delete residue inside one task's directory (or untracked residue in its home worktree); dry-run by default",
+    promptGuidelines: [
+      "Use it only for residue or misfiled files — product code and docs are changed, not deleted.",
+      "Show the dry-run list to the user before applying; if the deletion must reach main, call lifeos_merge separately.",
+      "`paths` are relative to the task directory; `worktreePaths` are relative to its home worktree root (untracked only).",
+      "Wildcards, '..', absolute paths and state/, sessions/, .git/ are refused in both segments.",
+    ],
+    parameters: Type.Object({
+      taskId: Type.String({ description: "Four-digit task id (e.g. 0011); the full directory name is also accepted." }),
+      paths: Type.Optional(Type.Array(Type.String(), {
+        description:
+          "Paths relative to the task directory (tracked or untracked). No wildcards, no '..', no absolute paths. "
+          + "At least one of `paths` / `worktreePaths` is required.",
+      })),
+      worktreePaths: Type.Optional(Type.Array(Type.String(), {
+        description:
+          "Paths relative to the task's home worktree root, for residue sitting **outside** the task directory "
+          + "(e.g. 'x.tmp'). Only untracked/ignored entries are deletable there; tracked ones are refused.",
+      })),
+      reason: Type.String({ description: "Why these paths are removed (goes into the commit message and the audit row)." }),
+      apply: Type.Optional(Type.Boolean({ description: "false/omitted = dry-run (list only). true = delete + exactly one commit." })),
+      branchMode: Type.Optional(Type.Union([Type.Literal("reuse"), Type.Literal("create")], {
+        description:
+          "What to do when the task's branch already exists (it usually does: removing a worktree keeps the branch). "
+          + "Default 'reuse' = check that branch out; 'create' = refuse when it exists.",
+      })),
+      agentId: Type.Optional(Type.String({
+        description: "Owner agent of the task (default: yourself). Pass it to clean **another agent's** task (e.g. the Life Agent).",
+      })),
+      projectId: Type.Optional(Type.String({ description: "Project of the task (default: your current project)." })),
+      featureId: Type.Optional(Type.String({ description: "Feature id — needed when the same task number exists in several features." })),
+    }),
+    annotations: { destructiveHint: true, idempotentHint: true },
+    async execute(_toolCallId, params) {
+      const wantedOwner = (params.agentId ?? "").trim();
+      const ownerId = wantedOwner === "" ? ctx.agentId : wantedOwner;
+      const wantedProject = (params.projectId ?? "").trim();
+      const ownerProject = wantedProject === "" ? ctx.projectId : wantedProject;
+      const wantedFeature = params.featureId?.trim();
+      const ownerCtx = { agentId: ownerId, projectId: ownerProject };
+      const located = await locateTaskDir(ownerCtx, params.taskId.trim(), wantedFeature === "" ? undefined : wantedFeature);
+      if (located.kind !== "found") {
+        // 三态（backend 2.7）：没有 → task_not_found；同号多条 → 报候选，不静默取第一条。
+        const candidates = await resolveTaskCandidates(ownerCtx, params.taskId.trim());
+        throw new Error(
+          (located.kind === "none" ? "task_not_found: 找不到 Task " : "task_ambiguous: 同号在多个 feature：")
+          + `${params.taskId}（${ownerId}/${ownerProject}）`
+          + (candidates.length > 1 ? `：${candidates.join(" / ")}，请带 featureId` : ""),
+        );
+      }
+      const entry = located.entry;
+      // Task 编号取目录名的前四位（`params.taskId` 可能是完整目录名）：分支名与审计都要它，不能是模糊输入。
+      const taskId = entry.dirName.slice(0, 4);
+      const result = await gitRm({
+        coords: { agentId: ownerId, projectId: ownerProject, featureId: entry.featureId, taskId, taskDirName: entry.dirName, taskDir: entry.dir },
+        paths: params.paths,
+        ...(params.worktreePaths !== undefined ? { worktreePaths: params.worktreePaths } : {}),
+        reason: params.reason,
+        apply: params.apply === true,
+        // 缺省 reuse（设计 §2：分支已存在时 checkout，不 `-b` 硬建）；只认显式 "create"。
+        branchMode: params.branchMode === "create" ? "create" : "reuse",
+        callerId: ctx.agentId,
+      });
+      void log.info("agent-tools", "git_rm", result.ok ? "删除链路推进" : "删除未完成", {
+        agentId: ctx.agentId,
+        details: {
+          ownerId, projectId: ownerProject, featureId: entry.featureId, taskId,
+          status: result.status, apply: params.apply === true, committed: result.committed === true,
+        },
+      });
+      return { content: [{ type: "text" as const, text: result.message }], details: result };
     },
   });
 
@@ -4463,7 +4557,7 @@ export function createAgentTools(ctx: ToolContext) {
   // 注册与权限是两件事（Task 0072）：工具**一律注册**；「这个 Agent 能不能用」由策略表算出的
   // active set 决定（`access` + `tools.granted/denied`，见 agent-host.ts:369）。
   // 建 Task 路径同理（Task 0001）：跨 Agent 建 task = 有没有 `lifeos_task_create_other` 这把工具。
-  const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, homeInstallTool, extAgentReachTool, instanceDoctorTool, instanceRestartTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, roomDm, mediaCatalog, mediaAvatarSet, featureCreate, agentRename];
+  const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, gitRmTool, homeInstallTool, extAgentReachTool, instanceDoctorTool, instanceRestartTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, roomDm, mediaCatalog, mediaAvatarSet, featureCreate, agentRename];
   all.push(featureAddMember, featureAddTask);
   // 注册顺序与 TOOL_POLICY 对齐（Task 0006 实测：分组 push 的历史顺序与策略表漂移——
   // feature/grant 错位被 rename 的首个红遮蔽；agent-tools.test 的「顺序与全集一致」断言会查）。

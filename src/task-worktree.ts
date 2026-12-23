@@ -49,6 +49,20 @@ async function safeCurrentUserId(home: string): Promise<string | undefined> {
 /** 两个工作区的目录名（协议 §3.7）。 */
 export const HOME_DIR = "home";
 export const REPO_DIR = "repo";
+
+/**
+ * 家目录工作区的分支名：`task/<agentId>/<projectId>[/<featureId>]/<NNNN>`。
+ *
+ * **唯一实现**：建工作区（`createHomeWorktree`）与按 Task 定位工作区（`task-git-rm.ts`）都要它。
+ * 两处各拼一遍时，一处改了另一处不报错——只会把工作区建到另一条分支上（或找不到已存在的那条）。
+ *
+ * `featureId` 可缺（迁移窗口的旧位置 `tasks/<NNNN>/` 反推不到 feature，与存量分支名一致）。
+ */
+export function homeWorktreeBranchOf(input: {
+  agentId: string; projectId: string; featureId?: string; taskId: string;
+}): string {
+  return `task/${input.agentId}/${input.projectId}${input.featureId !== undefined ? `/${input.featureId}` : ""}/${input.taskId}`;
+}
 /** 工作区里放的机器可读标记：目录名只给人看，真值是它。 */
 export const MARKER_FILE = ".lifeos-worktree.json";
 
@@ -117,6 +131,16 @@ const exists = (path: string): Promise<boolean> => stat(path).then(() => true, (
 export async function isGitRepo(path: string): Promise<boolean> {
   try {
     await git(path, ["rev-parse", "--git-dir"]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 本地分支是否存在（`refs/heads/` 下；远端同名不算——工作区检出的永远是本地分支）。 */
+export async function branchExists(repo: string, branch: string): Promise<boolean> {
+  try {
+    await git(repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
     return true;
   } catch {
     return false;
@@ -378,6 +402,20 @@ export async function createHomeWorktree(input: {
   taskDir: string; taskId: string; agentId: string; projectId: string; boundProjects: string[];
   /** 本 Task 的目录名（`NNNN-标题`）：传了就是**收窄态**，只检出这一个 Task（Task 0004 · P2）。 */
   taskDirName?: string;
+  /**
+   * 分支已存在时怎么办（P2′ · `lifeos_git_rm`）：`removeWorktree` 不删分支，
+   * 所以「已合并关闭的 Task 再建工作区」是**常态**，`-b` 硬建会 `branch already exists`。
+   *
+   * - `create`（缺省，建 Task 的形态）：`-b` 新建，重名让 git 报错；
+   * - `reuse`：分支在就 checkout 它（删完提交回到那条分支上，`lifeos_merge` 才认得出要合什么）。
+   */
+  branchMode?: "create" | "reuse";
+  /**
+   * 建之前是否把主区存档（缺省 `true`，建 Task 的形态）。
+   * `false` = **一个字节都不动主区**：`lifeos_git_rm` 用它——它自己先拒脏主区（P1′ 口径），
+   * 不替任何人把主区里未提交的改动收进历史（那正是合并那一侧刚被删掉的自动存档）。
+   */
+  archive?: boolean;
 }): Promise<WorktreeResult> {
   const home = resolveHome();
   if (!await isGitRepo(home)) return { skipped: "家目录不是 git 仓（没有 init 过），跳过家目录工作区" };
@@ -394,12 +432,19 @@ export async function createHomeWorktree(input: {
    * 反推不到（旧位置 `tasks/<NNNN>/`）→ 不带这一段，与存量行为一致。
    */
   const featureId = featureDirNameOf(input.taskDir);
-  const branch = `task/${input.agentId}/${input.projectId}${featureId !== undefined ? `/${featureId}` : ""}/${input.taskId}`;
+  const branch = homeWorktreeBranchOf({
+    agentId: input.agentId, projectId: input.projectId,
+    ...(featureId !== undefined ? { featureId } : {}), taskId: input.taskId,
+  });
   // 整个仓上的一段（存档 → worktree add → 裁剪 → 身份）都在锁里：任何两步交错都可能争同一个 git 锁文件。
   return await withRepoLock(await repoLockKey(home), async () => {
     const base = await baseRefOf(home);
-    const archiving = await archiveIfDirty(home);
-    await git(home, ["worktree", "add", "--no-checkout", path, "-b", branch, base]);
+    const archiving = input.archive === false ? { archived: false } : await archiveIfDirty(home);
+    // `branchMode:"reuse"`：分支存在就 checkout 它（在库的已有提交上继续），不存在再新建。
+    const reuse = input.branchMode === "reuse" && await branchExists(home, branch);
+    await git(home, reuse
+      ? ["worktree", "add", "--no-checkout", path, branch]
+      : ["worktree", "add", "--no-checkout", path, "-b", branch, base]);
     try {
       // 收窄：只检出本 Task（Task 0004 · P2）。不传 taskDirName 时保持旧形态（存量工作区）。
       // `userId` 从 `profile.ts` 的 `existingUserId(home)` 取（**唯一来源**，Task 0035）；

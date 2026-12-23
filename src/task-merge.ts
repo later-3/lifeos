@@ -237,8 +237,11 @@ export function dirtyPathsOf(porcelainZ: string): string[] {
 /**
  * 一个目录当前是否干净：`git status --porcelain -z -uall` 的脏路径。
  * 读不到状态时返回 `undefined`（**不当干净**）——“不知道”与“没有改动”必须是两回事。
+ *
+ * 导出给 `task-git-rm.ts`（P2′）：同一道“脏门”只能有一处实现（删 + 提交与合并必须同一口径，
+ * 否则同一份工作区在两入口下判不同）。
  */
-async function dirtyPathsIn(dir: string): Promise<string[] | undefined> {
+export async function dirtyPathsIn(dir: string): Promise<string[] | undefined> {
   try {
     return dirtyPathsOf(await git(dir, ["status", "--porcelain", "-z", "-uall"]));
   } catch {
