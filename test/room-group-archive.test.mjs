@@ -199,6 +199,16 @@ test("R2：GET /api/rooms?groupId=X 只返回该组；不传 = 全部；空串 =
   assert.ok(ungroupedIds.includes(LEGACY_IDS[0]), "老房也在无组里");
   assert.ok(!ungroupedIds.includes(g1a) && !ungroupedIds.includes(g2), "无组列表不含任何有组房间");
   assert.ok(ungrouped.body.items.every((item) => !("groupId" in item)), "无组项不带 groupId 键");
+
+  // 非成员（访客甲）带 ?groupId= 也拿不到别人的房（可见性仍由 routes 层的 roomVisibleFilter 收窄）：
+  // listRoomItems 自己不做可见性过滤，靠调用方 filter（0006c1 检视缺口②）。
+  const guestList = await fetch(`${base}/api/rooms?groupId=grp-filter-1`, { headers: { cookie: guestCookie } });
+  assert.equal(guestList.status, 200, "非成员列表仍 200（principal 域），但内容按可见性过滤");
+  const guestBody = await guestList.json();
+  assert.deepEqual(
+    guestBody.items.map((item) => item.id), [],
+    "非成员用 ?groupId= 拿不到别人的房（可见性收窄不因 groupId 过滤而绕过）",
+  );
 });
 
 test("R4/R6：archive → 列表不含、详情仍可（含 archivedAt）、消息仍可查；restore → 回列表", async () => {
@@ -235,6 +245,15 @@ test("R4/R6：archive → 列表不含、详情仍可（含 archivedAt）、消�
   assert.equal(messages.status, 200, "归档后消息仍可查");
   assert.ok(messages.body.items.some((item) => item.text === "归档前的话"), "归档前消息在时间线里");
 
+  // 归档 = 只读：写入口 POST /:id/read 必须 404 且不得写 room_cursors（0006c1 检视缺陷 1 · C552）。
+  const readArchived = await api(`/api/rooms/${roomId}/read`, { method: "POST", body: JSON.stringify({ seq: 1 }) });
+  assert.equal(readArchived.status, 404, `归档后 POST /:id/read 必须 404（只读），实际 ${readArchived.status}`);
+  assert.equal(readArchived.body.error?.code, "not_found", "归档房写入口按 404 not_found 拒");
+  assert.equal(
+    openGuestDb().prepare("SELECT COUNT(*) AS n FROM room_cursors WHERE room_id = ?").get(roomId).n, 0,
+    "归档后 POST /:id/read 被拒时不得写 room_cursors",
+  );
+
   // 幂等：重复归档不刷首次时间。
   const again = await api(`/api/rooms/${roomId}/archive`, { method: "POST" });
   assert.equal(again.status, 200);
@@ -252,6 +271,16 @@ test("R4/R6：archive → 列表不含、详情仍可（含 archivedAt）、消�
   assert.equal("archivedAt" in detailAfter.body.room, false, "恢复后详情无 archivedAt");
   const restoredAgain = await api(`/api/rooms/${roomId}/archive?restore=true`, { method: "POST" });
   assert.equal(restoredAgain.status, 200, "重复恢复幂等");
+
+  // 正向对照（testing 2.y）：恢复后同一个写入口 POST /:id/read 回到 200 且游标落库。
+  const readRestored = await api(`/api/rooms/${roomId}/read`, { method: "POST", body: JSON.stringify({ seq: 1 }) });
+  assert.equal(readRestored.status, 200, `恢复后 POST /:id/read 应 200，实际 ${readRestored.status}`);
+  assert.equal(readRestored.body.cursor?.readSeq, 1);
+  assert.equal(
+    openGuestDb().prepare("SELECT read_seq FROM room_cursors WHERE room_id = ? AND consumer_type = 'user' AND consumer_id = ?")
+      .get(roomId, ownerId)?.read_seq, 1,
+    "恢复后 /read 的游标读回为 1",
+  );
 });
 
 test("archive 失败路径：不存在 404、restore 非法 400 且不静默归档、无 DELETE 路由", async () => {

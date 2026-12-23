@@ -80,6 +80,16 @@ function roomFor(c: Context, roomId: string): RoomRecord | undefined {
   return room;
 }
 
+/**
+ * 写入口的闸（0006c1 检视回修 · C552）：**归档 = 只读**——写入口在 `roomFor`（读闸，含归档）
+ * 之上再排除归档房（同 404 防探测口径）。读写分两列：读入口用 `roomFor`（详情/消息读/状态/
+ * 成员/会话仍可看归档房）；写入口用本函数（`/read`、`/messages`、`/dm`）。
+ */
+function roomForWritable(c: Context, roomId: string): RoomRecord | undefined {
+  const room = roomFor(c, roomId);
+  return room !== undefined && room.archivedAt === undefined ? room : undefined;
+}
+
 const invalid = (c: Context, message: string) => c.json(problem("invalid_request", message, 400).body, 400);
 
 /** 房间详情形状（api 2.7 一处组装）：`GET /api/rooms/:id` 与 `POST /api/rooms/:id/archive` 共用。 */
@@ -186,7 +196,7 @@ export function registerRoomRoutes(app: Hono): void {
     if (viewer.principal.kind === "user" && !isOwnerPrincipal(viewer.principal)) {
       return c.json(problem("forbidden", "外部用户不能代替房主建私聊", 403).body, 403);
     }
-    const room = roomFor(c, c.req.param("id"));
+    const room = roomForWritable(c, c.req.param("id"));
     if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
     const body = (await c.req.json().catch(() => undefined)) as { agentId?: unknown } | undefined;
     if (body === undefined || typeof body.agentId !== "string" || body.agentId.trim() === "") {
@@ -348,7 +358,7 @@ export function registerRoomRoutes(app: Hono): void {
   // R2-1（R2-7 修复）：作者署**当前 principal**（成员/访客署自己的 userId，不写死房主）。
   // 0039：Bearer 请求带来源标签 via（纯展示，不参与授权 —— 铁律见 01-background）；cookie 恒 NULL。
   app.post("/api/rooms/:id/messages", async (c) => {
-    const room = roomFor(c, c.req.param("id"));
+    const room = roomForWritable(c, c.req.param("id"));
     if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
     const viewer = viewerOf(c);
     if (viewer === undefined) return c.json(problem("forbidden", "登录后才能发言", 403).body, 403);
@@ -413,7 +423,7 @@ export function registerRoomRoutes(app: Hono): void {
   // 前端由 F4 消费；返回夹过之后的实际值（cursor 形状与 GET /state 的 cursors 元素一致，api 2.7）。
   // R2-1：游标按当前 principal 的 userId 推进（不写死房主）。
   app.post("/api/rooms/:id/read", async (c) => {
-    const room = roomFor(c, c.req.param("id"));
+    const room = roomForWritable(c, c.req.param("id"));
     if (room === undefined) return c.json(problem("not_found", "房间不存在", 404).body, 404);
     const viewer = viewerOf(c);
     if (viewer === undefined) return c.json(problem("forbidden", "登录后才能推进已读", 403).body, 403);

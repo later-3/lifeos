@@ -363,6 +363,8 @@ export type RoomListItem = {
  * 房主游标 1 + users（IN 批查）1 = 5 条固定语句（0 房时直接返回）。
  * 可见性**不在这里判**（R2-1 起 authorize/room.ts 的 canSeeRoom 是唯一判据；本函数返回原始列表，
  * 过滤由唯一 HTTP 入口 rooms/routes.ts 做 —— store 不 import authorize，依赖保持单向）。
+ * **本函数不做可见性过滤，调用方必须 filter**（目前唯一调用方 `GET /api/rooms` 用
+ * `.filter(roomVisibleFilter(principal))`）；新增调用方不得忘了这一步（0006c1 检视 C552）。
  * 末条/游标与 GET /:id/messages、/state 同表同源（同一事实一套规则）。
  *
  * 入参是**查看者身份**（R3-P2 · Task 0050）：私聊归属与「我的私聊未读」都要它。
@@ -371,6 +373,7 @@ export type RoomListItem = {
  *
  * 按组过滤（0006c1）：`options.groupId` 缺省 = 全部（现行为）；空串 = 无组（`group_id IS NULL`）；
  * 非空 = 该组。过滤落在 rooms 的**同一条**查询上（SQL 条数仍不随房数增长，backend 2.26）。
+ * **可见性不在此函数内（SQL 层也不做）**：**调用方必须**在用完后套 `roomVisibleFilter(principal)`。
  */
 export async function listRoomItems(
   viewer: { userId: string; isOwner: boolean },
