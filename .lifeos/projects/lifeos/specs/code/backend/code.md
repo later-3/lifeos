@@ -404,24 +404,28 @@
 守卫拿“原始串 + 未折叠串的 realpath”去判，执行者拿“执行者自己规范化后的串”打开，错位一步就判过 ≠ 落到那
 （2026-12-23 reviewer 0003 的 D1–D5：`a/../b` 双软链、`@leak` 字面文件、canonical 路径 + 未规范化 home、`/api/fs` 软链、裸名 `.netrc`）。
 
-- **必须**：入口路径只经 `src/entry-path.ts` 解析，且**按执行者分语义**（`semantics` 必填）：
+- **必须**：入口路径只经 `src/entry-path.ts` 解析，且**按执行者分语义**（`semantics` **必填、无默认值**）：
   `piLandingPathOf`（Pi 的 `resolveToCwd`，词法折 `..`）/ `shellLandingPathOf`（不剥 `@`、不认 `file://`、不折 `..`）/
   `resolveLocalEntry`（node fs 的 `resolve`）。`real` 必须是**执行者 landing 的 `realpath.native`**，不是原始串的。
+  缺省 / `undefined` 的 `semantics` 一律 **fail-closed**——“猜执行者”就是 D1/D2 的根因（N2）。
 - **必须**：**不得把一套语义套到另一入口上**：把 Pi 的 `@` 剥离用到 shell token，会让字面文件 `@leak` 被当成 `/leak`（D2）。
 - **必须**：判据函数收**品牌类型** `RealPath`（只有 `realPathOf` 能产出），不接原始字符串：
   入口漏解析是编译错误，不靠约定（`decideWrite` / `decideWriteEntry`）。
-- **必须**：读和写走**同一条边界**（同一 `PATH_RULES`、同一 `decideEntryPath`）；**两个基准（home / OS home）都先 realpath**，
-  **不因 `display===real` 跳过第二遍**；real 先判（带得出 rule id），display 后判。
+- **必须**：读和写走**同一条边界**（同一 `PATH_RULES`、同一 `decideEntryPath`）；两遍都判、取严：
+  real 那遍配 real 基准（home / OS home 先 realpath）；display 那遍配**与 display 同形的基准**（原样 home / OS home）。
+  **不得**用“real 那遍兜住了”降级 display 那遍（N4）；**不因 `display===real` 跳过第二遍**；real 先判（带得出 rule id），display 后判。
 - **必须**：`/api/fs` 这类 guest 可达的外部路径入口也必须走同一解析（含真实落点与真实根）：只在工具侧收口不算。
-- **必须**：bash 的同命令 `ln -s` 要跟踪（判的时候链接还不存在）；`cd` 按 bash logical（先词法折再 chdir）；
-  `git -C` / 递归脚本路径都换成真实落点；工作区挂载点是软链时只认“指向本 Task 的注册工作区”；
-  **裸名 token 也判**（`cd ~ && cat .netrc`）。
+- **必须**：bash 的当前目录**跟两个值**：`logicalPwd`（`$PWD` 字符串，`cd` 参数与 `..` 的词法折叠基准）与
+  `physicalCwd = realpath(logicalPwd)`（相对 token 的打开基准）；`cd` 失败时 PWD 不变（N1）。
+  同命令 `ln -s` 要跟踪（判的时候链接还不存在）；`git -C` / 递归脚本按 physical cwd；工作区挂载点是软链时只认
+  “指向本 Task 的注册工作区”；**裸名 token 也判**（`cd ~ && cat .netrc`）。
 - **必须**：给入口配结构测试——`@` / `file://` / `fileURLToPath` / Unicode 空白归一 / `realpath` 只允许出现在解析模块；
-  扫描范围要覆盖**所有“把外部串变成文件操作”的模块**（含 `fs.ts`；漏一个就是 D3）；
+  扫描必须**递归**覆盖 `src/**/*.ts`（只扫顶层会漏子目录：N3 在 `src/authorize/path.ts` 注入仍全绿），
+  并对“注入必红”写自测；**所有“把外部串变成文件操作”的模块**（含 `fs.ts`）都要导入口解析；
   所有 `decideWrite(` 调用点只能是定义 + 入口函数。
 - **应该**：新增一个“按路径做事”的工具或通道时，先回答：它的路径参数归哪种执行者语义？经不经 `entry-path.ts`？
   不经过就补，再写判据。
-- 检查方式：`test/path-bypass.test.mjs` 的 P1–P7 + D1–D5 + T1–T4 与 S1–S4；reviewer 的 `repro-*.mjs` 四个脚本改前红 → 改后绿。
+- 检查方式：`test/path-bypass.test.mjs` 的 P1–P7 + D1–D5 + T1–T4 + N1/N2/N4 与 S1–S4；reviewer 的 `repro-*.mjs` 与 `recheck-*.mjs` 改前红 → 改后绿。
   （依据：reviewer 2026-12-22/23 的两次实测；coder 0007/0008）
 
 

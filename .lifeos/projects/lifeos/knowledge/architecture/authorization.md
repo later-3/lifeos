@@ -256,19 +256,22 @@ A 组攻击复现（四个来源真改掉仍拒）、W 组表自洽、R 组真�
   - `shellLandingPathOf`：去引号（调用方）、`~` 展开、相对拼 cwd；**不剥 `@`、不认 `file://`、不折 `..`**（字面文件 `@leak` 不是 `/leak`）；
   - `resolveLocalEntry`：`/api/fs`（node fs 打开的就是 `resolve(path)`）。
   `resolveEntryPathOf` 必须声明 `semantics`（`pi` / `shell` / `local`）；`real = realPathOf(landing)`。
-- **判定**：`decideEntryPath` 两个基准（home / OS home）**都先 realpath**，**不因 `display===real` 跳过第二遍**；
-  **real 先判**（带得出 rule id）、display 后判（补“字面在受保护形里、落点被链接搬走”）。
+- **判定**：`decideEntryPath` 两遍都判、取严：real 那遍配 **real 基准**（home / OS home 先 realpath）；
+  display 那遍配**与 display 同形的基准**（调用方给的 home / OS home 原样）——**不得**用“real 那遍兜住了”降级 display 那遍（N4）；
+  **不因 `display===real` 跳过第二遍**；real 先判（带得出 rule id）、display 后判。
 - **类型约束**：`RealPath` 是 brand，只有 `realPathOf` 能产出；`decideWrite` 的入参是 `{target: string; real: RealPath}`——
-  入口不解析就交给判据 = 编译错误。`decideWriteEntry` 是写工具的唯一入口（`semantics` 必填）；读侧 `readPathVerdict`/`bashReadVerdict` 内部走同一解析。
-- **bash**：同命令 `ln -s` 跟踪（`createdSymlinksOf` / `expandCreatedSymlinks`）；`cd` 按 bash logical（先词法折再 chdir）；
-  `git -C` / 递归脚本走真实落点；**裸名 token 也判**（`cd ~ && cat .netrc`，此前被“无 `/` 就跳过”漏掉）。
+  入口不解析就交给判据 = 编译错误。`decideWriteEntry` 是写工具的唯一入口（`semantics` **必填、无默认值**；缺省/undefined 一律 fail-closed，N2）；
+  读侧 `readPathVerdict`/`bashReadVerdict` 内部走同一解析。
+- **bash**：**同时跟 logicalPwd（`$PWD` 字符串，供 `cd` 与 `..` 的词法折叠）与 physicalCwd = realpath(logicalPwd)（相对 token 的打开基准）**——
+  只跟 physical 时 `cd link && cd ..` 会与 bash 错位（N1 实测：守卫 ALLOW、真 bash 读/写到受保护文件）；`cd` 失败时 PWD 不变；
+  同命令 `ln -s` 跟踪（目标按 physical cwd 解析）；`git -C` / 递归脚本按 physical cwd；**裸名 token 也判**（`cd ~ && cat .netrc`）。
 - **工作区挂载点**：`<taskDir>/repo`（与 `home`）是软链时，只允许指向**本 Task** 的注册工作区（marker 的 `taskId` + `kind`）；
   指向主区文档区 / 别的 Task → 拒。
 - **残留（如实）**：硬链接（`realpath` 分不出）；判完之后链接被换（TOCTOU）；Pi 读工具的 NFD / 弯引号回退只在“给定名字不存在、变体存在”时有差；
   shell 仍不是硬边界；裸名判定会让“参数恰好是受保护目录名”的命令被误拒（与原文字面兜底同一类，登记 todo）。
-- **怎么验**：`test/path-bypass.test.mjs` P1–P7 + D1–D5 + T1–T4（双向）+ S1–S4（结构：入口解析只有一处、Pi/shell landing 只在 entry-path、
-  `realpath.native` 只在 real-path、`decideWrite` 只收 brand、**S1 范围覆盖所有“外部串→文件操作”的模块**含 `fs.ts`）；
-  reviewer 四个复现脚本 `reviewer/lifeos/f-zczrijefjxbh/0003/evidence/repro-*.mjs` 改前红→改后绿。
+- **怎么验**：`test/path-bypass.test.mjs` P1–P7 + D1–D5 + T1–T4 + N1/N2/N4（双向）+ S1–S4（结构：入口解析只有一处、Pi/shell landing 只在 entry-path、
+  `realpath.native` 只在 real-path、`decideWrite` 只收 brand、**S1 递归扫描 `src/**/*.ts`（顶层 124 / 递归 168）+ S1b 活性自测**）；
+  reviewer 复现脚本 `reviewer/lifeos/f-zczrijefjxbh/0003/evidence/repro-*.mjs` 与 `recheck-*.mjs` 改前红→改后绿。
 
 ## 6d 生效性（D3）
 
