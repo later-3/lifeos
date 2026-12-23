@@ -283,6 +283,7 @@ const SAMPLES = {
   venv: "agents/coder/projects/lifeos/tools/t/.venv/bin/python",
   pycache: "tools/t/__pycache__/a.cpython-311.pyc",
   "venv-mlx": "venv-mlx/lib/python3.11/x.py",
+  commitmsg: "projects/lifeos/knowledge/.commitmsg-draft",
   "rule:ext-state": "state/ext/agent-reach/.agent-reach/config.json",
 };
 
@@ -299,6 +300,7 @@ test("W1 声明表：每个前缀命中自己的样本；锚定在根的（tmp/l
     "agents/coder/projects/lifeos/state/x.json",  // 嵌套的运行目录不在任何前缀里
     "projects/lifeos/sessions/x.jsonl",
     "projects/lifeos/knowledge/x.md",
+    "x/.commitmsg.txt",                            // namePrefix 必须是 .commitmsg- 整串
   ]) {
     assert.equal(writableAreaOf(AGENT, abs(home, rel), { home }), undefined, rel);
   }
@@ -325,11 +327,8 @@ test("W3 规则派生按主体、且只收运行数据类规则（白名单）�
   assert.equal(writableAreaOf(AGENT, "/h/state/dev-ports.json", { home }), undefined, "不放水：state/ 其余部分仍不可写");
   // owner：config 一族按表放行（write-guard.test.mjs A1 的口径「主人写 config 按表放行（owner: rw）」）
   assert.equal(writableAreaOf(OWNER, "/h/config/x.json", { home })?.id, "rule:config");
-  // 派生集是白名单（交叉核对 D1）：owner 只多出“整片都是运行数据”的 8 条，一条不多（按 PATH_RULES 顺序）
-  assert.deepEqual(grantedPrefixesOf(OWNER).map((prefix) => prefix.id), [
-    "rule:config", "rule:state", "rule:ext-state", "rule:backup",
-    "rule:memory-runtime-shared", "rule:memory-runtime-project", "rule:memory-runtime-user", "rule:memory-runtime",
-  ]);
+  // 派生集是白名单（架构师裁决）：owner 只多出四条运行数据规则，一条不多（按 PATH_RULES 顺序）；四条 memory-runtime 也不收
+  assert.deepEqual(grantedPrefixesOf(OWNER).map((prefix) => prefix.id), ["rule:config", "rule:state", "rule:ext-state", "rule:backup"]);
   assert.equal(writableAreaOf(OWNER, "/h/agents/a/projects/p/sessions/x.jsonl", { home }), undefined, "sessions 对 owner 也是 none");
   // 活性：派生关系是活的——把 ext-state 从规则表里拿掉，可写面跟着消失（不是在表里又抄了一遍）
   const withoutExt = PATH_RULES.filter((rule) => rule.id !== "ext-state");
@@ -359,22 +358,26 @@ const RUNTIME_PROBES = {
   state: "state/views.json",
   "ext-state": "state/ext/agent-reach/config.json",
   backup: "backup/pre/x.db",
-  "memory-runtime-shared": "projects/p/memory/coder/data/memos.db",
-  "memory-runtime-project": "agents/a/projects/p/memory/coder/data/memos.db",
-  "memory-runtime-user": "memory/xu/data/memos.db",
-  "memory-runtime": "agents/a/memory/coder/data/memos.db",
 };
 
-test("W6 规则派生是白名单（交叉核对 D1）：清单里每条都“整片是运行数据”——样本都被模板 .gitignore 忽略（第 3 问的机器判据）；users / memory / worktree-marker 不收", async () => {
-  assert.deepEqual([...RUNTIME_DATA_RULES].sort(), Object.keys(RUNTIME_PROBES).sort(), "清单与样本一一对应（进一张就要加样本）");
+test("W6 规则派生是白名单（架构师裁决）：清单恰为四条运行数据规则、样本都被模板 .gitignore 忽略（第 3 问的机器判据）；users / memory / memory-runtime / worktree-marker 不收", async () => {
+  assert.deepEqual([...RUNTIME_DATA_RULES].sort(), ["backup", "config", "ext-state", "state"], "清单恰为架构师点名的四条");
+  assert.deepEqual(Object.keys(RUNTIME_PROBES).sort(), [...RUNTIME_DATA_RULES].sort(), "清单与样本一一对应（进一张就要加样本）");
   const { home } = await gitHome();
   for (const [id, rel] of Object.entries(RUNTIME_PROBES)) {
     assert.ok(PATH_RULES.some((rule) => rule.id === id), `${id} 得是 PATH_RULES 里的规则`);
     await git(home, ["check-ignore", "-q", abs(home, rel)]);           // 非 0 会抛 = 没被忽略 = 不该派生
   }
-  // 不收的三类，理由逐条写明（前两条：没被忽略的文档区——旧判据 ⑤ 对它们是拒）
+  // 不收的，理由逐条写明：
+  //  - users / memory 的文档部分：没被忽略的文档区（旧判据 ⑤ 对它们是拒）。表里的 owner rw 说的是特权通道
+  //    （PUT /api/profile、lifeos_memory_*）能做什么，不是 owner 这一轮的 write 工具能直写主区
   await assert.rejects(git(home, ["check-ignore", "-q", join(home, "users", "xu", "knowledge", "new.md")]), "users 没被忽略");
   await assert.rejects(git(home, ["check-ignore", "-q", join(home, "agents", "a", "memory", "new.md")]), "memory 的文档部分没被忽略");
+  //  - 四条 memory-runtime：被忽略（旧判据 ④ 对 owner 放行过），但记忆库的运行时存储走 lifeos_memory_*，直写 = 写坏记忆——按裁决对 owner 收紧
+  for (const rel of ["agents/a/memory/coder/data/memos.db", "agents/a/projects/p/memory/coder/data/memos.db", "projects/p/memory/coder/data/memos.db", "memory/xu/data/memos.db"]) {
+    await git(home, ["check-ignore", "-q", abs(home, rel)]);          // 前提：确实被忽略
+    assert.equal(writableAreaOf(OWNER, abs(home, rel), { home }), undefined, `${rel}：记忆运行时也不派生`);
+  }
   for (const rel of ["users/xu/knowledge/new.md", "agents/a/memory/new.md", ".lifeos-worktree.json", "~/.ssh/id_rsa"]) {
     assert.equal(writableAreaOf(OWNER, abs(home, rel), { home }), undefined, `${rel}：owner 也不可写`);
   }
@@ -393,10 +396,32 @@ test("A5 owner 轮不回退、也不放宽（交叉核对 D1）：users 与 agen
   assert.equal((await owner(`agents/${ctx.agentId}/memory/new.md`)).allow, false, "owner 也不能直写 Agent 的记忆文档区");
   assert.equal((await owner("config/x.json")).allow, true, "A1 不回退：主人写 config 按表放行");
   assert.equal((await owner("backup/pre/x.db")).allow, true, "owner 对 backup 是 rw；旧判据也放行（backup/ 被忽略）");
-  // 对照：agent 对这四处都是拒
-  for (const rel of ["users/xu/knowledge/new.md", `agents/${ctx.agentId}/memory/new.md`, "config/x.json", "backup/pre/x.db"]) {
+  // 记忆库的运行时存储：旧判据 ④ 对 owner 放行过（被忽略），按裁决收紧——走 lifeos_memory_*，不直写
+  await git(home, ["check-ignore", "-q", abs(home, `agents/${ctx.agentId}/memory/data/memos.db`)]);   // 前提：被忽略
+  assert.equal((await owner(`agents/${ctx.agentId}/memory/data/memos.db`)).allow, false, "owner 也不直写记忆库的运行时存储");
+  // 对照：agent 对这几处都是拒
+  for (const rel of ["users/xu/knowledge/new.md", `agents/${ctx.agentId}/memory/new.md`, `agents/${ctx.agentId}/memory/data/memos.db`, "config/x.json", "backup/pre/x.db"]) {
     assert.equal((await decide(home, undefined, abs(home, rel))).allow, false, rel);
   }
+});
+
+test("A8 未进表的忽略项按裁决保持拒；只放开 .commitmsg-*（Agent 的 git commit -F 稿子，任意深度）", async () => {
+  const { home } = await gitHome();
+  const task = await newTask("裁决②");
+  const allowed = [".commitmsg-abc", "projects/lifeos/knowledge/.commitmsg-draft"];
+  const denied = [
+    [".DS_Store", "OS 的产物"],
+    ["attachments/x.bin", "该走各自的模块通道，不是 Agent 直接写"],
+    ["cache/x.bin", "同上"],
+    ["projects/lifeos/run.log", "散落的 *.log 本来就不该由 Agent 写进家目录"],
+    ["tasks/0002-x/reference/clone/x.ts", "过程资料：真需要就走 Task 工作区，不走主区（模板那条 tasks/**/reference/ 是锚在家目录根的旧布局）"],
+    ["x/.commitmsg.txt", "前缀必须是 .commitmsg-"],
+  ];
+  // 前提：除最后一条外都被模板 .gitignore 忽略——旧判据 ④ 对它们是放行的，所以这些“拒”是裁决，不是回退
+  for (const rel of [...allowed, ...denied.slice(0, -1).map(([rel]) => rel)]) await git(home, ["check-ignore", "-q", abs(home, rel)]);
+  await assert.rejects(git(home, ["check-ignore", "-q", abs(home, "x/.commitmsg.txt")]), "不被忽略：本来就走 ⑤");
+  for (const rel of allowed) assert.deepEqual(await decide(home, task.id, abs(home, rel)), { allow: true }, rel);
+  for (const [rel, why] of denied) assert.equal((await decide(home, task.id, abs(home, rel))).allow, false, `${rel}：${why}`);
 });
 
 test("A6 tracked 这一层取不到时按最严处理：git 跑不了 → 判据 ④ 不放行（工作区文档不受影响）；不是 git 仓的家目录 → 没有被跟踪的文件", async () => {

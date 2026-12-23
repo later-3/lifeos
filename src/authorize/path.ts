@@ -456,8 +456,11 @@ export function pathPolicy(
  * - 只收"承担『允许写』语义"的忽略项：外部克隆、临时目录、运行日志、过程证据、依赖与虚拟环境；
  * - 受保护的忽略项（config / state / backup / 记忆运行时）**不进本表**——它们在 `PATH_RULES` 里，
  *   对 owner 的写权限由下面的"规则派生"给出，不在这里再写一遍；
- * - OS 与程序的产物（`.DS_Store`、`attachments/`、`cache/`、散落的 `*.log`）没有 Agent 写入方（全仓 `join(…)` 用点为零）
- *   → 不进表（旧判据下是顺带放行的，现在拒）；
+ * - 不进表、保持拒的（架构师 2026-12-23 裁决，逐条理由）：`attachments/`、`cache/`——该走各自的模块通道，不是 Agent 直接写；
+ *   散落的 `*.log`——本来就不该由 Agent 写进家目录；tasks 下的 reference 目录——过程资料，真需要就走 Task 工作区（判据 ①②），不走主区；
+ *   `.DS_Store` / `Thumbs.db`——OS 的产物。旧判据下它们是顺带放行的。
+ * - 唯一放开的“段内通配”忽略项：`.commitmsg-*`（Agent `git commit -F` 的稿子，P1′ 已把它当临时文件）——模式语言的 `*` 只表达整段，
+ *   所以用 `namePrefix`（最后一段以它开头，任意深度），不去改共用的模式引擎；
  * - 锚定跟证据走：实测只出现在家目录根的就锚在根（`tmp/**`、`logs/**`、`venv-mlx/**`、`reference/**`）；
  *   工具目录下也会出现的就不锚（`.venv` / `node_modules` / `__pycache__` 三个目录名，任意深度）。
  *   `reference/**` 只锚在根还有一条实测理由：真家目录那份 `.gitignore` 的 `reference/` 没带前导斜杠，
@@ -475,8 +478,13 @@ export function pathPolicy(
 export type WritablePrefix = {
   /** 命中后的标识（规则派生的行是 `rule:<规则 id>`）；测试与诊断按它说"被哪条前缀放行"。 */
   id: string;
-  /** POSIX 通配，语法同 `PathRule.pattern`；**相对 LIFEOS home**（判据 ④ 只管家目录仓，家目录之外一律不算）。 */
-  pattern: string;
+  /** POSIX 通配，语法同 `PathRule.pattern`；**相对 LIFEOS home**（判据 ④ 只管家目录仓，家目录之外一律不算）。与 `namePrefix` 二选一。 */
+  pattern?: string;
+  /**
+   * 文件名前缀：**最后一段**以它开头即命中，任意深度。给 `.commitmsg-*` 这种"段内通配"的忽略项用——
+   * 模式语言的 `*` 只表达"整段任意"，写不了"一段里以某串开头"；不去扩共用的模式引擎（`PATH_RULES` 的另几个消费者都按段种类分派）。
+   */
+  namePrefix?: string;
   /** 人话理由 + 证据级别（A = 有参考实现/实测，B = 推断）。 */
   why: string;
 };
@@ -499,26 +507,30 @@ export const WRITABLE_PREFIXES: readonly WritablePrefix[] = [
   { id: "pycache", pattern: "**/__pycache__/**", why: "Python 字节码缓存（模板 .gitignore 的 `**/__pycache__/` 行）" },
   { id: "venv-mlx", pattern: "venv-mlx/**",
     why: "MLX 虚拟环境（模板 .gitignore 的 `venv-mlx/` 行；A 级：真家目录实测 1,905 条全在根）" },
+  { id: "commitmsg", namePrefix: ".commitmsg-",
+    why: "Agent 的 `git commit -F` 稿子（模板 .gitignore 的 `.commitmsg-*` 行；A 级：P1′ 已把它当临时文件；架构师 2026-12-23 裁决放开）。任意深度，只看最后一段" },
 ];
 
 /**
- * 规则派生只收"**整片都是运行数据**"的规则——白名单，**默认不收**（2026-12-23 交叉核对修订，案例 C553）。
+ * 规则派生只收**运行数据类**的规则——白名单，**默认不收**（架构师 2026-12-23 裁决；案例 C553）。
  *
- * 为什么是白名单：第一版按"对该主体给 `rw`"自动派生，owner 因此多出两处可写——用户层 `users` 与各 Agent 的 `memory`（非运行时部分）。
- * 这两片没被 `.gitignore` 忽略（用户层是文档区；记忆只忽略 data / daemon / skills / logs 四个运行时目录），旧判据 ⑤ 对它们是拒；
- * 派生之后 owner 轮能直写主区的文档区：绕过合并，文件还立刻出现在 `git status`。自己立的"加一行之前必须回答"第 3 问，派生行没答。
- * 现在派生也要过同一道闸：只有整片都是运行数据的规则才派生；将来新加一条 `rw` 划出行，**不会**自动变成主区的可写面，
- * 要进这张清单先回答那三问（`test/authorize-static.test.mjs` W6 逐条机器验证第 3 问）。
+ * 为什么不是"表里给了 rw 就派生"：`PATH_RULES` 里 `users` / `memory` 给 owner `rw`，说的是"主人**能改自己的资料**"——
+ * 那是 `PUT /api/profile`、`lifeos_memory_*` 这些**特权通道**的事，不是"owner 这一轮的 `write` 工具能直写主区文档"。
+ * `config` / `state` / `ext-state` / `backup` 不同：它们是运行数据，主人经界面 / 工具直接落盘是常态。
+ * 第一版按 rw 自动派生，owner 因此多出两处可写（`users`、各 Agent 的 `memory` 文档区——没被 `.gitignore` 忽略，旧判据 ⑤ 对它们是拒），
+ * 绕过合并，文件还立刻出现在 `git status`。自己立的"加一行之前必须回答"第 3 问，派生行没答。
  *
- * 仍然派生而不抄写：表说"这个主体可以读写"（`write-guard.test.mjs` A1 的口径「主人写 config 按表放行（owner: rw）」），
- * 写守卫就得真能写；加一条运行数据类的 `rw` 划出行，可写面自动跟上。
+ * 白名单 = 默认不收：将来新加一条 `rw` 划出行，**不会**自动变成主区的可写面；要进这张清单先回答那三问
+ * （`test/authorize-static.test.mjs` W6 逐条机器验证第 3 问）。不改既有规则的形状。
  *
- * 明确不收的：`users`、`memory`（文档区，没被忽略）；`worktree-marker`（注册标记，只由建工作区的动作写——它被忽略，
- * 不收是拍板的收紧）；`credentials-*`（家目录之外的绝对规则，判据 ④ 只管家目录仓）。
+ * 仍然派生而不抄写：`write-guard.test.mjs` A1 的口径「主人写 config 按表放行（owner: rw）」在运行数据上成立，加一条运行数据类的 `rw` 划出行可写面自动跟上。
+ *
+ * 明确不收的：`users`、`memory`（文档区，没被忽略——特权通道）；四条 `memory-runtime`（记忆库的运行时存储：走 `lifeos_memory_*`，
+ * 直写是"写坏 = 记忆丢失"；第二轮曾照交叉核对报告收过，按裁决去掉——对 owner 是比旧判据更严）；`worktree-marker`（注册标记，
+ * 只由建工作区的动作写——它被忽略，不收是拍板的收紧）；`credentials-*`（家目录之外的绝对规则，判据 ④ 只管家目录仓）。
  */
 export const RUNTIME_DATA_RULES: ReadonlySet<string> = new Set([
   "config", "state", "ext-state", "backup",
-  "memory-runtime", "memory-runtime-project", "memory-runtime-shared", "memory-runtime-user",
 ]);
 
 export function grantedPrefixesOf(
@@ -529,6 +541,15 @@ export function grantedPrefixesOf(
   return rules
     .filter((rule) => rule.allow[subject.kind] === "rw" && runtimeRules.has(rule.id))
     .map((rule) => ({ id: `rule:${rule.id}`, pattern: rule.pattern, why: rule.why }));
+}
+
+/** 命中返回具体度，不命中返回 `undefined`。`namePrefix` 行的具体度记 0：任何按段匹配的前缀都比它具体；两样都没写 = 表坏了，当不命中。 */
+function specificityOfPrefix(prefix: WritablePrefix, segments: readonly string[]): number | undefined {
+  if (prefix.pattern !== undefined) {
+    return matchPattern(prefix.pattern, segments) === undefined ? undefined : patternSpecificity(prefix.pattern);
+  }
+  if (prefix.namePrefix !== undefined) return segments.at(-1)?.startsWith(prefix.namePrefix) === true ? 0 : undefined;
+  return undefined;
 }
 
 /**
@@ -552,8 +573,8 @@ export function writableAreaOf(
   const segments = relative === "" ? [] : relative.split("/");
   let best: { prefix: WritablePrefix; specificity: number } | undefined;
   for (const prefix of [...(opts.prefixes ?? WRITABLE_PREFIXES), ...grantedPrefixesOf(subject, rules, opts.runtimeRules)]) {
-    if (matchPattern(prefix.pattern, segments) === undefined) continue;
-    const specificity = patternSpecificity(prefix.pattern);
+    const specificity = specificityOfPrefix(prefix, segments);
+    if (specificity === undefined) continue;
     if (best === undefined || specificity > best.specificity
       || (specificity === best.specificity && prefix.id < best.prefix.id)) {
       best = { prefix, specificity };

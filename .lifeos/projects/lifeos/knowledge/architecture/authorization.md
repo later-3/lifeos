@@ -230,9 +230,13 @@ profile **由同一张 `PATH_RULES` 生成**（`src/sandbox/profile.ts`）——
   `task-git-rm.ts` 的 `realResolveOf` 仍是 JS realpath（不解大小写），迁到共享 helper 要带它的用例单独做；bash 守卫的 git 写判定（`isInsideWorktree`）仍判字符串——它本来就自称"不是安全边界"；
 - 顺带收紧的（旧判据下是"顺带放行"的）：OS/程序产物（`.DS_Store`、`attachments/`、`cache/`、散落的 `*.log`、`.commitmsg-*`）、
   非家目录根的嵌套 `state/` 与 `config/`、不在 `PATH_RULES` 形状里的 `projects/<pid>/sessions/`、`projects/<pid>/specs/reference/`（真家目录 `.gitignore` 漂移所致）；
-- 规则派生是**白名单**（`RUNTIME_DATA_RULES`，默认不收）：只派生“整片都是运行数据”的规则——`config` / `state` / `ext-state` / `backup` / 四条 `memory-runtime`。
-  对 owner 的可写面因此 = 声明前缀 ∪ 这 8 条；`users`、`memory`（没被忽略的文档区）、`worktree-marker`（注册标记，拍板收紧）、`credentials-*`（家目录之外）不派生。
+- 规则派生是**白名单**（`RUNTIME_DATA_RULES`，默认不收，恰为四条）：`config` / `state` / `ext-state` / `backup`——它们是运行数据，主人经界面 / 工具直接落盘是常态。
+  对 owner 的可写面因此 = 声明前缀 ∪ 这 4 条。不派生的：`users`、`memory`（没被忽略的文档区）、四条 `memory-runtime`（记忆库的运行时存储，走 `lifeos_memory_*`）——
+  表里的 owner `rw` 说的是**特权通道**（`PUT /api/profile`、`lifeos_memory_*`）能做什么，不是 owner 这一轮的 `write` 工具能直写主区（架构师裁决）；
+  `worktree-marker`（注册标记，拍板收紧）、`credentials-*`（家目录之外）。
   （第一版按 `rw` 自动派生，让 owner 多出两处可写——2026-12-23 交叉核对 D1，案例 C553；W6 逐条机器验证“被模板 .gitignore 忽略”）；
+- 未进表的忽略项保持拒（架构师裁决；逐条理由在 `authorize/path.ts` 该节注释）：`attachments/`、`cache/`（走各自的模块通道）、散落的 `*.log`（不该由 Agent 写进家目录）、
+  根级 `tasks/**/reference/`（过程资料，走 Task 工作区）、`.DS_Store`。唯一放开 `.commitmsg-*`（Agent 的 `git commit -F` 稿子）——它是“段内通配”，用 `namePrefix`（最后一段以它开头，任意深度）表达，不去扩共用的模式引擎。
 - `lifeos_snapshot` 的 D9 自检同病同治：读 `<home>/.gitignore` 文本（`gitignoreIgnoresDir`，只认恰好忽略该目录的四种写法），不经 git；
   `lifeos_git_rm` 的 `trackedOf`（`git ls-files -- <路径>`，只读索引）不受忽略表影响，已核无影响（`test/git-rm.test.mjs` X1）。
 
