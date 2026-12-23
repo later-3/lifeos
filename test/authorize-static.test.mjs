@@ -23,8 +23,8 @@ import { promisify } from "node:util";
 import ts from "typescript";
 import { installHome } from "../src/home.ts";
 import { createTask } from "../src/tasks.ts";
-import { decideWrite, resetWriteGuardCaches } from "../src/write-guard.ts";
-import { PATH_RULES, WRITABLE_PREFIXES, grantedPrefixesOf, pathPolicy, writableAreaOf } from "../src/authorize/path.ts";
+import { decideWrite, resetWriteGuardCaches, trackedFilesOf } from "../src/write-guard.ts";
+import { PATH_RULES, RUNTIME_DATA_RULES, WRITABLE_PREFIXES, grantedPrefixesOf, pathPolicy, writableAreaOf } from "../src/authorize/path.ts";
 import { gitignoreIgnoresDir, ignoreStateOf } from "../src/snapshot.ts";
 
 const run = promisify(execFile);
@@ -317,13 +317,18 @@ test("W2 受保护先于可写（构造上成立，不靠调用顺序）：受�
   assert.equal(writableAreaOf(OWNER, "/h/backup/pre/x.db", { home: "/h", prefixes })?.id, "evil-backup");
 });
 
-test("W3 规则派生按主体：PATH_RULES 里给 rw 的行就是可写面（agent 今天只有 ext-state；拿掉那行，state/ext 立刻不可写）", () => {
+test("W3 规则派生按主体、且只收运行数据类规则（白名单）：agent 今天只有 ext-state；拿掉那行，state/ext 立刻不可写", () => {
   const home = "/h";
   assert.deepEqual(grantedPrefixesOf(AGENT).map((prefix) => prefix.id), ["rule:ext-state"]);
   assert.equal(writableAreaOf(AGENT, "/h/state/ext/agent-reach/config.json", { home })?.id, "rule:ext-state");
   assert.equal(writableAreaOf(AGENT, "/h/state/dev-ports.json", { home }), undefined, "不放水：state/ 其余部分仍不可写");
   // owner：config 一族按表放行（write-guard.test.mjs A1 的口径「主人写 config 按表放行（owner: rw）」）
   assert.equal(writableAreaOf(OWNER, "/h/config/x.json", { home })?.id, "rule:config");
+  // 派生集是白名单（交叉核对 D1）：owner 只多出“整片都是运行数据”的 8 条，一条不多（按 PATH_RULES 顺序）
+  assert.deepEqual(grantedPrefixesOf(OWNER).map((prefix) => prefix.id), [
+    "rule:config", "rule:state", "rule:ext-state", "rule:backup",
+    "rule:memory-runtime-shared", "rule:memory-runtime-project", "rule:memory-runtime-user", "rule:memory-runtime",
+  ]);
   assert.equal(writableAreaOf(OWNER, "/h/agents/a/projects/p/sessions/x.jsonl", { home }), undefined, "sessions 对 owner 也是 none");
   // 活性：派生关系是活的——把 ext-state 从规则表里拿掉，可写面跟着消失（不是在表里又抄了一遍）
   const withoutExt = PATH_RULES.filter((rule) => rule.id !== "ext-state");
@@ -345,4 +350,80 @@ test("W5 表的自洽：每个可写面（含规则派生的 ext-state）对 age
     assert.equal(pathPolicy(AGENT, "write", { path: target }, { home }).allowed, true, `${id}：对 agent 不该被受保护规则拒`);
     await git(home, ["check-ignore", "-q", target]);   // 非 0 会抛 = 模板没忽略它
   }
+});
+
+/** 运行数据类规则的样本（家目录相对）。清单与样本一一对应：进一张就要加一条样本。 */
+const RUNTIME_PROBES = {
+  config: "config/x.json",
+  state: "state/views.json",
+  "ext-state": "state/ext/agent-reach/config.json",
+  backup: "backup/pre/x.db",
+  "memory-runtime-shared": "projects/p/memory/coder/data/memos.db",
+  "memory-runtime-project": "agents/a/projects/p/memory/coder/data/memos.db",
+  "memory-runtime-user": "memory/xu/data/memos.db",
+  "memory-runtime": "agents/a/memory/coder/data/memos.db",
+};
+
+test("W6 规则派生是白名单（交叉核对 D1）：清单里每条都“整片是运行数据”——样本都被模板 .gitignore 忽略（第 3 问的机器判据）；users / memory / worktree-marker 不收", async () => {
+  assert.deepEqual([...RUNTIME_DATA_RULES].sort(), Object.keys(RUNTIME_PROBES).sort(), "清单与样本一一对应（进一张就要加样本）");
+  const { home } = await gitHome();
+  for (const [id, rel] of Object.entries(RUNTIME_PROBES)) {
+    assert.ok(PATH_RULES.some((rule) => rule.id === id), `${id} 得是 PATH_RULES 里的规则`);
+    await git(home, ["check-ignore", "-q", abs(home, rel)]);           // 非 0 会抛 = 没被忽略 = 不该派生
+  }
+  // 不收的三类，理由逐条写明（前两条：没被忽略的文档区——旧判据 ⑤ 对它们是拒）
+  await assert.rejects(git(home, ["check-ignore", "-q", join(home, "users", "xu", "knowledge", "new.md")]), "users 没被忽略");
+  await assert.rejects(git(home, ["check-ignore", "-q", join(home, "agents", "a", "memory", "new.md")]), "memory 的文档部分没被忽略");
+  for (const rel of ["users/xu/knowledge/new.md", "agents/a/memory/new.md", ".lifeos-worktree.json", "~/.ssh/id_rsa"]) {
+    assert.equal(writableAreaOf(OWNER, abs(home, rel), { home }), undefined, `${rel}：owner 也不可写`);
+  }
+  // 活性：把 users 塞回清单 → owner 立刻可写。拦住它的是这张白名单，不是别处
+  const withUsers = new Set([...RUNTIME_DATA_RULES, "users"]);
+  assert.equal(writableAreaOf(OWNER, abs(home, "users/xu/knowledge/new.md"), { home, runtimeRules: withUsers })?.id, "rule:users");
+});
+
+test("A5 owner 轮不回退、也不放宽（交叉核对 D1）：users 与 agents/<a>/memory 这类没被忽略的文档区 → 拒；config → 允许", async () => {
+  const { home } = await gitHome();
+  const owner = (rel) => decide(home, undefined, abs(home, rel), OWNER);
+  // 前提：这两处不被 .gitignore 忽略（旧判据 ④ 因此不放行、落到 ⑤ 拒）——check-ignore 非 0 会抛
+  await assert.rejects(git(home, ["check-ignore", "-q", abs(home, "users/xu/knowledge/new.md")]));
+  await assert.rejects(git(home, ["check-ignore", "-q", abs(home, `agents/${ctx.agentId}/memory/new.md`)]));
+  assert.equal((await owner("users/xu/knowledge/new.md")).allow, false, "owner 也不能直写用户层文档区");
+  assert.equal((await owner(`agents/${ctx.agentId}/memory/new.md`)).allow, false, "owner 也不能直写 Agent 的记忆文档区");
+  assert.equal((await owner("config/x.json")).allow, true, "A1 不回退：主人写 config 按表放行");
+  assert.equal((await owner("backup/pre/x.db")).allow, true, "owner 对 backup 是 rw；旧判据也放行（backup/ 被忽略）");
+  // 对照：agent 对这四处都是拒
+  for (const rel of ["users/xu/knowledge/new.md", `agents/${ctx.agentId}/memory/new.md`, "config/x.json", "backup/pre/x.db"]) {
+    assert.equal((await decide(home, undefined, abs(home, rel))).allow, false, rel);
+  }
+});
+
+test("A6 tracked 这一层取不到时按最严处理：git 跑不了 → 判据 ④ 不放行（工作区文档不受影响）；不是 git 仓的家目录 → 没有被跟踪的文件", async () => {
+  const { base, home } = await gitHome();
+  const task = await newTask("tracked 取不到");
+  const target = join(home, "reference", "clone", "a.ts");
+  assert.deepEqual(await decide(home, task.id, target), { allow: true }, "前提：git 正常时可写");
+
+  // git 不可用：PATH 指向一个空目录（spawn git → ENOENT）。旧代码在这里 `.catch(() => "")` 当空集 → 全部放行
+  const emptyBin = join(base, "empty-bin");
+  await mkdir(emptyBin, { recursive: true });
+  const savedPath = process.env.PATH;
+  process.env.PATH = emptyBin;
+  try {
+    resetWriteGuardCaches();
+    assert.equal((await decide(home, task.id, target)).allow, false, "索引读不到 ≠ 没有文件被跟踪");
+    assert.deepEqual(await decide(home, task.id, join(task.docPath, "x.md")), { allow: true }, "① 工作区文档不依赖 git");
+  } finally {
+    process.env.PATH = savedPath;
+  }
+  resetWriteGuardCaches();
+  assert.deepEqual(await decide(home, task.id, target), { allow: true }, "git 恢复后照常（失败不缓存）");
+
+  // 不是 git 仓的家目录：没有“被跟踪”这回事，可写前缀照常放行
+  const plain = join(await mkdtemp(join(tmpdir(), "lifeos-static-plain-")), "home");
+  await installHome(process.cwd(), plain);
+  process.env.LIFEOS_HOME = plain;
+  resetWriteGuardCaches();
+  assert.deepEqual(await trackedFilesOf(plain), new Set(), "不是仓 → 空集合（不是 undefined）");
+  assert.deepEqual(await decide(plain, undefined, join(plain, "reference", "clone", "a.ts")), { allow: true });
 });

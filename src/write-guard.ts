@@ -15,6 +15,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { InlineExtension } from "@earendil-works/pi-coding-agent";
 import { resolveHome } from "./home.ts";
+import { log } from "./logging.ts";
 import { existingUserId } from "./profile.ts";
 import { taskDocRootOf } from "./task-doc-path.ts";
 import { HOME_DIR, isRegisteredWorktree, REPO_DIR } from "./task-worktree.ts";
@@ -225,9 +226,12 @@ export function resolveTarget(raw: string, cwd: string, home: string): string {
 // 为什么它是安全的输入：读的是索引（`git ls-files`），忽略表的四个来源都影响不到它（reviewer 实测：excludes
 // 只影响未跟踪文件）；而且它只会让结论更严——被守卫方最多能让自己少一项权利，换不到新权利。
 
-type Cache = { at: number; value: Set<string> };
+type Tracked = { state: "ok"; set: Set<string> } | { state: "not-repo" };
+type Cache = { at: number; value: Tracked };
 const TRACKED_TTL_MS = 30_000;
 const trackedCache = new Map<string, Cache>();
+/** 不是 git 仓的家目录：没有“被跟踪”这回事（协议允许的兼容形态）。 */
+const NO_TRACKED: Set<string> = new Set();
 
 /** 缓存失效次数（诊断/测试用：`mergeTask` 收尾必须清一次，否则 30 秒内按旧的 tracked 集合判）。 */
 export const writeGuardStats = { cacheResets: 0 };
@@ -238,16 +242,44 @@ export function resetWriteGuardCaches(): void {
   writeGuardStats.cacheResets += 1;
 }
 
+/** 只在主区仓上跑 `git`。`LC_ALL=C`：下面靠 git 的报错原文分辨“不是仓”与别的失败，不能随系统语言变。 */
 const git = async (home: string, args: string[]): Promise<string> =>
-  (await run("git", ["-C", home, "-c", "core.quotePath=false", ...args], { timeout: 60_000, maxBuffer: 64 * 1024 * 1024 })).stdout;
+  (await run("git", ["-C", home, "-c", "core.quotePath=false", ...args], { timeout: 60_000, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, LC_ALL: "C", LANG: "C" } })).stdout;
 
-/** 家目录仓的 tracked 文件集合（内存 Set，实测 3,155 条约 0.27 MB、加载 12 ms、查询 0.03 ms）。 */
-export async function trackedFilesOf(home: string): Promise<Set<string>> {
+function gitErrorMessageOf(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const stderr = (error as { stderr?: unknown }).stderr;
+  return typeof stderr === "string" && stderr.trim() !== "" ? stderr : error.message;
+}
+
+/**
+ * 家目录仓的 tracked 文件集合（内存 Set，实测 3,155 条约 0.27 MB、加载 12 ms、查询 0.03 ms）。
+ *
+ * 它现在是**正确性层**（判据 ④ 的收紧方向输入），所以“取不到”必须分两种（后端规范 2.9：不得静默吞错；
+ * 2026-12-23 交叉核对 #3：`.catch(() => "")` 是旧代码留下的，那时 tracked 只是性能层，取不到最多多跑一次 git）：
+ * - 家目录不是 git 仓：协议允许的兼容形态，没有“被跟踪”这回事 → 空集合，不报警；
+ * - 别的失败（git 不在 PATH、索引读不了、dubious ownership…）：记一条 warn 并返回 `undefined`，调用方按“取不到就不放行”处理。
+ *   取不到就当空集 = 判据 ④ 全部放行，等于把收紧方向的输入静默翻成了放行。失败不缓存，下一次重试。
+ */
+export async function trackedFilesOf(home: string): Promise<Set<string> | undefined> {
   const cached = trackedCache.get(home);
-  if (cached !== undefined && Date.now() - cached.at < TRACKED_TTL_MS && cached.value instanceof Set) return cached.value;
-  const out = await git(home, ["ls-files", "-z"]).catch(() => "");
+  if (cached !== undefined && Date.now() - cached.at < TRACKED_TTL_MS) return cached.value.state === "ok" ? cached.value.set : NO_TRACKED;
+  let out: string;
+  try {
+    out = await git(home, ["ls-files", "-z"]);
+  } catch (error) {
+    const message = gitErrorMessageOf(error);
+    if (/not a git repository/i.test(message)) {
+      trackedCache.set(home, { at: Date.now(), value: { state: "not-repo" } });
+      return NO_TRACKED;
+    }
+    void log.warn("write-guard", "trackedFilesOf", "读家目录仓的索引失败：判据 ④ 这一轮不放行（取不到就当空集 = 全部放行）", {
+      details: { home, message: message.slice(0, 300) },
+    });
+    return undefined;
+  }
   const set = new Set(out.split("\0").filter((path) => path !== ""));
-  trackedCache.set(home, { at: Date.now(), value: set });
+  trackedCache.set(home, { at: Date.now(), value: { state: "ok", set } });
   return set;
 }
 
@@ -354,8 +386,13 @@ export async function decideWrite(input: {
   const insideHome = isUnder(home, target);
   const mount = insideHome ? worktreeMountOf(target) : undefined;
   const area = insideHome ? writableAreaOf(subject, target, { home }) : undefined;
-  const trackedRelative = repoRelative(home, target);
-  const tracked = trackedRelative !== undefined && (await trackedFilesOf(home)).has(trackedRelative);
+  // 索引读不到（`trackedFilesOf` 返回 `undefined`）→ 按“不可判定”处理：不走 ④，落到 ⑤ 拒。
+  let tracked = false;
+  if (insideHome) {
+    const trackedRelative = repoRelative(home, target);
+    const trackedSet = trackedRelative === undefined ? NO_TRACKED : await trackedFilesOf(home);
+    tracked = trackedRelative !== undefined && (trackedSet === undefined || trackedSet.has(trackedRelative));
+  }
   if ((mount !== undefined || area !== undefined) && !tracked) {
     const fake = await fakeWorktreeOf(home, scope, taskId, target);
     if (fake !== undefined) return { allow: false, reason: fake };

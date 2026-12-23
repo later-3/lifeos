@@ -35,7 +35,8 @@
 //
 // ## 可写前缀（coder 0007）
 //
-// 写守卫判据 ④「哪些主区位置不经合并也能写」的放行来源也在本文件：`WRITABLE_PREFIXES` + 本表对主体给 `rw` 的行，
+// 写守卫判据 ④「哪些主区位置不经合并也能写」的放行来源也在本文件：`WRITABLE_PREFIXES` + 本表对主体给 `rw` **且属于运行数据类**的行
+// （白名单 `RUNTIME_DATA_RULES`，默认不收），
 // 经 `writableAreaOf()` 一个入口查。**不问 git 的忽略表**（授权判据的输入分级，见该节注释）。
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -446,14 +447,14 @@ export function pathPolicy(
  *
  * 两条规则（本表与 `write-guard.ts` 共同遵守）：
  * - **放行方向的输入必须在信任边界内**——边界 = 进程内的代码。哪些位置可写，只由本表、
- *   `PATH_RULES` 的 `rw` 行、`worktree-mount.ts` 说了算；
+ *   `PATH_RULES` 的运行数据类 `rw` 行（`RUNTIME_DATA_RULES`）、`worktree-mount.ts` 说了算；
  * - **收紧方向的输入可以从边界外读**：目标在主区索引里（tracked；`git ls-files`，忽略表影响不到它）→ 仍拒。
  *   被守卫方最多让自己少一项权利，换不到新权利。
  *
  * ## 行从哪来、锚定怎么定（2026-12-23 从模板 `.gitignore` 逐条反推；A 级 = 源码用点或真家目录实测）
  *
  * - 只收"承担『允许写』语义"的忽略项：外部克隆、临时目录、运行日志、过程证据、依赖与虚拟环境；
- * - 受保护的忽略项（config / state / backup / users / sessions / 记忆运行时）**不进本表**——它们在 `PATH_RULES` 里，
+ * - 受保护的忽略项（config / state / backup / 记忆运行时）**不进本表**——它们在 `PATH_RULES` 里，
  *   对 owner 的写权限由下面的"规则派生"给出，不在这里再写一遍；
  * - OS 与程序的产物（`.DS_Store`、`attachments/`、`cache/`、散落的 `*.log`）没有 Agent 写入方（全仓 `join(…)` 用点为零）
  *   → 不进表（旧判据下是顺带放行的，现在拒）；
@@ -501,14 +502,32 @@ export const WRITABLE_PREFIXES: readonly WritablePrefix[] = [
 ];
 
 /**
- * 规则派生的可写前缀：`PATH_RULES` 里对该主体**明确给 `rw`** 的行。
- * 那是从受保护区里划出来的写面——表说"这个主体可以读写"，写守卫就得真能写（`test/write-guard.test.mjs` A1 的口径：
- * 「主人写 config 按表放行（owner: rw）」）。派生而不抄写：加一条 `rw` 划出行，可写面自动跟上，
- * 不需要有人记得来这儿补第二遍。对 agent 今天只有 `ext-state`；对 owner 是 config / state / users / backup / memory 一族。
+ * 规则派生只收"**整片都是运行数据**"的规则——白名单，**默认不收**（2026-12-23 交叉核对修订，案例 C553）。
+ *
+ * 为什么是白名单：第一版按"对该主体给 `rw`"自动派生，owner 因此多出两处可写——用户层 `users` 与各 Agent 的 `memory`（非运行时部分）。
+ * 这两片没被 `.gitignore` 忽略（用户层是文档区；记忆只忽略 data / daemon / skills / logs 四个运行时目录），旧判据 ⑤ 对它们是拒；
+ * 派生之后 owner 轮能直写主区的文档区：绕过合并，文件还立刻出现在 `git status`。自己立的"加一行之前必须回答"第 3 问，派生行没答。
+ * 现在派生也要过同一道闸：只有整片都是运行数据的规则才派生；将来新加一条 `rw` 划出行，**不会**自动变成主区的可写面，
+ * 要进这张清单先回答那三问（`test/authorize-static.test.mjs` W6 逐条机器验证第 3 问）。
+ *
+ * 仍然派生而不抄写：表说"这个主体可以读写"（`write-guard.test.mjs` A1 的口径「主人写 config 按表放行（owner: rw）」），
+ * 写守卫就得真能写；加一条运行数据类的 `rw` 划出行，可写面自动跟上。
+ *
+ * 明确不收的：`users`、`memory`（文档区，没被忽略）；`worktree-marker`（注册标记，只由建工作区的动作写——它被忽略，
+ * 不收是拍板的收紧）；`credentials-*`（家目录之外的绝对规则，判据 ④ 只管家目录仓）。
  */
-export function grantedPrefixesOf(subject: PathSubject, rules: readonly PathRule[] = PATH_RULES): WritablePrefix[] {
+export const RUNTIME_DATA_RULES: ReadonlySet<string> = new Set([
+  "config", "state", "ext-state", "backup",
+  "memory-runtime", "memory-runtime-project", "memory-runtime-shared", "memory-runtime-user",
+]);
+
+export function grantedPrefixesOf(
+  subject: PathSubject,
+  rules: readonly PathRule[] = PATH_RULES,
+  runtimeRules: ReadonlySet<string> = RUNTIME_DATA_RULES,
+): WritablePrefix[] {
   return rules
-    .filter((rule) => rule.allow[subject.kind] === "rw")
+    .filter((rule) => rule.allow[subject.kind] === "rw" && runtimeRules.has(rule.id))
     .map((rule) => ({ id: `rule:${rule.id}`, pattern: rule.pattern, why: rule.why }));
 }
 
@@ -523,7 +542,7 @@ export function grantedPrefixesOf(subject: PathSubject, rules: readonly PathRule
 export function writableAreaOf(
   subject: PathSubject,
   target: string,
-  opts: { home?: string; prefixes?: readonly WritablePrefix[]; rules?: readonly PathRule[] } = {},
+  opts: { home?: string; prefixes?: readonly WritablePrefix[]; rules?: readonly PathRule[]; runtimeRules?: ReadonlySet<string> } = {},
 ): WritablePrefix | undefined {
   const home = opts.home ?? resolveHome();
   const rules = opts.rules ?? PATH_RULES;
@@ -532,7 +551,7 @@ export function writableAreaOf(
   if (relative === undefined) return undefined;
   const segments = relative === "" ? [] : relative.split("/");
   let best: { prefix: WritablePrefix; specificity: number } | undefined;
-  for (const prefix of [...(opts.prefixes ?? WRITABLE_PREFIXES), ...grantedPrefixesOf(subject, rules)]) {
+  for (const prefix of [...(opts.prefixes ?? WRITABLE_PREFIXES), ...grantedPrefixesOf(subject, rules, opts.runtimeRules)]) {
     if (matchPattern(prefix.pattern, segments) === undefined) continue;
     const specificity = patternSpecificity(prefix.pattern);
     if (best === undefined || specificity > best.specificity
