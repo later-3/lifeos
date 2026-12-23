@@ -454,6 +454,48 @@ test("A6 tracked 这一层取不到时按最严处理：git 跑不了 → 判据
   assert.deepEqual(await decide(plain, undefined, join(plain, "reference", "clone", "a.ts")), { allow: true });
 });
 
+test("R5 【repoRoot 的真实落点】`<taskDir>/repo` 是软链（工作区放在另一块盘上）→ ② 按真实落点生效；而经 repo 里的软链指向主区 → 拒", async () => {
+  const { base, home } = await gitHome();
+  const task = await newTask("repo 是软链");
+
+  // 夹具：工作区的实际内容在任务目录外（模拟 `repo` 被链接到另一块盘），`<taskDir>/repo` 只是个软链。
+  const store = join(base, "repo-store");
+  await mkdir(join(store, "src"), { recursive: true });
+  await git(store, ["init", "-q", "-b", "main"]);
+  await writeFile(join(store, ".lifeos-worktree.json"), JSON.stringify({ kind: "project", taskId: task.id }), "utf8");
+  await symlink(store, join(task.path, "repo"));
+  resetWriteGuardCaches();
+
+  // 正例：字符串在 `<taskDir>/repo` 下、真实落点在 `store` 里——两边都得按真实落点比才对得上（②）。
+  // 退回字符串 repoRoot 时，`isUnder("<taskDir>/repo", "<store>/src/x.ts")` 为假 → 落到 ④：
+  // 真实落点不在任何挂载点下、也不在可写前缀里 → 拒。本用例必红。
+  assert.deepEqual(await decide(home, task.id, join(task.path, "repo", "src", "x.ts")), { allow: true },
+    "repoRoot 也必须是真实落点（否则工作区放在软链后面就写不了）");
+
+  // 反例：repo 里的软链指向主区（字符串在 repo 下、真实落点在主区）→ ② 不成立，④ 也不成立 → 拒
+  await mkdir(join(home, "projects", "lifeos", "knowledge"), { recursive: true });
+  await symlink(join(home, "projects", "lifeos", "knowledge"), join(store, "evil"));
+  assert.equal((await decide(home, task.id, join(task.path, "repo", "evil", "x.md"))).allow, false,
+    "经 repo 里的链接写主区知识库");
+});
+
+test("R6 【理由带 rule id】经软链落进受保护区 → 拒，且文案点名规则（不是 ⑤ 的笼统措辞）", async () => {
+  const { home } = await gitHome();
+  const task = await newTask("软链进受保护区");
+  await mkdir(join(home, "reference"), { recursive: true });
+  await symlink(join(home, "config"), join(home, "reference", "to-config"));
+  await symlink(join(home, "agents", ctx.agentId, "projects", ctx.projectId, "sessions"), join(home, "reference", "to-sessions"));
+
+  for (const [rel, rule] of [["reference/to-config/models.json", "config"], ["reference/to-sessions/x.jsonl", "sessions"]]) {
+    const verdict = await decide(home, task.id, abs(home, rel));
+    assert.equal(verdict.allow, false, rel);
+    assert.match(verdict.reason, new RegExp(`命中规则 ${rule}`), `理由要点名是哪条规则拒的：${verdict.reason}`);
+    assert.match(verdict.reason, /真实落点/, "并说清是按真实落点判的");
+  }
+  // 正对照：同样在 reference/ 下、没有软链的新文件 → 仍可写（不把 reference/ 整体收紧）
+  assert.deepEqual(await decide(home, task.id, abs(home, "reference/clone/x.ts")), { allow: true });
+});
+
 // ── R 组：判据用真实落点（交叉核对 #2 / #6：符号链接、大小写变体）────────────
 // 旧判据与新判据的第一版都判路径**字符串**：`ln -s <任意目录> ~/.lifeos/reference/x` 之后经 `reference/x/…` 能写到任何地方；
 // 大小写不敏感的文件系统上 `reference/agents.md` 就是那个被 `add -f` 跟踪的 `reference/AGENTS.md`，按字符串比却是“未跟踪”。

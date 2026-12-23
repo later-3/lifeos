@@ -431,6 +431,23 @@ export async function decideWrite(input: {
   }
 
   // ⑤ 其余一律拒：主区 Task 文档、主区共享层、项目主区…
+  //
+  // **理由：经软链落进受保护区时要点名 `rule id`**（2026-12-23 架构师补尾巴）。
+  // ③ 判的是原始路径：`reference/link/models.json` 这种字符串不命中任何规则；真实落点命中`config/` 的那次拒绝
+  // 发生在 ④（`writableAreaOf` 内部再过一遍 pathPolicy）——若直接走到这里，报的是⑤ 的笼统文案，排查时分不清
+  // “被保护规则拒”与“不在可写区”。
+  // **只能在⑤ 改理由，不得提前改判据**：放在 ①之前试过一次，`subject = none` 的情形被 pathPolicy 的
+  // “无 origin 的身份不能写文件”兑底拒了，而那条路径本该由①（docRoot）放行——F-1 / F-5 直接红（案例 C006）。
+  if (real !== target) {
+    const realDecision = pathPolicy(subject, "write", { path: real }, { home: realHome });
+    if (!realDecision.allowed && realDecision.reason.includes("命中规则")) {
+      return {
+        allow: false,
+        reason: `拒绝写入 ${target}\n原因：它的真实落点（${real}）命中受保护规则——${realDecision.reason}。\n`
+          + `软链接会把落点搬走，守卫按真实落点评。`,
+      };
+    }
+  }
   return {
     allow: false,
     reason: await denyReason(home, scope, taskId, target),
