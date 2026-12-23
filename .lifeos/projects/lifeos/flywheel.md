@@ -99,3 +99,4 @@
 - **存在性判定要与存储时序对齐**：延迟落盘的存储（Pi 会话未发消息不写文件）用「装载得到」判定，不用文件查找——否则刚建的对象会被误判为不存在。（依据：2026-12-19 0075，案例 C505）
 - **切 Task 后先看工作区分支，再写第一个文件**：同 feature 下多个 Task 的 worktree 并存，路径相近、分支不同；写错不一定删得掉，工作区脏了合并就被拒。（依据：2026-12-22 C545、Task 0006a）
 - **SessionRow.task 加字段要两处同形**：行组装（`rowsOfScanned`）与切 Task 的 `row.patch.task`（`setSessionTask`，整块替换）都得带；值来自事实源 `group.json`（`readTaskGroupId`），无组/损坏 → **条件展开缺席**（不落键，不是 `""`/`null`）。（依据：2026-12-23 0006c4，Task `coder/lifeos/f-3mf1yfwkjnii/0006`）
+- **Task 标题/目录名别放 `#`**：它会进工作区路径，Vite 拒绝 `#`、Node ESM 把 `#` 当 URL fragment（测试入口红/用例漏载）。（依据：2026-12-23 0006c4，案例 C553）
