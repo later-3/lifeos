@@ -17,7 +17,7 @@ import type { InlineExtension } from "@earendil-works/pi-coding-agent";
 import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
 import {
-  createdSymlinksOf, decideEntryPath, expandCreatedSymlinks, resolveEntryPathOf, shellLandingPathOf,
+  createdSymlinksOf, decideEntryPath, expandCreatedSymlinks, isExistingDirectory, resolveEntryPathOf, shellLandingPathOf,
   type CreatedSymlink, type EntrySemantics,
 } from "./entry-path.ts";
 import { isSymlink, realPathOf, type RealPath } from "./real-path.ts";
@@ -512,9 +512,8 @@ export async function decideWriteEntry(input: {
   semantics: EntrySemantics;
   subject: PathSubject; userId?: string;
 }): Promise<WriteVerdict> {
-  // 缺省 = `pi`：函数约定本 Task 之前只有 Pi 语义；TS 调用点必须显式传（类型层拦住猜方向），
-  // 这里保底只为 reviewer 的复现脚本（按旧签名调用、传的是绝对路径——pi/shell 同结果）。
-  const entry = resolveEntryPathOf(input.raw, input.cwd, { semantics: input.semantics ?? "pi" });
+  // **N2：不给默认值**。调用点必须声明语义；JS 调用点漏传 → resolveEntryPathOf fail-closed（DENY）。
+  const entry = resolveEntryPathOf(input.raw, input.cwd, { semantics: input.semantics });
   if (entry.real === undefined) {
     return { allow: false, reason: entry.reason ?? "拒绝写入：入口路径解析不了真实落点。" };
   }
@@ -653,9 +652,12 @@ export async function decideBash(input: {
   const depth = input.depth ?? 0;
   if (depth > 3) return { allow: true };        // 递归读脚本的上限：不无限展开
   const vars = new Map<string, string>();
-  // 会话 cwd 换成**真实目录**（coder 0008）：`/var` 与 `/private/var`、cwd 本身是软链的情况下，
-  // 相对目标必须按内核看到的目录判，否则“相对路径在可写区里、实际落到区外”。
-  let cwd = realPathOf(input.cwd) ?? input.cwd;
+  // **N1：shell 的当前目录有两个值，两个都跟**。
+  // - logicalPwd：bash 的 `$PWD`（字符串）；`cd` 的参数与 `..` 按它**词法折叠**（默认 logical 语义）。
+  // - physicalCwd：`realpath(logicalPwd)`；后续相对 token 由内核按它打开。
+  // 只跟 physical 会在 `cd link && cd ..` 后与 bash 错位（reviewer recheck-cd-logical 的实测）。
+  let logicalPwd = input.cwd;
+  let physicalCwd = realPathOf(input.cwd) ?? input.cwd;
   /** 本命令里 `ln -s` 创建的链接（P1：判的时候链接还不存在，执行时写穿）。 */
   const createdLinks: CreatedSymlink[] = [];
 
@@ -665,13 +667,18 @@ export async function decideBash(input: {
     // ② 变量拼接：先吸收本段里的字面赋值
     for (const [name, value] of literalAssignments(segment)) vars.set(name, value);
 
-    // ① `cd <path>` 之后的操作都相对新目录。
-    //    bash 的 `cd` 是**logical**：先按词法折 `..`，再 chdir（跟链接）；cwd 必须是真实目录。
+    // ① `cd <path>`：复刻 bash 默认的 **logical** 语义——
+    //    `landing` 按 logicalPwd 展开 → **词法折叠**（`cd link && cd ..` 回到原 cwd）→ 再 chdir（跟链接）得 physical。
+    //    `cd` 失败（目标不存在 / 不是目录）时 bash 的 PWD 不变，守卫也不跟。
     const cd = /^cd\s+("[^"]+"|'[^']+'|\S+)\s*$/.exec(segment);
     if (cd !== null) {
-      const landing = shellLandingPathOf((cd[1] ?? "").replace(/^["']|["']$/g, ""), cwd);
-      const expanded = expandCreatedSymlinks(resolve(landing), createdLinks);
-      cwd = realPathOf(expanded) ?? expanded;
+      const landing = shellLandingPathOf((cd[1] ?? "").replace(/^["']|["']$/g, ""), logicalPwd);
+      const newLogical = resolve(landing);
+      const expanded = expandCreatedSymlinks(newLogical, createdLinks);
+      if (isExistingDirectory(expanded)) {
+        logicalPwd = newLogical;
+        physicalCwd = realPathOf(expanded) ?? expanded;
+      }
       continue;
     }
 
@@ -680,7 +687,7 @@ export async function decideBash(input: {
     if (/(^|\s)git(\s|$)/.test(segment)) {
       const verdict = gitVerdict(segment);
       if (verdict.writes) {
-        const landing = shellLandingPathOf(cleanArg(verdict.repo ?? "."), cwd);
+        const landing = shellLandingPathOf(cleanArg(verdict.repo ?? "."), physicalCwd);
         const expanded = expandCreatedSymlinks(landing, createdLinks);
         const repo = realPathOf(expanded) ?? resolve(expanded);
         if (!isInsideWorktree(repo)) {
@@ -698,7 +705,7 @@ export async function decideBash(input: {
     if (["bash", "sh", "zsh", "source", "."].includes(firstToken)) {
       const scriptArg = segment.split(/\s+/).slice(1).map(cleanArg).find((token) => !token.startsWith("-"));
       if (scriptArg !== undefined) {
-        const landing = shellLandingPathOf(scriptArg, cwd);
+        const landing = shellLandingPathOf(scriptArg, physicalCwd);
         const expanded = expandCreatedSymlinks(landing, createdLinks);
         const scriptPath = realPathOf(expanded) ?? resolve(expanded);
         const body = await readFile(scriptPath, "utf8").catch(() => undefined);
@@ -741,11 +748,11 @@ export async function decideBash(input: {
 
     for (const raw of targets) {
       if (raw === "" || raw.includes("$") || raw.startsWith("-")) continue;
-      // shell token：不剥 `@`、不认 `file://`、不折 `..`（D2；real 由未折叠 token 求）
-      const landing = shellLandingPathOf(raw, cwd);
+      // shell token：不剥 `@`、不认 `file://`、不折 `..`（D2）；相对 token 由**内核按 physical cwd** 打开
+      const landing = shellLandingPathOf(raw, physicalCwd);
       const expanded = expandCreatedSymlinks(landing, createdLinks);
       const verdict = await decideWriteEntry({
-        home: input.home, scope: input.scope, taskId: input.taskId, raw: expanded, cwd, semantics: "shell", subject: input.subject,
+        home: input.home, scope: input.scope, taskId: input.taskId, raw: expanded, cwd: physicalCwd, semantics: "shell", subject: input.subject,
         ...(input.userId !== undefined ? { userId: input.userId } : {}),
       });
       if (!verdict.allow) {
@@ -756,7 +763,8 @@ export async function decideBash(input: {
       }
     }
     // `ln -s` 创建的链接对**后续段**生效（同一条命令里执行时链接已存在）
-    createdLinks.push(...createdSymlinksOf(segment, cwd));
+    // `ln` 的目标由内核按 physical cwd 解析（不是 logical PWD）
+    createdLinks.push(...createdSymlinksOf(segment, physicalCwd));
     void heredoc;
   }
   return { allow: true };

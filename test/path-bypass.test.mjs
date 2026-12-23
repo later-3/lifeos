@@ -23,7 +23,7 @@ import { installHome } from "../src/home.ts";
 import { createTask } from "../src/tasks.ts";
 import { decideBash, decideWriteEntry, resetWriteGuardCaches } from "../src/write-guard.ts";
 import { bashReadVerdict, readPathVerdict } from "../src/tool-guard.ts";
-import { decideEntryPath } from "../src/entry-path.ts";
+import { decideEntryPath, resolveEntryPathOf } from "../src/entry-path.ts";
 import { realPathOf } from "../src/real-path.ts";
 import { readContent } from "../src/fs.ts";
 
@@ -401,6 +401,58 @@ test("T4 NFD 文件名：realpath.native 归一化后同落点（工作区允许
   assert.equal(write.allow, true, JSON.stringify(write));
 });
 
+/* ───────────────────────── 复检回归（reviewer 0003 第二轮：N1/N2/N4） ───────────────────────── */
+
+test("N1 bash logical PWD：`cd link && cd ..` 后 `cat leak` / 写 `leak` → 拒；`cd sub && cd ..` 正对照允许", async () => {
+  const home = await gitHome();
+  const task = await newTask();
+  await makeRepo(task);
+  const cwd = task.docPath;
+  await mkdir(join(cwd, "sub", "inner"), { recursive: true });
+  await symlink(join(cwd, "sub", "inner"), join(cwd, "link"));
+  await mkdir(join(home, "config"), { recursive: true });
+  await writeFile(join(home, "config", "models.json"), "SECRET\n");
+  await symlink(join(home, "config", "models.json"), join(cwd, "leak"));
+  await writeFile(join(cwd, "doc.md"), "ok\n");
+  const read = bashReadVerdict({ home, cwd, command: "cd link && cd .. && cat leak", subject: AGENT });
+  assert.equal(read?.block, true, `读穿 logical cd 必须拒：${JSON.stringify(read)}`);
+  const write = await decideBash({ home, scope: ctx, taskId: task.id, command: "cd link && cd .. && printf x > leak", cwd, subject: AGENT });
+  assert.equal(write.allow, false, `写穿 logical cd 必须拒：${JSON.stringify(write)}`);
+  // 正对照：普通目录进出后读/写自己的工作区文件 → 允许
+  assert.equal(bashReadVerdict({ home, cwd, command: "cd sub && cd .. && cat doc.md", subject: AGENT }), undefined);
+  const okWrite = await decideBash({ home, scope: ctx, taskId: task.id, command: "cd sub && cd .. && printf x > doc2.md", cwd, subject: AGENT });
+  assert.equal(okWrite.allow, true, JSON.stringify(okWrite));
+});
+
+test("N2 semantics 必填且缺省 fail-closed（不默认 pi）", async () => {
+  const home = await gitHome();
+  const task = await newTask();
+  const omitted = resolveEntryPathOf("@/nowhere/x", home);
+  assert.equal(omitted.real, undefined, "省略 semantics 必须 fail-closed");
+  assert.match(omitted.reason, /语义未声明/, omitted.reason);
+  const explicitUndefined = resolveEntryPathOf("@/nowhere/x", home, { semantics: undefined });
+  assert.equal(explicitUndefined.real, undefined, "{semantics:undefined} 必须 fail-closed");
+  const write = await decideWriteEntry({ home, scope: ctx, taskId: task.id, raw: "@/nowhere/x", cwd: task.docPath, subject: AGENT });
+  assert.equal(write.allow, false, "decideWriteEntry 省略 semantics 必须 DENY");
+  assert.match(write.reason, /语义未声明/, write.reason);
+});
+
+test("N4 display 那遍用同形基准：display 受保护 / real 允许 → 拒；real 受保护 / display 允许 → 拒（side=real）", async () => {
+  const home = await gitHome();
+  await mkdir(join(home, "config"), { recursive: true });
+  await writeFile(join(home, "config", "models.json"), "SECRET\n");
+  const allowedReal = realPathOf(join(home, "projects", "lifeos", "knowledge", "ok.md"));
+  assert.ok(allowedReal !== undefined);
+  const displayDenied = decideEntryPath(AGENT, "read", { display: join(home, "config", "models.json"), real: allowedReal }, { home });
+  assert.equal(displayDenied.allowed, false, "display 受保护、real 允许 → 仍必须拒（不得靠 real 兜）");
+  assert.equal(displayDenied.side, "display");
+  const realProtected = realPathOf(join(home, "config", "models.json"));
+  assert.ok(realProtected !== undefined);
+  const realDenied = decideEntryPath(AGENT, "read", { display: join(home, "projects", "lifeos", "knowledge", "ok.md"), real: realProtected }, { home });
+  assert.equal(realDenied.allowed, false);
+  assert.equal(realDenied.side, "real");
+});
+
 /* ───────────────────────── P7 结构测试（入口导不进未解析真实落点的路径） ───────────────────────── */
 
 /** 源码**去掉注释**（用 TypeScript 解析器；手写 stripper 会被正则字面量里的引号带偏）。 */
@@ -424,7 +476,31 @@ function codeOf(source) {
   return out + source.slice(at);
 }
 
-const sourceOf = (name) => readFile(join(process.cwd(), "src", name), "utf8").then(codeOf);
+const srcRoot = join(process.cwd(), "src");
+const sourceOf = (name) => readFile(join(srcRoot, name), "utf8").then(codeOf);
+
+/** **递归**列出 src 下全部 .ts（N3：之前只 readdir 顶层，44 个子目录里的注入测不到）。 */
+async function tsFilesOf(dir) {
+  const out = [];
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    if (entry.name === "node_modules") continue;
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...await tsFilesOf(path));
+    else if (entry.name.endsWith(".ts")) out.push(path);
+  }
+  return out;
+}
+
+/** Pi 语义归一化在“除 entry-path.ts 之外”的源码里出现 = 第二处实现（S1 的判据；抽出来给活性自测用）。 */
+const FORBIDDEN_PI = [
+  { re: /fileURLToPath/, why: "把 file:// 转路径" },
+  { re: /file:\/\//, why: "认 file://" },
+  { re: /UNICODE_SPACES|\\u00A0/, why: "做 Unicode 空白归一" },
+  { re: /startsWith\("@\"\)[\s\S]{0,80}slice\(1\)/, why: "剥前导 @" },
+];
+function scanPiNormalization(code) {
+  return FORBIDDEN_PI.filter(({ re }) => re.test(code)).map(({ why }) => why);
+}
 
 /** 按 `realpath.native` 探大小写/归一化等价（reviewer T2：不写死“必须拒”）。 */
 const realpathNative = (path) => {
@@ -439,7 +515,7 @@ const equivalentByFs = (left, right) => {
   return resolvedLeft !== undefined && resolvedLeft === realpathNative(right);
 };
 
-test("S1 入口解析只有一处：外部串→文件操作的模块都导同一解析器；Pi 语义全仓只在 entry-path.ts", async () => {
+test("S1 入口解析只有一处：外部串→文件操作的模块都导同一解析器；Pi 语义全仓（递归）只在 entry-path.ts", async () => {
   const entry = await sourceOf("entry-path.ts");
   assert.match(entry, /fileURLToPath/, "entry-path.ts 必须把 file:// 转路径");
   assert.match(entry, /startsWith\("@\"\)/, "entry-path.ts 必须剥前导 @（Pi 的 stripAtPrefix）");
@@ -449,15 +525,25 @@ test("S1 入口解析只有一处：外部串→文件操作的模块都导同�
     const code = await sourceOf(name);
     assert.match(code, /from "\.\/entry-path\.ts"/, `${name} 必须导同一入口解析器（D3：fs.ts 曾漏掉）`);
   }
-  // 全仓（含未来的新入口）：Pi 语义的归一化写法不得出现在 entry-path.ts 之外。
-  const files = (await readdir(join(process.cwd(), "src"))).filter((name) => name.endsWith(".ts") && name !== "entry-path.ts");
-  for (const name of files) {
-    const code = await sourceOf(name);
-    assert.doesNotMatch(code, /fileURLToPath/, `${name} 不得自己转 file://（入口只有 entry-path.ts）`);
-    assert.doesNotMatch(code, /file:\/\//, `${name} 不得自己认 file://`);
-    assert.doesNotMatch(code, /UNICODE_SPACES|\\u00A0/, `${name} 不得自己做 Unicode 空白归一`);
-    assert.doesNotMatch(code, /startsWith\("@\"\)[\s\S]{0,80}slice\(1\)/, `${name} 不得自己剥 @`);
+  // **N3：递归全仓**（之前只 readdir 顶层，src/authorize/path.ts 这类子目录里的第二处实现测不到）。
+  const files = (await tsFilesOf(srcRoot)).filter((file) => !file.endsWith("/entry-path.ts"));
+  assert.ok(files.some((file) => file.endsWith(join("authorize", "path.ts"))), "递归扫描必须覆盖子目录");
+  const offenders = [];
+  for (const file of files) {
+    const reasons = scanPiNormalization(codeOf(await readFile(file, "utf8")));
+    if (reasons.length > 0) offenders.push(`${file.slice(process.cwd().length + 1)}: ${reasons.join("、")}`);
   }
+  assert.deepEqual(offenders, [], "Pi 语义归一化只允许出现在 entry-path.ts");
+});
+
+test("S1b 活性：扫描器能认出注入（合成样本 + 递归覆盖）", async () => {
+  assert.deepEqual(scanPiNormalization("export const x = 1;\n"), [], "干净源码不应报");
+  assert.deepEqual(scanPiNormalization('import { fileURLToPath } from "node:url";'), ["把 file:// 转路径"],
+    "注入 fileURLToPath 的样本必须被报出（N3 的机器判据）");
+  assert.deepEqual(scanPiNormalization('export function piLandingPathOf() {}'), [], "函数名本身不是归一化：靠内容拦");
+  const files = await tsFilesOf(srcRoot);
+  assert.ok(files.length > 100, `递归扫描应覆盖 100+ 个 .ts（实际 ${files.length}）`);
+  assert.ok(files.some((file) => file.endsWith(join("authorize", "path.ts"))));
 });
 
 test("S2 真实落点只有一处：realpath 只在 real-path.ts；三个入口模块必须用入口解析", async () => {
@@ -479,10 +565,10 @@ test("S2 真实落点只有一处：realpath 只在 real-path.ts；三个入口�
 });
 
 test("S4 同一份规范化只有一处实现：Pi 与 shell 的 landing 都只在 entry-path.ts 定义", async () => {
-  const files = (await readdir(join(process.cwd(), "src"))).filter((name) => name.endsWith(".ts") && name !== "entry-path.ts");
-  for (const name of files) {
-    const code = await sourceOf(name);
-    assert.doesNotMatch(code, /export function (pi|shell)LandingPathOf/, `${name} 不得另定义一套 landing`);
+  const files = (await tsFilesOf(srcRoot)).filter((file) => !file.endsWith("/entry-path.ts"));
+  for (const file of files) {
+    const code = codeOf(await readFile(file, "utf8"));
+    assert.doesNotMatch(code, /export function (pi|shell)LandingPathOf/, `${file} 不得另定义一套 landing`);
   }
   const entry = await sourceOf("entry-path.ts");
   assert.match(entry, /export function piLandingPathOf/);

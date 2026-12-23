@@ -18,6 +18,7 @@
 //
 // 所以：**`real` 由"执行者规范化之后的串"求出**；Pi 语义与 shell 语义各只在这里实现一次，
 // 调用方必须**显式声明语义**（`semantics`），不给自己拼一套。
+import { statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { osHomeOf, pathPolicy, type PathSubject } from "./authorize/path.ts";
@@ -80,17 +81,17 @@ export type EntryResolution = { display: string; real?: RealPath; reason?: strin
  * - `real === undefined` = 解析不了（`file://` 坏串 / 悬空链接等）→ 调用方必须拒。
  */
 export function resolveEntryPathOf(
-  raw: string, cwd: string, options: { semantics: EntrySemantics; osHome?: string } = { semantics: "pi" },
+  raw: string, cwd: string, options: { semantics: EntrySemantics; osHome?: string },
 ): EntryResolution {
-  const osHome = options.osHome ?? osHomeOf();
-  // 缺省 = `pi`：函数原名就是 Pi 语义（0008 之前只有这一种）；TS 调用点必须显式传（类型层拦住猜方向）。
-  // 保留缺省是为了 reviewer 的复现脚本（它们按旧签名调用，且传的是绝对路径——pi/local 同结果）。
-  if (options.semantics !== "pi" && options.semantics !== "shell" && options.semantics !== "local") {
-    // 调用方漏传/传错语义 = 猜方向，而猜错就是 D1/D2（fail-closed）。类型层已拦 TS，这里拦 JS 调用点。
-    return { display: raw, reason: `拒绝执行：入口语义未声明（semantics=${String(options.semantics)}，fail-closed）。` };
+  // **N2：不给默认值**。缺省/传错语义 = 猜执行者，而猜错就是 D1/D2——统一 fail-closed。
+  // TS 调用点由类型拦住；这里拦 JS 调用点与 `{ semantics: undefined }`（reviewer recheck-focus12 1a/1b）。
+  const semantics = options === undefined ? undefined : options.semantics;
+  if (semantics !== "pi" && semantics !== "shell" && semantics !== "local") {
+    return { display: raw, reason: `拒绝执行：入口语义未声明（semantics=${String(semantics)}，fail-closed）。` };
   }
-  const landing = options.semantics === "pi" ? piLandingPathOf(raw, cwd, osHome)
-    : options.semantics === "shell" ? shellLandingPathOf(raw, cwd, osHome)
+  const osHome = options.osHome ?? osHomeOf();
+  const landing = semantics === "pi" ? piLandingPathOf(raw, cwd, osHome)
+    : semantics === "shell" ? shellLandingPathOf(raw, cwd, osHome)
     : resolve(raw);
   if (landing === undefined) {
     return {
@@ -99,7 +100,7 @@ export function resolveEntryPathOf(
     };
   }
   // display：给人看的绝对路径（词法折叠）。Pi/local 的 landing 已折叠；shell 只在这里折叠（判据仍用未折叠的 landing）。
-  const display = options.semantics === "shell" ? resolve(landing) : landing;
+  const display = semantics === "shell" ? resolve(landing) : landing;
   const real = realPathOf(landing);
   if (real === undefined) {
     return {
@@ -122,10 +123,11 @@ export type EntryDecision = Decision & {
  * - **不因 `display === real` 跳过第二遍**：两个串看起来一样，不等于两个基准等价
  *   （home 未规范化时 `/var/...` 与 `/private/var/...` 是同一处，但字符串不同）。
  * - **real 先判**（带得出 rule id），display 后判（补“字面在受保护形里、落点被链接搬走”）。
- * - **两个基准都先 realpath**：home / OS home 先解析成真实位置，再拿去展开规则
- *   （相对规则按 home、绝对规则按 OS home；macOS `/var` → `/private/var`）。
- * - guest 的 roots 两边都认：display 那遍用原 roots + 真实 roots（同一目录的两种拼写），
- *   real 那遍只用真实 roots——不然"display 是真实拼写、roots 是原拼写"会假拒。
+ * - **两遍各用与自己同形的基准**（N4）：real 那遍配 `realpath(home)` / 真实 OS home；
+ *   display 那遍配**调用方给的 home / OS home**（display 是非规范拼写时，用 real 基准会漏匹配相对规则）。
+ *   两遍都判完取严；**不得**以“real 那遍兜住了”为由降级 display 那遍。
+ * - guest 的 roots：real 那遍用真实 roots；display 那遍用原 roots + 真实 roots（同一目录的两种拼写，
+ *   避免“display 是真实拼写、roots 是原拼写”的假拒）。
  */
 export function decideEntryPath(
   subject: PathSubject,
@@ -153,12 +155,23 @@ export function decideEntryPath(
   );
   if (!realDecision.allowed) return { ...realDecision, side: "real" };
 
+  // **display 那遍用 display 同形的基准**（N4）：home/osHome 原样（不 realpath）——display 是哪种拼写，
+  // 规则就按哪种拼写展开；否则 `/var` 这类非规范 display 会漏掉相对规则（allowed:true），是靠 real 那遍兜着。
   const displayDecision = pathPolicy(
     subject, action,
     { path: entry.display, ...(displayRoots !== undefined ? { roots: displayRoots } : {}) },
-    { home: homeReal, osHome: osHomeReal },
+    { home: options.home, osHome },
   );
   return displayDecision.allowed ? displayDecision : { ...displayDecision, side: "display" };
+}
+
+/** 目录存在且确实是目录。bash `cd` 失败时 PWD 不变——守卫跟同一语义（不跟到不存在的路径）。 */
+export function isExistingDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 /** 本机路径（`/api/fs`）的入口：与 Pi 同义（executor = node fs），只是没有 `@`/`file://`/`~` 语法。 */

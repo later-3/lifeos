@@ -39,7 +39,8 @@ import { userRoleOf } from "./guest/users.ts";
 import type { TurnOrigin } from "./turn-origin.ts";
 import { segmentsOf, expandVariables, literalAssignments } from "./write-guard.ts";
 import {
-  createdSymlinksOf, decideEntryPath, expandCreatedSymlinks, resolveEntryPathOf, shellLandingPathOf, type CreatedSymlink,
+  createdSymlinksOf, decideEntryPath, expandCreatedSymlinks, isExistingDirectory, resolveEntryPathOf, shellLandingPathOf,
+  type CreatedSymlink,
 } from "./entry-path.ts";
 import { realPathOf } from "./real-path.ts";
 import {
@@ -169,16 +170,18 @@ export function bashReadVerdict(input: {
 }): ToolVerdict {
   const toolName = input.toolName ?? "bash";
   const vars = new Map<string, string>();
-  // 会话 cwd 换成真实目录（与写侧同口径：`/var` → `/private/var`、cwd 本身是软链）。
-  let cwd = realPathOf(input.cwd) ?? input.cwd;
+  // **N1：logical PWD 与 physical cwd 两个都跟**（与 decideBash 同口径）：
+  // `cd` 的参数 / `..` 按 logicalPwd 词法折叠；相对 token 由内核按 physicalCwd 打开。
+  let logicalPwd = input.cwd;
+  let physicalCwd = realPathOf(input.cwd) ?? input.cwd;
+  // guest 的授权根 = **会话初始 cwd**（不随 cd 漂移）；真实拼写由 decideEntryPath 内部补。
+  const guestRoots = input.subject.kind === "guest" ? [input.cwd] : undefined;
   const createdLinks: CreatedSymlink[] = [];
   const judge = (landing: string): ToolVerdict => {
     // 同命令 `ln -s` 创建的前缀先替换（P1 的读方向同形：`ln -s ~/.ssh link; cat link/id_rsa`）
     const entry = resolveEntryPathOf(expandCreatedSymlinks(landing, createdLinks), "/", { semantics: "shell" });
     if (entry.real === undefined) return { block: true, reason: entry.reason ?? "拒绝执行：入口路径没有真实落点（fail-closed）" };
-    // guest 的 roots = **当前** cwd（cd 会变）且用真实路径。
-    const roots = input.subject.kind === "guest" ? [cwd] : undefined;
-    const decision = decideEntryPath(input.subject, "read", entry, { home: input.home, ...(roots !== undefined ? { roots } : {}) });
+    const decision = decideEntryPath(input.subject, "read", entry, { home: input.home, ...(guestRoots !== undefined ? { roots: guestRoots } : {}) });
     return decision.allowed ? undefined : { block: true, reason: pathDeniedReason(entry.display, toolName, decision.reason) };
   };
   for (const rawSegment of segmentsOf(input.command)) {
@@ -189,12 +192,16 @@ export function bashReadVerdict(input: {
     if (rawBlocked !== undefined) return rawBlocked;
     const cd = /^cd\s+("[^"]+"|'[^']+'|\S+)\s*$/.exec(segment);
     if (cd !== null) {
-      const landing = shellLandingPathOf((cd[1] ?? "").replace(/^["']|["']$/g, ""), cwd);
+      const landing = shellLandingPathOf((cd[1] ?? "").replace(/^["']|["']$/g, ""), logicalPwd);
       const verdict = judge(landing);
       if (verdict !== undefined) return verdict;
-      // bash 的 `cd` 是 logical：先词法折 `..`，再 chdir（跟链接）
-      const expanded = expandCreatedSymlinks(resolve(landing), createdLinks);
-      cwd = realPathOf(expanded) ?? expanded;
+      // bash 的 `cd` 是 logical：先按 logicalPwd 词法折 `..`，再 chdir（跟链接）得 physical；失败则 PWD 不变。
+      const newLogical = resolve(landing);
+      const expanded = expandCreatedSymlinks(newLogical, createdLinks);
+      if (isExistingDirectory(expanded)) {
+        logicalPwd = newLogical;
+        physicalCwd = realPathOf(expanded) ?? expanded;
+      }
       continue;
     }
     for (const token of segment.split(/\s+/).slice(1)) {
@@ -202,12 +209,13 @@ export function bashReadVerdict(input: {
       if (cleaned === "" || cleaned.startsWith("-")) continue;
       // 0008 修订 D5：**裸名也要判**——cwd 可被 `cd` 改，裸名 + cwd 就是完整路径。
       // 之前"无 `/` 就跳过"让 `cd ~ && cat .netrc` 绕过了 `credentials-netrc`。
-      const landing = shellLandingPathOf(cleaned, cwd);
+      // 相对 token 由内核按 **physical cwd** 打开（N1）
+      const landing = shellLandingPathOf(cleaned, physicalCwd);
       const verdict = judge(landing);
       if (verdict !== undefined) return verdict;
     }
-    // `ln -s` 创建的链接对**后续段**生效（执行时链接已存在，而判的时候还没有）
-    createdLinks.push(...createdSymlinksOf(segment, cwd));
+    // `ln -s` 创建的链接对**后续段**生效（执行时链接已存在，而判的时候还没有）；目标按 physical cwd 解析
+    createdLinks.push(...createdSymlinksOf(segment, physicalCwd));
   }
   return undefined;
 }
