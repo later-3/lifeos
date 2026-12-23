@@ -59,6 +59,7 @@ import { activeScopeOf, activeTaskIdOf, setSessionScope, type SessionScope } fro
 import { pauseScheduleWake, settleScheduleLaunchFailed, settleScheduleTurn } from "./schedule-settle.ts";
 import { inviteRoleOf, readInvite as readGuestInvite } from "./guest/invites.ts";
 import { DEFAULT_FEATURE_ID, readFeatureTitle } from "./feature.ts";
+import { readTaskGroupId } from "./group.ts";
 
 /**
  * 会话允许的工具集（D2/C3）：**落盘**，恢复时读回。
@@ -2356,10 +2357,13 @@ export async function setSessionTask(agentId: string, sessionId: string, taskId:
    * 切完 Task 行上的 feature 名回退成裸 id，直到下一次刷新（0005 · P1-1 踩过同一个坑）。
    */
   const featureTitle = await readFeatureTitle(projectId, target.featureId);
+  // 0006c4：补丁里的 `task` 是整块替换 → groupId 也要跟着（无组/损坏缺席，不落键）。
+  const groupId = await readTaskGroupId(target.docPath);
   rowPatches().pushNow(agentId, sessionId, projectId, {
     task: {
       id: target.id, title: target.title, status: target.status, type: target.type, featureId: target.featureId,
       ...(featureTitle !== undefined ? { featureTitle } : {}),
+      ...(groupId !== undefined ? { groupId } : {}),
     },
   });
   return { ok: true, taskId };

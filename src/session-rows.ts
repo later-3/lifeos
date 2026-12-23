@@ -31,6 +31,7 @@ import { ACTIVE_SCOPE_ENTRY } from "./session-scope.ts";
 import { TURN_ORIGIN_ENTRY, parseOrigin, type StoredOrigin, type TurnOrigin } from "./turn-origin.ts";
 import { childLinksOf, type ChildLink } from "./child-link.ts";
 import { ROOM_SESSION_ENTRY } from "./rooms/session-entry.ts";
+import { readTaskGroupId } from "./group.ts";
 
 export type { RowActivity, RowPhase } from "./row-activity.ts";
 
@@ -57,6 +58,11 @@ export type RowTask = {
    * **不编名字**。`f-default` 恒缺席 —— 它的显示名是前端的常量「默认」。
    */
   featureTitle?: string;
+  /**
+   * 这个 Task 的小组归属（0006c4）：来自该 Task 文档目录的 `group.json`（`readTaskGroupId`，事实源；
+   * **不读索引**）。无组 / 损坏 / 读失败 → **缺席**（不落键，不是空串/null）——前端靠它判「整块不显示」。
+   */
+  groupId?: string;
 };
 export type RowPeer = { kind: "agent"; id: string; name: string; avatar?: RowAvatar };
 /**
@@ -483,7 +489,12 @@ async function scanSessionFile(path: string): Promise<ScannedSession | undefined
  * 实测 coder 有两条 `0034`、frontend-developer 有 `0001`–`0009` 两套；
  * 只按 id 会让一行的 task 标题/feature 名取到**另一个 feature 的同号 task**。
  */
-export type TaskIndex = { byKey: Map<string, RowTask>; byId: Map<string, RowTask[]> };
+export type TaskIndex = {
+  byKey: Map<string, RowTask>;
+  byId: Map<string, RowTask[]>;
+  /** task → 它的文档目录（`TaskSummary.docPath`；行组装读 `group.json` 用，按 RowTask 对象键避免 feature 覆盖错配） */
+  docPaths: Map<RowTask, string>;
+};
 
 async function taskIndexOf(agentId: string, projectId: string): Promise<TaskIndex> {
   /*
@@ -491,16 +502,18 @@ async function taskIndexOf(agentId: string, projectId: string): Promise<TaskInde
    * 直接给空索引（行的 task 标题/feature 名保持 null）。判据与 `createSession` 同一处（实体 kind）。
    */
   const owner = await readAgent(agentId).catch(() => undefined);
-  if (owner !== undefined && agentKindOf(owner) === "human") return { byKey: new Map(), byId: new Map() };
+  if (owner !== undefined && agentKindOf(owner) === "human") return { byKey: new Map(), byId: new Map(), docPaths: new Map() };
   const tasks = await listTasks({ agentId, projectId }).catch(() => []);
   const byKey = new Map<string, RowTask>();
   const byId = new Map<string, RowTask[]>();
+  const docPaths = new Map<RowTask, string>();
   for (const task of tasks) {
     const row: RowTask = { id: task.id, title: task.title, status: task.status, type: task.type, featureId: task.featureId };
     byKey.set(`${task.featureId}\u0000${task.id}`, row);
     byId.set(task.id, [...(byId.get(task.id) ?? []), row]);
+    docPaths.set(row, task.docPath);
   }
-  return { byKey, byId };
+  return { byKey, byId, docPaths };
 }
 
 /** 按（会话自己的 featureId + taskId）取 Task；同号且无 featureId / 命中多条 → `null`（**不猜**）。 */
@@ -511,6 +524,22 @@ export function taskEntryOf(index: TaskIndex, taskId: string, featureId: string 
   }
   const candidates = index.byId.get(taskId) ?? [];
   return candidates.length === 1 ? candidates[0] ?? null : null;
+}
+
+/**
+ * 本趟行组装内的 task → groupId 读取器（0006c4）：同一 task 多行只读一次 `group.json`。
+ * per-task memo **只活这一趟**，不是跨请求缓存层（协议 §3.13：先测再谈缓存）；
+ * 缺文件 / 损坏 / 读失败 → undefined（`readTaskGroupId` 收敛，不抛）。
+ */
+function createTaskGroupIdReader(index: TaskIndex): (task: RowTask) => Promise<string | undefined> {
+  const memo = new Map<RowTask, string | undefined>();
+  return async (task) => {
+    if (memo.has(task)) return memo.get(task);
+    const docPath = index.docPaths.get(task);
+    const groupId = docPath !== undefined ? await readTaskGroupId(docPath) : undefined;
+    memo.set(task, groupId);
+    return groupId;
+  };
 }
 
 /** 项目身份：`project.json` 的 `name` 优先，`basename(path)` 兜底（pi-web `projectDisplayName()` 同逻辑）。 */
@@ -815,6 +844,7 @@ async function rowsOfScanned(
   options: SessionRowsOptions,
 ): Promise<SessionRow[]> {
   const { project, tasks, readFeatureTitle, running, unread, entityKind, owner, userParticipant, now } = assembly;
+  const groupIdOf = createTaskGroupIdReader(tasks);
   const peerCache = new Map<string, RowPeer>();
   const rows: SessionRow[] = [];
   for (const item of scanned) {
@@ -833,6 +863,8 @@ async function rowsOfScanned(
     const featureTitle = taskEntry !== null
       ? await readFeatureTitle(project.id, taskFeatureId)
       : undefined;
+    // 0006c4：groupId 来自该 Task 的 group.json（本趟按 task 去重；无组/损坏 → 缺席，不落键）。
+    const taskGroupId = taskEntry !== null ? await groupIdOf(taskEntry) : undefined;
     rows.push({
       sessionId: item.sessionId,
       /*
@@ -851,7 +883,12 @@ async function rowsOfScanned(
        * 读不到就缺席（前端回落 id，不编名字）。
        */
       task: taskEntry !== null
-        ? { ...taskEntry, featureId: taskFeatureId, ...(featureTitle !== undefined ? { featureTitle } : {}) }
+        ? {
+            ...taskEntry,
+            featureId: taskFeatureId,
+            ...(featureTitle !== undefined ? { featureTitle } : {}),
+            ...(taskGroupId !== undefined ? { groupId: taskGroupId } : {}),
+          }
         : null,
       peer: item.peerAgentId !== undefined ? await peerOf(item.peerAgentId, peerCache) : null,
       /*

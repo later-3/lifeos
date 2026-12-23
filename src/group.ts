@@ -81,6 +81,17 @@ export async function readTaskGroup(taskDocDir: string): Promise<{ group: TaskGr
   return parseGroup(raw);
 }
 
+/**
+ * 只取 task 的 `groupId`（0006c4 投影用）：**只读事实源 `group.json`**（不读索引）；
+ * 没有 / 损坏 / 读取失败 → `undefined`（不抛、不编空串）。
+ *
+ * 唯一实现：`session-rows` 行组装与 `setSessionTask` 行补丁共用（api 2.7：同一语义一处）。
+ */
+export async function readTaskGroupId(taskDocDir: string): Promise<string | undefined> {
+  const result = await readTaskGroup(taskDocDir).catch(() => undefined);
+  return result !== undefined && "group" in result ? result.group.groupId : undefined;
+}
+
 /** 原子替换（tmp + rename），目录已由 Task 骨架保证存在（与 agent.json 同一写法）。 */
 async function writeGroupFile(taskDocDir: string, group: TaskGroup): Promise<void> {
   const path = groupPathOf(taskDocDir);
