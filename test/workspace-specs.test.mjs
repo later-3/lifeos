@@ -93,6 +93,18 @@ test("S2（Task 0008）：pid=workspace 时同一份正文只出现一次（不�
     1,
     "正文标题也只能有一条（重复会让规范出现两遍）",
   );
+  /*
+   * S2 自己的活性（Task 0008 回改 · reviewer 2026-12-23）：pid=workspace 时只能由「Agent × 项目 workspace」这一层加载，
+   * **不得出现「Agent 默认 workspace」这一层的正文标题**。
+   * 为什么这条才锁得住：只断言“正文出现一次”是无效的——`seenSpecs` 按路径去重也会让它绿；
+   * 去掉 `pid !== "workspace"` 判据时，先到的是新层，标题会变成 `## 规范 · Agent 默认 workspace` → 本条必红。
+   * 注：不能直接断言 /Agent 默认 workspace/——协议正文 §3.1 本身就含这个词（protocol.md:72）。
+   */
+  assert.doesNotMatch(
+    parts.harnessSection,
+    /## 规范 · Agent 默认 workspace/,
+    "pid=workspace 时不得出现新层的正文标题（先到者赢就是它）",
+  );
 });
 
 test("S3（Task 0008）：Agent 没有默认 workspace 的 specs 目录 → 不报错，装配照常", async () => {
@@ -218,4 +230,21 @@ test("任务入口逐文件点名：lifeos 项目建 Task → task.md 列出五�
   const expect = ["specs/code/frontend/code.md", "specs/code/backend/code.md", "specs/code/testing/testing.md", "specs/code/api/api.md", "specs/code/architecture/architecture.md", "specs/development-harness/development-harness.md", "specs/review/review.md", "knowledge/reference-baseline.md"];
   for (const path of expect) assert.match(file, new RegExp(path.replaceAll("/", "\\/")), `入口应点名 ${path}`);
   assert.doesNotMatch(file, /不存在|__TEMPLATE__/, "不应出现占位或幻觉路径");
+});
+
+test("S4（Task 0008 回改）：feature 层的正文排在 Agent × 项目之前（协议 §4.3 + 通用→具体）", async () => {
+  const home = await freshHome();
+  const pid = await freshProject("lifeosagent");
+  const fid = "f-order0001";
+  await mkdir(join(home, "projects", pid, "features", fid), { recursive: true });
+  await writeFile(join(home, "projects", pid, "features", fid, "feature.json"), JSON.stringify({ id: fid, title: "顺序用例" }) + "\n");
+  await writeSpec(join(home, "projects", pid, "features", fid, "specs"), "feature-order", "# 需求层规范 S4\n");
+  await writeSpec(join(home, "agents", "lifeosagent", "projects", pid, "specs"), "agent-order", "# Agent 项目层规范 S4\n");
+
+  const parts = await buildPromptParts("lifeosagent", pid, undefined, fid);
+  const featureAt = parts.harnessSection.indexOf("规范 · feature f-order0001 · feature-order");
+  const agentAt = parts.harnessSection.indexOf(`规范 · Agent × 项目 ${pid} · agent-order`);
+  assert.ok(featureAt >= 0, "feature 层正文要在装配里");
+  assert.ok(agentAt >= 0, "Agent × 项目层正文要在装配里");
+  assert.ok(featureAt < agentAt, `feature 必须先于 Agent × 项目（实际 ${featureAt} vs ${agentAt}）——共享先于私有`);
 });

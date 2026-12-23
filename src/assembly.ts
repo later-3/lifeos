@@ -92,6 +92,25 @@ export type SpecEntry = {
   required: boolean;
 };
 
+/**
+ * 规范路径去重（Task 0008）：同一份正文只处理一次；**同一路径被不同 label 认领时要能被发现**。
+ *
+ * 为什么单独一个纯函数：它是“静默丢层”的唯一拦截点——`specRoots` 里两层配到同一目录时，
+ * 旧写法（只 `has(path)`）会让后面那层无声失效。返回 `conflictWith` 交给调用方记日志，判定本身可穷举断言。
+ */
+export function claimSpecPath(
+  seen: Map<string, string>,
+  path: string,
+  label: string,
+): { load: boolean; conflictWith?: string } {
+  const prior = seen.get(path);
+  if (prior === undefined) {
+    seen.set(path, label);
+    return { load: true };
+  }
+  return prior === label ? { load: false } : { load: false, conflictWith: prior };
+}
+
 /** 读一层的 specs/index.json，返回规范条目（只允许本层目录内，防止索引越界）。 */
 async function readSpecEntries(root: string): Promise<SpecEntry[]> {
   const data = await readJson(join(root, "index.json"));
@@ -190,31 +209,35 @@ export async function buildPromptParts(agentId: string, projectId: string, taskI
   await pushFile("协议正文 · protocol.md", join(harnessRoot, "protocol.md"));
   await pushFile("协议目录说明 · AGENTS.md", join(harnessRoot, "AGENTS.md"));
 
-  // 规范：逐层追加，同一份正文只加载一次
+  // 规范：逐层追加，同一份正文只加载一次（通用 → 具体：共享先于私有）
   const specRoots: Array<{ label: string; root: string }> = [
     { label: "共享 workspace", root: join(sharedWorkspace, "specs") },
     /*
      * Agent 默认 workspace（Task 0008 · 2026-12-23）：`agents/<id>/projects/workspace/specs/` 是
-     * **这个 Agent 的跳项目规范/经验**——协议 §4.4 明写「Agent 跳项目的经验也放在这里」。
+     * **这个 Agent 的跨项目规范/经验**——协议 §4.4 明写「Agent 跨项目的经验也放在这里」。
      * 它此前不在 specRoots 里，于是“协议指定放这里”的规范在具体项目的会话里**读不到**（缺陷，不是取舍）。
      *
      * 位置：共享 workspace 之后、共享项目之前（通用 → 具体收窄）。
-     * `projectId === "workspace"` 时不加：那时它与下一层的「Agent × 项目 workspace」**指向同一个目录**，
+     * `projectId === "workspace"` 时不加：那时它与「Agent × 项目 workspace」**指向同一个目录**，
      * 同一份正文只能出现一次（§4.3）。
      */
     ...(projectId !== "workspace"
       ? [{ label: "Agent 默认 workspace", root: join(agentDir, "projects", "workspace", "specs") }]
       : []),
     ...(projectId !== "workspace" ? [{ label: `共享项目 ${projectId}`, root: join(sharedProject, "specs") }] : []),
-    { label: `Agent × 项目 ${projectId}`, root: join(projectDir, "specs") },
     /*
      * feature 层（Task 0064 补）：协议 §5.1 说 feature 层有 `specs/`，实际目录也有，
      * 但此前的 `specRoots` 只有四层（共享 workspace / 共享项目 / Agent×项目 / Task）——
-     * **写在 feature 里的规范没有任何 Agent 会看到**。位置按协议 §4.3 插在 Agent×项目之后、Task 之前。
+     * **写在 feature 里的规范没有任何 Agent 会看到**。
+     *
+     * 顺序（Task 0008 修对，2026-12-23）：按协议 §4.3 与「通用 → 具体」——feature 是**共享**的
+     * （`sharedFeatureDirOf`，一个需求下所有参与者可读），Agent × 项目 是**这个 Agent 私有**的，
+     * 所以 feature 在前。此前的数组把 feature 排在 Agent×项目之后，与协议和注释都不一致（存量漂移）。
      */
     ...(featureId !== undefined && featureId !== ""
       ? [{ label: `feature ${featureId}`, root: join(sharedFeatureDirOf(projectId, featureId), "specs") }]
       : []),
+    { label: `Agent × 项目 ${projectId}`, root: join(projectDir, "specs") },
   ];
 
   // 当前 feature（协议 §9）：只给路径提示，不注入 feature.json 正文（文件就是接口，agent 自己看）。
@@ -251,12 +274,24 @@ export async function buildPromptParts(agentId: string, projectId: string, taskI
    * 24.1 KB 的前端规范）。必读控制在「协作纪律 + 当前 Task」这个量级上。
    * 按需项靠两类东西驱动：①类型规则里的「开工先读」清单 ②Task 的《收尾》里写「读了哪几份规范」。
    */
-  const seenSpecs = new Set<string>();
+  const seenSpecs = new Map<string, string>();   // path → 先加载它的 label
   const onDemand: string[] = [];
   for (const { label, root } of specRoots) {
     for (const entry of await readSpecEntries(root)) {
-      if (seenSpecs.has(entry.path)) continue; // 同一份只处理一次（正文或索引行都算）
-      seenSpecs.add(entry.path);
+      const claim = claimSpecPath(seenSpecs, entry.path, label);
+      if (!claim.load) {
+        /*
+         * 同一份只处理一次（正文或索引行都算）。**label 不同别静默**（Task 0008 · reviewer 2026-12-23）：
+         * 按 path 去重本身是对的，但它会让“两层配到了同一目录”这种配置错误无声无息——
+         * 第一个 label 赢，没人知道第二层白加了。所以这里报一条，不阻断装配。
+         */
+        if (claim.conflictWith !== undefined) {
+          void log.warn("assembly", "specRoots", "两层指向同一份规范，只加载先到的那一层", {
+            details: { path: entry.path, loadedBy: claim.conflictWith, skippedBy: label },
+          });
+        }
+        continue;
+      }
       const topic = basename(resolve(entry.path, ".."));
       if (entry.required) {
         await pushFile(`规范 · ${label} · ${topic}`, entry.path);
