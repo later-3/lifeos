@@ -395,4 +395,28 @@
 - 检查方式：`test/authorize-static.test.mjs` 的 S 组；把被禁来源加回判据 → 结构测试与攻击复现同时必红（活性）。
   （依据：reviewer 2026-12-22 实测一条 `core.excludesFile` 翻转写守卫判据 ④；coder 0007；案例 C552）
 
+## 2.ab 入口路径：一条入口解析、所有通道共用（必须）
+
+**本质**：判据再严，只要入口没把路径解析到**同一个落点**，等于没解析。同一个“读 / 写某个文件”有多个入口
+（`write`/`edit` 的 `path`、bash 的写目标与读 token、`read/grep/find/ls` 的 `path`），而工具自己会先规范化
+（Pi 的 `normalizePath`：剥前导 `@`、`file://` → 路径、`~` → OS home、Unicode 空白）；守卫按字面串判，
+“判的路径”与“工具真正打开的路径”就不是同一个（2026-12-23 reviewer 实测：write 传 `@…/models.json` 可写进
+受保护区；agent 读 `~/.SSH` 放行）。
+
+- **必须**：入口路径只经 `src/entry-path.ts` 解析（`entryPathOf` / `resolveEntryPathOf`），产出
+  `display`（词法折叠，供文案与规则点名）与 `real`（`realpath.native`，供判据）；**不要**在入口用
+  `path.resolve` 折叠 `..`——内核按段解析（`a/..` 先解 `a`）。
+- **必须**：判据函数收**品牌类型** `RealPath`（只有 `realPathOf` 能产出），不接原始字符串：
+  入口漏解析是编译错误，不靠约定（`decideWrite` / `decideWriteEntry`）。
+- **必须**：读和写走**同一条边界**（同一 `PATH_RULES`、同一 `decideEntryPath`，display 与 real 各判一次）；
+  能读等于能外泄。
+- **必须**：bash 的同命令 `ln -s` 要跟踪（判的时候链接还不存在）；`cd` / `git -C` / 递归脚本路径都换成真实落点；
+  工作区挂载点是软链时只认“指向本 Task 的注册工作区”。
+- **必须**：给入口配结构测试——`@` / `file://` / `fileURLToPath` / `realpath` 只允许出现在解析模块；
+  所有 `decideWrite(` 调用点只能是定义 + 入口函数。
+- **应该**：新增一个“按路径做事”的工具或通道时，先回答：它的路径参数经不经过 `entry-path.ts`？
+  不经过就补，再写判据。
+- 检查方式：`test/path-bypass.test.mjs` 的 P1–P7 与 S1–S3；把入口解析摘掉 → 对应用例必红（活性）。
+  （依据：reviewer 2026-12-22/23 的两次实测；coder 0007/0008）
+
 

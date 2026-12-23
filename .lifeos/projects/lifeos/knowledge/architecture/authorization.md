@@ -245,6 +245,27 @@ profile **由同一张 `PATH_RULES` 生成**（`src/sandbox/profile.ts`）——
 **怎么验**：`test/authorize-static.test.mjs`——S 组结构（判据路径的代码里不得出现忽略表来源；用 TypeScript 解析器去注释，S0 自检测量通道）、
 A 组攻击复现（四个来源真改掉仍拒）、W 组表自洽、R 组真实落点（符号链接 / 悬空链接 / 大小写变体）。既有对照：`test/write-guard.test.mjs` G3/G3b/G8/G9/G10/N1–N5/M1/R1–R7/A1。
 
+### 6c.4 入口路径（coder 0008）：所有通道同一个真实落点
+
+- **入口清单**（2026-12-23 实测的五条）：`write`/`edit` 的 `path`、`bash` 的写目标（重定向 / `mkdir` / `ln` / `tee` / `sed -i` / `dd` / 解释器引号）、
+  `bash` 的读 token、`read/grep/find/ls` 的 `path`、guest 的 `roots` 基准。
+- **为什么需要**：`decideWrite`（0007）已按真实落点判，**入口**却按字面串判——reviewer 实测
+  `@<home>/models.json`、`file://…`、`~/.SSH`、`a/../x`（a 是软链）都能让“判的路径”与“工具真正打开的路径”不是同一个
+  （`reviewer/lifeos/f-zczrijefjxbh/0002/evidence/attack.mjs`）。
+- **实现**：`src/entry-path.ts` 是唯一入口解析——复刻 Pi `normalizePath`（剥前导 `@`、`file://` → 路径、Unicode 空白、`~` → **OS home**），
+  **不折叠 `..`**（内核按段解析）；`resolveEntryPathOf` 产出 `{display, real}`，`decideEntryPath` 对两者各判一次 `pathPolicy`
+  （两次分别用原 home / 真实 home 作基准：macOS `/var` → `/private/var`）。
+- **类型约束**：`RealPath` 是 brand，只有 `realPathOf` 能产出；`decideWrite` 的入参是 `{target: string; real: RealPath}`——
+  入口不解析就交给判据 = 编译错误。`decideWriteEntry` 是写工具的唯一入口；读侧 `readPathVerdict`/`bashReadVerdict` 内部走同一解析。
+- **bash 同命令 `ln -s`**：判的时候链接还不存在（`cd repo && ln -s … link && echo > link/y`）——`createdSymlinksOf`
+  记录本命令创建的链接，后续目标 / `cd` 先做前缀替换（跨命令的链接由 `realPathOf` 兜住）。
+- **工作区挂载点**：`<taskDir>/repo`（与 `home`）是软链时，只允许指向**本 Task** 的注册工作区（marker 的 `taskId` + `kind` 对得上；0007 todo #12）；
+  指向主区文档区 / 别的 Task → 拒。
+- **残留（如实）**：硬链接（`realpath` 分不出）；判完之后链接被换（TOCTOU）；Pi 读工具的 NFD / 弯引号回退只在“给定名字不存在、变体存在”时有差；
+  shell 仍不是硬边界。
+- **怎么验**：`test/path-bypass.test.mjs` P1–P7（双向）+ S1–S3（结构：入口解析只有一处、`realpath.native` 只有一处、`decideWrite` 只收 brand）；
+  活性三条（去掉 real 那一遍 → 3 红；去掉 `ln` 跟踪 → P1a 红；去掉 `@` → 6 红）。
+
 ## 6d 生效性（D3）
 
 - **禁用用户**：`status=disabled` 与"吊销该用户全部 `guest_tokens` / `user_sessions`"在**同一事务**；
