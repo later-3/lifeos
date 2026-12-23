@@ -560,6 +560,102 @@ test("S5 状态更新只有一处：logicalPwd/physicalCwd/createdDirs/createdLi
   assert.match(write, /walkCommand\(/, "写守卫必须用同一个状态机");
 });
 
+/* ───────────────────────── 用户拍板收口（2026-12-23）：四件正常场景 + 不追完备 ───────────────────────── */
+
+test("N-normal 正常场景不被误伤：ls / git status / pnpm test / mkdir d && cd d && echo > f 全允许", async () => {
+  const home = await gitHome();
+  const task = await newTask();
+  await makeRepo(task);
+  const cwd = task.docPath;
+  for (const command of ["ls", "git status", "pnpm test", "mkdir d && cd d && echo hi > f"]) {
+    const read = bashReadVerdict({ home, cwd, command, subject: AGENT });
+    const write = await decideBash({ home, scope: ctx, taskId: task.id, command, cwd, subject: AGENT });
+    assert.equal(read, undefined, `读守卫不得误伤：${command}`);
+    assert.equal(write.allow, true, `写守卫不得误伤：${command} → ${JSON.stringify(write)}`);
+  }
+});
+
+test("M3-1 常见前缀词递归拆内层：builtin/command/time/!/env/nice/timeout/nohup cd → 判内层", async () => {
+  const home = await gitHome();
+  const task = await newTask();
+  await makeRepo(task);
+  const cwd = task.docPath;
+  await mkdir(join(home, "config"), { recursive: true });
+  await writeFile(join(home, "config", "models.json"), "SECRET\n");
+  // 真实 bash 里 `cd sub && cat ../leak` 读得到（sub 普通目录，`..` 回 docPath）；前缀词包住 cd 也一样
+  await mkdir(join(cwd, "sub"), { recursive: true });
+  await symlink(join(home, "config", "models.json"), join(cwd, "leak"));
+  const denied = [
+    "builtin cd sub && cat ../leak",
+    "command cd sub && cat ../leak",
+    "time cd sub && cat ../leak",
+    "env FOO=1 cd sub && cat ../leak",
+    "nice -n 5 cd sub && cat ../leak",
+    "timeout 5 cd sub && cat ../leak",
+    "nohup cd sub && cat ../leak",
+  ];
+  for (const command of denied) {
+    assert.equal(bashReadVerdict({ home, cwd, command, subject: AGENT })?.block, true, `前缀词内层必须被拆开判：${command}`);
+  }
+  // 前缀词本身不是“会改变状态”：普通命令照常放行
+  for (const command of ["builtin echo hi", "command echo hi", "time echo hi", "env FOO=1 echo hi", "nice -n 5 echo hi", "timeout 5 echo hi", "nohup echo hi", "command -v git"]) {
+    assert.equal(bashReadVerdict({ home, cwd, command, subject: AGENT }), undefined, `前缀词不得误伤：${command}`);
+  }
+});
+
+test("M3-2 cwd 变更目标必须是字面路径：`cd d*` / `cd *` → 拒；`cd d` → 允许", async () => {
+  const home = await gitHome();
+  const task = await newTask();
+  const cwd = task.docPath;
+  for (const command of ["cd d*", "cd *", "cd d?", "cd [d]"]) {
+    assert.equal(bashReadVerdict({ home, cwd, command, subject: AGENT })?.block, true, `glob 目标必须拒：${command}`);
+  }
+  await mkdir(join(cwd, "d"), { recursive: true });
+  assert.equal(bashReadVerdict({ home, cwd, command: "cd d", subject: AGENT }), undefined);
+});
+
+test("M3-3 bash -c 选项按 getopt：`-o pipefail` 不再把 pipefail 当命令串；未知选项拒", async () => {
+  const home = await gitHome();
+  const task = await newTask();
+  await makeRepo(task);
+  const cwd = task.docPath;
+  await mkdir(join(home, "config"), { recursive: true });
+  await writeFile(join(home, "config", "models.json"), "SECRET\n");
+  await mkdir(join(cwd, "sub"), { recursive: true });
+  await symlink(join(home, "config", "models.json"), join(cwd, "leak"));
+  const blocked = bashReadVerdict({ home, cwd, command: "bash -o pipefail -c 'cd sub && cat ../leak'", subject: AGENT });
+  assert.equal(blocked?.block, true, `-o 的值不能被当成命令串：${JSON.stringify(blocked)}`);
+  assert.equal(bashReadVerdict({ home, cwd, command: "bash --norc -c 'echo hi > note'", subject: AGENT }), undefined);
+  const unknown = bashReadVerdict({ home, cwd, command: "bash -z -c 'echo hi'", subject: AGENT });
+  assert.equal(unknown?.block, true, "未知选项必须拒（fail-closed）");
+  const missing = bashReadVerdict({ home, cwd, command: "bash -c", subject: AGENT });
+  assert.equal(missing?.block, true, "-c 缺命令串必须拒");
+});
+
+test("M3-4 mkdir 簿记按真实语义：无 -p 父不存在不记；-m 755 的值不被当地址；未知选项拒", async () => {
+  const home = await gitHome();
+  const rawCwd = await mkdtemp(join(base, "mkdir-cwd-"));
+  const cwdBase = realPathOf(rawCwd) ?? rawCwd;     // walkCommand 的 physical cwd 是 realpath 后的
+  const noteOf = (command) => {
+    const walk = walkCommand({ command, cwd: cwdBase });
+    assert.equal(walk.ok, true, JSON.stringify(walk));
+    return walk.events.filter((event) => event.kind === "write" && event.segment.includes("printf")).map((event) => event.raw);
+  };
+  // 无 -p、父不存在 → mkdir 整体失败 → cd 不认 → note 落在 cwd
+  assert.deepEqual(noteOf("mkdir nope/child && cd nope/child && printf hi > note"), [join(cwdBase, "note")]);
+  // -p → 建出目录 → cd 认 → note 落在 child
+  assert.deepEqual(noteOf("mkdir -p nope2/child && cd nope2/child && printf hi > note"), [join(cwdBase, "nope2/child/note")]);
+  // -m 755 的 755 不是目录；d3 被认
+  const withMode = walkCommand({ command: "mkdir -m 755 d3 && cd d3 && printf hi > note", cwd: cwdBase });
+  assert.equal(withMode.ok, true, JSON.stringify(withMode));
+  const paths = withMode.events.filter((event) => event.kind === "write").map((event) => event.raw);
+  assert.ok(paths.some((path) => path === join(cwdBase, "d3")), `d3 本身是写目标：${JSON.stringify(paths)}`);
+  assert.ok(!paths.some((path) => path.includes("/755")), `755 是选项值，不是目录：${JSON.stringify(paths)}`);
+  assert.ok(paths.includes(join(cwdBase, "d3/note")), `cd d3 必须被认：${JSON.stringify(paths)}`);
+  // 未知选项 → fail-closed
+  assert.equal(walkCommand({ command: "mkdir -Z x", cwd: cwdBase }).ok, false);
+});
+
 /* ───────────────────────── P7 结构测试（入口导不进未解析真实落点的路径） ───────────────────────── */
 
 /** 源码**去掉注释**（用 TypeScript 解析器；手写 stripper 会被正则字面量里的引号带偏）。 */

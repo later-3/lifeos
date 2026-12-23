@@ -46,6 +46,11 @@ type WalkState = {
 };
 
 const FORBIDDEN_COMMANDS = new Set(["eval", "source", ".", "exec"]);
+/**
+ * 常见的前缀词（用户 2026-12-23 拍板只收这一组“正常人会打的字”）：拆完判内层命令。
+ * **不追求完备**：未知名包装词（`dash -c` 之类）明示不防（todo）。
+ */
+const PREFIX_WORDS = new Set(["builtin", "command", "time", "!", "env", "nice", "timeout", "nohup"]);
 /** 控制结构：内部可能藏任意命令（含 cd），静态顺序模型表达不了 → fail-closed。 */
 const CONTROL_KEYWORDS = new Set([
   "for", "while", "until", "if", "then", "else", "elif", "fi", "do", "done",
@@ -235,6 +240,53 @@ function gitVerdict(segment: string): { writes: boolean; repo?: string } {
   return { writes: true, ...(repo !== undefined ? { repo } : {}) };
 }
 
+/** 拆常见前缀词（最多 4 层）：返回内层命令词，或 fail-closed 理由。 */
+function unwrapPrefixes(words: readonly string[]): string[] | string {
+  let current = words.slice();
+  for (let round = 0; round < 4; round += 1) {
+    const head = current[0];
+    if (head === undefined || !PREFIX_WORDS.has(head)) return current;
+    let rest = current.slice(1);
+    if (head === "builtin" || head === "command" || head === "time" || head === "!") {
+      if (head === "command" && rest.some((token) => token === "-v" || token === "-V") ) return [];   // 查询而非执行
+      rest = rest.filter((token) => !token.startsWith("-"));
+    } else if (head === "env") {
+      const kept: string[] = [];
+      for (let i = 0; i < rest.length; i += 1) {
+        const token = rest[i]!;
+        if (token === "--") { kept.push(...rest.slice(i + 1)); break; }
+        if (token === "-C" || token === "--chdir" || token === "-S") {
+          return `${head} 的 ${token} 会改 cwd / 求值（fail-closed）`;
+        }
+        if (token === "-u" || token === "--unset") { i += 1; continue; }
+        if (token.startsWith("-")) continue;
+        if (ASSIGNMENT.test(token)) continue;
+        kept.push(token);
+      }
+      rest = kept;
+    } else if (head === "nice") {
+      if (rest[0] === "-n") rest = rest.slice(2);
+      else if (rest[0] !== undefined && /^-\d+$/.test(rest[0])) rest = rest.slice(1);
+      rest = rest.filter((token) => !token.startsWith("-"));
+    } else if (head === "timeout") {
+      const kept: string[] = [];
+      for (let i = 0; i < rest.length; i += 1) {
+        const token = rest[i]!;
+        if (token === "-s" || token === "-k" || token === "--signal" || token === "--kill-after") { i += 1; continue; }
+        if (token.startsWith("-")) continue;
+        kept.push(token);
+      }
+      if (kept[0] !== undefined && /^\d+(\.\d+)?[smhd]?$/.test(kept[0])) kept.shift();
+      rest = kept;
+    } else {                                                        // nohup
+      rest = rest.filter((token) => !token.startsWith("-"));
+    }
+    if (rest.length === 0) return [];
+    current = rest;
+  }
+  return current;
+}
+
 /* ───────────────────────── 状态转移 ───────────────────────── */
 
 function newState(cwd: string): WalkState {
@@ -304,7 +356,11 @@ function step(
     commandWords.push(word);
   }
   if (commandWords.length === 0) return undefined;
-  const command = commandWords[0]!;
+  const unwrapped = unwrapPrefixes(commandWords);
+  if (typeof unwrapped === "string") return unwrapped;
+  if (unwrapped.length === 0) return undefined;
+  const inner = unwrapped;
+  const command = inner[0]!;
 
   // fail-closed：不认识的“会改变状态”的构造
   if (FORBIDDEN_COMMANDS.has(command)) {
@@ -334,32 +390,38 @@ function step(
   };
 
   // 读事件：命令词之后的每个非旗标 token（含裸名，D5）
-  for (const token of commandWords.slice(1)) emitRead(token);
+  for (const token of inner.slice(1)) emitRead(token);
 
   // 写事件：重定向 / 写类命令 / sed -i / dd / 解释器引号
   for (const target of redirectTargets(expanded)) emitWrite(target);
   if (WRITE_COMMANDS.has(command)) {
-    const args = commandWords.slice(1).filter((token) => !token.startsWith("-"));
-    if (["mv", "cp", "ln", "install"].includes(command)) {
-      const dest = args.at(-1);
-      if (dest !== undefined) emitWrite(dest);
+    if (command === "mkdir") {
+      const parsed = parseMkdirInvocation(inner.slice(1));
+      if ("error" in parsed) return parsed.error;
+      for (const dir of parsed.dirs) emitWrite(dir);
+      recordCreatedDirs(parsed.dirs, parsed.parents, state, osHome);
     } else {
-      for (const arg of args) emitWrite(arg);
-    }
-    if (command === "mkdir") recordCreatedDirs(args, state, osHome);
-    if (command === "ln" && commandWords.some((token) => /^-[a-zA-Z]*s/.test(token))) {
-      state.createdLinks.push(...createdSymlinksFor(segment.text, physicalCwd, osHome));
+      const args = inner.slice(1).filter((token) => !token.startsWith("-"));
+      if (["mv", "cp", "ln", "install"].includes(command)) {
+        const dest = args.at(-1);
+        if (dest !== undefined) emitWrite(dest);
+      } else {
+        for (const arg of args) emitWrite(arg);
+      }
+      if (command === "ln" && inner.some((token) => /^-[a-zA-Z]*s/.test(token))) {
+        state.createdLinks.push(...createdSymlinksFor(segment.text, physicalCwd, osHome));
+      }
     }
   }
   if (/(^|\s)sed\s+(-[a-zA-Z]*i|--in-place)/.test(expanded) || /(^|\s)perl\s+-[a-zA-Z]*i/.test(expanded)) {
-    const last = commandWords.at(-1);
+    const last = inner.at(-1);
     if (last !== undefined) emitWrite(last);
   }
   for (const match of expanded.matchAll(/of=("[^"]+"|'[^']+'|\S+)/g)) {
     const raw = match[1]?.replace(/^["']|["']$/g, "");
     if (raw !== undefined) emitWrite(raw);
   }
-  if (INTERPRETER.test(command) && commandWords.some((token) => token === "-c" || token === "-e" || token === "--eval")) {
+  if (INTERPRETER.test(command) && inner.some((token) => token === "-c" || token === "-e" || token === "--eval")) {
     for (const raw of quotedPaths(segment.text)) emitWrite(raw);
   }
 
@@ -374,26 +436,24 @@ function step(
 
   // 改变 cwd 的内建：cd / pushd / popd
   if (command === "cd" || command === "pushd" || command === "popd") {
-    const update = applyCwdCommand(command, commandWords.slice(1), state, osHome);
+    const update = applyCwdCommand(command, inner.slice(1), state, osHome);
     if (typeof update === "string") return update;
     return undefined;
   }
 
   // 嵌套 shell：`bash script` / `bash -c '…'`（子进程：事件保留，状态不回流）
   if (SHELLS.has(command)) {
-    const rest = commandWords.slice(1);
-    const flagWithC = rest.find((token) => /^-[a-zA-Z]*c/.test(token));
-    if (flagWithC !== undefined) {
-      const inner = rest.filter((token) => !token.startsWith("-")).at(0);
-      if (inner === undefined) return "bash -c 缺命令串（fail-closed）";
-      const nested = walkCommand({ command: inner, cwd: physicalCwd, osHome, depth: depth + 1 });
+    const parsedShell = parseShellInvocation(inner.slice(1));
+    if (parsedShell.kind === "error") return parsedShell.reason;
+    if (parsedShell.kind === "none") return undefined;          // --help/--version/交互 shell：不执行命令
+    if (parsedShell.kind === "command") {
+      const nested = walkCommand({ command: parsedShell.inner, cwd: physicalCwd, osHome, depth: depth + 1 });
       if (!nested.ok) return nested.reason;
       events.push(...nested.events);
       scans.push(...nested.scans);
       return undefined;
     }
-    const script = rest.find((token) => !token.startsWith("-"));
-    if (script === undefined) return undefined;                 // 交互 shell：无可执行文件
+    const script = parsedShell.script;
     if (script.includes("$")) return `脚本路径含未展开变量：${script}（fail-closed）`;
     const real = realPathOf(expandCreatedSymlinks(shellLandingPathOf(script, physicalCwd, osHome), state.createdLinks));
     if (real === undefined || !existsSync(real)) return undefined;  // bash 自己也会报 not found
@@ -411,21 +471,41 @@ function step(
   return undefined;
 }
 
-/** `mkdir`（含 `-p`）建出的目录：logical 与 physical 两份（供后续 `cd` 认；M1 的根因就在只认已存在的）。 */
-function recordCreatedDirs(args: readonly string[], state: WalkState, osHome: string): void {
-  for (const arg of args) {
-    if (arg.startsWith("-") || arg.includes("$")) continue;
+/**
+ * `mkdir` 建出的目录：logical 与 physical 两份（供后续 `cd` 认；M1 的根因就在只认已存在的）。
+ *
+ * 真实语义（用户 2026-12-23 收口）：
+ * - `-p`：每一级前缀都建 → 全记；
+ * - 无 `-p`：父不存在（也不在本命令此前建出的目录里）→ 该目录建失败 → **一并不记**；
+ * - 叶子已存在（目录则本来就在；文件则 mkdir 报错）→ 不记为“新建”；
+ * - 选项值（`-m 755` 的 `755`）在 `parseMkdirInvocation` 里已被吃掉，不会走到这里。
+ */
+function recordCreatedDirs(dirs: readonly string[], parents: boolean, state: WalkState, osHome: string): void {
+  for (const arg of dirs) {
+    if (arg.includes("$")) continue;
     const logicalAbs = resolve(shellLandingPathOf(arg, state.logicalPwd, osHome));
     const physicalAbs = resolve(expandCreatedSymlinks(shellLandingPathOf(arg, state.physicalCwd, osHome), state.createdLinks));
     const logicalParts = logicalAbs.split("/").filter((part) => part !== "");
     const physicalParts = physicalAbs.split("/").filter((part) => part !== "");
-    // 记录从根到目标的每一级（`-p` 语义：中间层也建）；根段不记（/var 之类的祖先不是本命令建的）
-    for (let i = 2; i <= logicalParts.length; i += 1) {
+    const recordAt = (i: number): void => {
       const logical = `/${logicalParts.slice(0, i).join("/")}`;
       const tail = logicalParts.length - i;
       const physical = physicalParts.length > tail ? `/${physicalParts.slice(0, physicalParts.length - tail).join("/")}` : physicalAbs;
       if (!state.createdDirs.some((entry) => entry.logical === logical)) state.createdDirs.push({ logical, physical });
+    };
+    if (parents) {
+      for (let i = 2; i <= logicalParts.length; i += 1) recordAt(i);
+      continue;
     }
+    // 无 -p：父必须在盘上、或在本命令此前建出
+    const parentLogical = logicalParts.slice(0, -1).join("/");
+    const parentPath = parentLogical === "" ? "/" : `/${parentLogical}`;
+    const parentKnown = isExistingDirectory(parentPath)
+      || state.createdDirs.some((entry) => entry.logical === parentPath || entry.physical === parentPath);
+    if (!parentKnown) continue;
+    if (isExistingDirectory(logicalAbs)) continue;               // 已存在
+    if (existsSync(logicalAbs)) continue;                        // 同名文件：mkdir 报错
+    recordAt(logicalParts.length);
   }
 }
 
@@ -447,6 +527,77 @@ function createdSymlinksFor(segment: string, cwd: string, osHome: string): Creat
     links.push({ link, target: shellLandingPathOf(source, dirname(link), osHome) });
   }
   return links;
+}
+
+type ShellInvocation =
+  | { kind: "command"; inner: string }
+  | { kind: "script"; script: string }
+  | { kind: "none" }
+  | { kind: "error"; reason: string };
+
+/**
+ * `bash` 的选项解析（getopt 语义）：`-lc` 的 `c` 取**下一个 token** 作命令串；`-o`/`-O` 取一个值；
+ * 不认得的选项 → fail-closed（用户 2026-12-23：`-o pipefail` 被当成命令串是 bug，不是绕）。
+ */
+function parseShellInvocation(args: readonly string[]): ShellInvocation {
+  let i = 0;
+  while (i < args.length) {
+    const token = args[i]!;
+    if (token === "--") {
+      i += 1;
+      return i < args.length ? { kind: "script", script: args[i]! } : { kind: "none" };
+    }
+    if (token.startsWith("--")) {
+      if (["--noprofile", "--norc", "--posix", "--login", "--verbose", "--restricted"].includes(token)) { i += 1; continue; }
+      if (token === "--help" || token === "--version") return { kind: "none" };
+      return { kind: "error", reason: `bash 的选项 ${token} 未建模（fail-closed）` };
+    }
+    if (token.startsWith("-") && token !== "-") {
+      const chars = token.slice(1);
+      let wantsCommand = false;
+      let takesValue = false;
+      for (const ch of chars) {
+        if (ch === "c") wantsCommand = true;
+        else if (ch === "o" || ch === "O") takesValue = true;
+        else if (!"abefhkmnptuvxldi".includes(ch)) {
+          return { kind: "error", reason: `bash 的选项 -${ch} 未建模（fail-closed）` };
+        }
+      }
+      i += 1;
+      if (takesValue) {
+        if (i >= args.length) return { kind: "error", reason: "bash -o/-O 缺值（fail-closed）" };
+        i += 1;
+      }
+      if (wantsCommand) {
+        if (i >= args.length) return { kind: "error", reason: "bash -c 缺命令串（fail-closed）" };
+        return { kind: "command", inner: args[i]! };
+      }
+      continue;
+    }
+    return { kind: "script", script: token };
+  }
+  return { kind: "none" };
+}
+
+/** `mkdir` 的选项解析：`-p`/`--parents`；`-m/--mode` 取一个值（不是目录）；不认得的选项 → fail-closed。 */
+function parseMkdirInvocation(args: readonly string[]): { dirs: string[]; parents: boolean } | { error: string } {
+  const dirs: string[] = [];
+  let parents = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (token === "--") { dirs.push(...args.slice(i + 1)); break; }
+    if (token === "-p" || token === "--parents") { parents = true; continue; }
+    if (token === "-v" || token === "--verbose") continue;
+    if (token === "-m" || token === "--mode") {
+      if (i + 1 >= args.length) return { error: "mkdir -m 缺值（fail-closed）" };
+      i += 1;
+      continue;
+    }
+    if (/^-m./.test(token) || token.startsWith("--mode=")) continue;
+    if (token.startsWith("-")) return { error: `mkdir 的选项 ${token} 未建模（fail-closed）` };
+    dirs.push(token);
+  }
+  return { dirs, parents };
 }
 
 /** `cd` / `pushd` / `popd`：复刻 bash 默认 logical 语义；无法建模的变体 fail-closed。 */
@@ -490,6 +641,8 @@ function applyCwdCommand(command: string, args: readonly string[], state: WalkSt
     target = positionals[0]!;
   }
   if (target.includes("$")) return `cd 到变量/命令展开的路径（${target}）未建模（fail-closed）`;
+  // 用户 2026-12-23：cwd 变更目标必须是字面路径——`cd d*` 这类 glob 正常人不写
+  if (/[*?\[\]{}]/.test(target)) return `cd 目标含 glob（${target}）（fail-closed）`;
   if (target === "-") {
     if (state.oldPwd === undefined) return undefined;            // OLDPWD 未设：cd 失败
     target = state.oldPwd;
