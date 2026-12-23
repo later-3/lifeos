@@ -202,7 +202,7 @@
 | 区 | 内容 |
 |---|---|
 | `preamble` | `identity.md`（包 `<lifeos_identity>`）→ **替换** Pi 默认的"编码 agent"前言 |
-| `lifeos_interaction_harness` | 协议正文 · 协议目录说明 · **规范层**（Agent 本身 → 共享 workspace → 共享项目 → Agent × 项目 → Task，逐层追加）· **当前 Task 的 `AGENTS.md` 与 `task.md`** 与类型规则（`task-types/<类型>/AGENTS.md`，只有指针指向的那一个）· **说明文件索引**（只列位置与内容，不注入正文）· 项目仓库 `AGENTS.md`（外部项目）。记忆规则并入协议 §3.11，不再单独注入 |
+| `lifeos_interaction_harness` | 协议正文 · 协议目录说明 · **规范层**（共享 workspace → **Agent 默认 workspace** → 共享项目 → feature → Agent × 项目 → Task，逐层追加；`specRoots` 在 `src/assembly.ts`，2026-12-23 补了「Agent 默认 workspace」）· **当前 Task 的 `AGENTS.md` 与 `task.md`** 与类型规则（`task-types/<类型>/AGENTS.md`，只有指针指向的那一个）· **说明文件索引**（只列位置与内容，不注入正文）· 项目仓库 `AGENTS.md`（外部项目）。记忆规则并入协议 §3.11，不再单独注入 |
 | `lifeos_current_speaker` | 本轮发起方身份（Task 0014）：每轮从最新 `lifeos_turn_origin` 重算；Agent 轮带任务归属（Task 0052）：back 回执透传执行者当时的 `initiatorTaskId`，显示「· 回执自 task NNNN」，缺省不显示不猜；派活轮（Agent 轮且非回执）带回执要求（工具-120 · Task 0031）：`expectsReceipt` 为 required 写「完成后必须 back」，none/老 origin 写「不要求 + OR 判定」——两种情况都写，回执轮（`receipt:true`）不写；**定时任务轮（`kind:"schedule"`，T1）**写「本轮由定时任务触发……不是用户本人、也不是 Agent 派活；不要向发起方发回执（没有回执地址）；按消息里给出的 schedules.md 执行」，不渲染任何回执要求句与「另一个 Agent」措辞 |
 | `tools` / `rules` | Pi 默认渲染结果**原样回填**（不手写，自动跟随 Pi 更新）；`<docs>` 有意舍弃 |
 
@@ -212,7 +212,8 @@
 **Pi 的上下文文件读取已显式关闭**（`createHostedResourceLoader({ noContextFiles: true })`，2026-10-18 用户定）：Pi 默认会把 cwd **及其所有父目录**的 `AGENTS.md`/`CLAUDE.md` 读进 `<project_context>` 区——「向上继承父目录规范」不是我们的设计。项目规范只走我们自己的通道（写进 harness 区，标题里标了来源，可反查）：
   ① `agents/<id>/projects/<pid>/AGENTS.md`＝**Agent 私有约定**（这个 Agent 对这个项目的规定）；
   ② `<项目目录>/AGENTS.md`＝**项目公共约定**（外部项目才读，**只读项目目录自己这一份，不继承父目录**）。
-  ③ `specs/`＝**规范层**：`src/assembly.ts` 读 `specs/index.json`，按共享 workspace → 项目共享 → Agent 私有 workspace → Agent × 项目 → Task 顺序追加；只加载当前项目可见的层，不覆盖。
+  ③ `specs/`＝**规范层**：`src/assembly.ts` 读 `specs/index.json`，按 **共享 workspace → Agent 默认 workspace（`agents/<id>/projects/workspace/specs`，仅 `pid ≠ workspace`）→ 共享项目 → feature → Agent × 项目 → Task** 顺序追加；只加载当前项目可见的层，不覆盖，同一份正文只加载一次。
+  **2026-12-23（Task 0008）补**：此前 `specRoots` 缺「Agent 默认 workspace」这一层，于是协议 §4.4 说「Agent 跨项目的经验也放在这里」的位置**装配不读**——写在 `agents/<id>/projects/workspace/specs/` 的规范只在 `pid=workspace` 的会话里生效。现已补上（`pid=workspace` 时不加：与「Agent × 项目 workspace」同目录，靠 `seenSpecs` 去重也只出现一次）。
 
 注意（事实）：注入发生在**每次 run 开始时**；run 结束后 `session.systemPrompt` getter 回落到默认基准——要查"那一轮到底注入了什么"，看会话 JSONL 的 system 条目。
 
