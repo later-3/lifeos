@@ -32,6 +32,11 @@
 //
 // 每个通道是否真生效**不写在 `Decision` 里**，而是规则自己声明 `channels`（`enforced` / `planned`）；
 // `test/path-channels.test.mjs` 对"规则 × 通道"跑真实入口，声明 enforced 而实测放行 = 红（A3）。
+//
+// ## 可写前缀（coder 0007）
+//
+// 写守卫判据 ④「哪些主区位置不经合并也能写」的放行来源也在本文件：`WRITABLE_PREFIXES` + 本表对主体给 `rw` 的行，
+// 经 `writableAreaOf()` 一个入口查。**不问 git 的忽略表**（授权判据的输入分级，见该节注释）。
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
@@ -423,6 +428,119 @@ export function pathPolicy(
     allowed: false,
     reason: `path policy: ${resource.path} 命中规则 ${best.rule.id}（${mode}）—— ${best.rule.why}`,
   };
+}
+
+/* ───────────────────────── 可写前缀（写守卫判据 ④ 的静态表 · coder 0007） ───────────────────────── */
+
+/**
+ * 可写前缀 —— **主区里不经合并也可以写的位置**，声明在代码里（写守卫 `decideWrite` 判据 ④ 的放行来源）。
+ *
+ * ## 为什么是代码里的表，而不是"git 看不看得见"——授权判据的输入分级
+ *
+ * 判据 ④ 原来是「git 完全看不见（ignored 且未 tracked）→ 允许」，实现是 spawn `git check-ignore`。
+ * "看不看得见"由忽略表决定，而忽略表有四个来源，**全在 Agent 可写位置**：工作区 `.gitignore`、
+ * `.git/config` 的 `core.excludesFile`、`.git/worktrees/<n>/config.worktree`、`.git/info/exclude`
+ * （沙箱 profile 明确放行 git 元数据目录，否则没有 Agent 能提交）。实测（reviewer 2026-12-22，
+ * `reviewer/lifeos/f-b75pwn5nnrer/0003` §2.1-④）：一条 `git config core.excludesFile <f>` 就能让
+ * `projects/<pid>/knowledge/x.md`、`agents/<别的 agent>/specs/x.md` 从拒变放行——用被守卫方随便能改的事实做放行决定。
+ *
+ * 两条规则（本表与 `write-guard.ts` 共同遵守）：
+ * - **放行方向的输入必须在信任边界内**——边界 = 进程内的代码。哪些位置可写，只由本表、
+ *   `PATH_RULES` 的 `rw` 行、`worktree-mount.ts` 说了算；
+ * - **收紧方向的输入可以从边界外读**：目标在主区索引里（tracked；`git ls-files`，忽略表影响不到它）→ 仍拒。
+ *   被守卫方最多让自己少一项权利，换不到新权利。
+ *
+ * ## 行从哪来、锚定怎么定（2026-12-23 从模板 `.gitignore` 逐条反推；A 级 = 源码用点或真家目录实测）
+ *
+ * - 只收"承担『允许写』语义"的忽略项：外部克隆、临时目录、运行日志、过程证据、依赖与虚拟环境；
+ * - 受保护的忽略项（config / state / backup / users / sessions / 记忆运行时）**不进本表**——它们在 `PATH_RULES` 里，
+ *   对 owner 的写权限由下面的"规则派生"给出，不在这里再写一遍；
+ * - OS 与程序的产物（`.DS_Store`、`attachments/`、`cache/`、散落的 `*.log`）没有 Agent 写入方（全仓 `join(…)` 用点为零）
+ *   → 不进表（旧判据下是顺带放行的，现在拒）；
+ * - 锚定跟证据走：实测只出现在家目录根的就锚在根（`tmp/**`、`logs/**`、`venv-mlx/**`、`reference/**`）；
+ *   工具目录下也会出现的就不锚（`.venv` / `node_modules` / `__pycache__` 三个目录名，任意深度）。
+ *   `reference/**` 只锚在根还有一条实测理由：真家目录那份 `.gitignore` 的 `reference/` 没带前导斜杠，
+ *   把 `projects/<pid>/specs/reference/*.md` 两份规范正文也忽略了——它们在旧判据下成了"看不见"（可写），不该是。
+ *
+ * ## 加一行之前必须回答
+ *
+ * 1. 谁在写它？（A 级证据：源码 `join(…)` 用点，或 `ls-files --others --ignored` 的实测条目）
+ * 2. 它是不是已经被 `PATH_RULES` 保护？（受保护先于可写，见 `writableAreaOf`；同时命中时必须拒）
+ * 3. 它在模板 `.gitignore` 里真被忽略吗？没被忽略的位置写进去会变成主区的未跟踪文件 → `git status` 变脏、
+ *    合并被 `main-dirty` 拒。
+ *
+ * 结构测试：`test/authorize-static.test.mjs`（判据 ④ 路径上不得再出现忽略表的任何来源）。
+ */
+export type WritablePrefix = {
+  /** 命中后的标识（规则派生的行是 `rule:<规则 id>`）；测试与诊断按它说"被哪条前缀放行"。 */
+  id: string;
+  /** POSIX 通配，语法同 `PathRule.pattern`；**相对 LIFEOS home**（判据 ④ 只管家目录仓，家目录之外一律不算）。 */
+  pattern: string;
+  /** 人话理由 + 证据级别（A = 有参考实现/实测，B = 推断）。 */
+  why: string;
+};
+
+export const WRITABLE_PREFIXES: readonly WritablePrefix[] = [
+  { id: "reference", pattern: "reference/**",
+    why: "外部参考克隆的唯一根（协议 §5.4；模板 .gitignore 的 `/reference/` 行；A 级：真家目录实测 969 条）" },
+  { id: "tmp", pattern: "tmp/**",
+    why: "临时目录（模板 .gitignore 的 `tmp/` 行；A 级：程序只写根——reclaim.ts:335、review.ts:247；真家目录实测 35,569 条全在根、嵌套 0 条）" },
+  { id: "logs", pattern: "logs/**",
+    why: "运行日志（模板 .gitignore 的 `logs/` 行；A 级：logging.ts:13-18 只写根；嵌套的 logs/ 只出现在 evidence 克隆与记忆运行时里）" },
+  { id: "task-evidence", pattern: "**/tasks/*/evidence/**",
+    why: "Task 的过程证据（协议 §3.7「过程证据」；模板 .gitignore 的 `**/tasks/*/evidence/` 行；A 级：真家目录实测 16,504 条）。里面 add -f 跟踪的 .md 仍由「未 tracked」那一半拦" },
+  { id: "task-refs", pattern: "**/tasks/*/refs/**", why: "Task 的过程资料（模板 .gitignore 的 `**/tasks/*/refs/` 行）" },
+  { id: "task-shots", pattern: "**/tasks/*/shots/**", why: "Task 的截图（模板 .gitignore 的 `**/tasks/*/shots/` 行）" },
+  { id: "node-modules", pattern: "**/node_modules/**",
+    why: "Node 依赖（模板 .gitignore 的 `**/node_modules/` 行；工具目录下也会出现，不锚）" },
+  { id: "venv", pattern: "**/.venv/**",
+    why: "Python 虚拟环境（模板 .gitignore 的 `**/.venv/` 行；A 级：真家目录实测 5,000 条，含 agents/<a>/projects/<p>/tools/<t>/.venv/，不锚）" },
+  { id: "pycache", pattern: "**/__pycache__/**", why: "Python 字节码缓存（模板 .gitignore 的 `**/__pycache__/` 行）" },
+  { id: "venv-mlx", pattern: "venv-mlx/**",
+    why: "MLX 虚拟环境（模板 .gitignore 的 `venv-mlx/` 行；A 级：真家目录实测 1,905 条全在根）" },
+];
+
+/**
+ * 规则派生的可写前缀：`PATH_RULES` 里对该主体**明确给 `rw`** 的行。
+ * 那是从受保护区里划出来的写面——表说"这个主体可以读写"，写守卫就得真能写（`test/write-guard.test.mjs` A1 的口径：
+ * 「主人写 config 按表放行（owner: rw）」）。派生而不抄写：加一条 `rw` 划出行，可写面自动跟上，
+ * 不需要有人记得来这儿补第二遍。对 agent 今天只有 `ext-state`；对 owner 是 config / state / users / backup / memory 一族。
+ */
+export function grantedPrefixesOf(subject: PathSubject, rules: readonly PathRule[] = PATH_RULES): WritablePrefix[] {
+  return rules
+    .filter((rule) => rule.allow[subject.kind] === "rw")
+    .map((rule) => ({ id: `rule:${rule.id}`, pattern: rule.pattern, why: rule.why }));
+}
+
+/**
+ * 目标落在哪个可写区域（没命中 → undefined）。写守卫判据 ④ 的**唯一查表入口**。
+ *
+ * **受保护先于可写，构造上成立，不靠调用顺序**：先按该主体过一遍 `pathPolicy`，拒就直接算"不可写"——
+ * 同一条路径同时命中受保护规则与可写前缀时（`backup/**` 既是规则又被注入成前缀），结果必须是拒。
+ * 多条前缀命中时取最具体的一条（同分按 id 字典序），结果与表序无关。
+ * 家目录之外一律 undefined；相对路径 fail-closed。
+ */
+export function writableAreaOf(
+  subject: PathSubject,
+  target: string,
+  opts: { home?: string; prefixes?: readonly WritablePrefix[]; rules?: readonly PathRule[] } = {},
+): WritablePrefix | undefined {
+  const home = opts.home ?? resolveHome();
+  const rules = opts.rules ?? PATH_RULES;
+  if (!pathPolicy(subject, "write", { path: target }, { home, rules }).allowed) return undefined;
+  const relative = homeRelative(target, home);
+  if (relative === undefined) return undefined;
+  const segments = relative === "" ? [] : relative.split("/");
+  let best: { prefix: WritablePrefix; specificity: number } | undefined;
+  for (const prefix of [...(opts.prefixes ?? WRITABLE_PREFIXES), ...grantedPrefixesOf(subject, rules)]) {
+    if (matchPattern(prefix.pattern, segments) === undefined) continue;
+    const specificity = patternSpecificity(prefix.pattern);
+    if (best === undefined || specificity > best.specificity
+      || (specificity === best.specificity && prefix.id < best.prefix.id)) {
+      best = { prefix, specificity };
+    }
+  }
+  return best?.prefix;
 }
 
 /**

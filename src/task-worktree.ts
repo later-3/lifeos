@@ -113,8 +113,8 @@ async function git(cwd: string, args: string[], maxBuffer = 16 * 1024 * 1024): P
  * 判据与 `home-check.ts` 的「从别处来的检出」**同一件事**，所以实现只在这里一份：
  * 有机器可读 marker（`.lifeos-worktree.json`）**或**有 `.git`（worktree 的 `.git` 是文件）。
  *
- * 为什么写入守卫需要它（Task 0004 · P4 修补）：`.lifeos/.gitignore:16-17` 忽略了
- * `** /tasks/<NNNN>/home/` 与 `** /tasks/<NNNN>/repo/`，所以"git 看不见"会把**伪造的工作区**也放行——
+ * 为什么写入守卫需要它（Task 0004 · P4 修补）：`** /tasks/<NNNN>/home/` 与 `** /tasks/<NNNN>/repo/`
+ * 是工作区挂载点，写入守卫的判据 ④（挂载点内部 → 允许，coder 0007 起不再靠"git 看不见"）会把**伪造的工作区**也放行——
  * 而 Pi 的 `write` 会 `mkdir -p` 父目录（`tools/write.ts:63-66`），主区里真会长出一份假树；
  * 随后 `taskDocRootOf`（只看 `task.md` 在不在，`task-doc-path.ts:27-31`）就把装配读根切过去，
  * 而那份假树没有分支、没有检视源。

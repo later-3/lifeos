@@ -186,7 +186,7 @@ test("G6 相对路径按 cwd 解析（不能靠相对路径绕过）", async () 
 test("G7 路径机制：logs/（未受保护）仍放行；state/ 归声明表 → 拒（0063 的行为变更，理由带 rule id）", async () => {
   const home = await gitHome();
   const task = await taskWithWorktrees(home);
-  // logs/ 不在 PATH_RULES 里、且在 .gitignore 中未 tracked → 判据④ 放行（程序/工具写的结果）
+  // logs/ 不在 PATH_RULES 里，且是声明表里的可写前缀（authorize/path.ts 的 WRITABLE_PREFIXES）→ 判据④ 放行（程序/工具写的结果）
   assert.deepEqual(await decide(home, task.id, join(home, "logs", "backend-2026-11-20.jsonl")), { allow: true });
   // state/ 进表（0063 拍板：agent none）→ 拒，理由必须能看出是哪条规则
   const denied = await decide(home, task.id, join(home, "state", "session-views.json"));
@@ -373,7 +373,7 @@ test("E3 扩展：没有 Task 指针时不误伤只读操作，但主区文档�
   assert.equal(blocked?.block, true, "主区文档（tracked）必须拒");
   assert.match(blocked.reason, /没有 Task 指针/);
   const ok = await handler({ toolName: "write", input: { path: join(home, "reference", "clone", "a.ts"), content: "x" } }, sessionCtx(home));
-  assert.equal(ok, undefined, "git 看不见的路径不该拦");
+  assert.equal(ok, undefined, "声明表里的可写前缀（reference/）不该拦");
 });
 
 // ── 0067 · A1：写方向的路径主体 = 这一轮的真实主体（不再写死 agent）──────────
@@ -431,8 +431,8 @@ test("G8 判据 4 的副作用：写**别的 Task 的工作区**也放行（因�
 
   // 为什么这是"对"的（用户 2026-11-19 口径）：
   // 「这样 agent 可以写任意的 task 下面的 worktree，但改动都是在 task 下面，这样合并都是以 task 为粒度的」
-  // 所以放行符合口径；但它**不是判据 1 给的**，是判据 4（git 看不见）顺带给的——
-  // 因为 `.lifeos/.gitignore:30-31` 忽略了 `**/tasks/*/home/` 与 `**/tasks/*/repo/`。
+  // 所以放行符合口径；但它**不是判据 1 给的**，是判据 4（工作区挂载点内部）给的（coder 0007 起；此前靠"git 看不见"顺带给）——
+  // `**/tasks/*/home/` 与 `**/tasks/*/repo/` 由 worktreeMountOf 结构化识别，再过"注册过 + 范围内"两道闸。
   // 锁住它：将来若改成"只许写当前 Task 的工作区"，这条会红，逼人回来重新裁决。
   assert.deepEqual(await decide(home, current.id, join(other.docPath, "x.md")), { allow: true });
   // 同一条工作区里的另一个位置（`workspace` 项目没有 repo/，所以用 home 工作区内的共享层）
@@ -441,21 +441,24 @@ test("G8 判据 4 的副作用：写**别的 Task 的工作区**也放行（因�
     { allow: true },
   );
 
-  // 但主区里那个 Task 的**文档**（它不是 git 看不见的）必须拒
+  // 但主区里那个 Task 的**文档**（tracked，且不在可写区域里）必须拒
   assert.equal((await decide(home, current.id, join(other.path, "log.md"))).allow, false);
 });
 
-test("G9 判据 3 必须先于判据 4：config/ 在 .gitignore 里，靠顺序才拦得住", async () => {
+test("G9 受保护先于可写：config/ 在 .gitignore 里，但不在可写区域表里 → 拒，理由带 rule id（0063 的声明表仍是唯一判据）", async () => {
   const home = await gitHome();
   const task = await taskWithWorktrees(home);
-  // 前提：config/ 确实被 git 忽略（所以判据 4 本来会放行它）
+  // 前提仍然成立：config/ 确实被 git 忽略（旧判据 4 会因此放行它）。现在判据 4 不问忽略表；
+  // 而且“受保护先于可写”在查表入口里构造成立（把受保护前缀注入成可写行仍拒，见 authorize-static 的 W2）。
   const ignored = await run("git", ["-C", home, "check-ignore", "-q", join(home, "config", "models.json")], { timeout: 30_000 })
     .then(() => true, () => false);
-  assert.equal(ignored, true, "前提：config/ 在 .gitignore 里（因此判据 4 会放行它，必须靠判据 3 拦）");
-  assert.equal((await decide(home, task.id, join(home, "config", "models.json"))).allow, false);
+  assert.equal(ignored, true, "前提：config/ 在 .gitignore 里（旧判据 4 会放行它）");
+  const denied = await decide(home, task.id, join(home, "config", "models.json"));
+  assert.equal(denied.allow, false);
+  assert.match(denied.reason, /命中规则 config/, "拒绝理由要点名被哪条规则拒的");
 });
 
-test("G10 内存 tracked Set 是**性能层**：命中它时不 spawn git check-ignore（否则每次多 10.9ms）", async () => {
+test("G10 tracked 那一半不问忽略表：可写前缀下的 tracked 文件拒、未 tracked 的放行（全程不 spawn check-ignore，见 authorize-static 的 S1）", async () => {
   const home = await gitHome();
   await mkdir(join(home, "reference"), { recursive: true });
   await writeFile(join(home, "reference", "AGENTS.md"), "# reference\n", "utf8");
@@ -463,25 +466,16 @@ test("G10 内存 tracked Set 是**性能层**：命中它时不 spawn git check-
   await git(home, ["commit", "-q", "-m", "add -f"]);
   resetWriteGuardCaches();
   const task = await taskWithWorktrees(home);
-  await trackedFilesOf(home);            // 预热（加载 Set 本身会 spawn 一次 ls-files，不计入本计数器）
+  await trackedFilesOf(home);            // 预热（加载 Set 会 spawn 一次 ls-files——判据 4 现在只剩这一趟 git）
 
-  const before = writeGuardStats.checkIgnoreCalls;
-  const verdict = await decide(home, task.id, join(home, "reference", "AGENTS.md"));
-  assert.equal(verdict.allow, false, "tracked 文件必须拒");
-  assert.equal(
-    writeGuardStats.checkIgnoreCalls, before,
-    "命中内存 Set 时**不该**再 spawn git check-ignore（这层是性能优化；去掉行为不变但每次多 10.9ms）",
-  );
-
-  // 未 tracked 且被忽略的路径才需要问 git
-  const second = writeGuardStats.checkIgnoreCalls;
-  await decide(home, task.id, join(home, "reference", "clone", "a.ts"));
-  assert.equal(writeGuardStats.checkIgnoreCalls, second + 1, "未命中的路径必须问 git");
+  assert.equal((await decide(home, task.id, join(home, "reference", "AGENTS.md"))).allow, false, "tracked 文件必须拒");
+  assert.deepEqual(await decide(home, task.id, join(home, "reference", "clone", "a.ts")), { allow: true },
+    "同一前缀下未 tracked 的放行（“刚被跟踪的 30 秒内”那个窗口由 resetWriteGuardCaches 收口，见 M1）");
 });
 
 // ── reviewer 核出的两处漏（2026-11-19 第四轮补）────────────────────────────
 //
-// 阻塞级：判据 ④「git 看不见」会因为 `.lifeos/.gitignore:16` 忽略 `**/tasks/*/home/`
+// 阻塞级：判据 ④ 会放行 `**/tasks/*/home/` 下的路径（工作区挂载点内部），
 // 而放行"伪造一个工作区"——Pi 的 write 会 mkdir -p 父目录，于是主区真出现
 // `<B>/home/agents/.../task.md`，随后 `taskDocRootOf`（只看文件存在，`task-doc-path.ts:27-31`）
 // 就把 B 的装配读根静默切过去；那份假树没有分支、没有检视源。

@@ -202,6 +202,38 @@ profile **由同一张 `PATH_RULES` 生成**（`src/sandbox/profile.ts`）——
   `test/sandbox-e2e.test.mjs` 真跑 A1（python 读 config 失败）、A2（外网被拒/loopback 通）、
   A3（`git status`/`node -e` 正常）、A9（agent 读 `~/.ssh` 拒；guest 读 cwd 可以、读 LIFEOS 其它拒）。
 
+### 6c.3 写守卫判据 ④：可写前缀是代码里的声明表（coder 0007 · 2026-12-23）
+
+**事实**：`write-guard.ts` 的 `decideWrite` 第 ④ 条「非主区内容 → 允许」**不再问 git 的忽略表**。放行来源只有两类，都在代码里：
+
+| 类 | 判据 | 闸 |
+|---|---|---|
+| (a) 工作区挂载点内部 | `worktreeMountOf(target)`（`src/worktree-mount.ts`，唯一判据） | 必须是注册过的工作区 + 在该挂载点允许的范围内（N1/N2/R1–R3） |
+| (b) 声明表的可写前缀 | `writableAreaOf(subject, target, { home })`（`src/authorize/path.ts`）= `WRITABLE_PREFIXES` ∪ `PATH_RULES` 里对该主体给 `rw` 的行 | 受保护先于可写（函数内构造成立，不靠调用顺序） |
+
+两类都再加一道**收紧方向**的输入：目标在主区索引里（tracked，`git ls-files`）→ 仍拒（`reference/AGENTS.md` 这类 `add -f` 跟踪的主区文档）。
+
+**为什么**（授权判据的输入分级）：旧判据是「`git check-ignore` 说被忽略且未 tracked → 允许」，而忽略表的四个来源
+（工作区 `.gitignore` · `.git/config` 的 `core.excludesFile` · `.git/worktrees/<n>/config.worktree` · `.git/info/exclude`）
+全在 Agent 可写位置——reviewer 实测一条 `git config core.excludesFile <f>` 就能让 `projects/<pid>/knowledge/x.md`、
+`agents/<别的 agent>/specs/x.md` 从拒变放行（`reviewer/lifeos/f-b75pwn5nnrer/0003` §2.1-④；案例 C552）。
+规则：**放行方向的输入必须在信任边界内（= 代码）；收紧方向的输入才可以读边界外的事实**。
+
+**边界（诚实写清）**：
+- 挂载点 (a) 不能写成文本模式：`**/*/{home,repo,worktree}/**` 比 `worktreeMountOf` 宽，`knowledge/x/home/evil.md` 会绕过两道闸；
+- 判据 ④ 只管家目录仓，家目录之外一律不算（`worktreeMountOf` 是纯路径判定）；
+- 顺带收紧的（旧判据下是"顺带放行"的）：OS/程序产物（`.DS_Store`、`attachments/`、`cache/`、散落的 `*.log`、`.commitmsg-*`）、
+  非家目录根的嵌套 `state/` 与 `config/`、不在 `PATH_RULES` 形状里的 `projects/<pid>/sessions/`、`projects/<pid>/specs/reference/`（真家目录 `.gitignore` 漂移所致）；
+- 对 **owner** 的可写面 = 声明前缀 ∪ `PATH_RULES` 的 owner-`rw` 行（config / state / users / backup / memory 一族）。其中 `users/**`、
+  `agents/*/memory/**` 里**新建的未跟踪文件**旧判据拒（没被忽略）、现在放行（tracked 的仍拒）——可见、会弄脏主区，不是静默旁路；
+- `lifeos_snapshot` 的 D9 自检同病同治：读 `<home>/.gitignore` 文本（`gitignoreIgnoresDir`，只认恰好忽略该目录的四种写法），不经 git；
+  `lifeos_git_rm` 的 `trackedOf`（`git ls-files -- <路径>`，只读索引）不受忽略表影响，已核无影响（`test/git-rm.test.mjs` X1）。
+
+**加一行可写前缀之前必须回答**（写在 `authorize/path.ts` 该节注释里；W5 把第 3 条做成机器判据）：谁在写它（A 级证据）· 是否已被 `PATH_RULES` 保护 · 是否真被模板 `.gitignore` 忽略。
+
+**怎么验**：`test/authorize-static.test.mjs`——S 组结构（判据路径的代码里不得出现忽略表来源；用 TypeScript 解析器去注释，S0 自检测量通道）、
+A 组攻击复现（四个来源真改掉仍拒）、W 组表自洽。既有对照：`test/write-guard.test.mjs` G3/G3b/G8/G9/G10/N1–N5/M1/R1–R7/A1。
+
 ## 6d 生效性（D3）
 
 - **禁用用户**：`status=disabled` 与"吊销该用户全部 `guest_tokens` / `user_sessions`"在**同一事务**；

@@ -87,7 +87,7 @@ export type SnapshotIgnore = { state: "ignored" | "missing" | "not-a-repo" };
 
 const runGit = promisify(execFile);
 
-/** git 子进程的退出码（`check-ignore -q`：0 = 被忽略、1 = 未忽略、128 = 不是仓/出错）。 */
+/** git 子进程的退出码（只用来答"这里是不是 git 仓"：0 = 是；非 0 = 不是仓/出错）。 */
 async function gitExit(cwd: string, args: string[]): Promise<number> {
   try {
     await runGit("git", ["-C", cwd, ...args], { timeout: 15_000 });
@@ -101,12 +101,50 @@ async function gitExit(cwd: string, args: string[]): Promise<number> {
 /**
  * D9：真家目录的 `.gitignore` 不会从模板同步过来（`home.ts:76` create-only、`home-sync.ts:32` 不收根 dotfile），
  * 而 `archiveIfDirty` 在建 Task 时把家目录的未跟踪文件**静默提交**——快照一旦没被忽略，manifest 就会进仓历史。
- * 判据用 git 自己的 `check-ignore`（与忽略规则同一实现，不另写一套 glob）。
+/** 快照目录名（家目录根下；`.gitignore` 那一行写的就是它）。 */
+const SNAPSHOT_DIR = "backup";
+
+/**
+ * `<home>/.gitignore` 的文本是否忽略家目录根下的 `<name>/` 目录（纯函数，**不经 git**）。
+ *
+ * 只认"恰好忽略这个目录"的四种写法（`name` `name/` `/name` `/name/`），同一文件内**最后一条**命中的行说了算
+ * （与 gitignore 的 last-match 一致：后面的 `!name/` 会撤销）。通配、`name/**`、别的锚定一律不认 → false。
+ *
+ * 为什么不认全（fail-closed）：调用方的补救文案就是"加一行 `name/`"；认不出更花的写法只会更严（拒 apply），
+ * 不会放水。
+ */
+export function gitignoreIgnoresDir(text: string, name: string): boolean {
+  const forms = new Set([name, `${name}/`, `/${name}`, `/${name}/`]);
+  let ignored = false;
+  for (const raw of text.split("\n")) {
+    // 行尾空格除非反斜杠转义否则不算模式的一部分（gitignore 的规则）；`\r` 防 CRLF。
+    const line = raw.replace(/\r$/, "").replace(/(?<!\\)\s+$/, "");
+    if (line === "" || line.startsWith("#")) continue;
+    const negated = line.startsWith("!");
+    if (!forms.has(negated ? line.slice(1) : line)) continue;
+    ignored = !negated;
+  }
+  return ignored;
+}
+
+/**
+ * D9：真家目录的 `.gitignore` 不会从模板同步过来（`home.ts:76` create-only、`home-sync.ts:32` 不收根 dotfile），
+ * 而 `archiveIfDirty` 在建 Task 时把家目录的未跟踪文件**静默提交**——快照一旦没被忽略，manifest 就会进仓历史。
+ *
+ * 判据**不经 git**（coder 0007）：直接读 `<home>/.gitignore` 的文本，不跑 `git check-ignore`。
+ * 为什么：`check-ignore` 答的是四个来源的合成结果，其中三个（`core.excludesFile` · `config.worktree` · `info/exclude`）
+ * 在 Agent 可写位置（沙箱 profile 明确放行 git 元数据目录）——Agent 设一条 excludesFile 就能让自检"过"，
+ * 而那不是 D9 要的答案。D9 问的是"**耐久、可检视**的那行规则在不在"：`.gitignore` 是家目录仓里被跟踪的文件，
+ * 改它要经过合并；`info/exclude` 与 excludesFile 既不入库也不进任何 diff。
+ *
+ * "是不是 git 仓"仍然问 git（`rev-parse`）：这不是忽略表的事，配置也伪造不出"不是仓"（要让 git 报错得把 config
+ * 改坏，那会让 status/merge 一起失败，不是静默旁路）；不用 `.git` 的存在性替代，是因为家目录可能是某个上层仓的子目录。
  */
 export async function ignoreStateOf(home: string): Promise<SnapshotIgnore> {
   const inside = await gitExit(home, ["rev-parse", "--is-inside-work-tree"]);
   if (inside !== 0) return { state: "not-a-repo" };
-  return { state: (await gitExit(home, ["check-ignore", "-q", "backup/"])) === 0 ? "ignored" : "missing" };
+  const text = await fs.readFile(join(home, ".gitignore"), "utf8").catch(() => undefined);
+  return { state: text !== undefined && gitignoreIgnoresDir(text, SNAPSHOT_DIR) ? "ignored" : "missing" };
 }
 
 export type SnapshotSkip = { path: string; reason: string };
