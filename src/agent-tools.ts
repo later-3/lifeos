@@ -73,6 +73,8 @@ import { effectiveToolsOf, GRANT_TOOL_NAME, LIFEOS_TOOL_NAMES } from "./tool-pol
 import { setAgentToolGrants } from "./tool-grants.ts";
 import { mergeTask } from "./task-merge.ts";
 import { gitRm } from "./task-git-rm.ts";
+import { runSnapshot, snapshotAuditDetail } from "./snapshot.ts";
+import { reclaimAuditDetail, runReclaim, validateReclaimRequest } from "./reclaim.ts";
 import { findEntry, isMediaId, readCatalog, readMediaBytes, searchEntries, type MediaEntry } from "./media.ts";
 import { setAgentAvatar } from "./avatar.ts";
 import {
@@ -1690,6 +1692,119 @@ export function createAgentTools(ctx: ToolContext) {
           ownerId, projectId: ownerProject, featureId: entry.featureId, taskId,
           status: result.status, apply: params.apply === true, committed: result.committed === true,
         },
+      });
+      return { content: [{ type: "text" as const, text: result.message }], details: result };
+    },
+  });
+
+  /**
+   * `lifeos_snapshot`（P3′ · feature f-b75pwn5nnrer）：四类运行数据的全量快照 + 五步换链。
+   *
+   * 业务全在 `src/snapshot.ts`（同一份实现将来给 HTTP / 脚本用），这里只是外壳（backend 2.6）：
+   * 参数 + 审计 + 把结果原样回报。**dry-run 缺省**（与 privileged-actions 的纪律一致）。
+   */
+  const snapshotTool = defineTool({
+    name: "lifeos_snapshot",
+    label: "Back up Life OS runtime data (dry-run by default)",
+    description:
+      "Copy the four kinds of runtime data that are **not in git and cannot be rebuilt** — "
+      + "`agents/*/projects/*/sessions/`, `state/`, the four memory roots, `config/` — into "
+      + "`backup/<purpose>/<YYYYMMDD-HHMMSS>/` and publish it as `<purpose>/latest` (a **relative** symlink). "
+      + "Every SQLite file goes through `VACUUM INTO` (a live WAL database must never be copied by cp). "
+      + "The chain is: write `.tmp-<ts>/` → verify (per-file size + integrity_check + last-line parse) → "
+      + "rename to `<ts>/` → symlink `latest.new` → rename to `latest`, so a crash never breaks the previous `latest`. "
+      + "Nothing is hard-linked and nothing is incremental (sessions are append-only). "
+      + "**Dry-run by default** (`apply:false`): lists the four classes, bytes, space check and leftovers, and changes nothing. "
+      + "It also checks with `git check-ignore` that the home repo ignores `backup/`: if it does not, the dry-run says so and "
+      + "`apply` is refused (otherwise a task-worktree archive would silently commit the snapshot manifest into the home repo).",
+    promptSnippet: "Back up runtime data (sessions/state/memory/config) into backup/<purpose>; dry-run by default",
+    promptGuidelines: [
+      "Call it without apply first and show the user the counts and the space check; only apply when they asked for a backup.",
+      "It never deletes other snapshots; `replace:true` keeps only the new snapshot of the same purpose.",
+      "If it reports `drifted` files, the snapshot is still usable — those session files were appended or atomically rewritten while being copied.",
+      "If it reports the home `.gitignore` does not ignore `backup/`, add that line to the home repo first; `apply` stays refused until then.",
+    ],
+    parameters: Type.Object({
+      purpose: Type.String({
+        description: "Short purpose slug; it becomes the path segment `backup/<purpose>/` and is recorded in the audit row (e.g. 'pre-migration').",
+      }),
+      apply: Type.Optional(Type.Boolean({ description: "false/omitted = dry-run (nothing written); true = copy + verify + swap `latest`." })),
+      replace: Type.Optional(Type.Boolean({ description: "true = after publishing, remove the other snapshots of the same purpose (keep only the new one)." })),
+    }),
+    annotations: { destructiveHint: true, idempotentHint: false },
+    async execute(_toolCallId, params) {
+      const apply = params.apply === true;
+      const replace = params.replace === true;
+      const result = await runSnapshot({ home: resolveHome(), purpose: params.purpose, apply, replace });
+      // 审计：dry-run 不写（它一个字节都不改）；apply 的成功、被拒、失败都记一条（含 status）。
+      if (apply) {
+        recordAudit({ action: "snapshot", actor: ctx.agentId, detail: snapshotAuditDetail(result, { apply, replace }) });
+      }
+      void log.info("agent-tools", "snapshot", result.ok ? "快照链路推进" : "快照未完成", {
+        agentId: ctx.agentId,
+        details: { purpose: result.purpose, status: result.status, apply, replace, files: result.files, drifted: result.verify?.drifted.length },
+      });
+      return { content: [{ type: "text" as const, text: result.message }], details: result };
+    },
+  });
+
+  /**
+   * `lifeos_reclaim`（P4′+P5′ · feature f-b75pwn5nnrer）：失效产物回收。
+   *
+   * 业务全在 `src/reclaim.ts`（report / dry-run / apply 共用同一份判定）；这里只是外壳（backend 2.6）：
+   * 参数 + 审计 + 把结果原样回报。**默认 dry-run**；`references` 不在 scope 枚举里（类型 + 运行时各一条）。
+   */
+  const reclaimTool = defineTool({
+    name: "lifeos_reclaim",
+    label: "Reclaim runtime artifacts (report first; dry-run by default)",
+    description:
+      "Reclaim rebuildable/expired runtime artifacts by three **hard-coded** scopes:"
+      + " `tmp` (`tmp/<purpose>/<YYYYMMDD>/`, age = newest write inside), `rehearsal` (`~/lifeos-rehearsal-*`, age),"
+      + " `backups` (`backup/<purpose>/<YYYYMMDD-HHMMSS>/`, keep the newest K per purpose)."
+      + " **`references` is not a scope and never will be**: reference/ is the cross-project reference root (user assets, files with no git)."
+      + " `report:true` is a read-only survey: deletable bytes per scope + the directories that do **not** follow the naming"
+      + " convention + snapshot leftovers (`.tmp-*`, `latest.new`, dangling `latest`)."
+      + " Dry-run by default. `apply:true` requires an explicit `scope` plus `olderThanDays` (tmp/rehearsal) or `keep` (backups)"
+      + " — there are **no defaults** (§3.13). It refuses to delete the snapshot `latest` points to (re-point it first),"
+      + " never follows symlinks, and never touches agents/projects/state/attachments/media/interaction-harness/config."
+      + " Nothing is restored.",
+    promptSnippet: "Reclaim tmp/rehearsal/backups (report first, dry-run by default, admin only)",
+    promptGuidelines: [
+      "Start with report:true (or omit apply) and show the user the plan; apply only after the user agreed, and pass the numbers they chose.",
+      "keep / olderThanDays have no defaults: if the user did not give a number, ask — do not pick one.",
+      "A backup that `latest` points to is refused; re-point latest first, then re-run.",
+      "Directories that do not follow the naming convention are only reported: never rename or delete them on your own.",
+      "`references` is not an available scope: reference/ holds cross-project material and user assets.",
+    ],
+    parameters: Type.Object({
+      report: Type.Optional(Type.Boolean({ description: "true = read-only survey of all three scopes (non-conforming list + snapshot leftovers included)." })),
+      scope: Type.Optional(Type.Union([
+        Type.Literal("tmp"),
+        Type.Literal("rehearsal"),
+        Type.Literal("backups"),
+      ], { description: "Scope to survey/delete. `references` is intentionally absent." })),
+      olderThanDays: Type.Optional(Type.Number({ description: "Age threshold in days for tmp/rehearsal. No default; required for apply." })),
+      keep: Type.Optional(Type.Number({ description: "How many newest snapshots to keep per backup purpose. No default; required for apply." })),
+      apply: Type.Optional(Type.Boolean({ description: "false/omitted = dry-run (nothing deleted); true = delete the planned entries (requires scope + thresholds)." })),
+    }),
+    annotations: { destructiveHint: true, idempotentHint: true },
+    async execute(_toolCallId, params) {
+      const request = {
+        report: params.report, apply: params.apply, scope: params.scope,
+        olderThanDays: params.olderThanDays, keep: params.keep,
+      };
+      const result = await runReclaim({ home: resolveHome(), request });
+      // 审计：只读模式不写（一个字节都不改）；apply 的成功、被拒、失败都记一条（含 status）。
+      if (params.apply === true) {
+        const verdict = validateReclaimRequest(request);
+        recordAudit({
+          action: "reclaim", actor: ctx.agentId,
+          detail: reclaimAuditDetail(result, verdict.ok ? verdict.input : { mode: "apply", scopes: [] }),
+        });
+      }
+      void log.info("agent-tools", "reclaim", result.ok ? "回收链路推进" : "回收未完成", {
+        agentId: ctx.agentId,
+        details: { mode: result.mode, status: result.status, deleted: result.deleted.length, failed: result.failed.length },
       });
       return { content: [{ type: "text" as const, text: result.message }], details: result };
     },
@@ -4557,7 +4672,7 @@ export function createAgentTools(ctx: ToolContext) {
   // 注册与权限是两件事（Task 0072）：工具**一律注册**；「这个 Agent 能不能用」由策略表算出的
   // active set 决定（`access` + `tools.granted/denied`，见 agent-host.ts:369）。
   // 建 Task 路径同理（Task 0001）：跨 Agent 建 task = 有没有 `lifeos_task_create_other` 这把工具。
-  const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, gitRmTool, homeInstallTool, extAgentReachTool, instanceDoctorTool, instanceRestartTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, roomDm, mediaCatalog, mediaAvatarSet, featureCreate, agentRename];
+  const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, gitRmTool, snapshotTool, reclaimTool, homeInstallTool, extAgentReachTool, instanceDoctorTool, instanceRestartTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, roomDm, mediaCatalog, mediaAvatarSet, featureCreate, agentRename];
   all.push(featureAddMember, featureAddTask);
   // 注册顺序与 TOOL_POLICY 对齐（Task 0006 实测：分组 push 的历史顺序与策略表漂移——
   // feature/grant 错位被 rename 的首个红遮蔽；agent-tools.test 的「顺序与全集一致」断言会查）。

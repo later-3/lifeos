@@ -13,6 +13,10 @@ state/
 config/
 tmp/
 attachments/
+# 运行数据快照（lifeos_snapshot 的产物：backup/<purpose>/<ts>/ + latest 软链）。
+# 不忽略的后果（reviewer 0003 D1 实测）：第一次真快照后每次合并都报 `main-dirty`，
+# 而建 Task 的存档（`archiveIfDirty`）会把 manifest 静默提交进家目录历史。
+backup/
 # 缩略图等派生文件的磁盘缓存（Task 0001）：可整目录删除并按需重建
 cache/
 *.log

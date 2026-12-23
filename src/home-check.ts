@@ -265,7 +265,8 @@ export async function checkHome(home: string, options: { templateRoot?: string }
   }
 
   // 运行数据目录（程序写入、不入库）同样要有说明文件（协议 §5.2）：存在才检查，不存在不报错。
-  for (const runtime of ["logs", "state", "media"]) {
+  // `backup/` 是 P3′（lifeos_snapshot）的落点：工具首次写它时会自己补说明文件。
+  for (const runtime of ["logs", "state", "media", "backup"]) {
     const dir = join(home, runtime);
     if (!await isDir(dir)) continue;
     counter.n += 1;

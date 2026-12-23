@@ -57,6 +57,8 @@ const samples = () => ({
   "ext-state": join(home, "state", "ext", "agent-reach", ".agent-reach", "config.json"),
   users: join(home, "users", "u-1", "user.json"),
   sessions: join(home, "agents", "a", "projects", "p", "sessions", "x.jsonl"),
+  // P3′：快照产物（sessions 原文与 config 的副本）——对 agent 一律 none
+  backup: join(home, "backup", "pre-migration", "20261222-101500", "state", "guest.db"),
   "memory-runtime-shared": join(home, "projects", "p", "memory", "coder", "data", "memos.db"),
   "memory-runtime-project": join(home, "agents", "a", "projects", "p", "memory", "coder", "data", "memos.db"),
   "memory-runtime-user": join(home, "memory", "xu", "data", "memos.db"),
