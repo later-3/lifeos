@@ -15,12 +15,14 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { InlineExtension } from "@earendil-works/pi-coding-agent";
 import { resolveHome } from "./home.ts";
+import { log } from "./logging.ts";
+import { realPathOf } from "./real-path.ts";
 import { existingUserId } from "./profile.ts";
 import { taskDocRootOf } from "./task-doc-path.ts";
 import { HOME_DIR, isRegisteredWorktree, REPO_DIR } from "./task-worktree.ts";
 import { worktreeMountOf } from "./worktree-mount.ts";
 import { resolveTaskDir } from "./tasks.ts";
-import { pathPolicy, pathSubjectOfActor, type PathSubject } from "./authorize/path.ts";
+import { pathPolicy, pathSubjectOfActor, writableAreaOf, type PathSubject } from "./authorize/path.ts";
 import { currentOriginOf, reduceTurnOrigin, type BranchEntry } from "./turn-actor.ts";
 
 const run = promisify(execFile);
@@ -42,14 +44,15 @@ export type WriteVerdict = { allow: true } | { allow: false; reason: string };
 /**
  * 目标落在某个工作区挂载点之下时，那个挂载点必须**真的是**注册过的工作区。
  *
- * 三个放行点（①docRoot ②repo ④git 看不见）都要过这一道，所以只写一份
+ * 三个放行点（①docRoot ②repo ④工作区挂载点）都要过这一道，所以只写一份
  * （`specs/code/api/api.md` 2.7：一个事实一处实现）。命中"假挂载点"返回拒绝理由。
+ * `target` 是用来判定的**真实落点**，`display` 是文案里给人看的原始路径（coder 0007）。
  */
-async function fakeWorktreeOf(home: string, scope: GuardScope, taskId: string | undefined, target: string): Promise<string | undefined> {
+async function fakeWorktreeOf(home: string, scope: GuardScope, taskId: string | undefined, target: string, display: string = target): Promise<string | undefined> {
   const mount = worktreeMountOf(target);
   if (mount === undefined) return undefined;                 // 不在任何挂载点下：与本案无关
   if (await isRegisteredWorktree(mount.path)) return undefined;
-  return fakeWorktreeReason(home, scope, taskId, target, mount.path);
+  return fakeWorktreeReason(home, scope, taskId, display, mount.path);
 }
 
 /**
@@ -104,7 +107,7 @@ export function worktreeScopeOf(target: string, options: HomeScopeOptions = {}):
   if (rel[0] === "users") {
     // 用户层（协议 §4.2.1 · Task 0035）：与 `agents/` 同形的范围判定。
     //
-    // 为什么需要：`** /tasks/*/home/` 在 `.gitignore` 里 → 走到判据 ④（"git 看不见"）被放行，
+    // 为什么需要：`** /tasks/*/home/` 是工作区挂载点 → 走到判据 ④ 被放行，
     // 于是"在 A 的 fork 里写 B 项目的用户空间"会**成功**但 git 不 stage —— 正是下面
     // `scopeReasonOf` 说的"看起来写进去了，合并后却是旧值"（architect 2026-11-24 实测）。
     const uid = rel[1];
@@ -213,71 +216,82 @@ export function resolveTarget(raw: string, cwd: string, home: string): string {
   return isAbsolute(expanded) ? resolve(expanded) : resolve(cwd, expanded);
 }
 
-// ── git 可见性（第 4 条判据）─────────────────────────────────────────────
+// ── 主区索引（第 4 条判据的**收紧方向**输入）──────────────────────────────
 //
-// 判据是「git **完全看不见**」= ignored 且 未 tracked，不是"在 .gitignore 里"。
-// 实测特例：`reference/AGENTS.md` 既被 `.gitignore:40 reference/` 忽略、又被 `add -f` 跟踪——
-// 它是**主区文档**，必须拒；而 `reference/<clone>/src/x.ts` 同样 ignored 但未 tracked，
-// 是用户明确允许 Agent 写的（clone 外部仓库）。
+// 判据 ④ 的放行来源已经静态化（coder 0007）：目标落在"代码里声明过的可写区域"才允许，不再问 git 的忽略表
+// （为什么，见 `authorize/path.ts` 的「可写前缀」一节）。这里只剩一个**收紧方向**的输入：目标在主区索引里
+// （tracked）→ 仍拒。
+//
+// 为什么留它：`reference/AGENTS.md`（`.gitignore` 的 `reference/` 忽略它，但它被 `add -f` 跟踪）是主区文档；
+// `**/tasks/*/evidence/` 下也有 `add -f` 跟踪的 .md（2026-12-23 真家目录实测 20 个）。判据是「tracked → 拒」，
+// 不是"在 .gitignore 里"。
+// 为什么它是安全的输入：读的是索引（`git ls-files`），忽略表的四个来源都影响不到它（reviewer 实测：excludes
+// 只影响未跟踪文件）；而且它只会让结论更严——被守卫方最多能让自己少一项权利，换不到新权利。
 
-type Cache = { at: number; value: Set<string> | boolean };
+type Tracked = { state: "ok"; set: Set<string> } | { state: "not-repo" };
+type Cache = { at: number; value: Tracked };
 const TRACKED_TTL_MS = 30_000;
 const trackedCache = new Map<string, Cache>();
-const ignoreCache = new Map<string, Cache>();
+/** 不是 git 仓的家目录：没有“被跟踪”这回事（协议允许的兼容形态）。 */
+const NO_TRACKED: Set<string> = new Set();
 
-/** 真正 spawn 过 `git check-ignore` 的次数（诊断/测试用：证明"内存 Set 先短路"这层确实生效）。 */
-export const writeGuardStats = { checkIgnoreCalls: 0, cacheResets: 0 };
+/** 缓存失效次数（诊断/测试用：`mergeTask` 收尾必须清一次，否则 30 秒内按旧的 tracked 集合判）。 */
+export const writeGuardStats = { cacheResets: 0 };
 
 /** 清空缓存（测试用；也用于合并后立刻失效）。 */
 export function resetWriteGuardCaches(): void {
   trackedCache.clear();
-  ignoreCache.clear();
-  writeGuardStats.checkIgnoreCalls = 0;
   writeGuardStats.cacheResets += 1;
 }
 
+/** 只在主区仓上跑 `git`。`LC_ALL=C`：下面靠 git 的报错原文分辨“不是仓”与别的失败，不能随系统语言变。 */
 const git = async (home: string, args: string[]): Promise<string> =>
-  (await run("git", ["-C", home, "-c", "core.quotePath=false", ...args], { timeout: 60_000, maxBuffer: 64 * 1024 * 1024 })).stdout;
+  (await run("git", ["-C", home, "-c", "core.quotePath=false", ...args], { timeout: 60_000, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, LC_ALL: "C", LANG: "C" } })).stdout;
 
-/** 家目录仓的 tracked 文件集合（内存 Set，实测 3,155 条约 0.27 MB、加载 12 ms、查询 0.03 ms）。 */
-export async function trackedFilesOf(home: string): Promise<Set<string>> {
+function gitErrorMessageOf(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const stderr = (error as { stderr?: unknown }).stderr;
+  return typeof stderr === "string" && stderr.trim() !== "" ? stderr : error.message;
+}
+
+/**
+ * 家目录仓的 tracked 文件集合（内存 Set，实测 3,155 条约 0.27 MB、加载 12 ms、查询 0.03 ms）。
+ *
+ * 它现在是**正确性层**（判据 ④ 的收紧方向输入），所以“取不到”必须分两种（后端规范 2.9：不得静默吞错；
+ * 2026-12-23 交叉核对 #3：`.catch(() => "")` 是旧代码留下的，那时 tracked 只是性能层，取不到最多多跑一次 git）：
+ * - 家目录不是 git 仓：协议允许的兼容形态，没有“被跟踪”这回事 → 空集合，不报警；
+ * - 别的失败（git 不在 PATH、索引读不了、dubious ownership…）：记一条 warn 并返回 `undefined`，调用方按“取不到就不放行”处理。
+ *   取不到就当空集 = 判据 ④ 全部放行，等于把收紧方向的输入静默翻成了放行。失败不缓存，下一次重试。
+ */
+export async function trackedFilesOf(home: string): Promise<Set<string> | undefined> {
   const cached = trackedCache.get(home);
-  if (cached !== undefined && Date.now() - cached.at < TRACKED_TTL_MS && cached.value instanceof Set) return cached.value;
-  const out = await git(home, ["ls-files", "-z"]).catch(() => "");
+  if (cached !== undefined && Date.now() - cached.at < TRACKED_TTL_MS) return cached.value.state === "ok" ? cached.value.set : NO_TRACKED;
+  let out: string;
+  try {
+    out = await git(home, ["ls-files", "-z"]);
+  } catch (error) {
+    const message = gitErrorMessageOf(error);
+    if (/not a git repository/i.test(message)) {
+      trackedCache.set(home, { at: Date.now(), value: { state: "not-repo" } });
+      return NO_TRACKED;
+    }
+    void log.warn("write-guard", "trackedFilesOf", "读家目录仓的索引失败：判据 ④ 这一轮不放行（取不到就当空集 = 全部放行）", {
+      details: { home, message: message.slice(0, 300) },
+    });
+    return undefined;
+  }
   const set = new Set(out.split("\0").filter((path) => path !== ""));
-  trackedCache.set(home, { at: Date.now(), value: set });
+  trackedCache.set(home, { at: Date.now(), value: { state: "ok", set } });
   return set;
 }
 
 /**
  * 相对于家目录仓根的路径（不在仓内返回 undefined）；统一成 POSIX 分隔符，
- * 因为程序专属目录的匹配是按 `.gitignore` 的写法（`/`）写的。
+ * 因为可写前缀（`authorize/path.ts`）与主区索引的键都按 `/` 写。
  */
 export function repoRelative(home: string, target: string): string | undefined {
   if (!isUnder(home, target)) return undefined;
   return target.slice(home.length).replace(/^[\\/]/, "").split(sep).join("/");
-}
-
-/**
- * git 是否**完全看不见**这个路径 = 未 tracked 且被 ignore。
- * 先查内存 Set（0.03 ms），未命中才跑 `git check-ignore`（10.9 ms，带进程内缓存）。
- */
-export async function gitInvisible(home: string, target: string): Promise<boolean> {
-  const relative = repoRelative(home, target);
-  if (relative === undefined) return false;              // 不在家目录仓里：谈不上"git 看不见"
-  const tracked = await trackedFilesOf(home);
-  // **这层是性能优化，不是正确性**：实测 `git check-ignore` 对 tracked 文件本身就返回 exit 1
-  //（`reference/AGENTS.md` 匹配 `reference/` 但被跟踪 → 不报 ignored）。
-  // 所以去掉它行为不变，但每次多花 10.9ms 起进程——一轮写 10 个文件就是 110ms。
-  // `writeGuardStats.checkIgnoreCalls` 锁住这一层真的在短路（`test/write-guard.test.mjs` 的 G10）。
-  if (tracked.has(relative)) return false;
-  const cached = ignoreCache.get(target);
-  if (cached !== undefined && Date.now() - cached.at < TRACKED_TTL_MS && typeof cached.value === "boolean") return cached.value;
-  writeGuardStats.checkIgnoreCalls += 1;
-  const ignored = await run("git", ["-C", home, "check-ignore", "-q", target], { timeout: 30_000 })
-    .then(() => true, () => false);
-  ignoreCache.set(target, { at: Date.now(), value: ignored });
-  return ignored;
 }
 
 // ── 当前 Task 的文档根（第 1 条判据）──────────────────────────────────────
@@ -319,22 +333,39 @@ export async function decideWrite(input: {
 }): Promise<WriteVerdict> {
   const { home, scope, taskId, target, subject, userId } = input;
 
+  // **判据一律用真实落点**（coder 0007 · 交叉核对 #2 / #6，`real-path.ts`）：符号链接、大小写与 Unicode 归一化变体
+  // 都会让“字符串在可写区里、落点不在”——`reference/x -> <主区文档目录>`，或在大小写不敏感的文件系统上写
+  // `reference/agents.md`（就是被跟踪的 `reference/AGENTS.md`）。所以先解析，再拿解析结果走五条判据；
+  // 解析不了（悬空的符号链接等）直接拒。拒绝文案里给人看的仍是最初那个路径。
+  const real = await realPathOf(target);
+  if (real === undefined) {
+    return {
+      allow: false,
+      reason: `拒绝写入 ${target}\n原因：解析不了它的真实落点（悬空的符号链接，或无权限解析）。`
+        + `\n写守卫只认能解析到真实位置的路径——往解析不了的路径里写，文件会落在别处。`,
+    };
+  }
+  // 比较的基准也用真实落点（家目录、工作区根）：只解析一侧，`/var` 与 `/private/var` 这种会把合法路径判成“不在家目录里”。
+  const realHome = (await realPathOf(home)) ?? home;
+
   // ① 当前 Task 的文档根（有工作区 = 工作区那份；默认 Task / 旧 Task = 主区 Task 目录）
   if (taskId !== undefined) {
     const context = await taskDocContextOf(home, scope, taskId);
     if (context !== undefined) {
-      if (isUnder(context.docRoot, target)) {
+      const docRoot = (await realPathOf(context.docRoot)) ?? context.docRoot;
+      if (isUnder(docRoot, real)) {
         // **docRoot 是主区时，`<taskDir>/home|repo|worktree/…` 也在它之下**——
         // 而工作区已被摘除的 Task 主区里不该有这些挂载点。放行它们等于允许"自己给自己造一份假树"
         // （reviewer 2026-11-19 的 N2）。所以命中挂载点就要求它真是注册过的工作区。
-        const fake = await fakeWorktreeOf(home, scope, taskId, target);
+        const fake = await fakeWorktreeOf(home, scope, taskId, real, target);
         if (fake !== undefined) return { allow: false, reason: fake };
         return { allow: true };
       }
       // ② 当前 Task 的项目代码工作区（不收窄、完整检出）
-      if (isUnder(join(context.taskDir, REPO_DIR), target)) {
+      const repoRoot = (await realPathOf(join(context.taskDir, REPO_DIR))) ?? join(context.taskDir, REPO_DIR);
+      if (isUnder(repoRoot, real)) {
         // 同一条前置：`repo/` 目录存在但没建成工作区（非 git 项目）时不许往里写。
-        const fake = await fakeWorktreeOf(home, scope, taskId, target);
+        const fake = await fakeWorktreeOf(home, scope, taskId, real, target);
         if (fake !== undefined) return { allow: false, reason: fake };
         return { allow: true };
       }
@@ -342,17 +373,30 @@ export async function decideWrite(input: {
   }
 
   // ③ 路径维度（0063）：**判据只有 `pathPolicy`**（`authorize/path.ts` 的声明表）。
-  //    受保护目录只在那里出现一次；本判据**必须先于**判据 ④：这些坑全在 `.gitignore` 里，
-  //    靠 ④ 拦不住（`G9`/`N3`/`N4` 锁住这个顺序）。
+  //    受保护目录只在那里出现一次；本判据先于判据 ④，拒绝理由带 rule id（`G9`/`N3`/`N4`）。
+  //    ④ 自己的查表入口 `writableAreaOf` 在构造上也是"受保护先于可写"，所以这里的顺序不再是唯一防线。
   //    主体 = **这一轮的真实主体**（0067 · A1；扩展从 branch 归约后传进来，不再写死 agent）。
+  //    这一条判**原始路径**（不是真实落点）：绝对规则（`~/.ssh/**`）按 `process.env.HOME` 展开，换成解析后的路径会对不上基准，
+  //    理由就点不出 rule id。经符号链接绕进受保护区的路径不会漏：④ 的 `writableAreaOf` 会对真实落点再过一遍 `pathPolicy`，
+  //    家目录之外的真实落点则进不了任何可写区域。
   const pathDecision = pathPolicy(subject, "write", { path: target });
   if (!pathDecision.allowed) {
     return { allow: false, reason: `拒绝写入 ${target}\n原因：${pathDecision.reason}。` };
   }
 
-  // ④ git 完全看不见（ignored 且未 tracked）→ 允许：外部克隆与运行数据。
-  //    例：`reference/<clone>/src/x.ts` 允许；`reference/AGENTS.md`（add -f 跟踪了）拒绝。
+  // ④ 非主区内容，且未 tracked → 允许。**放行来源全部在代码里**（coder 0007 · 授权判据静态化）：
+  //    不再 spawn `git check-ignore`——"git 看不看得见"由忽略表决定，而忽略表的四个来源全在 Agent 可写位置，
+  //    一条 `git config core.excludesFile <f>` 就能让本判据对 `projects/<pid>/knowledge/x.md` 从拒变放行
+  //    （为什么与怎么加行，见 `authorize/path.ts` 的「可写前缀」）。
+  //    两类来源：(a) **工作区挂载点内部**（`worktreeMountOf`，`worktree-mount.ts` 的唯一判据）；
+  //    (b) **声明表的可写前缀**（`writableAreaOf`）。例：`reference/<clone>/src/x.ts` 允许；
+  //    `reference/AGENTS.md`（add -f 跟踪了）拒绝。
   //
+  //    (a) 为什么不用文本模式进声明表：模式语言表达不了"父目录名以 NNNN- 开头"，写成 `**/*/{home,repo,worktree}/**`
+  //    会比 `worktreeMountOf` 宽——`knowledge/x/home/evil.md` 这种假挂载点就绕过下面两道闸。
+  //    家目录之外一律不算（`worktreeMountOf` 是纯路径判定，`/anywhere/0001-x/home/…` 也像挂载点）。
+  //
+  //    挂载点内部的两道闸，不变——
   //    **但有一个前置**（reviewer 2026-11-19 核出的阻塞级缺陷）：`.lifeos/.gitignore:16-17`
   //    忽略 `** /tasks/<NNNN>/home/` 与 `** /tasks/<NNNN>/repo/`，所以这里会把**伪造的工作区**也放行——
   //    Pi 的 `write` 会 `mkdir -p` 父目录（`tools/write.ts:63-66`），主区里真会长出一份假树；
@@ -361,15 +405,25 @@ export async function decideWrite(input: {
   //    所以：目标落在某个 `<taskDir>/home|repo|worktree` 之下时，那个挂载点必须是**真的**
   //    （`.lifeos-worktree.json` marker 或 `.git`，与 `home-check.ts` 的判定同一件事，
   //    实现复用 `task-worktree.ts` 的 `isRegisteredWorktree`）。
-  if (await gitInvisible(home, target)) {
-    const fake = await fakeWorktreeOf(home, scope, taskId, target);
+  const insideHome = isUnder(realHome, real);
+  const mount = insideHome ? worktreeMountOf(real) : undefined;
+  const area = insideHome ? writableAreaOf(subject, real, { home: realHome }) : undefined;
+  // 索引读不到（`trackedFilesOf` 返回 `undefined`）→ 按“不可判定”处理：不走 ④，落到 ⑤ 拒。
+  let tracked = false;
+  if (insideHome) {
+    const trackedRelative = repoRelative(realHome, real);
+    const trackedSet = trackedRelative === undefined ? NO_TRACKED : await trackedFilesOf(realHome);
+    tracked = trackedRelative !== undefined && (trackedSet === undefined || trackedSet.has(trackedRelative));
+  }
+  if ((mount !== undefined || area !== undefined) && !tracked) {
+    const fake = await fakeWorktreeOf(home, scope, taskId, real, target);
     if (fake !== undefined) return { allow: false, reason: fake };
     // **①.5 范围判定**（e2e 2026-11-19 抓出的 P0）：挂载点是真的还不够，
     // 目标必须落在该挂载点**允许的范围**内。区分两种"写别的 Task"：
     //   ① `<B>/home/…/tasks/<B>/x.md`（B 的真工作区）→ 放行：改动进 B 的分支，B 的检视看得见（G8）；
     //   ② `<A>/home/…/tasks/<B>/x.md`（A 的 fork 里给 B 造主区文档）→ 拒：不进任何检视源，
     //      且 `git add -A` 会因 sparse 拒绝 → 用户以为写进去了，其实丢了。
-    const scoped = worktreeScopeOf(target, { ...(userId !== undefined ? { userId } : {}) });
+    const scoped = worktreeScopeOf(real, { ...(userId !== undefined ? { userId } : {}) });
     if (scoped.mount !== undefined && scoped.reason !== undefined) {
       return { allow: false, reason: `${scopeReasonOf(target, scoped.reason)}` };
     }
@@ -377,6 +431,23 @@ export async function decideWrite(input: {
   }
 
   // ⑤ 其余一律拒：主区 Task 文档、主区共享层、项目主区…
+  //
+  // **理由：经软链落进受保护区时要点名 `rule id`**（2026-12-23 架构师补尾巴）。
+  // ③ 判的是原始路径：`reference/link/models.json` 这种字符串不命中任何规则；真实落点命中`config/` 的那次拒绝
+  // 发生在 ④（`writableAreaOf` 内部再过一遍 pathPolicy）——若直接走到这里，报的是⑤ 的笼统文案，排查时分不清
+  // “被保护规则拒”与“不在可写区”。
+  // **只能在⑤ 改理由，不得提前改判据**：放在 ①之前试过一次，`subject = none` 的情形被 pathPolicy 的
+  // “无 origin 的身份不能写文件”兑底拒了，而那条路径本该由①（docRoot）放行——F-1 / F-5 直接红（案例 C006）。
+  if (real !== target) {
+    const realDecision = pathPolicy(subject, "write", { path: real }, { home: realHome });
+    if (!realDecision.allowed && realDecision.reason.includes("命中规则")) {
+      return {
+        allow: false,
+        reason: `拒绝写入 ${target}\n原因：它的真实落点（${real}）命中受保护规则——${realDecision.reason}。\n`
+          + `软链接会把落点搬走，守卫按真实落点评。`,
+      };
+    }
+  }
   return {
     allow: false,
     reason: await denyReason(home, scope, taskId, target),

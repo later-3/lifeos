@@ -486,3 +486,32 @@ test("D3 放错段 → 明说该写进哪个参数，且**不给** commit 建议
   assert.equal(applied.status, "deleted");
   assert.equal(await exists(join(worktree, "x.tmp")), false);
 });
+
+// ── 同族核对（coder/lifeos/f-zczrijefjxbh/0007 S4）：tracked 判定不受忽略表影响 ──
+//
+// 写守卫判据 ④ 与 lifeos_snapshot 的 D9 都曾拿"git 的忽略表"当判据，而忽略表全在 Agent 可写位置。这里是第三处的核对：
+// `trackedOf` 跑的是 `git ls-files -z -- <路径>`（只读索引），不是 `--others --exclude-standard`（那才读忽略表）。
+// 所以"该 git rm 还是该删文件"不会因为一条 `core.excludesFile` 而判反——否则已跟踪的文件会被当残留直接删掉、不留提交。
+test("X1 tracked 判定不受忽略表影响：core.excludesFile 匹配到已跟踪文件后，仍判 tracked、仍走 git rm 并留下提交", async () => {
+  const { worktree, docRoot, coords, root } = await fixture("同族核对");
+  await writeFile(join(docRoot, "tracked.md"), "会被删的已跟踪文件\n");
+  await git(worktree, ["add", "--", `${root.rel}/tracked.md`]);
+  await git(worktree, ["commit", "-q", "-m", "add tracked"]);
+
+  // 攻击夹具：忽略表放在系统临时目录（不进家目录，免得弄脏工作区/主区的脏门）
+  const scratch = await mkdtemp(join(tmpdir(), "lifeos-git-rm-exclude-"));
+  await writeFile(join(scratch, "exclude"), "tracked.md\n");
+  await git(worktree, ["config", "core.excludesFile", join(scratch, "exclude")]);
+  // 前提：git 的忽略解析现在确实"看见"它（对已跟踪文件要 --no-index 才会报忽略）——非 0 会抛
+  await git(worktree, ["check-ignore", "-q", "--no-index", join(docRoot, "tracked.md")]);
+
+  const dry = await rm(coords, ["tracked.md"]);
+  assert.equal(dry.status, "planned");
+  assert.equal(dry.items?.find((item) => item.path === "tracked.md")?.tracked, true, "必须仍判为已跟踪");
+
+  const applied = await rm(coords, ["tracked.md"], { apply: true });
+  assert.equal(applied.status, "deleted", applied.message);
+  assert.equal(applied.committed, true, "已跟踪的文件走 git rm，留下一个提交");
+  assert.equal(await exists(join(docRoot, "tracked.md")), false);
+  assert.match(await git(worktree, ["show", "--stat", "--format=", "HEAD"]), /tracked\.md/, "提交里记录了这次删除");
+});

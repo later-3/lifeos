@@ -1715,7 +1715,7 @@ export function createAgentTools(ctx: ToolContext) {
       + "rename to `<ts>/` → symlink `latest.new` → rename to `latest`, so a crash never breaks the previous `latest`. "
       + "Nothing is hard-linked and nothing is incremental (sessions are append-only). "
       + "**Dry-run by default** (`apply:false`): lists the four classes, bytes, space check and leftovers, and changes nothing. "
-      + "It also checks with `git check-ignore` that the home repo ignores `backup/`: if it does not, the dry-run says so and "
+      + "It also reads the home `.gitignore` and checks that it lists `backup/` (by reading the file itself rather than git's resolved ignore set, which local git config can alter): if the line is missing, the dry-run says so and "
       + "`apply` is refused (otherwise a task-worktree archive would silently commit the snapshot manifest into the home repo).",
     promptSnippet: "Back up runtime data (sessions/state/memory/config) into backup/<purpose>; dry-run by default",
     promptGuidelines: [

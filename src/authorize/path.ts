@@ -32,6 +32,12 @@
 //
 // 每个通道是否真生效**不写在 `Decision` 里**，而是规则自己声明 `channels`（`enforced` / `planned`）；
 // `test/path-channels.test.mjs` 对"规则 × 通道"跑真实入口，声明 enforced 而实测放行 = 红（A3）。
+//
+// ## 可写前缀（coder 0007）
+//
+// 写守卫判据 ④「哪些主区位置不经合并也能写」的放行来源也在本文件：`WRITABLE_PREFIXES` + 本表对主体给 `rw` **且属于运行数据类**的行
+// （白名单 `RUNTIME_DATA_RULES`，默认不收），
+// 经 `writableAreaOf()` 一个入口查。**不问 git 的忽略表**（授权判据的输入分级，见该节注释）。
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
@@ -423,6 +429,158 @@ export function pathPolicy(
     allowed: false,
     reason: `path policy: ${resource.path} 命中规则 ${best.rule.id}（${mode}）—— ${best.rule.why}`,
   };
+}
+
+/* ───────────────────────── 可写前缀（写守卫判据 ④ 的静态表 · coder 0007） ───────────────────────── */
+
+/**
+ * 可写前缀 —— **主区里不经合并也可以写的位置**，声明在代码里（写守卫 `decideWrite` 判据 ④ 的放行来源）。
+ *
+ * ## 为什么是代码里的表，而不是"git 看不看得见"——授权判据的输入分级
+ *
+ * 判据 ④ 原来是「git 完全看不见（ignored 且未 tracked）→ 允许」，实现是 spawn `git check-ignore`。
+ * "看不看得见"由忽略表决定，而忽略表有四个来源，**全在 Agent 可写位置**：工作区 `.gitignore`、
+ * `.git/config` 的 `core.excludesFile`、`.git/worktrees/<n>/config.worktree`、`.git/info/exclude`
+ * （沙箱 profile 明确放行 git 元数据目录，否则没有 Agent 能提交）。实测（reviewer 2026-12-22，
+ * `reviewer/lifeos/f-b75pwn5nnrer/0003` §2.1-④）：一条 `git config core.excludesFile <f>` 就能让
+ * `projects/<pid>/knowledge/x.md`、`agents/<别的 agent>/specs/x.md` 从拒变放行——用被守卫方随便能改的事实做放行决定。
+ *
+ * 两条规则（本表与 `write-guard.ts` 共同遵守）：
+ * - **放行方向的输入必须在信任边界内**——边界 = 进程内的代码。哪些位置可写，只由本表、
+ *   `PATH_RULES` 的运行数据类 `rw` 行（`RUNTIME_DATA_RULES`）、`worktree-mount.ts` 说了算；
+ * - **收紧方向的输入可以从边界外读**：目标在主区索引里（tracked；`git ls-files`，忽略表影响不到它）→ 仍拒。
+ *   被守卫方最多让自己少一项权利，换不到新权利。
+ *
+ * ## 行从哪来、锚定怎么定（2026-12-23 从模板 `.gitignore` 逐条反推；A 级 = 源码用点或真家目录实测）
+ *
+ * - 只收"承担『允许写』语义"的忽略项：外部克隆、临时目录、运行日志、过程证据、依赖与虚拟环境；
+ * - 受保护的忽略项（config / state / backup / 记忆运行时）**不进本表**——它们在 `PATH_RULES` 里，
+ *   对 owner 的写权限由下面的"规则派生"给出，不在这里再写一遍；
+ * - 不进表、保持拒的（架构师 2026-12-23 裁决，逐条理由）：`attachments/`、`cache/`——该走各自的模块通道，不是 Agent 直接写；
+ *   散落的 `*.log`——本来就不该由 Agent 写进家目录；tasks 下的 reference 目录——过程资料，真需要就走 Task 工作区（判据 ①②），不走主区；
+ *   `.DS_Store` / `Thumbs.db`——OS 的产物。旧判据下它们是顺带放行的。
+ * - 唯一放开的“段内通配”忽略项：`.commitmsg-*`（Agent `git commit -F` 的稿子，P1′ 已把它当临时文件）——模式语言的 `*` 只表达整段，
+ *   所以用 `namePrefix`（最后一段以它开头，任意深度），不去改共用的模式引擎；
+ * - 锚定跟证据走：实测只出现在家目录根的就锚在根（`tmp/**`、`logs/**`、`venv-mlx/**`、`reference/**`）；
+ *   工具目录下也会出现的就不锚（`.venv` / `node_modules` / `__pycache__` 三个目录名，任意深度）。
+ *   `reference/**` 只锚在根还有一条实测理由：真家目录那份 `.gitignore` 的 `reference/` 没带前导斜杠，
+ *   把 `projects/<pid>/specs/reference/*.md` 两份规范正文也忽略了——它们在旧判据下成了"看不见"（可写），不该是。
+ *
+ * ## 加一行之前必须回答
+ *
+ * 1. 谁在写它？（A 级证据：源码 `join(…)` 用点，或 `ls-files --others --ignored` 的实测条目）
+ * 2. 它是不是已经被 `PATH_RULES` 保护？（受保护先于可写，见 `writableAreaOf`；同时命中时必须拒）
+ * 3. 它在模板 `.gitignore` 里真被忽略吗？没被忽略的位置写进去会变成主区的未跟踪文件 → `git status` 变脏、
+ *    合并被 `main-dirty` 拒。
+ *
+ * 结构测试：`test/authorize-static.test.mjs`（判据 ④ 路径上不得再出现忽略表的任何来源）。
+ */
+export type WritablePrefix = {
+  /** 命中后的标识（规则派生的行是 `rule:<规则 id>`）；测试与诊断按它说"被哪条前缀放行"。 */
+  id: string;
+  /** POSIX 通配，语法同 `PathRule.pattern`；**相对 LIFEOS home**（判据 ④ 只管家目录仓，家目录之外一律不算）。与 `namePrefix` 二选一。 */
+  pattern?: string;
+  /**
+   * 文件名前缀：**最后一段**以它开头即命中，任意深度。给 `.commitmsg-*` 这种"段内通配"的忽略项用——
+   * 模式语言的 `*` 只表达"整段任意"，写不了"一段里以某串开头"；不去扩共用的模式引擎（`PATH_RULES` 的另几个消费者都按段种类分派）。
+   */
+  namePrefix?: string;
+  /** 人话理由 + 证据级别（A = 有参考实现/实测，B = 推断）。 */
+  why: string;
+};
+
+export const WRITABLE_PREFIXES: readonly WritablePrefix[] = [
+  { id: "reference", pattern: "reference/**",
+    why: "外部参考克隆的唯一根（协议 §5.4；模板 .gitignore 的 `/reference/` 行；A 级：真家目录实测 969 条）" },
+  { id: "tmp", pattern: "tmp/**",
+    why: "临时目录（模板 .gitignore 的 `tmp/` 行；A 级：程序只写根——reclaim.ts:335、review.ts:247；真家目录实测 35,569 条全在根、嵌套 0 条）" },
+  { id: "logs", pattern: "logs/**",
+    why: "运行日志（模板 .gitignore 的 `logs/` 行；A 级：logging.ts:13-18 只写根；嵌套的 logs/ 只出现在 evidence 克隆与记忆运行时里）" },
+  { id: "task-evidence", pattern: "**/tasks/*/evidence/**",
+    why: "Task 的过程证据（协议 §3.7「过程证据」；模板 .gitignore 的 `**/tasks/*/evidence/` 行；A 级：真家目录实测 16,504 条）。里面 add -f 跟踪的 .md 仍由「未 tracked」那一半拦" },
+  { id: "task-refs", pattern: "**/tasks/*/refs/**", why: "Task 的过程资料（模板 .gitignore 的 `**/tasks/*/refs/` 行）" },
+  { id: "task-shots", pattern: "**/tasks/*/shots/**", why: "Task 的截图（模板 .gitignore 的 `**/tasks/*/shots/` 行）" },
+  { id: "node-modules", pattern: "**/node_modules/**",
+    why: "Node 依赖（模板 .gitignore 的 `**/node_modules/` 行；工具目录下也会出现，不锚）" },
+  { id: "venv", pattern: "**/.venv/**",
+    why: "Python 虚拟环境（模板 .gitignore 的 `**/.venv/` 行；A 级：真家目录实测 5,000 条，含 agents/<a>/projects/<p>/tools/<t>/.venv/，不锚）" },
+  { id: "pycache", pattern: "**/__pycache__/**", why: "Python 字节码缓存（模板 .gitignore 的 `**/__pycache__/` 行）" },
+  { id: "venv-mlx", pattern: "venv-mlx/**",
+    why: "MLX 虚拟环境（模板 .gitignore 的 `venv-mlx/` 行；A 级：真家目录实测 1,905 条全在根）" },
+  { id: "commitmsg", namePrefix: ".commitmsg-",
+    why: "Agent 的 `git commit -F` 稿子（模板 .gitignore 的 `.commitmsg-*` 行；A 级：P1′ 已把它当临时文件；架构师 2026-12-23 裁决放开）。任意深度，只看最后一段" },
+];
+
+/**
+ * 规则派生只收**运行数据类**的规则——白名单，**默认不收**（架构师 2026-12-23 裁决；案例 C554）。
+ *
+ * 为什么不是"表里给了 rw 就派生"：`PATH_RULES` 里 `users` / `memory` 给 owner `rw`，说的是"主人**能改自己的资料**"——
+ * 那是 `PUT /api/profile`、`lifeos_memory_*` 这些**特权通道**的事，不是"owner 这一轮的 `write` 工具能直写主区文档"。
+ * `config` / `state` / `ext-state` / `backup` 不同：它们是运行数据，主人经界面 / 工具直接落盘是常态。
+ * 第一版按 rw 自动派生，owner 因此多出两处可写（`users`、各 Agent 的 `memory` 文档区——没被 `.gitignore` 忽略，旧判据 ⑤ 对它们是拒），
+ * 绕过合并，文件还立刻出现在 `git status`。自己立的"加一行之前必须回答"第 3 问，派生行没答。
+ *
+ * 白名单 = 默认不收：将来新加一条 `rw` 划出行，**不会**自动变成主区的可写面；要进这张清单先回答那三问
+ * （`test/authorize-static.test.mjs` W6 逐条机器验证第 3 问）。不改既有规则的形状。
+ *
+ * 仍然派生而不抄写：`write-guard.test.mjs` A1 的口径「主人写 config 按表放行（owner: rw）」在运行数据上成立，加一条运行数据类的 `rw` 划出行可写面自动跟上。
+ *
+ * 明确不收的：`users`、`memory`（文档区，没被忽略——特权通道）；四条 `memory-runtime`（记忆库的运行时存储：走 `lifeos_memory_*`，
+ * 直写是"写坏 = 记忆丢失"；第二轮曾照交叉核对报告收过，按裁决去掉——对 owner 是比旧判据更严）；`worktree-marker`（注册标记，
+ * 只由建工作区的动作写——它被忽略，不收是拍板的收紧）；`credentials-*`（家目录之外的绝对规则，判据 ④ 只管家目录仓）。
+ */
+export const RUNTIME_DATA_RULES: ReadonlySet<string> = new Set([
+  "config", "state", "ext-state", "backup",
+]);
+
+export function grantedPrefixesOf(
+  subject: PathSubject,
+  rules: readonly PathRule[] = PATH_RULES,
+  runtimeRules: ReadonlySet<string> = RUNTIME_DATA_RULES,
+): WritablePrefix[] {
+  return rules
+    .filter((rule) => rule.allow[subject.kind] === "rw" && runtimeRules.has(rule.id))
+    .map((rule) => ({ id: `rule:${rule.id}`, pattern: rule.pattern, why: rule.why }));
+}
+
+/** 命中返回具体度，不命中返回 `undefined`。`namePrefix` 行的具体度记 0：任何按段匹配的前缀都比它具体；两样都没写 = 表坏了，当不命中。 */
+function specificityOfPrefix(prefix: WritablePrefix, segments: readonly string[]): number | undefined {
+  if (prefix.pattern !== undefined) {
+    return matchPattern(prefix.pattern, segments) === undefined ? undefined : patternSpecificity(prefix.pattern);
+  }
+  if (prefix.namePrefix !== undefined) return segments.at(-1)?.startsWith(prefix.namePrefix) === true ? 0 : undefined;
+  return undefined;
+}
+
+/**
+ * 目标落在哪个可写区域（没命中 → undefined）。写守卫判据 ④ 的**唯一查表入口**。
+ *
+ * **受保护先于可写，构造上成立，不靠调用顺序**：先按该主体过一遍 `pathPolicy`，拒就直接算"不可写"——
+ * 同一条路径同时命中受保护规则与可写前缀时（`backup/**` 既是规则又被注入成前缀），结果必须是拒。
+ * 多条前缀命中时取最具体的一条（同分按 id 字典序），结果与表序无关。
+ * 家目录之外一律 undefined；相对路径 fail-closed。
+ */
+export function writableAreaOf(
+  subject: PathSubject,
+  target: string,
+  opts: { home?: string; prefixes?: readonly WritablePrefix[]; rules?: readonly PathRule[]; runtimeRules?: ReadonlySet<string> } = {},
+): WritablePrefix | undefined {
+  const home = opts.home ?? resolveHome();
+  const rules = opts.rules ?? PATH_RULES;
+  if (!pathPolicy(subject, "write", { path: target }, { home, rules }).allowed) return undefined;
+  const relative = homeRelative(target, home);
+  if (relative === undefined) return undefined;
+  const segments = relative === "" ? [] : relative.split("/");
+  let best: { prefix: WritablePrefix; specificity: number } | undefined;
+  for (const prefix of [...(opts.prefixes ?? WRITABLE_PREFIXES), ...grantedPrefixesOf(subject, rules, opts.runtimeRules)]) {
+    const specificity = specificityOfPrefix(prefix, segments);
+    if (specificity === undefined) continue;
+    if (best === undefined || specificity > best.specificity
+      || (specificity === best.specificity && prefix.id < best.prefix.id)) {
+      best = { prefix, specificity };
+    }
+  }
+  return best?.prefix;
 }
 
 /**

@@ -202,6 +202,49 @@ profile **由同一张 `PATH_RULES` 生成**（`src/sandbox/profile.ts`）——
   `test/sandbox-e2e.test.mjs` 真跑 A1（python 读 config 失败）、A2（外网被拒/loopback 通）、
   A3（`git status`/`node -e` 正常）、A9（agent 读 `~/.ssh` 拒；guest 读 cwd 可以、读 LIFEOS 其它拒）。
 
+### 6c.3 写守卫判据 ④：可写前缀是代码里的声明表（coder 0007 · 2026-12-23）
+
+**事实**：`write-guard.ts` 的 `decideWrite` 第 ④ 条「非主区内容 → 允许」**不再问 git 的忽略表**。放行来源只有两类，都在代码里：
+
+| 类 | 判据 | 闸 |
+|---|---|---|
+| (a) 工作区挂载点内部 | `worktreeMountOf(target)`（`src/worktree-mount.ts`，唯一判据） | 必须是注册过的工作区 + 在该挂载点允许的范围内（N1/N2/R1–R3） |
+| (b) 声明表的可写前缀 | `writableAreaOf(subject, target, { home })`（`src/authorize/path.ts`）= `WRITABLE_PREFIXES` ∪ `PATH_RULES` 里对该主体给 `rw` **且属于运行数据类**的行（白名单 `RUNTIME_DATA_RULES`，默认不收） | 受保护先于可写（函数内构造成立，不靠调用顺序） |
+
+两类都再加一道**收紧方向**的输入：目标在主区索引里（tracked，`git ls-files`）→ 仍拒（`reference/AGENTS.md` 这类 `add -f` 跟踪的主区文档）。
+索引**读不到**时判据 ④ 不放行（`trackedFilesOf` 返回 `undefined`，并记 warn）；家目录不是 git 仓 → 没有被跟踪的文件（空集）。
+
+**为什么**（授权判据的输入分级）：旧判据是「`git check-ignore` 说被忽略且未 tracked → 允许」，而忽略表的四个来源
+（工作区 `.gitignore` · `.git/config` 的 `core.excludesFile` · `.git/worktrees/<n>/config.worktree` · `.git/info/exclude`）
+全在 Agent 可写位置——reviewer 实测一条 `git config core.excludesFile <f>` 就能让 `projects/<pid>/knowledge/x.md`、
+`agents/<别的 agent>/specs/x.md` 从拒变放行（`reviewer/lifeos/f-b75pwn5nnrer/0003` §2.1-④；案例 C552）。
+规则：**放行方向的输入必须在信任边界内（= 代码）；收紧方向的输入才可以读边界外的事实**。
+
+**边界（诚实写清）**：
+- 挂载点 (a) 不能写成文本模式：`**/*/{home,repo,worktree}/**` 比 `worktreeMountOf` 宽，`knowledge/x/home/evil.md` 会绕过两道闸；
+- 判据 ④ 只管家目录仓，家目录之外一律不算（`worktreeMountOf` 是纯路径判定）；
+- **判据用真实落点**（`src/real-path.ts`：`realpath.native` + 最近存在的祖先；交叉核对 #2 / #6）：符号链接、大小写与 Unicode 归一化变体都按解析后的位置判。
+  可写前缀 / 工作区里指向别处的链接 → 拒；悬空的链接（目标还不存在）解析不了 → 拒；大小写不敏感的文件系统上 tracked 文件的大小写变体 → 仍拒。
+  ③ 仍判原始路径（绝对规则按 `process.env.HOME` 展开，要能点名 rule id）；真实落点那一遍由 ④ 的 `writableAreaOf` 再过一次 `pathPolicy`。
+  残留边界：tracked 文件**已从盘上消失**时，它的大小写变体是个新文件（git 在 status 里把它报成原路径的修改，可见）；判完之后链接被换（TOCTOU）不在守卫范围；
+  `task-git-rm.ts` 的 `realResolveOf` 仍是 JS realpath（不解大小写），迁到共享 helper 要带它的用例单独做；bash 守卫的 git 写判定（`isInsideWorktree`）仍判字符串——它本来就自称"不是安全边界"；
+- 顺带收紧的（旧判据下是"顺带放行"的）：OS/程序产物（`.DS_Store`、`attachments/`、`cache/`、散落的 `*.log`、`.commitmsg-*`）、
+  非家目录根的嵌套 `state/` 与 `config/`、不在 `PATH_RULES` 形状里的 `projects/<pid>/sessions/`、`projects/<pid>/specs/reference/`（真家目录 `.gitignore` 漂移所致）；
+- 规则派生是**白名单**（`RUNTIME_DATA_RULES`，默认不收，恰为四条）：`config` / `state` / `ext-state` / `backup`——它们是运行数据，主人经界面 / 工具直接落盘是常态。
+  对 owner 的可写面因此 = 声明前缀 ∪ 这 4 条。不派生的：`users`、`memory`（没被忽略的文档区）、四条 `memory-runtime`（记忆库的运行时存储，走 `lifeos_memory_*`）——
+  表里的 owner `rw` 说的是**特权通道**（`PUT /api/profile`、`lifeos_memory_*`）能做什么，不是 owner 这一轮的 `write` 工具能直写主区（架构师裁决）；
+  `worktree-marker`（注册标记，拍板收紧）、`credentials-*`（家目录之外）。
+  （第一版按 `rw` 自动派生，让 owner 多出两处可写——2026-12-23 交叉核对 D1，案例 C554；W6 逐条机器验证“被模板 .gitignore 忽略”）；
+- 未进表的忽略项保持拒（架构师裁决；逐条理由在 `authorize/path.ts` 该节注释）：`attachments/`、`cache/`（走各自的模块通道）、散落的 `*.log`（不该由 Agent 写进家目录）、
+  根级 `tasks/**/reference/`（过程资料，走 Task 工作区）、`.DS_Store`。唯一放开 `.commitmsg-*`（Agent 的 `git commit -F` 稿子）——它是“段内通配”，用 `namePrefix`（最后一段以它开头，任意深度）表达，不去扩共用的模式引擎。
+- `lifeos_snapshot` 的 D9 自检同病同治：读 `<home>/.gitignore` 文本（`gitignoreIgnoresDir`，只认恰好忽略该目录的四种写法），不经 git；
+  `lifeos_git_rm` 的 `trackedOf`（`git ls-files -- <路径>`，只读索引）不受忽略表影响，已核无影响（`test/git-rm.test.mjs` X1）。
+
+**加一行可写前缀之前必须回答**（写在 `authorize/path.ts` 该节注释里；W5 把第 3 条做成机器判据）：谁在写它（A 级证据）· 是否已被 `PATH_RULES` 保护 · 是否真被模板 `.gitignore` 忽略。
+
+**怎么验**：`test/authorize-static.test.mjs`——S 组结构（判据路径的代码里不得出现忽略表来源；用 TypeScript 解析器去注释，S0 自检测量通道）、
+A 组攻击复现（四个来源真改掉仍拒）、W 组表自洽、R 组真实落点（符号链接 / 悬空链接 / 大小写变体）。既有对照：`test/write-guard.test.mjs` G3/G3b/G8/G9/G10/N1–N5/M1/R1–R7/A1。
+
 ## 6d 生效性（D3）
 
 - **禁用用户**：`status=disabled` 与"吊销该用户全部 `guest_tokens` / `user_sessions`"在**同一事务**；
