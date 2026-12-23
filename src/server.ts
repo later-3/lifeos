@@ -1387,10 +1387,21 @@ app.use(async (c, next) => {
       return c.body("事件通道已改为 WebSocket：请连接 ws://…/api/events；如需 SSE 兼容路径请加 ?transport=sse", 426);
     }
     return streamSSE(c, async (stream) => {
-      await pruneSessionViewsOnce();   // 先清孤儿未读，再生成快照（否则快照会把已删会话的蓝点带给界面）
-      const connectionId = randomUUID();
       let finished: () => void = () => undefined;
       const finishedPromise = new Promise<void>((resolve) => { finished = resolve; });
+      /*
+       * 与 ws 分支同一条纪律（Task 0071）：**abort 必须在第一个 await 之前接管**。
+       * `StreamingApi.write()` 吞掉写错误（hono `utils/stream.js` 的 `write` 有 `catch {}`），
+       * 客户端在 prune / 快照写出的窗口里断开时不会抛；等走到下面才注册 onAbort，abort 已经发生过
+       * （`AbortSignal` 只触发一次，`StreamingApi.abort()` 也有 `if (!this.aborted)` 幂等闸），
+       * `finishedPromise` 永不 resolve → 回调挂死，bus/sink/ping 全留着，每 10s 还往死连接写一次心跳。
+       * 末尾的 `aborted` 判断是“注册前就已经断开”的边界（与 ws 分支的 `readyState` 判据等价）。
+       */
+      stream.onAbort(() => finished());
+      c.req.raw.signal.addEventListener("abort", () => finished());
+      if (c.req.raw.signal.aborted) finished();
+      await pruneSessionViewsOnce();   // 先清孤儿未读，再生成快照（否则快照会把已删会话的蓝点带给界面）
+      const connectionId = randomUUID();
       const sink = createBoundedSink({
         write: (event) => stream.writeSSE({ event: event.type, id: String(event.seq), data: JSON.stringify(event) }),
         limitBytes: STREAM_HIGH_WATER_BYTES,
@@ -1406,8 +1417,6 @@ app.use(async (c, next) => {
       try {
         await stream.writeSSE({ event: "snapshot", id: String(bus.seq), data: JSON.stringify(snapshot) });
         bus.ready();
-        stream.onAbort(() => finished());
-        c.req.raw.signal.addEventListener("abort", () => finished());
         await finishedPromise;
       } finally {
         clearInterval(ping);

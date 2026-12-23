@@ -19,7 +19,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocket } from "ws";
@@ -159,8 +159,11 @@ test("T28-19 客户端在快照写出前断开 → 服务端必须收尾干净�
    * `finishedPromise` 永不 resolve → `finally` 不执行 → 总线与 sink 都不关 → registry 留下一条死连接，
    * 之后每次广播都往它 offer（永不成功，直到积压超限才被动摘除）。
    *
-   * 复现靠 `snapshotGate`：把"快照还没写出去"这段窗口撑开，让客户端在这个窗口里断开。
-   * 活性：把 close 注册移回 `await` 之后，这条必红。
+   * 复现：upgrade 成功后立刻 `terminate()`。真实窗口是 **`serve()` 的第一个 await**
+   * （`pruneSessionViewsOnce()` 首次调用要读盘）——服务端还停在 prune 里，close 就已经发生。
+   * `snapshotGate` 再把"快照还没写出去"的窗口撑开，让"监听是否已接管"成为可观测的稳定条件。
+   * 活性：把任一 await（prune / snapshotGate）挪到 close 注册之前 → 这条会偶发红（频次由窗口宽度决定）；
+   * 确定性的那一半由 T28-20 的结构断言守住。
    */
   const unhandled = [];
   const onUnhandled = (reason) => unhandled.push(String(reason));
@@ -176,7 +179,7 @@ test("T28-19 客户端在快照写出前断开 → 服务端必须收尾干净�
     const ws = new WebSocket(`${base.replace("http", "ws")}/api/events`);
     ws.on("error", () => undefined);
     await new Promise((resolve) => ws.once("open", resolve));
-    // 此刻服务端正卡在 snapshotGate 上：close/error 还没注册（修复前）
+    // 此刻服务端已挂好 close/error，正卡在 snapshotGate 上（快照还没写出去）
     ws.terminate();
     await new Promise((resolve) => setTimeout(resolve, 300));
     openGate();                                      // 放行：服务端才会走到写快照那一步
@@ -186,5 +189,34 @@ test("T28-19 客户端在快照写出前断开 → 服务端必须收尾干净�
   } finally {
     process.off("unhandledRejection", onUnhandled);
     server.close();
+  }
+});
+
+test("T28-20 纪律：serve() 的第一个 await 之前必须已注册 close/error 收尾", async () => {
+  /*
+   * 这不是行为测试，是**纪律测试**（Task 0071）。
+   *
+   * `serve()` 里有一段注释（"close/error 必须在第一个 await 之前注册"）从 2026-11-18 就写着，
+   * 但 2026-12 有人把 `await pruneSessionViewsOnce()` 加到了它前面，没有任何机制拦住——
+   * 于是 T28-19 偶发"残留 1 条订阅"。注释守不住顺序：谁再往前面插 await，这条源码断言立刻红。
+   * 活性：把任一 await 挪到 close/error 注册之前 → 必红。
+   */
+  const source = await readFile(new URL("../src/event-socket.ts", import.meta.url), "utf8");
+  const start = source.indexOf("async function serve(");
+  assert.ok(start >= 0, "夹具：必须能定位 src/event-socket.ts 的 serve()");
+  const end = source.indexOf("\n}\n", start);
+  assert.ok(end > start, "夹具：必须能定位 serve() 的结尾（顶格 `}`）");
+  const body = source.slice(start, end);
+  // 去掉注释再找 await：注释里就在引用这条纪律（说“等 await 之后才注册”），不去掉会误判
+  const code = body.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  const firstAwait = code.indexOf("await");
+  assert.ok(firstAwait >= 0, "夹具：serve() 里必须有 await，否则这条断言没有意义");
+  for (const listener of ['ws.on("close"', 'ws.on("error"']) {
+    const at = code.indexOf(listener);
+    assert.ok(at >= 0, `serve() 必须在 ${listener}…) 上收尾`);
+    assert.ok(at < firstAwait,
+      `纪律（Task 0071）：${listener}…) 必须先于第一个 await 注册` +
+      `（现在 ${listener}@${at}，首个 await@${firstAwait}）——` +
+      "否则客户端在这个窗口里断开，finished() 永不调用，finally 不执行，registry 留下死连接");
   }
 });

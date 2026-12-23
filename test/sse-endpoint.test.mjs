@@ -4,7 +4,7 @@
 // 契约本身没变，所以同一批断言在 `event-socket.test.mjs` 里对 ws 再跑一遍（迁移而不是新建第二套语义）。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installHome } from "../src/home.ts";
@@ -99,5 +99,34 @@ test("T66 全局快照的未读条目带 projectId（否则项目层与数量无
   } finally {
     await reader.cancel();
     server.close();
+  }
+});
+
+test("T43-19 纪律：SSE 回调的第一个 await 之前必须已注册 abort 收尾（与 ws 同一条纪律）", async () => {
+  /*
+   * Task 0071：ws 分支的窗口在 `pruneSessionViewsOnce()`；SSE 兼容分支同形 ——
+   * `StreamingApi.write()` 吞掉写错误，所以客户端在第一个 await 之前断开时不会抛异常，
+   * 而 `AbortSignal` 只触发一次：abort 监听晚注册就永远收不到 → `finishedPromise` 永不 resolve，
+   * bus/sink/ping 全留着。源码级断言把顺序钉死（活性：把 onAbort 挪回 await 之后 → 必红）。
+   */
+  const source = await readFile(new URL("../src/server.ts", import.meta.url), "utf8");
+  const route = source.indexOf('app.get("/api/events"');
+  assert.ok(route >= 0, "夹具：必须能定位 /api/events 路由");
+  const callback = source.indexOf("streamSSE(c, async (stream) => {", route);
+  assert.ok(callback >= 0, "夹具：必须能定位 SSE 回调");
+  const close = source.indexOf("\n    });", callback);
+  assert.ok(close > callback, "夹具：必须能定位 SSE 回调的结尾");
+  const body = source.slice(callback, close);
+  // 去掉注释再找 await：注释里就在引用这条纪律（“第一个 await”），不去掉会误判
+  const code = body.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  const firstAwait = code.indexOf("await");
+  assert.ok(firstAwait >= 0, "夹具：SSE 回调里必须有 await，否则这条断言没有意义");
+  for (const listener of ["stream.onAbort(", 'c.req.raw.signal.addEventListener("abort"']) {
+    const at = code.indexOf(listener);
+    assert.ok(at >= 0, `SSE 分支必须注册 ${listener}…) 收尾`);
+    assert.ok(at < firstAwait,
+      `纪律（Task 0071）：${listener}…) 必须先于第一个 await 注册` +
+      `（现在 ${listener}@${at}，首个 await@${firstAwait}）——` +
+      "否则客户端在这个窗口里断开，finished() 永不调用，回调挂死，bus/sink/ping 都不回收");
   }
 });
