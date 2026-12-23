@@ -165,6 +165,12 @@ node --experimental-strip-types <task>/evidence/d2-browser.mjs      # 8 条：�
   **不得**在文档/回执里把"agent 被表拦"说成"agent 被制度性限权"。
 - **shell 读方向**：`bash/powershell` 的命令串也过表（段解析 + 变量展开 + 原文兜底）；"解析不出"按原文命中处理。
 - **sessions/ 对所有人 none（含主人）**：读会话用 `lifeos_session_read` 或界面。
+- **bash 侧判据是「廉价的第一道筛选」，不是边界**（用户 2026-12-23 拍板，见 6c.4 末尾）：
+  **真正的边界是进程层**（macOS seatbelt 6c.2；Linux 待 bwrap/landlock，#210）。
+  shell 的判据**不追求完备**——完备需要把"命令位置上的词"变白名单（任何未建模的构造一律拒），
+  代价是正常干活被拦；取舍：**正常场景挡得住即可（代码层面 80–90%），专门想办法绕的场景不防**，
+  只有大量出现才回头优化。不追的清单登记在 `tasks/0008/todo/todo.md`（未知名包装词、`&` 后台、`CDPATH`、
+  `cd ~user`、`xargs`、`find -exec`、glob 展开）。
 
 **`/api/fs`**：roots 仍由 `fsScopeFor(principal)` 提供（输入），路径判定改用 `pathPolicy`
 （删掉了原来"非主人不许碰家目录"的特判——它被表覆盖）。主人 → 全部根；访客/外部用户 → 只有 project grant
@@ -280,6 +286,13 @@ A 组攻击复现（四个来源真改掉仍拒）、W 组表自洽、R 组真�
   Pi/shell landing 只在 entry-path、`realpath.native` 只在 real-path、`decideWrite` 只收 brand、**状态字段只在 command-walk.ts 更新**、
   S1 递归扫描 `src/**/*.ts` + S1b 活性自测）；reviewer 脚本 `reviewer/lifeos/f-zczrijefjxbh/0003/evidence/repro-*.mjs` /
   `recheck-*.mjs` 改前红→改后绿；fail-closed 活性：摘掉判定 → fail-closed 用例红。
+
+- **范围与取舍（用户 2026-12-23 拍板）**：bash 判据是**廉价的第一道筛选**，不是边界；**正常场景挡得住即可**，
+  专门绕过不防（不追完备，不为了单个用例扩大解析器）。四件“正常人会打的字”已做：常见前缀词拆内层
+  （builtin/command/time/!/env/nice/timeout/nohup）、cwd 变更目标必须是字面路径（`cd d*` 拒）、
+  `bash -c` 选项按 getopt（`-o pipefail` 不把 pipefail 当命令串）、`mkdir` 簿记按真实语义（无 `-p` 父不存在不记；
+  `-m 755` 的 755 不是目录；未知选项拒）。未知名包装词 / `&` 后台 / `CDPATH` / `cd ~user` / `xargs` / `find -exec` /
+  glob 展开 → todo，不阻塞。
 
 ## 6d 生效性（D3）
 
