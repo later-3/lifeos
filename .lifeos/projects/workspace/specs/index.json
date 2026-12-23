@@ -22,6 +22,10 @@
       "path": "research/research.md"
     },
     {
+      "id": "privileged-actions",
+      "path": "privileged-actions/privileged-actions.md"
+    },
+    {
       "id": "retrospective",
       "path": "retrospective/retrospective.md",
       "required": false
