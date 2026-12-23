@@ -390,7 +390,14 @@ useLayoutEffect(() => {
 - **SSE 兼容路径**保留：`GET /api/events?transport=sse`（只读工具与排障用）。未带该参数时返回 **426**，
   不让"谁还在用 SSE"这件事被静默降级。
 - **不变的是什么**：两级投递（回合级广播 / 细节级只给焦点）、快照优先、过载即摘除，全部仍由 `src/events.ts`
-  与 `bounded-sink.ts` 决定 —— 换的只是"怎么送到浏览器"。
+  与 `bounded-sink.ts` 决定 —— 换的只是“怎么送到浏览器”。
+- **连接生命周期（Task 0071）**：任何 `await` 之前必须先接管失败路径（ws 的 `close`/`error`；
+  SSE 的 `stream.onAbort` + `c.req.raw.signal` 的 abort）。窗口里断开而监听未注册 → `finishedPromise`
+  永不 resolve → `finally` 不执行 → 总线路由表留死连接（实测 T28-19 偶发“残留 1 条订阅”）。
+  两条框架事实：Hono `StreamingApi.write()` **吞掉写错误**（`hono/dist/utils/stream.js` 的 `catch {}`），
+  `AbortSignal` **只触发一次**——所以 SSE 晚注册 abort 监听不报错、直接挂死。
+  顺序由源码级断言守住：`test/event-socket.test.mjs` T28-20、`test/sse-endpoint.test.mjs` T43-19
+  （规则见 `specs/code/backend/code.md` 2.29）。
 
 ### 14.2 损失恢复
 

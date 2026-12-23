@@ -224,32 +224,10 @@ async function serve(
   },
 ): Promise<void> {
   const { pingMs, highWaterBytes, snapshotGate, principal } = options;
-  await pruneSessionViewsOnce();   // 先清孤儿未读，再生成快照（与 SSE 分支同序）
   const connectionId = randomUUID();
 
   let finished: () => void = () => undefined;
   const finishedPromise = new Promise<void>((resolve) => { finished = resolve; });
-
-  const sink = createBoundedSink({
-    write: (event) => writeFrame(ws, { t: event.type, seq: event.seq, d: event }),
-    limitBytes: highWaterBytes,
-  });
-  const bus = subscribeBus({
-    id: connectionId,
-    // 身份过滤（r2-C1b）：连上之后的**实时事件**也要按 principal 判，不能只过滤快照。
-    visible: (event) => eventVisibleTo(principal, event),
-    offer: (event) => sink.offer(event),
-    // 过载：关闭连接让客户端重连（**绝不静默丢事件**，`specs/code/backend/code.md` 2.12）
-    overflowed: () => { try { ws.close(CLOSE_OVERLOAD, "overload"); } catch { /* 已断 */ } finished(); },
-  });
-
-  // 同步块：订阅之后立刻取快照（bus.seq 即基线）—— 与 SSE 分支一字不差
-  const snapshot = { connectionId, seq: bus.seq, ...snapshotFor(principal) };
-
-  const ping = setInterval(() => {
-    // 心跳也走 sink 之外直发：它不该被积压上限卡住（否则客户端会误判"服务端已死"）
-    void writeFrame(ws, { t: "ping", seq: eventsSeq(), d: {} }).catch(() => finished());
-  }, pingMs);
 
   /*
    * **close/error 必须在第一个 await 之前注册**：客户端可能在快照写出去之前就断开
@@ -257,6 +235,10 @@ async function serve(
    * `finishedPromise` 永远不 resolve —— `finally` 不执行 → 总线与 sink 都不关，registry 里留下一条死连接，
    * 之后每次广播都往它 offer（它永远不成功，直到积压超限才被动摘除）。
    * 顺序改成"先挂监听，再写快照"，最坏情况只是 finished 早于 ready，`finally` 照样收尾。
+   *
+   * 2026-12-22（Task 0071）：这条纪律此前只有注释，没有拦住 `await pruneSessionViewsOnce()` 后来被插到
+   * 监听注册之前（它首次要读盘，正好是客户端断开的窗口）——T28-19 偶发"残留 1 条订阅"。
+   * 现在由 `test/event-socket.test.mjs` 的 T28-20 源码级断言守住：谁把 await 挪到 close/error 之前，它立刻红。
    */
   /*
    * 断开也要留一行（Task 0033 · P3）：以前只有"已连接"，于是 2026-11-21 全天 45 次连接、
@@ -280,7 +262,35 @@ async function serve(
   // 客户端主动发的帧当前没有语义；读掉它们以免 TCP 缓冲堆积（未来可承载 ack）
   ws.on("message", () => undefined);
 
+  const sink = createBoundedSink({
+    write: (event) => writeFrame(ws, { t: event.type, seq: event.seq, d: event }),
+    limitBytes: highWaterBytes,
+  });
+  // bus / ping 要等 prune 之后才建（快照基线要求），而 prune 在 try 里 —— 失败路径已经先接管，
+  // 所以 prune 窗口里断开也只会走到 finally；这两个变量届时可能还没赋值，用可选清理。
+  let bus: ReturnType<typeof subscribeBus> | undefined;
+  let ping: ReturnType<typeof setInterval> | undefined;
+
   try {
+    await pruneSessionViewsOnce();   // 先清孤儿未读，再生成快照（与 SSE 分支同序）
+
+    bus = subscribeBus({
+      id: connectionId,
+      // 身份过滤（r2-C1b）：连上之后的**实时事件**也要按 principal 判，不能只过滤快照。
+      visible: (event) => eventVisibleTo(principal, event),
+      offer: (event) => sink.offer(event),
+      // 过载：关闭连接让客户端重连（**绝不静默丢事件**，`specs/code/backend/code.md` 2.12）
+      overflowed: () => { try { ws.close(CLOSE_OVERLOAD, "overload"); } catch { /* 已断 */ } finished(); },
+    });
+
+    // 同步块：订阅之后立刻取快照（bus.seq 即基线）—— 与 SSE 分支一字不差
+    const snapshot = { connectionId, seq: bus.seq, ...snapshotFor(principal) };
+
+    ping = setInterval(() => {
+      // 心跳也走 sink 之外直发：它不该被积压上限卡住（否则客户端会误判"服务端已死"）
+      void writeFrame(ws, { t: "ping", seq: eventsSeq(), d: {} }).catch(() => finished());
+    }, pingMs);
+
     if (snapshotGate !== undefined) await snapshotGate();
     /*
      * 快照写失败 = 客户端已经走了（`writeFrame` 在 readyState 非 OPEN 或写超时时 reject）。
@@ -294,8 +304,8 @@ async function serve(
     }
     await finishedPromise;
   } finally {
-    clearInterval(ping);
-    bus.close();
+    if (ping !== undefined) clearInterval(ping);
+    bus?.close();
     sink.close();
     try { ws.close(CLOSE_GOING_AWAY); } catch { /* 已断 */ }
   }

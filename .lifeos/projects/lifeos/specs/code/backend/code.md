@@ -312,6 +312,29 @@
 - 检查方式：`grep -rn "<集合函数>" src/` 定义唯一；新测试含「默认调用 + 阴性对照」两条；
   摘掉默认取的行为级测试必须红。
 
+## 2.29 连接类资源：先接管失败路径，再做任何 await；顺序由源码级断言守住（必须）
+
+**本质**：对一条连接（ws / SSE / 子进程），“对端消失”随时可能发生。清理只能由 close / error / abort
+触发——**在它被注册之前出现的每一个 await 都是一个黑洞**：窗口里断开，`finishedPromise` 永不 resolve，
+`finally` 不执行，总线订阅与 sink 都不回收（生产症状：连接计数虚高、内存不回收、重启才清）。
+注释拦不住后来的人：本项目实测 `serve()` 的纪律注释从 2026-11-18 就写着，2026-12 仍被
+`await pruneSessionViewsOnce()` 插到了监听注册之前（Task 0071，T28-19 偶发“残留 1 条订阅”）。
+
+- **必须**：`ws.on("close")` / `ws.on("error")`（SSE 是 `stream.onAbort` + `c.req.raw.signal` 的 abort）
+  写在该函数的**第一个 `await` 之前**；清理所需的句柄（bus / ping）可以晚建，`finally` 用可选清理。
+- **必须**：把这条顺序写成**源码级断言**（结构测试：第一个 `await` 之前必须已出现监听注册；
+  读源码前先剥注释再找 `await`），而不是靠注释或 code review 记忆。
+  - 实例：`test/event-socket.test.mjs` T28-20（ws）、`test/sse-endpoint.test.mjs` T43-19（SSE）。
+- **必须**：注册前就已断开/已 abort 的边界也要判一次（`ws.readyState !== OPEN` / `signal.aborted`），
+  否则“零 await 但已断”的路径会漏掉收尾。
+- **必须**：异步资源建立（prune / 预热 / 落盘）放在监听之后、快照之前——既保住“prune 先于快照”的语义，
+  又不把窗口暴露给对端。
+- 为什么（框架事实，A 级）：Hono `StreamingApi.write()` **吞掉写错误**（`hono/dist/utils/stream.js` 的 `write` 有 `catch {}`），
+  所以 SSE 在 abort 之后 `writeSSE` 也不抛；`AbortSignal` **只触发一次**，`StreamingApi.abort()` 有
+  `if (!this.aborted)` 幂等闸——晚注册的 abort 监听永远收不到。两条叠起来 = 挂死而不是抛错。
+- 检查方式：`grep -n "await" src/event-socket.ts` 与监听注册的行号对比（结构测试同源）；
+  变异（把任一 await 挪到监听之前）→ 结构测试必红；负载下行为用例偶发红（T28-19 实测 1/20，修复后 50/50 绿）。
+
 ## 2.y 收紧安全判据时必须同时验证被约束方的正向能力（必须）
 
 **本质**：安全判据是双向的——它既要“拦住不该做的”，也要“不拦住该做的”。
