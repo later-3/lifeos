@@ -39,7 +39,7 @@ import { userRoleOf } from "./guest/users.ts";
 import type { TurnOrigin } from "./turn-origin.ts";
 import { segmentsOf, expandVariables, literalAssignments } from "./write-guard.ts";
 import {
-  createdSymlinksOf, decideEntryPath, entryPathOf, expandCreatedSymlinks, resolveEntryPathOf, type CreatedSymlink,
+  createdSymlinksOf, decideEntryPath, expandCreatedSymlinks, resolveEntryPathOf, shellLandingPathOf, type CreatedSymlink,
 } from "./entry-path.ts";
 import { realPathOf } from "./real-path.ts";
 import {
@@ -114,8 +114,8 @@ const pathDeniedReason = (target: string, toolName: string, reason: string): str
 /**
  * 规则 2（读侧）：`read/grep/find/ls` 的路径判据。
  *
- * coder 0008：**解析与判定同写侧**——`resolveEntryPathOf`（Pi 的 `@` / `file://` / `~` 口径 + 真实落点）
- * → `decideEntryPath`（display 与 real 各判一次 `pathPolicy`）。
+ * coder 0008：**解析与判定同写侧**——`resolveEntryPathOf(..., { semantics: "pi" })`（Pi 的
+ * `resolveToCwd` 口径：剥 `@`、认 `file://`、词法折 `..`）→ `decideEntryPath`（display 与 real 各判一次 `pathPolicy`）。
  * 2026-12-23 reviewer 实测：旧实现按字面判 → agent 读 `~/.SSH/id_rsa`、guest 读 `@…/CONFIG/models.json` 全放行。
  *
  * - guest 的 `roots` = 会话 cwd（真实路径；`/var` 与 `/private/var` 同基准）；
@@ -128,15 +128,18 @@ export function readPathVerdict(input: {
   const { home, cwd, toolName, raw, subject } = input;
   const rawBlocked = rawPathRuleBlock(raw, subject, toolName, home);
   if (rawBlocked !== undefined) return rawBlocked;
-  const entry = raw === undefined || raw.trim() === "" ? resolveEntryPathOf(cwd, "/") : resolveEntryPathOf(raw, cwd);
+  const entry = raw === undefined || raw.trim() === ""
+    ? resolveEntryPathOf(cwd, "/", { semantics: "pi" })
+    : resolveEntryPathOf(raw, cwd, { semantics: "pi" });
   if (entry.real === undefined) return { block: true, reason: entry.reason ?? "拒绝执行：入口路径没有真实落点（fail-closed）" };
   const roots = subject.kind === "guest" ? [cwd] : undefined;
   const decision = decideEntryPath(subject, "read", entry, { home, ...(roots !== undefined ? { roots } : {}) });
   if (!decision.allowed) return { block: true, reason: pathDeniedReason(entry.display, toolName, decision.reason) };
   if (RECURSIVE_TOOLS.has(toolName)) {
-    const realHome = realPathOf(home) ?? home;
-    const blocked = pathRuleBlocksUnder(subject, entry.display, { home })
-      ?? (entry.real === entry.display ? undefined : pathRuleBlocksUnder(subject, entry.real, { home: realHome }));
+    // 0008 修订 D4：两个基准都先 realpath；**不因 display===real 跳过第二遍**
+    const homeReal = realPathOf(home) ?? home;
+    const blocked = pathRuleBlocksUnder(subject, entry.display, { home: homeReal })
+      ?? pathRuleBlocksUnder(subject, entry.real, { home: homeReal });
     if (blocked !== undefined) {
       return {
         block: true,
@@ -150,8 +153,9 @@ export function readPathVerdict(input: {
 
 /**
  * 规则 2（命令侧）：`bash/powershell` 的**读方向**。与 `write-guard.decideBash` 同款段解析
- * （切段 → 变量展开 → 跟 `cd` → 逐 token 解析），判定与写侧**同一个入口**：
- * `resolveEntryPathOf`（真实 cwd / `@` / `file://` / `~`）+ `decideEntryPath`（display 与 real 各判一次）。
+ * （切段 → 变量展开 → 跟 `cd` → 逐 token 解析），判定与写侧**同一个入口**，但语义是 **shell**：
+ * `resolveEntryPathOf(..., { semantics: "shell" })`（不剥 `@`、不认 `file://`、不折 `..`）+
+ * `decideEntryPath`（display 与 real 各判一次）。
  *
  * coder 0008：旧实现按字面路径判 → `cat ~/.SSH/id_rsa`、`cd <软链目录> && cat x`、
  * `ln -s ~/.ssh link; cat link/id_rsa` 全放行。shell cwd 与同命令 `ln -s` 都按真实落点跟。
@@ -168,9 +172,9 @@ export function bashReadVerdict(input: {
   // 会话 cwd 换成真实目录（与写侧同口径：`/var` → `/private/var`、cwd 本身是软链）。
   let cwd = realPathOf(input.cwd) ?? input.cwd;
   const createdLinks: CreatedSymlink[] = [];
-  const judge = (lexical: string): ToolVerdict => {
+  const judge = (landing: string): ToolVerdict => {
     // 同命令 `ln -s` 创建的前缀先替换（P1 的读方向同形：`ln -s ~/.ssh link; cat link/id_rsa`）
-    const entry = resolveEntryPathOf(expandCreatedSymlinks(lexical, createdLinks), "/");
+    const entry = resolveEntryPathOf(expandCreatedSymlinks(landing, createdLinks), "/", { semantics: "shell" });
     if (entry.real === undefined) return { block: true, reason: entry.reason ?? "拒绝执行：入口路径没有真实落点（fail-closed）" };
     // guest 的 roots = **当前** cwd（cd 会变）且用真实路径。
     const roots = input.subject.kind === "guest" ? [cwd] : undefined;
@@ -185,22 +189,21 @@ export function bashReadVerdict(input: {
     if (rawBlocked !== undefined) return rawBlocked;
     const cd = /^cd\s+("[^"]+"|'[^']+'|\S+)\s*$/.exec(segment);
     if (cd !== null) {
-      const lexical = entryPathOf((cd[1] ?? "").replace(/^["']|["']$/g, ""), cwd);
-      if (lexical !== undefined) {
-        const verdict = judge(lexical);
-        if (verdict !== undefined) return verdict;
-        const expanded = expandCreatedSymlinks(lexical, createdLinks);
-        cwd = realPathOf(expanded) ?? resolve(expanded);
-      }
+      const landing = shellLandingPathOf((cd[1] ?? "").replace(/^["']|["']$/g, ""), cwd);
+      const verdict = judge(landing);
+      if (verdict !== undefined) return verdict;
+      // bash 的 `cd` 是 logical：先词法折 `..`，再 chdir（跟链接）
+      const expanded = expandCreatedSymlinks(resolve(landing), createdLinks);
+      cwd = realPathOf(expanded) ?? expanded;
       continue;
     }
     for (const token of segment.split(/\s+/).slice(1)) {
       const cleaned = token.replace(/^["']|["']$/g, "");
       if (cleaned === "" || cleaned.startsWith("-")) continue;
-      if (!cleaned.includes("/") && !cleaned.startsWith("~") && !cleaned.startsWith("@") && !cleaned.includes("*") && !cleaned.endsWith(".jsonl")) continue;
-      const lexical = entryPathOf(cleaned, cwd);
-      if (lexical === undefined) continue;                       // `file://` 坏串：shell 也不会把它当路径那样打开
-      const verdict = judge(lexical);
+      // 0008 修订 D5：**裸名也要判**——cwd 可被 `cd` 改，裸名 + cwd 就是完整路径。
+      // 之前"无 `/` 就跳过"让 `cd ~ && cat .netrc` 绕过了 `credentials-netrc`。
+      const landing = shellLandingPathOf(cleaned, cwd);
+      const verdict = judge(landing);
       if (verdict !== undefined) return verdict;
     }
     // `ln -s` 创建的链接对**后续段**生效（执行时链接已存在，而判的时候还没有）

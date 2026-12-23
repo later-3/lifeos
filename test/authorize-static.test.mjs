@@ -76,7 +76,7 @@ const newTask = async (title) => {
   return created.task;
 };
 
-const decide = (home, taskId, target, subject = AGENT) => decideWriteEntry({ home, scope: ctx, taskId, raw: target, cwd: "/", subject });
+const decide = (home, taskId, target, subject = AGENT) => decideWriteEntry({ home, scope: ctx, taskId, raw: target, cwd: "/", semantics: "pi", subject });
 
 // ── S 组：结构（测纪律）────────────────────────────────────────────────
 

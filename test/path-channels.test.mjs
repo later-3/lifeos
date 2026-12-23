@@ -16,6 +16,7 @@ import { PATH_CHANNELS, PATH_RULES, enforcedChannels, pathPolicyFor } from "../s
 import { bashReadVerdict, readPathVerdict } from "../src/tool-guard.ts";
 import { spawnSync } from "node:child_process";
 import { sandboxBinaryOf } from "../src/authorize/path.ts";
+import { listTree } from "../src/fs.ts";
 import { wrapBashCommand } from "../src/sandbox/wrap.ts";
 import { decideBash, decideWriteEntry } from "../src/write-guard.ts";
 
@@ -80,13 +81,14 @@ const channelProbe = {
     return { blocked: verdict !== undefined, ...(verdict !== undefined ? { reason: verdict.reason } : {}) };
   },
   "tool-write": async (path, subject) => {
-    const verdict = await decideWriteEntry({ home, scope, taskId: undefined, raw: path, cwd: "/", subject });
+    const verdict = await decideWriteEntry({ home, scope, taskId: undefined, raw: path, cwd: "/", semantics: "pi", subject });
     return { blocked: !verdict.allow, ...(verdict.reason !== undefined ? { reason: verdict.reason } : {}) };
   },
-  "api-fs": (path) => {
+  // 0008 修订 D3：**走真入口**（`fs.ts` 的 listTree），不直调 pathPolicy——直调测的是判据本身，测不到通道接线。
+  "api-fs": async (path) => {
     // HTTP 侧没有"agent"主体：用 guest（表里对所有规则都是 none）证明通道接线。
-    const decision = pathPolicyFor({ kind: "guest", userId: "gu-1", inviteId: "inv" }, "read", { path });
-    return { blocked: !decision.allowed, reason: decision.reason };
+    const result = await listTree(path, { owner: false, roots: [home], subject: { kind: "guest" } });
+    return { blocked: result.code !== undefined, ...(result.code !== undefined ? { reason: result.message } : {}) };
   },
   "bash-read": (path, subject) => {
     const verdict = bashReadVerdict({ home, cwd: home, toolName: "bash", command: `cat "${path}"`, subject });

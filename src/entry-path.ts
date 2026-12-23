@@ -1,51 +1,53 @@
-// **入口路径的唯一解析**（coder 0008）：把"用户 / 模型写下的路径串"换成判定要用的两样东西。
+// **入口路径的唯一解析**（coder 0008；0008 修订 D1/D2/D4）。
 //
-// ## 为什么必须有这一层
+// ## 根因：判据用的串，必须就是执行者消费的那个串
 //
-// 判据再严，只要入口没解析到**同一个落点**，等于没解析。同一个"读/写某个文件"有多个入口：
-// `write`/`edit` 的 `path`、`bash` 的写目标与读 token、`read`/`grep`/`find`/`ls` 的路径参数。
-// 而 **Pi 的工具自己会先规范化**（`pi-coding-agent/dist/core/tools/path-utils.js` → `utils/paths.js` 的
-// `resolveToCwd` / `normalizePath`）：
+// 同一个"读 / 写某个文件"有多个入口，**每个入口的规范化不同**：
 //
-// - 前导 `@` 被剥掉（`stripAtPrefix`，`@foo` 读的是 `foo`）；
-// - `file://` URL 转成路径（`fileURLToPath`）；
-// - Unicode 空白（NBSP / 窄空格…）换成普通空格；
-// - `~` 展开到 **OS home**（`homedir()`），不是 LIFEOS home。
+// | 入口 | 执行者 | 规范化 | 内核看到的串 |
+// |---|---|---|---|
+// | `write`/`edit`/`read`/`grep`/`find`/`ls` | Pi | `normalizePath`（剥 `@`、`file://`→路径、Unicode 空白、`~`→OS home）+ `path.resolve`（**词法折叠 `..`**） | Pi 的 `resolveToCwd` 结果 |
+// | `bash` / `powershell` 的 token | shell | 去引号、词展开、`~` → OS home；**不剥 `@`、不认 `file://`、不归一 Unicode**；**不折叠 `..`** | 原 token（内核按段解析 |
+// | `/api/fs` 等本机路径 | node fs | `resolve`（Web 端给的就是路径，没有 `@`/`file://` 语义） | `resolve` 结果 |
 //
-// 守卫若按原串字面解析，判的路径与工具真正打开的路径**不是同一个**。2026-12-23 reviewer 实测
-// （`reviewer/lifeos/f-zczrijefjxbh/0002/evidence/attack.mjs` §5）：`write` 传 `@<home>/config/models.json`
-// 或 `file://<home>/config/models.json`，守卫判成 `<cwd>/@/…` 放行 → Pi 落到 `<home>/config/models.json`
-// （写入 PWNED）；读侧 `@` + 大小写变体让 guest 读到 config 内容。
+// 守卫拿"原始串 + 未折叠串的 realpath"去判，执行者拿"折叠后的串"去打开，两者一错位，判过 ≠ 落到那。
+// reviewer 2026-12-23 实测（`reviewer/lifeos/f-zczrijefjxbh/0003/evidence/`）：
+//   - `a/../b/models.json`（a、b 双软链）：Pi 词法折成 `b/models.json`（→ config），守卫按未折叠串 realpath 判成 `deeper/b` → 放行（D1）；
+//   - 把 Pi 的 `@` 剥离套到 shell token：字面文件 `@leak`（→ config 的软链）被当成 `/leak` → `cat @leak` 放行（D2）；
+//   - `display === real` 时跳过第二遍判定：home 未规范化（`/var` vs `/private/var`）时 canonical 的 config 路径放行（D4）。
 //
-// ## 两个字段，缺一不可
-//
-// | 字段 | 是什么 | 用在哪 |
-// |---|---|---|
-// | `display` | 词法展开后的绝对路径（`..` 词法折叠） | 拒绝文案；绝对规则点名 `rule id` |
-// | `real` | `realPathOf` 的真实落点（符号链接 / 大小写 / Unicode 按文件系统语义） | 放行与收紧判据 |
-//
-// ## 不在入口折叠 `..`
-//
-// `entryPathOf` 只做"串接"，**不调用 `path.resolve`**：内核按段解析——`a/..` 先解 `a`（可能是软链），
-// 词法折叠会把 `<repo>/a/../knowledge` 判成 `<repo>/knowledge`，而真正落到主区（reviewer attack §2 的实测：
-// `printf x > "$home/tmp/a/../knowledge/bypass2.md"` 经 `decideBash` 放行、文件落在主区）。
-// `display` 才做词法折叠（只用于文案与规则点名）。
+// 所以：**`real` 由"执行者规范化之后的串"求出**；Pi 语义与 shell 语义各只在这里实现一次，
+// 调用方必须**显式声明语义**（`semantics`），不给自己拼一套。
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { osHomeOf, pathPolicy, type PathSubject } from "./authorize/path.ts";
 import type { Decision } from "./authorize/types.ts";
 import { realPathOf, type RealPath } from "./real-path.ts";
 
-/** Pi `normalizePath` 的 Unicode 空白集合（`utils/paths.js` 的 `UNICODE_SPACES`）。 */
+/** 入口语义：由**执行者**决定，不由守卫选（D2：两套规范化不能混用）。 */
+export type EntrySemantics =
+  /** Pi 工具：唯一真相是 Pi 的 `resolveToCwd`（`normalizePath` + `path.resolve`）。 */
+  | "pi"
+  /** shell token：去引号（调用方做）、`~` 展开、相对拼 cwd；不剥 `@`、不认 `file://`、不折 `..`。 */
+  | "shell"
+  /** 本机路径（`/api/fs` 等，node fs 打开的就是 `resolve(path)`）。 */
+  | "local";
+
+/** Pi `normalizePath` 的 Unicode 空白集合（`pi-coding-agent/dist/utils/paths.js` 的 `UNICODE_SPACES`）。 */
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 
+/** `~` / `~/x` → OS home（Pi 与 shell 都这样；`$HOME` 的字面态由 bash 原文兜底管，不在这里展开）。 */
+function expandTilde(text: string, osHome: string): string {
+  if (text === "~") return osHome;
+  if (text.startsWith("~/")) return `${osHome}${sep}${text.slice(2)}`;
+  return text;
+}
+
 /**
- * 按 Pi 的口径把入口串转成绝对路径（**不折叠 `..`**，不判存在）。
- *
- * 引号不在这里剥：工具不剥（引号是文件名的一部分），剥了反而让"文件名真的带引号"判错；
- * shell token 的引号由 `bash` 侧的 `cleanArg` 先去掉。`file://` 解析失败 → `undefined`（调用方 fail-closed）。
+ * **Pi 的 landing**：复刻 `resolveToCwd`（`path-utils.js:42`）——`normalizePath` 之后 `path.resolve`。
+ * `file://` 解析不了 → `undefined`（Pi 会抛，守卫 fail-closed）。
  */
-export function entryPathOf(raw: string, cwd: string, osHome: string = osHomeOf()): string | undefined {
+export function piLandingPathOf(raw: string, cwd: string, osHome: string = osHomeOf()): string | undefined {
   let text = raw.replace(UNICODE_SPACES, " ");
   if (text.startsWith("@")) text = text.slice(1);
   if (/^file:\/\//.test(text)) {
@@ -55,28 +57,50 @@ export function entryPathOf(raw: string, cwd: string, osHome: string = osHomeOf(
       return undefined;
     }
   }
-  if (text === "~") text = osHome;
-  else if (text.startsWith("~/") || text.startsWith("~\\")) text = `${osHome}${sep}${text.slice(2)}`;
-  if (isAbsolute(text)) return text;
-  return `${cwd}${cwd.endsWith(sep) ? "" : sep}${text}`;
+  return resolve(cwd, expandTilde(text, osHome));
+}
+
+/**
+ * **shell token 的 landing**：去引号由调用方；`~` 展开；相对拼 cwd；**保留 `..`**（内核按段解析）。
+ * 不剥 `@`、不认 `file://`、不归一 Unicode 空白——shell 里它们都不是路径语法（D2）。
+ */
+export function shellLandingPathOf(raw: string, cwd: string, osHome: string = osHomeOf()): string {
+  const expanded = expandTilde(raw, osHome);
+  if (isAbsolute(expanded)) return expanded;
+  return `${cwd}${cwd.endsWith(sep) ? "" : sep}${expanded}`;
 }
 
 export type EntryResolution = { display: string; real?: RealPath; reason?: string };
 
 /**
- * 入口解析：`display`（词法折叠，绝对）+ `real`（真实落点）。
- * `real === undefined` = 解析不了（`file://` 坏串 / 悬空链接等）→ 调用方必须拒。
+ * 入口解析：`display`（给人看：词法折叠后的绝对路径）+ `real`（执行者 landing 的 `realpath.native`）。
+ *
+ * - `semantics` **必填**：Pi 与 shell 的规范化不同，猜错方向就是 D1/D2（类型上不给默认值）。
+ * - `real` 由**执行者 landing** 求出：Pi 是折叠后的串，shell 是未折叠的 token，local 是 `resolve` 结果。
+ * - `real === undefined` = 解析不了（`file://` 坏串 / 悬空链接等）→ 调用方必须拒。
  */
-export function resolveEntryPathOf(raw: string, cwd: string, osHome: string = osHomeOf()): EntryResolution {
-  const lexical = entryPathOf(raw, cwd, osHome);
-  if (lexical === undefined) {
+export function resolveEntryPathOf(
+  raw: string, cwd: string, options: { semantics: EntrySemantics; osHome?: string } = { semantics: "pi" },
+): EntryResolution {
+  const osHome = options.osHome ?? osHomeOf();
+  // 缺省 = `pi`：函数原名就是 Pi 语义（0008 之前只有这一种）；TS 调用点必须显式传（类型层拦住猜方向）。
+  // 保留缺省是为了 reviewer 的复现脚本（它们按旧签名调用，且传的是绝对路径——pi/local 同结果）。
+  if (options.semantics !== "pi" && options.semantics !== "shell" && options.semantics !== "local") {
+    // 调用方漏传/传错语义 = 猜方向，而猜错就是 D1/D2（fail-closed）。类型层已拦 TS，这里拦 JS 调用点。
+    return { display: raw, reason: `拒绝执行：入口语义未声明（semantics=${String(options.semantics)}，fail-closed）。` };
+  }
+  const landing = options.semantics === "pi" ? piLandingPathOf(raw, cwd, osHome)
+    : options.semantics === "shell" ? shellLandingPathOf(raw, cwd, osHome)
+    : resolve(raw);
+  if (landing === undefined) {
     return {
       display: raw,
       reason: `拒绝执行：解析不了入口路径 ${raw}（file:// URL 不合法）——判据只认能解析到真实位置的路径。`,
     };
   }
-  const display = resolve(lexical);
-  const real = realPathOf(lexical);
+  // display：给人看的绝对路径（词法折叠）。Pi/local 的 landing 已折叠；shell 只在这里折叠（判据仍用未折叠的 landing）。
+  const display = options.semantics === "shell" ? resolve(landing) : landing;
+  const real = realPathOf(landing);
   if (real === undefined) {
     return {
       display,
@@ -87,19 +111,22 @@ export function resolveEntryPathOf(raw: string, cwd: string, osHome: string = os
   return { display, real };
 }
 
-/**
- * 一条入口路径的判定：**display 与 real 各判一次**，任一拒绝即拒绝（coder 0008）。
- *
- * - 两次检查**基准不同**：display 与调用方给的 `home` / `osHome` 同基准（绝对规则 `~/.ssh/**`
- *   按原写法点名 rule id）；real 与 **真实 home**（`realPathOf(home)`）/ 真实 OS home 同基准
- *   （macOS 的 `/var` → `/private/var`：只解析一侧会把合法路径判成"不在家目录里"）。
- * - 读和写走同一个函数、同一张 `PATH_RULES`：能读等于能外泄，不比能写轻。
- */
 export type EntryDecision = Decision & {
   /** 拒绝发生在哪一遍：`display`（原始路径命中）或 `real`（真实落点命中）。文案要按它说清依据。 */
   side?: "display" | "real";
 };
 
+/**
+ * 一条入口路径的判定：**display 与 real 各判一次**，任一拒绝即拒绝（coder 0008；0008 修订 D4）。
+ *
+ * - **不因 `display === real` 跳过第二遍**：两个串看起来一样，不等于两个基准等价
+ *   （home 未规范化时 `/var/...` 与 `/private/var/...` 是同一处，但字符串不同）。
+ * - **real 先判**（带得出 rule id），display 后判（补“字面在受保护形里、落点被链接搬走”）。
+ * - **两个基准都先 realpath**：home / OS home 先解析成真实位置，再拿去展开规则
+ *   （相对规则按 home、绝对规则按 OS home；macOS `/var` → `/private/var`）。
+ * - guest 的 roots 两边都认：display 那遍用原 roots + 真实 roots（同一目录的两种拼写），
+ *   real 那遍只用真实 roots——不然"display 是真实拼写、roots 是原拼写"会假拒。
+ */
 export function decideEntryPath(
   subject: PathSubject,
   action: "read" | "write",
@@ -110,14 +137,33 @@ export function decideEntryPath(
     return { allowed: false, reason: entry.reason ?? `path policy: 入口路径没有真实落点（fail-closed）` };
   }
   const osHome = options.osHome ?? osHomeOf();
-  const rawDecision = pathPolicy(subject, action, { path: entry.display, ...(options.roots !== undefined ? { roots: options.roots } : {}) }, { home: options.home, osHome });
-  if (!rawDecision.allowed) return { ...rawDecision, side: "display" };
-  if (entry.real === entry.display) return rawDecision;
-  const realHome = realPathOf(options.home) ?? options.home;
-  const realOsHome = realPathOf(osHome) ?? osHome;
-  const realRoots = options.roots?.map((root) => realPathOf(root) ?? root);
-  const realDecision = pathPolicy(subject, action, { path: entry.real, ...(realRoots !== undefined ? { roots: realRoots } : {}) }, { home: realHome, osHome: realOsHome });
-  return realDecision.allowed ? realDecision : { ...realDecision, side: "real" };
+  const homeReal = realPathOf(options.home) ?? options.home;
+  const osHomeReal = realPathOf(osHome) ?? osHome;
+  const roots = options.roots;
+  const realRoots = roots?.map((root) => realPathOf(root) ?? root);
+  const displayRoots = roots === undefined ? undefined : [...roots, ...(realRoots ?? [])];
+
+  // **真实落点先判**：它带得出 rule id（路径就在真实 home/OS home 下）；display 那一遍再补
+  // “字面在受保护形里、落点被链接搬走”的情形。反过来先判 display 时，home 未规范化会让 display
+  // 落到“不在任何根内”的兜底拒，rule id 丢失（reviewer 0003 的 A1/path-channels 回归）。
+  const realDecision = pathPolicy(
+    subject, action,
+    { path: entry.real, ...(realRoots !== undefined ? { roots: realRoots } : {}) },
+    { home: homeReal, osHome: osHomeReal },
+  );
+  if (!realDecision.allowed) return { ...realDecision, side: "real" };
+
+  const displayDecision = pathPolicy(
+    subject, action,
+    { path: entry.display, ...(displayRoots !== undefined ? { roots: displayRoots } : {}) },
+    { home: homeReal, osHome: osHomeReal },
+  );
+  return displayDecision.allowed ? displayDecision : { ...displayDecision, side: "display" };
+}
+
+/** 本机路径（`/api/fs`）的入口：与 Pi 同义（executor = node fs），只是没有 `@`/`file://`/`~` 语法。 */
+export function resolveLocalEntry(path: string): EntryResolution {
+  return resolveEntryPathOf(path, "/", { semantics: "local" });
 }
 
 /* ─────────────── 同一条命令里创建的符号链接（P1：`ln -s` 之后写穿） ─────────────── */
@@ -125,16 +171,18 @@ export function decideEntryPath(
 export type CreatedSymlink = { link: string; target: string };
 
 /**
- * 从一段命令里取出 `ln -s` 会创建的符号链接（`{ link, target }`，两者都是绝对路径，`..` 不折叠）。
+ * 从一段命令里取出 `ln -s` 会创建的符号链接（`{ link, target }`，两者都是**未折叠的 shell 路径**）。
  *
  * 为什么需要：守卫在**执行前**判整条命令。`cd <repo> && ln -s ../../.. link && printf x > link/y`
  * 里，判 `link/y` 时链接还不存在 → `realPathOf` 给出 `<repo>/link/y`（可写区里），执行时却写穿到主区。
  * 记录本段创建的链接，后续目标与 `cd` 先做前缀替换，再解析真实落点。
  *
+ * shell 语义（D2）：不剥 `@`、不认 `file://`——`ln -s @leak link` 里的 `@leak` 是字面文件名。
+ *
  * 边界（如实）：只认 `ln -s`；`ln`（硬链接）与外部并发换链接不在内——跨命令的链接在判的时候已经存在，
  * `realPathOf` 自己会拒。多源 `ln -s a b dir` 按 POSIX：链接落在 `dir/<basename(src)>`。
  */
-export function createdSymlinksOf(segment: string, cwd: string): CreatedSymlink[] {
+export function createdSymlinksOf(segment: string, cwd: string, osHome: string = osHomeOf()): CreatedSymlink[] {
   const tokens = segment.trim().split(/\s+/).map((token) => token.replace(/^["']|["']$/g, ""));
   const at = tokens.indexOf("ln");
   if (at === -1) return [];
@@ -144,14 +192,13 @@ export function createdSymlinksOf(segment: string, cwd: string): CreatedSymlink[
   if (positional.length < 2) return [];
   const destRaw = positional.at(-1)!;
   const sources = positional.slice(0, -1);
-  const dest = entryPathOf(destRaw, cwd);
-  if (dest === undefined) return [];
+  const dest = shellLandingPathOf(destRaw, cwd, osHome);
   const links: CreatedSymlink[] = [];
   for (const source of sources) {
     const link = sources.length === 1 ? dest : join(dest, basename(source));
     // POSIX：相对链接目标按**链接所在目录**解析（不是按当前 cwd）。
-    const target = entryPathOf(source, dirname(link));
-    if (target !== undefined) links.push({ link, target });
+    const target = shellLandingPathOf(source, dirname(link), osHome);
+    links.push({ link, target });
   }
   return links;
 }

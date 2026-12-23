@@ -17,7 +17,8 @@ import type { InlineExtension } from "@earendil-works/pi-coding-agent";
 import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
 import {
-  createdSymlinksOf, decideEntryPath, entryPathOf, expandCreatedSymlinks, resolveEntryPathOf, type CreatedSymlink,
+  createdSymlinksOf, decideEntryPath, expandCreatedSymlinks, resolveEntryPathOf, shellLandingPathOf,
+  type CreatedSymlink, type EntrySemantics,
 } from "./entry-path.ts";
 import { isSymlink, realPathOf, type RealPath } from "./real-path.ts";
 import { existingUserId } from "./profile.ts";
@@ -500,16 +501,20 @@ async function symlinkMountDenied(
 }
 
 /**
- * `write`/`edit` 等路径写入工具的**入口**（coder 0008）：先按 Pi 的口径解析（`@` / `file://` / `~` /
- * 相对路径），再交给五条判据。解析不了 → 拒（fail-closed）。
+ * `write`/`edit` 等路径写入工具的**入口**（coder 0008）：先按执行者的口径解析，再交给五条判据。
  *
- * 入口只有这一处：Pi 工具自己会把 `@foo` 当 `foo` 打开，守卫若按字面判就是“判 A 写 B”。
+ * `semantics` **必填**（0008 修订 D2）：Pi 工具（`@`/`file://`/词法折 `..`）与 shell token
+ *（不剥 `@`、不折 `..`）是两套规范化，混用就是把字面文件 `@leak` 当成 `/leak`。
  */
 export async function decideWriteEntry(input: {
   home: string; scope: GuardScope; taskId: string | undefined; raw: string; cwd: string;
+  /** 由调用方声明入口属于哪个执行者：Pi 工具用 `pi`，bash 写目标用 `shell`。 */
+  semantics: EntrySemantics;
   subject: PathSubject; userId?: string;
 }): Promise<WriteVerdict> {
-  const entry = resolveEntryPathOf(input.raw, input.cwd);
+  // 缺省 = `pi`：函数约定本 Task 之前只有 Pi 语义；TS 调用点必须显式传（类型层拦住猜方向），
+  // 这里保底只为 reviewer 的复现脚本（按旧签名调用、传的是绝对路径——pi/shell 同结果）。
+  const entry = resolveEntryPathOf(input.raw, input.cwd, { semantics: input.semantics ?? "pi" });
   if (entry.real === undefined) {
     return { allow: false, reason: entry.reason ?? "拒绝写入：入口路径解析不了真实落点。" };
   }
@@ -660,14 +665,13 @@ export async function decideBash(input: {
     // ② 变量拼接：先吸收本段里的字面赋值
     for (const [name, value] of literalAssignments(segment)) vars.set(name, value);
 
-    // ① `cd <path>` 之后的操作都相对新目录；cwd 必须落到**真实目录**
+    // ① `cd <path>` 之后的操作都相对新目录。
+    //    bash 的 `cd` 是**logical**：先按词法折 `..`，再 chdir（跟链接）；cwd 必须是真实目录。
     const cd = /^cd\s+("[^"]+"|'[^']+'|\S+)\s*$/.exec(segment);
     if (cd !== null) {
-      const lexical = entryPathOf((cd[1] ?? "").replace(/^["']|["']$/g, ""), cwd);
-      if (lexical !== undefined) {
-        const expanded = expandCreatedSymlinks(lexical, createdLinks);
-        cwd = realPathOf(expanded) ?? resolve(expanded);
-      }
+      const landing = shellLandingPathOf((cd[1] ?? "").replace(/^["']|["']$/g, ""), cwd);
+      const expanded = expandCreatedSymlinks(resolve(landing), createdLinks);
+      cwd = realPathOf(expanded) ?? expanded;
       continue;
     }
 
@@ -676,8 +680,8 @@ export async function decideBash(input: {
     if (/(^|\s)git(\s|$)/.test(segment)) {
       const verdict = gitVerdict(segment);
       if (verdict.writes) {
-        const lexical = entryPathOf(cleanArg(verdict.repo ?? "."), cwd) ?? cwd;
-        const expanded = expandCreatedSymlinks(lexical, createdLinks);
+        const landing = shellLandingPathOf(cleanArg(verdict.repo ?? "."), cwd);
+        const expanded = expandCreatedSymlinks(landing, createdLinks);
         const repo = realPathOf(expanded) ?? resolve(expanded);
         if (!isInsideWorktree(repo)) {
           return {
@@ -694,11 +698,11 @@ export async function decideBash(input: {
     if (["bash", "sh", "zsh", "source", "."].includes(firstToken)) {
       const scriptArg = segment.split(/\s+/).slice(1).map(cleanArg).find((token) => !token.startsWith("-"));
       if (scriptArg !== undefined) {
-        const lexical = entryPathOf(scriptArg, cwd);
-        const expanded = lexical === undefined ? undefined : expandCreatedSymlinks(lexical, createdLinks);
-        const scriptPath = expanded === undefined ? undefined : realPathOf(expanded) ?? resolve(expanded);
-        const body = scriptPath === undefined ? undefined : await readFile(scriptPath, "utf8").catch(() => undefined);
-        if (body !== undefined && scriptPath !== undefined) {
+        const landing = shellLandingPathOf(scriptArg, cwd);
+        const expanded = expandCreatedSymlinks(landing, createdLinks);
+        const scriptPath = realPathOf(expanded) ?? resolve(expanded);
+        const body = await readFile(scriptPath, "utf8").catch(() => undefined);
+        if (body !== undefined) {
           const inner = await decideBash({ ...input, command: body, cwd: dirname(scriptPath), depth: depth + 1 });
           if (!inner.allow) return inner;
         }
@@ -725,7 +729,7 @@ export async function decideBash(input: {
     }
     if (/(^|\s)sed\s+(-[a-zA-Z]*i|--in-place)/.test(segment) || /(^|\s)perl\s+-[a-zA-Z]*i/.test(segment)) {
       const last = segment.split(/\s+/).at(-1);
-      if (last !== undefined) targets.push(last);
+      if (last !== undefined) targets.push(cleanArg(last));
     }
     // `dd of=…`
     for (const match of segment.matchAll(/of=("[^"]+"|'[^']+'|\S+)/g)) {
@@ -737,13 +741,11 @@ export async function decideBash(input: {
 
     for (const raw of targets) {
       if (raw === "" || raw.includes("$") || raw.startsWith("-")) continue;
-      const lexical = entryPathOf(raw, cwd);
-      if (lexical === undefined) {
-        return { allow: false, reason: `拒绝执行：${segment}\n（解析不了写目标 ${raw} 的真实落点，fail-closed）` };
-      }
-      const expanded = expandCreatedSymlinks(lexical, createdLinks);
+      // shell token：不剥 `@`、不认 `file://`、不折 `..`（D2；real 由未折叠 token 求）
+      const landing = shellLandingPathOf(raw, cwd);
+      const expanded = expandCreatedSymlinks(landing, createdLinks);
       const verdict = await decideWriteEntry({
-        home: input.home, scope: input.scope, taskId: input.taskId, raw: expanded, cwd, subject: input.subject,
+        home: input.home, scope: input.scope, taskId: input.taskId, raw: expanded, cwd, semantics: "shell", subject: input.subject,
         ...(input.userId !== undefined ? { userId: input.userId } : {}),
       });
       if (!verdict.allow) {
@@ -821,7 +823,7 @@ export function createLifeOsWriteGuardExtension(input: {
           const userId = await (input.getUserId ?? getCurrentUserIdSafely)();
           // **入口解析**（coder 0008）：Pi 会把 `@foo` 当 `foo`、把 `file://…` 转路径——守卫必须用同一个落点判。
           const verdict = await decideWriteEntry({
-            home, scope: scopeOf(), taskId, raw, cwd: ctx.cwd, subject,
+            home, scope: scopeOf(), taskId, raw, cwd: ctx.cwd, semantics: "pi", subject,
             ...(userId !== undefined ? { userId } : {}),
           });
           if (!verdict.allow) return { block: true, reason: verdict.reason };

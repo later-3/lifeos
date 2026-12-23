@@ -244,7 +244,8 @@ test("结构：三个调用点都调 pathPolicy；全仓不再有第二张『哪
   assert.match(toolGuard, /decideEntryPath\(/, "工具读必须走统一的入口判定");
   assert.match(writeGuard, /decideEntryPath\(/, "write-guard 的路径维度必须走统一的入口判定");
   assert.match(entryPath, /pathPolicy\(/, "entry-path 必须调 pathPolicy（唯一判据）");
-  assert.match(fsModule, /pathPolicy\(/, "/api/fs 必须走 pathPolicy");
+  // 0008 修订 D3：/api/fs 也走同一个入口判定（display + real 各判一次），不再直调 pathPolicy。
+  assert.match(fsModule, /decideEntryPath\(/, "/api/fs 必须走统一入口判定（decideEntryPath → pathPolicy）");
 
   const offenders = [];
   for (const path of ["src/tool-guard.ts", "src/write-guard.ts", "src/fs.ts", "src/authorize/fs.ts"]) {
