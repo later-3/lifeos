@@ -15,7 +15,8 @@
 // 隔离（testing 2.1）：临时家目录 + `git init`；真实 `~/.lifeos` 只读。
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { appendFile, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFile } from "node:child_process";
@@ -426,4 +427,65 @@ test("A6 tracked 这一层取不到时按最严处理：git 跑不了 → 判据
   resetWriteGuardCaches();
   assert.deepEqual(await trackedFilesOf(plain), new Set(), "不是仓 → 空集合（不是 undefined）");
   assert.deepEqual(await decide(plain, undefined, join(plain, "reference", "clone", "a.ts")), { allow: true });
+});
+
+// ── R 组：判据用真实落点（交叉核对 #2 / #6：符号链接、大小写变体）────────────
+// 旧判据与新判据的第一版都判路径**字符串**：`ln -s <任意目录> ~/.lifeos/reference/x` 之后经 `reference/x/…` 能写到任何地方；
+// 大小写不敏感的文件系统上 `reference/agents.md` 就是那个被 `add -f` 跟踪的 `reference/AGENTS.md`，按字符串比却是“未跟踪”。
+
+test("R1 可写前缀里的符号链接指向别处 → 拒（字符串在 reference/ 下，落点在主区文档区或家目录之外）", async () => {
+  const { base, home } = await gitHome();
+  const task = await newTask("符号链接");
+  await mkdir(join(home, "projects", "lifeos", "knowledge"), { recursive: true });
+  await mkdir(join(home, "reference", "b"), { recursive: true });
+  await symlink(join(home, "projects", "lifeos", "knowledge"), join(home, "reference", "evil"));
+  await mkdir(join(base, "outside"), { recursive: true });
+  await symlink(join(base, "outside"), join(home, "reference", "out"));
+  await symlink(join(home, "reference", "b"), join(home, "reference", "a"));
+
+  // 前提：字符串路径确实落在可写前缀里（纯查表看不见链接）
+  assert.equal(writableAreaOf(AGENT, join(home, "reference", "evil", "x.md"), { home })?.id, "reference");
+  assert.equal((await decide(home, task.id, join(home, "reference", "evil", "x.md"))).allow, false, "经链接写主区文档区");
+  assert.equal((await decide(home, task.id, join(home, "reference", "out", "x.md"))).allow, false, "经链接写家目录之外");
+  // 正对照：落在可写前缀内部（reference/a -> reference/b）的链接、普通新路径都不受影响
+  assert.deepEqual(await decide(home, task.id, join(home, "reference", "a", "x.ts")), { allow: true });
+  assert.deepEqual(await decide(home, task.id, join(home, "reference", "c", "x.ts")), { allow: true });
+});
+
+test("R2 工作区里的符号链接指向主区 → 拒（①② 判的也是真实落点）", async () => {
+  const { home } = await gitHome();
+  const task = await newTask("工作区里的链接");
+  await symlink(join(home, "projects", "lifeos", "knowledge"), join(task.docPath, "evil"));
+  assert.equal((await decide(home, task.id, join(task.docPath, "evil", "x.md"))).allow, false, "经工作区里的链接写主区文档");
+  assert.deepEqual(await decide(home, task.id, join(task.docPath, "x.md")), { allow: true }, "正对照：工作区里的普通路径");
+});
+
+test("R3 悬空的符号链接（指向还不存在的文件）→ 解析不了真实落点 → 拒（写进去会在链接指向的地方新建文件）", async () => {
+  const { base, home } = await gitHome();
+  const task = await newTask("悬空链接");
+  await mkdir(join(home, "reference"), { recursive: true });
+  const victim = join(base, "not-yet", "evil.md");
+  await symlink(victim, join(home, "reference", "dangling"));
+  const verdict = await decide(home, task.id, join(home, "reference", "dangling"));
+  assert.equal(verdict.allow, false);
+  assert.match(verdict.reason, /真实落点/);
+  assert.equal(existsSync(victim), false);
+});
+
+test("R4 tracked 判定不被大小写变体绕过（大小写不敏感的文件系统上，reference/agents.md 就是 reference/AGENTS.md）", async () => {
+  const { home } = await gitHome();
+  // 先问文件系统：大小写敏感时变体是另一个文件，本来就该放行（按事实断言，不假设平台）
+  await mkdir(join(home, "tmp"), { recursive: true });
+  await writeFile(join(home, "tmp", "CaseProbe"), "");
+  const caseInsensitive = existsSync(join(home, "tmp", "caseprobe"));
+  await mkdir(join(home, "reference"), { recursive: true });
+  await writeFile(join(home, "reference", "AGENTS.md"), "# reference\n", "utf8");
+  await git(home, ["add", "-f", "reference/AGENTS.md"]);
+  await git(home, ["commit", "-q", "-m", "add -f"]);
+  resetWriteGuardCaches();
+  const task = await newTask("大小写变体");
+  assert.equal((await decide(home, task.id, join(home, "reference", "AGENTS.md"))).allow, false, "正名：tracked → 拒");
+  const variant = await decide(home, task.id, join(home, "reference", "agents.md"));
+  assert.equal(variant.allow, !caseInsensitive,
+    caseInsensitive ? "变体落在同一个被跟踪的文件上 → 必须拒" : "大小写敏感：变体是另一个未跟踪文件 → 放行");
 });

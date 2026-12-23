@@ -16,6 +16,7 @@ import { promisify } from "node:util";
 import type { InlineExtension } from "@earendil-works/pi-coding-agent";
 import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
+import { realPathOf } from "./real-path.ts";
 import { existingUserId } from "./profile.ts";
 import { taskDocRootOf } from "./task-doc-path.ts";
 import { HOME_DIR, isRegisteredWorktree, REPO_DIR } from "./task-worktree.ts";
@@ -45,12 +46,13 @@ export type WriteVerdict = { allow: true } | { allow: false; reason: string };
  *
  * 三个放行点（①docRoot ②repo ④工作区挂载点）都要过这一道，所以只写一份
  * （`specs/code/api/api.md` 2.7：一个事实一处实现）。命中"假挂载点"返回拒绝理由。
+ * `target` 是用来判定的**真实落点**，`display` 是文案里给人看的原始路径（coder 0007）。
  */
-async function fakeWorktreeOf(home: string, scope: GuardScope, taskId: string | undefined, target: string): Promise<string | undefined> {
+async function fakeWorktreeOf(home: string, scope: GuardScope, taskId: string | undefined, target: string, display: string = target): Promise<string | undefined> {
   const mount = worktreeMountOf(target);
   if (mount === undefined) return undefined;                 // 不在任何挂载点下：与本案无关
   if (await isRegisteredWorktree(mount.path)) return undefined;
-  return fakeWorktreeReason(home, scope, taskId, target, mount.path);
+  return fakeWorktreeReason(home, scope, taskId, display, mount.path);
 }
 
 /**
@@ -331,22 +333,39 @@ export async function decideWrite(input: {
 }): Promise<WriteVerdict> {
   const { home, scope, taskId, target, subject, userId } = input;
 
+  // **判据一律用真实落点**（coder 0007 · 交叉核对 #2 / #6，`real-path.ts`）：符号链接、大小写与 Unicode 归一化变体
+  // 都会让“字符串在可写区里、落点不在”——`reference/x -> <主区文档目录>`，或在大小写不敏感的文件系统上写
+  // `reference/agents.md`（就是被跟踪的 `reference/AGENTS.md`）。所以先解析，再拿解析结果走五条判据；
+  // 解析不了（悬空的符号链接等）直接拒。拒绝文案里给人看的仍是最初那个路径。
+  const real = await realPathOf(target);
+  if (real === undefined) {
+    return {
+      allow: false,
+      reason: `拒绝写入 ${target}\n原因：解析不了它的真实落点（悬空的符号链接，或无权限解析）。`
+        + `\n写守卫只认能解析到真实位置的路径——往解析不了的路径里写，文件会落在别处。`,
+    };
+  }
+  // 比较的基准也用真实落点（家目录、工作区根）：只解析一侧，`/var` 与 `/private/var` 这种会把合法路径判成“不在家目录里”。
+  const realHome = (await realPathOf(home)) ?? home;
+
   // ① 当前 Task 的文档根（有工作区 = 工作区那份；默认 Task / 旧 Task = 主区 Task 目录）
   if (taskId !== undefined) {
     const context = await taskDocContextOf(home, scope, taskId);
     if (context !== undefined) {
-      if (isUnder(context.docRoot, target)) {
+      const docRoot = (await realPathOf(context.docRoot)) ?? context.docRoot;
+      if (isUnder(docRoot, real)) {
         // **docRoot 是主区时，`<taskDir>/home|repo|worktree/…` 也在它之下**——
         // 而工作区已被摘除的 Task 主区里不该有这些挂载点。放行它们等于允许"自己给自己造一份假树"
         // （reviewer 2026-11-19 的 N2）。所以命中挂载点就要求它真是注册过的工作区。
-        const fake = await fakeWorktreeOf(home, scope, taskId, target);
+        const fake = await fakeWorktreeOf(home, scope, taskId, real, target);
         if (fake !== undefined) return { allow: false, reason: fake };
         return { allow: true };
       }
       // ② 当前 Task 的项目代码工作区（不收窄、完整检出）
-      if (isUnder(join(context.taskDir, REPO_DIR), target)) {
+      const repoRoot = (await realPathOf(join(context.taskDir, REPO_DIR))) ?? join(context.taskDir, REPO_DIR);
+      if (isUnder(repoRoot, real)) {
         // 同一条前置：`repo/` 目录存在但没建成工作区（非 git 项目）时不许往里写。
-        const fake = await fakeWorktreeOf(home, scope, taskId, target);
+        const fake = await fakeWorktreeOf(home, scope, taskId, real, target);
         if (fake !== undefined) return { allow: false, reason: fake };
         return { allow: true };
       }
@@ -357,6 +376,9 @@ export async function decideWrite(input: {
   //    受保护目录只在那里出现一次；本判据先于判据 ④，拒绝理由带 rule id（`G9`/`N3`/`N4`）。
   //    ④ 自己的查表入口 `writableAreaOf` 在构造上也是"受保护先于可写"，所以这里的顺序不再是唯一防线。
   //    主体 = **这一轮的真实主体**（0067 · A1；扩展从 branch 归约后传进来，不再写死 agent）。
+  //    这一条判**原始路径**（不是真实落点）：绝对规则（`~/.ssh/**`）按 `process.env.HOME` 展开，换成解析后的路径会对不上基准，
+  //    理由就点不出 rule id。经符号链接绕进受保护区的路径不会漏：④ 的 `writableAreaOf` 会对真实落点再过一遍 `pathPolicy`，
+  //    家目录之外的真实落点则进不了任何可写区域。
   const pathDecision = pathPolicy(subject, "write", { path: target });
   if (!pathDecision.allowed) {
     return { allow: false, reason: `拒绝写入 ${target}\n原因：${pathDecision.reason}。` };
@@ -383,25 +405,25 @@ export async function decideWrite(input: {
   //    所以：目标落在某个 `<taskDir>/home|repo|worktree` 之下时，那个挂载点必须是**真的**
   //    （`.lifeos-worktree.json` marker 或 `.git`，与 `home-check.ts` 的判定同一件事，
   //    实现复用 `task-worktree.ts` 的 `isRegisteredWorktree`）。
-  const insideHome = isUnder(home, target);
-  const mount = insideHome ? worktreeMountOf(target) : undefined;
-  const area = insideHome ? writableAreaOf(subject, target, { home }) : undefined;
+  const insideHome = isUnder(realHome, real);
+  const mount = insideHome ? worktreeMountOf(real) : undefined;
+  const area = insideHome ? writableAreaOf(subject, real, { home: realHome }) : undefined;
   // 索引读不到（`trackedFilesOf` 返回 `undefined`）→ 按“不可判定”处理：不走 ④，落到 ⑤ 拒。
   let tracked = false;
   if (insideHome) {
-    const trackedRelative = repoRelative(home, target);
-    const trackedSet = trackedRelative === undefined ? NO_TRACKED : await trackedFilesOf(home);
+    const trackedRelative = repoRelative(realHome, real);
+    const trackedSet = trackedRelative === undefined ? NO_TRACKED : await trackedFilesOf(realHome);
     tracked = trackedRelative !== undefined && (trackedSet === undefined || trackedSet.has(trackedRelative));
   }
   if ((mount !== undefined || area !== undefined) && !tracked) {
-    const fake = await fakeWorktreeOf(home, scope, taskId, target);
+    const fake = await fakeWorktreeOf(home, scope, taskId, real, target);
     if (fake !== undefined) return { allow: false, reason: fake };
     // **①.5 范围判定**（e2e 2026-11-19 抓出的 P0）：挂载点是真的还不够，
     // 目标必须落在该挂载点**允许的范围**内。区分两种"写别的 Task"：
     //   ① `<B>/home/…/tasks/<B>/x.md`（B 的真工作区）→ 放行：改动进 B 的分支，B 的检视看得见（G8）；
     //   ② `<A>/home/…/tasks/<B>/x.md`（A 的 fork 里给 B 造主区文档）→ 拒：不进任何检视源，
     //      且 `git add -A` 会因 sparse 拒绝 → 用户以为写进去了，其实丢了。
-    const scoped = worktreeScopeOf(target, { ...(userId !== undefined ? { userId } : {}) });
+    const scoped = worktreeScopeOf(real, { ...(userId !== undefined ? { userId } : {}) });
     if (scoped.mount !== undefined && scoped.reason !== undefined) {
       return { allow: false, reason: `${scopeReasonOf(target, scoped.reason)}` };
     }

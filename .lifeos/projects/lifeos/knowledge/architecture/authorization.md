@@ -223,6 +223,11 @@ profile **由同一张 `PATH_RULES` 生成**（`src/sandbox/profile.ts`）——
 **边界（诚实写清）**：
 - 挂载点 (a) 不能写成文本模式：`**/*/{home,repo,worktree}/**` 比 `worktreeMountOf` 宽，`knowledge/x/home/evil.md` 会绕过两道闸；
 - 判据 ④ 只管家目录仓，家目录之外一律不算（`worktreeMountOf` 是纯路径判定）；
+- **判据用真实落点**（`src/real-path.ts`：`realpath.native` + 最近存在的祖先；交叉核对 #2 / #6）：符号链接、大小写与 Unicode 归一化变体都按解析后的位置判。
+  可写前缀 / 工作区里指向别处的链接 → 拒；悬空的链接（目标还不存在）解析不了 → 拒；大小写不敏感的文件系统上 tracked 文件的大小写变体 → 仍拒。
+  ③ 仍判原始路径（绝对规则按 `process.env.HOME` 展开，要能点名 rule id）；真实落点那一遍由 ④ 的 `writableAreaOf` 再过一次 `pathPolicy`。
+  残留边界：tracked 文件**已从盘上消失**时，它的大小写变体是个新文件（git 在 status 里把它报成原路径的修改，可见）；判完之后链接被换（TOCTOU）不在守卫范围；
+  `task-git-rm.ts` 的 `realResolveOf` 仍是 JS realpath（不解大小写），迁到共享 helper 要带它的用例单独做；bash 守卫的 git 写判定（`isInsideWorktree`）仍判字符串——它本来就自称"不是安全边界"；
 - 顺带收紧的（旧判据下是"顺带放行"的）：OS/程序产物（`.DS_Store`、`attachments/`、`cache/`、散落的 `*.log`、`.commitmsg-*`）、
   非家目录根的嵌套 `state/` 与 `config/`、不在 `PATH_RULES` 形状里的 `projects/<pid>/sessions/`、`projects/<pid>/specs/reference/`（真家目录 `.gitignore` 漂移所致）；
 - 规则派生是**白名单**（`RUNTIME_DATA_RULES`，默认不收）：只派生“整片都是运行数据”的规则——`config` / `state` / `ext-state` / `backup` / 四条 `memory-runtime`。
@@ -234,7 +239,7 @@ profile **由同一张 `PATH_RULES` 生成**（`src/sandbox/profile.ts`）——
 **加一行可写前缀之前必须回答**（写在 `authorize/path.ts` 该节注释里；W5 把第 3 条做成机器判据）：谁在写它（A 级证据）· 是否已被 `PATH_RULES` 保护 · 是否真被模板 `.gitignore` 忽略。
 
 **怎么验**：`test/authorize-static.test.mjs`——S 组结构（判据路径的代码里不得出现忽略表来源；用 TypeScript 解析器去注释，S0 自检测量通道）、
-A 组攻击复现（四个来源真改掉仍拒）、W 组表自洽。既有对照：`test/write-guard.test.mjs` G3/G3b/G8/G9/G10/N1–N5/M1/R1–R7/A1。
+A 组攻击复现（四个来源真改掉仍拒）、W 组表自洽、R 组真实落点（符号链接 / 悬空链接 / 大小写变体）。既有对照：`test/write-guard.test.mjs` G3/G3b/G8/G9/G10/N1–N5/M1/R1–R7/A1。
 
 ## 6d 生效性（D3）
 
