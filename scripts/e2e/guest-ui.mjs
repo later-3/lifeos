@@ -22,7 +22,6 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -31,6 +30,7 @@ import { installHome } from "../../src/home.ts";
 import { startOn } from "../../test/server-harness.mjs";
 import { getSession } from "../../src/agent-host.ts";
 import { closeGuestDb } from "../../src/guest/db.ts";
+import { homeTmpDir } from "../../home-tmp-core.mjs";
 
 const HERE = import.meta.dirname;
 const REPO_ROOT = resolve(HERE, "..", "..");
@@ -259,7 +259,9 @@ async function main() {
 
   try {
     await runStep("boot", async () => {
-      home = await mkdtemp(join(tmpdir(), "lifeos-guest-ui-"));
+      const tmpRoot = homeTmpDir("e2e");
+      mkdirSync(tmpRoot, { recursive: true });
+      home = await mkdtemp(join(tmpRoot, "lifeos-guest-ui-"));
       await installHome(REPO_ROOT, home);
       ({ server, base } = await startOn(home));
       const ext = await api(base, `/api/agents/${AGENT}/external`, { method: "PUT", body: JSON.stringify({ enabled: true }) });

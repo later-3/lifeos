@@ -41,7 +41,7 @@ LIFEOS_HOME="$HOME/.lifeos-dev/$T" node --experimental-strip-types src/install.t
 #    登记键 = <agent>/<project>/<feature>/<NNNN>（协议 §3.7：Task ID 只在 Agent×Project×feature 内唯一，
 #    两个 Agent、或同一 Agent 两个 feature 下的同号 Task 必须是两组不同的端口）。最省事的说法是只给 worktree：
 node scripts/dev-port.mjs claim --worktree "$W"
-LIFEOS_HOME="$HOME/.lifeos-dev/$T" LIFEOS_SUPERVISOR_LOG="/tmp/lifeos-$T.log" \
+LIFEOS_HOME="$HOME/.lifeos-dev/$T" LIFEOS_SUPERVISOR_LOG="$HOME/.lifeos-dev/$T/tmp/dev-supervisor/$(date +%Y%m%d)/lifeos-$T.log" \
   node scripts/dev-supervisor.mjs --port=<backend>
 VITE_DEV_API=http://127.0.0.1:<backend> pnpm --dir frontend exec vite --port <web>
 ```
@@ -62,7 +62,7 @@ node scripts/dev-port.mjs claim --key coder/lifeos/f-default/0032
 
 # 2) 按输出启动（示例里的号是占位，实际用 claim 给你的）
 LIFEOS_HOME=~/.lifeos-dev/0032 \
-LIFEOS_SUPERVISOR_LOG=/tmp/lifeos-0032.log \
+LIFEOS_SUPERVISOR_LOG=~/.lifeos-dev/0032/tmp/dev-supervisor/$(date +%Y%m%d)/lifeos-0032.log \
 node scripts/dev-supervisor.mjs --port=<backend>
 
 VITE_DEV_API=http://127.0.0.1:<backend> pnpm --dir frontend exec vite --port <web>
@@ -137,7 +137,7 @@ ln -sfn /Users/xulater/Code/lifeos/node_modules "$W/node_modules"
 - 端口是保留号 `43120`，或端口已被占用（会打印占用者）；
 - `LIFEOS_HOME` 指向用户家目录 `~/.lifeos`；
 - 在当前主 worktree 里启动；
-- 日志用了共享默认路径 `/tmp/lifeos-dev-supervisor.log`。
+- 日志用了共享默认路径 `<home>/tmp/dev-supervisor/<YYYYMMDD>/lifeos-dev-supervisor.log`。
 
 判定逻辑在 `scripts/dev-supervisor-guard.mjs`（纯函数，有测试）。
 

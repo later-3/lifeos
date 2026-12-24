@@ -2,7 +2,7 @@
 // 监听 src/ 的改动；有改动时**先问后端有没有回合在跑**，有就等它们结束再重启，绝不在回合中途杀进程。
 // 决策逻辑在 dev-supervisor-core.mjs（有测试）。前端由 Vite 热更新，不经过这里。
 import { spawn } from "node:child_process";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { watch } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,6 +40,10 @@ let stopping = false;
 // 日志同时落盘：supervisor 的 stdout 在跑 pnpm dev:all 的那个终端里，出事后翻不到。
 // 2026-10-26 排空卡住时就是因为没有日志，无法判断卡在哪一步。
 const logFile = process.env.LIFEOS_SUPERVISOR_LOG ?? DEFAULT_LOG;
+// 家内 tmp 的日志目录不存在时先建出来（否则 appendFileSync ENOENT 会被下面的 catch 静默吞掉）
+try { mkdirSync(dirname(logFile), { recursive: true }); } catch (error) {
+  console.error(`[dev-supervisor] 建日志目录失败（${dirname(logFile)}）：${error instanceof Error ? error.message : String(error)}`);
+}
 const log = (msg) => {
   const line = `[${new Date().toISOString()}] ${msg}`;
   console.log(`[dev-supervisor] ${msg}`);

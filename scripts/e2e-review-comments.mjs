@@ -18,12 +18,13 @@
  * E4 会**复制一份家目录**到 E2E_HOME（不碰开发实例/用户真实数据），在那里起临时后端。
  */
 import { execFile, spawn } from "node:child_process";
-import { cp, mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
+import { cp, mkdir, rm, readFile, writeFile } from "node:fs/promises";
 import { existsSync, rmSync } from "node:fs";
-import { tmpdir, homedir } from "node:os";
+import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { homeTmpDir } from "./home-tmp-core.mjs";
 
 const run = promisify(execFile);
 
@@ -51,7 +52,9 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..");
 const APP = process.env.APP_URL ?? "http://127.0.0.1:5178";
 const API = process.env.API ?? "http://127.0.0.1:43133";
-const HOME = process.env.E2E_HOME ?? join(tmpdir(), "lifeos-e2e-home");
+// 默认临时家、锁与 E4 的 log/pid 都落家内 tmp：<LIFEOS_HOME>/tmp/e2e/<YYYYMMDD>/
+const E2E_TMP_DIR = homeTmpDir("e2e");
+const HOME = process.env.E2E_HOME ?? join(E2E_TMP_DIR, "lifeos-e2e-home");
 /** 临时后端端口：env 显式指定优先，否则每次运行现取一个空闲端口（见 `freePort`）。 */
 const TEMP_PORT = process.env.E2E_PORT === undefined ? undefined : Number(process.env.E2E_PORT);
 
@@ -124,7 +127,8 @@ const browser = await pw.chromium.launch({ executablePath: CHROME });
  * A 那边的断言接着就是 404/replies=0 —— 一堆"看起来像产品缺陷"的假红，
  * 排查半小时才发现是测试自己打架。宁可**直接拒绝启动**并说清怎么办。
  */
-const lockPath = join(tmpdir(), `lifeos-e2e-review-${Buffer.from(HOME).toString("hex").slice(0, 24)}.lock`);
+await mkdir(E2E_TMP_DIR, { recursive: true });
+const lockPath = join(E2E_TMP_DIR, `lifeos-e2e-review-${Buffer.from(HOME).toString("hex").slice(0, 24)}.lock`);
 try {
   await writeFile(lockPath, String(process.pid), { flag: "wx" });
 } catch {
@@ -233,8 +237,8 @@ try {
     const bootOnce = async (attempt) => {
       const port = TEMP_PORT ?? await freePort();
       const copy = `${HOME}-restart-${process.pid}-${attempt}`;
-      const logPath = join(tmpdir(), `lifeos-e4-${process.pid}-${attempt}.log`);
-      const pidPath = join(tmpdir(), `lifeos-e4-${process.pid}-${attempt}.pid`);
+      const logPath = join(E2E_TMP_DIR, `lifeos-e4-${process.pid}-${attempt}.log`);
+      const pidPath = join(E2E_TMP_DIR, `lifeos-e4-${process.pid}-${attempt}.pid`);
       await rm(copy, { recursive: true, force: true });
       await rm(logPath, { force: true });
       await rm(pidPath, { force: true });

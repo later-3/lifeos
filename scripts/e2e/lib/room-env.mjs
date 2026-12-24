@@ -15,11 +15,12 @@
 
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, rmSync, statSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claimPorts, isPortBusy, releasePorts } from "../../dev-ports-core.mjs";
+import { homeTmpDir } from "../../home-tmp-core.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..", "..", "..");
 
@@ -136,7 +137,7 @@ export async function loadPlaywright() {
  * 创建一份隔离环境句柄。参数：
  *   agentKey   — dev-port 登记键 { agentId, projectId, featureId, taskId }（**必传**；r1=0008，r2=0009，不得共用）
  *   outDir     — 运行产物目录（server.log / 截图 / report）
- *   tmpPrefix  — 临时家目录前缀（mkdtemp）
+ *   tmpPrefix  — 临时家目录前缀（mkdtemp；落 `<LIFEOS_HOME>/tmp/e2e/<YYYYMMDD>/`）
  *   keep       — true 时保留临时家目录（--keep 调试）
  *   readyTimeoutMs — 服务就绪等待上限（默认 90s）
  */
@@ -154,7 +155,9 @@ export function createEnv({ agentKey, outDir, tmpPrefix = "lifeos-room-e2e-", ke
     assertDistFresh(); // C-0009-4：起服务前先验 dist 新鲜度，不许静默测旧前端
     const claimed = await claimPorts({ home: join(homedir(), ".lifeos"), ...agentKey });
     port = claimed.backend;
-    tmpHome = mkdtempSync(join(tmpdir(), tmpPrefix));
+    const tmpRoot = homeTmpDir("e2e");
+    mkdirSync(tmpRoot, { recursive: true });
+    tmpHome = mkdtempSync(join(tmpRoot, tmpPrefix));
     envSummary.port = port;
     envSummary.home = tmpHome;
     envSummary.cleanup = keep ? "--keep：保留临时家目录" : "停进程组→等端口释放→release 登记→删临时家目录";

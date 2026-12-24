@@ -28,11 +28,12 @@ import {
   bashReadVerdict, decideToolCall, readPathVerdict, reduceTurnOrigin,
 } from "../src/tool-guard.ts";
 
-const HOME = "/tmp/lifeos-guard-home";
+// 走 os.tmpdir()（TMPDIR）而不是硬编码 /tmp：C1 的测试入口 wrapper 把 TMPDIR 拨进家内 tmp
+const HOME = join(tmpdir(), "lifeos-guard-home");
 /** 直调低层 helper 时用的主体（与 decideToolCall 的 actor 同形；0063 起判定要主体）。 */
 const OWNER = { kind: "owner" };
 const GUEST = { kind: "guest" };
-const CWD = "/tmp/lifeos-guard-home";
+const CWD = HOME;
 const SESSION_FILE = `${HOME}/agents/coder/projects/lifeos/sessions/2026-12-15_x.jsonl`;
 
 const originEntry = (data) => ({ type: "custom", customType: TURN_ORIGIN_ENTRY, data });

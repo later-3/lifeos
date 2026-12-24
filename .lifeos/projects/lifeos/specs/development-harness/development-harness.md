@@ -98,7 +98,7 @@
 | 代码 | 主 worktree `/Users/xulater/Code/lifeos` | 本 Task 的 `repo/`（`<taskDir>/repo/`，`git worktree add`；历史 Task 在 `evidence/worktree/`，协议 §3.7） |
 | 数据 | `~/.lifeos` | 独立 `LIFEOS_HOME=~/.lifeos-dev/<Task 编号>` |
 | 后端 / 前端 | **43120 / 5173（保留号）** | 由 `node scripts/dev-port.mjs claim --worktree "<本 Task 工作区>"` 分配 |
-| 日志 | `/tmp/lifeos-dev-supervisor.log` | `LIFEOS_SUPERVISOR_LOG=/tmp/lifeos-<Task 编号>.log` |
+| 日志 | `~/.lifeos/tmp/dev-supervisor/<YYYYMMDD>/lifeos-dev-supervisor.log` | `LIFEOS_SUPERVISOR_LOG=$LIFEOS_HOME/tmp/dev-supervisor/<YYYYMMDD>/lifeos-<Task 编号>.log` |
 
 - **必须** 不占、不 kill、不写主实例的三样东西：43120/5173、`~/.lifeos`、主 worktree。冲突时改开发实例自己的一侧。
 - **必须** 开发实例四件套齐全才算隔离：worktree + 独立 `LIFEOS_HOME` + 独立端口 + 独立日志（缺一即 C160 那种串线）。

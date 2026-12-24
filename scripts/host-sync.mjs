@@ -14,11 +14,12 @@
 // ② 正在跑的会话文件不碰（freeze 后 running+starting 的 sessionId 对应那个 jsonl）——那是正在跟同步 Agent 说话的那段；
 // ③ 两边都改过的文件不覆盖：只列出来，等用户拍板（判定全在 host-sync-core.mjs，有单测）。
 import { spawn } from "node:child_process";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkdir, mkdtemp, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { DEFAULT_EXCLUSION, MINIMAL_ONLY, createExclusionProfile, createInclusionProfile, lockIsStale, missingPathsFromTarStderr, planOneWay, planSync, readSnapshot, scanHome, summarizeDeltas, writeSnapshot } from "./host-sync-core.mjs";
+import { homeTmpDir } from "./home-tmp-core.mjs";
 
 // —— 参数 ——————————————————————————————————————————————————————
 const argv = process.argv.slice(2);
@@ -506,7 +507,9 @@ async function main() {
     }
 
     // ④ 执行 + 写快照（失败的路径保留旧快照 → 下次重试）
-    const workDir = await mkdtemp(join(tmpdir(), "host-sync-"));
+    const tmpRoot = homeTmpDir("host-sync", { home: HOME_A });
+    await mkdir(tmpRoot, { recursive: true });
+    const workDir = await mkdtemp(join(tmpRoot, "host-sync-"));
     let failures;
     try {
       failures = await transfer(plan, workDir);

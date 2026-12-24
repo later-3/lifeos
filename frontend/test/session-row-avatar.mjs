@@ -26,7 +26,7 @@
  *   · 把 groups-panel 的 ParticipantAvatar 改回手画字母块 → SRA-6 红（夹具给 coder 写了真实头像图）。
  */
 import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
@@ -38,7 +38,9 @@ if (APP_URL === "" || HOME === "") {
   console.error("（或手动：LIFEOS_HOME=~/.lifeos-dev/0082 APP_URL=http://… node frontend/test/session-row-avatar.mjs）");
   process.exit(2);
 }
-if (!(HOME.includes(".lifeos-dev") || HOME.startsWith(tmpdir()))) {
+// D2 归家后 isolated-instance 的临时家落 `~/.lifeos/tmp/ui-test/<YYYYMMDD>/`（Task 0002）；仍拒绝真实 `~/.lifeos` 本体。
+const HOME_TMP_PREFIX = `${join(homedir(), ".lifeos", "tmp")}${sep}`;
+if (!(HOME.includes(".lifeos-dev") || HOME.startsWith(tmpdir()) || HOME.startsWith(HOME_TMP_PREFIX))) {
   throw new Error(`LIFEOS_HOME 只认隔离/开发夹具目录，拒绝：${HOME}`);
 }
 

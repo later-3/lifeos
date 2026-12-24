@@ -5,8 +5,8 @@
 // `test:ui` / `test:visual` 原来连外部 dev server（`APP_URL` 默认 `http://localhost:5173`）：
 // 门禁的红绿取决于"那个实例的家目录里恰好有什么"——脏家目录会红、全新机器起不来、
 // 证明"红不是我造成的"要 stash 复跑（Task 0012/0013 的病根）。
-// 这里把实例的生灭收进测试进程：mkdtemp 家目录 + 种子 + 随机端口 + 跑完即删，
-// 全程不碰 `~/.lifeos`。
+// 这里把实例的生灭收进测试进程：mkdtemp 家目录（落 `<LIFEOS_HOME>/tmp/ui-test/<YYYYMMDD>/`，
+// 家内 tmp）+ 种子 + 随机端口 + 跑完即删，不读 `~/.lifeos` 的真实数据。
 //
 // ## 用法（一般经 `frontend/test/run-isolated.mjs`，不直接 import）
 //
@@ -23,11 +23,11 @@
 //   "清理自己的进程用精确 pid"条款）；绝不按模式扫射。
 import { spawn } from "node:child_process";
 import net from "node:net";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { prepareSeedHome } from "./seed-home.mjs";
+import { homeTmpDir } from "../../scripts/home-tmp-core.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));        // frontend/test
 const ROOT = join(HERE, "..", "..");                          // 仓库根
@@ -93,7 +93,9 @@ export async function launchIsolated({ seed = false, backend = false, prepare } 
   if (!existsSync(VITE_BIN)) {
     throw new Error(`找不到 vite：${VITE_BIN}（先在仓库根跑 pnpm install）`);
   }
-  const home = mkdtempSync(join(tmpdir(), "lifeos-ui-test-"));
+  const tmpRoot = homeTmpDir("ui-test");
+  mkdirSync(tmpRoot, { recursive: true });
+  const home = mkdtempSync(join(tmpRoot, "lifeos-ui-test-"));
   const children = [];
   let cleaned = false;
 

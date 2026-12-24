@@ -18,7 +18,6 @@
 import { execFile } from "node:child_process";
 import { mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { resolveHome } from "./home.ts";
 import { parseUnifiedPatchToHunks, type DiffHunk } from "./review-patch.ts";
@@ -544,16 +543,21 @@ async function treeOfRef(repo: string, ref: string): Promise<string> {
  */
 async function diffIncludingUntracked(repo: string, range: string): Promise<string> {
   const baseTree = await treeOfRef(repo, range);
-  const tmpIndex = join(tmpdir(), `lifeos-review-${process.pid}-${Date.now()}.idx`);
+  // 临时 index 放 `<repo>/tmp/`（对齐同文件 computeLifeosDiff 的 `<homeRepo>/tmp` 约定；家外 $TMPDIR 不留产物）
+  const tmpDir = join(repo, "tmp");
+  const tmpIndex = join(tmpDir, `review-index-${process.pid}-${Date.now()}.idx`);
   const env = { ...process.env, GIT_INDEX_FILE: tmpIndex };
   try {
+    await mkdir(tmpDir, { recursive: true });
     await run("git", ["-C", repo, "read-tree", baseTree], { env, timeout: 30_000, maxBuffer: 1024 * 1024 });
     // **skip-worktree 的路径不得进快照**（Task 0018 用户实测）：它们是本地特殊检出
     //（如开发 worktree 把 submodule 替换成软链），不代表代码事实；真实 index 上的
     // skip 标志不会跟到临时 index，add -A 会把 typechange 算进 diff。
     const skipWorktree = (await git(repo, ["ls-files", "-v"]))
       .split("\n").filter((line) => line.startsWith("S ")).map((line) => line.slice(2));
-    const excludes = skipWorktree.map((path) => `:(exclude)${path}`);
+    // `tmp/**` 也排除：临时 index 自己就在仓内 tmp/ 下，测试仓/外部仓未必 .gitignore tmp/——
+    // 不排除会把 `tmp/review-index-*.idx` 当未跟踪文件装进新树，污染检视 diff。
+    const excludes = [...skipWorktree.map((path) => `:(exclude)${path}`), ":(exclude)tmp/**"];
     await run("git", ["-C", repo, "add", "-A", "--", ".", ...excludes], { env, timeout: 120_000, maxBuffer: 64 * 1024 * 1024 });
     const newTree = (await run("git", ["-C", repo, "write-tree"], { env, timeout: 60_000, maxBuffer: 1024 * 1024 })).stdout.trim();
     return await git(repo, ["diff", "--no-color", "--no-ext-diff", "--unified=3", baseTree, newTree]);

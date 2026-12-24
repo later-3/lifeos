@@ -14,7 +14,7 @@
 // ## 门禁语义
 //
 // - 用例数不减：wrapper 只是换"被测页面连的那个实例"，不删不改任何断言；
-// - 隔离：家目录在 os.tmpdir() 下 mkdtemp，跑完删除，全程不读不写 `~/.lifeos`；
+// - 隔离：家目录在 `<LIFEOS_HOME>/tmp/ui-test/<YYYYMMDD>/` 下 mkdtemp（家内 tmp），跑完删除，不读真实 `~/.lifeos` 数据；
 // - 退出码 = 目标脚本的退出码（红就是红，不会被 wrapper 吃掉）。
 import { spawn } from "node:child_process";
 import { launchIsolated } from "./isolated-instance.mjs";

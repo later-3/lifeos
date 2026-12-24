@@ -8,9 +8,9 @@
  * 退出码：2 = 被守卫拒绝/参数非法；其他 = agent-browser 自身的退出码。
  */
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { homeTmpDir } from "../home-tmp-core.mjs";
 
 const argv = process.argv.slice(2);
 const portIndex = argv.indexOf("--port");
@@ -35,7 +35,9 @@ for (const arg of forwarded) {
   if (url.hostname !== "127.0.0.1" || Number(url.port) !== port) deny(`只允许 http://127.0.0.1:${port}/，收到 ${arg}`);
 }
 
-const policyDir = mkdtempSync(join(tmpdir(), "lifeos-browser-guard-"));
+const tmpRoot = homeTmpDir("browser-guard");
+mkdirSync(tmpRoot, { recursive: true });
+const policyDir = mkdtempSync(join(tmpRoot, "lifeos-browser-guard-"));
 const policyPath = join(policyDir, "policy.json");
 writeFileSync(policyPath, JSON.stringify({
   default: "deny",
