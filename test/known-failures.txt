@@ -1,0 +1,21 @@
+# 全量门禁已知失败基线（一切归家 C7 · 2026-12-25 立 · 来源 V1 验收 + Task 0007/0009/0010 三轮同名单）
+#
+# 口径：本文件是「允许失败」集合（**叶子测试名**，与 node --test 输出逐字一致）；wrapper（scripts/run-tests.mjs）
+# 跑完解析本次失败做集合对比——名单外 = 新增红。**判据是集合不是计数**（口头计数会漂：M1 曾口头 11，
+# 文件证据 12，见 0010 evidence/12-vs-11-对比.md）。
+# 格式（TSV 三列）：测试名<TAB>分类<TAB>原因。# 开头为注释行。
+# 维护：修复一条就删对应行（名单收窄）；新环境红先查原因再决定是否入名单（必须带分类与原因）。
+# 分类词表：sandbox-nested=用例内再起 sandbox-exec，沙箱进程被 macOS 拒（沙箱不可嵌套；用户终端跑为绿）
+#          home-scan=用例要读真实家根，agent 沙箱读允许集不含主区（用户终端跑为绿）
+#          assertion=断言红（与沙箱无关，任何环境都红；认领/待修）
+C1 沙箱写允许集：agent 写 <home>/tmp 允许、写家外仍拒（双向）	sandbox-nested	用例内再起 sandbox-exec，sandbox_apply 被拒（沙箱不可嵌套）；用户终端跑为绿
+0002 worktree 里真 git commit 成功（沙箱放行 git 元数据）	sandbox-nested	同上（沙箱不可嵌套）；用户终端跑为绿
+A2 网络：guest 外网被拒（不是 200），loopback 仍然通	sandbox-nested	同上（沙箱不可嵌套）；用户终端跑为绿
+A3 项目内正常命令：git status 与 node -e 不受影响（agent 主体）	sandbox-nested	同上（沙箱不可嵌套）；用户终端跑为绿
+A9 agent 读 ~/.ssh 被拒；guest 读 cwd 可以、读 LIFEOS 其它不行	sandbox-nested	同上（沙箱不可嵌套）；用户终端跑为绿
+HS-X2 排除表在真实家根上生效（只扫元数据，不读内容）	home-scan	用例要扫真实家根；agent 沙箱读允许集不含主区 → EPERM；用户终端跑为绿
+内容变矮时不补偿（不做反向拖动）	assertion	scroll-anchor 缺 grew<=0 短路（test/scroll-anchor.test.mjs:54）；前端待修
+A1 身份基本信息：name 与 description 进 preamble，且在 identity 正文之前	assertion	装配 identity 断言（test/assembly-identity.test.mjs:41）；待修
+A7 agent.json 缺失：跳过该行、identity 仍在、记一条 warn	assertion	装配 identity 断言；待修
+A8 读 agent.json 抛错（旧字段写回失败）：装配不得 reject，只少该行并记 warn	assertion	装配 identity 断言；待修
+两区装配：customPrompt=交互 harness、appendSystemPrompt=identity（内容来自文件）	assertion	装配断言；待修
