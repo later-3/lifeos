@@ -9,7 +9,7 @@
 // ⑤ 非法日历日期段（20260230）不算日期子项（与 reclaim parseDateSegment 同口径）；
 // ⑥ 人读输出能看见 `tmp/tests/` 的日期子项与超期标记。
 //
-// 活性（真的跑过，记录在 log.md）：把 tmp 段改回只看 purpose 自身 mtime（丢弃日期子项）→ HA-1/HA-3 红。
+// 活性（真的跑过，记录在 log.md）：把日期子目录扫描改回旧行为（`if (true) continue`，不看日期子项）→ HA-1/2/3 全红。
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
