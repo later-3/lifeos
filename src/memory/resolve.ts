@@ -14,11 +14,13 @@ export function resolveMemoryRole(input: {
   scope: MemoryScope;
   targetProjectId?: string;
   action: "search" | "record" | "delete";
+  /** 主人实体 id：`scope:"user"` 的别名落点（T5b · A2：用户记忆 = 主人实体的实体记忆）。 */
+  ownerId?: string;
 }): ResolvedTarget {
   const projectId = input.targetProjectId ?? input.currentProjectId;
   const crossProject = projectId !== input.currentProjectId;
   if (crossProject && input.scope !== "project") {
-    return { error: "跨项目只能访问该项目的项目共享记忆（scope=project）；agent 的项目记忆、Agent 记忆、用户记忆不能跨项目指定" };
+    return { error: "跨项目只能访问该项目的项目共享记忆（scope=project）；实体的项目记忆、实体记忆、主人实体的记忆不能跨项目指定" };
   }
   if (crossProject && input.action !== "search") {
     return { error: "不允许跨项目写入或删除记忆（只能读项目共享记忆）" };
@@ -27,6 +29,7 @@ export function resolveMemoryRole(input: {
     case "agent_project": return { role: { kind: "agent_project", agentId: input.agentId, projectId } };
     case "project": return { role: { kind: "project", projectId } };
     case "agent": return { role: { kind: "agent", agentId: input.agentId } };
-    case "user": return { role: { kind: "user" } };
+    // `scope:"user"` 只留这一行别名（协议 §3.11 三角色；不进存储）：落到主人实体的实体记忆。
+    case "user": return { role: { kind: "agent", agentId: input.ownerId ?? input.agentId } };
   }
 }

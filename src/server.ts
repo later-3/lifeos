@@ -32,9 +32,7 @@ import { railTicksOf } from "./rail-ticks.ts";
 import { pageSlice } from "./session-page.ts";
 import { bindProject, cwdOfProject, listAgentProjects, projectOverview, readProjectManifest, readProjectManifests, resolveProjectTarget, unbindProject, type ProjectTarget } from "./projects.ts";
 import { agentKindOf, archiveAgent, createAgent, ensureOwnerEntity, listAgents, listEntities, readAgent, writeAgent, type AgentDefinition } from "./agents.ts";
-import {
-  MAX_AVATAR_BYTES, avatarExists, normalizeAgentName, normalizeName, readProfile, readProfileAvatar, readUserEntity, storeProfileAvatar, writeProfile,
-} from "./profile.ts";
+import { MAX_AVATAR_BYTES, normalizeAgentName } from "./profile.ts";
 import { DEFAULT_PI_THINKING_LEVEL, resolveModelChoice } from "./assembly.ts";
 import { listTasks } from "./tasks.ts";
 import { lanAddresses } from "./lan.ts";
@@ -830,7 +828,7 @@ app.use(async (c, next) => {
     /*
      * 每条 user 消息的作者（D12a · Task 0028）：speaker（TurnOrigin）投成对外形状
      * `author?: { kind, id, name }` —— 裁掉内部字段；无 origin / batch 不带（前端回落，不猜）。
-     * 名字同源：user → readProfile；guest 兜底 → rooms/store 的 userDisplayNameOf（唯一实现）。
+     * 名字同源：user → owner human 实体；guest 兜底 → rooms/store 的 userDisplayNameOf（唯一实现）。
      * 只挂**这一个端点**：rail 只要 text、peer 是 Agent 读侧、访客自看列表不需要。
      */
     const messages = await withMessageAuthors(slice.messages, {
@@ -1673,17 +1671,13 @@ app.use(async (c, next) => {
     if (!written.ok) { const error = problem(written.code, written.message, written.status); return c.json(error.body, error.status); }
     return c.json({ avatar: written.avatar });
   });
-  // ===== 用户档案（2026-11-02）：你本人，不是 Agent =====
-  // 用户是**实体**（Task 0015 · T9）：`users/<id>/user.json` + `avatar.*`；不再写 config/profile.json。
-  // 不引入“用户 Agent”实体：用户不是 Agent，也不进 Agent N:M Project 那套语义。
+  // ===== 用户档案：人 = `kind:"human"` 实体（A2 · T3/T4）=====
+  // 名字在 `agents/<id>/agent.json.name`；头像在 `agents/<id>/avatar/`（写入唯一实现 `src/avatar.ts`）。
+  // 旧的 `users/<id>/user.json` / `avatar-*` 已退场——这里不再读任何第二份载体。
   app.get("/api/profile", async (c) => {
-    // 0001（P0-A/D）：id = identity `users.id`（唯一账号 id）；name = **human 实体**的 name（载体唯一）。
-    // 不再走 readProfile 的派生名回落链（缺实体 = 真缺——ensureOwnerEntity 会建，不存在静默换名）。
-    // avatar 仍读 `users/<id>/` 载体（P0-E 才把载体切到实体，本单不动 avatar 的两份载体）。
     const entity = await ensureOwnerEntity();
-    const user = await readUserEntity(resolveHome(), entity.id);
-    const hasAvatar = user?.avatar !== undefined && await avatarExists(resolveHome(), user);
-    return c.json({ id: entity.id, name: entity.name, avatar: hasAvatar ? user?.avatar ?? null : null });
+    const record = await readAgent(entity.id);
+    return c.json({ id: entity.id, name: record?.name ?? entity.name, avatar: record?.avatar ?? null });
   });
 
   app.put("/api/profile", async (c) => {
@@ -1695,17 +1689,14 @@ app.use(async (c, next) => {
     if (name === undefined) {
       const error = problem("invalid_request", "名字不能为空", 400); return c.json(error.body, error.status);
     }
-    // 0001（P0-D）：显示名的**唯一写入口 = human 实体**（agent.json）；user.json 停写 name
-    // （存量字段保留一版只读，迁移脚本不再更新它）。改名不改 id（实体 id = identity id，稳定）。
+    // 显示名的**唯一写入口 = human 实体**（agent.json）。改名不改 id（实体 id = identity id，稳定）。
     const entity = await ensureOwnerEntity();
     const record = await readAgent(entity.id);
     if (record === undefined) {
       const error = problem("entity_missing", "human 实体缺失（ensureOwnerEntity 之后仍不存在）", 503); return c.json(error.body, error.status);
     }
     await writeAgent({ ...record, name });
-    const user = await readUserEntity(resolveHome(), entity.id);
-    const hasAvatar = user?.avatar !== undefined && await avatarExists(resolveHome(), user);
-    return c.json({ id: entity.id, name, avatar: hasAvatar ? user?.avatar ?? null : null });
+    return c.json({ id: entity.id, name, avatar: record.avatar ?? null });
   });
 
   app.post("/api/profile/avatar", async (c) => {
@@ -1721,30 +1712,38 @@ app.use(async (c, next) => {
     if (bytes.byteLength > MAX_AVATAR_BYTES) {
       const error = problem("avatar_too_large", `头像最大 ${MAX_AVATAR_BYTES / (1024 * 1024)}MB`, 413); return c.json(error.body, error.status);
     }
-    const avatar = await storeProfileAvatar(resolveHome(), body.data);
-    if (avatar === undefined) {
-      const error = problem("unsupported_image_type", "头像支持 png / jpeg / webp（按文件头判断）", 400); return c.json(error.body, error.status);
+    // T4（A2）：头像写入走**唯一实现** `src/avatar.ts`（文件 + agent.json + 广播一处）。
+    const entity = await ensureOwnerEntity();
+    const written = await setAgentAvatar(entity.id, bytes);
+    if (!written.ok) {
+      const code = written.code === "invalid_image" ? "unsupported_image_type" : written.code;
+      const message = written.code === "invalid_image" ? "头像支持 png / jpeg / webp（按文件头判断）" : written.message;
+      const error = problem(code, message, written.status); return c.json(error.body, error.status);
     }
-    const current = await readProfile(resolveHome());
-    const written = await writeProfile(resolveHome(), { ...current, avatar });
-    return c.json({ id: written.id, name: written.name, avatar });
+    const record = await readAgent(entity.id);
+    return c.json({ id: entity.id, name: record?.name ?? entity.name, avatar: written.avatar });
   });
 
   app.delete("/api/profile/avatar", async (c) => {
-    const current = await readProfile(resolveHome());
-    const { avatar: _dropped, ...rest } = current;
-    const written = await writeProfile(resolveHome(), rest);
-    return c.json({ id: written.id, name: written.name, avatar: null });
+    const entity = await ensureOwnerEntity();
+    const cleared = await clearAgentAvatar(entity.id);
+    if (!cleared.ok) { const error = problem(cleared.code, cleared.message, cleared.status); return c.json(error.body, error.status); }
+    const record = await readAgent(entity.id);
+    return c.json({ id: entity.id, name: record?.name ?? entity.name, avatar: null });
   });
 
   app.get("/api/profile/avatar", async (c) => {
-    const profile = await readProfile(resolveHome());
-    const buffer = await readProfileAvatar(resolveHome(), profile);
-    if (buffer === undefined) {
+    const entity = await ensureOwnerEntity();
+    const record = await readAgent(entity.id);
+    const avatar = record?.avatar;
+    if (avatar === undefined) {
       const error = problem("no_avatar", "未设置图片头像", 404); return c.json(error.body, error.status);
     }
-    const file = profile.avatar?.file ?? "";
-    const mime = file.endsWith(".png") ? "image/png" : file.endsWith(".webp") ? "image/webp" : "image/jpeg";
+    const buffer = await readFile(join(resolveHome(), "agents", entity.id, "avatar", avatar.file)).catch(() => undefined);
+    if (buffer === undefined) {
+      const error = problem("no_avatar", "头像文件不存在", 404); return c.json(error.body, error.status);
+    }
+    const mime = avatar.file.endsWith(".png") ? "image/png" : avatar.file.endsWith(".webp") ? "image/webp" : "image/jpeg";
     // 与 Agent 头像同形：Hono 要 Uint8Array<ArrayBuffer>，Buffer 的 buffer 可能是 SharedArrayBuffer
     return c.body(new Uint8Array(buffer), 200, { "Content-Type": mime, "Cache-Control": "no-store" });
   });

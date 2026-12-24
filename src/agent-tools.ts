@@ -2005,8 +2005,9 @@ export function createAgentTools(ctx: ToolContext) {
     }),
     async execute(_toolCallId, params) {
       const limit = params.limit ?? 10;
+      const ownerId = ensureOwnerUser().id;   // 主人实体：读序最后一跳（T5b · A2；自己是主人时去重）
       if (params.scope === undefined) {
-        const roles = defaultReadOrder({ agentId: ctx.agentId, projectId: ctx.projectId });
+        const roles = defaultReadOrder({ agentId: ctx.agentId, projectId: ctx.projectId, ownerId });
         const hits = await searchMemoryScopes(roles, params.query, { limit });
         if (hits.length === 0) return { content: [{ type: "text" as const, text: "No memories found." }], details: { hits: [] } };
         const text = hits.map((hit) => `${roleLabel(hit.role)} · ${hit.score.toFixed(2)} · ${hit.id} · ${firstLine(hit.text)}`).join("\n");
@@ -2014,7 +2015,7 @@ export function createAgentTools(ctx: ToolContext) {
       }
       const resolved = resolveMemoryRole({
         agentId: ctx.agentId, currentProjectId: ctx.projectId, scope: params.scope as MemoryScope,
-        ...(params.projectId !== undefined ? { targetProjectId: params.projectId } : {}), action: "search",
+        ...(params.projectId !== undefined ? { targetProjectId: params.projectId } : {}), action: "search", ownerId,
       });
       if ("error" in resolved) throw new Error(resolved.error);
       const hits = await searchMemory(resolved.role, params.query, { limit });
@@ -2047,7 +2048,7 @@ export function createAgentTools(ctx: ToolContext) {
     async execute(_toolCallId, params) {
       const resolved = resolveMemoryRole({
         agentId: ctx.agentId, currentProjectId: ctx.projectId, scope: params.scope as MemoryScope,
-        ...(params.projectId !== undefined ? { targetProjectId: params.projectId } : {}), action: "record",
+        ...(params.projectId !== undefined ? { targetProjectId: params.projectId } : {}), action: "record", ownerId: ensureOwnerUser().id,
       });
       if ("error" in resolved) throw new Error(resolved.error);
       const result = await recordMemory(resolved.role, { userText: params.content, agentText: "" });
@@ -2082,7 +2083,7 @@ export function createAgentTools(ctx: ToolContext) {
     async execute(_toolCallId, params) {
       const resolved = resolveMemoryRole({
         agentId: ctx.agentId, currentProjectId: ctx.projectId, scope: params.scope as MemoryScope,
-        ...(params.projectId !== undefined ? { targetProjectId: params.projectId } : {}), action: "delete",
+        ...(params.projectId !== undefined ? { targetProjectId: params.projectId } : {}), action: "delete", ownerId: ensureOwnerUser().id,
       });
       if ("error" in resolved) throw new Error(resolved.error);
       const deleted = await deleteMemory(resolved.role, params.id);

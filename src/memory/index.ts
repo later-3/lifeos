@@ -60,7 +60,7 @@ export async function deleteMemory(role: MemoryRole, id: string): Promise<boolea
 }
 
 export { closeMemoryStores } from "./store.ts";
-export { storeRoot, roleKey, roleLabel, defaultReadOrder, DEFAULT_USER_ID } from "./roles.ts";
+export { storeRoot, roleKey, roleLabel, defaultReadOrder } from "./roles.ts";
 export { mergeRoleHits } from "./merge.ts";
 export type { RoleHit } from "./merge.ts";
 export type { MemoryRole } from "./roles.ts";

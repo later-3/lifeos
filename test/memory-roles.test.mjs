@@ -8,9 +8,7 @@ import { storeRoot, roleKey, defaultReadOrder } from "../src/memory/roles.ts";
 const home = await mkdtemp(join(tmpdir(), "lifeos-memory-roles-"));
 process.env.LIFEOS_HOME = home;
 
-test("四种角色的落点：用户 / Agent / Agent×项目私有 / 项目共享", () => {
-  assert.equal(storeRoot({ kind: "user" }), join(home, "memory", "user", "default"));
-  assert.equal(storeRoot({ kind: "user", userId: "later" }), join(home, "memory", "user", "later"));
+test("三个角色的落点：实体 / 实体×项目私有 / 项目共享（T5b · A2：用户角色已退场）", () => {
   assert.equal(storeRoot({ kind: "agent", agentId: "coder" }), join(home, "agents", "coder", "memory"));
   assert.equal(storeRoot({ kind: "agent_project", agentId: "coder", projectId: "lifeos" }),
     join(home, "agents", "coder", "projects", "lifeos", "memory"));
@@ -19,15 +17,23 @@ test("四种角色的落点：用户 / Agent / Agent×项目私有 / 项目共�
 
 test("角色 key 稳定且互不冲突", () => {
   const keys = [
-    roleKey({ kind: "user" }),
     roleKey({ kind: "agent", agentId: "coder" }),
     roleKey({ kind: "agent_project", agentId: "coder", projectId: "lifeos" }),
     roleKey({ kind: "project", projectId: "lifeos" }),
   ];
-  assert.equal(new Set(keys).size, 4, JSON.stringify(keys));
+  assert.equal(new Set(keys).size, 3, JSON.stringify(keys));
 });
 
-test("默认读取顺序：私有 → 项目共享 → Agent → 用户", () => {
-  assert.deepEqual(defaultReadOrder({ agentId: "coder", projectId: "lifeos" }).map((r) => r.kind),
-    ["agent_project", "project", "agent", "user"]);
+test("默认读取顺序：实体×项目 → 项目共享 → 实体 → 主人实体（按关系；自己是主人时去重）", () => {
+  assert.deepEqual(defaultReadOrder({ agentId: "coder", projectId: "lifeos", ownerId: "u-owner" }), [
+    { kind: "agent_project", agentId: "coder", projectId: "lifeos" },
+    { kind: "project", projectId: "lifeos" },
+    { kind: "agent", agentId: "coder" },
+    { kind: "agent", agentId: "u-owner" },
+  ]);
+  assert.deepEqual(defaultReadOrder({ agentId: "u-owner", projectId: "lifeos", ownerId: "u-owner" }), [
+    { kind: "agent_project", agentId: "u-owner", projectId: "lifeos" },
+    { kind: "project", projectId: "lifeos" },
+    { kind: "agent", agentId: "u-owner" },
+  ], "自己是主人 → 主人实体这一跳去重（不重复读同一份）");
 });

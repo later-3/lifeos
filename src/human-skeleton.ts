@@ -24,7 +24,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 /** 不带占位符模板的人身份（"我怎么用"是主语；没有"角色/人格/协作边界"这类 AI 字段）。 */
-export const humanIdentitySkeleton = (name: string) => `# ${name}
+export const humanIdentitySkeleton = () => `# 身份
 
 （一句话：你是谁 —— 这条记录属于**你**，不是某个助手。）
 
@@ -84,7 +84,7 @@ export const humanMemoryAgents = `# memory/
  *
  * 返回补齐了哪些相对路径（诊断/测试用）。已存在的一律跳过——**不覆盖用户改过的内容**。
  */
-export async function ensureHumanSkeleton(dir: string, name: string): Promise<string[]> {
+export async function ensureHumanSkeleton(dir: string): Promise<string[]> {
   const created: string[] = [];
   const writeNew = async (relative: string, body: string): Promise<void> => {
     try {
@@ -100,7 +100,7 @@ export async function ensureHumanSkeleton(dir: string, name: string): Promise<st
   await mkdir(join(dir, "cases"), { recursive: true, mode: 0o700 });
   await mkdir(join(dir, "memory"), { recursive: true, mode: 0o700 });
 
-  await writeNew("identity.md", humanIdentitySkeleton(name));
+  await writeNew("identity.md", humanIdentitySkeleton());
   await writeNew("flywheel.md", humanFlywheelSkeleton);
   await writeNew(join("specs", "AGENTS.md"), humanSpecsAgents);
   // 空索引：`specs/index.json` 的 required 语义与共享层一致（这里只放"我的规则"，默认全按需）。

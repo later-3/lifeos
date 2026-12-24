@@ -697,12 +697,12 @@ async function writeAgentDef(home, id, extra = {}) {
   await writeFile(join(dir, fileName),
     JSON.stringify({ schemaVersion: 1, id, name: extra.name ?? id, ...extra }), "utf8");
 }
-/** 用户实体（readProfile 的第一级：users/<id>/ 下的实体文件）。 */
+/** 用户实体（T6 · A2：改读 human 实体 `agents/<id>/agent.json`，不再读旧档案）。 */
 async function writeUserProfile(home, profile) {
-  const dir = join(home, "users", profile.id);
+  const dir = join(home, "agents", profile.id);
   await mkdir(dir, { recursive: true });
-  const fileName = ["user", "json"].join(".");
-  await writeFile(join(dir, fileName), JSON.stringify({ schemaVersion: 1, ...profile }), "utf8");
+  const fileName = ["agent", "json"].join(".");
+  await writeFile(join(dir, fileName), JSON.stringify({ schemaVersion: 1, kind: "human", ...profile }), "utf8");
 }
 
 test("PT-1 【老数据】无 origin 无 peer → 只有属主，不编第二个身份", async () => {
@@ -736,7 +736,7 @@ test("PT-2 【老数据】无 origin 有 peer → [peer, 属主]（peer 是『�
   ], "发起方在前、属主在后；实体名与头像来自实体定义（唯一来源）");
 });
 
-test("PT-3 用户会话（origin kind=user）→ [用户实体, 属主]，用户在前；名字/头像来自 users/", async () => {
+test("PT-3 用户会话（origin kind=user）→ [用户实体, 属主]，用户在前；名字/头像来自 human 实体", async () => {
   const { home, projectId } = await fixture([
     { fileName: "2026-11-01T00-00-00-000Z_s-user.jsonl",
       content: sessionLines({ id: "s-user", entries: [

@@ -15,6 +15,7 @@ import { installHome } from "../src/home.ts";
 import { flushLogs } from "../src/logging.ts";
 import { createAgentTools } from "../src/agent-tools.ts";
 import { ensureOwnerEntity, readAgent } from "../src/agents.ts";
+import { defaultProfileName } from "../src/profile.ts";
 import { ensureOwnerUser } from "../src/identity.ts";
 import { apiAccessOf } from "../src/authorize/routes.ts";
 import { recordAudit, listAudit } from "../src/guest/audit.ts";
@@ -42,7 +43,7 @@ test("矩阵·工具行：life agent 用 lifeos_agent_rename 改自己 → 成�
     // 人格段替换（段级，不整文件重写）
     const identity = await readFile(join(home, "agents", created.id, "identity.md"), "utf8");
     assert.match(identity, /## 人格\n\n- 冷静、简洁、先给结论。/, "人格段被替换");
-    assert.match(identity, /## 身份/, "其余段保留（段级替换非整文件重写）");
+    assert.match(identity, /^# 身份$/m, "其余段保留（段级替换非整文件重写；首行仍是 `# 身份`）");
     // 审计：actor = 执行 agentId，detail old→new
     const rows = listAudit({ action: "agent_renamed" });
     assert.equal(rows.length, 1, "审计恰一行");
@@ -57,6 +58,7 @@ test("矩阵·工具行：human 实体不可经工具改名（not_ai_entity → 
   await installHome(process.cwd(), home);
   try {
     const owner = await ensureOwnerEntity(); // human 实体
+    const before = await readAgent(owner.id);
     const ctx = { agentId: owner.id, projectId: "workspace" };
     const rename = tool(ctx, "lifeos_agent_rename");
     // not_ai_entity 由工具校验抛出（execute throw → pi 层报错）——断言抛错内容
@@ -67,7 +69,7 @@ test("矩阵·工具行：human 实体不可经工具改名（not_ai_entity → 
     );
     // 实体名未被改
     const after = await readAgent(owner.id);
-    assert.equal(after?.name, "owner", "实体名保持不变（未被工具改掉）");
+    assert.equal(after?.name, before?.name, "实体名保持不变（未被工具改掉）");
   } finally { await flushLogs().catch(() => undefined); await rmTree(home); }
 });
 
@@ -175,7 +177,7 @@ test("单次广播：新建 owner 实体恰一次 agents_changed；重复调用�
     const again = await ensureOwnerEntity(); // 已存在：原样返回，不再广播
     assert.equal(again.created, false);
     assert.equal(events.length, 1, "重复调用不广播");
-    assert.equal(owner.name, "owner", "全新家目录继承链兜底（identity username）");
+    assert.equal(owner.name, await defaultProfileName(), "全新家目录显示名取系统名（T3：不是占位 owner）");
   } finally { bus.close(); await rmTree(home); }
 });
 
