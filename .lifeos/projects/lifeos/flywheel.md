@@ -125,3 +125,5 @@
 - **活性变异要先证明跨线**：参数变小（`slice(0,1)`）可能恰好保留了关键项 → 用例仍绿；先写出“实现声称护的那条线”，再按那条线去破。（依据：2026-12-22 C547、Task 0006b）
 - **包围型断言要钉内容与顺序，别只钉标签**：`^<tag>[\s\S]+</tag>$` 对标签内任何内容恒绿；补强后的活性变异用「往标签里放任意内容」——旧绿 + 新红才算证明。（依据：2026-12-22 C559、Task 0001 · 0004 S1）
 - **给共享读入口放宽过滤能力时加显式 opt-in，不改默认**：默认口径保住既有调用者（`readRoom` 默认排除归档 → `publicInvite` 的「归档房省略」；`roomFor` 显式 `includeArchived` 供详情/消息读）；加列迁移同理——`ADD COLUMN TEXT` 不带 DEFAULT，老行保持 NULL（DEFAULT 会给老行填出假归属）。（依据：2026-12-23 0006c1，Task `coder/lifeos/f-3mf1yfwkjnii/0005`）
+- **SessionRow.task 加字段要两处同形**：行组装（`rowsOfScanned`）与切 Task 的 `row.patch.task`（`setSessionTask`，整块替换）都得带；值来自事实源 `group.json`（`readTaskGroupId`），无组/损坏 → **条件展开缺席**（不落键，不是 `""`/`null`）。（依据：2026-12-23 0006c4，Task `coder/lifeos/f-3mf1yfwkjnii/0006`）
+- **Task 标题/目录名别放 `#`**：它会进工作区路径，Vite 拒绝 `#`、Node ESM 把 `#` 当 URL fragment（测试入口红/用例漏载）。（依据：2026-12-23 0006c4，案例 C553）
