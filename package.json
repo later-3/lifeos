@@ -27,7 +27,7 @@
     "e2e:r2": "node scripts/e2e/room-r2.mjs",
     "e2e:r2-agent": "node scripts/e2e/room-r2-agent.mjs",
     "e2e:r3": "node scripts/e2e/room-r3.mjs",
-    "test": "node --experimental-strip-types --test test/*.test.mjs",
+    "test": "node scripts/run-tests.mjs",
     "test:unit-frontend": "node --experimental-strip-types --test frontend/test/*.test.mjs",
     "dev:all": "concurrently -k -n api,web -c blue,magenta \"pnpm dev\" \"pnpm dev:web\"",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p frontend/tsconfig.json --noEmit",
