@@ -36,8 +36,12 @@ test("Q2 --clean 在 ~/.lifeos-dev 形态的临时目录上真的删掉它（退
   // 脚本自带防呆：--clean 只认名字里带 .lifeos-dev 的路径（防误删真家目录）。
   const home = await mkdtemp(join(tmpdir(), ".lifeos-dev-test-"));
   await mkdir(join(home, "agents", "x"), { recursive: true });
+  // C5：wrapper 把 TMPDIR 拨到 <真家目录>/tmp/tests/… → 夹具落在真家目录下，会被「不得指向真家目录」
+  // 的前缀防呆（seed-dev-home.mjs:59）拒掉。给子进程一个合成 HOME，让「真家目录」= <合成 HOME>/.lifeos，
+  // 保持用例本意（普通临时目录可用）；真家目录拒绝仍由 Q3/Q6 守。
+  const fakeHome = await mkdtemp(join(tmpdir(), "lifeos-fake-home-"));
   const { stdout } = await run(process.execPath, [SCRIPT_PATH, "--clean"], {
-    env: { ...process.env, LIFEOS_HOME: home },
+    env: { ...process.env, HOME: fakeHome, LIFEOS_HOME: home },
   });
   assert.match(stdout, /已删除/, `--clean 要有可读回执，实际：${stdout}`);
   const exists = await stat(home).then(() => true, () => false);
@@ -70,7 +74,9 @@ const seededSessions = async (home) => {
 
 test("Q4 --session 在空目录上先安装，再写入 ≥20 条消息（user/assistant/toolResult 齐全）", async () => {
   const home = await mkdtemp(join(tmpdir(), "lifeos-seed-test-"));
-  const { stdout } = await run(process.execPath, [SCRIPT_PATH, "--session", "--home", home], { env: { ...process.env, LIFEOS_HOME: "" } });
+  // C5：合成 HOME 避开 wrapper 把 TMPDIR 放进真家目录导致的「不得指向真家目录」误拒（详见 Q2 注）
+  const fakeHome = await mkdtemp(join(tmpdir(), "lifeos-fake-home-"));
+  const { stdout } = await run(process.execPath, [SCRIPT_PATH, "--session", "--home", home], { env: { ...process.env, HOME: fakeHome, LIFEOS_HOME: "" } });
   assert.match(stdout, /种子会话已写入/, `要有可读回执，实际：${stdout}`);
   const files = await seededSessions(home);
   assert.equal(files.length, 1, `应当只有一条种子会话，实际 ${files.length}`);
@@ -104,8 +110,10 @@ test("Q4 --session 在空目录上先安装，再写入 ≥20 条消息（user/a
 
 test("Q5 --session 可重复执行：跑两次仍只有一条种子会话（不留重复行）", async () => {
   const home = await mkdtemp(join(tmpdir(), "lifeos-seed-test-"));
-  await run(process.execPath, [SCRIPT_PATH, "--session", "--home", home], { env: { ...process.env, LIFEOS_HOME: "" } });
-  await run(process.execPath, [SCRIPT_PATH, "--session", "--home", home], { env: { ...process.env, LIFEOS_HOME: "" } });
+  // C5：合成 HOME 避开 wrapper 把 TMPDIR 放进真家目录导致的「不得指向真家目录」误拒（详见 Q2 注）
+  const fakeHome = await mkdtemp(join(tmpdir(), "lifeos-fake-home-"));
+  await run(process.execPath, [SCRIPT_PATH, "--session", "--home", home], { env: { ...process.env, HOME: fakeHome, LIFEOS_HOME: "" } });
+  await run(process.execPath, [SCRIPT_PATH, "--session", "--home", home], { env: { ...process.env, HOME: fakeHome, LIFEOS_HOME: "" } });
   assert.equal((await seededSessions(home)).length, 1, "重复执行不得新增第二条同 id 会话");
 });
 
