@@ -23,7 +23,8 @@
  */
 
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
@@ -132,13 +133,20 @@ async function main() {
   } else {
     pid = explicitPid !== undefined ? Number(explicitPid) : (await topRendererPid())?.pid;
     if (pid === undefined || Number.isNaN(pid)) { console.error("找不到 renderer 进程"); process.exit(1); }
-    const tmp = `/tmp/sample-${pid}-${Date.now()}.txt`;
+    // 采样输出是一次性 scratch：落 tmpdir() 的 mkdtemp，读完就删（不再留 /tmp/sample-*.txt）
+    const sampleDir = mkdtempSync(join(tmpdir(), "lifeos-jit-"));
+    const tmp = join(sampleDir, `sample-${pid}-${Date.now()}.txt`);
     console.log(`\n采样 pid ${pid}（4 秒）…`);
-    await run("sample", [String(pid), "4", "-file", tmp], { maxBuffer: 32 * 1024 * 1024 }).catch((error) => {
+    try {
+      await run("sample", [String(pid), "4", "-file", tmp], { maxBuffer: 32 * 1024 * 1024 });
+      text = readFileSync(tmp, "utf8");
+    } catch (error) {
       console.error(`sample 失败：${error.message}`);
-      process.exit(1);
-    });
-    text = readFileSync(tmp, "utf8");
+      process.exitCode = 1;
+      return;
+    } finally {
+      rmSync(sampleDir, { recursive: true, force: true });
+    }
   }
 
   /*

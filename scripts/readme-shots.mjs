@@ -13,16 +13,17 @@
  *   MAIN=http://127.0.0.1:43120 ANNO=http://127.0.0.1:5175 node scripts/readme-shots.mjs
  *   node scripts/readme-shots.mjs --only=design    # 只重画设计稿（不需要实例）
  *
- * 产物：docs/images/*.webp（进 Git）；PNG 原图落 /tmp/lifeos-readme-shots。
+ * 产物：docs/images/*.webp（进 Git）；PNG 原图落家内 tmp `<home>/tmp/readme-shots/<YYYYMMDD>/`（按龄回收）。
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { homeTmpDir } from "./home-tmp-core.mjs";
 
 const ROOT = new URL("..", import.meta.url).pathname;
 const OUT = join(ROOT, "docs/images");
-const RAW = "/tmp/lifeos-readme-shots";
+const RAW = homeTmpDir("readme-shots");
 // 默认指向**演示实例**（scripts/readme-demo-home.mjs 造的数据），不拍用户真实会话：
 // 真实主实例里全是测试残留（标题形如 `草稿契约-1793599187754`），不能进 README。
 const MAIN = process.env.MAIN ?? "http://127.0.0.1:43140";
@@ -34,6 +35,8 @@ const PLAYWRIGHT = process.env.PLAYWRIGHT_CORE
   ?? join(homedir(), ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright-core/index.js");
 
 mkdirSync(OUT, { recursive: true });
+// 重跑前清：同一天的旧 PNG/HTML 不混进本轮产物
+rmSync(RAW, { recursive: true, force: true });
 mkdirSync(RAW, { recursive: true });
 
 const { default: pw } = await import(PLAYWRIGHT);

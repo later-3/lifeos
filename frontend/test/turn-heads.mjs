@@ -21,10 +21,11 @@
  *
  * 用法：APP_URL=http://localhost:5181 node frontend/test/turn-heads.mjs
  */
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { EVENT_CHANNEL_STUB } from "./event-channel-stub.mjs";
+import { homeTmpDir } from "../../scripts/home-tmp-core.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP_URL = process.env.APP_URL ?? "http://localhost:5181";
@@ -108,6 +109,17 @@ const retryStorm = () => [
 
 const browser = await pw.chromium.launch({ headless: true });
 
+// 截图落家内 tmp（<home>/tmp/turn-heads/<YYYYMMDD>/run-*/）：本脚本在 `pnpm test:quick` 门禁内、
+// 不经过 test wrapper，用 tmpdir() 仍是系统 /tmp。通过即删；失败留现场并打印路径（超龄由 reclaim 收）。
+const SHOT_ROOT = homeTmpDir("turn-heads");
+mkdirSync(SHOT_ROOT, { recursive: true });
+const SHOT_DIR = mkdtempSync(join(SHOT_ROOT, "run-"));
+// 失败/中途抛错 → 留现场并打印路径（通过时在末尾删目录并置 shotCleaned）
+let shotCleaned = false;
+process.on("exit", () => {
+  if (!shotCleaned && existsSync(SHOT_DIR)) console.log(`截图现场：${SHOT_DIR}`);
+});
+
 async function open(messages) {
   const ctx = await browser.newContext({ viewport: { width: 1400, height: 950 } });
   const page = await ctx.newPage();
@@ -188,7 +200,7 @@ async function open(messages) {
   check("H3 展开过程区后：36 段同名工具收成 1 个组标题（bash × 36），不是 36 行",
     expanded.steps === 1, `groups=${expanded.steps}`);
   check("H4 无页面异常", app.errors.length === 0, app.errors[0] ?? "");
-  await app.page.screenshot({ path: "/tmp/turn-heads-miderror.png" });
+  await app.page.screenshot({ path: join(SHOT_DIR, "miderror.png") });
   await app.close();
 }
 
@@ -231,7 +243,7 @@ async function open(messages) {
   check("R4 被收起的卡不再带「历史记录」标签（它们根本不渲染）", await app.page.evaluate(() =>
     !document.body.textContent?.includes("历史记录")));
   check("R5 无页面异常", app.errors.length === 0, app.errors[0] ?? "");
-  await app.page.screenshot({ path: "/tmp/turn-heads-retrystorm.png" });
+  await app.page.screenshot({ path: join(SHOT_DIR, "retrystorm.png") });
   await app.close();
 }
 
@@ -242,4 +254,9 @@ console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 if (failed.length > 0) {
   console.log("失败：\n" + failed.map((r) => `  - ${r.name}${r.detail === "" ? "" : ` → ${r.detail}`}`).join("\n"));
   process.exitCode = 1;
+} else {
+  rmSync(SHOT_DIR, { recursive: true, force: true });
+  // 顺手收掉空的日期目录（并发时还有别的 run-* → rmdir 失败，忽略）
+  try { rmdirSync(SHOT_ROOT); } catch { /* 非空或已删 */ }
+  shotCleaned = true;
 }

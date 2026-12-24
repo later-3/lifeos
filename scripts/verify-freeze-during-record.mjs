@@ -16,11 +16,14 @@
  *
  * 只有第 4 条成立，"下次卡死能定位"才不是空话。
  *
- * 用法：node scripts/verify-freeze-during-record.mjs --port 9226
+ * 用法：node scripts/verify-freeze-during-record.mjs --port 9226 [--out <dir>] [--keep]
+ *   - 不传 `--out`：录制目录落 tmpdir() 的 mkdtemp，跑完删（`--keep` 保留）；
+ *   - 传 `--out <dir>`：用户显式指定的目录，**默认保留、绝不自动删**（不碰目录里原有内容）。
  */
 
 import { execFile } from "node:child_process";
-import { mkdirSync, readdirSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
@@ -33,7 +36,7 @@ const argOf = (name, fallback) => {
 };
 const PORT = argOf("--port", "9222");
 const FREEZE_MS = Number(argOf("--freeze-ms", 10_000));
-const OUT_DIR = argOf("--out", "/tmp/cdp-freeze-verify");
+const KEEP = args.includes("--keep");
 
 /* ── 找页面 ── */
 const list = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
@@ -43,7 +46,16 @@ if (page === undefined) { console.error("没有页面 target"); process.exit(2);
 console.log(`目标页面 ${page.url}`);
 
 /* ── 1. 起录制器子进程（真实用法） ── */
+// 录制目录是临时产物：不传 --out → 落 tmpdir() 的 mkdtemp，跑完删（--keep 保留）；
+// --out <dir> 是用户显式指定的目录 → 默认保留，绝不自动删（避免递归删掉目录里原有内容）。
+const outArg = argOf("--out");
+const OUT_DIR = outArg ?? mkdtempSync(join(tmpdir(), "cdp-freeze-verify-"));
+const AUTO_CLEAN = outArg === undefined && !KEEP;
 mkdirSync(OUT_DIR, { recursive: true });
+// 中途抛错也收掉自建目录（process.exit 同样触发 exit 事件；rmSync 幂等）
+process.on("exit", () => {
+  if (AUTO_CLEAN) rmSync(OUT_DIR, { recursive: true, force: true });
+});
 const recorder = execFile(
   "node",
   ["scripts/cdp-freeze-recorder.mjs", "--port", String(PORT), "--out", OUT_DIR, "--rotate-mb", "64"],
@@ -137,4 +149,5 @@ console.log(`  采样点：${samples.map((s) => (s.bytes / 1024).toFixed(0)).joi
 console.log(`  冻结期间磁盘是否增长：${duringFreeze.some((s) => s.bytes > before) ? "✅ 增长" : "❌ 未增长"}`);
 console.log(`  全程是否持续增长：${stillGrowing ? "✅ 是" : "❌ 否"}`);
 console.log(`  有增长的采样点：${grew.length}/${samples.length}`);
+if (!AUTO_CLEAN) console.log(`保留现场：${OUT_DIR}`);
 process.exit(stillGrowing ? 0 : 1);

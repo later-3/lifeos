@@ -17,8 +17,11 @@
  *
  * 每条都读真实渲染结果（DOM + computed style + localStorage），不接受"代码看起来对"。
  */
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import pw from "/Users/xulater/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright-core/index.js";
 import { EVENT_CHANNEL_STUB } from "./event-channel-stub.mjs";
+import { homeTmpDir } from "../../scripts/home-tmp-core.mjs";
 
 const V = process.env.APP_URL ?? "http://127.0.0.1:5222";
 const S = process.env.SESSION ?? "7424b2a4-99fa-46e6-840d-3fa955112da7";
@@ -31,6 +34,9 @@ const check = (name, ok, detail = "") => {
 };
 
 const browser = await pw.chromium.launch();
+// 截图落家内 tmp（<home>/tmp/response-bar/<YYYYMMDD>/）：手动 UI 脚本，留给人看；按龄 reclaim
+const SHOT_DIR = homeTmpDir("response-bar");
+mkdirSync(SHOT_DIR, { recursive: true });
 
 /** 打开会话并按需清掉折叠偏好。 */
 async function open(opts = {}) {
@@ -163,7 +169,7 @@ async function open(opts = {}) {
   // 用户 2026-11-07："只是需要衔接 agent 在开始显示工具调用和思考的信息前，有一个过渡就好"
   // → 文案明确说"等待模型回复"，不是笼统的"等待回复"
   check("等待态文案：明确说在等模型", /等待模型回复/.test(snap.waitingText), snap.waitingText);
-  await page.screenshot({ path: "/tmp/response-bar-waiting.png" });
+  await page.screenshot({ path: join(SHOT_DIR, "waiting.png") });
   await page.close();
 }
 
@@ -276,7 +282,7 @@ async function open(opts = {}) {
     };
   });
   check("【流式】点开后过程块在 bar 内部（bar 不被顶走）", expandedBody.inBar === true, JSON.stringify(expandedBody));
-  await page.screenshot({ path: "/tmp/response-bar-live.png" });
+  await page.screenshot({ path: join(SHOT_DIR, "live.png") });
   await ctx.close();
 }
 
@@ -408,7 +414,7 @@ async function open(opts = {}) {
   await page.waitForTimeout(600);
   const after = await page.evaluate(() => document.querySelector('[data-testid="session-turn"]') !== null);
   check("【结束】当前回合消失（不留空行）", after === false, String(after));
-  await page.screenshot({ path: "/tmp/session-turn.png" });
+  await page.screenshot({ path: join(SHOT_DIR, "session-turn.png") });
   await ctx.close();
 }
 
@@ -492,4 +498,5 @@ async function open(opts = {}) {
 await browser.close();
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
+console.log(`截图：${SHOT_DIR}`);
 process.exit(failed.length === 0 ? 0 : 1);
