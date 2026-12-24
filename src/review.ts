@@ -555,9 +555,13 @@ async function diffIncludingUntracked(repo: string, range: string): Promise<stri
     // skip 标志不会跟到临时 index，add -A 会把 typechange 算进 diff。
     const skipWorktree = (await git(repo, ["ls-files", "-v"]))
       .split("\n").filter((line) => line.startsWith("S ")).map((line) => line.slice(2));
-    // `tmp/**` 也排除：临时 index 自己就在仓内 tmp/ 下，测试仓/外部仓未必 .gitignore tmp/——
-    // 不排除会把 `tmp/review-index-*.idx` 当未跟踪文件装进新树，污染检视 diff。
-    const excludes = [...skipWorktree.map((path) => `:(exclude)${path}`), ":(exclude)tmp/**"];
+    // `tmp/**` 在仓**没**忽略 tmp/ 时要排除：临时 index 自己就在仓内 tmp/ 下，
+    // 不排除会被当未跟踪文件装进新树、污染检视 diff（测试仓/外部仓未必 .gitignore tmp/）。
+    // 仓已忽略 tmp/ 时不能再给 `:(exclude)tmp/**`——对 ignored 路径显式给 pathspec 会让 `git add` 直接报
+    // “The following paths are ignored”（实测）；那种仓 `git add -A` 本就不会装 tmp/。
+    const excludes = skipWorktree.map((path) => `:(exclude)${path}`);
+    const tmpIgnored = await git(repo, ["check-ignore", "-q", "tmp"]).then(() => true, () => false);
+    if (!tmpIgnored) excludes.push(":(exclude)tmp/**");
     await run("git", ["-C", repo, "add", "-A", "--", ".", ...excludes], { env, timeout: 120_000, maxBuffer: 64 * 1024 * 1024 });
     const newTree = (await run("git", ["-C", repo, "write-tree"], { env, timeout: 60_000, maxBuffer: 1024 * 1024 })).stdout.trim();
     return await git(repo, ["diff", "--no-color", "--no-ext-diff", "--unified=3", baseTree, newTree]);

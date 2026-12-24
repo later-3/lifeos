@@ -28,6 +28,9 @@ import {
   bashReadVerdict, decideToolCall, readPathVerdict, reduceTurnOrigin,
 } from "../src/tool-guard.ts";
 
+// 家目录换到临时目录（testing 规范 2.1）：G1/G5 的角色判定会读/写 grants 库（openGuestDb → resolveHome()）
+process.env.LIFEOS_HOME = await mkdtemp(join(tmpdir(), "lifeos-tool-guard-live-"));
+
 // 走 os.tmpdir()（TMPDIR）而不是硬编码 /tmp：C1 的测试入口 wrapper 把 TMPDIR 拨进家内 tmp
 const HOME = join(tmpdir(), "lifeos-guard-home");
 /** 直调低层 helper 时用的主体（与 decideToolCall 的 actor 同形；0063 起判定要主体）。 */
