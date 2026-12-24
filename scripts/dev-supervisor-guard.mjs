@@ -1,8 +1,12 @@
 // supervisor 的启动自检（任务 0016）：把"实例隔离"从靠人记条文变成启动即拒绝。
 // 依据：2026-11-02 三份实例照条文用同一个 43130，每秒 EADDRINUSE 崩溃重启、日志涨到 91 万行（案例 C160）。
 // 纯函数 + 可注入探测，便于穷举测试；node:net 的实测在 dev-supervisor.mjs 里注入。
+import { join } from "node:path";
+import { homeTmpDir } from "./home-tmp-core.mjs";
+
 export const RESERVED_BACKEND = 43120;
-export const DEFAULT_LOG = "/tmp/lifeos-dev-supervisor.log";
+// 家内 tmp（<home>/tmp/dev-supervisor/<YYYYMMDD>/）：与 reclaim 的 tmp scope 同口径，不再写 /tmp
+export const DEFAULT_LOG = join(homeTmpDir("dev-supervisor"), "lifeos-dev-supervisor.log");
 
 /**
  * 启动者是谁：用户自己手敲终端，还是 Agent 起的 shell。

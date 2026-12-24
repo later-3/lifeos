@@ -25,7 +25,6 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { performance } from "node:perf_hooks";
@@ -34,6 +33,7 @@ import { installHome } from "../../src/home.ts";
 import { startOn } from "../../test/server-harness.mjs";
 import { getSession } from "../../src/agent-host.ts";
 import { closeGuestDb } from "../../src/guest/db.ts";
+import { homeTmpDir } from "../../home-tmp-core.mjs";
 
 // ---------------------------------------------------------------------------
 // CLI
@@ -216,7 +216,9 @@ function stubFailure(state, secret) {
 // ---------------------------------------------------------------------------
 
 async function boot(ctx) {
-  ctx.home = await mkdtemp(join(tmpdir(), "lifeos-guest-m2e-"));
+  const tmpRoot = homeTmpDir("e2e");
+  mkdirSync(tmpRoot, { recursive: true });
+  ctx.home = await mkdtemp(join(tmpRoot, "lifeos-guest-m2e-"));
   await installHome(REPO_ROOT, ctx.home);
   const started = await startOn(ctx.home);
   ctx.server = started.server;

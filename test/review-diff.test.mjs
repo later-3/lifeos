@@ -5,7 +5,7 @@
 //   locateSources 约定/扫描、parseUnifiedPatchToHunks / quoteAtLines 穷举。
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, cpSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, cpSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -79,6 +79,11 @@ test("P1·1 worktree diff：新增/修改/删除/重命名/未提交全部计入
     assert.equal(byPath["scratch.ts"].status, "added");
     assert.equal(byPath["scratch.ts"].additions, 1);
     assert.equal(worktree.truncated, false);
+    // 临时 index 落 <repo>/tmp（对齐同文件 computeLifeosDiff 的 <homeRepo>/tmp；不再落系统 tmpdir）
+    assert.equal(existsSync(join(wt, "tmp")), true, "临时 index 目录应为 <repo>/tmp");
+    assert.deepEqual(readdirSync(join(wt, "tmp")).filter((name) => name.endsWith(".idx")), [], "调用结束临时 index 应删掉");
+    assert.equal(worktree.files.some((file) => file.path === "tmp" || file.path.startsWith("tmp/")), false,
+      "仓内 tmp/ 不进检视 diff（临时 index 自己不能污染 diff）");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

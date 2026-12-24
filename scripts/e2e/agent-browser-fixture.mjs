@@ -11,9 +11,9 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -21,6 +21,7 @@ import { installHome } from "../../src/home.ts";
 import { startOn } from "../../test/server-harness.mjs";
 import { getSession } from "../../src/agent-host.ts";
 import { closeGuestDb } from "../../src/guest/db.ts";
+import { homeTmpDir } from "../../home-tmp-core.mjs";
 
 const HERE = import.meta.dirname;
 const REPO_ROOT = resolve(HERE, "..", "..");
@@ -59,7 +60,10 @@ async function loadPlaywright() {
 }
 
 async function main() {
-  const home = await mkdtemp(join(tmpdir(), "lifeos-ab-"));
+  // 家内 tmp（先算好：下面会把 process.env.LIFEOS_HOME 改指向临时家）
+  const tmpRoot = homeTmpDir("e2e");
+  mkdirSync(tmpRoot, { recursive: true });
+  const home = await mkdtemp(join(tmpRoot, "lifeos-ab-"));
   await installHome(REPO_ROOT, home);
   const { server, base } = await startOn(home);
   process.env.LIFEOS_HOME = home;
@@ -82,7 +86,7 @@ async function main() {
   const playwright = await loadPlaywright();
   const executable = playwright.chromium.executablePath();
   const cdpPort = Number(process.env.AB_CDP_PORT ?? 0) || 9229;
-  const userData = await mkdtemp(join(tmpdir(), "lifeos-ab-cdp-"));
+  const userData = await mkdtemp(join(tmpRoot, "lifeos-ab-cdp-"));
   const chrome = spawn(
     executable,
     [

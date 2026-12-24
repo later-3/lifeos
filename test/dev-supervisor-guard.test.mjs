@@ -2,9 +2,11 @@
 // 依据：2026-11-02 三份实例共用 43130 + 一份共用 ~/.lifeos + 全部共用同一日志（案例 C160）。
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { join, sep } from "node:path";
 import {
   DEFAULT_LOG, RESERVED_BACKEND, checkIsolation, checkUserInstance, launchKind, shouldGiveUp, srcChangeAction,
 } from "../scripts/dev-supervisor-guard.mjs";
+import { resolveHome } from "../scripts/home-tmp-core.mjs";
 
 const ok = { port: 43131, home: "/home/dev/0016", worktree: "/w/0016", logFile: "/tmp/lifeos-0016.log" };
 
@@ -97,4 +99,11 @@ test("T0016-24 崩溃熔断：窗口内达到上限即停止重启", () => {
   assert.equal(shouldGiveUp({ history: [now - 1000, now - 2000, now - 3000, now - 4000, now - 5000], now }), true);
   // 窗口外的旧退出不算
   assert.equal(shouldGiveUp({ history: [now - 120_000, now - 130_000, now - 140_000, now - 150_000, now - 160_000], now }), false);
+});
+
+test("T0016-25 默认日志在家内 tmp（<home>/tmp/dev-supervisor/<YYYYMMDD>/），不再写 /tmp", () => {
+  const prefix = `${join(resolveHome(), "tmp", "dev-supervisor")}${sep}`;
+  assert.ok(DEFAULT_LOG.startsWith(prefix), `DEFAULT_LOG 应在家内 tmp：${DEFAULT_LOG}`);
+  assert.match(DEFAULT_LOG.slice(prefix.length).split(sep).join("/"), /^\d{8}\/lifeos-dev-supervisor\.log$/);
+  assert.equal(DEFAULT_LOG.startsWith("/tmp/"), false);
 });
