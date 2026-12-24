@@ -6,17 +6,18 @@
 ## 本质
 
 **Life OS 的运行时产物只落在 Life OS 家目录（`~/.lifeos`）里。** 家外没有治理——没人记账、没有回收、体检看不见。
-2026-12-24 实测：`$TMPDIR` 里堆了 31 万个 `lifeos-*` 临时目录、约 400GB、**9 天无人发现**（`projects/lifeos/cases/2026-12-24.md` C560）。
+2026-12-24 实测：`$TMPDIR` 里堆了 31 万个 `lifeos-*` 临时目录、约 400GB、**9 天无人发现**（`projects/lifeos/cases/2026-12-24.md` C563）。
 
 **为什么是家内**：家目录是唯一被完整治理的空间——`.gitignore`、写守卫、权限、`lifeos_reclaim`、`home-audit`、git 记账。家外的东西无主、无账、无回收。
 
-**派生资源** = 工作过程中产生、可重建、没有长期价值、却占用共享资源的东西：临时目录、独立 home、worktree、端口、快照、备份…… 不只 tmp。
+**派生资源** = 工作过程中产生、可重建或可释放、没有长期价值、却占用共享资源的东西：临时目录、独立 home、快照、备份、端口占用…… 不只 tmp。
 
 ## 一 · 一切归家
 
 - **必须**：运行时产物（临时目录、缓存、日志等）只落在 `~/.lifeos` 内；**不得**落系统 `$TMPDIR`、`/tmp`、`~` 其它位置。
+  （**范围**：不含仓库内构建产物 `dist/`、`node_modules/` 与 `reference/`；存量 `~/lifeos-rehearsal-*` 另算、本轮不搬。）
 - **必须**：临时空间用约定布局 `<LIFEOS_HOME>/tmp/<purpose>/<YYYYMMDD>/…`（`purpose` 语义自定；这正是 `lifeos_reclaim` 的 `tmp` scope 口径）。
-- **应该**：用 `os.tmpdir()` / `tmpdir()` 的地方，由**入口**把 `TMPDIR` 指到家内（`scripts/run-tests.mjs` 已这么做）——不在每个用例里硬编码一个家内路径。
+- **应该**：用 `os.tmpdir()` / `tmpdir()` 的地方，由**入口**把 `TMPDIR` 指到家内（C1 落地后为 `scripts/run-tests.mjs`）——不在每个用例里硬编码一个家内路径。
 - **必须不**：硬编码 `/tmp/...` 路径。
 - **可以**：若确实只能写家外（第三方工具的硬编码需求），在 Task 文档写明理由 + 谁在什么时候收——不要默默留。
 
@@ -33,7 +34,7 @@
 
 ## 三 · Task 收尾验收（每个 Agent 都过，不是只压给 Life Agent）
 
-- **必须**：每个 Agent 在 Task 的《收尾》里回答四问——「这次有没有新增临时 / 派生产物？在哪？谁收？怎么看见？没有就写「无」」。
+- **必须**：每个 Agent 在 Task 的《收尾》里回答**四问**——归属（属于哪次 run / 哪个 Task）· 回收（谁删）· 兜底（漏了谁按龄收）· 可见（哪条体检看得见）；没有新增就写「无」。
 - **必须**：Life Agent 合并前看这一栏有没有答；没答就退回。**这是闸，不是挡箭牌**——主要责任在每个 Agent 自己。
 - **应该**：答在《收尾》的「派生资源四问」一节（模板自带）。
 
@@ -43,13 +44,13 @@
   `tmp` 的删除单位是 **`tmp/<purpose>/<YYYYMMDD>` 整个日期目录**、年龄 = 树里最迟 mtime（不看目录名）。
   验证 / 清理**不得**用 `olderThanDays=0` 对正在跑的那一天 apply——会把当天活跑的 run 一起删；用 ≥1 天，或构造旧日期目录（回拨 mtime）。
 - **体检**：`node scripts/home-audit.mjs`（`tmp/` 行 + 超期判据）。
-- **例**：`scripts/run-tests.mjs` —— `pnpm test` 的 wrapper：`TMPDIR=<HOME>/tmp/tests/<YYYYMMDD>/<runId>`；成功删 run 根、失败留现场、启动清「最迟写入 >1 天」的旧日期目录。
+- **例（C1 落地后）**：`scripts/run-tests.mjs` —— `pnpm test` 的 wrapper：`TMPDIR=<HOME>/tmp/tests/<YYYYMMDD>/<runId>`；成功删 run 根、失败留现场、启动清「最迟写入 >1 天」的旧日期目录。
 
 ## 五 · 怎么检查
 
 - 新入口 / 新脚本：临时物是否只出现在 `<home>/tmp/…`；跑完 `$TMPDIR` 是否零新增（按 mtime 窗口做快照差分）
 - Task《收尾》：「派生资源四问」一格有没有答
-- 体检：`home-audit` 的 `tmp/` 行是否按日期老化
+- 体检：`home-audit` 的 `tmp/` 行是否按日期老化（C3 落地后）
 
 ## 六 · 什么是「不应该」
 
@@ -59,4 +60,4 @@
 
 ## 案例
 
-- `projects/lifeos/cases/2026-12-24.md` **C560**：31 万 `lifeos-*` 临时目录 / ≈400GB / 9 天无人发现（含 12-11、12-22 两次 ENOSPC）
+- `projects/lifeos/cases/2026-12-24.md` **C563**：31 万 `lifeos-*` 临时目录 / ≈400GB / 9 天无人发现（含 12-11、12-22 两次 ENOSPC）
