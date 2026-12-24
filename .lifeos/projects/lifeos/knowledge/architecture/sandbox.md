@@ -20,6 +20,13 @@
 并在 `writeAllowPaths` 里显式加入（写是 allow-only，只"不 deny"不够）。
 **这是第一条对 agent 开放写的家目录路径**——`state/` 其余部分对 agent 仍是 `none`（具体度更高，不放宽邻居）。
 
+**家内临时根 `tmp/`（一切归家 C1 · feat f-qaw5zxw33ft5）**：`ruleWriteRootsOf` 的 owner/agent 分支加入
+`resolve(lifeosHome, "tmp")`（与 `state/ext` 同位置；guest/none 保持空根）——写守卫层的
+`WRITABLE_PREFIXES` 早已放行 `tmp/**`（`src/authorize/path.ts:495`），沙箱层原先没有；
+测试入口 wrapper（`scripts/run-tests.mjs`）把 `TMPDIR/TMP/TEMP` 拨到 `<home>/tmp/tests/<YYYYMMDD>/run-*`，
+沙箱不放行它，Agent 会话里跑 `pnpm test` 第一步 `mkdir` 就 EPERM（S17 / P0）。
+本轮**不收紧** `writeAllowPaths` 里对 `process.env.TMPDIR` 的放行（不是硬拦；要收紧另立）。
+
 | 工具 | 出网 | 状态目录（HOME） | 落法 |
 |---|---|---|---|
 | agent-reach | 要 | `~/.lifeos/state/ext/agent-reach`（其 `CONFIG_DIR = HOME/.agent-reach`） | 调它的进程设 `HOME=…` |
