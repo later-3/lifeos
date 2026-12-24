@@ -5,6 +5,7 @@
  *   node scripts/readme-studio/run.mjs <storyboard.yml> [--app <url>] [--out <dir>] [--keep]
  *   node scripts/readme-studio/run.mjs --all                       # 跑 storyboards/ 下所有
  *   node scripts/readme-studio/run.mjs hero --keys                 # 只出关键帧（不录，调试用）
+ *   node scripts/readme-studio/run.mjs --clean                     # 清家内 tmp 里的原始录制（<home>/tmp/readme-studio）
  *
  * 为什么拆成"捕获 / 编码"两层（Task 0022 D15，Task 0023 依赖）：
  *   README 的 GIF 与宣传片的 MP4 需要**不同的捕获方式**：
@@ -22,10 +23,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { realpathSync } from "node:fs";
 import { capture } from "./capture.mjs";
 import { encodeGif, encodeMp4, encodeWebp, findContentStart } from "./encode.mjs";
+import { homeTmpDir } from "../home-tmp-core.mjs";
 
 const HERE = import.meta.dirname;
 const STORYBOARDS = join(HERE, "storyboards");
-const RAW = "/tmp/lifeos-studio";
+// 原始录制/关键帧落家内 tmp 的日目录（<home>/tmp/readme-studio/<YYYYMMDD>/），按龄 reclaim
+const RAW = homeTmpDir("readme-studio");
 
 /* ── 极简 YAML 读取 ───────────────────────────────────────────────
  * 不引 js-yaml：storyboard 的结构是我们自己定的（name / size / steps / 一组标量），
@@ -477,7 +480,7 @@ async function shoot(storyboard, options = {}) {
   };
   writeFileSync(join(outDir, "summary.json"), JSON.stringify(summary, null, 2));
   // webm / 帧序列默认保留：重编码时不必重拍（一次录制 100+MB 帧，重拍代价比占盘大）。
-  // 清理交给 `node scripts/readme-studio/run.mjs --clean`（或手动删 /tmp/lifeos-studio）。
+  // 清理交给 `node scripts/readme-studio/run.mjs --clean`（删 <home>/tmp/readme-studio 本 purpose 目录）。
   void rmSync;
   return summary;
 }
@@ -512,6 +515,12 @@ function isMain() {
 }
 
 if (isMain()) {
+  // --clean：删原始录制/关键帧的家内 tmp 目录（保留成片 docs/images）
+  if (has("clean")) {
+    rmSync(RAW, { recursive: true, force: true });
+    console.log(`已清理：${RAW}`);
+    process.exit(0);
+  }
   // 只出关键帧：不录屏，用于调选择器（`--keys`）
   const keysOnly = has("keys");
   const all = has("all");
@@ -520,7 +529,7 @@ if (isMain()) {
     : [args.find((arg) => !arg.startsWith("--") && arg !== flag("app") && arg !== flag("out"))];
 
   if (targets.length === 0 || targets[0] === undefined) {
-    console.error("用法：node scripts/readme-studio/run.mjs <storyboard.yml|名称> [--app <url>] [--keys] [--keep] [--all]");
+    console.error("用法：node scripts/readme-studio/run.mjs <storyboard.yml|名称> [--app <url>] [--keys] [--keep] [--all]  或  --clean");
     process.exit(1);
   }
 

@@ -37,12 +37,12 @@ node scripts/readme-studio/stub-model.mjs          # 打桩，默认 127.0.0.1:4
 STUDIO_APP=http://127.0.0.1:<M> node scripts/readme-studio/refresh.mjs
 STUDIO_APP=http://127.0.0.1:<M> node scripts/readme-studio/run.mjs hero
 
-# 2 看审核材料
-ls /tmp/lifeos-studio/<name>/keys/    # 每步一张 PNG
-cat /tmp/lifeos-studio/<name>/summary.json   # 时长 / 帧数 / 体积
+# 2 看审核材料（家内 tmp：<home>/tmp/readme-studio/<YYYYMMDD>/；home = LIFEOS_HOME 或 ~/.lifeos）
+ls ~/.lifeos/tmp/readme-studio/*/<name>/keys/    # 每步一张 PNG
+cat ~/.lifeos/tmp/readme-studio/*/<name>/summary.json   # 时长 / 帧数 / 体积
 ```
 
-产物：成片 → `docs/images/<file>`；原始录制 → `/tmp/lifeos-studio/<name>/video/`（**保留**，重编码不必重拍）。
+产物：成片 → `docs/images/<file>`；原始录制 → `<home>/tmp/readme-studio/<YYYYMMDD>/<name>/video/`（**保留**，重编码不必重拍；清理用 `run.mjs --clean` 或按龄 reclaim）。
 
 ## storyboard 写法
 

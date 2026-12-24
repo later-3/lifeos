@@ -1,8 +1,9 @@
 // Task 0002 手动预览截图：桌面与手机两个视口的 composer 区域（开发实例 5174）。
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { homeTmpDir } from "../../scripts/home-tmp-core.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const candidates = [
@@ -18,6 +19,9 @@ const BACKEND = "http://127.0.0.1:43130";
 const FRONT = "http://localhost:5174";
 
 const browser = await pw.chromium.launch();
+// 截图落家内 tmp（<home>/tmp/snap-composer/<YYYYMMDD>/）：手动预览脚本，留给人看；按龄 reclaim
+const OUT_DIR = homeTmpDir("snap-composer");
+mkdirSync(OUT_DIR, { recursive: true });
 const out = [];
 
 async function shot(name, width, height) {
@@ -28,8 +32,8 @@ async function shot(name, width, height) {
   await page.waitForSelector('[data-testid="composer"] textarea', { timeout: 15000 });
   await page.waitForTimeout(600);
   const comp = page.locator('[data-testid="composer"]');
-  await comp.screenshot({ path: `/tmp/composer-${name}.png` });
-  await page.screenshot({ path: `/tmp/page-${name}.png` });
+  await comp.screenshot({ path: join(OUT_DIR, `composer-${name}.png`) });
+  await page.screenshot({ path: join(OUT_DIR, `page-${name}.png`) });
   out.push(name);
   await ctx.close();
 }
@@ -37,4 +41,4 @@ async function shot(name, width, height) {
 await shot("desktop", 1280, 800);
 await shot("mobile", 390, 844);
 await browser.close();
-console.log("写好：", out.map((n) => `/tmp/composer-${n}.png /tmp/page-${n}.png`).flat().join(", "));
+console.log("写好：", out.map((n) => `${join(OUT_DIR, `composer-${n}.png`)} ${join(OUT_DIR, `page-${n}.png`)}`).join(", "));

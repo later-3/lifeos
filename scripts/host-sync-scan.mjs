@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 家目录扫描的外壳：host-sync.mjs 把本文件与 host-sync-core.mjs 一起传到对端 /tmp/host-sync/ 后运行它，
+// 家目录扫描的外壳：host-sync.mjs 把本文件与 host-sync-core.mjs 一起传到对端 $HOME/.lifeos/tmp/host-sync-<pid>/ 后运行它，
 // 所以对端**不需要**有仓库，也不需要知道排除表——排除表只在 host-sync-core.mjs 里定义一次（backend 2.7 的同一理由）。
 //
 //   node host-sync-scan.mjs --home /Users/xulater/.lifeos --json

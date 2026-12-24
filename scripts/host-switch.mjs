@@ -167,10 +167,12 @@ async function caddyRestore(path) {
  * 为什么值得多一步：改错一个括号的代价是整站 502，而这一步的代价是一次 local 解析。
  */
 async function caddyValidate(text) {
-  const candidate = `/tmp/host-switch-candidate-${process.pid}.caddy`;
-  await caddy(`cat > ${shq(candidate)}`, { input: text });
-  const res = await caddy(`caddy validate --config ${shq(candidate)} --adapter caddyfile`, { allowFail: true });
-  await caddy(`rm -f ${shq(candidate)}`, { allowFail: true });
+  // 候选配置落 caddy 宿主家内 tmp（`$HOME` 在目标宿主 shell 展开；`shq` 是单引号不展开 → 用双引号）
+  const dir = "$HOME/.lifeos/tmp/host-switch";
+  const candidate = `${dir}/candidate-${process.pid}.caddy`;
+  await caddy(`mkdir -p "${dir}" && cat > "${candidate}"`, { input: text });
+  const res = await caddy(`caddy validate --config "${candidate}" --adapter caddyfile`, { allowFail: true });
+  await caddy(`rm -f "${candidate}"`, { allowFail: true });
   if (res.code !== 0) {
     throw new Error(`候选配置没过 caddy validate，拒绝写入（线上文件没动）：${(res.err || res.out).trim().split("\n").slice(-4).join(" | ")}`);
   }

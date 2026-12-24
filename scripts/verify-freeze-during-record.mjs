@@ -16,11 +16,12 @@
  *
  * 只有第 4 条成立，"下次卡死能定位"才不是空话。
  *
- * 用法：node scripts/verify-freeze-during-record.mjs --port 9226
+ * 用法：node scripts/verify-freeze-during-record.mjs --port 9226 [--out <dir>] [--keep]
  */
 
 import { execFile } from "node:child_process";
-import { mkdirSync, readdirSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
@@ -33,7 +34,7 @@ const argOf = (name, fallback) => {
 };
 const PORT = argOf("--port", "9222");
 const FREEZE_MS = Number(argOf("--freeze-ms", 10_000));
-const OUT_DIR = argOf("--out", "/tmp/cdp-freeze-verify");
+const KEEP = args.includes("--keep");
 
 /* ── 找页面 ── */
 const list = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
@@ -43,6 +44,8 @@ if (page === undefined) { console.error("没有页面 target"); process.exit(2);
 console.log(`目标页面 ${page.url}`);
 
 /* ── 1. 起录制器子进程（真实用法） ── */
+// 录制目录是临时产物：默认落 tmpdir() 的 mkdtemp，跑完删；--keep 显式保留、--out 指定目录
+const OUT_DIR = argOf("--out") ?? mkdtempSync(join(tmpdir(), "cdp-freeze-verify-"));
 mkdirSync(OUT_DIR, { recursive: true });
 const recorder = execFile(
   "node",
@@ -137,4 +140,6 @@ console.log(`  采样点：${samples.map((s) => (s.bytes / 1024).toFixed(0)).joi
 console.log(`  冻结期间磁盘是否增长：${duringFreeze.some((s) => s.bytes > before) ? "✅ 增长" : "❌ 未增长"}`);
 console.log(`  全程是否持续增长：${stillGrowing ? "✅ 是" : "❌ 否"}`);
 console.log(`  有增长的采样点：${grew.length}/${samples.length}`);
+if (KEEP) console.log(`保留现场：${OUT_DIR}`);
+else rmSync(OUT_DIR, { recursive: true, force: true });
 process.exit(stillGrowing ? 0 : 1);

@@ -1,0 +1,132 @@
+/**
+ * 系统 `/tmp` 真写收口守卫（一切归家 C2c · feat f-qaw5zxw33ft5 · 来源 C2b 收尾 §3 #2–#12）。
+ *
+ * C2b 查出 11 个文件把临时产物真写到系统 `/tmp`；C2c 全部收口到家内 tmp
+ * （`<LIFEOS_HOME>/tmp/<purpose>/<YYYYMMDD>`，唯一实现 scripts/home-tmp-core.mjs）
+ * 或 `tmpdir()` 下的 mkdtemp + 清理。这份守卫防回归：**代码里不允许再出现系统 `/tmp` 路径字面量**。
+ *
+ * 判据：
+ * - 去掉注释（保留行号）后，找「以 `/tmp` 开头的路径 token」——`(?<![\w.-])\/tmp(?=$|[/\s"'\`])`；
+ *   `.lifeos/tmp/...` 这类家内 tmp 是 `/tmp` 前面紧贴 `s`，**不算**；
+ * - 唯一白名单：`scripts/resolve-jit-symbols.mjs` 的只读 V8 perf map 目录（`PERF_DIR = "/tmp"` 与其错误文案）——
+ *   V8 固定写 `/tmp/perf-*.map`，它只读不写（C2b #2 明确不改）。
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+/** C2b §3 #2–#12 的 11 个文件（真写系统 /tmp 的清单）。 */
+const FILES = [
+  "scripts/resolve-jit-symbols.mjs",
+  "scripts/verify-freeze-during-record.mjs",
+  "scripts/host-sync.mjs",
+  "scripts/host-switch.mjs",
+  "scripts/readme-shots.mjs",
+  "scripts/readme-studio/run.mjs",
+  "frontend/test/turn-heads.mjs",
+  "frontend/test/response-bar.mjs",
+  "frontend/test/snap-composer.mjs",
+  "evidence/chromium-in-profile.mjs",
+  "evidence/chromium-compare.mjs",
+];
+
+/**
+ * 白名单（只留 C2b 判定的「非真写」）：
+ * - resolve-jit-symbols：只读 V8 perf map 目录（V8 固定写 /tmp，本脚本只读，C2b #2 明确不改）与其错误文案；
+ * - response-bar：SSE 事件夹具里的 tool_call/tool_start 入参 `path: "/tmp/x|y"`（只作数据显示，不碰 fs，C2b 判 C 类）。
+ */
+const ALLOWED = new Map([
+  ["scripts/resolve-jit-symbols.mjs", [
+    /const PERF_DIR = "\/tmp";/,
+    /找不到 \/tmp\/perf-\*\.map/,
+  ]],
+  ["frontend/test/response-bar.mjs", [
+    /arguments: \{ path: "\/tmp\/[xy]" \}/,
+  ]],
+]);
+
+/**
+ * 去掉 `//` 与 `/* *\/` 注释，注释字符换成空格、保留换行（行号不变）。
+ * 字符串（' " `）内的 `//` 不当注释；不处理正则字面量（清单里的文件没有含引号/`//` 的正则）。
+ */
+function stripComments(source) {
+  let out = "";
+  let state = "code"; // code | line | block | single | double | template
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (state === "code") {
+      if (ch === "/" && next === "/") { state = "line"; out += "  "; i += 1; continue; }
+      if (ch === "/" && next === "*") { state = "block"; out += "  "; i += 1; continue; }
+      if (ch === "'") state = "single";
+      else if (ch === '"') state = "double";
+      else if (ch === "`") state = "template";
+      out += ch;
+      continue;
+    }
+    if (state === "line") {
+      if (ch === "\n") { state = "code"; out += "\n"; } else out += " ";
+      continue;
+    }
+    if (state === "block") {
+      if (ch === "*" && next === "/") { state = "code"; out += "  "; i += 1; continue; }
+      out += ch === "\n" ? "\n" : " ";
+      continue;
+    }
+    out += ch;
+    if (ch === "\\") { out += next ?? ""; i += 1; continue; }
+    if ((state === "single" && ch === "'") || (state === "double" && ch === '"') || (state === "template" && ch === "`")) {
+      state = "code";
+    }
+  }
+  return out;
+}
+
+/** 代码（去注释后）里以 `/tmp` 开头的路径 token：`{ line, text }`。 */
+function systemTmpRefs(code) {
+  const refs = [];
+  const lines = code.split("\n");
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    // 前一个字符不能是路径字（`.lifeos/tmp` 的 `s`）或 `-`（`host-sync-tmp` 之类）：那不是系统 /tmp
+    for (const match of line.matchAll(/(?<![\w.-])\/tmp(?=$|[/\s"'`+])/g)) {
+      refs.push({ line: index + 1, text: line.trim() });
+    }
+  }
+  return refs;
+}
+
+test("T-C2c-1 去注释器保留行号、不把字符串里的 // 当注释", () => {
+  const sample = [
+    'const url = "http://x//y"; // /tmp/a',
+    "/* /tmp/b */",
+    "const p = '/tmp/c';",
+  ].join("\n");
+  const stripped = stripComments(sample);
+  assert.equal(stripped.split("\n").length, 3);
+  assert.ok(stripped.includes('"http://x//y"'), "字符串内的 // 不能被当注释");
+  assert.ok(!stripped.includes("/tmp/a") && !stripped.includes("/tmp/b"), "注释里的 /tmp 必须被去掉");
+  assert.ok(stripped.includes("'/tmp/c'"), "代码里的 /tmp 必须保留（守卫才能抓到）");
+});
+
+test("T-C2c-2 11 个文件代码里无系统 /tmp 路径字面量（只读 perf map 白名单除外）", () => {
+  const offenders = [];
+  for (const rel of FILES) {
+    const code = stripComments(readFileSync(join(ROOT, rel), "utf8"));
+    const allowed = ALLOWED.get(rel) ?? [];
+    for (const ref of systemTmpRefs(code)) {
+      if (allowed.some((pattern) => pattern.test(ref.text))) continue;
+      offenders.push(`${rel}:${ref.line}  ${ref.text}`);
+    }
+  }
+  assert.deepEqual(offenders, [], `这些位置还在写系统 /tmp：\n${offenders.join("\n")}`);
+});
+
+test("T-C2c-3 家内 tmp 路径（.lifeos/tmp/…）不算系统 /tmp（判据不误伤）", () => {
+  const refs = systemTmpRefs('const p = join(home, ".lifeos", "tmp", "turn-heads");\nconst q = "$HOME/.lifeos/tmp/host-sync-1";');
+  assert.deepEqual(refs, [], "家内 tmp 路径不能被当成系统 /tmp");
+});

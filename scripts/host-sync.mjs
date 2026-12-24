@@ -79,8 +79,11 @@ const SSH = {
  * 为什么不能复用固定目录（2026-12-19 LAN 全量实测）：旧清单残留 + 新旧标志错配会让
  * tar 把整个换行文件当成一个巨型文件名（"File name too long"）→ 报错是「被截断的中间串」，
  * 看起来像串批/串行，实际是上一轮的 pull.txt 被本轮 --null 读进来了。
+ *
+ * 落**对端家内 tmp**（`$HOME/.lifeos/tmp/…`；tmp/ 在排除表、不被扫描/同步，对端也不需要仓库）：
+ * `$HOME` 要在对端 shell 展开 → 下面每个使用点都必须用**双引号**包住（`shq` 是单引号，不展开）。
  */
-const REMOTE_TMP = `/tmp/host-sync-${process.pid}`;
+const REMOTE_TMP = `$HOME/.lifeos/tmp/host-sync-${process.pid}`;
 
 if (/^(localhost|127\.0\.0\.1)$/.test(SSH.host)) {
   throw new Error("--remote-host 指向本机：两台机器互相镜像才有意义，拒绝执行（会自己覆盖自己）");
@@ -203,7 +206,7 @@ async function ensureRemoteTools() {
   const here = dirname(fileURLToPath(import.meta.url));
   const res = await chain([
     ["tar", ["-C", here, "-cf", "-", "host-sync-core.mjs", "host-sync-scan.mjs"]],
-    ["ssh", sshArgs(`mkdir -p ${REMOTE_TMP} && tar -C ${REMOTE_TMP} -xf -`)],
+    ["ssh", sshArgs(`mkdir -p "${REMOTE_TMP}" && tar -C "${REMOTE_TMP}" -xf -`)],
   ]);
   if (res.failed !== undefined) {
     throw new Error(`把扫描模块传到对端失败：${(res.errs[res.failed] ?? "").trim() || `第 ${res.failed + 1} 段退出码 ${res.codes[res.failed]}`}`);
@@ -218,7 +221,7 @@ async function scanRemote() {
   // 远端扫描是长任务（十万级文件）；链路抖一下就断 → 同一参数重试一次，还断就报
   let res;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
-    res = await run("ssh", sshArgs(`node ${REMOTE_TMP}/host-sync-scan.mjs --home ${shq(HOME_B)} --json${flags}`), { allowFail: true });
+    res = await run("ssh", sshArgs(`node "${REMOTE_TMP}/host-sync-scan.mjs" --home ${shq(HOME_B)} --json${flags}`), { allowFail: true });
     if (res.code === 0) break;
     console.log(`  ⟳ 对端扫描第 ${attempt} 次失败（${(res.err || "").trim().slice(-80) || "exit " + res.code}），重试 …`);
     await new Promise((resolve) => setTimeout(resolve, 5000));
@@ -363,13 +366,13 @@ async function transfer(plan, workDir) {
     // （换行清单在「文件名本身可能含任何字符」的前提下永远不安全；2026-12-18 全量同步 126 个
     //  "Cannot stat" 的根因就是 tar -T 按行解析时把超长行/含特殊字节行错位截断）
     const listText = `${plan.pull.map((item) => item.p).join("\0")}\0`;
-    await run("ssh", sshArgs(`mkdir -p ${REMOTE_TMP} && cat > ${REMOTE_TMP}/pull.nul`), { input: listText });
+    await run("ssh", sshArgs(`mkdir -p "${REMOTE_TMP}" && cat > "${REMOTE_TMP}/pull.nul"`), { input: listText });
     console.log(`  从对端拉取 ${plan.pull.length} 个文件 …（这一步可能是分钟级）`);
     // --ignore-failed-read：pop-os 是 active 后端，扫描与打包之间它的文件可能被移动/重命名
     // （实测 04-plan.md）。该标志让 tar **跳过缺失条目、照常打包其余**（exit 0），缺失的从
     // stderr 解析出来逐条记账——不再整批判死（否则未完成数永远是几百条、永不收敛）。
     const res = await chain([
-      ["ssh", sshArgs(`tar -C ${shq(HOME_B)} --null --ignore-failed-read -czf - -T ${REMOTE_TMP}/pull.nul`)],
+      ["ssh", sshArgs(`tar -C ${shq(HOME_B)} --null --ignore-failed-read -czf - -T "${REMOTE_TMP}/pull.nul"`)],
       ["tar", ["-C", HOME_A, "-xzf", "-"]],
     ]);
     for (const missing of missingPathsFromTarStderr(res.errs[0])) {
@@ -538,7 +541,7 @@ async function main() {
     await unfreezeAll();
     await releaseLock();
     // staging 是每轮独立的：无论成败都清掉（清单文件残留是本轮排查的根因）
-    await run("ssh", sshArgs(`rm -rf ${shq(REMOTE_TMP)}`), { allowFail: true }).catch(() => {});
+    await run("ssh", sshArgs(`rm -rf "${REMOTE_TMP}"`), { allowFail: true }).catch(() => {});
   }
 }
 
