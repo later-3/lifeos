@@ -12,9 +12,7 @@
 import { randomBytes } from "node:crypto";
 import { readFile, rename, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { readAgent } from "./agents.ts";
-import { readUserEntity } from "./profile.ts";
-import { resolveHome } from "./home.ts";
+import { agentKindOf, readAgent } from "./agents.ts";
 
 export type GroupMemberKind = "agent" | "user";
 export type GroupRole = "lead" | "member";
@@ -150,14 +148,15 @@ export async function validateMembers(members: GroupMember[], ownerAgentId: stri
   if (lead.id !== ownerAgentId) {
     return { code: "lead_not_owner", message: `组长必须是这个 task 的 owner：owner = ${ownerAgentId}，lead = ${lead.id}（协议 §3.15）` };
   }
-  // 成员必须真实存在：agent 查 agent.json；user 查 users/<id>/user.json（边界 5）。
+  // 成员必须真实存在：agent 查 agent.json；user 查 agents/<id>/agent.json 且 kind:"human"（A2 后用户实体在 agents/ 下）。
   const missing: string[] = [];
   for (const member of members) {
     if (member.kind === "agent") {
       if (await readAgent(member.id).catch(() => undefined) === undefined) missing.push(`agent ${member.id}`);
       continue;
     }
-    if (await readUserEntity(resolveHome(), member.id).catch(() => undefined) === undefined) missing.push(`user ${member.id}`);
+    const entity = await readAgent(member.id).catch(() => undefined);
+    if (entity === undefined || agentKindOf(entity) !== "human") missing.push(`user ${member.id}`);
   }
   if (missing.length > 0) return { code: "member_not_found", message: `成员不存在：${missing.join("、")}` };
   return { members };
