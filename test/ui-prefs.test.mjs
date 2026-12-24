@@ -16,6 +16,13 @@ import { readUiPrefs, uiPrefsPath, writeUiPrefs } from "../src/ui-prefs.ts";
 import { flushLogs } from "../src/logging.ts";
 import { rmTree } from "./helpers/rm-tree.mjs";
 
+// 家目录兜底隔离（C7 · 2026-12-25；同族修法 test/tool-guard.test.mjs · testing 规范 2.1）：
+// 本文件曾漏传夹具 home（原 L46-47），writeUiPrefs 默认参数 resolveHome() 落真主区
+// ~/.lifeos/config/ui.json（上方「C7 回归」测试的 EPERM 就是它）。顶层把 LIFEOS_HOME
+// 拨到临时目录后，漏传 home 的调用一律落临时家目录；显式传夹具 home 的用例行为不变。
+const liveHome = await mkdtemp(join(tmpdir(), "lifeos-uiprefs-live-"));
+process.env.LIFEOS_HOME = liveHome;
+
 let home = "";
 
 before(async () => {
@@ -26,6 +33,7 @@ after(async () => {
   const { rm } = await import("node:fs/promises");
   await flushLogs().catch(() => undefined);
   await rmTree(home);
+  await rmTree(liveHome);
 });
 
 test("文件不存在 → 返回空对象（界面各自用默认值补齐）", async () => {
@@ -43,8 +51,10 @@ test("写入后能读回，且落盘位置是 config/ui.json", async () => {
 });
 
 test("部分更新：只给 badges 时，已有 theme 与 display 必须保留（第三键也要进部分更新语义）", async () => {
-  await writeUiPrefs({ theme: { mode: "dark", preset: "cool" }, display: { width: { mode: "full" } } });
-  const after = await writeUiPrefs({ badges: { speed: 1.5, amplitude: 0.5, strength: "vivid" } });
+  // 这两条传夹具 home（2026-12-25 C7 修复）：曾漏传 → writeUiPrefs 默认参数 resolveHome()
+  // 落用户主区 ~/.lifeos/config/ui.json（V1 沙箱内 EPERM 实证；沙箱外则真写进去）。
+  await writeUiPrefs({ theme: { mode: "dark", preset: "cool" }, display: { width: { mode: "full" } } }, home);
+  const after = await writeUiPrefs({ badges: { speed: 1.5, amplitude: 0.5, strength: "vivid" } }, home);
   assert.deepEqual(after.theme, { mode: "dark", preset: "cool" });
   assert.deepEqual(after.display, { width: { mode: "full" } });
   assert.deepEqual(after.badges, { speed: 1.5, amplitude: 0.5, strength: "vivid" });
@@ -103,6 +113,17 @@ test("badges 键读写（白名单回归：曾因 PUT 白名单漏项导致换�
   assert.equal(raw.badges.speed, 1.5);
 });
 
+
+test("不传 home 的写入落在 LIFEOS_HOME 兜底目录，不碰用户主区（C7 回归）", async () => {
+  // 背景：本文件曾有漏传 home 的调用（原 L46-47），writeUiPrefs 默认参数 resolveHome()
+  // 落到真主区 ~/.lifeos/config/ui.json —— V1 沙箱内 EPERM 抓到；沙箱外则真写进去。
+  // 锁法：LIFEOS_HOME 已在顶层拨到临时目录，故「默认参数」必须落在它下面。
+  const fallbackHome = process.env.LIFEOS_HOME;
+  assert.ok(typeof fallbackHome === "string" && fallbackHome !== "", "本文件顶层必须设 LIFEOS_HOME 兜底");
+  await writeUiPrefs({ theme: { mode: "dark" } });
+  const raw = JSON.parse(await readFile(uiPrefsPath(fallbackHome), "utf8"));
+  assert.equal(raw.theme.mode, "dark", "默认参数的写入应落在 LIFEOS_HOME 下（而不是真主区）");
+});
 
 test("HTTP PUT /api/ui-prefs：四个键都收（badges/selection 是 0018 补的白名单）+ 无键 400", async () => {
   const { startOn } = await import("./server-harness.mjs");

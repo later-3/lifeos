@@ -445,3 +445,23 @@
   `GIT_CEILING_DIRECTORIES` 修掉 204 条 git 向上发现红，剩 5 条全是夹具路径前提失效
   （`gitDirsOf` 沿文件系统找 `.git` 不认 ceiling / `seed-dev-home` 前缀防呆 / symlink 掩盖的断言）。
   机器检查：`test/run-tests-wrapper.test.mjs` RT-8（真夹具：home 是 git 仓）与 RT-9（拼接/去重/空条目）。
+
+### 2.39 门禁已知失败基线（红名单）受管；新增红判据用集合不用计数（必须）
+
+- 场景：全量门禁存在「环境/沙箱造成、非代码缺陷」的已知失败（本机实测：agent 沙箱内跑全量
+  稳定 11 条——sandbox-nested 5 / home-scan 1 / assertion 5）。
+- 本质：没有受管名单，基线只活在口头与聊天记录里，会漂、无法复核（实测：M1 口头说「11 红」，
+  它自己的文件证据是 12 个测试名——计数错 1 三周无人发现；直到名单落盘做集合对比才关死）。
+- 规则：
+  - **必须** 已知失败写在 `test/known-failures.txt`（受 git 管；TSV 三列：测试名<TAB>分类<TAB>原因；
+    一行一条叶子测试名，与 node --test 输出逐字一致）；每条带分类与原因，修复后删行收窄名单；
+  - **必须** wrapper（`scripts/run-tests.mjs`）跑完做**集合对比**并报「新增红 N（名单外）」；
+    名单中本次未失败的条目也要报出来（修复后收窄名单的依据）；不比总数——集合可逐名对账、
+    计数会漂；
+  - **必须** 名单缺失 / 非 TAP 输出时跳过对比并说明，不误报；对比不改退出码（退出码仍由测试决定）；
+  - **必须不** 把「总数 = N」当门禁判据；也不为凑总数改测试或名单。
+- 依据：2026-12-25 Task coder/lifeos/f-qaw5zxw33ft5/0010（一切归家 C7）——
+  V1 验收遗留（12 vs 11 差 1 无文件证据可核）；实现在 `scripts/run-tests-core.mjs`
+  （parseTapFailures / loadKnownFailures / diffKnownFailures）+ wrapper 双 reporter
+  （spec→stdout 给人、tap→runDir/tap.log 给机器）；机器检查：`test/run-tests-wrapper.test.mjs`
+  RT-10–16（转义还原 / suite 双计排除 / 名单内外与 stale / 名单缺失跳过）。

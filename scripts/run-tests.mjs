@@ -11,10 +11,11 @@
 // 同时设 `GIT_CEILING_DIRECTORIES=runDir`（+继承已有值）：家目录仓在 runDir 上层时，
 // 测试里的临时家目录 `git -C` 不会向上发现家仓（C5）。
 import { spawn } from "node:child_process";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
-  gitCeilingDirectoriesOf, prepareRunRoot, sweepOldTestDirs, testFilesOf, testsHomeOf,
+  diffKnownFailures, gitCeilingDirectoriesOf, loadKnownFailures, parseTapFailures,
+  prepareRunRoot, sweepOldTestDirs, testFilesOf, testsHomeOf,
 } from "./run-tests-core.mjs";
 
 const home = testsHomeOf(process.env);
@@ -37,6 +38,44 @@ if (files.length === 0) {
 }
 
 const runDir = prepareRunRoot(home);
+const tapLog = join(runDir, "tap.log");
+
+/**
+ * 跑完对比红名单（C7 · P3）：本次失败 ⊆ test/known-failures.txt？名单外 = 新增红。
+ * 只影响输出，不改退出码（退出码仍由测试本身决定）；名单缺失/非 TAP 输出时跳过对比并说明。
+ */
+function reportKnownFailures() {
+  let tapText;
+  try {
+    tapText = readFileSync(tapLog, "utf8");
+  } catch {
+    console.log("门禁红名单：读不到 tap 输出（子进程早期崩溃？），跳过新增红对比");
+    return;
+  }
+  const { failures, parsedOk } = parseTapFailures(tapText);
+  if (!parsedOk) {
+    console.log("门禁红名单：tap 输出不含 TAP 头，跳过新增红对比");
+    return;
+  }
+  let knownText;
+  try {
+    knownText = readFileSync(join(repoRoot, "test", "known-failures.txt"), "utf8");
+  } catch {
+    console.log(`门禁红名单：名单缺失（test/known-failures.txt），跳过对比；本次失败 ${failures.length} 条（清单见 ${tapLog}）`);
+    return;
+  }
+  const diff = diffKnownFailures(failures, loadKnownFailures(knownText));
+  if (diff.unknown.length > 0) {
+    console.error(`门禁红名单：新增红 ${diff.unknown.length}（名单外）：`);
+    for (const name of diff.unknown) console.error(`  ✖ ${name}`);
+  } else {
+    console.log(`门禁红名单：新增红 0（本次失败 ${diff.known.length} 条全在名单内）`);
+  }
+  if (diff.stale.length > 0) {
+    console.log(`门禁红名单：名单中 ${diff.stale.length} 条本次未失败（修复后请收窄名单）：`);
+    for (const name of diff.stale) console.log(`  - ${name}`);
+  }
+}
 
 // 子进程 env：TMPDIR / TMP / TEMP 拨到 run 根；剥掉 NODE_TEST_CONTEXT——
 // 若 wrapper 本身是从一个 `node --test` 夹具里 spawn 的（测试套 wrapper 就用这个形态），
@@ -45,7 +84,14 @@ const childEnv = { ...process.env, TMPDIR: runDir, TMP: runDir, TEMP: runDir };
 delete childEnv.NODE_TEST_CONTEXT;
 // git 向上发现封顶：runDir 嵌在 git 仓（如 ~/.lifeos）内时，子进程里的临时家目录不会被当成仓内目录。
 childEnv.GIT_CEILING_DIRECTORIES = gitCeilingDirectoriesOf(runDir, process.env.GIT_CEILING_DIRECTORIES);
-const child = spawn(process.execPath, ["--experimental-strip-types", "--test", ...files], {
+// 双 reporter（C7 · P3）：spec→stdout 给人看（体验不变），tap→runDir/tap.log 给机器解析
+// （跑完对比红名单）。显式指定后默认 reporter 失效，所以两个都要写全。
+const child = spawn(process.execPath, [
+  "--experimental-strip-types", "--test",
+  "--test-reporter=spec", "--test-reporter-destination=stdout",
+  "--test-reporter=tap", `--test-reporter-destination=${tapLog}`,
+  ...files,
+], {
   cwd: repoRoot,
   env: childEnv,
   stdio: "inherit",
@@ -59,6 +105,7 @@ function finish(code, signal) {
   if (code === 0 && signal === null) {
     rmSync(runDir, { recursive: true, force: true });
   } else {
+    reportKnownFailures();
     console.log(`失败现场：${runDir}（超龄由 lifeos_reclaim scope=tmp 收）`);
   }
   process.exitCode = code ?? 1;

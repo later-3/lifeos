@@ -112,3 +112,79 @@ export function sweepOldTestDirs(home, { nowMs = Date.now(), olderThanDays = 1 }
   }
   return result;
 }
+
+// ── 红名单（一切归家 C7 · P3）：门禁已知失败基线的解析与集合对比 ─────────────
+
+/** TAP 名字转义还原（node 22 实测：`#`→`\#`、`\`→`\\`）。 */
+function unescapeTapName(name) {
+  return name.replace(/\\([#\\])/g, "$1");
+}
+
+/**
+ * 从 TAP 输出解析失败测试名集合（wrapper 双 reporter 的 tap.log 就是这个形状）。
+ *
+ * 只收「真失败」：`not ok N - 名字`（任意缩进），排除两类：
+ * ① 行尾 ` # SKIP` / ` # TODO` —— 不是失败；
+ * ② 紧随 yaml 块里 `failureType: 'subtestsFailed'` 的行 —— 那是 suite 因子测试失败而失败
+ *   （node 22 实测：嵌套失败产生叶子 + suite 两行 not ok），收它会双计同一失败。
+ *
+ * 返回 `{ failures: string[], parsedOk: boolean }`；`parsedOk` = 输入有 TAP 头
+ * （无头 = 子进程早期崩溃/非 TAP 输出，调用方跳过对比而不是误报）。
+ */
+export function parseTapFailures(tapText) {
+  const lines = tapText.split("\n");
+  const failures = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = /^\s*not ok \d+ - (.+)$/.exec(lines[i]);
+    if (match === null) continue;
+    const rawName = match[1];
+    if (/\s+# (SKIP|TODO)\s*$/.test(rawName)) continue;
+    // 向后扫到本条 yaml 块结束（`...`），窗口限 200 行；subtestsFailed = suite 双计行，跳过。
+    let isSuite = false;
+    for (let j = i + 1; j < lines.length && j - i <= 200; j += 1) {
+      if (/^\s*\.\.\.\s*$/.test(lines[j])) break;
+      if (/failureType:\s*'subtestsFailed'/.test(lines[j])) { isSuite = true; break; }
+    }
+    if (!isSuite) failures.push(unescapeTapName(rawName));
+  }
+  return { failures, parsedOk: /^\s*TAP version 13/.test(tapText) };
+}
+
+/**
+ * 读红名单文本（TSV 三列：`测试名<TAB>分类<TAB>原因`；# 注释与空行跳过；
+ * 两列/单列容错——缺的原因留空）。返回 `Map<名字, {category, reason}>`。
+ */
+export function loadKnownFailures(text) {
+  const map = new Map();
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trimEnd();
+    if (line === "" || line.startsWith("#")) continue;
+    const firstTab = line.indexOf("\t");
+    if (firstTab === -1) {
+      map.set(line.trim(), { category: "", reason: "" });
+      continue;
+    }
+    const name = line.slice(0, firstTab).trim();
+    const rest = line.slice(firstTab + 1);
+    const secondTab = rest.indexOf("\t");
+    const category = (secondTab === -1 ? rest : rest.slice(0, secondTab)).trim();
+    const reason = secondTab === -1 ? "" : rest.slice(secondTab + 1).trim();
+    map.set(name, { category, reason });
+  }
+  return map;
+}
+
+/**
+ * 集合对比（不比计数——计数会漂，集合可逐名对账，见 Task 0010 的 12 vs 11 定性）：
+ * - `unknown`：本次失败但名单没有 = **新增红**（门禁要喊的）；
+ * - `known`：本次失败且名单有；
+ * - `stale`：名单有但本次没失败 = 修复后的候选收窄条目（报出来让人去删，不自动删）。
+ */
+export function diffKnownFailures(failures, knownMap) {
+  const known = [];
+  const unknown = [];
+  for (const name of failures) (knownMap.has(name) ? known : unknown).push(name);
+  const failedSet = new Set(failures);
+  const stale = [...knownMap.keys()].filter((name) => !failedSet.has(name));
+  return { known, unknown, stale };
+}

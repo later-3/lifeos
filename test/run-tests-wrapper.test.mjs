@@ -17,7 +17,8 @@ import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  DAY_MS, gitCeilingDirectoriesOf, localDateStamp, sweepOldTestDirs, testsHomeOf,
+  DAY_MS, diffKnownFailures, gitCeilingDirectoriesOf, loadKnownFailures, localDateStamp,
+  parseTapFailures, sweepOldTestDirs, testsHomeOf,
 } from "../scripts/run-tests-core.mjs";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
@@ -307,4 +308,139 @@ test("RT-9 gitCeilingDirectoriesOf：runDir 打头、已有值保留、已含 ru
   assert.equal(gitCeilingDirectoriesOf("/run/1", `/a${d}/b`), `/run/1${d}/a${d}/b`);
   assert.equal(gitCeilingDirectoriesOf("/run/1", `/run/1${d}/a`), `/run/1${d}/a`);
   assert.equal(gitCeilingDirectoriesOf("/run/1", `/a${d}`), `/run/1${d}/a${d}`);
+});
+
+// ── 红名单（一切归家 C7 · P3）：TAP 解析 / 名单加载 / 集合对比 ─────────────
+
+// fixture 取自 2026-12-25 实测 node 22 TAP 输出（套件嵌套失败 = 叶子 + suite 两行 not ok；
+// 名字里 #/\ 被转义）。断言：叶子收进、suite（subtestsFailed）排除、转义还原。
+const TAP_FIXTURE = `TAP version 13
+# Subtest: 顶层直过
+ok 1 - 顶层直过
+  ---
+  duration_ms: 0.3
+  ...
+# Subtest: 顶层直挂 \\#含井号 与\\\\反斜杠
+not ok 2 - 顶层直挂 \\#含井号 与\\\\反斜杠
+  ---
+  duration_ms: 0.3
+  type: 'test'
+  failureType: 'testCodeFailure'
+  ...
+# Subtest: 套件层
+    # Subtest: 内部挂
+    not ok 1 - 内部挂
+      ---
+      duration_ms: 3.5
+      type: 'test'
+      failureType: 'testCodeFailure'
+      ...
+    1..1
+not ok 3 - 套件层
+  ---
+  duration_ms: 2.8
+  type: 'test'
+  failureType: 'subtestsFailed'
+  error: '1 subtest failed'
+  ...
+not ok 4 - 跳过不算 - 被标注的条目 # SKIP
+1..4
+# tests 4
+# fail 3
+`;
+
+test("RT-10 parseTapFailures：叶子收进、suite（subtestsFailed）排除、转义还原、SKIP 不算失败", () => {
+  const { failures, parsedOk } = parseTapFailures(TAP_FIXTURE);
+  assert.equal(parsedOk, true, "TAP 头应在");
+  assert.deepEqual(failures.sort(), [
+    "内部挂",
+    "顶层直挂 #含井号 与\\反斜杠", // JS 字面量 = 未转义原文（一个反斜杠）；与 unescapeTapName 还原结果一致
+  ].sort(), "套件层不收（subtestsFailed）；叶子（含转义名还原）收进");
+  assert.ok(failures.includes("套件层") === false, "suite 行必须排除（双计）");
+  assert.ok(failures.includes("跳过不算 - 被标注的条目") === false, "# SKIP 不是失败");
+});
+
+test("RT-11 parseTapFailures：空/非 TAP 输入 parsedOk=false 但不抛；纯 ok 全绿为空集", () => {
+  const empty = parseTapFailures("");
+  assert.deepEqual(empty.failures, []);
+  assert.equal(empty.parsedOk, false, "空文本不算有效 TAP");
+  const allOk = parseTapFailures("TAP version 13\nok 1 - 好\n1..1\n");
+  assert.deepEqual(allOk.failures, []);
+  assert.equal(allOk.parsedOk, true);
+});
+
+test("RT-12 loadKnownFailures：三列 TSV、注释与空行跳过、两列/一列容错", () => {
+  const map = loadKnownFailures(
+    "# 注释行\n\nA 用例\tsandbox\t嵌套沙箱拒绝\nB 用例\tassertion\n单名列\n",
+  );
+  assert.deepEqual(map.get("A 用例"), { category: "sandbox", reason: "嵌套沙箱拒绝" });
+  assert.deepEqual(map.get("B 用例"), { category: "assertion", reason: "" });
+  assert.deepEqual(map.get("单名列"), { category: "", reason: "" });
+  assert.equal(map.size, 3);
+});
+
+test("RT-13 diffKnownFailures：known/unknown/stale 三集（stale = 名单有本次没红，候选收窄）", () => {
+  const known = loadKnownFailures("红一\tsandbox\t环境\n红二\tassertion\t待修\n");
+  const diff = diffKnownFailures(["红一", "新红"], known);
+  assert.deepEqual(diff.unknown, ["新红"], "名单外 = 新增红");
+  assert.deepEqual(diff.known, ["红一"]);
+  assert.deepEqual(diff.stale, ["红二"], "名单有但本次没失败的条目报出来（修复后收名单用）");
+});
+
+// ── 红名单（C7 · P3）：wrapper 进程级（从真实入口验，同 quality-norms §1） ─────────
+
+/** 带「故意失败」/可选第二条失败测试的夹具 + 可选名单内容，跑真 wrapper 返回结果。 */
+function runFixtureWithFailures({ secondTest = false, roster = "" } = {}) {
+  const fixture = makeFixture(`
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+test("故意失败", () => {
+  writeFileSync(join(process.env.TMPDIR, "scene.txt"), "kept");
+  assert.equal(1, 2, "故意失败");
+});
+${secondTest ? `test("意外的新红", () => { assert.equal(2, 3); });` : ""}
+`);
+  if (roster !== "") writeFileSync(join(fixture.repo, "test", "known-failures.txt"), roster);
+  const result = runWrapper(fixture);
+  return { fixture, result };
+}
+
+test("RT-14 失败 ⊆ 名单 → 新增红 0（本次失败全在名单内）", () => {
+  const { fixture, result } = runFixtureWithFailures({ roster: "故意失败\tassertion\tfixture 用例\n" });
+  try {
+    assert.notEqual(result.status, 0, "失败测试仍必须让 wrapper 非 0 退出（对比不改退出码）");
+    assert.match(result.stdout, /新增红 0/, `stdout 应报新增红 0：${result.stdout}\n${result.stderr}`);
+    assert.match(result.stdout, /全在名单内/, "名单内计数也要说清");
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("RT-15 名单外失败 → 新增红 1（stderr 逐名列出）+ 名单 stale 条报出来", () => {
+  const { fixture, result } = runFixtureWithFailures({
+    secondTest: true,
+    roster: "故意失败\tassertion\tfixture 用例\n已修复的名字\tassertion\t本次没红了\n",
+  });
+  try {
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /新增红 1（名单外）/ , `stderr 应报新增红 1：${result.stdout}\n${result.stderr}`);
+    assert.match(result.stderr, /✖ 意外的新红/, "名单外的名字逐条列出");
+    assert.match(result.stdout, /名单中 1 条本次未失败/, "stale（已修复的名字）报出来（收窄名单的依据）");
+    assert.match(result.stdout, /- 已修复的名字/, "stale 逐名列出");
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("RT-16 名单缺失 → 跳过对比并说明（不误报、不挡测试退出码）", () => {
+  const { fixture, result } = runFixtureWithFailures({});
+  try {
+    assert.notEqual(result.status, 0);
+    assert.match(result.stdout, /名单缺失（test\/known-failures.txt），跳过对比/, "说明为什么跳过");
+    assert.match(result.stdout, /本次失败 1 条/, "失败数仍可见（清单在 tap.log）");
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
 });
