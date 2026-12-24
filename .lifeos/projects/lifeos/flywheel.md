@@ -127,3 +127,6 @@
 - **给共享读入口放宽过滤能力时加显式 opt-in，不改默认**：默认口径保住既有调用者（`readRoom` 默认排除归档 → `publicInvite` 的「归档房省略」；`roomFor` 显式 `includeArchived` 供详情/消息读）；加列迁移同理——`ADD COLUMN TEXT` 不带 DEFAULT，老行保持 NULL（DEFAULT 会给老行填出假归属）。（依据：2026-12-23 0006c1，Task `coder/lifeos/f-3mf1yfwkjnii/0005`）
 - **SessionRow.task 加字段要两处同形**：行组装（`rowsOfScanned`）与切 Task 的 `row.patch.task`（`setSessionTask`，整块替换）都得带；值来自事实源 `group.json`（`readTaskGroupId`），无组/损坏 → **条件展开缺席**（不落键，不是 `""`/`null`）。（依据：2026-12-23 0006c4，Task `coder/lifeos/f-3mf1yfwkjnii/0006`）
 - **Task 标题/目录名别放 `#`**：它会进工作区路径，Vite 拒绝 `#`、Node ESM 把 `#` 当 URL fragment（测试入口红/用例漏载）。（依据：2026-12-23 0006c4，案例 C553）
+- **断言锁的是「结果」，不是「我新加的那条机制」**：同一个结果常由两条机制保证（本次：`pid!==workspace` 判据 与
+  `seenSpecs` 路径去重）——打在 A 上的变异会被 B 兜住，于是“加判据→红”没兑现。写活性预期前先写一句
+  “这条断言依赖哪条机制”，变异打在那条上；打不动就说它是回归锁，不声称活性。（依据：2026-12-23 Task 0008，案例 C558；同族 C547/C548）

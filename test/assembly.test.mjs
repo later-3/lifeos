@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installHome } from "../src/home.ts";
 import { LIFEOS_TOOL_NAMES } from "../src/tool-policy.ts";
-import { buildPromptParts, createLifeOsPromptExtension, resolveModelChoice } from "../src/assembly.ts";
+import { buildPromptParts, claimSpecPath, createLifeOsPromptExtension, resolveModelChoice } from "../src/assembly.ts";
 import { createHostedResourceLoader, createSession, deleteSession, getSession } from "../src/agent-host.ts";
 import { SettingsManager, loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
 
@@ -188,4 +188,19 @@ test("before_agent_start 每次重新取 parts：Task 切换后下一轮 harness
   await handler(second);
   assert.match(second.systemPromptOptions.sections.lifeos_interaction_harness, /Task B/);
   assert.doesNotMatch(second.systemPromptOptions.sections.lifeos_interaction_harness, /Task A/);
+});
+
+test("规范去重按路径但认 label（Task 0008）：同路径不同层要能发现，不静默", () => {
+  const seen = new Map();
+  const first = claimSpecPath(seen, "/h/projects/workspace/specs/a/AGENTS.md", "共享 workspace");
+  assert.equal(first.load, true, "首次认领：加载");
+  assert.equal(first.conflictWith, undefined);
+
+  const same = claimSpecPath(seen, "/h/projects/workspace/specs/a/AGENTS.md", "共享 workspace");
+  assert.equal(same.load, false, "同一层再撞到：跳过");
+  assert.equal(same.conflictWith, undefined, "同 label 不算冲突（不是配置错）");
+
+  const other = claimSpecPath(seen, "/h/projects/workspace/specs/a/AGENTS.md", "Agent 默认 workspace");
+  assert.equal(other.load, false, "同一路径不同层：仍然只加载先到的");
+  assert.equal(other.conflictWith, "共享 workspace", "但要把先到者报出来（否则配错无声）");
 });
