@@ -200,6 +200,45 @@ test("R2 tmp 无日期段：只在报告里列，apply 也不删", async () => {
   assert.ok(existsSync(archive), "无日期段的目录必须还在（A-R1 变异后这条会红）");
 });
 
+// ── N12（C3 · f-qaw5zxw33ft5）：tests 布局 `tmp/tests/<YYYYMMDD>/run-*` 端到端 ─────────────────
+
+test("N12 tests 布局：年龄按树里最迟 mtime（不看目录名）；olderThanDays=1 下新近不删、超龄删整日期目录", async () => {
+  const home = await freshHome("tests-layout", { withTmp: true });
+  // 夹具故意把目录名与 mtime 反过来，证明判据只看树里最迟 mtime、不看目录名：
+  // ① 目录名旧（20260101）但整棵树只有 0.5 天前 → ageDays 0.5 ≤ 1 → 不删
+  const oldNameRecent = join(home, "tmp", "tests", "20260101");
+  await put(join(oldNameRecent, "run-a", "nested", "payload.txt"), "recent\n");
+  await ageTree(oldNameRecent, 0.5);
+  // ② 目录名新（20261222）但整棵树回拨 2 天前 → ageDays 2 > 1 → 删（删除单位 = 整个日期目录）
+  const newNameOld = join(home, "tmp", "tests", "20261222");
+  await put(join(newNameOld, "run-a", "payload.txt"), "old-a\n");
+  await put(join(newNameOld, "run-b", "nested", "more.txt"), "old-b\n");
+  await ageTree(newNameOld, 2);
+  // ③ tests 下的平文件 / 非日期目录 → nonconforming，只报不删（既有行为）
+  const flat = await put(join(home, "tmp", "tests", "notes.txt"), "flat\n");
+  const stray = await put(join(home, "tmp", "tests", "not-a-date", "run-x", "x.txt"), "stray\n");
+  await ageTree(join(home, "tmp", "tests", "not-a-date"), 90);
+
+  const report = await runReclaim({ home, request: { report: true, olderThanDays: 1, keep: 5 }, deps: { now: NOW } });
+  const tmp = scopeOf(report, "tmp");
+  assert.equal(tmp.computed, true);
+  assert.deepEqual(tmp.deletable.map((entry) => entry.display), ["tmp/tests/20261222"], "只列超龄的日期目录");
+  assert.ok(tmp.skipped.some((item) => item.display === "tmp/tests/20260101" && /未超龄/.test(item.reason)),
+    "目录名旧但 mtime 新近 → 未超龄（年龄不看目录名）");
+  assert.deepEqual(tmp.nonconforming.map((item) => item.display).sort(), [
+    "tmp/tests/not-a-date",
+    "tmp/tests/notes.txt",
+  ], "tests 下的平文件与非日期目录走 nonconforming，不进删除清单");
+
+  const applied = await runReclaim({ home, request: { scope: "tmp", apply: true, olderThanDays: 1 }, deps: { now: NOW } });
+  assert.equal(applied.status, "deleted");
+  assert.deepEqual(applied.deleted.map((entry) => entry.display), ["tmp/tests/20261222"], "删除单位 = 整个日期目录");
+  assert.equal(existsSync(newNameOld), false, "整个日期目录被删（run-a / run-b 与嵌套文件一起）");
+  assert.ok(existsSync(join(oldNameRecent, "run-a", "nested", "payload.txt")), "新近日期目录里的内容原样保留");
+  assert.ok(existsSync(flat), "不符合约定的平文件不删");
+  assert.ok(existsSync(stray), "非日期目录不删");
+});
+
 // ── R3 / R3b / R5b：backups 保留 K 份（每 purpose）与 dry-run 同一判据 ───────────────────────────────────────────────
 
 test("R3 backup 7 份 + keep:5 → 删最旧 2 份、保留 5", async () => {

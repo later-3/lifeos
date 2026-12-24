@@ -8,9 +8,11 @@
  *   node scripts/home-audit.mjs --no-git       # 跳过 git 判定（快，但没有"可回收"结论）
  *   node scripts/home-audit.mjs --home <dir>   # 指定家目录（默认 LIFEOS_HOME 或 ~/.lifeos）
  *
- * 判据（判据本身是契约，改它就等于改契约，要同步 02-design.md）：
+ * 判据（判据本身是契约，改它就等于改契约，要同步仓库模板
+ * `.lifeos/projects/lifeos/knowledge/architecture/home-audit.md`；来源：Task 0015 02-design.md）：
  *   可回收 = 工作区的分支已合并进 main **且** 工作区干净 **且** 24h 内无写入
  *   需拍板 = 脏工作区 / 无 origin 的 reference 克隆 / 超 30 天的 tmp
+ *           （tmp/<purpose>/<YYYYMMDD>/ 日期布局按**日期子目录** mtime 判，不用 purpose 自身 mtime）
  *   必须留 = home/ 工作区（Task 文档真身）、运行态、git 历史
  *
  * 安全边界：本脚本**不删任何东西**，也不写任何文件（--json 只打到 stdout）。
@@ -43,6 +45,16 @@ if (!existsSync(HOME)) {
 }
 
 // ── 工具 ────────────────────────────────────────────────────────────────
+/** `YYYYMMDD` → 合法日历日（与 `src/reclaim.ts` 的 parseDateSegment 同口径：20260230 不算日期段）。 */
+const DATE_SEGMENT = /^\d{8}$/;
+const isDateSegment = (name) => {
+  if (!DATE_SEGMENT.test(name)) return false;
+  const year = Number(name.slice(0, 4));
+  const month = Number(name.slice(4, 6));
+  const day = Number(name.slice(6, 8));
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+};
 const kbToBytes = (kb) => kb * 1024;
 const fmt = (bytes) => {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)}G`;
@@ -261,22 +273,65 @@ const referenceOrphan = referenceItems.filter((r) => r.origin === undefined);
 
 const tmpRoot = join(HOME, "tmp");
 const tmpItems = [];
+const tmpChildren = [];
+const tmpNow = Date.now();
 if (existsSync(tmpRoot)) {
   for (const entry of readdirSync(tmpRoot, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     const p = join(tmpRoot, entry.name);
+    // 日期布局 tmp/<purpose>/<YYYYMMDD>/（lifeos_reclaim 的 tmp scope 口径）：老化单元 = 日期子目录，
+    // 每个日期子目录用自己的 mtime 判 stale；不再拿 purpose 自身 mtime 把整棵 tests 绑成一个寿命。
+    const dateChildren = [];
+    let entries = [];
+    try {
+      entries = readdirSync(p, { withFileTypes: true });
+    } catch {
+      entries = [];
+    }
+    for (const child of entries) {
+      if (!child.isDirectory() || !isDateSegment(child.name)) continue;
+      const cp = join(p, child.name);
+      let childMtime = 0;
+      try {
+        childMtime = statSync(cp).mtimeMs;
+      } catch {
+        continue; // 枚举后消失：不把幽灵列进子项
+      }
+      const row = {
+        name: `${entry.name}/${child.name}`,
+        purpose: entry.name,
+        stamp: child.name,
+        path: cp,
+        bytes: sizeOf(cp),
+        stale: tmpNow - childMtime > STALE_TMP_MS,
+      };
+      dateChildren.push(row);
+      tmpChildren.push(row);
+    }
+    const dated = dateChildren.length > 0;
     let mtime = 0;
     try {
       mtime = statSync(p).mtimeMs;
     } catch {
       mtime = 0;
     }
-    tmpItems.push({ name: entry.name, path: p, bytes: sizeOf(p), stale: Date.now() - mtime > STALE_TMP_MS });
+    tmpItems.push({
+      name: entry.name,
+      path: p,
+      bytes: sizeOf(p),
+      stale: dated ? dateChildren.some((c) => c.stale) : tmpNow - mtime > STALE_TMP_MS,
+      dated,
+    });
   }
 }
 tmpItems.sort((a, b) => b.bytes - a.bytes);
+tmpChildren.sort((a, b) => b.bytes - a.bytes || a.name.localeCompare(b.name));
 const tmpBytes = tmpItems.reduce((s, t) => s + t.bytes, 0);
-const tmpStale = tmpItems.filter((t) => t.stale);
+// stale 老化单元：日期布局 = 每个超龄日期子目录；非日期布局 = purpose 自身（不重复计字节）。
+const tmpStale = [
+  ...tmpItems.filter((t) => !t.dated && t.stale),
+  ...tmpChildren.filter((c) => c.stale),
+].sort((a, b) => b.bytes - a.bytes || a.name.localeCompare(b.name));
 
 const sessionsBytes = (() => {
   let sum = 0;
@@ -337,7 +392,7 @@ const report = {
     mergedStillPresent: mergedStillPresent.length,
     /** 判据 2：node_modules 是真实目录（不是软链） */
     realDepWorktrees: realDepRows.length,
-    /** 判据 3：tmp/ 下超 30 天 */
+    /** 判据 3：tmp/ 下超 30 天的老化单元（日期布局按日期子目录计） */
     staleTmp: tmpStale.length,
     dirtyRepoWorktrees: dirtyRepoRows.length,
     /** home 有未提交改动 = Task 文档还没进分支（不是清理对象，是风险） */
@@ -355,6 +410,8 @@ const report = {
   },
   reference: referenceItems.map((r) => ({ ...r, path: relative(HOME, r.path) })),
   tmp: tmpItems.map((t) => ({ ...t, path: relative(HOME, t.path) })),
+  /** 日期布局的老化单元（C3）：tmp/<purpose>/<YYYYMMDD>/ 每个一个；非日期布局为空 */
+  tmpChildren: tmpChildren.map((c) => ({ ...c, path: relative(HOME, c.path) })),
   runtime,
   biggestWorktrees: [...rows]
     .sort((a, b) => b.repoBytes - a.repoBytes)
@@ -389,13 +446,18 @@ const rowsOut = [
   ["会话（sessions/）", report.breakdown.sessionsBytes, "必须留"],
   ["过程资料（evidence/）", report.breakdown.evidenceBytes, "按需留"],
   ["reference/", report.breakdown.referenceBytes, `${referenceItems.length} 个克隆`],
-  ["tmp/", report.breakdown.tmpBytes, `${tmpItems.length} 项`],
+  ["tmp/", report.breakdown.tmpBytes, `${tmpItems.length} 项${tmpChildren.length > 0 ? `（${tmpChildren.length} 个日期子项）` : ""}`],
   ["运行态", report.breakdown.runtimeBytes, runtime.map((r) => r.name).join(" ")],
   [".git", report.breakdown.gitBytes, "历史，不可回收"],
   ["未归类", report.breakdown.unaccountedBytes, ""],
 ];
 for (const [name, bytes, note] of rowsOut) line(`  ${name.padEnd(18)} ${fmt(bytes).padStart(8)}  ${note}`);
 line("");
+if (tmpChildren.length > 0) {
+  line("=== tmp/ 日期子项（tmp/<purpose>/<YYYYMMDD>/，按日期子目录 mtime 判超 30 天）===");
+  for (const c of tmpChildren) line(`  ${fmt(c.bytes).padStart(8)}  ${c.name}  ${c.stale ? "超 30 天" : "未超龄"}`);
+  line("");
+}
 line("=== 三行判据（全 0 即达标）===");
 line(`  已合并且仍存在的 repo 工作区   ${report.counts.mergedStillPresent}`);
 line(`  node_modules 是真实目录         ${report.counts.realDepWorktrees}`);
