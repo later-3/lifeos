@@ -27,6 +27,14 @@
 沙箱不放行它，Agent 会话里跑 `pnpm test` 第一步 `mkdir` 就 EPERM（S17 / P0）。
 本轮**不收紧** `writeAllowPaths` 里对 `process.env.TMPDIR` 的放行（不是硬拦；要收紧另立）。
 
+**git 向上发现封顶（C5 · Task coder/lifeos/f-qaw5zxw33ft5/0007）**：`~/.lifeos` 本身是 git 仓，
+而 wrapper 把 TMPDIR 拨到它里面 → 测试的临时家目录（`mkdtemp(tmpdir())`）里的 `git -C` 会向上发现
+`~/.lifeos` 仓（`branch already exists` / `index.lock`）。wrapper 给子进程设
+`GIT_CEILING_DIRECTORIES=runDir`（已有值用 `path.delimiter` 拼接保留；`scripts/run-tests-core.mjs`
+`gitCeilingDirectoriesOf`）。注意：**不走 git 的目录推断不认这个变量**——`src/sandbox/profile.ts`
+的 `gitDirsOf` 沿文件系统向上找 `.git`、`seed-dev-home.mjs` 的「不得指向真家目录」按前缀判断；
+写夹具/测试时不要假设 `tmpdir()` 在 git 仓外或真家目录外（`specs/code/testing/testing.md` §2.38）。
+
 | 工具 | 出网 | 状态目录（HOME） | 落法 |
 |---|---|---|---|
 | agent-reach | 要 | `~/.lifeos/state/ext/agent-reach`（其 `CONFIG_DIR = HOME/.agent-reach`） | 调它的进程设 `HOME=…` |

@@ -178,23 +178,27 @@ test("0002 cwd 在普通仓库（.git 是目录）→ 写允许恰一条（私�
 });
 
 test("0002 cwd 不在任何 git 仓库 → profile 不含任何 .git 写条目（保持现状）", () => {
-  const plain = mkdtempSync(join(tmpdir(), "lifeos-nogit-"));
-  try {
-    const profile = gitProfileOf(plain);
-    const writeLines = profile.split("\n").filter((line) => line.startsWith("(allow file-write*"));
-    assert.equal(writeLines.filter((line) => line.includes(".git")).length, 0,
-      `非 git 目录不得出现 .git 写条目：${JSON.stringify(writeLines)}`);
-  } finally { rmSync(plain, { recursive: true, force: true }); }
+  // C5：wrapper 把 TMPDIR 拨到 <home>/tmp/tests/…，而家目录本身是 git 仓 → mkdtemp(tmpdir())
+  // 造出的目录不再是「非 git 目录」（gitDirsOf 沿文件系统向上走到 ~/.lifeos/.git）。
+  // 夹具改成无 .git 祖先的固定虚拟路径（同下方「0002 补」的 /fake/not-a-repo）。
+  const plain = "/fake/lifeos-nogit";
+  const profile = gitProfileOf(plain);
+  const writeLines = profile.split("\n").filter((line) => line.startsWith("(allow file-write*"));
+  assert.equal(writeLines.filter((line) => line.includes(".git")).length, 0,
+    `非 git 目录不得出现 .git 写条目：${JSON.stringify(writeLines)}`);
 });
 
 test("0002 反向：写主区仍被拒——写允许集不含 LIFEOS 根与项目仓根之外的主区路径", () => {
   const fx = gitFixture();
   try {
-    const profile = gitProfileOf(fx.main);
+    // C5：原来传 fx.main 当 cwd，而 cwd 恒在写白名单里——旧夹具只靠 /var 与 /private/var 的
+    // 路径串差异碰巧通过；wrapper 把 TMPDIR 拨到 ~/.lifeos 下（无 symlink）后暴露。
+    // 按用例本意（主仓根是「工作区之外」）用 worktree 当 cwd：主仓根不可写、只有 .git 元数据放行。
+    const profile = gitProfileOf(fx.wt);
     const writeLines = profile.split("\n").filter((line) => line.startsWith("(allow file-write*"));
     // git 放行只到 .git 目录（realpath 后），不含 LIFEOS 根、不含 main 仓根（工作区之外的主区文件仍拒）
     assert.equal(writeLines.some((line) => line.includes(`(subpath "/fake/lifeos")`)), false, "LIFEOS 根不在写白名单");
-    assert.equal(writeLines.some((line) => line.includes(`(subpath "${fx.main}")`)), false,
+    assert.equal(writeLines.some((line) => line.includes(`(subpath "${realpathSync(fx.main)}")`)), false,
       "主仓根（工作区之外）不在写白名单——只有 .git 元数据被放行");
   } finally { rmSync(fx.base, { recursive: true, force: true }); }
 });

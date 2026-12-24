@@ -6,7 +6,7 @@
 // 超龄判据 = 树里最迟 mtime 的小数天 > olderThanDays（同 reclaim.ts:239-275 的 treeStat + ageDaysOf）。
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -14,6 +14,20 @@ export const DAY_MS = 24 * 60 * 60 * 1000;
 export function testsHomeOf(env = process.env) {
   const value = env.LIFEOS_HOME;
   return typeof value === "string" && value.trim() !== "" ? value : join(homedir(), ".lifeos");
+}
+
+/**
+ * 子进程 `GIT_CEILING_DIRECTORIES`：runDir 封顶 + 保留已有条目（`path.delimiter` 分隔）。
+ *
+ * 为什么：家目录（`~/.lifeos`）本身是 git 仓；`TMPDIR` 拨到 `<home>/tmp/tests/<date>/run-*` 后，
+ * 测试里的临时家目录嵌在仓内 → `git -C <temp-home>` 向上发现家仓（`branch already exists` /
+ * `index.lock` 等，C5 实测 209 红）。封顶后 git 爬到 runDir 就停，不再越过它进入家仓。
+ * 已有值原样保留（含空条目——git 用它关闭 ceiling 的 symlink 解析）；runDir 已在列表里则不重复加。
+ */
+export function gitCeilingDirectoriesOf(runDir, existing) {
+  if (typeof existing !== "string" || existing === "") return runDir;
+  if (existing.split(delimiter).includes(runDir)) return existing;
+  return [runDir, existing].join(delimiter);
 }
 
 /** 本地日期段 `YYYYMMDD`（不是 UTC；与日志分片同口径）。 */

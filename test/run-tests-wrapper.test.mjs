@@ -3,7 +3,10 @@
 // 从真实入口验（quality-norms §1）：spawn 真 wrapper 进程（cwd = 夹具仓，只含 test/sample.test.mjs），
 // 断言 TMPDIR/TMP/TEMP 指到 `<LIFEOS_HOME>/tmp/tests/<YYYYMMDD>/run-*`、成功删 run 根、失败留现场、
 // 启动清超龄日期目录（只看 mtime、只碰 tests/）、信号打断走同一收尾。
-// 若把 wrapper 里设 TMPDIR 的三行去掉 → RT-1 必红（活性见 Task 0001 log.md）。
+// RT-8：家目录本身是 git 仓时，子进程的 GIT_CEILING_DIRECTORIES=runDir 让临时家目录 `git -C`
+// 不向上发现家仓（C5）；git init 后自身仓仍可用。
+// 若把 wrapper 里的 TMPDIR 三行去掉 → RT-1 必红（活性见 Task 0001 log.md）；
+// 若把 GIT_CEILING_DIRECTORIES 去掉 → RT-8 必红（活性见 Task 0007 log.md）。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -11,9 +14,11 @@ import {
   existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DAY_MS, localDateStamp, sweepOldTestDirs, testsHomeOf } from "../scripts/run-tests-core.mjs";
+import {
+  DAY_MS, gitCeilingDirectoriesOf, localDateStamp, sweepOldTestDirs, testsHomeOf,
+} from "../scripts/run-tests-core.mjs";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
 const WRAPPER = join(REPO, "scripts", "run-tests.mjs");
@@ -241,4 +246,65 @@ test("hang", async () => {
 test("RT-7 testsHomeOf：LIFEOS_HOME 生效，缺省 ~/.lifeos", () => {
   assert.equal(testsHomeOf({ LIFEOS_HOME: "/tmp/x-home" }), "/tmp/x-home");
   assert.equal(testsHomeOf({}), join(homedir(), ".lifeos"));
+});
+
+test("RT-8 git 向上发现封顶：家目录是 git 仓时，临时家目录找不到家仓；git init 后自身仓可用", () => {
+  const fixture = makeFixture(`
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const git = (args) => spawnSync("git", args, { encoding: "utf8" });
+
+test("temp home 在 runDir 内：git 不向上发现家仓；init 后自身仓可用", () => {
+  const tempHome = mkdtempSync(join(tmpdir(), "lifeos-test-"));
+  const outside = git(["-C", tempHome, "rev-parse", "--show-toplevel"]);
+  const init = git(["init", "--quiet", tempHome]);
+  const own = git(["-C", tempHome, "rev-parse", "--show-toplevel"]);
+  writeFileSync(join(process.cwd(), "git-probe.json"), JSON.stringify({
+    tmp: process.env.TMPDIR,
+    ceiling: process.env.GIT_CEILING_DIRECTORIES ?? null,
+    tempHome,
+    outsideStatus: outside.status,
+    outsideStdout: outside.stdout.trim(),
+    initStatus: init.status,
+    ownStatus: own.status,
+    ownTopReal: own.status === 0 ? realpathSync(own.stdout.trim()) : null,
+    tempHomeReal: realpathSync(tempHome),
+  }));
+});
+`);
+  try {
+    // 家目录本身是 git 仓——复现 ~/.lifeos 是仓的形态（C5 的根因）
+    const init = spawnSync("git", ["init", "--quiet", fixture.home], { encoding: "utf8" });
+    assert.equal(init.status, 0, `夹具 git init home 失败：${init.stderr}`);
+    const sentinel = "/pre-existing-git-ceiling";
+    const result = runWrapper(fixture, { GIT_CEILING_DIRECTORIES: sentinel });
+    assert.equal(result.status, 0, `wrapper 必须成功：${result.stdout}\n${result.stderr}`);
+    const probe = JSON.parse(readFileSync(join(fixture.repo, "git-probe.json"), "utf8"));
+    assert.ok(probe.ceiling !== null, "子进程必须设 GIT_CEILING_DIRECTORIES");
+    const ceilings = probe.ceiling.split(delimiter);
+    assert.equal(ceilings[0], probe.tmp, "ceiling 第一项 = TMPDIR（run 根）");
+    assert.ok(ceilings.includes(sentinel), `必须保留已有 GIT_CEILING_DIRECTORIES：${probe.ceiling}`);
+    assert.ok(probe.tempHome.startsWith(probe.tmp), "临时家目录必须落在 run 根内");
+    assert.notEqual(probe.outsideStatus, 0, "git -C <temp-home> rev-parse 必须失败（不得发现家仓）");
+    assert.equal(probe.outsideStdout, "", "不得解析出任何仓库顶层目录");
+    assert.equal(probe.initStatus, 0, "夹具 git init 失败");
+    assert.equal(probe.ownStatus, 0, "git init 后 rev-parse 必须成功");
+    assert.equal(probe.ownTopReal, probe.tempHomeReal, "顶层目录必须是临时家目录自己");
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("RT-9 gitCeilingDirectoriesOf：runDir 打头、已有值保留、已含 runDir 不重复、空条目保留", () => {
+  const d = delimiter;
+  assert.equal(gitCeilingDirectoriesOf("/run/1", undefined), "/run/1");
+  assert.equal(gitCeilingDirectoriesOf("/run/1", ""), "/run/1");
+  assert.equal(gitCeilingDirectoriesOf("/run/1", `/a${d}/b`), `/run/1${d}/a${d}/b`);
+  assert.equal(gitCeilingDirectoriesOf("/run/1", `/run/1${d}/a`), `/run/1${d}/a`);
+  assert.equal(gitCeilingDirectoriesOf("/run/1", `/a${d}`), `/run/1${d}/a${d}`);
 });

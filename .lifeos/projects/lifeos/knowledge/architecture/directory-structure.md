@@ -38,7 +38,7 @@ lifeos/
 ├─ config/                      模型与文件根配置（含密钥，永不进 Git）
 ├─ logs/                       运行日志（backend-<date>.jsonl / frontend-<date>.jsonl；14 天滚动；运行时创建，模板不带——与协议无关的 Life OS 运行产物）
 ├─ backup/                     运行数据快照（lifeos_snapshot，P3′）：<purpose>/<YYYYMMDD-HHMMSS>/ + <purpose>/latest（相对符号链接）；含会话原文与 config 副本，按 PATH_RULES `backup/**` 对 Agent 一律拒
-├─ tmp/                        家内临时根（一切归家 C1）：`tmp/<purpose>/<YYYYMMDD>/…`（reclaim tmp scope 口径；模板忽略）；`pnpm test`（`scripts/run-tests.mjs`）的每 run 临时根在 `tmp/tests/<YYYYMMDD>/run-*`
+├─ tmp/                        家内临时根（一切归家 C1）：`tmp/<purpose>/<YYYYMMDD>/…`（reclaim tmp scope 口径；模板忽略）；`pnpm test`（`scripts/run-tests.mjs`）的每 run 临时根在 `tmp/tests/<YYYYMMDD>/run-*`；wrapper 给子进程设 `GIT_CEILING_DIRECTORIES=runDir`（+继承已有值）——临时家目录里的 git 不向上发现 `~/.lifeos` 仓（C5）
 ├─ interaction-harness/         协议目录：protocol.md · AGENTS.md · skeleton/（目录说明模板）· task-types/（协议默认的任务类型）
 ├─ projects/                    共享层（全局项目注册表）
 │  ├─ workspace/                共享 workspace（所有 Agent）：project.json（无 path）· AGENTS.md · flywheel.md · concept-space.md · specs/ · cases/ · knowledge/ · tools/ · todo/ · memory/ · task-types/

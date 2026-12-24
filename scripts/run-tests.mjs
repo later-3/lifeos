@@ -7,12 +7,14 @@
 // 启动时顺手清 `<home>/tmp/tests/` 下超龄（树里最迟 mtime > 1 天）的日期目录（D7-②，用户拍板；只碰 tests/）。
 //
 // 退出码 0 → 删 run 根；非 0 / 被信号打断 → 保留现场并打印「失败现场：<runDir>」。
-// 测试文件清单自己 readdir 排序（不走 shell glob）。`TMPDIR / TMP / TEMP` 三个都设（跨平台）。
+// 测试文件清单自己 readdir 排序（不走 shell glob）。`TMPDIR / TMP / TEMP` 三个都设（跨平台）；
+// 同时设 `GIT_CEILING_DIRECTORIES=runDir`（+继承已有值）：家目录仓在 runDir 上层时，
+// 测试里的临时家目录 `git -C` 不会向上发现家仓（C5）。
 import { spawn } from "node:child_process";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import {
-  prepareRunRoot, sweepOldTestDirs, testFilesOf, testsHomeOf,
+  gitCeilingDirectoriesOf, prepareRunRoot, sweepOldTestDirs, testFilesOf, testsHomeOf,
 } from "./run-tests-core.mjs";
 
 const home = testsHomeOf(process.env);
@@ -41,6 +43,8 @@ const runDir = prepareRunRoot(home);
 // 继承它会让新的 `node --test` 把子进程当「递归 run」直接跳过所有文件并退出 0（安静假绿）。
 const childEnv = { ...process.env, TMPDIR: runDir, TMP: runDir, TEMP: runDir };
 delete childEnv.NODE_TEST_CONTEXT;
+// git 向上发现封顶：runDir 嵌在 git 仓（如 ~/.lifeos）内时，子进程里的临时家目录不会被当成仓内目录。
+childEnv.GIT_CEILING_DIRECTORIES = gitCeilingDirectoriesOf(runDir, process.env.GIT_CEILING_DIRECTORIES);
 const child = spawn(process.execPath, ["--experimental-strip-types", "--test", ...files], {
   cwd: repoRoot,
   env: childEnv,
