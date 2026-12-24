@@ -12,6 +12,8 @@
 | Task 身份 | 目录名 `NNNN-标题` + `task.md` 的 `ID / 类型 / 类别 / 状态` | 编号四位，按项目内递增 |
 | 会话指向哪个 Task | 会话 JSONL 里的 `ACTIVE_TASK_ENTRY` 自定义条目（`{ taskId, at }`） | **会话级**，可切换，不把会话钉死在一个 Task；反查用 `sessionsOfTask()`（全扫，不建索引，Task 0015） |
 | Task 的归属与参与者 | `task.md` 的 `归属：<agentId>/<projectId>/<NNNN>` + `参与者：a, b, user` | **归属 = owner，恒 1**（必须等于目录的 agentId，可校验）；**参与者 ≥ 0**，含其他 Agent 与用户，**可以不含用户**（纯 Agent 自动建的 Task）。2026-11-02 起替掉旧的 `负责人/记录者` |
+| Task 的小组 | `<Task 文档目录>/group.json` | 协议 §3.15：成员集合（1 成员也是组），**恰 1 组长且由 task owner 担任**；**建 Task 时自动生成**（单成员、owner 即 lead），**已存在不覆盖**；`lifeos_group_show` 任何 Agent 可读、`lifeos_group_create` 只有 owner 可写（Task 0006a） |
+| 小组的**派生索引** | `state/groups/by-agent/<agentId>.json` | 每成员一份「我参与的组」（只存坐标，不存路径/目录名）；写 group.json 时同步所有成员；删了不丢事实，`lifeos_group_rebuild` 重建、`lifeos_group_list` 读取（Task 0006b） |
 | 默认 Task 的判定 | `task.md` 的 `类型：daily`（`src/tasks.ts` `isDefault: type === "daily"`） | `daily` 是系统保留类型，手动新建会被拒（`reserved_type`），所以一个项目最多一个默认 |
 
 ## 2 默认 Task 什么时候创建（四个时机）
@@ -53,7 +55,7 @@ POST /api/agents/:id/projects { path }
 | 头部状态条 project / feature / task 段 | 有会话：会话自己的项目、feature、Task（`0002 标题`）；无会话：选中项目 + 它的默认 Task（`0001 默认`） | 三段都取 `SessionRow.project` / `SessionRow.task`（Task 0011）；规则在 `frontend/src/header-strip.ts`（`headerTaskOf` / `buildHeaderSegments`）；有会话但会话没有 Task 时不显示，不拿默认顶替 |
 | 添加项目成功后的提示 | `已添加项目 X · 默认 Task 0001 默认` | 绑定即创建的**唯一显式确认** |
 | 对话（唯一切换方式） | 用户说"继续 0002" / "接手那个 Task" → Agent 调 `lifeos_task_enter` 写会话指针，下一轮生效；建 Task（`lifeos_task_create`）本身就进入它 | 没有独立的 UI 切换命令 |
-| Agent 的工具 | `lifeos_task_create` / `lifeos_task_list` | 给 Agent 用，不是人的面板 |
+| Agent 的工具 | `lifeos_task_create` / `lifeos_task_list` / `lifeos_group_show` / `lifeos_group_create` | 给 Agent 用，不是人的面板；小组两件按四元组 `{projectId, featureId, taskId}` 定位（Task 0006a） |
 
 ## 4.1 Task 参与者的读写
 

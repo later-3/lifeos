@@ -13,16 +13,18 @@
 import { Type } from "typebox";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { readFileSync, readFile, writeFile } from "node:fs";
-import { readFile as readFileP, writeFile as writeFileP } from "node:fs/promises";
+import { readFile as readFileP, writeFile as writeFileP, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import { archiveAgent, createAgent, ensureOwnerEntity, readAgent, writeAgent, agentKindOf } from "./agents.ts";
+import { archiveAgent, createAgent, ensureOwnerEntity, readAgent, writeAgent, agentKindOf, listAgents } from "./agents.ts";
 import { normalizeAgentName } from "./profile.ts";
 import { createFeature, addFeatureMember, addFeatureTask } from "./features.ts";
 import { readSharedFeature } from "./feature.ts";
 import { setSessionScope, validateScope } from "./session-scope.ts";
 import { readPeerSession } from "./session-read.ts";
 import { createTask, listTasks, locateTaskDir, resolveTaskCandidates, resolveTaskDir, resolveTaskDocDir } from "./tasks.ts";
+import { readTaskGroup, writeTaskGroup, type GroupMember } from "./group.ts";
+import { listMyGroups, rebuildGroupIndex, syncGroupIndex } from "./group-index.ts";
 import { addReply, pendingFor, readComments, setCommentState, upsertComment } from "./review-comments.ts";
 import { broadcast } from "./events.ts";
 import { formatReviewOverview, reviewOverviewOf } from "./review-overview.ts";
@@ -3391,6 +3393,217 @@ export function createAgentTools(ctx: ToolContext) {
     },
   });
 
+  /*
+   * 小组（协议 §3.15 · Task 0006a）：一个 task 一份 `group.json`，成员集合只回答「这个 task 由谁一起完成」。
+   *
+   * 参数是**四元组** `{projectId, featureId, taskId}`：Task 编号不带 feature 就不唯一（协议 §3.7）。
+   *
+   * **定位顺序必须“先自己、后跨 Agent”**（reviewer 2026-12-22 指出）：本 feature 的编号分布实测
+   * `0001×3 / 0002×3 / 0003×2 / 0004×2`——5/7 个编号同号，**同号是常态**。若先遍历全体再按歧义拒绝，
+   * 就等于把唯一合法的路径（“我自己那条”）也挡了。所以：
+   *   ① 先按 `ctx.agentId` 定位——命中即用，根本不进入歧义判断；
+   *   ② `show` 自己那条未命中才跨 Agent 扫（保留“看别人组”），且可用 `ownerAgentId` 指定看谁；
+   *   ③ `create` 不把“扫”当作可行路径：只有 owner 能写；扫描只在失败时用来把 owner 写进 403 文案。
+   * 扫描按 `agents/` 目录枚举（含已归档实体：归档的 task 仍在，报 task_not_found 会是误导）。
+   */
+  const assertGroupCoords = (featureId: string, taskId: string): { id: string; feature: string } => {
+    const id = taskId.trim();
+    if (!/^\d{4}$/.test(id)) throw new Error(`invalid_task_id: taskId 应为四位编号（如 0002），实际 ${id || "（空）"}——完整目录名不在这里用，跨 Agent 请传 ownerAgentId`);
+    const feature = featureId.trim();
+    if (feature === "") throw new Error("invalid_feature_id: featureId 不能为空——Task 只在 feature 内唯一，只给 taskId 定不了位");
+    return { id, feature };
+  };
+
+  /** ① 自己名下那条（不跨 Agent、无歧义）。 */
+  const ownGroupTask = async (projectId: string, featureId: string, taskId: string): Promise<{ owner: string; docDir: string } | undefined> => {
+    const { id, feature } = assertGroupCoords(featureId, taskId);
+    const docDir = await resolveTaskDocDir({ agentId: ctx.agentId, projectId }, id, feature);
+    return docDir === undefined ? undefined : { owner: ctx.agentId, docDir };
+  };
+
+  /** 指定某个 Agent 名下那条（`show` 的 `ownerAgentId`）。 */
+  const ownedGroupTask = async (owner: string, projectId: string, featureId: string, taskId: string): Promise<{ owner: string; docDir: string } | undefined> => {
+    const { id, feature } = assertGroupCoords(featureId, taskId);
+    const docDir = await resolveTaskDocDir({ agentId: owner.trim(), projectId }, id, feature);
+    return docDir === undefined ? undefined : { owner: owner.trim(), docDir };
+  };
+
+  /** 跨 Agent 扫（产物只用于“看别人的组”与 403 文案；`agents/` 目录枚举，含已归档）。 */
+  const scanGroupTasks = async (projectId: string, featureId: string, taskId: string): Promise<Array<{ owner: string; docDir: string }>> => {
+    const { id, feature } = assertGroupCoords(featureId, taskId);
+    const ids = await readdir(join(resolveHome(), "agents")).then(
+      (entries) => entries.filter((entry) => !entry.startsWith(".")),
+      () => [] as string[],
+    );
+    const hits: Array<{ owner: string; docDir: string }> = [];
+    for (const owner of ids) {
+      const docDir = await resolveTaskDocDir({ agentId: owner, projectId }, id, feature);
+      if (docDir !== undefined) hits.push({ owner, docDir });
+    }
+    return hits;
+  };
+
+  const groupShow = defineTool({
+    name: "lifeos_group_show",
+    label: "Show a task's group",
+    description:
+      "Read a task's group.json (the group that works on this task, protocol §3.15). "
+      + "Returns the full JSON text. Readable by anyone; the file lives next to task.md. "
+      + "Looks up YOUR own task first (same task id exists for several agents — that is normal); pass ownerAgentId to read another agent's task.",
+    promptSnippet: "Read the group of a task (own task first; ownerAgentId for someone else's)",
+    promptGuidelines: [
+      "Use when you need to know who is working on a task together. Params are the quadruple {projectId, featureId, taskId}.",
+      "Your own task is found first — a shared task id is not ambiguous for you. To read another agent's task with the same id, pass ownerAgentId.",
+      "A corrupted group.json returns a clear error, never a partial object.",
+    ],
+    parameters: Type.Object({
+      projectId: Type.String({ description: "Project id." }),
+      featureId: Type.String({ description: "Feature (需求) id the task belongs to." }),
+      taskId: Type.String({ description: "Four-digit task id, e.g. 0002." }),
+      ownerAgentId: Type.Optional(Type.String({ description: "Whose task to read (another agent's id). Omit = your own task first, then look across agents." })),
+    }),
+    async execute(_toolCallId, params) {
+      const projectId = params.projectId.trim();
+      let ref = params.ownerAgentId !== undefined
+        ? await ownedGroupTask(params.ownerAgentId, projectId, params.featureId, params.taskId)
+        : await ownGroupTask(projectId, params.featureId, params.taskId);
+      if (ref === undefined && params.ownerAgentId !== undefined) {
+        throw new Error(`task_not_found: ${String(params.ownerAgentId)}/${projectId}/${params.featureId}/${params.taskId} 不存在`);
+      }
+      if (ref === undefined) {
+        // 自己名下没有 → 才跨 Agent 扫（看别人的组）。同号多条是常态，命中多条时给可做到的下一步。
+        const hits = await scanGroupTasks(projectId, params.featureId, params.taskId);
+        if (hits.length === 1) ref = hits[0]!;
+        else if (hits.length === 0) throw new Error(`task_not_found: ${projectId}/${params.featureId} 下找不到 Task ${params.taskId}（含已归档 Agent）`);
+        else {
+          throw new Error(`task_ambiguous: ${projectId}/${params.featureId}/${params.taskId} 命中 ${hits.length} 条（${hits.map((hit) => hit.owner).join("、")}）——用 ownerAgentId 指定属于哪个 Agent（完整目录名不在这里用），或换一个 featureId`);
+        }
+      }
+      const read = await readTaskGroup(ref.docDir);
+      if ("code" in read) throw new Error(`${read.code}: ${read.message}`);
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(read.group, null, 2) }],
+        details: { ...read.group, owner: ref.owner, path: `${ref.docDir}/group.json` },
+      };
+    },
+  });
+
+  const groupCreate = defineTool({
+    name: "lifeos_group_create",
+    label: "Create / update a task's group",
+    description:
+      "Create or update the group of a task: writes group.json next to task.md. Only the task's owner may write (the lead is always the owner, protocol §3.15). "
+      + "members is a full replacement when given (not an incremental add): to add someone, pass the new full list; to change the lead, change its role in the list. "
+      + "Rules enforced: at least 1 member, exactly 1 lead, the lead must be an agent and must be the task owner, member ids must exist, no duplicates.",
+    promptSnippet: "Create/update a task group (owner only; members replace the whole list)",
+    promptGuidelines: [
+      "Params are the quadruple {projectId, featureId, taskId}; the caller must be the task owner, otherwise the tool refuses with group_forbidden.",
+      "members replaces the whole list. Keep exactly one role:lead and it must be the task owner.",
+    ],
+    parameters: Type.Object({
+      projectId: Type.String({ description: "Project id." }),
+      featureId: Type.String({ description: "Feature (需求) id the task belongs to." }),
+      taskId: Type.String({ description: "Four-digit task id, e.g. 0002." }),
+      name: Type.Optional(Type.String({ description: "Group name (defaults to the current name, or Task <id> 的小组)." })),
+      members: Type.Optional(Type.Array(Type.Object({
+        kind: Type.Union([Type.Literal("agent"), Type.Literal("user")], { description: "agent or user" }),
+        id: Type.String({ description: "Agent id or user id." }),
+        role: Type.Union([Type.Literal("lead"), Type.Literal("member")], { description: "exactly one lead; it must be the task owner" }),
+      }), { description: "Full member list (replaces the existing one)." })),
+    }),
+    async execute(_toolCallId, params) {
+      const projectId = params.projectId.trim();
+      // ① 先定位**自己**那条：命中即用，不进歧义判断（同 feature 同号是常态，见上方注释）。
+      const ref = await ownGroupTask(projectId, params.featureId, params.taskId);
+      if (ref === undefined) {
+        // ② 自己不持有它 → 扫一遍只为分清「别人的 task」与「压根没有这条」：
+        //    前者是 group_forbidden（写入永远不会落到这里），后者是 task_not_found（reviewer 2026-12-22 建议）。
+        const hits = await scanGroupTasks(projectId, params.featureId, params.taskId);
+        if (hits.length === 0) {
+          throw new Error(`task_not_found: ${projectId}/${params.featureId.trim()}/${params.taskId} 不存在（含已归档 Agent）——确认 taskId 与 featureId`);
+        }
+        throw new Error(`group_forbidden: 只有组长（task owner = ${hits.map((hit) => hit.owner).join("、")}）可以改小组，${ctx.agentId} 只读——让 owner 改，或由用户决定`);
+      }
+      const existing = await readTaskGroup(ref.docDir);
+      const current = "group" in existing ? existing.group : undefined;
+      const name = params.name ?? current?.name ?? `Task ${params.taskId} 的小组`;
+      const result = await writeTaskGroup({
+        taskDocDir: ref.docDir,
+        ownerAgentId: ref.owner,
+        name,
+        ...(params.members !== undefined ? { members: params.members as GroupMember[] } : {}),
+      });
+      if ("code" in result) throw new Error(`${result.code}: ${result.message}`);
+      /*
+       * 分片索引（Task 0006b · L1）：**所有成员**的分片都要更新，不只发起方。
+       * 失败不把这次写说成失败（P2：group.json 已是事实），只带 `indexWarning`。
+       */
+      const indexWarning = await syncGroupIndex(
+        { agentId: ref.owner, projectId, featureId: params.featureId.trim(), taskId: params.taskId.trim() },
+        result.group,
+      );
+      const who = result.group.members.map((member) => `${member.id}（${member.role}）`).join("、");
+      return {
+        content: [{
+          type: "text" as const,
+          text: `Group ${result.group.groupId} for ${ref.owner}/${projectId}/${params.featureId}/${params.taskId}: ${who} → ${result.path}`
+            + (indexWarning !== undefined ? `\n⚠ 索引未更新：${indexWarning}（group.json 已写入，可 lifeos_group_rebuild 重建）` : ""),
+        }],
+        details: { groupId: result.group.groupId, path: result.path, members: result.group.members, name: result.group.name, ...(indexWarning !== undefined ? { indexWarning } : {}) },
+      };
+    },
+  });
+
+  const groupList = defineTool({
+    name: "lifeos_group_list",
+    label: "List my groups",
+    description:
+      "List the groups I belong to, read from my own shard (state/groups/by-agent/<me>.json) — no full-library scan. "
+      + "Each entry is a coordinate (groupId/name/projectId/featureId/taskId/role); read group.json for the member list. "
+      + "A corrupted shard is skipped with a warning (rebuild can restore it).",
+    promptSnippet: "List the groups I am in (my shard; rebuild restores it)",
+    promptGuidelines: [
+      "Use instead of scanning tasks when you need \"which groups am I in\". Missing or corrupted shard → lifeos_group_rebuild.",
+    ],
+    parameters: Type.Object({}),
+    async execute() {
+      const { entries, shardExists, warning } = await listMyGroups(ctx.agentId);
+      return {
+        // 第一块必须是**纯 JSON**（可被 JSON.parse 的消费者直接用）；warning 单独一块，不污染数据。
+        content: [
+          { type: "text" as const, text: JSON.stringify(entries, null, 2) },
+          ...(warning !== undefined ? [{ type: "text" as const, text: `⚠ ${warning}` }] : []),
+        ],
+        details: { count: entries.length, shardExists, ...(warning !== undefined ? { warning } : {}) },
+      };
+    },
+  });
+
+  const groupRebuild = defineTool({
+    name: "lifeos_group_rebuild",
+    label: "Rebuild group shard index",
+    description:
+      "Rebuild the per-agent group shards from all group.json files (a derived cache; safe to delete and rebuild). "
+      + "Admins rebuild every shard; a non-admin rebuilds only their own shard (that member's entries).",
+    promptSnippet: "Rebuild group index shards from group.json (admins: all; others: own)",
+    promptGuidelines: [
+      "Use after shard files were deleted/corrupted, or to verify the index against the facts.",
+      "Admins rebuild all members; other agents rebuild only their own shard.",
+    ],
+    parameters: Type.Object({}),
+    async execute() {
+      const admin = await holdsTool("lifeos_group_rebuild");
+      const result = await rebuildGroupIndex(admin ? {} : { onlyAgentId: ctx.agentId });
+      return {
+        content: [{
+          type: "text" as const,
+          text: `Rebuilt ${result.scanned} group.json → ${result.written} shard(s) · ${result.entries} entries`
+            + (admin ? "" : "（非 admin：只重建了你自己的分片）"),
+        }],
+        details: { ...result, scope: admin ? "all" : "self" },
+      };
+    },
+  });
 
   /*
    * 工具权限分配（Task 0072）：唯一写入口。
@@ -4675,6 +4888,8 @@ export function createAgentTools(ctx: ToolContext) {
   // 建 Task 路径同理（Task 0001）：跨 Agent 建 task = 有没有 `lifeos_task_create_other` 这把工具。
   const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, gitRmTool, snapshotTool, reclaimTool, homeInstallTool, extAgentReachTool, instanceDoctorTool, instanceRestartTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, roomDm, mediaCatalog, mediaAvatarSet, featureCreate, agentRename];
   all.push(featureAddMember, featureAddTask);
+  // 小组两件（协议 §3.15 · Task 0006a）：排序由 LIFEOS_TOOL_NAMES 决定，这里只需入列。
+  all.push(groupShow, groupCreate, groupList, groupRebuild);
   // 注册顺序与 TOOL_POLICY 对齐（Task 0006 实测：分组 push 的历史顺序与策略表漂移——
   // feature/grant 错位被 rename 的首个红遮蔽；agent-tools.test 的「顺序与全集一致」断言会查）。
   // 排序按 LIFEOS_TOOL_NAMES 的 index——新工具进策略表后无须再对数组顺序。
