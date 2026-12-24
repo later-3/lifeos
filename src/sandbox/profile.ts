@@ -239,7 +239,7 @@ function writeAllowPaths(input: SandboxProfileInput): string[] {
  * 2. guest/none：`(deny file-read* (subpath LIFEOS))` 整块先拒，再 `(allow file-read* (subpath cwd))`
  *    ——"后 allow 覆盖前 deny"实测成立（0068 反串讲 §1 的探针）。
  * 3. 规则层读：每条对该主体"不可读/只读自己"的规则 → deny（宽 allow 已在 1 里，顺序正确）
- * 4. 写：allow-only（cwd / 自己的层 / TMPDIR），再对表内该主体不可写的规则补 deny（纵深）
+ * 4. 写：allow-only（cwd / 规则派生可写根：自己的层·task worktree·state/ext·家内 tmp / TMPDIR / git 元数据），再对表内该主体不可写的规则补 deny（纵深）
  * 5. 网络：默认 loopback 三条；`network === "allow"` 且主体不是 guest/none 时放开 `(allow network*)`
  */
 export function buildSandboxProfile(input: SandboxProfileInput): string {

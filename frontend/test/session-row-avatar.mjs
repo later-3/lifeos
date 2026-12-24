@@ -29,7 +29,6 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
 
 const APP_URL = process.env.APP_URL ?? "";
 const HOME = process.env.LIFEOS_HOME ?? "";
@@ -38,9 +37,14 @@ if (APP_URL === "" || HOME === "") {
   console.error("（或手动：LIFEOS_HOME=~/.lifeos-dev/0082 APP_URL=http://… node frontend/test/session-row-avatar.mjs）");
   process.exit(2);
 }
-// D2 归家后 isolated-instance 的临时家落 `~/.lifeos/tmp/ui-test/<YYYYMMDD>/`（Task 0002）；仍拒绝真实 `~/.lifeos` 本体。
-const HOME_TMP_PREFIX = `${join(homedir(), ".lifeos", "tmp")}${sep}`;
-if (!(HOME.includes(".lifeos-dev") || HOME.startsWith(tmpdir()) || HOME.startsWith(HOME_TMP_PREFIX))) {
+// D2 归家后 isolated-instance 的临时家落 `<外层家>/tmp/ui-test/<YYYYMMDD>/`（Task 0002 · homeTmpDir("ui-test")
+// 同一约定）：外层家可能是默认 ~/.lifeos，也可能是自定义隔离家（如 ~/lifeos-home-x）；而 run-isolated
+// 传进本脚本的 LIFEOS_HOME 是**内层实例家**（run-isolated.mjs 的 env 注入），拿不到外层家——
+// 所以按 purpose 形状 `/tmp/ui-test/` 识别，不按具体家的 tmp 前缀
+// （C4 · R2：硬编码 homedir()/.lifeos/tmp 前缀会误拒自定义外层家的合法隔离家）。
+// 仍拒绝真实 `~/.lifeos` 本体：它不含 /tmp/ui-test/ 段，三个分支都不命中。
+const UI_TEST_PURPOSE_MARK = `${sep}tmp${sep}ui-test${sep}`;
+if (!(HOME.includes(".lifeos-dev") || HOME.startsWith(tmpdir()) || HOME.includes(UI_TEST_PURPOSE_MARK))) {
   throw new Error(`LIFEOS_HOME 只认隔离/开发夹具目录，拒绝：${HOME}`);
 }
 

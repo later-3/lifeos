@@ -7,19 +7,22 @@
 // 不向上发现家仓（C5）；git init 后自身仓仍可用。
 // 若把 wrapper 里的 TMPDIR 三行去掉 → RT-1 必红（活性见 Task 0001 log.md）；
 // 若把 GIT_CEILING_DIRECTORIES 去掉 → RT-8 必红（活性见 Task 0007 log.md）。
+// （C4）：原 RT-7（testsHomeOf 单元用例）随 helper 收敛删除——env 行为覆盖在 test/home-tmp-core.test.mjs，
+// wrapper 接线（LIFEOS_HOME 生效）由 RT-1/RT-3 进程级覆盖。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  DAY_MS, diffKnownFailures, gitCeilingDirectoriesOf, loadKnownFailures, localDateStamp,
-  parseTapFailures, sweepOldTestDirs, testsHomeOf,
+  DAY_MS, diffKnownFailures, gitCeilingDirectoriesOf, knownFailuresReportLines, loadKnownFailures,
+  parseTapFailures, sweepOldTestDirs, TAP_SCAN_WINDOW,
 } from "../scripts/run-tests-core.mjs";
+import { localDateStamp } from "../scripts/home-tmp-core.mjs";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
 const WRAPPER = join(REPO, "scripts", "run-tests.mjs");
@@ -224,8 +227,10 @@ test("hang", async () => {
       const closed = new Promise((resolve) => child.on("close", (code, sig) => resolve({ code, sig })));
       await gotRoot;
       // 等夹具测试真的开始跑（落 pid）再发信号，否则杀到的是还没起步的 runner
+      // （R2 · 0001：100×20ms = 2s 窗口在满载机器上余量太薄，放大一个量级；读前判存在防 ENOENT 假红）
       const pidFile = join(fixture.repo, "pid.txt");
-      for (let i = 0; i < 100 && !existsSync(pidFile); i += 1) await new Promise((r) => setTimeout(r, 20));
+      for (let i = 0; i < 1000 && !existsSync(pidFile); i += 1) await new Promise((r) => setTimeout(r, 20));
+      assert.ok(existsSync(pidFile), "夹具 20s 内没落 pid.txt（测试没起步，超窗口而非测试缺陷）");
       const testPid = Number(readFileSync(pidFile, "utf8"));
       child.kill(signal);
       const { code } = await closed;
@@ -242,11 +247,6 @@ test("hang", async () => {
       rmSync(fixture.root, { recursive: true, force: true });
     }
   }
-});
-
-test("RT-7 testsHomeOf：LIFEOS_HOME 生效，缺省 ~/.lifeos", () => {
-  assert.equal(testsHomeOf({ LIFEOS_HOME: "/tmp/x-home" }), "/tmp/x-home");
-  assert.equal(testsHomeOf({}), join(homedir(), ".lifeos"));
 });
 
 test("RT-8 git 向上发现封顶：家目录是 git 仓时，临时家目录找不到家仓；git init 后自身仓可用", () => {
@@ -364,27 +364,71 @@ test("RT-11 parseTapFailures：空/非 TAP 输入 parsedOk=false 但不抛；纯
   const empty = parseTapFailures("");
   assert.deepEqual(empty.failures, []);
   assert.equal(empty.parsedOk, false, "空文本不算有效 TAP");
+  assert.equal(empty.truncated, 0, "没有 yaml 块就没有超窗");
   const allOk = parseTapFailures("TAP version 13\nok 1 - 好\n1..1\n");
   assert.deepEqual(allOk.failures, []);
   assert.equal(allOk.parsedOk, true);
+  assert.equal(allOk.truncated, 0);
+});
+
+test("RT-11b parseTapFailures：yaml 块超扫描窗口 → truncated 计数（不再静默）；窗口内结束不计", () => {
+  const pad = Array.from({ length: TAP_SCAN_WINDOW + 50 }, (_, i) => `  extra: ${i}`).join("\n");
+  const { failures, truncated } = parseTapFailures(`TAP version 13\nnot ok 1 - 巨块\n  ---\n${pad}\n1..1\n`);
+  assert.deepEqual(failures, ["巨块"], "窗口耗尽仍按普通失败收进（行为不变）");
+  assert.equal(truncated, 1, "超窗必须计数，调用方据此告警");
+  // `...` 恰好落在窗口最后一行（j - i = 200）→ 不算超窗
+  const edge = Array.from({ length: TAP_SCAN_WINDOW - 2 }, (_, i) => `  k${i}: v`).join("\n");
+  const edgeResult = parseTapFailures(`TAP version 13\nnot ok 1 - 边界\n  ---\n${edge}\n  ...\n1..1\n`);
+  assert.equal(edgeResult.truncated, 0, "窗口内等到 `...` 不计超窗");
+  assert.deepEqual(edgeResult.failures, ["边界"]);
 });
 
 test("RT-12 loadKnownFailures：三列 TSV、注释与空行跳过、两列/一列容错", () => {
-  const map = loadKnownFailures(
+  const { known, duplicates } = loadKnownFailures(
     "# 注释行\n\nA 用例\tsandbox\t嵌套沙箱拒绝\nB 用例\tassertion\n单名列\n",
   );
-  assert.deepEqual(map.get("A 用例"), { category: "sandbox", reason: "嵌套沙箱拒绝" });
-  assert.deepEqual(map.get("B 用例"), { category: "assertion", reason: "" });
-  assert.deepEqual(map.get("单名列"), { category: "", reason: "" });
-  assert.equal(map.size, 3);
+  assert.deepEqual(known.get("A 用例"), { category: "sandbox", reason: "嵌套沙箱拒绝" });
+  assert.deepEqual(known.get("B 用例"), { category: "assertion", reason: "" });
+  assert.deepEqual(known.get("单名列"), { category: "", reason: "" });
+  assert.equal(known.size, 3);
+  assert.deepEqual(duplicates, [], "无重名时 duplicates 为空");
+});
+
+test("RT-12b loadKnownFailures：重名检测（同名后者覆盖前者，重名只列一次）", () => {
+  const { known, duplicates } = loadKnownFailures(
+    "重名\tsandbox\t旧原因\n重名\tassertion\t新原因\n单次\tassertion\t只出现一次\n重名\tnetwork\t第三次\n",
+  );
+  assert.deepEqual(known.get("重名"), { category: "network", reason: "第三次" }, "生效的是最后一条");
+  assert.deepEqual(duplicates, ["重名"], "重名按首次重复顺序只列一次");
+  assert.equal(known.size, 2);
 });
 
 test("RT-13 diffKnownFailures：known/unknown/stale 三集（stale = 名单有本次没红，候选收窄）", () => {
-  const known = loadKnownFailures("红一\tsandbox\t环境\n红二\tassertion\t待修\n");
+  const { known } = loadKnownFailures("红一\tsandbox\t环境\n红二\tassertion\t待修\n");
   const diff = diffKnownFailures(["红一", "新红"], known);
   assert.deepEqual(diff.unknown, ["新红"], "名单外 = 新增红");
   assert.deepEqual(diff.known, ["红一"]);
   assert.deepEqual(diff.stale, ["红二"], "名单有但本次没失败的条目报出来（修复后收名单用）");
+});
+
+test("RT-18 knownFailuresReportLines：四类消息文案固定在这一处（新增红/stale/超窗/重名）", () => {
+  const { known } = loadKnownFailures("旧红\tassertion\t名单内\n沙箱红\tsandbox\t终端为绿\n");
+  const lines = knownFailuresReportLines({
+    failures: ["旧红", "新红"], knownMap: known, truncated: 2, duplicates: ["沙箱红"],
+  });
+  assert.deepEqual(lines.map((l) => l.text), [
+    "门禁红名单：新增红 1（名单外）：",
+    "  ✖ 新红",
+    "门禁红名单：名单中 1 条本轮未出现（可能是环境差异或已修复——收窄名单前对照名单「分类/原因」列人工核对）：",
+    "  - 沙箱红",
+    `门禁红名单：2 条 not ok 的 yaml 块超过扫描窗口 ${TAP_SCAN_WINDOW} 行仍未结束，suite 双计判定可能失真（请人工核对 tap.log）`,
+    "门禁红名单：名单重名 1 条（同名后者覆盖前者，生效的是最后一条，请去重）：",
+    "  ⚠ 沙箱红",
+  ]);
+  assert.deepEqual(lines.map((l) => l.stream), ["stderr", "stderr", "stdout", "stdout", "stderr", "stderr", "stderr"]);
+  const onlyKnown = loadKnownFailures("旧红\tassertion\t名单内\n");
+  const okLines = knownFailuresReportLines({ failures: ["旧红"], knownMap: onlyKnown.known });
+  assert.deepEqual(okLines, [{ stream: "stdout", text: "门禁红名单：新增红 0（本次失败 1 条全在名单内）" }]);
 });
 
 // ── 红名单（C7 · P3）：wrapper 进程级（从真实入口验，同 quality-norms §1） ─────────
@@ -418,7 +462,7 @@ test("RT-14 失败 ⊆ 名单 → 新增红 0（本次失败全在名单内）",
   }
 });
 
-test("RT-15 名单外失败 → 新增红 1（stderr 逐名列出）+ 名单 stale 条报出来", () => {
+test("RT-15 名单外失败 → 新增红 1（stderr 逐名列出）+ 名单 stale 条报出来（文案不假设修好了）", () => {
   const { fixture, result } = runFixtureWithFailures({
     secondTest: true,
     roster: "故意失败\tassertion\tfixture 用例\n已修复的名字\tassertion\t本次没红了\n",
@@ -427,8 +471,22 @@ test("RT-15 名单外失败 → 新增红 1（stderr 逐名列出）+ 名单 sta
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /新增红 1（名单外）/ , `stderr 应报新增红 1：${result.stdout}\n${result.stderr}`);
     assert.match(result.stderr, /✖ 意外的新红/, "名单外的名字逐条列出");
-    assert.match(result.stdout, /名单中 1 条本次未失败/, "stale（已修复的名字）报出来（收窄名单的依据）");
+    assert.match(result.stdout, /名单中 1 条本轮未出现/, "stale 报出来（R8 新文案：不假设「没红=修好了」）");
+    assert.match(result.stdout, /可能是环境差异或已修复/, "文案如实：环境差异也是未出现的原因");
     assert.match(result.stdout, /- 已修复的名字/, "stale 逐名列出");
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("RT-17 名单重名 → stderr 告警（不再静默覆盖）", () => {
+  const { fixture, result } = runFixtureWithFailures({
+    roster: "故意失败\tassertion\tfixture 用例\n故意失败\tassertion\t重复行\n",
+  });
+  try {
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /名单重名 1 条/, `stderr 应报重名：${result.stdout}\n${result.stderr}`);
+    assert.match(result.stderr, /⚠ 故意失败/, "重名的名字逐条列出");
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
