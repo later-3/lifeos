@@ -18,6 +18,7 @@ import { readSandboxConfig } from "./sandbox/wrap.ts";
 import { backfillPublicRoomSessions, backfillRoomProjects } from "./rooms/store.ts";
 import { backfillProjectOwner } from "./migrations/project-owner.ts";
 import { identityMigrationPending } from "./migrations/users-id.ts";
+import { migrateUserMemory } from "./migrations/user-memory.ts";
 
 const portArg = process.argv.find((arg) => arg.startsWith("--port="));
 const port = portArg === undefined ? 43120 : Number(portArg.slice("--port=".length));
@@ -100,6 +101,26 @@ try {
   }
 } catch (error) {
   void log.warn("main", "startup", "身份迁移检测失败（不影响启动）", {
+    details: { message: error instanceof Error ? error.message : String(error) },
+  });
+}
+// 用户记忆退场（M3 · A5）：旧的 `memory/user/default/` 搬进主人实体的 `agents/<ownerId>/memory/`。
+// 启动时一次、幂等（源不在即 no-op）；失败只 warn 不挡启动（原始数据保留，下次启动重试）。
+// 沙箱 `memory-runtime-user` 对 agent 是 none（写 memory/** 的 data 等 EPERM）→ 只能走 server 启动路径（owner 级写权）。
+try {
+  const migrated = await migrateUserMemory(home);
+  if (migrated.status === "migrated") {
+    const c = migrated.counts;
+    const message = `用户记忆迁移：memory/user/default → ${migrated.to}（搬 ${migrated.movedFiles.length} 文件、跳过 ${migrated.skipped.length} 同名生成物；traces ${c?.before?.traces ?? "n/a"}→${c?.after?.traces ?? "n/a"}，policies ${c?.before?.policies ?? "n/a"}→${c?.after?.policies ?? "n/a"}）`;
+    console.log(message);
+    void log.info("main", "startup", message, { details: { ...migrated } });
+  } else if (migrated.status === "conflict" || migrated.status === "failed") {
+    const message = `用户记忆迁移未执行（${migrated.status}）：${migrated.reason ?? ""}`;
+    console.warn(`⚠ ${message}`);
+    void log.warn("main", "startup", message, { details: { ...migrated } });
+  }
+} catch (error) {
+  void log.warn("main", "startup", "用户记忆迁移失败（不影响启动；源数据保留）", {
     details: { message: error instanceof Error ? error.message : String(error) },
   });
 }
