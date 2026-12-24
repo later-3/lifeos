@@ -144,6 +144,39 @@ test("A9 agent 读 ~/.ssh 被拒；guest 读 cwd 可以、读 LIFEOS 其它不�
   assert.equal(otherRead.isError, true, `guest 读 LIFEOS 其它目录必须被拒：${JSON.stringify(otherRead)}`);
 });
 
+// 一切归家 C1：沙箱写允许集给 owner/agent 加 <home>/tmp（写守卫层已放行 tmp/**，沙箱层要对齐）。
+// 双向：写 <home>/tmp 允许（正向）；写家外仍拒（反向）。
+test("C1 沙箱写允许集：agent 写 <home>/tmp 允许、写家外仍拒（双向）", async (t) => {
+  if (skipNote(t)) return;
+  const { mkdtempSync, mkdirSync, readFileSync, rmSync, existsSync } = await import("node:fs");
+  const base = mkdtempSync(join(tmpdir(), "lifeos-c1-e2e-"));
+  // 把 TMPDIR 换到独立空目录：否则 wrapper 下 process.env.TMPDIR 是 runDir，而 home 是它的后代
+  // → 正向会被 TMPDIR 那一条放行盖住，测不到本任务新加的 tmp 根。
+  const isolatedTmp = join(base, "sys-tmp");
+  mkdirSync(isolatedTmp, { recursive: true });
+  const savedTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = isolatedTmp;
+  try {
+    const target = join(home, "tmp", "tests", "c1-probe");
+    const writeIn = await runInSandbox(AGENT, `mkdir -p ${target} && printf ok > ${target}/f.txt`);
+    assert.notEqual(writeIn.isError, true, `agent 写 <home>/tmp 必须允许：${JSON.stringify(writeIn)}`);
+    assert.equal(readFileSync(join(target, "f.txt"), "utf8"), "ok", "文件要真落盘到 <home>/tmp");
+
+    // 家外对照：base 下另一目录（不在 HOME / TMPDIR / cwd / git 的放行面内；
+    // 不用 /private/tmp——在 Agent 会话里宿主进程自己写不进去，夹具会先 EPERM）。
+    const outside = join(base, "outside");
+    mkdirSync(outside, { recursive: true });
+    const writeOut = await runInSandbox(AGENT, `printf no > ${outside}/escape.txt`);
+    assert.equal(writeOut.isError, true, `写家外仍必须拒：${JSON.stringify(writeOut)}`);
+    assert.match(writeOut.text, /Operation not permitted|Permission denied/i, `拒绝要是 OS 层的：${writeOut.text}`);
+    assert.equal(existsSync(join(outside, "escape.txt")), false, "家外文件不得真的出现");
+  } finally {
+    if (savedTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = savedTmpdir;
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test("A5 fail-closed：二进制缺失 / profile 生成失败 → 抛错，不降级裸跑", async () => {
   const input = { command: "echo hi", cwd: REPO, env: {} };
   if (DARWIN) {

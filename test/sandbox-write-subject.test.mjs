@@ -48,3 +48,19 @@ test("0088 反向：guest / none 既不写 agents 也不写 state/ext", () => {
     assert.deepEqual(roots, [], `${subject.kind} 的可写根必须为空`);
   }
 });
+
+// 一切归家 C1（feat f-qaw5zxw33ft5）：家内临时根 `<home>/tmp` 进 owner/agent 的写允许集
+// （测试入口 wrapper 把 TMPDIR 拨到 tmp/tests/<YYYYMMDD>/<runId>；沙箱层不放行就 EPERM）。
+test("C1 正向：owner 与 agent 主体都可写家内 tmp（<home>/tmp）", () => {
+  for (const subject of [{ kind: "owner" }, { kind: "agent", agentId: "coder" }]) {
+    const profile = build(subject, "coder");
+    assert.ok(profile.includes(allowLine(`${LIFEOS}/tmp`)), `${subject.kind} 应可写 <home>/tmp`);
+  }
+});
+
+test("C1 反向：guest / none 不写 <home>/tmp（写根仍为空）", () => {
+  for (const subject of [{ kind: "guest" }, { kind: "none" }]) {
+    const profile = build(subject, "coder");
+    assert.ok(!profile.includes(allowLine(`${LIFEOS}/tmp`)), `${subject.kind} 不得可写 <home>/tmp`);
+  }
+});

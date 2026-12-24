@@ -169,6 +169,7 @@ export const WRITE_OPERATION_CLASSES = [
  * | `agent` | `agents/<主体 agentId>` | 自己的层（协议 §5.1） |
  * | `owner` | `agents/<会话属主 agentId>` | 用户是该会话 Agent 的属主；用户在**自己发起的轮次**里要能写它的工作区 |
  * | agent/owner | `state/ext` | `PATH_RULES` 的 `ext-state`（owner/agent `rw`，Task 0084） |
+ * | agent/owner | `tmp` | 家内临时根（一切归家 C1）：测试入口 wrapper 把 `TMPDIR` 拨到 `tmp/tests/<YYYYMMDD>/<runId>`；写守卫层的 `WRITABLE_PREFIXES` 已放行 `tmp/**`（`src/authorize/path.ts:495`） |
  * | guest/none | 无 | 两者对这些路径都是 `none` |
  *
  * 为什么 owner 用**会话属主**：owner 主体只出现在用户自己发起的轮次，那一轮的会话属于某个 Agent，
@@ -196,11 +197,19 @@ export function ruleWriteRootsOf(input: SandboxProfileInput): string[] {
   if (input.subject.kind === "owner" || input.subject.kind === "agent") {
     roots.push(resolve(input.lifeosHome, "state", "ext"));
   }
+  // 家内临时根（一切归家 C1）：测试入口 wrapper 把 TMPDIR 拨到 `tmp/tests/<YYYYMMDD>/<runId>`，
+  // 写守卫层已放行 `tmp/**`（authorize/path.ts 的 WRITABLE_PREFIXES:tmp）——沙箱层必须同口径，
+  // 否则 Agent 会话里跑 `pnpm test` 第一步 mkdir 就 EPERM（feat f-qaw5zxw33ft5 S17 / P0）。
+  // guest/none 不给（与 state/ext 同：它们对 tmp 也没有写权利）。
+  if (input.subject.kind === "owner" || input.subject.kind === "agent") {
+    roots.push(resolve(input.lifeosHome, "tmp"));
+  }
   return [...new Set(roots.map((root) => canonical(root)))];
 }
 
 /**
- * 写允许集（架构师拍板）：cwd + 自己的层 + TMPDIR + /dev/null；guest 只有 cwd + TMPDIR。
+ * 写允许集（架构师拍板）：cwd + 规则派生的可写根（自己的层 / task worktree / `state/ext` / 家内 `tmp`，
+ * 见 `ruleWriteRootsOf`）+ TMPDIR + /dev/null；guest 只有 cwd + TMPDIR。
  * Task 0002 追加：cwd 在 git 仓库内时，**该仓库的 git 元数据**（私有 + 公共 gitdir）也在——
  * `git commit` 要写 index.lock（私有）与 objects/refs（公共），否则平台级阻断所有 Agent 的提交。
  * 只加这一类，不放开别的；主区文件仍不可写（主区不在工作区内）。
