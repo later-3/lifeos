@@ -140,8 +140,13 @@ test("HA-3 人读输出：能看出 tmp/tests/ 的日期子项与超期标记（
   const r = cli(["--home", home]);
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /tmp\/ 日期子项/);
-  const oldLine = r.stdout.split("\n").find((line) => line.includes("tests/20260101"));
-  const newLine = r.stdout.split("\n").find((line) => line.includes("tests/20261224"));
+  // 只取「tmp/ 日期子项」行（`  <字节>  tests/<YYYYMMDD>  <超 30 天|未超龄>`）：wrapper 下
+  // TMPDIR=<home>/tmp/tests/<当天日期>/run-*，夹具 home 路径里也含 `tests/20261224`，裸 includes
+  // 会先匹配到首行「家目录：…」（C6 HA-3 实测）。
+  const dateChildRow = (stamp) => new RegExp(`^\\s+\\S+\\s+tests/${stamp}\\s+(超 30 天|未超龄)$`);
+  const lines = r.stdout.split("\n");
+  const oldLine = lines.find((line) => dateChildRow("20260101").test(line));
+  const newLine = lines.find((line) => dateChildRow("20261224").test(line));
   assert.ok(oldLine !== undefined, "人读输出要列出 tests/20260101");
   assert.ok(newLine !== undefined, "人读输出要列出 tests/20261224");
   assert.match(oldLine, /超 30 天/);
