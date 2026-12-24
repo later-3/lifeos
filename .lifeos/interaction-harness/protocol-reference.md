@@ -35,7 +35,7 @@ Agent 本身是 `agents/<id>/` 根目录下的配置与能力，**不属于协�
 **为什么 Agent 层需要 `features/<fid>/` 这行指针**：它是“该 Agent 参与了哪些需求”的物理索引——
 `ls agents/coder/projects/lifeos/features/` 就能看出 coder 在哪些需求里。
 
-**feature 插在哪一层**：`共享 workspace → 共享 project → feature → Agent × project（Task / 会话）`。
+**feature 插在哪一层**：`共享 workspace → Agent 默认 workspace → 共享 project → feature → Agent × project（Task / 会话）`。
 feature 比 project 具体（一个 project 下很多需求），比单个 Agent 的 Task 宽（一个需求跨多个 Agent）。
 
 会话与轮次是对话记录，不携带规范，只携带指针（§3.10）。
@@ -63,18 +63,26 @@ feature 比 project 具体（一个 project 下很多需求），比单个 Agent
 ```text
 Agent 本身
   → 共享 workspace
+  → Agent 默认 workspace（`agents/<id>/projects/workspace/`，跨项目的经验；§4.4）
   → 共享 project
   → feature（当前指针指向的 feature）
   → Agent × project
   → Task（当前指针指向的 Task）
 ```
 
+**Agent 默认 workspace 插在共享 workspace 与共享 project 之间**（2026-12-23 拍板）：
+它装的是「**这个 Agent 跨项目的经验**」（§3.1 / §4.4），比「某个项目的规矩」更基础，所以在前。
+**当 `project` 就是 `workspace` 时，这一层与「Agent × project」指向同一个目录，只加载一次。**
+
 **feature 插在 project 与 Agent × project 之间**：同一 project 下可以有很多 feature，
 只加载当前会话指针指向的那一个（§7）；与 Task 同理，**不扫描其他 feature**。
 
-- **私有优先**：先加载 Agent 自己的东西，再加载共享的东西。
+- **通用 → 具体**：先加载覆盖面大的（所有 Agent / 所有项目的共享规范），再加载覆盖面小的（这个 Agent / 这个项目 / 这个需求 / 这个 Task）。
+  （2026-12-23 改口径：原文写「**私有优先**：先加载 Agent 自己的东西，再加载共享的东西」——
+  这与上面的层序字面相反（共享 workspace 在 Agent 默认 workspace 之前）。**以层序为准**，此句改为「通用 → 具体」。）
 - **只加载当前会话可见的层**；不扫描其他项目，不扫描其他 Task。
-- **同一份正文只加载一次**，重复路径去重。
+- **同一份正文只加载一次**，重复路径去重。**去重按路径**：两层指向**同一目录**时，先到的那层赢；
+  被略过的那层**不得静默丢失**（装载日志里要能看出：这个路径被哪两个层名认领了）。
 - **冲突不自动覆盖**：停下，指出冲突的层，由用户裁决或修改原文件。
 - **顺序只决定阅读次序**，不决定谁覆盖谁。
 - **每个加载的文件记录来源路径**；没有来源的内容不能当成规范。

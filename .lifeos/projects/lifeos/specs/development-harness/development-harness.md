@@ -50,7 +50,7 @@
 ## 4 装配：这些内容怎样进入 Agent 的 prompt（协议 §9）
 
 - 常驻：协议正文、协议目录说明；
-- 规范：按 Agent 本身 → 共享 workspace → 共享项目 → Agent × 项目 → Task 的顺序逐层追加（不覆盖）；
+- 规范：按 Agent 本身 → 共享 workspace → **Agent 默认 workspace** → 共享项目 → **feature** → Agent × 项目 → Task 的顺序逐层追加（不覆盖；完整口径见协议 §4.3）；
 - 当前 Task：指针指向的那一个的 `AGENTS.md`、`task.md` 与类型规则；
 - 其他层：只给说明文件索引，正文按需读取；
 - 项目仓库自己的 `AGENTS.md`（仓库根）作为“项目规范”单独读取，不继承父目录。
