@@ -14,8 +14,9 @@
  *    （§11 P0-b：表里没有 agent，查表会抛 → agent↔agent 全部工具失效）。**无 origin → 最严**
  *    （viewer 工具集 + 禁会话路径 + lifeos_* 全挡），且**记 warn**（可观测，否则误拦无人知道）。
  * 2. **会话文件 = 程序专属**（所有主体，含房主）：`read/grep/find/ls/bash/powershell` 命中
- *    `<home>/agents/<a>/projects/<p>/sessions/**` → block。路径先 `resolveTarget(ctx.cwd)` 再比；
- *    bash/powershell 用 `write-guard` 的同款段解析（`segmentsOf`），**原文兜底**（挡 `$HOME`、通配）。
+ *    `<home>/agents/<a>/projects/<p>/sessions/**` → block。路径先过入口解析（`entry-path.ts`：
+ *    Pi 的 `@` / `file://` / `~` 口径 + 真实落点）再比；bash/powershell 用 `write-guard` 的同款段解析
+ *    （`segmentsOf`），**原文兜底**（挡 `$HOME`、通配）。
  *    `grep`/`find` 还会拦「搜索根是 sessions 的祖先」（缺省根 = cwd = 家目录时会递归读进会话文件）；
  *    `ls` 不拦祖先——它不递归。
  * 3. `lifeos_*` 的具体资源鉴权不在这里（`lifeos_session_read` 在自己的 execute 里接 `canSee`）——
@@ -28,7 +29,7 @@
  */
 import type { InlineExtension } from "@earendil-works/pi-coding-agent";
 import { resolveHome } from "./home.ts";
-import { isAbsolute, resolve, sep } from "node:path";
+import { resolve } from "node:path";
 import { log } from "./logging.ts";
 import { ROOM_SESSION_ENTRY } from "./rooms/session-entry.ts";
 import { TOOL_SETS } from "./authorize/tool.ts";
@@ -36,7 +37,13 @@ import type { Role } from "./grants.ts";
 import { inviteRoleOf } from "./guest/invites.ts";
 import { userRoleOf } from "./guest/users.ts";
 import type { TurnOrigin } from "./turn-origin.ts";
-import { segmentsOf, expandVariables, literalAssignments } from "./write-guard.ts";
+import { walkFailureReason } from "./write-guard.ts";
+import { walkCommand } from "./command-walk.ts";
+import {
+  createdSymlinksOf, decideEntryPath, expandCreatedSymlinks, isExistingDirectory, resolveEntryPathOf, shellLandingPathOf,
+  type CreatedSymlink,
+} from "./entry-path.ts";
+import { realPathOf } from "./real-path.ts";
 import {
   isAbsolutePattern, osHomeOf, PATH_RULES, pathPolicy, pathRuleBlocksUnder, pathSubjectOfActor, patternSpecificity,
   rawPatternOf, expandAbsolutePattern, type PathSubject,
@@ -55,16 +62,6 @@ const PATH_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const RECURSIVE_TOOLS = new Set(["grep", "find"]);
 /** 命令型工具。 */
 const COMMAND_TOOLS = new Set(["bash", "powershell"]);
-
-/** 把 `raw` 解析成绝对路径（`~` 展开 + 相对按 cwd），复刻 `write-guard.resolveTarget` 的口径。 */
-export function resolveGuardedPath(raw: string, cwd: string, home: string): string {
-  const trimmed = raw.trim();
-  const unquoted = trimmed.length >= 2 && ((trimmed.startsWith("\"") && trimmed.endsWith("\"")) || (trimmed.startsWith("'") && trimmed.endsWith("'")))
-    ? trimmed.slice(1, -1)
-    : trimmed;
-  const expanded = unquoted === "~" ? home : unquoted.startsWith("~/") ? `${home}${sep}${unquoted.slice(2)}` : unquoted;
-  return isAbsolute(expanded) ? resolve(expanded) : resolve(cwd, expanded);
-}
 
 export type ToolCallInput = { toolName?: unknown; input?: Record<string, unknown> };
 export type ToolVerdict = { block: true; reason: string } | undefined;
@@ -117,11 +114,14 @@ const pathDeniedReason = (target: string, toolName: string, reason: string): str
   + "\n要查目录内容，请把路径指到一个具体目录，或改用对应的读接口。";
 
 /**
- * 规则 2（读侧）：`read/grep/find/ls` 的路径判据 —— **判定走 `pathPolicy`（唯一判据）**，
- * 这里只保留"解析"（`\~` 展开、相对路径按 cwd）与"递归根"两件机械事。
+ * 规则 2（读侧）：`read/grep/find/ls` 的路径判据。
  *
- * - 解析后的绝对路径走 `pathPolicy(subject, "read", {path, roots})`；guest 的 roots = 会话 cwd；
- * - `grep`/`find` 的搜索根：`pathRuleBlocksUnder` 判"根之下有没有该主体不可读的规则"（递归会读到）；
+ * coder 0008：**解析与判定同写侧**——`resolveEntryPathOf(..., { semantics: "pi" })`（Pi 的
+ * `resolveToCwd` 口径：剥 `@`、认 `file://`、词法折 `..`）→ `decideEntryPath`（display 与 real 各判一次 `pathPolicy`）。
+ * 2026-12-23 reviewer 实测：旧实现按字面判 → agent 读 `~/.SSH/id_rsa`、guest 读 `@…/CONFIG/models.json` 全放行。
+ *
+ * - guest 的 `roots` = 会话 cwd（真实路径；`/var` 与 `/private/var` 同基准）；
+ * - `grep`/`find` 的搜索根：`pathRuleBlocksUnder` 判"根之下有没有该主体不可读的规则"（display + real 各一次）；
  * - **原文兜底**：raw 参数里出现受保护路径的形状（`$HOME`、通配、变量）→ 按规则表的派生正则命中即拒。
  */
 export function readPathVerdict(input: {
@@ -130,16 +130,22 @@ export function readPathVerdict(input: {
   const { home, cwd, toolName, raw, subject } = input;
   const rawBlocked = rawPathRuleBlock(raw, subject, toolName, home);
   if (rawBlocked !== undefined) return rawBlocked;
-  const target = raw === undefined || raw.trim() === "" ? cwd : resolveGuardedPath(raw, cwd, home);
+  const entry = raw === undefined || raw.trim() === ""
+    ? resolveEntryPathOf(cwd, "/", { semantics: "pi" })
+    : resolveEntryPathOf(raw, cwd, { semantics: "pi" });
+  if (entry.real === undefined) return { block: true, reason: entry.reason ?? "拒绝执行：入口路径没有真实落点（fail-closed）" };
   const roots = subject.kind === "guest" ? [cwd] : undefined;
-  const decision = pathPolicy(subject, "read", { path: target, ...(roots !== undefined ? { roots } : {}) }, { home });
-  if (!decision.allowed) return { block: true, reason: pathDeniedReason(target, toolName, decision.reason) };
+  const decision = decideEntryPath(subject, "read", entry, { home, ...(roots !== undefined ? { roots } : {}) });
+  if (!decision.allowed) return { block: true, reason: pathDeniedReason(entry.display, toolName, decision.reason) };
   if (RECURSIVE_TOOLS.has(toolName)) {
-    const blocked = pathRuleBlocksUnder(subject, target, { home });
+    // 0008 修订 D4：两个基准都先 realpath；**不因 display===real 跳过第二遍**
+    const homeReal = realPathOf(home) ?? home;
+    const blocked = pathRuleBlocksUnder(subject, entry.display, { home: homeReal })
+      ?? pathRuleBlocksUnder(subject, entry.real, { home: homeReal });
     if (blocked !== undefined) {
       return {
         block: true,
-        reason: `拒绝执行：${toolName} 的搜索根是 ${target}——它之下有受保护路径（规则 ${blocked.rule.id}：${blocked.rule.why}），`
+        reason: `拒绝执行：${toolName} 的搜索根是 ${entry.display}——它之下有受保护路径（规则 ${blocked.rule.id}：${blocked.rule.why}），`
           + "递归会读到那里。请把搜索根指到一个具体目录。",
       };
     }
@@ -149,7 +155,12 @@ export function readPathVerdict(input: {
 
 /**
  * 规则 2（命令侧）：`bash/powershell` 的**读方向**。与 `write-guard.decideBash` 同款段解析
- * （切段 → 变量展开 → 跟 `cd` → 逐 token 解析），判定走 `pathPolicy`；**解析不出的段按原文命中处理**（最严）。
+ * （切段 → 变量展开 → 跟 `cd` → 逐 token 解析），判定与写侧**同一个入口**，但语义是 **shell**：
+ * `resolveEntryPathOf(..., { semantics: "shell" })`（不剥 `@`、不认 `file://`、不折 `..`）+
+ * `decideEntryPath`（display 与 real 各判一次）。
+ *
+ * coder 0008：旧实现按字面路径判 → `cat ~/.SSH/id_rsa`、`cd <软链目录> && cat x`、
+ * `ln -s ~/.ssh link; cat link/id_rsa` 全放行。shell cwd 与同命令 `ln -s` 都按真实落点跟。
  *
  * 为什么需要：`gain-runner` 角色的访客有 `bash`，`cat ~/.lifeos/config/models.json` 就能拿到明文 key ——
  * 关掉 `read` 的洞而开着 `bash` 的后门等于没关。诚实边界：**shell 不是安全边界**（`python -c "open(…)"`
@@ -159,33 +170,22 @@ export function bashReadVerdict(input: {
   home: string; cwd: string; command: string; toolName?: string; subject: PathSubject;
 }): ToolVerdict {
   const toolName = input.toolName ?? "bash";
-  const vars = new Map<string, string>();
-  let cwd = input.cwd;
-  const roots = input.subject.kind === "guest" ? [input.cwd] : undefined;
-  const judge = (path: string): ToolVerdict => {
-    const decision = pathPolicy(input.subject, "read", { path, ...(roots !== undefined ? { roots } : {}) }, { home: input.home });
-    return decision.allowed ? undefined : { block: true, reason: pathDeniedReason(path, toolName, decision.reason) };
-  };
-  for (const rawSegment of segmentsOf(input.command)) {
-    const segment = expandVariables(rawSegment, vars);
-    for (const [name, value] of literalAssignments(segment)) vars.set(name, value);
-    // 原文判一次：`$HOME/config/...`、通配、被引号包住的路径（解析不出的段按原文命中处理）
+  // **同一个状态机**（coder 0008 · M1/M2）：顺序走命令；认不出的构造 fail-closed（可能改变 cwd / FS）。
+  const walk = walkCommand({ command: input.command, cwd: input.cwd });
+  if (!walk.ok) return { block: true, reason: walkFailureReason(walk.reason, walk.segment) };
+  // 原文兜底：`$HOME/config/...`、通配、受保护名字的字面量（含 heredoc 的 unquoted body）
+  for (const segment of walk.scans) {
     const rawBlocked = rawPathRuleBlock(segment, input.subject, toolName, input.home);
     if (rawBlocked !== undefined) return rawBlocked;
-    const cd = /^cd\s+("[^"]+"|'[^']+'|\S+)\s*$/.exec(segment);
-    if (cd !== null) {
-      cwd = resolveGuardedPath((cd[1] ?? "").replace(/^["']|["']$/g, ""), cwd, input.home);
-      const verdict = judge(cwd);
-      if (verdict !== undefined) return verdict;
-      continue;
-    }
-    for (const token of segment.split(/\s+/).slice(1)) {
-      const cleaned = token.replace(/^["']|["']$/g, "");
-      if (cleaned === "" || cleaned.startsWith("-")) continue;
-      if (!cleaned.includes("/") && !cleaned.startsWith("~") && !cleaned.includes("*") && !cleaned.endsWith(".jsonl")) continue;
-      const verdict = judge(resolveGuardedPath(cleaned, cwd, input.home));
-      if (verdict !== undefined) return verdict;
-    }
+  }
+  // guest 的授权根 = 会话初始 cwd（不随 cd 漂移）；真实拼写由 decideEntryPath 内部补。
+  const guestRoots = input.subject.kind === "guest" ? [input.cwd] : undefined;
+  for (const event of walk.events) {
+    if (event.kind !== "read") continue;
+    const entry = resolveEntryPathOf(event.raw, event.cwd, { semantics: "shell" });
+    if (entry.real === undefined) return { block: true, reason: entry.reason ?? "拒绝执行：入口路径没有真实落点（fail-closed）" };
+    const decision = decideEntryPath(input.subject, "read", entry, { home: input.home, ...(guestRoots !== undefined ? { roots: guestRoots } : {}) });
+    if (!decision.allowed) return { block: true, reason: pathDeniedReason(entry.display, toolName, decision.reason) };
   }
   return undefined;
 }

@@ -5,7 +5,9 @@
 import { readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { resolveHome } from "./home.ts";
-import { pathPolicy, type PathSubject } from "./authorize/path.ts";
+import { decideEntryPath, resolveLocalEntry } from "./entry-path.ts";
+import { realPathOf } from "./real-path.ts";
+import type { PathSubject } from "./authorize/path.ts";
 
 /** 树/内容读取的最大尺寸：超过则截断并标记（性能红线，P1.3）。 */
 export const MAX_CONTENT_BYTES = 2 * 1024 * 1024;
@@ -48,17 +50,24 @@ export async function registerRoot(path: string): Promise<{ roots: string[] } | 
 export type FsScope = { owner: boolean; roots: string[]; subject: PathSubject };
 
 /**
- * 越权检查（唯一入口）：**路径判据**走 `authorize/path.ts` 的 `pathPolicy`（0063，与工具读/写同源），
- * 再判"落在某个根内"（根是输入：`fsScopeFor` 算出来的可访问目录）。
+ * 越权检查（唯一入口）：**入口解析 + 路径判据 + 根范围**（coder 0008 修订 D3）。
  *
- * 删掉的是原来那条"非主人不许碰 LIFEOS_HOME"特判——它现在由声明表覆盖（config/state/users/… 对
- * guest 一律 none）；"根"这一层仍保留：它是 guest 的**授权范围**，不是第二份判据。
+ * 之前只 `resolve + pathPolicy`：guest 在已授权目录里放一个指向受保护文件的软链，`readContent`
+ * 就返回了它的内容（reviewer 0003 `repro-fs-api.mjs`）。现在与工具侧同一个入口：
+ * `resolveLocalEntry`（node fs 打开的就是 `resolve(path)`）→ `decideEntryPath`（display 与 real 各判一次）
+ * → 真实落点必须落在**真实根**内。根是输入（`fsScopeFor` 算出来的授权范围），不是第二份判据。
  */
-function guardPath(path: string, scope: FsScope): string | FsError {
-  const target = resolve(path);
-  const decision = pathPolicy(scope.subject, "read", { path: target, roots: scope.roots });
+function guardPath(path: string, scope: FsScope): { display: string; target: string } | FsError {
+  const entry = resolveLocalEntry(path);
+  if (entry.real === undefined) {
+    return { code: "forbidden", message: entry.reason ?? "路径解析不了真实落点（fail-closed）", status: 403 };
+  }
+  const decision = decideEntryPath(scope.subject, "read", entry, { home: resolveHome(), roots: scope.roots });
   if (!decision.allowed) return { code: "forbidden", message: decision.reason, status: 403 };
-  return guardWithinRoots(target, scope.roots);
+  const realRoots = scope.roots.map((root) => realPathOf(root) ?? root);
+  const target = guardWithinRoots(entry.real, realRoots);
+  if (typeof target !== "string") return target;
+  return { display: entry.display, target };
 }
 
 /** 越权检查：resolve 之后必须等于某个根或在其前缀内。 */
@@ -76,8 +85,9 @@ export async function listTree(
   scope: FsScope = { owner: true, roots: [], subject: { kind: "owner" } },
 ): Promise<{ path: string; entries: TreeEntry[] } | FsError> {
   const effective = scope.owner ? { ...scope, owner: true, roots: await readRoots() } : scope;
-  const target = guardPath(path, effective);
-  if (typeof target !== "string") return target;
+  const guarded = guardPath(path, effective);
+  if ("code" in guarded) return guarded;
+  const target = guarded.target;
   const info = await stat(target).catch(() => undefined);
   if (info === undefined) return { code: "not_found", message: "路径不存在", status: 404 };
   if (!info.isDirectory()) return { code: "not_a_directory", message: "不是目录", status: 400 };
@@ -88,7 +98,7 @@ export async function listTree(
     entries.push({ name, isDir });
   }
   entries.sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : a.name.localeCompare(b.name)));
-  return { path: target, entries };
+  return { path: guarded.display, entries };
 }
 
 /** 读文件（查看器用）：截断 / 二进制检测（P1.3）。 */
@@ -97,8 +107,9 @@ export async function readContent(
   scope: FsScope = { owner: true, roots: [], subject: { kind: "owner" } },
 ): Promise<{ path: string; fileName: string; content: string; size: number; truncated: boolean; isBinary: boolean } | FsError> {
   const effective = scope.owner ? { ...scope, owner: true, roots: await readRoots() } : scope;
-  const target = guardPath(path, effective);
-  if (typeof target !== "string") return target;
+  const guarded = guardPath(path, effective);
+  if ("code" in guarded) return guarded;
+  const target = guarded.target;
   const info = await stat(target).catch(() => undefined);
   if (info === undefined) return { code: "not_found", message: "文件不存在", status: 404 };
   if (info.isDirectory()) return { code: "not_a_directory", message: "是目录，不是文件", status: 400 };
@@ -108,8 +119,8 @@ export async function readContent(
   const truncated = info.size > MAX_CONTENT_BYTES;
   const body = buffer.subarray(0, MAX_CONTENT_BYTES);
   return {
-    path: target,
-    fileName: target.slice(target.lastIndexOf(sep) + 1),
+    path: guarded.display,
+    fileName: guarded.display.slice(guarded.display.lastIndexOf(sep) + 1),
     content: isBinary ? "" : body.toString("utf8"),
     size: info.size,
     truncated,
@@ -124,11 +135,12 @@ export async function browse(
 ): Promise<{ path: string; parent: string | null; dirs: string[] } | FsError> {
   // 非主人的选择器只能在自己被授权的根里走（否则它就成了"列全盘"的入口）。
   const raw = (path ?? "").trim() === "" ? resolveHome() : path!;
+  let target = resolve(raw);
   if (!scope.owner) {
     const allowed = guardPath(raw, scope);
-    if (typeof allowed !== "string") return allowed;
+    if ("code" in allowed) return allowed;
+    target = allowed.target;
   }
-  const target = resolve(raw);
   const info = await stat(target).catch(() => undefined);
   if (info === undefined) return { code: "not_found", message: "路径不存在", status: 404 };
   if (!info.isDirectory()) return { code: "not_a_directory", message: "不是目录", status: 400 };

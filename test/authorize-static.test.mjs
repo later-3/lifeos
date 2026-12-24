@@ -24,7 +24,7 @@ import { promisify } from "node:util";
 import ts from "typescript";
 import { installHome } from "../src/home.ts";
 import { createTask } from "../src/tasks.ts";
-import { decideWrite, resetWriteGuardCaches, trackedFilesOf } from "../src/write-guard.ts";
+import { decideWriteEntry, resetWriteGuardCaches, trackedFilesOf } from "../src/write-guard.ts";
 import { PATH_RULES, RUNTIME_DATA_RULES, WRITABLE_PREFIXES, grantedPrefixesOf, pathPolicy, writableAreaOf } from "../src/authorize/path.ts";
 import { gitignoreIgnoresDir, ignoreStateOf } from "../src/snapshot.ts";
 
@@ -76,7 +76,7 @@ const newTask = async (title) => {
   return created.task;
 };
 
-const decide = (home, taskId, target, subject = AGENT) => decideWrite({ home, scope: ctx, taskId, target, subject });
+const decide = (home, taskId, target, subject = AGENT) => decideWriteEntry({ home, scope: ctx, taskId, raw: target, cwd: "/", semantics: "pi", subject });
 
 // ── S 组：结构（测纪律）────────────────────────────────────────────────
 
@@ -129,25 +129,31 @@ test("S0 测量通道自检：去注释只去注释，字符串与正则里的�
   assert.doesNotMatch(code, /info\/exclude/, "正则之后的行注释也要剥掉");
 });
 
-test("S1 结构：write-guard.ts 的代码里不再出现忽略表的任何来源（唯一豁免 = bash 只读白名单里的 check-ignore）", async () => {
-  const source = await readFile(join(process.cwd(), "src", "write-guard.ts"), "utf8");
-  let code = codeOf(source);
-  assert.ok(code.length < source.length, "前提：write-guard.ts 里有注释被剥掉（否则测量通道没生效）");
+test("S1 结构：bash 状态机与 write-guard 的代码里不再出现忽略表的任何来源（唯一豁免 = 只读白名单里的 check-ignore）", async () => {
+  // coder 0008 · M1/M2：bash 的解析/状态机搬到 command-walk.ts（GIT_READ_ONLY 也随迁）。
+  const writeSource = await readFile(join(process.cwd(), "src", "write-guard.ts"), "utf8");
+  const walkSource = await readFile(join(process.cwd(), "src", "command-walk.ts"), "utf8");
+  let writeCode = codeOf(writeSource);
+  let walkCode = codeOf(walkSource);
+  assert.ok(writeCode.length < writeSource.length, "前提：write-guard.ts 里有注释被剥掉（否则测量通道没生效）");
+  assert.ok(walkCode.length < walkSource.length, "前提：command-walk.ts 里有注释被剥掉（否则测量通道没生效）");
 
   // 豁免：`GIT_READ_ONLY` 是 bash 守卫的"只读 git 子命令"白名单——允许 Agent **跑**只读的 check-ignore，
   // 它不参与任何放行决定。豁免只给这一处声明本身，挪到别处就不再豁免。
-  const allowList = /const GIT_READ_ONLY = new Set\(\[[\s\S]*?\]\);/.exec(code);
-  assert.ok(allowList, "前提：write-guard.ts 里还有 GIT_READ_ONLY 这张只读白名单（bash 守卫用它放行只读 git 子命令）");
+  const allowList = /const GIT_READ_ONLY = new Set\(\[[\s\S]*?\]\);/.exec(walkCode);
+  assert.ok(allowList, "前提：command-walk.ts 里有 GIT_READ_ONLY 这张只读白名单（bash 守卫用它放行只读 git 子命令）");
   assert.match(allowList[0], /"check-ignore"/, "被豁免的那一处就是白名单里的 check-ignore 本身");
-  code = code.replace(allowList[0], "");
+  walkCode = walkCode.replace(allowList[0], "");
 
-  for (const token of IGNORE_TABLE_SOURCES) {
-    assert.equal(code.toLowerCase().includes(token), false,
-      `write-guard.ts 的代码里出现了忽略表来源「${token}」——判据 ④ 的放行来源必须在代码里，不能问 git 的忽略表`);
+  for (const [name, code] of [["write-guard.ts", writeCode], ["command-walk.ts", walkCode]]) {
+    for (const token of IGNORE_TABLE_SOURCES) {
+      assert.equal(code.toLowerCase().includes(token), false,
+        `${name} 的代码里出现了忽略表来源「${token}」——判据 ④ 的放行来源必须在代码里，不能问 git 的忽略表`);
+    }
   }
   // 判据 ④ 真的接在声明表上（不是碰巧没留痕）：查表入口与结构化的挂载点判据都要在 decideWrite 里被调用。
-  assert.match(code, /writableAreaOf\(/, "判据 ④ 必须查 authorize/path.ts 的可写前缀表");
-  assert.match(code, /worktreeMountOf\(/, "判据 ④ 的挂载点一类必须走 worktree-mount.ts 的唯一判据");
+  assert.match(writeCode, /writableAreaOf\(/, "判据 ④ 必须查 authorize/path.ts 的可写前缀表");
+  assert.match(writeCode, /worktreeMountOf\(/, "判据 ④ 的挂载点一类必须走 worktree-mount.ts 的唯一判据");
 });
 
 test("S2 结构：snapshot.ts 的代码里不再出现忽略表的任何来源（D9 自检读 .gitignore 文本，不经 git）", async () => {

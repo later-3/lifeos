@@ -336,8 +336,8 @@ const RANK: Record<PathAccess, number> = { none: 0, read: 1, rw: 2 };
 /**
  * 路径判定（**唯一入口**；工具读、工具写、`/api/fs`、`canSee` 都调它）。
  *
- * `resource.path` 必须是**绝对路径**（解析是调用方的事：工具侧有 `resolveGuardedPath`/`resolveTarget`，
- * `/api/fs` 有 `resolve`）；不是绝对路径 = 调用方 bug → fail-closed（拒 + warn）。
+ * `resource.path` 必须是**绝对路径**（解析是调用方的事：工具侧有 `entry-path.ts` 的
+ * `entryPathOf`/`resolveEntryPathOf`（coder 0008），`/api/fs` 有 `resolve`）；不是绝对路径 = 调用方 bug → fail-closed（拒 + warn）。
  * `opts.rules` 只为测试注入（"加一行即生效"的判据）；生产永远用 `PATH_RULES`。
  */
 export function pathPolicy(

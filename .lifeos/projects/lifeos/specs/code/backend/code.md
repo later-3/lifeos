@@ -395,4 +395,46 @@
 - 检查方式：`test/authorize-static.test.mjs` 的 S 组；把被禁来源加回判据 → 结构测试与攻击复现同时必红（活性）。
   （依据：reviewer 2026-12-22 实测一条 `core.excludesFile` 翻转写守卫判据 ④；coder 0007；案例 C552）
 
+## 2.ab 入口路径：一条入口解析、所有通道共用（必须）
+
+**本质**：判据再严，只要入口没把路径解析到**同一个落点**，等于没解析。同一个“读 / 写某个文件”有多个入口
+（`write`/`edit` 的 `path`、bash 的写目标与读 token、`read/grep/find/ls` 的 `path`、`/api/fs` 的 `path`），
+**每个入口的规范化不一样**：Pi 的 `resolveToCwd` 会**词法折叠 `..`**（`normalizePath`：剥 `@`、`file://` → 路径、
+`~` → OS home、Unicode 空白，再 `path.resolve`）；shell token 不折、不剥 `@`；node fs 只 `resolve`。
+守卫拿“原始串 + 未折叠串的 realpath”去判，执行者拿“执行者自己规范化后的串”打开，错位一步就判过 ≠ 落到那
+（2026-12-23 reviewer 0003 的 D1–D5：`a/../b` 双软链、`@leak` 字面文件、canonical 路径 + 未规范化 home、`/api/fs` 软链、裸名 `.netrc`）。
+
+- **必须**：入口路径只经 `src/entry-path.ts` 解析，且**按执行者分语义**（`semantics` **必填、无默认值**）：
+  `piLandingPathOf`（Pi 的 `resolveToCwd`，词法折 `..`）/ `shellLandingPathOf`（不剥 `@`、不认 `file://`、不折 `..`）/
+  `resolveLocalEntry`（node fs 的 `resolve`）。`real` 必须是**执行者 landing 的 `realpath.native`**，不是原始串的。
+  缺省 / `undefined` 的 `semantics` 一律 **fail-closed**——“猜执行者”就是 D1/D2 的根因（N2）。
+- **必须**：**不得把一套语义套到另一入口上**：把 Pi 的 `@` 剥离用到 shell token，会让字面文件 `@leak` 被当成 `/leak`（D2）。
+- **必须**：判据函数收**品牌类型** `RealPath`（只有 `realPathOf` 能产出），不接原始字符串：
+  入口漏解析是编译错误，不靠约定（`decideWrite` / `decideWriteEntry`）。
+- **必须**：读和写走**同一条边界**（同一 `PATH_RULES`、同一 `decideEntryPath`）；两遍都判、取严：
+  real 那遍配 real 基准（home / OS home 先 realpath）；display 那遍配**与 display 同形的基准**（原样 home / OS home）。
+  **不得**用“real 那遍兜住了”降级 display 那遍（N4）；**不因 `display===real` 跳过第二遍**；real 先判（带得出 rule id），display 后判。
+- **必须**：`/api/fs` 这类 guest 可达的外部路径入口也必须走同一解析（含真实落点与真实根）：只在工具侧收口不算。
+- **必须**：bash 侧用**一个命令状态机**（`src/command-walk.ts`）：按执行顺序维护
+  `{logicalPwd, physicalCwd, oldPwd, dirStack, createdDirs, createdLinks}`；`cd` 参数与 `..` 按 logicalPwd 词法折叠、
+  相对 token 按 physicalCwd；`cd` 失败 PWD 不变；`mkdir`（含 `-p`）建出的目录可被后续 `cd` 认（M1）；
+  `pushd`/`popd`/`cd -` 同款更新（M2）；同命令 `ln -s` 跟踪；`git -C` / 递归脚本按 physical cwd（N1）。
+  工作区挂载点是软链时只认“指向本 Task 的注册工作区”；**裸名 token 也判**（`cd ~ && cat .netrc`）。
+- **必须**：**认不出来且会改变状态的构造一律 fail-closed**（默认从“不认识当没发生”翻转）：子 shell、命令替换/反引号、
+  `eval`/`source`/`.`/`exec`、`cd`/`pushd` 到变量展开目标、控制结构、管道里的 `cd`。
+  不改变状态的普通命令（`ls`/`echo`/`grep`）照常放行；`mkdir d && cd d && 写自己工作区` 必须允许（正对照）。
+- **必须**：读/写守卫只消费状态机的 `read`/`write`/`git-write` 事件，**不得各自解析命令**；
+  结构测试锁“状态字段只在 command-walk.ts 更新”。
+- **应该**：记住 bash 侧判据的定位（用户 2026-12-23 拍板）——它是**廉价的第一道筛选，不是边界**（边界是进程层沙箱）；
+  **正常场景挡得住即可**，不为“专门想办法绕”的构造扩大解析器（未知名包装词 / `&` 后台 / `CDPATH` / `cd ~user` /
+  `xargs` / `find -exec` / glob 展开均不追，登记 todo 即可）。
+- **必须**：给入口配结构测试——`@` / `file://` / `fileURLToPath` / Unicode 空白归一 / `realpath` 只允许出现在解析模块；
+  扫描必须**递归**覆盖 `src/**/*.ts`（只扫顶层会漏子目录：N3 在 `src/authorize/path.ts` 注入仍全绿），
+  并对“注入必红”写自测；**所有“把外部串变成文件操作”的模块**（含 `fs.ts`）都要导入口解析；
+  所有 `decideWrite(` 调用点只能是定义 + 入口函数。
+- **应该**：新增一个“按路径做事”的工具或通道时，先回答：它的路径参数归哪种执行者语义？经不经 `entry-path.ts`？
+  不经过就补，再写判据。
+- 检查方式：`test/path-bypass.test.mjs` 的 P1–P7 + D1–D5 + T1–T4 + N1/N2/N4 与 S1–S4；reviewer 的 `repro-*.mjs` 与 `recheck-*.mjs` 改前红 → 改后绿。
+  （依据：reviewer 2026-12-22/23 的两次实测；coder 0007/0008）
+
 

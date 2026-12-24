@@ -237,9 +237,15 @@ test("结构：三个调用点都调 pathPolicy；全仓不再有第二张『哪
   const toolGuard = await read("src/tool-guard.ts");
   const writeGuard = await read("src/write-guard.ts");
   const fsModule = await read("src/fs.ts");
+  const entryPath = await read("src/entry-path.ts");
+  // coder 0008：工具侧（读/写/bash）的判据入口由 `entry-path.ts` 的 `decideEntryPath` 统一承担
+  // （display + real 双判 → pathPolicy）；它仍是唯一规则表 `PATH_RULES` 的消费者。
   assert.match(toolGuard, /pathPolicy\(/, "工具读/命令读必须走 pathPolicy");
-  assert.match(writeGuard, /pathPolicy\(/, "write-guard 的路径维度必须走 pathPolicy");
-  assert.match(fsModule, /pathPolicy\(/, "/api/fs 必须走 pathPolicy");
+  assert.match(toolGuard, /decideEntryPath\(/, "工具读必须走统一的入口判定");
+  assert.match(writeGuard, /decideEntryPath\(/, "write-guard 的路径维度必须走统一的入口判定");
+  assert.match(entryPath, /pathPolicy\(/, "entry-path 必须调 pathPolicy（唯一判据）");
+  // 0008 修订 D3：/api/fs 也走同一个入口判定（display + real 各判一次），不再直调 pathPolicy。
+  assert.match(fsModule, /decideEntryPath\(/, "/api/fs 必须走统一入口判定（decideEntryPath → pathPolicy）");
 
   const offenders = [];
   for (const path of ["src/tool-guard.ts", "src/write-guard.ts", "src/fs.ts", "src/authorize/fs.ts"]) {

@@ -11,18 +11,20 @@
 // `git merge` 不经过工具层，因此"合并写入主区"自动合法，条文能落地。
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { InlineExtension } from "@earendil-works/pi-coding-agent";
 import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
-import { realPathOf } from "./real-path.ts";
+import { decideEntryPath, resolveEntryPathOf, type EntrySemantics } from "./entry-path.ts";
+import { walkCommand } from "./command-walk.ts";
+import { isSymlink, realPathOf, type RealPath } from "./real-path.ts";
 import { existingUserId } from "./profile.ts";
 import { taskDocRootOf } from "./task-doc-path.ts";
-import { HOME_DIR, isRegisteredWorktree, REPO_DIR } from "./task-worktree.ts";
-import { worktreeMountOf } from "./worktree-mount.ts";
+import { HOME_DIR, isRegisteredWorktree, MARKER_FILE, REPO_DIR } from "./task-worktree.ts";
+import { worktreeMountOf, type WorktreeMountKind } from "./worktree-mount.ts";
 import { resolveTaskDir } from "./tasks.ts";
-import { pathPolicy, pathSubjectOfActor, writableAreaOf, type PathSubject } from "./authorize/path.ts";
+import { pathSubjectOfActor, writableAreaOf, type PathSubject } from "./authorize/path.ts";
 import { currentOriginOf, reduceTurnOrigin, type BranchEntry } from "./turn-actor.ts";
 
 const run = promisify(execFile);
@@ -199,22 +201,7 @@ export function isUnder(parent: string, child: string): boolean {
 /** 去掉 shell 参数外层的引号（`"a b"` → `a b`）：引号是语法，不是路径的一部分。
  *  这一步不能省：`bash "${script}"` 与 `git -C "…" add` 里路径是带引号的，
  *  不去引号会让 `readFile`/`isInsideWorktree` 全部落空 → 守卫静默失效（实测踩到）。 */
-export function cleanArg(token: string): string {
-  const trimmed = token.trim();
-  if (trimmed.length >= 2 && ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")))) {
-    return trimmed.slice(1, -1);
-  }
-  return trimmed;
-}
 
-/** `~` 展开 + 相对路径按 `cwd` 解析（判据必须用**解析后的绝对路径**，否则相对路径绕过守卫）。 */
-export function resolveTarget(raw: string, cwd: string, home: string): string {
-  const trimmed = cleanArg(raw);
-  const expanded = trimmed === "~" ? home
-    : trimmed.startsWith("~/") ? join(home, trimmed.slice(2))
-    : trimmed;
-  return isAbsolute(expanded) ? resolve(expanded) : resolve(cwd, expanded);
-}
 
 // ── 主区索引（第 4 条判据的**收紧方向**输入）──────────────────────────────
 //
@@ -320,7 +307,14 @@ export async function taskDocContextOf(home: string, scope: GuardScope, taskId: 
  *（`<taskDir>/home/agents/…`），先判主区会把工作区一起拒掉。
  */
 export async function decideWrite(input: {
-  home: string; scope: GuardScope; taskId: string | undefined; target: string;
+  home: string; scope: GuardScope; taskId: string | undefined;
+  /** 入口给的**展示路径**（词法折叠后）：拒绝文案与判据 ③ 的点名用。 */
+  target: string;
+  /**
+   * 入口解析出的**真实落点**（`resolveEntryPathOf` / `realPathOf`）。类型是 brand：
+   * 只有 `real-path.ts` 能产出——入口想不解析就把路径塞进判据 = 编译错误（coder 0008）。
+   */
+  real: RealPath;
   /**
    * **这一轮的真实主体**（0067 · A1）。必填、无默认值：漏传 = 类型错（fail-closed）。
    * 之前写死 `{kind:"agent"}`，导致 `PATH_RULES` 的 guest 列在写方向从未生效（访客能往 config/ 写）。
@@ -331,28 +325,25 @@ export async function decideWrite(input: {
    *  由调用方从 `existingUserId(home)` 取；不传则跳过这一层（与改动前行为一致）。 */
   userId?: string;
 }): Promise<WriteVerdict> {
-  const { home, scope, taskId, target, subject, userId } = input;
+  const { home, scope, taskId, target, real, subject, userId } = input;
 
-  // **判据一律用真实落点**（coder 0007 · 交叉核对 #2 / #6，`real-path.ts`）：符号链接、大小写与 Unicode 归一化变体
-  // 都会让“字符串在可写区里、落点不在”——`reference/x -> <主区文档目录>`，或在大小写不敏感的文件系统上写
-  // `reference/agents.md`（就是被跟踪的 `reference/AGENTS.md`）。所以先解析，再拿解析结果走五条判据；
-  // 解析不了（悬空的符号链接等）直接拒。拒绝文案里给人看的仍是最初那个路径。
-  const real = await realPathOf(target);
-  if (real === undefined) {
-    return {
-      allow: false,
-      reason: `拒绝写入 ${target}\n原因：解析不了它的真实落点（悬空的符号链接，或无权限解析）。`
-        + `\n写守卫只认能解析到真实位置的路径——往解析不了的路径里写，文件会落在别处。`,
-    };
+  // 比较的基准也用真实落点（家目录）：只解析一侧，`/var` 与 `/private/var` 这种会把合法路径判成"不在家目录里"。
+  const realHome = realPathOf(home) ?? home;
+
+  // **工作区挂载点不能是符号链接**（coder 0008 · 0007 todo #12）：`<taskDir>/repo`（与 `home`）若是软链，
+  // ① / ② / ④ 都会把"挂载点指向的地方"当成工作区——指向主区未受保护文档区时就会放行经它写主区。
+  // 挂载点是真目录时行为不变（P6：bash / Pi 写自己的真工作区仍然成功）。
+  const displayMount = worktreeMountOf(target);
+  if (displayMount !== undefined && isSymlink(displayMount.path)) {
+    const denied = await symlinkMountDenied(target, displayMount, taskId);
+    if (denied !== undefined) return { allow: false, reason: denied };
   }
-  // 比较的基准也用真实落点（家目录、工作区根）：只解析一侧，`/var` 与 `/private/var` 这种会把合法路径判成“不在家目录里”。
-  const realHome = (await realPathOf(home)) ?? home;
 
   // ① 当前 Task 的文档根（有工作区 = 工作区那份；默认 Task / 旧 Task = 主区 Task 目录）
   if (taskId !== undefined) {
     const context = await taskDocContextOf(home, scope, taskId);
     if (context !== undefined) {
-      const docRoot = (await realPathOf(context.docRoot)) ?? context.docRoot;
+      const docRoot = realPathOf(context.docRoot) ?? context.docRoot;
       if (isUnder(docRoot, real)) {
         // **docRoot 是主区时，`<taskDir>/home|repo|worktree/…` 也在它之下**——
         // 而工作区已被摘除的 Task 主区里不该有这些挂载点。放行它们等于允许"自己给自己造一份假树"
@@ -362,7 +353,7 @@ export async function decideWrite(input: {
         return { allow: true };
       }
       // ② 当前 Task 的项目代码工作区（不收窄、完整检出）
-      const repoRoot = (await realPathOf(join(context.taskDir, REPO_DIR))) ?? join(context.taskDir, REPO_DIR);
+      const repoRoot = realPathOf(join(context.taskDir, REPO_DIR)) ?? join(context.taskDir, REPO_DIR);
       if (isUnder(repoRoot, real)) {
         // 同一条前置：`repo/` 目录存在但没建成工作区（非 git 项目）时不许往里写。
         const fake = await fakeWorktreeOf(home, scope, taskId, real, target);
@@ -372,16 +363,18 @@ export async function decideWrite(input: {
     }
   }
 
-  // ③ 路径维度（0063）：**判据只有 `pathPolicy`**（`authorize/path.ts` 的声明表）。
-  //    受保护目录只在那里出现一次；本判据先于判据 ④，拒绝理由带 rule id（`G9`/`N3`/`N4`）。
-  //    ④ 自己的查表入口 `writableAreaOf` 在构造上也是"受保护先于可写"，所以这里的顺序不再是唯一防线。
-  //    主体 = **这一轮的真实主体**（0067 · A1；扩展从 branch 归约后传进来，不再写死 agent）。
-  //    这一条判**原始路径**（不是真实落点）：绝对规则（`~/.ssh/**`）按 `process.env.HOME` 展开，换成解析后的路径会对不上基准，
-  //    理由就点不出 rule id。经符号链接绕进受保护区的路径不会漏：④ 的 `writableAreaOf` 会对真实落点再过一遍 `pathPolicy`，
-  //    家目录之外的真实落点则进不了任何可写区域。
-  const pathDecision = pathPolicy(subject, "write", { path: target });
+  // ③ 路径维度（0063 + coder 0008）：**display 与 real 各判一次**（`decideEntryPath`）。
+  //    - display：绝对规则（`~/.ssh/**`）按原写法点名 rule id（拒绝理由要能指出哪条规则）；
+  //    - real：符号链接 / 大小写与 Unicode 归一化变体无处可躲（这是“入口解析”在写侧的落点）；
+  //    两次基准不同（`realPathOf(home)` / 真实 OS home），由 `decideEntryPath` 内部处理。
+  //    受保护目录只在那里出现一次；本判据先于判据 ④。
+  const pathDecision = decideEntryPath(subject, "write", { display: target, real }, { home });
   if (!pathDecision.allowed) {
-    return { allow: false, reason: `拒绝写入 ${target}\n原因：${pathDecision.reason}。` };
+    // 真实落点那一遍拒的，要说清"按真实落点判"（R6）：只报 pathPolicy 的文案会让人以为是原始路径被拒。
+    const why = pathDecision.side === "real"
+      ? `它的真实落点（${real}）命中受保护规则——${pathDecision.reason}。\n软链接会把落点搬走，守卫按真实落点评。`
+      : `${pathDecision.reason}。`;
+    return { allow: false, reason: `拒绝写入 ${target}\n原因：${why}` };
   }
 
   // ④ 非主区内容，且未 tracked → 允许。**放行来源全部在代码里**（coder 0007 · 授权判据静态化）：
@@ -431,23 +424,7 @@ export async function decideWrite(input: {
   }
 
   // ⑤ 其余一律拒：主区 Task 文档、主区共享层、项目主区…
-  //
-  // **理由：经软链落进受保护区时要点名 `rule id`**（2026-12-23 架构师补尾巴）。
-  // ③ 判的是原始路径：`reference/link/models.json` 这种字符串不命中任何规则；真实落点命中`config/` 的那次拒绝
-  // 发生在 ④（`writableAreaOf` 内部再过一遍 pathPolicy）——若直接走到这里，报的是⑤ 的笼统文案，排查时分不清
-  // “被保护规则拒”与“不在可写区”。
-  // **只能在⑤ 改理由，不得提前改判据**：放在 ①之前试过一次，`subject = none` 的情形被 pathPolicy 的
-  // “无 origin 的身份不能写文件”兑底拒了，而那条路径本该由①（docRoot）放行——F-1 / F-5 直接红（案例 C006）。
-  if (real !== target) {
-    const realDecision = pathPolicy(subject, "write", { path: real }, { home: realHome });
-    if (!realDecision.allowed && realDecision.reason.includes("命中规则")) {
-      return {
-        allow: false,
-        reason: `拒绝写入 ${target}\n原因：它的真实落点（${real}）命中受保护规则——${realDecision.reason}。\n`
-          + `软链接会把落点搬走，守卫按真实落点评。`,
-      };
-    }
-  }
+  //    （经软链落进受保护区时，③ 的 real 那一遍已经带 `rule id` 拒了，不再在这里补文案。）
   return {
     allow: false,
     reason: await denyReason(home, scope, taskId, target),
@@ -487,102 +464,63 @@ async function denyReason(home: string, scope: GuardScope, taskId: string | unde
     + `而且与工作区分支并发时会被 git 静默冲掉（主区未提交的改动 merge 不设防）。\n${where}`;
 }
 
+/**
+ * 工作区挂载点是符号链接时的判定（coder 0008 · 0007 todo #12）。
+ *
+ * 允许的唯一形态 = 链接指向**本 Task** 的注册工作区（marker 的 `taskId` 与挂载点种类都对得上，
+ * 例如“工作区放在另一块盘上”，R5 的夹具）；指向主区文档目录 / 别的 Task / 没有 marker → 拒。
+ * 为什么不能只看"是不是注册过的工作区"：软链指到**别的 Task 的 repo** 也是注册过的，经它写会进别人的分支。
+ */
+async function symlinkMountDenied(
+  target: string, mount: { path: string; kind: WorktreeMountKind }, taskId: string | undefined,
+): Promise<string | undefined> {
+  if (taskId !== undefined) {
+    const marker = await readFile(join(mount.path, MARKER_FILE), "utf8").catch(() => undefined);
+    if (marker !== undefined) {
+      try {
+        const parsed = JSON.parse(marker) as { kind?: unknown; taskId?: unknown };
+        const wantKind = mount.kind === HOME_DIR ? "home" : "project";
+        if (parsed.taskId === taskId && parsed.kind === wantKind) return undefined;
+      } catch {
+        // 坏 marker → 落到下面的拒（fail-closed）
+      }
+    }
+  }
+  return `拒绝写入 ${target}\n原因：工作区挂载点 ${mount.path} 是**符号链接**，且没有指向本 Task 的注册工作区。\n`
+    + `挂载点必须是真实目录（git worktree 的检出）——软链会把“工作区”指向别处，\n`
+    + `经它写主区的改动不进任何检视源。\n请恢复成真目录（git worktree add），不要用 ln -s。`;
+}
+
+/**
+ * `write`/`edit` 等路径写入工具的**入口**（coder 0008）：先按执行者的口径解析，再交给五条判据。
+ *
+ * `semantics` **必填**（0008 修订 D2）：Pi 工具（`@`/`file://`/词法折 `..`）与 shell token
+ *（不剥 `@`、不折 `..`）是两套规范化，混用就是把字面文件 `@leak` 当成 `/leak`。
+ */
+export async function decideWriteEntry(input: {
+  home: string; scope: GuardScope; taskId: string | undefined; raw: string; cwd: string;
+  /** 由调用方声明入口属于哪个执行者：Pi 工具用 `pi`，bash 写目标用 `shell`。 */
+  semantics: EntrySemantics;
+  subject: PathSubject; userId?: string;
+}): Promise<WriteVerdict> {
+  // **N2：不给默认值**。调用点必须声明语义；JS 调用点漏传 → resolveEntryPathOf fail-closed（DENY）。
+  const entry = resolveEntryPathOf(input.raw, input.cwd, { semantics: input.semantics });
+  if (entry.real === undefined) {
+    return { allow: false, reason: entry.reason ?? "拒绝写入：入口路径解析不了真实落点。" };
+  }
+  return decideWrite({
+    home: input.home, scope: input.scope, taskId: input.taskId,
+    target: entry.display, real: entry.real, subject: input.subject,
+    ...(input.userId !== undefined ? { userId: input.userId } : {}),
+  });
+}
+
 // ── bash 旁路（尽力而为，**不是安全边界**）────────────────────────────────
 //
 // 协议要明写：bash 守卫是尽力而为，真正的边界是检视——改动要么在某个 Task 的 worktree 里
 //（能被检视），要么被拒。8 类已知漏各配一条红测（`test/write-guard.test.mjs`）。
 
 /** 只读的 git 子命令（放行）。写类子命令在主区一律拒，**在工作区里放行**（Agent 要在自己分支上提交）。 */
-const GIT_READ_ONLY = new Set([
-  "status", "log", "diff", "show", "ls-files", "ls-tree", "rev-parse", "rev-list", "merge-base",
-  "cat-file", "describe", "blame", "for-each-ref", "show-ref", "shortlog", "name-rev", "symbolic-ref",
-  "diff-tree", "diff-files", "diff-index", "help", "--version", "grep", "check-ignore", "var",
-]);
-
-const WRITE_COMMANDS = new Set([
-  "rm", "rmdir", "mkdir", "touch", "mv", "cp", "ln", "install", "truncate", "dd", "tee", "chmod", "chown", "patch",
-]);
-
-/** 由命令的结果反推"可能会写哪个路径"的形态。 */
-const INTERPRETER = /^(python3?|node|perl|ruby|php|deno|bun)$/;
-
-/** 从一段命令里抠出像路径的字符串（引号内、含 `/` 或已知后缀）。 */
-function quotedPaths(segment: string): string[] {
-  const out: string[] = [];
-  for (const match of segment.matchAll(/"([^"]+)"|'([^']+)'/g)) {
-    const text = match[1] ?? match[2] ?? "";
-    if (text.includes("/") || /\.(md|txt|json|ts|tsx|js|mjs|py|sh|yml|yaml)$/.test(text)) out.push(text);
-  }
-  return out;
-}
-
-/** 把 `VAR=value` 的**字面**赋值抽出来，供第二类（变量拼接）解析；值必须是纯路径。 */
-export function literalAssignments(segment: string): Map<string, string> {
-  const out = new Map<string, string>();
-  for (const match of segment.matchAll(/(?:^|[\s;])([A-Za-z_][A-Za-z0-9_]*)=("([^"]*)"|'([^']*)'|([^\s;|&]+))/g)) {
-    const name = match[1];
-    const value = match[3] ?? match[4] ?? match[5];
-    if (name !== undefined && value !== undefined && (value.includes("/") || value.startsWith("~"))) out.set(name, value);
-  }
-  return out;
-}
-
-export function expandVariables(text: string, vars: Map<string, string>): string {
-  return text.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g,
-    (whole, braced: string | undefined, bare: string | undefined) => vars.get(braced ?? bare ?? "") ?? whole);
-}
-
-/** 把命令切成"段"：`&&` `||` `;` 换行 `|`。heredoc 会自然落到同一段里，由下方单独处理。 */
-export function segmentsOf(command: string): string[] {
-  return command.split(/&&|\|\||;|\n|\|/).map((part) => part.trim()).filter((part) => part !== "");
-}
-
-/** 从一段里取出重定向的目标（`> f`、`>> f`、`2> f`）。 */
-function redirectTargets(segment: string): string[] {
-  const out: string[] = [];
-  for (const match of segment.matchAll(/\d?>>?\s*("[^"]+"|'[^']+'|[^\s;&|]+)/g)) {
-    const raw = match[1];
-    if (raw === undefined) continue;
-    const value = raw.replace(/^["']|["']$/g, "");
-    if (value !== "" && value !== "/dev/null" && !value.startsWith("&")) out.push(value);
-  }
-  return out;
-}
-
-/** 判断某个 git 调用是不是"写"，以及它作用在哪个仓上。 */
-function gitVerdict(segment: string): { writes: boolean; repo?: string } {
-  const tokens = segment.trim().split(/\s+/);
-  const at = tokens.indexOf("git");
-  if (at === -1) return { writes: false };
-  let index = at + 1;
-  let repo: string | undefined;
-  while (index < tokens.length) {
-    const token = tokens[index];
-    const next = tokens[index + 1];
-    if (token === "-C" && next !== undefined) { repo = cleanArg(next); index += 2; continue; }
-    if (token !== undefined && token.startsWith("-")) { index += 1; continue; }
-    break;
-  }
-  const sub = tokens[index];
-  if (sub === undefined) return { writes: false, ...(repo !== undefined ? { repo } : {}) };
-  if (GIT_READ_ONLY.has(sub)) return { writes: false, ...(repo !== undefined ? { repo } : {}) };
-  // `git config --get/--list/-l` 是读
-  if (sub === "config") {
-    const read = tokens.some((token) => token === "--get" || token === "--list" || token === "-l" || token === "--get-regexp");
-    return { writes: !read, ...(repo !== undefined ? { repo } : {}) };
-  }
-  // `git worktree list` 是读
-  if (sub === "worktree" && tokens.includes("list")) return { writes: false, ...(repo !== undefined ? { repo } : {}) };
-  // `git stash list` 是读
-  if (sub === "stash" && tokens[index + 1] === "list") return { writes: false, ...(repo !== undefined ? { repo } : {}) };
-  // `git branch` 不带 -d/-D/-m/-M 是读；`git tag` 不带参数是读
-  if (sub === "branch") {
-    const write = tokens.some((token) => ["-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy", "--set-upstream-to", "--unset-upstream"].includes(token));
-    return { writes: write, ...(repo !== undefined ? { repo } : {}) };
-  }
-  if (sub === "tag") return { writes: false, ...(repo !== undefined ? { repo } : {}) };
-  return { writes: true, ...(repo !== undefined ? { repo } : {}) };
-}
 
 /** 路径是否落在某个 Task 的工作区里（`tasks/<NNNN>/home|repo|worktree`）。 */
 export function isInsideWorktree(target: string): boolean {
@@ -608,104 +546,47 @@ export async function decideBash(input: {
   home: string; scope: GuardScope; taskId: string | undefined; command: string; cwd: string; depth?: number;
   /** 这一轮的真实主体（与 `decideWrite` 同一来源；0067 · A1——bash 写目标也必须按身份判）。 */
   subject: PathSubject;
-  /** 当前用户 uid（协议 §4.2.1）。**与 `decideWrite` 同形**：不传则跳过"别的 uid"那半条判定。
-   *  少了它，`cat > users/other/x` 这类 bash 写不会被拒，而范围表宣称两条都拒（2026-11-24 复核 P2-1）。 */
+  /** 当前用户 uid（协议 §4.2.1）。**与 `decideWrite` 同形**：不传则跳过"别的 uid"那半条判定。 */
   userId?: string;
 }): Promise<BashVerdict> {
-  const depth = input.depth ?? 0;
-  if (depth > 3) return { allow: true };        // 递归读脚本的上限：不无限展开
-  const vars = new Map<string, string>();
-  let cwd = input.cwd;
-
-  for (const rawSegment of segmentsOf(input.command)) {
-    const segment = expandVariables(rawSegment, vars);
-
-    // ② 变量拼接：先吸收本段里的字面赋值
-    for (const [name, value] of literalAssignments(segment)) vars.set(name, value);
-
-    // ① `cd <path>` 之后的操作都相对新目录
-    const cd = /^cd\s+("[^"]+"|'[^']+'|\S+)\s*$/.exec(segment);
-    if (cd !== null) {
-      cwd = resolveTarget((cd[1] ?? "").replace(/^["']|["']$/g, ""), cwd, input.home);
-      continue;
-    }
-
-    // ④ git：写类子命令只在**工作区内**放行；主区的写（apply/checkout/reset/merge…）一律拒
-    if (/(^|\s)git(\s|$)/.test(segment)) {
-      const verdict = gitVerdict(segment);
-      if (verdict.writes) {
-        const repo = resolveTarget(verdict.repo ?? ".", cwd, input.home);
-        if (!isInsideWorktree(repo)) {
-          return {
-            allow: false,
-            reason: `拒绝执行：${segment}\n原因：git 写操作会让主区偏离"只由合并写入"（主区未提交的改动 merge 时不设防，会被静默冲掉）。\n`
-              + `要在 Task 的分支上做事，请先 \`cd\` 进该 Task 的 repo/ 或 home/ 工作区再执行。`,
-          };
-        }
-      }
-    }
-
-    // ③ 脚本 / 解释器：能读就读进来递归分析
-    const firstToken = segment.split(/\s+/)[0] ?? "";
-    if (["bash", "sh", "zsh", "source", "."].includes(firstToken)) {
-      const scriptArg = segment.split(/\s+/).slice(1).find((token) => !token.startsWith("-"));
-      if (scriptArg !== undefined) {
-        const scriptPath = resolveTarget(scriptArg, cwd, input.home);
-        const body = await readFile(scriptPath, "utf8").catch(() => undefined);
-        if (body !== undefined) {
-          const inner = await decideBash({ ...input, command: body, cwd: dirname(scriptPath), depth: depth + 1 });
-          if (!inner.allow) return inner;
-        }
-      }
-      continue;
-    }
-
-    // ⑧ 解释器一行流：`python3 -c "…"` / `node -e "…"`——把引号里的路径也拿出来判
-    const targets: string[] = [];
-    if (INTERPRETER.test(firstToken) && segment.split(/\s+/).some((token) => token === "-c" || token === "-e" || token === "--eval")) {
-      targets.push(...quotedPaths(segment));
-    }
-
-    // ⑤⑥⑦ 命令类：重定向、tee、sed -i、perl -i、mv/cp/ln/rm/mkdir/touch…
-    targets.push(...redirectTargets(segment));
-    if (WRITE_COMMANDS.has(firstToken)) {
-      const args = segment.split(/\s+/).slice(1).filter((token) => !token.startsWith("-")).map((token) => cleanArg(token));
-      if (["mv", "cp", "ln", "install"].includes(firstToken)) {
-        const dest = args.at(-1);
-        if (dest !== undefined) targets.push(dest);
-      } else {
-        targets.push(...args);
-      }
-    }
-    if (/(^|\s)sed\s+(-[a-zA-Z]*i|--in-place)/.test(segment) || /(^|\s)perl\s+-[a-zA-Z]*i/.test(segment)) {
-      const last = segment.split(/\s+/).at(-1);
-      if (last !== undefined) targets.push(last);
-    }
-    // `dd of=…`
-    for (const match of segment.matchAll(/of=("[^"]+"|'[^']+'|\S+)/g)) {
-      const raw = match[1]?.replace(/^["']|["']$/g, "");
-      if (raw !== undefined) targets.push(raw);
-    }
-    // `cat > f <<EOF`：重定向已覆盖 f；`<<EOF` 之后的内容由 heredoc 解析跳过（不解析成命令）
-    const heredoc = /<<-?\s*'?([A-Za-z_][A-Za-z0-9_]*)'?/.exec(segment);
-
-    for (const raw of targets) {
-      if (raw === "" || raw.includes("$") || raw.startsWith("-")) continue;
-      const target = resolveTarget(raw, cwd, input.home);
-      const verdict = await decideWrite({
-        home: input.home, scope: input.scope, taskId: input.taskId, target, subject: input.subject,
-        ...(input.userId !== undefined ? { userId: input.userId } : {}),
-      });
-      if (!verdict.allow) {
+  // **顺序走一遍**（coder 0008 · M1/M2）：状态机在 `command-walk.ts`——cd/pushd/popd/mkdir/ln 按执行顺序更新；
+  // 认不出来的构造（子 shell / 命令替换 / eval / source / 未建模 cd 变体）**fail-closed**。
+  const walk = walkCommand({ command: input.command, cwd: input.cwd, ...(input.depth !== undefined ? { depth: input.depth } : {}) });
+  if (!walk.ok) {
+    return { allow: false, reason: walkFailureReason(walk.reason, walk.segment) };
+  }
+  for (const event of walk.events) {
+    if (event.kind === "git-write") {
+      // git 写：只在 Task 工作区内放行（主区的写会让主区偏离"只由合并写入"）
+      if (!isInsideWorktree(event.repo)) {
         return {
           allow: false,
-          reason: `拒绝执行：${segment}\n（它会写 ${target}）\n${verdict.reason}`,
+          reason: `拒绝执行：${event.segment}\n原因：git 写操作会让主区偏离"只由合并写入"（主区未提交的改动 merge 时不设防，会被静默冲掉）。\n`
+            + `要在 Task 的分支上做事，请先 \`cd\` 进该 Task 的 repo/ 或 home/ 工作区再执行。`,
         };
       }
+      continue;
     }
-    void heredoc;
+    if (event.kind !== "write") continue;
+    const verdict = await decideWriteEntry({
+      home: input.home, scope: input.scope, taskId: input.taskId, raw: event.raw, cwd: event.cwd, semantics: "shell", subject: input.subject,
+      ...(input.userId !== undefined ? { userId: input.userId } : {}),
+    });
+    if (!verdict.allow) {
+      return {
+        allow: false,
+        reason: `拒绝执行：${event.segment}\n（它会写 ${event.raw}）\n${verdict.reason}`,
+      };
+    }
   }
   return { allow: true };
+}
+
+/** 状态机 fail-closed 的统一文案：说清"不认识 = 会发生我不知道的变化"。 */
+export function walkFailureReason(reason: string, segment: string): string {
+  return `拒绝执行：${segment}\n原因：${reason}。\n`
+    + "bash 守卫按「顺序走一遍 + 认不出来的构造一律拒」判——不认识的构造可能改变 cwd / 文件系统状态，"
+    + "把它当没发生就会判过 ≠ 落到那。请把命令拆成可静态理解的步骤（cd / mkdir / ln -s / 重定向）。";
 }
 
 // ── 扩展到 Pi（tool_call 钩子）────────────────────────────────────────────
@@ -766,9 +647,12 @@ export function createLifeOsWriteGuardExtension(input: {
         if (WRITE_TOOLS.has(toolName)) {
           const raw = typed.input?.path;
           if (typeof raw !== "string" || raw.trim() === "") return;   // 参数不合法交给工具自己报
-          const target = resolveTarget(raw, ctx.cwd, home);
           const userId = await (input.getUserId ?? getCurrentUserIdSafely)();
-          const verdict = await decideWrite({ home, scope: scopeOf(), taskId, target, subject, ...(userId !== undefined ? { userId } : {}) });
+          // **入口解析**（coder 0008）：Pi 会把 `@foo` 当 `foo`、把 `file://…` 转路径——守卫必须用同一个落点判。
+          const verdict = await decideWriteEntry({
+            home, scope: scopeOf(), taskId, raw, cwd: ctx.cwd, semantics: "pi", subject,
+            ...(userId !== undefined ? { userId } : {}),
+          });
           if (!verdict.allow) return { block: true, reason: verdict.reason };
           return;
         }

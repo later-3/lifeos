@@ -165,6 +165,12 @@ node --experimental-strip-types <task>/evidence/d2-browser.mjs      # 8 条：�
   **不得**在文档/回执里把"agent 被表拦"说成"agent 被制度性限权"。
 - **shell 读方向**：`bash/powershell` 的命令串也过表（段解析 + 变量展开 + 原文兜底）；"解析不出"按原文命中处理。
 - **sessions/ 对所有人 none（含主人）**：读会话用 `lifeos_session_read` 或界面。
+- **bash 侧判据是「廉价的第一道筛选」，不是边界**（用户 2026-12-23 拍板，见 6c.4 末尾）：
+  **真正的边界是进程层**（macOS seatbelt 6c.2；Linux 待 bwrap/landlock，#210）。
+  shell 的判据**不追求完备**——完备需要把"命令位置上的词"变白名单（任何未建模的构造一律拒），
+  代价是正常干活被拦；取舍：**正常场景挡得住即可（代码层面 80–90%），专门想办法绕的场景不防**，
+  只有大量出现才回头优化。不追的清单登记在 `tasks/0008/todo/todo.md`（未知名包装词、`&` 后台、`CDPATH`、
+  `cd ~user`、`xargs`、`find -exec`、glob 展开）。
 
 **`/api/fs`**：roots 仍由 `fsScopeFor(principal)` 提供（输入），路径判定改用 `pathPolicy`
 （删掉了原来"非主人不许碰家目录"的特判——它被表覆盖）。主人 → 全部根；访客/外部用户 → 只有 project grant
@@ -244,6 +250,49 @@ profile **由同一张 `PATH_RULES` 生成**（`src/sandbox/profile.ts`）——
 
 **怎么验**：`test/authorize-static.test.mjs`——S 组结构（判据路径的代码里不得出现忽略表来源；用 TypeScript 解析器去注释，S0 自检测量通道）、
 A 组攻击复现（四个来源真改掉仍拒）、W 组表自洽、R 组真实落点（符号链接 / 悬空链接 / 大小写变体）。既有对照：`test/write-guard.test.mjs` G3/G3b/G8/G9/G10/N1–N5/M1/R1–R7/A1。
+
+### 6c.4 入口路径（coder 0008；0008 修订 D1–D5）：所有通道同一个真实落点，`real` 由**执行者的 landing** 求出
+
+- **入口清单**（2026-12-23 实测的六条）：`write`/`edit` 的 `path`、`read/grep/find/ls` 的 `path`、`bash` 的写目标
+  （重定向 / `mkdir` / `ln` / `tee` / `sed -i` / `dd` / 解释器引号）、`bash` 的读 token（**含裸名**）、`/api/fs` 的 `path`（guest 可达）、guest 的 `roots` 基准。
+- **根因（reviewer 0003 D1–D4）**：判据用的串 ≠ 执行者消费的串。Pi 会**词法折叠** `..`（`resolveToCwd`），shell token 不折；
+  守卫拿“原始串 + 未折叠串的 realpath”去判，执行者拿折叠后的串打开——错位一步就判过 ≠ 落到那。
+- **实现**：`src/entry-path.ts` 是唯一入口解析，**按执行者分语义**：
+  - `piLandingPathOf`：复刻 Pi `resolveToCwd`（`normalizePath` 剥 `@` / `file://` / Unicode 空白 / `~` → OS home，再 `path.resolve` 词法折叠）；
+  - `shellLandingPathOf`：去引号（调用方）、`~` 展开、相对拼 cwd；**不剥 `@`、不认 `file://`、不折 `..`**（字面文件 `@leak` 不是 `/leak`）；
+  - `resolveLocalEntry`：`/api/fs`（node fs 打开的就是 `resolve(path)`）。
+  `resolveEntryPathOf` 必须声明 `semantics`（`pi` / `shell` / `local`）；`real = realPathOf(landing)`。
+- **判定**：`decideEntryPath` 两遍都判、取严：real 那遍配 **real 基准**（home / OS home 先 realpath）；
+  display 那遍配**与 display 同形的基准**（调用方给的 home / OS home 原样）——**不得**用“real 那遍兜住了”降级 display 那遍（N4）；
+  **不因 `display===real` 跳过第二遍**；real 先判（带得出 rule id）、display 后判。
+- **类型约束**：`RealPath` 是 brand，只有 `realPathOf` 能产出；`decideWrite` 的入参是 `{target: string; real: RealPath}`——
+  入口不解析就交给判据 = 编译错误。`decideWriteEntry` 是写工具的唯一入口（`semantics` **必填、无默认值**；缺省/undefined 一律 fail-closed，N2）；
+  读侧 `readPathVerdict`/`bashReadVerdict` 内部走同一解析。
+- **bash = 命令状态机（`src/command-walk.ts`，M1/M2 修订）**：按**执行顺序**走一遍，维护
+  `{logicalPwd, physicalCwd, oldPwd, dirStack, createdDirs, createdLinks}`：
+  - `mkdir`（含 `-p`）建出的目录进 `createdDirs`，后续 `cd` **认它**（M1 根因 = 只认已存在）；
+    “穿过未落盘目录”的路径用 createdDirs 物理解析（`realPathOf` 在 `<cwd>/d/../leak` 上会因为 `d` 不存在而失败）；
+  - `pushd` / `popd` / `cd -` / `cd -L` / `cd -P` 同款更新（M2）；`cd` 失败时 PWD 不变；
+  - 同命令 `ln -s` 跟踪；`git -C` / 递归脚本按 physical cwd；`bash script` / `bash -c` 递归走同一状态机（状态不回流）；
+  - **认不出来且会改变状态的构造一律 fail-closed**：子 shell `( … )`、命令替换 `$( … )` / 反引号、
+    `eval` / `source` / `.` / `exec`、`cd`/`pushd` 到变量展开目标（`cd "$D"`）、控制结构（`for`/`if`/…）、
+    管道里的 `cd`、嵌套超深。默认从“不认识当没发生”反转为“不认识 = 拒”。
+  - 读守卫与写守卫**只消费状态机的事件**（`read` / `write` / `git-write`），不各自解析命令（结构测试 S5）。
+- **工作区挂载点**：`<taskDir>/repo`（与 `home`）是软链时，只允许指向**本 Task** 的注册工作区（marker 的 `taskId` + `kind`）；
+  指向主区文档区 / 别的 Task → 拒。
+- **残留（如实）**：硬链接（`realpath` 分不出）；判完之后链接被换（TOCTOU）；Pi 读工具的 NFD / 弯引号回退只在“给定名字不存在、变体存在”时有差；
+  shell 仍不是硬边界；裸名判定会让“参数恰好是受保护目录名”的命令被误拒（与原文字面兜底同一类，登记 todo）。
+- **怎么验**：`test/path-bypass.test.mjs` P1–P7 + D1–D5 + T1–T4 + N1/N2/N4 + M1/M2 + fail-closed（双向）+ S1–S5（结构：入口解析只有一处、
+  Pi/shell landing 只在 entry-path、`realpath.native` 只在 real-path、`decideWrite` 只收 brand、**状态字段只在 command-walk.ts 更新**、
+  S1 递归扫描 `src/**/*.ts` + S1b 活性自测）；reviewer 脚本 `reviewer/lifeos/f-zczrijefjxbh/0003/evidence/repro-*.mjs` /
+  `recheck-*.mjs` 改前红→改后绿；fail-closed 活性：摘掉判定 → fail-closed 用例红。
+
+- **范围与取舍（用户 2026-12-23 拍板）**：bash 判据是**廉价的第一道筛选**，不是边界；**正常场景挡得住即可**，
+  专门绕过不防（不追完备，不为了单个用例扩大解析器）。四件“正常人会打的字”已做：常见前缀词拆内层
+  （builtin/command/time/!/env/nice/timeout/nohup）、cwd 变更目标必须是字面路径（`cd d*` 拒）、
+  `bash -c` 选项按 getopt（`-o pipefail` 不把 pipefail 当命令串）、`mkdir` 簿记按真实语义（无 `-p` 父不存在不记；
+  `-m 755` 的 755 不是目录；未知选项拒）。未知名包装词 / `&` 后台 / `CDPATH` / `cd ~user` / `xargs` / `find -exec` /
+  glob 展开 → todo，不阻塞。
 
 ## 6d 生效性（D3）
 
