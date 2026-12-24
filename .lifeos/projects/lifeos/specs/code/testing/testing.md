@@ -10,10 +10,11 @@
 
 ## 2 条文
 
-### 2.1 隔离：写只入临时家目录，真实数据只读；mock 先断言命中
+### 2.1 隔离：写只入临时家目录，真实数据只读；临时目录在家内、要回收；mock 先断言命中
 
 - 规则：家目录用 `installHome`+`LIFEOS_HOME` 临时目录；真实用户会话/配置绝不写；route mock 需要一条"已命中"断言（防止模式写错打到真实接口）。
-- 依据：案例 C051、C039、C047（验证环境不干净 → 误改真实模型）。机器检查：现有 `test/*.test.mjs` 全部临时 home 模式。
+- 规则（回收与位置，2026-12-24 增）：临时目录**必须**落 `<LIFEOS_HOME>/tmp/<purpose>/<YYYYMMDD>/…`（由入口把 `TMPDIR` 指过去——C1 落地后为 `scripts/run-tests.mjs`）；**必须不**硬编码 `/tmp/...`；**必须不**留下无入口回收的临时目录（由入口收：wrapper 收 run 根 / `lifeos_reclaim` 按龄兜底）；新测试**应该**用 `tmpdir()` 而不是自写家内绝对路径。
+- 依据：案例 C051、C039、C047（验证环境不干净 → 误改真实模型）；2026-12-24 C563（`$TMPDIR` 31 万个 `lifeos-*` / ≈400GB / 9 天无人发现——规范只写了隔离、没写回收）。机器检查：现有 `test/*.test.mjs` 全部临时 home 模式；`test/run-tests-wrapper.test.mjs`（断言 TMPDIR/TMP/TEMP 指 run 根、成功删 run 根）；「`pnpm test` 后 `$TMPDIR` 零新增」为人工验收（feature G1）。
 
 ### 2.2 每个新接口至少一条非 2xx，断言 code/原因而非状态码
 
