@@ -23,9 +23,7 @@ Agent 本身是 `agents/<id>/` 根目录下的配置与能力，**不属于协�
 | 共享 workspace | `~/.lifeos/projects/workspace/` | 所有 Agent |
 | 共享 project | `~/.lifeos/projects/<pid>/` | 绑定该项目的所有 Agent |
 | feature | `~/.lifeos/projects/<pid>/features/<fid>/` | 绑定了该 project 的所有 Agent（`feature.json.members` 记谁参与了这个需求） |
-| **用户层** | `~/.lifeos/users/<uid>/` | **使用者本人**（不是 Agent，见 §4.2.1） |
-| **用户 × project** | `~/.lifeos/users/<uid>/projects/<pid>/` | 只属于该用户（与 Agent × project 同构） |
-| Agent × project | `~/.lifeos/agents/<id>/projects/<pid>/` | 只属于该 Agent（默认项目即 `workspace`，§4.4） |
+| Agent × project | `~/.lifeos/agents/<id>/projects/<pid>/` | 只属于该实体（默认项目即 `workspace`，§4.4）；**ai 与 human 同构**（§4.2.1） |
 | Agent × feature（Task） | `~/.lifeos/agents/<id>/projects/<pid>/features/<fid>/tasks/<NNNN>-<标题>/` | 只属于该 Agent，**且属于一个 feature**（§3.7 的四元组） |
 | Agent × feature（指针） | `~/.lifeos/agents/<id>/projects/<pid>/features/<fid>/` | 只属于该 Agent；**只是指针**（`sharedPath`），真东西在共享层 |
 | 会话 | Agent × project 下的 `sessions/` | 属于该 Agent × project |
@@ -42,24 +40,19 @@ feature 比 project 具体（一个 project 下很多需求），比单个 Agent
 
 会话与轮次是对话记录，不携带规范，只携带指针（§3.10）。
 
-### 4.2.1 用户层（用户 = 特殊的使用者，不是 Agent）
+**人（`kind:"human"`）与 AI 同构**：人实体的位置是 `agents/<id>/`，它的项目层就是 `agents/<id>/projects/<pid>/`（就是上表 Agent × project 那一行）——**没有按主体类型分开的第二套目录**（§4.2.1）。
 
-用户是**使用者本人**，不是 Agent：有自己的项目空间，但**没有对话能力**。
+### 4.2.1 人实体（human）
 
-- **位置**：`~/.lifeos/users/<uid>/`；一个家目录一个使用者（与 §3.7 的"单用户"约定同一语义）。
-- **与全局项目同构**：用户给 Agent 添加的每一个全局项目（`projects/<pid>/project.json`），
-  用户侧都有对应的一份 `users/<uid>/projects/<pid>/`。**`workspace` 也是其中之一**
-  （它本身就是全局项目，`project.json` 的 `id = workspace`）。
-- **没有 `sessions/`**：用户层**不提供**对话能力（不可协商）。用户与 Agent 的对话只发生在
-  `agents/<id>/projects/<pid>/sessions/`。
-- **只有四类内容（全部有现场消费方）**：`knowledge/`（成文笔记）、`daily/`（日记——用户层没有 Task，
-  这类内容落在层上）、`todo/`（用户自己的待办）、`tools/`（用户的工具登记）。
-- **刻意没有**：`tasks/`、`task-types/`（Task 属于 Agent × project，§3.7）；`memory/`
-  （用户记忆的物理位置仍是 `memory/user/<uid>/`，§3.11——再放一份就是第二处事实源）；
-  `specs/`、`cases/`、`flywheel.md`、`concept-space.md`（它们的作用是"被装配 / 被加载"，
-  而用户层**不参与** §4.3 的装配——放一份没人读的正是架构规范的陷阱）。
-- **单数语义**：`users/` 下只有一个目录。需要 uid 的代码**必须**从 `src/profile.ts` 的
-  `currentUserId` / `existingUserId` 两个导出取（见 §5.1 的注），**不得**在别处扫 `users/` 目录再取第一个来"碰运气"。
+**人 = `kind:"human"` 的实体**，与 AI 实体同构（协议 §3.7.2：人类与 AI 同一条规则，`kind` 只回答"是人还是 AI"）。
+
+- **位置**：`~/.lifeos/agents/<id>/`，与 AI 实体同一个根；项目层是 `agents/<id>/projects/<pid>/`——没有第二套目录。
+- **同样的结构**：`agent.json` / `identity.md` / `memory/` / `projects/<pid>/` 与各层内容（`specs/`、`cases/`、`flywheel.md`、`concept-space.md`、`tools/`、`todo/`、`features/<fid>/tasks/`）与 AI 实体同构。
+- **有 `sessions/`**：与 AI 实体同样的会话存储；差别只在**不跑模型**——只追加，由人（或代主人发言的通道）写入（§3.10.1）。
+- **照常装配**：装配对所有实体成立（§4.3）；只是产物是**给人看的那一份（界面 / 文档）**，不是 prompt。
+- **需要知道交互协议**：人按协议办事（Task、工作区、沉淀……），也**能收到其它 Agent 的消息**（派活的语义对人也成立；差别只在怎么开始）。
+- **读者是谁**：人实体的 `identity.md` 在界面身份区读取（`GET/PUT /api/agents/:id/identity`，`src/server.ts:1639-1656`；前端身份区 `frontend/src/views/AgentConfig.tsx:82`；装配图条目 `frontend/src/api/prompt-regions.ts:15-27`）；他的 `specs/`、`cases/` 等是同一份装配产物里给他自己看的那一份，不是"放一份没人读的"。
+- **唯一允许的分叉**：依赖「有模型在接受调度」的地方——回合 / running、回合收尾兜底、dispatch 启动方式、prompt 装配（§4.3）。其余（头像、名字、记忆、项目层、派活与回执的语义、装配的覆盖面）**不得**按 `kind` 分叉。
 
 **作用域**就是"谁必须遵守"：上表中的每一层，都是它下面内容的作用域。
 
@@ -85,11 +78,10 @@ Agent 本身
 - **冲突不自动覆盖**：停下，指出冲突的层，由用户裁决或修改原文件。
 - **顺序只决定阅读次序**，不决定谁覆盖谁。
 - **每个加载的文件记录来源路径**；没有来源的内容不能当成规范。
-- **用户层不参与本节加载顺序**（§4.2.1）：用户层不提供规范，也没有 `specs/`、`cases/`、
-  `flywheel.md`、`concept-space.md` 可加载。它的内容是使用者自己的记录（笔记 / 日记 / 待办 / 工具登记），
-  不是"谁必须遵守"的东西。
-- **作用域例外**：上一句是「上表中的每一层都是它下面内容的作用域」的**唯一例外**——用户层在 §4.2 表里，
-  但**不在**本节的加载顺序里；它自己的记录归属自己（用户），不构成对 Agent 的约束。
+- **每个实体只装自己那一份**：装配对所有实体成立。ai 实体的产物是 system prompt；人实体（`kind:"human"`）的产物是**界面 / 文档**（当前 Task、协议、他自己的 `specs/` / `cases/` 等，给人看），**不是 prompt**——这不是"不装配"，只是**读者与承载不同**。
+- **读者是谁**：ai 侧读者是该实体的模型（prompt）；人侧读者是**人自己**（界面 / 文档），不是"没有读者"。
+- **想让 Agent 遵守的条文，写到 Agent 那一层**（或更下方的共享层）；人那一层的条文是给人自己看的，不进入别人的装配。
+- **唯一允许按 `kind` 分叉的场景**：依赖「有模型在接受调度」的地方——回合 / running、回合收尾兜底、dispatch 启动方式、prompt 装配；其余不得按 `kind` 分叉（§3.7.2）。
 
 ### 4.4 workspace（默认项目）
 
@@ -123,30 +115,7 @@ Agent 本身
   tasks/             任务（只在 Agent × feature 层有，即 `features/<fid>/tasks/`，§6.5）
 ```
 
-**用户层的结构**（`users/<uid>/`，§4.2.1；**不是**协作层的完整拷贝）：
-
-```text
-users/<uid>/
-  user.json          用户实体（id / name / avatar / createdAt；唯一来源）
-  avatar-<rev>.<ext> 头像（有就落在这一层，不是子目录）
-  AGENTS.md          说明文件（§5.2）
-  projects/<pid>/    每个全局项目一份（**含 `workspace`**）
-    AGENTS.md
-    knowledge/       成文笔记
-    daily/           日记（用户层没有 Task，这类内容落在层上）
-    todo/            用户自己的待办
-    tools/           用户的工具登记
-```
-
-- **只有这四类内容**：`knowledge/`、`daily/`、`todo/`、`tools/`；
-- **没有** `sessions/`（不提供对话能力）、`tasks/`、`task-types/`（Task 属于 Agent × project）；
-- **没有** `memory/`（用户记忆仍在 `memory/user/<uid>/`，§3.11）、`specs/`、`cases/`、
-  `flywheel.md`、`concept-space.md`（用户层不参与 §4.3 装配，放一份没人读的是陷阱）；
-- **`userId` 的唯一来源**：`src/profile.ts` 的**两个导出**——
-  `currentUserId(home)`（**读**：实体不存在时按系统名派生一个 id，读路径的兜底）与
-  `existingUserId(home)`（**建**：`users/<uid>/user.json` 真的在才给，否则 `undefined`）。
-  任何需要 uid 的调用方**必须**从这两个之一取，**不得**在别处 `readdir(users/)`。
-  **建结构只用 `existingUserId`**：拿派生 id 去建目录会造出没有 `user.json` 的假用户。
+**人实体的结构同 Agent 本身与 Agent × project**（`agents/<id>/`，§4.1、§4.2.1、本节上方）——没有第二套目录规范。
 
 **feature 层在里面长这样**（共享层与 Agent 层**结构相同**，内容不同）：
 
@@ -175,7 +144,7 @@ features/                      ← 只在共享 project 层与 Agent × project 
 | `AGENTS.md` · `concept-space.md` · `flywheel.md` | **有** | 同其他层 |
 | `specs/` · `cases/` · `knowledge/` · `tools/` · `todo/` | **有** | 同其他层 |
 | `task-types/` | **无** | 它只在"能选任务类型的层"有（§5.1），feature 不定义任务类型 |
-| `memory/` | **无** | 记忆只有四层（§3.11：项目 / 用户 / Agent / Agent × project）；feature 不是其中一层 |
+| `memory/` | **无** | 记忆只有三个角色（§3.11：项目共享 / 实体 / 实体×项目）+ 一条读序（含「主人实体」一跳）；feature 不是其中一个角色 |
 | `project.json` | **无** | 它只在共享 project 层有（§5.3） |
 | `sessions/` · `tasks/` | **无** | 会话属于 Agent × project；Task 在 **`features/<fid>/tasks/`** 下（§6.5） |
 | `feature.json` | **有（它自己的）** | 这个需求的机器登记，与 `project.json` 同位置角色 |

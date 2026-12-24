@@ -1,17 +1,9 @@
-# 用户层（`users/`）
+# `users`（已退场）
 
-使用者的空间容器（协议 §4.2.1）。**一个家目录只有一个使用者**，所以这里只有一个 `<uid>/` 目录。
+这个目录**不再是一个协作层**。人 = `kind:"human"` 的实体，与 AI 实体同构，落在 `agents/<id>/`（协议 §4.2.1）。
 
-- `AGENTS.md`：这份说明；
-- `<uid>/`：使用者本人（`user.json` + 自己的项目空间）；每个 `projects/<pid>/` 下只有 `AGENTS.md` +
-  `knowledge/`、`daily/`、`todo/`、`tools/` 四样；**没有 `sessions/`、`tasks/`、`task-types/`、`memory/`**；
-- `<uid>/projects/workspace/`：默认项目的对应物（**在 `projects/` 下**，因为 `workspace` 本身就是全局项目）；
-- `<uid>/projects/<pid>/`：每个全局项目一份，目录名 = `projects/<pid>/project.json` 的 `id`。
+## 这里没有新内容
 
-## 这里没有什么
-
-- **不是 Agent 列表**：Agent 在 `agents/` 下。用户不是 Agent —— 没有对话能力，没有 `sessions/`。
-- **不是登录/多租户**：一个家目录一个使用者，接口不带 userId、无鉴权。
-- **不要扫目录取 uid**：uid 只从 `src/profile.ts` 的两个导出取 ——
-  `currentUserId`（**读**，实体不存在时派生）与 `existingUserId`（**建**，`user.json` 真在才给）。
-  `readdir(users/)` 取第一个是"碰巧只有一个"，不是"结构上只有一个"。
+- **不要往这里写新东西**：身份（`agent.json`）、头像（`avatar/`）、记忆（`memory/`）、项目层（`projects/<pid>/`）都在 `agents/<id>/`；
+- **不是实体清单**：实体（ai 与 human 同构）在 `agents/` 下；
+- **不是第二套目录规范**：结构与说明一律按 `layer-agent.md`、`layer-project.md` 那一份。
