@@ -1,28 +1,20 @@
-# 用户层（`users/<uid>/`）
+# 人实体（`agents/<id>/`，`kind:"human"`）
 
-这里是**使用者本人**的空间（协议 §4.2.1）。用户不是 Agent：有自己的项目，但**没有对话能力**。
+这里是**人实体**的根目录（协议 §4.2.1）。人与 AI 实体**同构**——同一个 `agents/<id>/` 根，同一套结构。
 
-- `user.json`：用户实体（`id` / `name` / `avatar` / `createdAt`）；身份的唯一来源（`src/profile.ts`）；
-- `avatar-<rev>.<ext>`：头像（有就落在这一层，不是子目录）；
-- `AGENTS.md`：这份说明；
-- `projects/<pid>/`：用户给 Agent 添加的每一个全局项目，各有一份（**含 `workspace`**），
-  见 `layer-user-project.md`。
+- `agent.json`：身份与默认值（`id` / `name` / `kind:"human"` / `avatar` / `createdAt`）；唯一来源；
+- `identity.md`：身份正文（读者是人自己——界面 / 文档，不是 prompt）；
+- `memory/`：自己的记忆；
+- `tools/`：自己的工具；
+- `projects/<pid>/`：各项目下的空间（含 `workspace`），结构同 `layer-project.md`。
 
-## 这里没有什么（每一条都有理由）
+## 与 AI 实体的差别（只有执行方式）
 
-- **没有 `sessions/`**：用户层不提供对话能力。对话只发生在 `agents/<id>/projects/<pid>/sessions/`。
-- **没有 `tasks/`、`task-types/`**：Task 属于 Agent × project。
-- **没有 `memory/`**：用户记忆的物理位置仍是 `memory/user/<uid>/`（§3.11）。
-- **没有 `specs/`、`cases/`、`flywheel.md`、`concept-space.md`**：用户层不参与 §4.3 的装配，
-  放一份没人读的是陷阱。
+- **不跑模型**：会话只追加（`sessions/` 同一套存储，§3.10.1）；没有回合 / running / 系统兜底；
+- **照常装配**：产物是给人看的那一份（界面 / 文档）；
+- **能收到其它实体的消息**（派活的语义对人也成立）。
 
-## 什么时候读
+## 这里没有什么
 
-- 需要在"用户自己的项目空间"里读写东西时（笔记、日记、待办、工具登记）；
-- 需要回答"用户在这个项目下有什么"的时候。
-
-## 怎么用
-
-- `projects/<pid>/` 的目录名 = 全局项目 `projects/<pid>/project.json` 的 `id`，与 Agent 侧的绑定目录名一致；
-- 需要 `uid` 时**从"读当前用户"那一条路径取**（`src/profile.ts` 的 `readProfile`），
-  **不要**扫 `users/` 目录再取第一个 —— 那是"碰巧只有一个"，不是"结构上只有一个"。
+- **没有第二套目录规范**：不另设项目根、记忆根与结构文件——一律用 Agent 那一份（`layer-agent.md`）；
+- **不设默认 Task**：人的会话只带占位指针（`f-default` + `0001`），不物化 `tasks/`（§3.10.1）。
