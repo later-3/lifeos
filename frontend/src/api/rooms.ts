@@ -56,6 +56,13 @@ export type RoomRecord = {
   speakMode: string;
   createdAt: string;
   archivedAt?: string;
+  /**
+   * 这个房间是哪个小组的讨论室（0006c1 的 `rooms.group_id`；NULL = 普通房间 → 字段缺席）。
+   *
+   * 0006c2：前端只拿它判「要不要显示『小组的讨论室』」——`api/group-mark.ts` 的 `groupIdOf` 是唯一判据；
+   * **不读成员**（组成员在 `group.json`，房间成员是显式名单，两者不同源）。
+   */
+  groupId?: string;
   members: RoomMember[];
 };
 
@@ -110,6 +117,8 @@ export type RoomListItem = {
   unread: number;
   /** 我的私聊未读**会话数**（R3-P2 · 0049/0050；与 `unread` 单位不同，**不相加**）。老快照/夹具没有 → 视为 0。 */
   dmUnread?: number;
+  /** 小组的讨论室（同 `RoomRecord.groupId`）：列表行也要显示小标，所以列表契约同列下发。缺 = 普通房间。 */
+  groupId?: string;
   unreadKnown: true;
 };
 

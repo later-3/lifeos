@@ -50,6 +50,7 @@ import { Button, EmptyState, IconButton, MicroButton } from "../design/ui";
 import { MessageSkeleton } from "../design/skeleton";
 import { AppIcon } from "../design/icons";
 import { LAYER_CLASS } from "../design/surface";
+import { ROOM_GROUP_LABEL, groupIdOf } from "../api/group-mark";
 import { MessageView } from "./Message";
 import { RoomMembersDrawer } from "./room-members-drawer";
 import { RoomMembersStack } from "./room-members-stack";
@@ -390,6 +391,13 @@ export function RoomView({ roomId, agents, profile, canAdmin, liveEvents, onRead
   }));
   const errors = Object.keys(presence.errors).map((agentId) => ({ agentId, name: agentOf(agentId)?.name ?? agentId }));
 
+  /*
+   * 小组的讨论室（0006c2）：`room.groupId` 非空才显示（0006c1 的列）。
+   * 判据只调 `groupIdOf`（与列表行、任务侧同一份）；**不列成员**——房间成员是显式名单，
+   * 与 `group.json` 不同源（任务书 §2 行 4：既有的成员渲染一指不动）。
+   */
+  const roomGroupId = groupIdOf(room);
+
   const topBar = (
     <header className="flex min-h-11 shrink-0 items-center gap-2 border-b border-line px-4 max-sm:pt-safe">
       <IconButton label="返回房间列表" onClick={onClose} data-testid="room-back">
@@ -397,7 +405,16 @@ export function RoomView({ roomId, agents, profile, canAdmin, liveEvents, onRead
       </IconButton>
       <div className="min-w-0">
         <h2 className="truncate text-body font-semibold text-ink-900" data-testid="room-title">{room?.title ?? "房间"}</h2>
-        <p className="truncate text-micro text-ink-500">房间 · {members.length} 位成员</p>
+        <p className="truncate text-micro text-ink-500">房间 · {members.length} 位成员
+          {roomGroupId !== undefined && (
+            <>
+              <span> · </span>
+              <span data-testid="room-group" data-group-id={roomGroupId}
+                title={`这个房间是小组的讨论室（${roomGroupId}）；小组成员见该 Task 目录的 group.json`}
+                className="text-ink-700">{ROOM_GROUP_LABEL}</span>
+            </>
+          )}
+        </p>
       </div>
       {/* 成员条（0017 → 0027 抽共享组件 room-members-stack，访客同款同形）：
           真 button —— 键盘 Enter/Space 免费，可访问名由组件内 aria-label 提供。

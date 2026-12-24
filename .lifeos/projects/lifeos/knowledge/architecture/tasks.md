@@ -66,6 +66,22 @@ POST /api/agents/:id/projects { path }
 | 追加 | `src/tasks.ts` `addTaskParticipant()` | 幂等；只改 `参与者：` 一行；老格式没有该行时**不自动改**，等人工决定 |
 | 触发 | `src/peer.ts` `deliverPeerCompletion()` | 与其他 Agent 的对话完成后，把对端写进发起方 Task 的参与者（Task 0015 · T13） |
 
+## 4.2 小组在界面上的三处显示（0006c2）
+
+组是 **task 的属性**（`group.json` 与 `task.md` 同目录，1:1）。界面只显示「有组」这一个指针，**不列成员**（C491：
+组一变界面就漂；成员永远以 `group.json` 为准）。三处判据都由前端一个纯函数给出
+（`frontend/src/api/group-mark.ts` 的 `groupIdOf` / `sameGroupOf`），字段缺/空串 → 整块不出现（不写「（无）」）。
+
+| 位置 | 文案 | 判据（前端消费的字段） |
+|---|---|---|
+| 会话头部 · 任务信息区（`header-meta` 行尾 chip） | `以小组完成 · 查看 group.json` | 会话行 `task.groupId` 非空 |
+| Room 列表行 / 房间头副标题 | `小组的讨论室` | `room.groupId` 非空（0006c1 的 `rooms.group_id`） |
+| 会话树里与**当前打开的会话**同组的行 | `同组` | 两行 `task.groupId` 非空且相等、且不是当前行自己 |
+
+**已知缺口（本文件写的时候就存在）**：`SessionRow.task.groupId` 目前**没有下发**
+（0006a 只加 `group.json` + 工具，0006c1 只碰 rooms）——前两处/第三处要等后端在会话行投影里加这个字段，
+前端不等它（容缺渲染），字段到位即显示。数据源事实见同目录 `session-rows` 相关文档与 `src/session-rows.ts`。
+
 ## 5 已知边界
 
 - **没有项目级的任务清单界面**：项目视图看不到"这个项目有哪些 Task"；查看任务靠 Agent（`lifeos_task_list`）或直接看目录。切换不需要界面——它属于对话。
