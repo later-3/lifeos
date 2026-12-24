@@ -17,7 +17,6 @@ import { closeGuestDb, openGuestDb } from "../src/guest/db.ts";
 import { createAgent } from "../src/agents.ts";
 import { ensureOwnerUser } from "../src/identity.ts";
 import { readAgent, writeAgent, ensureOwnerEntity } from "../src/agents.ts";
-import { writeProfile } from "../src/profile.ts";
 import { setRoomTurnDependencies } from "../src/rooms/scheduler.ts";
 import { setRoomTurnSession } from "../src/rooms/store.ts";
 

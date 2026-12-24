@@ -20,6 +20,7 @@ import {
   agentKindOf, archiveAgent, createAgent, ensureOwnerEntity, listAgents, listEntities, readAgent,
 } from "../src/agents.ts";
 import { ensureOwnerUser } from "../src/identity.ts";
+import { defaultProfileName } from "../src/profile.ts";
 import { checkHome } from "../src/home-check.ts";
 
 const AGENT = "lifeosagent";
@@ -114,7 +115,7 @@ test("A2：ensureOwnerEntity 幂等（连调两次一份目录），只建目录
   const first = await ensureOwnerEntity();
   assert.equal(first.created, true, "全新家目录第一次是 create");
   assert.equal(first.id, owner.id, "id = owner 用户 id");
-  assert.equal(first.name, owner.username);
+  assert.equal(first.name, await defaultProfileName(), "T3：新装默认名取系统名（不是占位 owner）");
 
   const dir = join(home, "agents", owner.id);
   // 0064：人实体有**自己的**骨架（identity/flywheel/specs/cases/memory），不再只有 agent.json；
@@ -129,8 +130,9 @@ test("A2：ensureOwnerEntity 幂等（连调两次一份目录），只建目录
   const record = await agentJson(owner.id);
   assert.equal(record.schemaVersion, 1);
   assert.equal(record.id, owner.id);
-  assert.equal(record.name, owner.username);
+  assert.equal(record.name, await defaultProfileName());
   assert.equal(record.kind, "human");
+  assert.equal(typeof record.createdAt, "string", "T3：新建 human 实体带 createdAt");
 
   const second = await ensureOwnerEntity();
   assert.equal(second.created, false, "第二次不是 create");

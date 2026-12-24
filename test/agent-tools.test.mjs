@@ -123,12 +123,13 @@ test("lifeos_agent_create：id 由 name 生成（中文名要求英文名）、�
     (await readdir(join(templateAgent, "projects", "workspace"))).sort(),
     "workspace 骨架与模板同构（AGENTS/concept-space/project/sessions/tasks/daily/cases/todo/memory）");
 
-  // identity.md：只有骨架，且标题结构与模板同构（## 身份 / ## 人格）
+  // identity.md（T3 · A2）：只有骨架；首行固定 `# 身份`、**不含名字**（名字唯一载体 = agent.json.name）
   const skeleton = await readFile(join(home, "agents", zh.details.id, "identity.md"), "utf8");
-  assert.match(skeleton, /^# Code Reviewer/, "骨架标题用 name");
-  assert.match(skeleton, /## 身份/, "标题结构与模板同构：身份");
+  assert.match(skeleton, /^# 身份$/m, "首行固定 `# 身份`");
+  assert.match(skeleton, /## 我是谁/, "标题结构与模板同构：我是谁");
   assert.match(skeleton, /## 人格/, "标题结构与模板同构：人格");
-  assert.match(skeleton, /- 名称：Code Reviewer/, "身份节含名称");
+  assert.doesNotMatch(skeleton, /- 名称：/, "identity.md 不含名字");
+  assert.doesNotMatch(skeleton, /Code Reviewer/, "名字不写进身份正文");
 
   // workspace/AGENTS.md：与模板同源的项目私有层指引（不是我发明的三行），且不写"出厂预置会话"这种不成立的话
   const workspaceGuide = await readFile(join(home, "agents", zh.details.id, "projects", "workspace", "AGENTS.md"), "utf8");

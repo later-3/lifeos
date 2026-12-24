@@ -22,6 +22,7 @@ import { ensureDefaultTask } from "./tasks.ts";
 import { ensureOwnerUser } from "./identity.ts";
 import { insertEntityOrigin, deleteEntityOrigin } from "./entity-origin.ts";
 import { ensureHumanSkeleton } from "./human-skeleton.ts";
+import { defaultProfileName } from "./profile.ts";
 
 /**
  * 实体种类（T1 · 0060）：`ai` = 助手（缺省），`human` = 人（owner / 将来的人用户）。
@@ -48,6 +49,11 @@ export type AgentDefinition = {
   archivedAt?: string;
   /** 图片头像（缺省 = 首字母色块）。写入唯一实现见 `src/avatar.ts`。 */
   avatar?: { kind: "image"; file: string; revision: number };
+  /**
+   * 创建时间（可选，T3 · A2）：只为存量 human 实体从旧档案回填，其它实体留空不伪造。
+   * 与 `project.json` 的 `createdAt` 同构——不是显示字段，是审计字段。
+   */
+  createdAt?: string;
   /**
    * 工具权限设置（Task 0072）： 额外开 admin 档工具， 关掉已有工具。
    * 缺省 = 按策略表（all 全有、admin 只有超级管理员）。
@@ -168,20 +174,16 @@ export async function ensureOwnerEntity(): Promise<{ id: string; name: string; c
     record = existing;
   } else {
     await mkdir(agentDir(owner.id), { recursive: true, mode: 0o700 });
-    // 继承链（Task 0001 · P0-D）：有 user.json 的 name 用之（真实显示名，迁移后仍在）→
-    // 否则 identity username（'owner'）——一次性继承，之后实体是唯一载体、user.json 停写 name。
-    let name = owner.username;
-    try {
-      const inherited = JSON.parse(await readFile(join(resolveHome(), "users", owner.id, "user.json"), "utf8")) as Record<string, unknown>;
-      if (typeof inherited.name === "string" && inherited.name.trim() !== "") name = inherited.name.trim();
-    } catch { /* 无 user.json / 坏 JSON：走 identity username */ }
-    record = { schemaVersion: 1, id: owner.id, name, kind: "human" };
+    // T3（A2）：新建 human 实体的显示名取系统名（`defaultProfileName`），不再回落到账号 username（"owner"）；
+    // 存量旧实体（name === "owner"）由迁移从旧档案一次性继承（migrations/users-id.ts）。
+    const name = await defaultProfileName();
+    record = { schemaVersion: 1, id: owner.id, name, kind: "human", createdAt: new Date().toISOString() };
     await writeAgent(record);
     created = true;
   }
   // 骨架（0064）：identity / specs / cases / flywheel / memory —— 幂等、create-only，
   // 已存在的一律不覆盖（用户改过的内容一个字都不动）。
-  await ensureHumanSkeleton(agentDir(owner.id), record.name);
+  await ensureHumanSkeleton(agentDir(owner.id));
   // （写操作闭环广播由 writeAgent 本体承担——Task 0006：避免双广播。）
   if (created) {
     // 写操作闭环（Task 0006 · architect 单次广播用例）：首建**恰一次** agents_changed——
@@ -194,13 +196,13 @@ export async function ensureOwnerEntity(): Promise<{ id: string; name: string; c
 export type CreateAgentInput = { name: string; description?: string };
 
 // 与模板 identity.md 同构（标题结构照搬；正文留给用户/Agent 填，不复制 Life Agent 的个人内容）
-const identitySkeleton = (name: string) => `# ${name}
+// T3（A2）：identity.md 不含名字（名字唯一载体 = agent.json.name）；首行固定 `# 身份`。
+const identitySkeleton = () => `# 身份
 
 （一句话：这个 Agent 是谁、长期负责什么。）
 
-## 身份
+## 我是谁
 
-- 名称：${name}
 - 角色：（待填）
 
 ## 人格
@@ -254,7 +256,7 @@ export async function createAgent(input: CreateAgentInput): Promise<
     // 仅 ai：createAgent 只建 ai（human 实体走 ensureOwnerEntity，不打 E1）。
     insertEntityOrigin(id, ensureOwnerUser().id);
     // identity.md = Agent 结构的一部分，**只装骨架**（用户没批准过"传身份内容"的入口——见 C029）
-    await writeFile(join(dir, "identity.md"), identitySkeleton(name), { encoding: "utf8", mode: 0o600 });
+    await writeFile(join(dir, "identity.md"), identitySkeleton(), { encoding: "utf8", mode: 0o600 });
     await ensureAgentLayer(dir);
     const workspace = join(dir, "projects", "workspace");
     await ensureAgentProjectLayer(workspace);

@@ -99,8 +99,10 @@ test("M2 继承：实体已存在且 name=owner → 迁移把 user.json.name 写
 
     const first = await runIdentityMigration(home, { ownerId: owner.id });
     assert.equal(first.entityNameInherited, true, "迁移把 user.json.name 继承进实体");
+    assert.equal(first.createdAtBackfilled, true, "T3：createdAt 从旧档案回填（其它实体不伪造）");
     const entity = JSON.parse(await readFile(join(agentsRoot, "agent.json"), "utf8"));
     assert.equal(entity.name, "小明", "实体不再是 owner（真机 M2 的核心）");
+    assert.equal(entity.createdAt, "2026-12-01T00:00:00Z", "T3：存量 human 实体 createdAt 有值");
 
     // 幂等：重复跑不改（实体已非默认名）
     const second = await runIdentityMigration(home, { ownerId: owner.id });

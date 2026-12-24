@@ -19,8 +19,7 @@ import { guestOwnedSessionIds } from "./guest/session-ids.ts";
 import { classifyFailure, type FailureKind } from "./failure.ts";
 import { readGlobalProject } from "./project-registry.ts";
 import { listTasks, localDateOfIso } from "./tasks.ts";
-import { agentKindOf, readAgent } from "./agents.ts";
-import { readProfile } from "./profile.ts";
+import { agentKindOf, listEntities, readAgent } from "./agents.ts";
 import { runningOf } from "./session-runtime.ts";
 import { sessionViewsOf } from "./session-views.ts";
 import { findSessionFile, pendingSessions, projectIdOfSession } from "./agent-host.ts";
@@ -679,7 +678,7 @@ type RowAssembly = {
    */
   owner: RowParticipant;
   /**
-   * 用户实体参与者（Task 0082；readProfile 三级回落恒返回形状）。
+   * 用户实体参与者（Task 0082；T6 · A2：改读 **human 实体**——`agents/<id>/agent.json`，不再读旧档案）。
    * 属主就是用户本人的实体（human 且 id 相同）时省——同一实体不重复第二个头像。
    */
   userParticipant: RowParticipant | undefined;
@@ -701,11 +700,12 @@ async function assemblyOf(agentId: string, projectId: string, now: number): Prom
   const entityKind = agentKindOf(ownerDef ?? {});
   const ownerAvatar = (ownerDef as { avatar?: RowAvatar } | undefined)?.avatar;
   const owner: RowParticipant = { kind: "agent", id: agentId, name: ownerDef?.name ?? agentId, ...(ownerAvatar !== undefined ? { avatar: ownerAvatar } : {}) };
-  // 用户实体（Task 0082）：一次组装读一次；属主就是用户本人时省（同一实体不重复第二个头像）。
-  const profile = await readProfile(resolveHome());
-  const userParticipant: RowParticipant | undefined = entityKind === "human" && owner.id === profile.id
+  // 用户实体（Task 0082；T6 · A2）：一次组装读一次 human 实体（`agents/<id>/agent.json`）；
+  // 属主就是用户本人时省（同一实体不重复第二个头像）；没有 human 实体 → 省略该参与者（不编）。
+  const human = (await listEntities()).find((item) => agentKindOf(item) === "human");
+  const userParticipant: RowParticipant | undefined = human === undefined || (entityKind === "human" && owner.id === human.id)
     ? undefined
-    : { kind: "user", id: profile.id, name: profile.name, ...(profile.avatar !== undefined ? { avatar: profile.avatar } : {}) };
+    : { kind: "user", id: human.id, name: human.name, ...(human.avatar !== undefined ? { avatar: human.avatar } : {}) };
   const running = new Map(runningOf(agentId).map((entry) => [entry.sessionId, entry] as const));
   const unread = new Map(
     // 未读带 `state`：失败与成功分别判断（Task 0005 · 2026-11-04）。

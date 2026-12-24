@@ -18,7 +18,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runIdentityMigration, findHumanOwnerIds } from "../src/migrations/users-id.ts";
+import { runIdentityMigration, findHumanOwnerIds, identityMigrationPending, previewIdentityMigration } from "../src/migrations/users-id.ts";
 import { activeMigrationScope, withMigrationScope } from "../src/migrations/scope.ts";
 import { ensureOwnerUser } from "../src/identity.ts";
 import { closeGuestDb, openGuestDb } from "../src/guest/db.ts";
@@ -252,6 +252,60 @@ test("CLI --scope=runtime 不传 owner-id：读 state 里已有 owner（不新�
     await flushLogs();
     await rm(home, { recursive: true, force: true });
   }
+});
+
+test("T2b：pnpm entities:migrate 已注册（package.json scripts）", async () => {
+  const pkg = JSON.parse(await readFile(join(process.cwd(), "package.json"), "utf8"));
+  assert.equal(typeof pkg.scripts["entities:migrate"], "string");
+  assert.match(pkg.scripts["entities:migrate"], /migrate-identity\.mjs/);
+});
+
+test("T2b CLI --dry-run：列清单且不写任何东西（目录/LEGACY/state 都不变）", async () => {
+  const home = await makeHome();
+  try {
+    const r = cli(["--dry-run", `--owner-id=${OWNER}`], home);
+    assert.equal(r.code, 0, r.stderr);
+    const out = outOf(r);
+    assert.equal(out.dryRun, true);
+    assert.equal(out.ownerId, OWNER);
+    assert.equal(out.users.action, "migrate");
+    assert.equal(out.users.from, "xu");
+    assert.ok(out.steps.some((step) => step.includes("users/xu")), JSON.stringify(out.steps));
+    assert.ok(existsSync(join(home, "users", "xu")), "--dry-run 不得改名");
+    assert.equal(existsSync(join(home, "users", "LEGACY-xu")), false, "--dry-run 不写指针");
+    assert.equal(existsSync(join(home, "state")), false, "--dry-run 不碰 state/");
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test("T2b CLI --apply 幂等：首跑 migrated，再跑 nothing", async () => {
+  const home = await makeHome();
+  try {
+    const first = cli(["--apply", `--owner-id=${OWNER}`], home);
+    assert.equal(first.code, 0, first.stderr);
+    assert.equal(outOf(first).users, "migrated");
+    assert.equal(outOf(first).createdAtBackfilled, true, "T3：存量 human 的 createdAt 回填");
+    const second = cli(["--apply", `--owner-id=${OWNER}`], home);
+    assert.equal(second.code, 0, second.stderr);
+    assert.equal(outOf(second).users, "skipped", "--apply 幂等（第二次 no-op）");
+    assert.equal(JSON.parse(await readFile(join(home, "agents", OWNER, "agent.json"), "utf8")).createdAt, "2026-12-01T00:00:00Z");
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test("T2b 启动 WARN 判据：identityMigrationPending 未迁→true，迁完→false（纯读）", async () => {
+  const home = await makeHome();
+  process.env.LIFEOS_HOME = home;
+  try {
+    const before = await identityMigrationPending(home);
+    assert.equal(before.pending, true);
+    assert.deepEqual(before.dirs, ["xu"]);
+    const preview = await previewIdentityMigration(home, { ownerId: OWNER, scope: "all" });
+    assert.equal(preview.entity.willInheritName, true, "实体名是占位 owner → 将继承");
+    assert.equal(preview.entity.willBackfillCreatedAt, true);
+    assert.equal(existsSync(join(home, "users", "xu")), true, "preview 不改盘");
+    await runIdentityMigration(home, { ownerId: OWNER, scope: "files" });
+    const after = await identityMigrationPending(home);
+    assert.equal(after.pending, false, "迁移完（users/ 只剩 ownerId）→ 不再 WARN");
+  } finally { await rm(home, { recursive: true, force: true }); }
 });
 
 test("库级：home 与 LIFEOS_HOME 不一致 → 抛错（防迁 A 写 B）", async () => {

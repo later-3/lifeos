@@ -6,7 +6,6 @@ import { pathExists, resolveHome } from "./home.ts";
 import { createApp } from "./server.ts";
 import { initLogs } from "./logging.ts";
 import { ensureMediaDir } from "./media.ts";
-import { backfillUserLayer } from "./user-layer-backfill.ts";
 import { backfillChildLinksOnce } from "./child-link-backfill.ts";
 import { syncCompactionSettings } from "./compaction-settings-file.ts";
 import { log } from "./logging.ts";
@@ -18,6 +17,7 @@ import { startScheduleRunner } from "./schedule-runner.ts";
 import { readSandboxConfig } from "./sandbox/wrap.ts";
 import { backfillPublicRoomSessions, backfillRoomProjects } from "./rooms/store.ts";
 import { backfillProjectOwner } from "./migrations/project-owner.ts";
+import { identityMigrationPending } from "./migrations/users-id.ts";
 
 const portArg = process.argv.find((arg) => arg.startsWith("--port="));
 const port = portArg === undefined ? 43120 : Number(portArg.slice("--port=".length));
@@ -89,9 +89,20 @@ try {
     details: { message: error instanceof Error ? error.message : String(error) },
   });
 }
-// 用户层回填（协议 §4.2.1 · Task 0035）：存量全局项目不会重走注册，所以这里补一次。
-// create-only、幂等；失败只留一条 warn（不阻断启动，home:check 会把缺口报出来）。
-await backfillUserLayer(home);
+// 身份迁移未完成检测（T2b · A2）：`users/` 下仍有非 owner 的旧目录时给一条启动 WARN。
+// 纯读（不建任何目录）；未迁移时提示先 `pnpm entities:migrate --dry-run` 看清单。
+try {
+  const pending = await identityMigrationPending(home);
+  if (pending.pending) {
+    const message = `身份迁移未完成：users/ 下仍有旧用户目录（${pending.dirs.join(", ")}）——先运行 pnpm entities:migrate --dry-run 看清单，确认后 --apply`;
+    console.warn(`⚠ ${message}`);
+    void log.warn("main", "startup", message, { details: { dirs: pending.dirs } });
+  }
+} catch (error) {
+  void log.warn("main", "startup", "身份迁移检测失败（不影响启动）", {
+    details: { message: error instanceof Error ? error.message : String(error) },
+  });
+}
 /*
  * 子边回填（Task 0005 · 跨 Agent 子树）：把历史派活关系补成父会话里的 `lifeos_child_link`。
  * 一次性（写标记，跑过就跳过）；幂等；失败只 warn —— 补边是**加速器**，不是启动前提：

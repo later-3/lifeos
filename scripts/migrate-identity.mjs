@@ -12,9 +12,12 @@ import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 const USAGE = `用法：
-  LIFEOS_HOME=<家目录> node scripts/migrate-identity.mjs [--scope=files|runtime|all] [--owner-id=<id>]
+  pnpm entities:migrate [--dry-run | --apply | --rollback] [--scope=files|runtime|all] [--owner-id=<id>]
+  （等价：LIFEOS_HOME=<家目录> node scripts/migrate-identity.mjs …）
 
-  --scope=files     只改 git 跟踪的文件：users/ 改名、user.json.id、LEGACY 指针、实体名继承。
+  --dry-run         只列清单（不写任何东西）；owner id 取文件侧的 human 实体（不读运行库）。
+  --apply           执行（与缺省相同）；重复跑是幂等 no-op。
+  --scope=files     只改 git 跟踪的文件：users/ 改名、user.json.id、LEGACY 指针、实体名继承/createdAt 回填。
                     **不读不写 state/、memory/**；owner id 取自 agents/<id>/agent.json（kind:"human"），
                     或用 --owner-id 显式给（仍要过文件侧校验）。
   --scope=runtime   只写运行数据：state/guest.db 的 entity_origin 回填（幂等）。
@@ -47,16 +50,22 @@ function parseArgs(argv) {
   let scope = "all";
   let ownerId;
   let rollback = false;
+  let dryRun = false;
+  let apply = false;
   for (const arg of argv) {
     if (arg === "--rollback") { rollback = true; continue; }
+    if (arg === "--dry-run") { dryRun = true; continue; }
+    if (arg === "--apply") { apply = true; continue; }
     if (arg.startsWith("--scope=")) { scope = arg.slice("--scope=".length); continue; }
     if (arg.startsWith("--owner-id=")) { ownerId = arg.slice("--owner-id=".length).trim(); continue; }
     fail(`未知参数：${arg}`);
   }
   if (!SCOPES.includes(scope)) fail(`--scope 只能是 files|runtime|all，收到：${scope === "" ? "（空）" : scope}`);
   if (ownerId === "") fail("--owner-id 不能为空");
+  if (dryRun && apply) fail("--dry-run 与 --apply 只能给一个");
+  if (dryRun && rollback) fail("--dry-run 只列迁移清单，不能与 --rollback 同时用");
   if (rollback && scope === "runtime") fail("--rollback 只回滚 files 段（目录改名），与 --scope=runtime 不兼容");
-  return { scope, ownerId, rollback };
+  return { scope, ownerId, rollback, dryRun };
 }
 
 async function main(argv) {
@@ -64,12 +73,12 @@ async function main(argv) {
     console.log(USAGE);
     return 0;
   }
-  const { scope, ownerId, rollback } = parseArgs(argv);
+  const { scope, ownerId, rollback, dryRun } = parseArgs(argv);
 
   const home = process.env.LIFEOS_HOME?.trim();
   if (home === undefined || home === "") fail("需要 LIFEOS_HOME 指向目标家目录");
 
-  const { runIdentityMigration, rollbackIdentityMigration, findHumanOwnerIds } =
+  const { runIdentityMigration, rollbackIdentityMigration, findHumanOwnerIds, previewIdentityMigration } =
     await import("../src/migrations/users-id.ts");
 
   if (rollback) {
@@ -98,7 +107,14 @@ async function main(argv) {
     if (owners.length > 1) fail(`state/guest.db 里有多个 owner（${owners.map((u) => u.id).join(", ")}）：不猜，请显式传 --owner-id`);
     return owners[0].id;
   };
-  const resolvedOwnerId = ownerId ?? (scope === "files" ? await ownerIdFromFiles() : await ownerIdFromRuntime());
+  const resolvedOwnerId = ownerId ?? (scope === "files" || dryRun ? await ownerIdFromFiles() : await ownerIdFromRuntime());
+
+  if (dryRun) {
+    // T2b（A2）：--dry-run 只列清单、不写任何东西（与 --apply 同一份判定口径）。
+    const preview = await previewIdentityMigration(home, { ownerId: resolvedOwnerId, scope });
+    console.log(JSON.stringify(preview, null, 2));
+    return 0;
+  }
 
   const stateBefore = existsSync(join(home, "state"));
   const usersBefore = listUserDirs(home);
@@ -124,6 +140,7 @@ async function main(argv) {
     from: result.from ?? null,
     to: result.to ?? null,
     entityNameInherited: result.entityNameInherited ?? false,
+    createdAtBackfilled: result.createdAtBackfilled ?? false,
     e1Backfilled: result.e1Backfilled,
     adoptedFrom: result.adoptedFrom ?? null,
     skipped: result.skipped ?? [],
