@@ -26,6 +26,10 @@
       "path": "privileged-actions/privileged-actions.md"
     },
     {
+      "id": "derived-resources",
+      "path": "derived-resources/derived-resources.md"
+    },
+    {
       "id": "retrospective",
       "path": "retrospective/retrospective.md",
       "required": false
