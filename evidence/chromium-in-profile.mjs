@@ -14,12 +14,12 @@ const profile = buildSandboxProfile({
 // sb 与 chrome profile 都是临时 scratch：mkdtemp 落 tmpdir()，跑完删
 const scratch = mkdtempSync(join(tmpdir(), "lifeos-chromium-"));
 const sbFile = join(scratch, "lifeos-chromium-profile.sb");
-writeFileSync(sbFile, profile);
-console.log("profile lines:", profile.split("\n").length, "->", sbFile);
 
 const FULL = "/Users/xulater/Library/Caches/ms-playwright/chromium-1234/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing";
 
 try {
+  writeFileSync(sbFile, profile);
+  console.log("profile lines:", profile.split("\n").length, "->", sbFile);
   const out = execFileSync("/usr/bin/sandbox-exec", ["-f", sbFile, FULL,
     "--no-sandbox", "--headless", "--disable-gpu",
     `--user-data-dir=${join(scratch, "chrome-profile")}`,

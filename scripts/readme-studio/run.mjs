@@ -29,6 +29,8 @@ const HERE = import.meta.dirname;
 const STORYBOARDS = join(HERE, "storyboards");
 // 原始录制/关键帧落家内 tmp 的日目录（<home>/tmp/readme-studio/<YYYYMMDD>/），按龄 reclaim
 const RAW = homeTmpDir("readme-studio");
+// --clean 删整个 purpose 目录（跨日一起清；契约见 AGENTS.md / 02-design #7）
+const RAW_PURPOSE = dirname(RAW);
 
 /* ── 极简 YAML 读取 ───────────────────────────────────────────────
  * 不引 js-yaml：storyboard 的结构是我们自己定的（name / size / steps / 一组标量），
@@ -515,10 +517,10 @@ function isMain() {
 }
 
 if (isMain()) {
-  // --clean：删原始录制/关键帧的家内 tmp 目录（保留成片 docs/images）
+  // --clean：删整个 purpose 目录 <home>/tmp/readme-studio（含前几天日目录；保留成片 docs/images）
   if (has("clean")) {
-    rmSync(RAW, { recursive: true, force: true });
-    console.log(`已清理：${RAW}`);
+    rmSync(RAW_PURPOSE, { recursive: true, force: true });
+    console.log(`已清理：${RAW_PURPOSE}`);
     process.exit(0);
   }
   // 只出关键帧：不录屏，用于调选择器（`--keys`）
