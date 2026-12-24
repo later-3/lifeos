@@ -429,3 +429,18 @@
   - **必须** 契约脚本红时先读**后端日志里的未处理异常**：UI 红常常只是症状（见 C527：固定 `.tmp` 并发写 → 500 → 点不到）。
 - 为什么：2026-12-22 Task 0006c2 实测——同一提交，系统 Chrome 下 45/48 帧红（0.06%–0.42%），
   基线提交复跑同样 45 帧；`test:ui` 的红来自后端 ENOENT（案例 C526 / C527 / C528）。
+
+### 2.38 夹具不得假设 tmpdir 在 git 仓外或真家目录外（必须）
+
+- 场景：用 `mkdtemp(tmpdir())` 造夹具，并断言「不在 git 仓内 / 没有 .git 祖先 / 不是真家目录」这类路径前提。
+- 本质：`pnpm test` 走 wrapper（`scripts/run-tests.mjs`），子进程 `TMPDIR=<LIFEOS_HOME>/tmp/tests/<YYYYMMDD>/run-*`；
+  而 `~/.lifeos` 本身是 git 仓、也是真家目录——于是 tmpdir 下的目录**在 git 仓内、在真家目录下**（C5）。
+- 规则：
+  - **必须** 需要「非 git 目录」时显式造形态（虚拟路径如 `/fake/not-a-repo`，或 `git init` 一个独立仓），不靠 `mkdtemp(tmpdir())` 碰运气；
+  - **必须** 断言路径不变量时用 `realpathSync` 归一（`/var` vs `/private/var` 的字符串差异曾让一条错误断言「碰巧通过」，直到 C5 暴露）；
+  - **必须** 需要「临时家目录不是真家目录」时给子进程合成 `HOME`（`seed-dev-home` Q2/Q4/Q5），真家目录拒绝用例（Q3/Q6）保留；
+  - **应该** git 向上发现由 wrapper 给子进程设 `GIT_CEILING_DIRECTORIES=runDir` 封顶（已有值用 `path.delimiter` 拼接保留），不把 TMPDIR 移出 `<home>/tmp`（C1 口径）。
+- 依据：2026-12-24 Task coder/lifeos/f-qaw5zxw33ft5/0007（C5）——C1 合并后全量门禁新增 209 红；
+  `GIT_CEILING_DIRECTORIES` 修掉 204 条 git 向上发现红，剩 5 条全是夹具路径前提失效
+  （`gitDirsOf` 沿文件系统找 `.git` 不认 ceiling / `seed-dev-home` 前缀防呆 / symlink 掩盖的断言）。
+  机器检查：`test/run-tests-wrapper.test.mjs` RT-8（真夹具：home 是 git 仓）与 RT-9（拼接/去重/空条目）。
