@@ -257,6 +257,9 @@ export function applyColumnMigrations(db: DatabaseSync): void {
   // `backfillRoomProjects()`（rooms/store，main.ts 启动时）回填 —— 回填要用 `readAgent`
   //（defaultProjectId 在 agent.json，不在库里），本模块不能 import agents（会成环）。
   ensureColumn(db, "rooms", "project_id", "TEXT");
+  // 房间的小组归属（0006c1）：NULL = 普通房间。**不 backfill、无 DEFAULT**：老房 `group_id`
+  // 迁移后全 NULL（R7），不给默认值；加列仍走唯一的 `ensureColumn`（幂等）。
+  ensureColumn(db, "rooms", "group_id", "TEXT");
   /*
    * 邀请码容器（R3 · Task 0055，设计 0010/07 §3 方案 A）：`rooms_json` 与 `allowed_json` 同形，
    * 一个邀请码可同时携带 Agent 与房间（**不再互斥**）。

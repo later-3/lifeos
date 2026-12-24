@@ -383,3 +383,30 @@ Hono 同名参数取值不按段，实测四个用例同红一个根因）。用
 房间私聊（与公屏）的入口在房间视图 `GET /api/rooms/:id/sessions`，**不在**访客左栏的普通列表里。
 0052 当时的"先不动"在 0070 显式取代；UT 用"普通邀请码访客 + 一条普通会话 + 一条房间私聊"，
 断言列表只回普通、房间入口仍可见、房主分支不回归；去掉该过滤必红。
+
+## 17 房间小组归属与归档（0006c1 · 2026-12-23）
+
+- **`rooms.group_id`（可空）**：`guest/db.ts:262` `ensureColumn(db, "rooms", "group_id", "TEXT")`——
+  **无 DEFAULT、不 backfill**，迁移后既有房 `group_id` 全 NULL（普通房间）；不写进 SCHEMA 的 CREATE TABLE
+  （同 `project_id` 先例，新库也跑 `applyColumnMigrations`）。
+- **建房 `POST /api/rooms`**：可选 `groupId`（缺省/`null` → NULL；非空字符串 trim；非法 → 400 `invalid_request`）；
+  **不校验组是否存在**（组是 task 的属性，room 侧不做跨模块校验）。`store.ts:949 createRoom` 写 `group_id`。
+- **`GET /api/rooms?groupId=`**：不传 = 全部；**空串 = 无组**（`group_id IS NULL`）；非空 = 该组。
+  过滤在 `store.ts:378 listRoomItems(viewer, {groupId})` 的 rooms SQL 里（仍 1 条查询）；列表项加可选 `groupId`
+  （非 NULL 才落键，老房形状不变）。**listRoomItems 不做可见性过滤（SQL 层也不做），调用方必须 filter**
+  （`GET /api/rooms` 的 `.filter(roomVisibleFilter(principal))`；0006c1 检视缺口①）。
+- **详情与读写闸**：`RoomRecord.groupId?` / `RoomListItem.groupId?` 均 NULL 不落键。
+  `store.ts:304 readRoom(roomId, {includeArchived?})`：**默认排除归档**（保 `publicInvite`「归档房省略」等
+  既有语义，backend 2.28）；读写分两列（0006c1 检视回修 · C552）：
+  读入口 `rooms/routes.ts:74 roomFor` 传 `includeArchived:true`（归档房仍可读详情/消息/状态/成员）；
+  写入口 `rooms/routes.ts:88 roomForWritable` = roomFor + 排除归档房（同 404 防探测）——用于 `/read`、
+  `/messages`、`/dm`（归档 = 只读）；`listRoomItems` SQL 保持 `archived_at IS NULL`。
+- **归档接口 `POST /api/rooms/:id/archive`**（`rooms/routes.ts:249`）：写 `archived_at`（列早就在，此前无写入点）。
+  `store.ts:1014 archiveRoom`（只在 `archived_at IS NULL` 写，幂等不刷首次时间）/ `:1029 restoreRoom`（清 NULL）。
+  **恢复 = `?restore=true`**（`false`/缺省 = 归档；其它值 400 `invalid_request`）；**不提供 DELETE**；
+  响应 `{room}` 与 `GET /api/rooms/:id` 共用 `rooms/routes.ts:96 roomDetailOf`。
+  权限 = **主人或房主并集**：`authorize/routes.ts:69` 进 `PRINCIPAL_SCOPED`（房间规则 9→10，`test/route-matrix.test.mjs`
+  计数同步）；处理器判 `isOwnerPrincipal(viewer.principal) || room?.ownerUserId === viewer.userId`，
+  不满足一律 403（房间在不在都 403，不泄存在性）；只有授权者路径可达 404。不新增事件类型（无消费方）。
+- **用例**：`test/room-group-archive.test.mjs`（R1–R7 + 失败路径；夹具先 `DROP COLUMN group_id` + 5 间老房
+  再重开服务验旧库迁移与幂等）。迁移带 DEFAULT 会把老行填成假归属：案例 C551（2026-12-23）。
