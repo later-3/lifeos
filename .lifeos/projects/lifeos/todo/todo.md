@@ -666,3 +666,23 @@
   事实：`ls ~/.lifeos/agents/*/skills/*/SKILL.md` → 11 篇；`grep -rn -i skill src/ --include=*.ts` → 6 条全是 memory runtime 路径；`src/agent-host.ts:272` 的 `agentDir` = `~/.lifeos/config`，那里没有 `skills/`；Pi 只扫 `~/.agents/skills/`、项目 `.agents/skills/`、agentDir 下的 `skills`（`pi-coding-agent/docs/skills.md`）。
   **修法**：`createHostedResourceLoader` 用 Pi 的 `skillsOverride` 合并四来源（Agent 层 / Agent×项目 / 共享项目 / 共享 workspace），同名先到先得 + collision 日志；`home-check` 加一条「SKILL.md 能解析出 name + description」（Pi 规则：无 description 不加载）。
   **判据**：新会话的 available_skills 能看到 Agent 层 skill；`/skill:name` 可用；摘掉 override → 用例必红。
+- [ ] #210（2026-12-22 · 0006c2 发现）**会话行投影缺 `task.groupId`：小组标记三处里两处等它**
+  事实：`group.json` 已在 0006a 落地（建 Task 自动生成），rooms 侧 0006c1 会给 `room.groupId`，但
+  `src/session-rows.ts` 的 `RowTask` 没有 group 字段 → 前端「以小组完成 · 查看 group.json」与「同组」在真机上恒不显示（容缺渲染，不是缺陷）。
+  **要做什么**：`RowTask` 加 `groupId?: string`（读 task 目录有无 `group.json`，**不读 members**——C491），
+  `GET .../tasks` 的 `TaskSummary` 同步加；前端已按此名消费（`frontend/src/api/group-mark.ts`）。
+  **判据**：造一个带 `group.json` 的 Task → 会话头部出现那一行；删掉 → 消失；`test:group` 之外补一条真后端 e2e。
+- [ ] #211（2026-12-22 · 0006c2 发现）**`src/agents.ts:75` 固定 `.tmp` 并发写 → `GET profile|entities` 偶发 500**
+  事实：慢盘上 `pnpm test:ui` 必红：`ENOENT: rename '...agent.json.tmp'`；基线提交同样复现（案例 C527）。
+  `src/atomic-file.ts:9-17` 已写明"临时名必须每 writer 唯一"，但 `agents.ts` 没走 `writeTextAtomic`。
+  **修法**：改用 `writeTextAtomic`（或临时名加 pid + 随机段）；补一条并发写用例（8 路并发不抛 ENOENT）。
+  **判据**：`pnpm test:ui` 在慢盘上不再红在启动；并发用例摘掉随机后缀 → 必红。
+- [ ] #212（2026-12-22 · 0006c2 发现）**首屏预算已超：main 230693 B > 230000 B（693 B），本次 +342 B**
+  事实：`node scripts/check-bundle-size.mjs` 在基线 `8070e7cd` 的工作区 = 230693 B；加上 0006c2 的小组标记后 = 231035 B。
+  **要做什么**：先决定口径（抬上限 / 真删 700+ B / 拆子树），抬上限要给出为什么是那个数（不许拍脑袋）。
+  **判据**：`pnpm check:size` 绿，且阈值变化有依据写进脚本头注。
+- [ ] #213（2026-12-22 · 0006c2 发现）**两条浏览器契约夹具缺 `participants`（0082 之后 0 行恒红）**
+  事实：`frontend/test/feature-label.mjs` 与 `header-strip.mjs` 的会话行夹具没有 `participants` → `ParticipantToken` 崩溃 → rows=0；
+  基线提交同样复现（案例 C528）。
+  **修法**：夹具补 `participants: [{ kind: "agent", id, name }]`；顺手 grep 其他还在造会话行的脚本。
+  **判据**：两条脚本在基线代码上绿；把 `participants` 从夹具删掉 → "夹具注入成功"断言必红。

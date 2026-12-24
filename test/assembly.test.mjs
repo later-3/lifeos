@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installHome } from "../src/home.ts";
 import { LIFEOS_TOOL_NAMES } from "../src/tool-policy.ts";
-import { buildPromptParts, createLifeOsPromptExtension, resolveModelChoice } from "../src/assembly.ts";
+import { buildPromptParts, claimSpecPath, createLifeOsPromptExtension, resolveModelChoice } from "../src/assembly.ts";
 import { createHostedResourceLoader, createSession, deleteSession, getSession } from "../src/agent-host.ts";
 import { SettingsManager, loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
 
@@ -21,7 +21,11 @@ async function freshHome() {
 test("两区装配：customPrompt=交互 harness、appendSystemPrompt=identity（内容来自文件）", async () => {
   const home = await freshHome();
   const parts = await buildPromptParts("lifeosagent", "workspace");
+  // 强断言（Task 0004 · S1）：原来只有 `/^<lifeos_identity>[\s\S]+<\/lifeos_identity>$/`——
+  // **把任何内容放进标签内部都绿**，无法证明 preamble 里到底有什么。现在钉住“第一行是什么、后面接谁”。
   assert.match(parts.customPrompt, /^<lifeos_identity>[\s\S]+<\/lifeos_identity>$/, "customPrompt = identity（占 preamble）");
+  assert.match(parts.customPrompt, /^<lifeos_identity>\n你是 Life Agent（id: lifeosagent；AI Agent）。Life OS 的默认 Agent\n\n# Life Agent/,
+    "第一行是 agent.json 基本信息，随后是 identity.md 正文（不只是“标签里非空”）");
   assert.match(parts.harnessSection, /交互 harness 协议/, "harness 区含协议正文（来自 protocol.md）");
   assert.match(parts.harnessSection, /## 协议目录说明 · AGENTS\.md/, "协议目录说明常驻");
   assert.match(parts.harnessSection, /## 说明文件索引/, "其他层只给说明文件索引");
@@ -184,4 +188,19 @@ test("before_agent_start 每次重新取 parts：Task 切换后下一轮 harness
   await handler(second);
   assert.match(second.systemPromptOptions.sections.lifeos_interaction_harness, /Task B/);
   assert.doesNotMatch(second.systemPromptOptions.sections.lifeos_interaction_harness, /Task A/);
+});
+
+test("规范去重按路径但认 label（Task 0008）：同路径不同层要能发现，不静默", () => {
+  const seen = new Map();
+  const first = claimSpecPath(seen, "/h/projects/workspace/specs/a/AGENTS.md", "共享 workspace");
+  assert.equal(first.load, true, "首次认领：加载");
+  assert.equal(first.conflictWith, undefined);
+
+  const same = claimSpecPath(seen, "/h/projects/workspace/specs/a/AGENTS.md", "共享 workspace");
+  assert.equal(same.load, false, "同一层再撞到：跳过");
+  assert.equal(same.conflictWith, undefined, "同 label 不算冲突（不是配置错）");
+
+  const other = claimSpecPath(seen, "/h/projects/workspace/specs/a/AGENTS.md", "Agent 默认 workspace");
+  assert.equal(other.load, false, "同一路径不同层：仍然只加载先到的");
+  assert.equal(other.conflictWith, "共享 workspace", "但要把先到者报出来（否则配错无声）");
 });

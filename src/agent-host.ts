@@ -59,6 +59,7 @@ import { activeScopeOf, activeTaskIdOf, setSessionScope, type SessionScope } fro
 import { pauseScheduleWake, settleScheduleLaunchFailed, settleScheduleTurn } from "./schedule-settle.ts";
 import { inviteRoleOf, readInvite as readGuestInvite } from "./guest/invites.ts";
 import { DEFAULT_FEATURE_ID, readFeatureTitle } from "./feature.ts";
+import { readTaskGroupId } from "./group.ts";
 
 /**
  * 会话允许的工具集（D2/C3）：**落盘**，恢复时读回。
@@ -296,7 +297,7 @@ export async function createHostedResourceLoader(input: {
 /**
  * 统一创建 Agent 会话（装配层，事实见 .lifeos/projects/lifeos/knowledge/architecture/agent.md §9.4）：
  * - agentDir = ~/.lifeos/config（Pi 由此读 models.json/auth.json/settings.json——界面里配的模型才真正生效）；
- * - customPrompt = identity（替换 Pi 默认“编码 agent”前言）+ harness 独立区；Pi 的 tools/rules 原样回填；
+ * - customPrompt = agent.json 基本信息一行 + identity（替换 Pi 默认“编码 agent”前言）+ harness 独立区；Pi 的 tools/rules 原样回填；
  * - tools = 全部 8 个内置工具（显式，不随隐式默认漂移）；Pi 的上下文文件读取已关闭（见 createHostedResourceLoader）；
  * - 新建会话：按优先级 A 显式选模型；恢复会话：不传 model，尊重会话内 model_change。
  */
@@ -2356,10 +2357,13 @@ export async function setSessionTask(agentId: string, sessionId: string, taskId:
    * 切完 Task 行上的 feature 名回退成裸 id，直到下一次刷新（0005 · P1-1 踩过同一个坑）。
    */
   const featureTitle = await readFeatureTitle(projectId, target.featureId);
+  // 0006c4：补丁里的 `task` 是整块替换 → groupId 也要跟着（无组/损坏缺席，不落键）。
+  const groupId = await readTaskGroupId(target.docPath);
   rowPatches().pushNow(agentId, sessionId, projectId, {
     task: {
       id: target.id, title: target.title, status: target.status, type: target.type, featureId: target.featureId,
       ...(featureTitle !== undefined ? { featureTitle } : {}),
+      ...(groupId !== undefined ? { groupId } : {}),
     },
   });
   return { ok: true, taskId };

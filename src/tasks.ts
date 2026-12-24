@@ -13,6 +13,9 @@ import { log } from "./logging.ts";
 import { readProjectManifest, sanitizeSegment } from "./projects.ts";
 import { ensureTaskSkeleton, skeletonText, ensureFeatureLayer, ensureFeatureRoot, ensureDefaultFeature } from "./project-skeleton.ts";
 import { appendFeatureTaskEntry } from "./features.ts";
+import { ensureTaskGroup } from "./group.ts";
+import { syncGroupIndex } from "./group-index.ts";
+import { withKeyedLock } from "./keyed-lock.ts";
 import { commitMainPaths, createTaskWorktrees, isGitRepo } from "./task-worktree.ts";
 import { taskDocRootOf } from "./task-doc-path.ts";
 import {
@@ -224,37 +227,16 @@ export async function nextTaskNumber(ctx: TaskContext, featureId: string = DEFAU
  *
  * 锁的粒度：`agent × project × feature` —— 不同 feature 的编号互不相干（协议 §6.5），不排队。
  */
-const numberLocks = new Map<string, Promise<void>>();
-
-/** 锁键：**整个文件只有这一处拼**（reviewer P1-R2：两把锁不同键 = 互不排队）。 */
+/** 编号锁的键：**整个文件只有这一处拼**（reviewer P1-R2：两把锁不同键 = 互不排队）。 */
 function numberLockKey(ctx: TaskContext, featureId: string): string {
   return `${ctx.agentId}\u0000${ctx.projectId}\u0000${featureId}`;
 }
 
-/** 在编号锁里跑一段工作（同一 `agent×project×feature` 串行）。 */
-async function withNumberLock<T>(key: string, work: () => Promise<T>): Promise<T> {
-  const prev = numberLocks.get(key) ?? Promise.resolve();
-  let release: () => void = () => undefined;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  /*
-   * 下一个等待者等的是「我这段跑完」，不是「结果值」：失败也要放行（否则后面永久卡住）。
-   *
-   * `next` **必须存下来**（reviewer P2-①）：上一版把 `prev.then(...)` 直接交给 `set()`，
-   * 然后拿 `gate` 去和 Map 里的值比较 —— 两者永远不是同一对象，`delete` 是死代码
-   * （实测 Map 跑完不归零）。注释承诺的“避免 Map 长成每 feature 一条常驻项”因此没生效。
-   */
-  const next = prev.then(() => gate, () => gate);
-  numberLocks.set(key, next);
-  await prev.catch(() => undefined);
-  try {
-    return await work();
-  } finally {
-    release();
-    // `delete` 只在两种情况下可能被调用：自己仍是尾节点（`next`），或**已经是唯一持有者**
-    // （初始时 Map 里没这一项，`next` 就是当前值，比较相等 → 删除；比之前那版多出的情形）。
-    if (numberLocks.get(key) === next) numberLocks.delete(key);
-  }
-}
+/**
+ * 在编号锁里跑一段工作（同一 `agent×project×feature` 串行）。
+ * 锁的实现只有一份（`src/keyed-lock.ts`）——分片索引的写也用它（键 = 被写分片的 agentId）。
+ */
+const withNumberLock = withKeyedLock;
 
 /**
  * **编号分配 + 落地**的唯一入口（reviewer P1-R2 / 架构师拍板：统一函数，不只改键名）。
@@ -460,6 +442,22 @@ async function materialize(ctx: TaskContext, input: {
   for (const docTemplate of input.docs) {
     await writeFile(join(doc, docTemplate.file), docSkeleton(docTemplate.title, docTemplate.sections), { encoding: "utf8", mode: 0o600, flag: "wx" })
       .catch(() => { /* 已存在：不覆盖 */ });
+  }
+  /*
+   * 小组（协议 §3.15 · Task 0006a）：每个新建 Task 自带 group.json（单成员、owner 就是组长）。
+   * - 写**文档根**（工作区里那份，与 task.md 同目录）；
+   * - 幂等：已存在就不动——用户改过的组不能被重建冲掉（G2）。
+   */
+  const ensuredGroup = await ensureTaskGroup({ taskDocDir: doc, ownerAgentId: ctx.agentId, name: input.title });
+  /*
+   * 分片索引（Task 0006b）：建 Task 的同时把这个组写进成员的索引；失败**不阻断**建 Task
+   *（group.json 已是事实，索引可 rebuild），原因进日志可见（backend 2.9）。
+   */
+  if (ensuredGroup.group !== undefined) {
+    const indexWarning = await syncGroupIndex({ agentId: ctx.agentId, projectId: ctx.projectId, featureId, taskId: id }, ensuredGroup.group);
+    if (indexWarning !== undefined) {
+      void log.warn("tasks", "materialize", "小组分片索引没更新（不阻断建 Task）", { agentId: ctx.agentId, projectId: ctx.projectId, details: { message: indexWarning } });
+    }
   }
   return {
     id, dirName: input.dirName, number: input.number, title: input.title,

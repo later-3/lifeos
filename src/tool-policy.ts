@@ -99,6 +99,11 @@ export const TOOL_POLICY: readonly ToolPolicy[] = [
   admin("lifeos_feature_create", "feature 跨 Agent（建一个跨 Agent 的需求）"),
   admin("lifeos_feature_add_member", "往需求里拉别的 Agent"),
   admin("lifeos_feature_add_task", "把别人的 task 登记进需求"),
+  // ── 小组（协议 §3.15）：读全员；写只有 task owner（判据在工具内，owner = 定位到的 task 所属 Agent）──
+  all("lifeos_group_show", "只读：看一个 task 的小组（Task 0006a）"),
+  all("lifeos_group_create", "改自己 task 的小组（组长 = task owner，写别人的 task → 工具内 403）"),
+  all("lifeos_group_list", "只读：读自己的分组分片（我在哪些组），不扫全库（Task 0006b）"),
+  admin("lifeos_group_rebuild", "扫全库重建分片索引；非 admin 只能重建自己参与的那份（工具内降级）"),
   // ── 定时（v10 §7）：自用 7 个 all；跨 Agent 1 个 admin ────────────────────
   all("lifeos_schedule_create", "给自己挂到点唤醒是默认能力；跨 Agent 是独立的 lifeos_schedule_other（admin 档、可授予）"),
   all("lifeos_schedule_list"),

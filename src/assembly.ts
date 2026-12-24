@@ -1,5 +1,5 @@
 // 系统提示装配与模型选择（2026-10-18 用户拍板，方案 E 定稿）：
-//  - customPrompt：identity.md → **替换 Pi 默认前言（preamble）**；
+//  - customPrompt：`agent.json` 基本信息一行（Task 0004 · S1）+ identity.md → **替换 Pi 默认前言（preamble）**；
 //  - harness：作为**独立自定义区域** `<lifeos_interaction_harness>`（经内联 extension 写入 systemPromptOptions.sections）；
 //  - Pi 的 `<tools>`/`<rules>` 由 extension 从「Pi 自己的默认渲染结果」原样抽取后回填——不手写、自动跟随 Pi 更新；
 //  - `<docs>`（Pi 文档指引）有意不保留。
@@ -18,7 +18,9 @@ import { readLimits, recordObservedToFile } from "./payload-limit.ts";
 import { resolveHome } from "./home.ts";
 import { readProjectManifest } from "./projects.ts";
 import { resolveTaskDocDir } from "./tasks.ts";
+import { listMyGroups } from "./group-index.ts";
 import { sharedFeatureDirOf } from "./feature.ts";
+import { agentKindOf, readAgent, type AgentDefinition } from "./agents.ts";
 
 export type ModelChoice = { defaultProvider: string; defaultModel: string; defaultThinkingLevel?: string };
 
@@ -92,6 +94,25 @@ export type SpecEntry = {
   required: boolean;
 };
 
+/**
+ * 规范路径去重（Task 0008）：同一份正文只处理一次；**同一路径被不同 label 认领时要能被发现**。
+ *
+ * 为什么单独一个纯函数：它是“静默丢层”的唯一拦截点——`specRoots` 里两层配到同一目录时，
+ * 旧写法（只 `has(path)`）会让后面那层无声失效。返回 `conflictWith` 交给调用方记日志，判定本身可穷举断言。
+ */
+export function claimSpecPath(
+  seen: Map<string, string>,
+  path: string,
+  label: string,
+): { load: boolean; conflictWith?: string } {
+  const prior = seen.get(path);
+  if (prior === undefined) {
+    seen.set(path, label);
+    return { load: true };
+  }
+  return prior === label ? { load: false } : { load: false, conflictWith: prior };
+}
+
 /** 读一层的 specs/index.json，返回规范条目（只允许本层目录内，防止索引越界）。 */
 async function readSpecEntries(root: string): Promise<SpecEntry[]> {
   const data = await readJson(join(root, "index.json"));
@@ -149,7 +170,7 @@ async function layerIndex(label: string, root: string): Promise<string[]> {
 /**
  * 装配（协议 §9）：
  * - 常驻：协议正文、协议目录说明；
- * - 规范：按 §4.3 顺序逐层追加（Agent × 项目 → 共享 workspace → 共享项目 → Agent × 项目 → Task），不覆盖、不扫描其他层；
+ * - 规范：按 §4.3 顺序逐层追加（共享 workspace → Agent 默认 workspace → 共享项目 → feature → Agent × 项目 → Task），不覆盖、不扫描其他层；
  * - 当前 Task：只加载指针指向的那一个的 `AGENTS.md`、`task.md` 与类型规则；
  * - 其余层只给说明文件索引。
  * identity.md 单独作为 customPrompt（Agent 本身）。
@@ -190,19 +211,35 @@ export async function buildPromptParts(agentId: string, projectId: string, taskI
   await pushFile("协议正文 · protocol.md", join(harnessRoot, "protocol.md"));
   await pushFile("协议目录说明 · AGENTS.md", join(harnessRoot, "AGENTS.md"));
 
-  // 规范：逐层追加，同一份正文只加载一次
+  // 规范：逐层追加，同一份正文只加载一次（通用 → 具体：共享先于私有）
   const specRoots: Array<{ label: string; root: string }> = [
     { label: "共享 workspace", root: join(sharedWorkspace, "specs") },
+    /*
+     * Agent 默认 workspace（Task 0008 · 2026-12-23）：`agents/<id>/projects/workspace/specs/` 是
+     * **这个 Agent 的跨项目规范/经验**——协议 §4.4 明写「Agent 跨项目的经验也放在这里」。
+     * 它此前不在 specRoots 里，于是“协议指定放这里”的规范在具体项目的会话里**读不到**（缺陷，不是取舍）。
+     *
+     * 位置：共享 workspace 之后、共享项目之前（通用 → 具体收窄）。
+     * `projectId === "workspace"` 时不加：那时它与「Agent × 项目 workspace」**指向同一个目录**，
+     * 同一份正文只能出现一次（§4.3）。
+     */
+    ...(projectId !== "workspace"
+      ? [{ label: "Agent 默认 workspace", root: join(agentDir, "projects", "workspace", "specs") }]
+      : []),
     ...(projectId !== "workspace" ? [{ label: `共享项目 ${projectId}`, root: join(sharedProject, "specs") }] : []),
-    { label: `Agent × 项目 ${projectId}`, root: join(projectDir, "specs") },
     /*
      * feature 层（Task 0064 补）：协议 §5.1 说 feature 层有 `specs/`，实际目录也有，
      * 但此前的 `specRoots` 只有四层（共享 workspace / 共享项目 / Agent×项目 / Task）——
-     * **写在 feature 里的规范没有任何 Agent 会看到**。位置按协议 §4.3 插在 Agent×项目之后、Task 之前。
+     * **写在 feature 里的规范没有任何 Agent 会看到**。
+     *
+     * 顺序（Task 0008 修对，2026-12-23）：按协议 §4.3 与「通用 → 具体」——feature 是**共享**的
+     * （`sharedFeatureDirOf`，一个需求下所有参与者可读），Agent × 项目 是**这个 Agent 私有**的，
+     * 所以 feature 在前。此前的数组把 feature 排在 Agent×项目之后，与协议和注释都不一致（存量漂移）。
      */
     ...(featureId !== undefined && featureId !== ""
       ? [{ label: `feature ${featureId}`, root: join(sharedFeatureDirOf(projectId, featureId), "specs") }]
       : []),
+    { label: `Agent × 项目 ${projectId}`, root: join(projectDir, "specs") },
   ];
 
   // 当前 feature（协议 §9）：只给路径提示，不注入 feature.json 正文（文件就是接口，agent 自己看）。
@@ -239,12 +276,24 @@ export async function buildPromptParts(agentId: string, projectId: string, taskI
    * 24.1 KB 的前端规范）。必读控制在「协作纪律 + 当前 Task」这个量级上。
    * 按需项靠两类东西驱动：①类型规则里的「开工先读」清单 ②Task 的《收尾》里写「读了哪几份规范」。
    */
-  const seenSpecs = new Set<string>();
+  const seenSpecs = new Map<string, string>();   // path → 先加载它的 label
   const onDemand: string[] = [];
   for (const { label, root } of specRoots) {
     for (const entry of await readSpecEntries(root)) {
-      if (seenSpecs.has(entry.path)) continue; // 同一份只处理一次（正文或索引行都算）
-      seenSpecs.add(entry.path);
+      const claim = claimSpecPath(seenSpecs, entry.path, label);
+      if (!claim.load) {
+        /*
+         * 同一份只处理一次（正文或索引行都算）。**label 不同别静默**（Task 0008 · reviewer 2026-12-23）：
+         * 按 path 去重本身是对的，但它会让“两层配到了同一目录”这种配置错误无声无息——
+         * 第一个 label 赢，没人知道第二层白加了。所以这里报一条，不阻断装配。
+         */
+        if (claim.conflictWith !== undefined) {
+          void log.warn("assembly", "specRoots", "两层指向同一份规范，只加载先到的那一层", {
+            details: { path: entry.path, loadedBy: claim.conflictWith, skippedBy: label },
+          });
+        }
+        continue;
+      }
       const topic = basename(resolve(entry.path, ".."));
       if (entry.required) {
         await pushFile(`规范 · ${label} · ${topic}`, entry.path);
@@ -287,13 +336,81 @@ export async function buildPromptParts(agentId: string, projectId: string, taskI
     ...index,
   ].join("\n");
 
-  // identity 占 preamble（Pi 默认“编码 agent”前言被身份取代）。
+  /*
+   * identity 占 preamble（Pi 默认“编码 agent”前言被身份取代）。
+   * 第一行是 `agent.json` 的基本信息（Task 0004 · S1）：name / id / kind / description ——
+   * 让模型先知道“我是谁”，identity.md 的详细说明排在它之后，**同在一个标签里**。
+   * 边界：`agent.json` 不存在（或损坏、缺 name）→ 这一行整段跳过 + warn，**不阻断装配**；
+   * **读失败也不得抛**：`readAgent` 会给旧字段做一次性写回，权限/磁盘问题会让它 reject，
+   * 而装配是每轮每个会话的必经路径——这里一抛 = 会话起不来（reviewer 2026-12-22 指出）。
+   * 吞掉但**留日志**（code/backend 2.9：catch 要么处理、要么升级为可观察）。
+   * 只取这四个字段，`tools` 等权限设置不进 preamble。
+   */
+  let identityReadFailed = false;
+  const definition = await readAgent(agentId).catch((error: unknown) => {
+    identityReadFailed = true;
+    void log.warn("assembly", "buildPromptParts", "读 agent.json 失败：身份基本信息跳过（不阻断装配）", {
+      agentId,
+      projectId,
+      details: { message: error instanceof Error ? error.message : String(error) },
+    });
+    return undefined;
+  });
+  const identityLine = definition === undefined ? undefined : identityLineOf(definition);
+  if (identityLine === undefined && !identityReadFailed) {
+    void log.warn("assembly", "buildPromptParts",
+      definition === undefined ? "agent.json 缺失：身份基本信息跳过（不阻断装配）" : "agent.json 缺 name：身份基本信息跳过",
+      { agentId, projectId });
+  }
+  /*
+   * 「你参与的小组」指针（Task 0004 · S2）：一行一个组，**只给 groupId + task 的 group.json 路径**，
+   * **不给成员**（C491：只给指针不给副本，组一变就不漂）。
+   * 数据源 = `listMyGroups`（与 `lifeos_group_list` 同一实现）；路径用 `resolveTaskDocDir` 还原（与 0006b P1 同一实现，不手拼）。
+   * 无组 / 分片不存在 / 分片损坏 → 整段不出现（规则 4/6）。
+   */
+  const groupsSection = await groupsPointerOf(agentId, projectId);
   const identity = await readText(join(agentDir, "identity.md"));
-  const customPrompt = identity === undefined || identity.trim() === ""
-    ? ""
-    : `<lifeos_identity>\n${identity.trim()}\n</lifeos_identity>`;
+  const identityBody = [identityLine, identity?.trim(), groupsSection]
+    .filter((part): part is string => part !== undefined && part !== "")
+    .join("\n\n");
+  const customPrompt = identityBody === "" ? "" : `<lifeos_identity>\n${identityBody}\n</lifeos_identity>`;
 
   return { customPrompt, harnessSection, sources };
+}
+
+/**
+ * `agent.json` → preamble 第一行（Task 0004 · S1）。格式**逐字**：
+ * `你是 <name>（id: <id>；<kind 措辞>）。<description>`；
+ * `description` 空 → 第二个句子整句省略（不留空行）；`kind` 措辞按 `agentKindOf`（唯一判据）：
+ * `human` → 「用户实体」，其余（含缺省）→ 「AI Agent」。
+ * `name` 不是非空字符串（坏文件）→ `undefined`，由调用方 warn——不往 prompt 里写 `你是 undefined`。
+ */
+function identityLineOf(definition: AgentDefinition): string | undefined {
+  const name = typeof definition.name === "string" ? definition.name.trim() : "";
+  if (name === "") return undefined;
+  const kind = agentKindOf(definition) === "human" ? "用户实体" : "AI Agent";
+  const head = `你是 ${name}（id: ${definition.id}；${kind}）。`;
+  const description = typeof definition.description === "string" ? definition.description.trim() : "";
+  return description === "" ? head : `${head}${description}`;
+}
+
+/**
+ * 「你参与的小组」段（Task 0004 · S2）。一行一个组：`- <groupId> @ <相对家目录的 group.json 路径>`。
+ * 只读索引（`listMyGroups`）、不扫全库；路径一律由 `resolveTaskDocDir` 还原，**不手拼**；
+ * 不输出成员（成员读 group.json）。无组 / 分片不存在 / 找不到 task 目录 → `undefined`（整段不出现）。
+ */
+async function groupsPointerOf(agentId: string, projectId: string): Promise<string | undefined> {
+  const { entries, shardExists } = await listMyGroups(agentId);
+  if (!shardExists || entries.length === 0) return undefined;
+  const home = resolveHome();
+  const lines: string[] = [];
+  for (const entry of entries) {
+    // 用**条目自己的 projectId**（分片是全项目全局的）：用会话的 projectId 会让别的项目的组静默消失。
+    const docDir = await resolveTaskDocDir({ agentId: entry.agentId, projectId: entry.projectId }, entry.taskId, entry.featureId);
+    if (docDir === undefined) continue; // 目录不在了（已删/工作区未建）→ 不写半截指针
+    lines.push(`- ${entry.groupId} @ ${relative(home, join(docDir, "group.json"))}`);
+  }
+  return lines.length === 0 ? undefined : `## 你参与的小组（路径相对 \`~/.lifeos\`）\n\n${lines.join("\n")}`;
 }
 
 /** 从 Pi 默认渲染结果中抽取具名段落（标签是 Pi 的公开契约："让后续能匹配更新"）。 */
