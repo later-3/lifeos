@@ -14,11 +14,13 @@ import { spawn } from "node:child_process";
 import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
-  diffKnownFailures, gitCeilingDirectoriesOf, loadKnownFailures, parseTapFailures,
-  prepareRunRoot, sweepOldTestDirs, testFilesOf, testsHomeOf,
+  gitCeilingDirectoriesOf, knownFailuresReportLines, loadKnownFailures, parseTapFailures,
+  prepareRunRoot, sweepOldTestDirs, testFilesOf,
 } from "./run-tests-core.mjs";
+// 家目录唯一实现（C4 收敛）：wrapper 不再有第二份 `testsHomeOf`。
+import { resolveHome } from "./home-tmp-core.mjs";
 
-const home = testsHomeOf(process.env);
+const home = resolveHome();
 const repoRoot = process.cwd();
 
 const sweep = sweepOldTestDirs(home, { olderThanDays: 1 });
@@ -52,7 +54,7 @@ function reportKnownFailures() {
     console.log("门禁红名单：读不到 tap 输出（子进程早期崩溃？），跳过新增红对比");
     return;
   }
-  const { failures, parsedOk } = parseTapFailures(tapText);
+  const { failures, parsedOk, truncated } = parseTapFailures(tapText);
   if (!parsedOk) {
     console.log("门禁红名单：tap 输出不含 TAP 头，跳过新增红对比");
     return;
@@ -64,16 +66,11 @@ function reportKnownFailures() {
     console.log(`门禁红名单：名单缺失（test/known-failures.txt），跳过对比；本次失败 ${failures.length} 条（清单见 ${tapLog}）`);
     return;
   }
-  const diff = diffKnownFailures(failures, loadKnownFailures(knownText));
-  if (diff.unknown.length > 0) {
-    console.error(`门禁红名单：新增红 ${diff.unknown.length}（名单外）：`);
-    for (const name of diff.unknown) console.error(`  ✖ ${name}`);
-  } else {
-    console.log(`门禁红名单：新增红 0（本次失败 ${diff.known.length} 条全在名单内）`);
-  }
-  if (diff.stale.length > 0) {
-    console.log(`门禁红名单：名单中 ${diff.stale.length} 条本次未失败（修复后请收窄名单）：`);
-    for (const name of diff.stale) console.log(`  - ${name}`);
+  const loaded = loadKnownFailures(knownText);
+  for (const line of knownFailuresReportLines({
+    failures, knownMap: loaded.known, truncated, duplicates: loaded.duplicates,
+  })) {
+    (line.stream === "stderr" ? console.error : console.log)(line.text);
   }
 }
 

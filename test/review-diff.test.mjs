@@ -105,6 +105,27 @@ test("P1·2 已合并的 worktree：diff 为空，不把 main 的前进算成待
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("P1·2b .gitignore 只忽略 tmp 内容（tmp/**）：exclude pathspec 不炸 add，tmp 仍不进 diff", async () => {
+  const { root, taskDir, wt } = makeTask(4);
+  try {
+    // R2 · 0002 检视补的第三种形态：`tmp/**` 只忽略内容、不忽略 tmp/ 目录本身——
+    // `check-ignore -q tmp` 判「未忽略」→ review.ts 会追加 `:(exclude)tmp/**`；
+    // 这条夹具证明该组合不触发 C560 同款「The following paths are ignored」错误（ reviewer 提出时未实测）。
+    writeFileSync(join(wt, ".gitignore"), "tmp/**\n");
+    writeFileSync(join(wt, "base.ts"), "export const a = 2\n");
+    mkdirSync(join(wt, "tmp"), { recursive: true });
+    writeFileSync(join(wt, "tmp", "probe.txt"), "// ignored content\n");
+
+    const { items } = await computeReviewDiff(taskDir); // 不抛即重点：add 报错会让这里直接炸
+    const worktree = items.find((i) => i.source.kind === "worktree");
+    assert.ok(worktree, "有 worktree 源");
+    assert.equal(worktree.files.some((f) => f.path === "tmp/probe.txt"), false, "被忽略的 tmp 内容不进 diff");
+    const byPath = Object.fromEntries(worktree.files.map((f) => [f.path, f]));
+    assert.equal(byPath["base.ts"].status, "modified", "正常改动仍计入");
+    assert.equal(byPath[".gitignore"].status, "added", ".gitignore 自身（未被忽略）仍计入");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("P1·3 中文路径：不转义、kind 归 doc", async () => {
   const { root, taskDir, wt } = makeTask(3);
   try {

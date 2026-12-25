@@ -456,12 +456,18 @@
   - **必须** 已知失败写在 `test/known-failures.txt`（受 git 管；TSV 三列：测试名<TAB>分类<TAB>原因；
     一行一条叶子测试名，与 node --test 输出逐字一致）；每条带分类与原因，修复后删行收窄名单；
   - **必须** wrapper（`scripts/run-tests.mjs`）跑完做**集合对比**并报「新增红 N（名单外）」；
-    名单中本次未失败的条目也要报出来（修复后收窄名单的依据）；不比总数——集合可逐名对账、
-    计数会漂；
+    名单中本次未出现的条目也要报出来（C4 修订：文案如实——可能是环境差异或已修复，
+    收窄名单前人工对照名单「分类/原因」列，不假设「没红 = 修好了」；实测：名单里 sandbox-nested
+    6 条在用户终端跑为绿，旧文案「修复后请收窄名单」会诱导误删行 → 下次沙箱跑变新增红 6）；
+    不比总数——集合可逐名对账、计数会漂；
+  - **必须** 静默点不静默（C4 · R8）：① TAP yaml 块超过扫描窗口（`TAP_SCAN_WINDOW = 200` 行）
+    没等到 `...` → 报超窗条数（suite 双计判定可能失真，请人工核对 tap.log）；
+    ② 名单重名（同名后者覆盖前者）→ 报重名清单请去重；
+    四类消息文案收敛在 `knownFailuresReportLines` 一处（wrapper 只打印，文案可单元断言）；
   - **必须** 名单缺失 / 非 TAP 输出时跳过对比并说明，不误报；对比不改退出码（退出码仍由测试决定）；
   - **必须不** 把「总数 = N」当门禁判据；也不为凑总数改测试或名单。
 - 依据：2026-12-25 Task coder/lifeos/f-qaw5zxw33ft5/0010（一切归家 C7）——
   V1 验收遗留（12 vs 11 差 1 无文件证据可核）；实现在 `scripts/run-tests-core.mjs`
-  （parseTapFailures / loadKnownFailures / diffKnownFailures）+ wrapper 双 reporter
+  （parseTapFailures / loadKnownFailures / diffKnownFailures / knownFailuresReportLines）+ wrapper 双 reporter
   （spec→stdout 给人、tap→runDir/tap.log 给机器）；机器检查：`test/run-tests-wrapper.test.mjs`
-  RT-10–16（转义还原 / suite 双计排除 / 名单内外与 stale / 名单缺失跳过）。
+  RT-10–18（转义还原 / suite 双计排除 / 超窗计数 / 名单内外与 stale / 重名告警 / 名单缺失跳过）。
