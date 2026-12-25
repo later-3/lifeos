@@ -111,7 +111,7 @@ export type PathRule = {
  * 的"加一行即生效"就是这条的机器判据：`pathPolicy(..., { rules })` 注入后判定变化，不改任何分支）。
  *
  * 每行与既有实现的对应关系（迁移来源，避免"顺手改语义"）：
- * - `config/state/users`：`/api/fs` 原来的"非主人不许碰家目录"与 `write-guard` 的 PROGRAM_ONLY；
+ * - `config`/`state`：`/api/fs` 原来的"非主人不许碰家目录"与 `write-guard` 的 PROGRAM_ONLY；
  * - `sessions`：`tool-guard` 原来的 `SESSIONS_SEGMENT`（**含主人**，程序专属）；
  * - `memory-runtime`：write-guard 的 PROGRAM_ONLY 四条（写坏 = 记忆丢失）；
  * - `memory`：新增只读行（agent 读自己的记忆），`self` = 该 `*` 等于自己的 agentId；
@@ -135,12 +135,6 @@ export const PATH_RULES: readonly PathRule[] = [
     allow: { owner: "rw", agent: "rw", guest: "none", none: "none" },
     channels: enforcedChannels(),
     why: "外部工具状态目录（agent-reach/gh/yt-dlp 的 HOME 重定向落点，Task 0084）：各工具互不干扰、统一在 Life OS 下；位置 state/ext/ 与 0085 包装层共用（具体度高于 state/**，匹配按具体度优先，表内顺序无关）",
-  },
-  {
-    id: "users", pattern: "users/**",
-    allow: { owner: "rw", agent: "none", guest: "none", none: "none" },
-    channels: enforcedChannels(),
-    why: "用户层（每用户的知识/日记/待办）：只有主人可读写",
   },
   {
     id: "sessions", pattern: "agents/*/projects/*/sessions/**",
@@ -514,10 +508,10 @@ export const WRITABLE_PREFIXES: readonly WritablePrefix[] = [
 /**
  * 规则派生只收**运行数据类**的规则——白名单，**默认不收**（架构师 2026-12-23 裁决；案例 C554）。
  *
- * 为什么不是"表里给了 rw 就派生"：`PATH_RULES` 里 `users` / `memory` 给 owner `rw`，说的是"主人**能改自己的资料**"——
- * 那是 `PUT /api/profile`、`lifeos_memory_*` 这些**特权通道**的事，不是"owner 这一轮的 `write` 工具能直写主区文档"。
+ * 为什么不是"表里给了 rw 就派生"：`PATH_RULES` 里 `memory` 给 owner `rw`，说的是"主人**能改自己的资料**"——
+ * 那是 `lifeos_memory_*` 这些**特权通道**的事，不是"owner 这一轮的 `write` 工具能直写主区文档"。
  * `config` / `state` / `ext-state` / `backup` 不同：它们是运行数据，主人经界面 / 工具直接落盘是常态。
- * 第一版按 rw 自动派生，owner 因此多出两处可写（`users`、各 Agent 的 `memory` 文档区——没被 `.gitignore` 忽略，旧判据 ⑤ 对它们是拒），
+ * 第一版按 rw 自动派生，owner 因此多出可写（各 Agent 的 `memory` 文档区——没被 `.gitignore` 忽略，旧判据 ⑤ 对它们是拒），
  * 绕过合并，文件还立刻出现在 `git status`。自己立的"加一行之前必须回答"第 3 问，派生行没答。
  *
  * 白名单 = 默认不收：将来新加一条 `rw` 划出行，**不会**自动变成主区的可写面；要进这张清单先回答那三问
@@ -525,9 +519,10 @@ export const WRITABLE_PREFIXES: readonly WritablePrefix[] = [
  *
  * 仍然派生而不抄写：`write-guard.test.mjs` A1 的口径「主人写 config 按表放行（owner: rw）」在运行数据上成立，加一条运行数据类的 `rw` 划出行可写面自动跟上。
  *
- * 明确不收的：`users`、`memory`（文档区，没被忽略——特权通道）；四条 `memory-runtime`（记忆库的运行时存储：走 `lifeos_memory_*`，
+ * 明确不收的：`memory`（文档区，没被忽略——特权通道）；四条 `memory-runtime`（记忆库的运行时存储：走 `lifeos_memory_*`，
  * 直写是"写坏 = 记忆丢失"；第二轮曾照交叉核对报告收过，按裁决去掉——对 owner 是比旧判据更严）；`worktree-marker`（注册标记，
  * 只由建工作区的动作写——它被忽略，不收是拍板的收紧）；`credentials-*`（家目录之外的绝对规则，判据 ④ 只管家目录仓）。
+ * （旧 `users` 规则已随 M4（A7）删除：`users/` 目录退场，规则成死条；`RUNTIME_DATA_RULES` 从未含它。）
  */
 export const RUNTIME_DATA_RULES: ReadonlySet<string> = new Set([
   "config", "state", "ext-state", "backup",

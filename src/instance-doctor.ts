@@ -369,9 +369,26 @@ export function runDoctor(world: DoctorWorld): DoctorReport {
   };
 }
 
-/** preflight 门：fail 阻断；warn（D5 在途分支 / D6 脏 main 等）只提示不阻断（02-design §五）。 */export function preflightAllows(report: DoctorReport): { ok: boolean; blockers: string[]; warns: string[] } {
-  const blockers = report.checks.filter((c) => c.state === "fail").map((c) => c.id);
+/**
+ * preflight 门：fail 阻断；warn（D5 在途分支 / D6 脏 main 等）只提示不阻断（02-design §五）。
+ *
+ * 0014① 自愈：D1「产物比进程新」是「刚 pnpm build 完、还没 restart」的**正常中间态**——bare restart
+ * 自己就会 build（buildRestartPlan 的 step 3），旧产物会在本次重启里被覆盖。所以当重启计划里
+ * **确实有 build 步骤**（`allowStaleBuild: true`，由调用方按 `bare && !skipBuild` 传入）时，这个
+ * 形态的 D1 fail 降为 warn 放行；**其它 fail（含非该形态的 D1）照旧阻断**。
+ * 不带 opts 的调用（doctor 工具）行为不变——仍报 fail，不全局降级。
+ */
+export function preflightAllows(report: DoctorReport, opts?: { allowStaleBuild?: boolean }): { ok: boolean; blockers: string[]; warns: string[] } {
+  const blockers: string[] = [];
   const warns = report.checks.filter((c) => c.state === "warn").map((c) => c.id);
+  for (const c of report.checks) {
+    if (c.state !== "fail") continue;
+    if (opts?.allowStaleBuild === true && c.id === "D1" && c.evidence.includes("产物比进程新")) {
+      if (!warns.includes("D1")) warns.push("D1");
+      continue;
+    }
+    if (!blockers.includes(c.id)) blockers.push(c.id);
+  }
   return { ok: blockers.length === 0, blockers, warns };
 }
 

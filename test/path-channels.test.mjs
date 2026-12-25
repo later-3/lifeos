@@ -56,7 +56,6 @@ const samples = () => ({
   state: join(home, "state", "guest.db"),
   // Task 0084：外部工具状态目录（agent/owner rw）——探针主体换成 guest 才有"应当被拒"的语义
   "ext-state": join(home, "state", "ext", "agent-reach", ".agent-reach", "config.json"),
-  users: join(home, "users", "u-1", "user.json"),
   sessions: join(home, "agents", "a", "projects", "p", "sessions", "x.jsonl"),
   // P3′：快照产物（sessions 原文与 config 的副本）——对 agent 一律 none
   backup: join(home, "backup", "pre-migration", "20261222-101500", "state", "guest.db"),

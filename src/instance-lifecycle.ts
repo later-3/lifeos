@@ -5,6 +5,7 @@
 // detached runner（进程死了编排不能死）。全部 IO 经 `RestartIo` 注入，UT 换 fake。
 import { LIFE_AGENT_ID } from "./tool-policy.ts";
 import { join } from "node:path";
+import { preflightAllows } from "./instance-doctor.ts";
 import type { DoctorReport } from "./instance-doctor.ts";
 
 export type RestartMode = "supervised" | "bare";
@@ -89,11 +90,12 @@ export async function executeRestart(io: RestartIo, input: { source: string; ski
   const plan = buildRestartPlan({ mode, skipBuild: input.skipBuild, source: input.source });
   const startedAt = io.now();
 
-  // —— 0 preflight ——
+  // —— 0 preflight ——（0014①：bare && !skipBuild 的计划里确有 build 步骤（step 3）→ D1「产物比进程新」
+  // 是「刚 build 完还没 restart」的正常中间态，放行；其余 fail 照旧阻断。warn 不阻断。）
   const report = io.runDoctor();
-  const failChecks = report.checks.filter((c) => c.state === "fail").map((c) => c.id);
-  if (failChecks.length > 0) {
-    return { ok: false, mode, plan, message: `preflight 不通过：${failChecks.join(",")} 是 fail（warn 不阻断）。先处理再重启。`, detail: report.summary };
+  const gate = preflightAllows(report, { allowStaleBuild: mode === "bare" && !input.skipBuild });
+  if (!gate.ok) {
+    return { ok: false, mode, plan, message: `preflight 不通过：${gate.blockers.join(",")} 是 fail（warn 不阻断）。先处理再重启。`, detail: report.summary };
   }
   if (input.dryRun) {
     return {

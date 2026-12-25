@@ -25,7 +25,7 @@ import ts from "typescript";
 import { installHome } from "../src/home.ts";
 import { createTask } from "../src/tasks.ts";
 import { decideWriteEntry, resetWriteGuardCaches, trackedFilesOf } from "../src/write-guard.ts";
-import { PATH_RULES, RUNTIME_DATA_RULES, WRITABLE_PREFIXES, grantedPrefixesOf, pathPolicy, writableAreaOf } from "../src/authorize/path.ts";
+import { PATH_RULES, RUNTIME_DATA_RULES, WRITABLE_PREFIXES, enforcedChannels, grantedPrefixesOf, pathPolicy, writableAreaOf } from "../src/authorize/path.ts";
 import { gitignoreIgnoresDir, ignoreStateOf } from "../src/snapshot.ts";
 
 const run = promisify(execFile);
@@ -366,7 +366,7 @@ const RUNTIME_PROBES = {
   backup: "backup/pre/x.db",
 };
 
-test("W6 规则派生是白名单（架构师裁决）：清单恰为四条运行数据规则、样本都被模板 .gitignore 忽略（第 3 问的机器判据）；users / memory / memory-runtime / worktree-marker 不收", async () => {
+test("W6 规则派生是白名单（架构师裁决）：清单恰为四条运行数据规则、样本都被模板 .gitignore 忽略（第 3 问的机器判据）；memory / memory-runtime / worktree-marker 不收（旧 users 规则已随 M4 删除）", async () => {
   assert.deepEqual([...RUNTIME_DATA_RULES].sort(), ["backup", "config", "ext-state", "state"], "清单恰为架构师点名的四条");
   assert.deepEqual(Object.keys(RUNTIME_PROBES).sort(), [...RUNTIME_DATA_RULES].sort(), "清单与样本一一对应（进一张就要加样本）");
   const { home } = await gitHome();
@@ -375,9 +375,9 @@ test("W6 规则派生是白名单（架构师裁决）：清单恰为四条运�
     await git(home, ["check-ignore", "-q", abs(home, rel)]);           // 非 0 会抛 = 没被忽略 = 不该派生
   }
   // 不收的，理由逐条写明：
-  //  - users / memory 的文档部分：没被忽略的文档区（旧判据 ⑤ 对它们是拒）。表里的 owner rw 说的是特权通道
-  //    （PUT /api/profile、lifeos_memory_*）能做什么，不是 owner 这一轮的 write 工具能直写主区
-  await assert.rejects(git(home, ["check-ignore", "-q", join(home, "users", "xu", "knowledge", "new.md")]), "users 没被忽略");
+  //  - memory 的文档部分：没被忽略的文档区（旧判据 ⑤ 对它们是拒）。表里的 owner rw 说的是特权通道
+  //    （lifeos_memory_*）能做什么，不是 owner 这一轮的 write 工具能直写主区
+  //  - 旧 users 规则已随 M4（A7）删除（users/ 退场，规则成死条）——白名单里从未含它
   await assert.rejects(git(home, ["check-ignore", "-q", join(home, "agents", "a", "memory", "new.md")]), "memory 的文档部分没被忽略");
   //  - 四条 memory-runtime：被忽略（旧判据 ④ 对 owner 放行过），但记忆库的运行时存储走 lifeos_memory_*，直写 = 写坏记忆——按裁决对 owner 收紧
   for (const rel of ["agents/a/memory/coder/data/memos.db", "agents/a/projects/p/memory/coder/data/memos.db", "projects/p/memory/coder/data/memos.db", "memory/xu/data/memos.db"]) {
@@ -387,9 +387,11 @@ test("W6 规则派生是白名单（架构师裁决）：清单恰为四条运�
   for (const rel of ["users/xu/knowledge/new.md", "agents/a/memory/new.md", ".lifeos-worktree.json", "~/.ssh/id_rsa"]) {
     assert.equal(writableAreaOf(OWNER, abs(home, rel), { home }), undefined, `${rel}：owner 也不可写`);
   }
-  // 活性：把 users 塞回清单 → owner 立刻可写。拦住它的是这张白名单，不是别处
+  // 活性：把 users 塞回清单（注入合成规则模拟"规则又存在"）→ owner 立刻可写。拦住它的是这张白名单，不是别处。
+  // （M4 后 PATH_RULES 里已无 users 规则——注入而非引用死条，白名单的闸门语义不变。）
+  const usersRule = { id: "users", pattern: "users/**", allow: { owner: "rw", agent: "none", guest: "none", none: "none" }, channels: enforcedChannels(), why: "合成规则：仅活性用" };
   const withUsers = new Set([...RUNTIME_DATA_RULES, "users"]);
-  assert.equal(writableAreaOf(OWNER, abs(home, "users/xu/knowledge/new.md"), { home, runtimeRules: withUsers })?.id, "rule:users");
+  assert.equal(writableAreaOf(OWNER, abs(home, "users/xu/knowledge/new.md"), { home, rules: [...PATH_RULES, usersRule], runtimeRules: withUsers })?.id, "rule:users");
 });
 
 test("A5 owner 轮不回退、也不放宽（交叉核对 D1）：users 与 agents/<a>/memory 这类没被忽略的文档区 → 拒；config → 允许", async () => {
