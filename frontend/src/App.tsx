@@ -6148,7 +6148,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               <div data-testid="user-rows" className="shrink-0 border-b border-nav-line px-2 pb-2 pt-1">
                 <p className="px-1 pb-1 text-micro font-medium text-nav-muted">用户</p>
                 <div className="space-y-0.5">
-                  {/* 显示名 = 实体 name（载体唯一，P0-D）；「· 我」由后端下发的 isSelf 决定（P0-B，不比 id 不猜前缀）。 */}
+                  {/* 显示名 = 实体 name（载体唯一，P0-D）。自我小标已删（0008：A 线后用户就是普通实体，名字 = xu）；静态门禁禁止它回流。 */}
                   {entities.filter((entry): entry is Agent & { kind: "human" } => entry.kind === "human").map((entry) => (
                     <Row key={entry.id} testId={`user-row-${entry.id}`} selected={agent?.id === entry.id}
                       onClick={() => void selectHuman(entry)}>
@@ -6157,10 +6157,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                         <UserAvatar profile={{ id: entry.id, name: entry.name, avatar: null }} size={22} />
                         <AvatarBadge kind="human" size={22} />
                       </span>
-                      <span className="min-w-0 flex-1 truncate">
-                        {entry.name}
-                        {entry.isSelf === true && <span className="ml-1 text-micro text-nav-muted">· 我</span>}
-                      </span>
+                      <span className="min-w-0 flex-1 truncate">{entry.name}</span>
                     </Row>
                   ))}
                 </div>

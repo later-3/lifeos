@@ -6,7 +6,8 @@
  *
  * 1. **A1 无硬编码**：左栏范围内（限定 App.tsx + guest-owner-group.tsx 两个文件——**不扫全仓**，
  *    `run-facts.ts:254` 的消息署名兜底「我」是 D12b 域的合法存在）不出现硬编码的「我」显示名；
- * 2. **A1 实体名 + 小标**：owner 行读 `{entry.name}`、小标由 `isSelf === true` 驱动（P0-B：后端算，前端不比 id）；
+ * 2. **A1 实体名**：owner 行读 `{entry.name}`（P0-D）；「· 我」小标已删（0008：A 线后用户就是普通实体，
+ *    名字 = xu），isSelf 仍由后端下发（API 契约不变），UI 不再使用；
  * 3. **A5 容器顺序**：`user-rows` 在 `agent-rows` **之前**（视觉第一的静态保证）且两个 testid 都存在
  *    ——选「顺序断言」而不是只断「testid 仍在」：**重排容器正是 A1 活性想抓的形状**，
  *    只断存在会漏掉「有人把用户段挪回底部」这种回归；结构大改（组件化拆文件）时本条随测试维护。
@@ -20,7 +21,7 @@ import assert from "node:assert/strict";
 const APP = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 const GROUP = readFileSync(new URL("../src/views/guest-owner-group.tsx", import.meta.url), "utf8");
 
-test("左栏无硬编码「我」显示名（限定 App.tsx + guest-owner-group.tsx；小标「· 我」除外）", () => {
+test("左栏无硬编码「我」显示名（限定 App.tsx + guest-owner-group.tsx）", () => {
   // name: "我"（UserAvatar 的 profile 硬编码，F2 原状）
   assert.equal(/name:\s*"我"/.test(APP), false, "App.tsx 不得出现 name: \"我\"");
   // 行文本「我」（<span …>我</span> 的旧形状，F2 原状）
@@ -28,10 +29,10 @@ test("左栏无硬编码「我」显示名（限定 App.tsx + guest-owner-group.
   assert.equal(/truncate">\s*我\s*</.test(GROUP), false, "guest-owner-group.tsx 同一口径");
 });
 
-test("owner 行读实体名 + 「· 我」由 isSelf 驱动（P0-B/P0-D）", () => {
+test("owner 行读实体名（P0-D；「· 我」小标已删，UI 不再用 isSelf）", () => {
   assert.match(APP, /\{entry\.name\}/, "owner 行显示名必须读实体 name");
-  assert.match(APP, /entry\.isSelf === true/, "小标必须由后端下发的 isSelf 驱动");
-  assert.match(APP, /· 我/, "小标文案存在");
+  assert.doesNotMatch(APP, /· 我/, "「· 我」小标不得再出现（0008 删除）");
+  assert.doesNotMatch(APP, /entry\.isSelf === true/, "UI 不得再消费 isSelf（后端契约保留）");
 });
 
 test("A5 容器顺序：user-rows 在 agent-rows 之前（视觉第一的静态保证）且两个 testid 都存在", () => {

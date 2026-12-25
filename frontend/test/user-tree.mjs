@@ -8,7 +8,7 @@
  *   node frontend/test/run-isolated.mjs frontend/test/user-tree.mjs
  *
  * 五断言（对应 01-background 验收）：
- * - A1 owner 行视觉第一（几何：user-row 的 y < agent-rows 首按钮的 y）+ 实体名 + 「· 我」
+ * - A1 owner 行视觉第一（几何：user-row 的 y < agent-rows 首按钮的 y）+ 实体名（「· 我」小标已删，0008）
  *      + **无硬编码**（node 侧 fs grep App.tsx：`name: "我"` 与 `>我<` 均不得出现）；
  * - A2 访客（小明，scopes=[a1]）展开 → `guest-owner-agent` 恰 1 个且 data-agent-id="a1"；
  * - A3 **egress**：mock 的会话索引里**故意注入**一条越权行（小明 × a2）——树中不得出现
@@ -126,7 +126,7 @@ await page.goto(APP, { waitUntil: "networkidle" });
 await page.waitForSelector('[data-testid="user-rows"]', { timeout: 15000 });
 await page.waitForSelector('[data-shot-mask="agent-rows"] [role="button"]', { timeout: 15000 });
 
-/* ── A1 owner 行视觉第一 + 实体名 + 「· 我」 + 无硬编码 ── */
+/* ── A1 owner 行视觉第一 + 实体名 + 无硬编码（「· 我」小标已删，0008）── */
 {
   const ownerRow = page.locator('[data-testid="user-row-u-owner"]');
   const firstAgentButton = page.locator('[data-shot-mask="agent-rows"] [role="button"]').first();
@@ -136,11 +136,11 @@ await page.waitForSelector('[data-shot-mask="agent-rows"] [role="button"]', { ti
     ownerBox !== null && agentBox !== null && ownerBox.y + ownerBox.height <= agentBox.y,
     ownerBox === null || agentBox === null ? "盒缺失" : `owner.y=${Math.round(ownerBox.y)} agent.y=${Math.round(agentBox.y)}`);
   const label = await ownerRow.innerText();
-  check("A1b owner 行 = 实体名「xu」+「· 我」小标", label.includes("xu") && label.includes("· 我"), label.replace(/\n/g, " | "));
-  // 硬编码 grep（node 侧 fs，全 App.tsx 源码）：显示名的「我」只允许出现在小标「· 我」里
+  check("A1b owner 行 = 实体名「xu」（「· 我」小标已删，不得再出现）", label.includes("xu") && !label.includes("· 我"), label.replace(/\n/g, " | "));
+  // 硬编码 grep（node 侧 fs，全 App.tsx 源码）：显示名不允许硬编码「我」
   const appTsx = readFileSync(join(process.cwd(), "frontend/src/App.tsx"), "utf8");
   const hardcoded = [/name:\s*"我"/.test(appTsx), />\s*我\s*</.test(appTsx)].filter(Boolean).length;
-  check("A1c App.tsx 无硬编码「我」显示名（小标除外）", hardcoded === 0, `命中 ${hardcoded} 处`);
+  check("A1c App.tsx 无硬编码「我」显示名", hardcoded === 0, `命中 ${hardcoded} 处`);
 }
 
 /* ── A2/A3 grants 白名单（含越权 egress）── */
