@@ -204,6 +204,14 @@ export function ruleWriteRootsOf(input: SandboxProfileInput): string[] {
   if (input.subject.kind === "owner" || input.subject.kind === "agent") {
     roots.push(resolve(input.lifeosHome, "tmp"));
   }
+  // 参考克隆根（协议 §5.4）：写守卫层已放行 `reference/**`（authorize/path.ts 的
+  // WRITABLE_PREFIXES:reference，"外部参考克隆的唯一根"）——沙箱层必须同口径（tmp 同款理由，
+  // S17/P0 先例），否则 Agent 会话里 `git clone` 到 `~/.lifeos/reference/` 永远 EPERM
+  // （0015 实测，2026-12-25：策略层放行、seatbelt 拒，参考根对 Agent 整体不可用）。
+  // guest/none 不给（与 tmp 同：对 reference 无写权利）。
+  if (input.subject.kind === "owner" || input.subject.kind === "agent") {
+    roots.push(resolve(input.lifeosHome, "reference"));
+  }
   return [...new Set(roots.map((root) => canonical(root)))];
 }
 
