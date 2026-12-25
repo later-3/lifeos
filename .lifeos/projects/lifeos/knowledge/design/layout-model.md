@@ -200,6 +200,7 @@ type SettingEntry = {
 
 - 助手列 = AI 助手行（`data-shot-mask="agent-rows"`）+ 底部「用户」段（`data-testid="user-rows"`，**容器之外**——6 个"第一个助手行"锚点依赖该容器首行是助手）。
 - 数据源：`GET /api/entities`（owner-only 实体名册，ai+human）；`agents`（老消费点）由它**一处派生**（filter kind==="ai"）。缓存键 `lifeos.entities`（老 `lifeos.agents` 不迁移，缺 kind 按 ai）。
-- 用户行：显示名恒「我」（T4a 的 human 只有 owner 本人；出现非本人 human 时要后端下发 isSelf，不猜 id）；无 actions（配置/删除是 AI 行语义）。
-- 点用户行 = `selectHuman`：合成 workspace 组（`GET /api/agents/:id/sessions`）+ 开最新会话；**无项目语义**；发消息走 `sendHumanText`（T2 透传：201 transport:"human"，无事件无回合，不进 busy/streaming）。
+- 用户行：显示名 = 实体 name（载体唯一 P0-D；「· 我」小标已删 0008）；无 actions（配置/删除是 AI 行语义；人不可归档——`archiveAgent` 对 human 返回 400 `human_entity`）；状态 = 未读/失败两格（`humanStatus` 丢弃 running——人不跑模型，§3.10.1）。
+- 点用户行 = `selectHuman`（与助手行同构；0013 撤销 T10 曾有的「跳设置改名」特例——§3.14 用户也是 Agent）：与 Agent **完全相同的取数**（`GET /api/agents/<id>/groups` → 分组/会话，项目同语义；0003 起，不再合成 workspace 单组）→ 开最新会话，无会话草稿态；发消息走 `sendHumanText`（T2 透传：201 transport:"human"，无事件无回合，不进 busy/streaming）。
+- 改名入口：设置 → 身份 → 我（`MeSection`，owner 可见；走 PUT /api/profile 广播 agents_changed）——不占人行点击。
 - human 会话控件分叉：SessionBar 不渲染（模型/turn/payload/添加图片）、图片钮隐藏、斜杠命令只留 /name /new /copy /export。

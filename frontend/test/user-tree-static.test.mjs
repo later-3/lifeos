@@ -52,7 +52,8 @@ test("角标接线：AgentAvatar 的 human/AI 角标都已挂载（AvatarBadge �
   assert.match(avatarTsx, /data-testid=\{`avatar-badge-\$\{kind\}`\}/, "badge testid 几何断言的锚点");
 });
 
-/* ── T10（A9 · f-ofskfnc9g73a）：人行状态 + 改名入口（静态接线断言，沙箱可跑）── */
+/* ── T10（A9 · f-ofskfnc9g73a）：人行状态 + 改名入口（静态接线断言，沙箱可跑）；
+   0013：人行点击同构（selectHuman，撤销 T10 原有的设置跳转特例）── */
 
 const SETTINGS = readFileSync(new URL("../src/views/settings-surface.tsx", import.meta.url), "utf8");
 const SERVER_TS = readFileSync(new URL("../../src/server.ts", import.meta.url), "utf8");
@@ -73,10 +74,11 @@ test("T10a 人行状态：StatusMarks 接 humanStatus（running 丢弃——人�
   assert.match(body, /running: 0/, "人行的 running 必须显式丢弃（置 0，不渲染）");
 });
 
-test("T10b 改名入口：点人行 → 设置「我」分区；设置页有 MeSection 走 PUT /api/profile", () => {
+test("T10b 人行点击：点人行 = selectHuman（与助手行同构，0013）；改名入口留在设置「我」分区走 PUT /api/profile", () => {
   const userRows = between(APP, 'data-testid="user-rows"', "访客组（D-C）");
-  assert.match(userRows, /setSettingsSection\("me"\)/, "点人行必须打开设置的 me 分区");
-  assert.match(SETTINGS, /\{ k: "me", label: "我" \}/, "设置导航必须登记「我」分区");
+  assert.match(userRows, /void selectHuman\(entry\)/, "点人行必须 selectHuman（与助手行同构）");
+  assert.doesNotMatch(userRows, /setSettingsSection\("me"\)/, "人行点击不得跳设置（特例不回流；0013）");
+  assert.match(SETTINGS, /\{ k: "me", label: "我" \}/, "设置导航必须登记「我」分区（改名入口）");
   assert.match(SETTINGS, /function MeSection\(/, "MeSection 必须存在");
   const me = between(SETTINGS, "function MeSection(", "export function SettingsSurface");
   assert.match(me, /method: "PUT"/, "改名必须走 PUT /api/profile（已有服务端逻辑，不新造第二入口）");
