@@ -64,3 +64,19 @@ test("C1 反向：guest / none 不写 <home>/tmp（写根仍为空）", () => {
     assert.ok(!profile.includes(allowLine(`${LIFEOS}/tmp`)), `${subject.kind} 不得可写 <home>/tmp`);
   }
 });
+
+// 0016：参考克隆根进 owner/agent 的写允许集（同 tmp 口径；策略层 WRITABLE_PREFIXES:reference
+// 早已放行，沙箱层漏同步 → git clone 到 ~/.lifeos/reference/ 永 EPERM，0015 实测）。
+test("0016 正向：owner 与 agent 主体都可写参考克隆根（<home>/reference）", () => {
+  for (const subject of [{ kind: "owner" }, { kind: "agent", agentId: "coder" }]) {
+    const profile = build(subject, "coder");
+    assert.ok(profile.includes(allowLine(`${LIFEOS}/reference`)), `${subject.kind} 应可写 <home>/reference`);
+  }
+});
+
+test("0016 反向：guest / none 不写 <home>/reference", () => {
+  for (const subject of [{ kind: "guest" }, { kind: "none" }]) {
+    const profile = build(subject, "coder");
+    assert.ok(!profile.includes(allowLine(`${LIFEOS}/reference`)), `${subject.kind} 不得可写 <home>/reference`);
+  }
+});
