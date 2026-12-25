@@ -489,9 +489,10 @@ Task 是唯一能活过会话的东西：装配按它选类型规则、按它取
 
 **条文**：
 
-- **必须**：要对方停 → **直接打断**它的会话（UI 的停止按钮 / `POST /api/agents/:id/sessions/:sessionId/abort` → `abortSession`）；**不得**只发一条「停」的消息。
+- **必须**：要对方停 → **用 `lifeos_session_abort` 工具直接打断**它的会话（三态回执：`aborted` 真打断 / `idle` 空闲不是错 / `session_not_found` 会话不存在）；用户界面走同一个 `abortSession`（停止按钮）；**不得**只发一条「停」的消息。
+- **必须**：`lifeos_session_abort` 的**四层主体鉴权**（谁能打断谁）：**当前轮发起者 ∪ 派活发起方 ∪ 会话归属者 ∪ 管理员（Life Agent）**；不在这四类里 → 拒绝（无关 Agent / 访客不得跨级打断）；HTTP abort 路由只对 owner 开放。
 - **应该**：打断后如需说明原因，再发一条 `receipt:"none"` 的消息（对方下一轮会看到）。
 - **必须**：打断后核对对方是否真的停了（会话最后一条 / 工作区 `git status`），别假设。
-- **缺口（2026-12-24）**：Agent 侧目前**没有** abort 工具（只有 UI / HTTP 接口）→ 需要 Agent 打断时只能请用户点停止；已记 todo。
+- **历史注记**：条文立时（2026-12-24）Agent 侧没有 abort 工具（只能请用户点停止）；`lifeos_session_abort` 已于 2026-12-25 由 f-zdtamigmw11n C1 落地并合 main。
 
 **案例**：`projects/workspace/cases/2026-12-24.md` C564（0008 重复任务：architect 与 Life Agent 各发一条「停」消息 → 都排队「待发送」→ coder 继续跑 → 用户手动打断才停）。
