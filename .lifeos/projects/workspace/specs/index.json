@@ -30,6 +30,10 @@
       "path": "derived-resources/derived-resources.md"
     },
     {
+      "id": "agent-tool-first",
+      "path": "agent-tool-first/agent-tool-first.md"
+    },
+    {
       "id": "retrospective",
       "path": "retrospective/retrospective.md",
       "required": false
