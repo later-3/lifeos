@@ -5,7 +5,8 @@
 // 覆盖：
 // - A1 投递落在人的 lane（一人一条：同 Agent 复用、不同 Agent 各一条），作者 = 该 Agent，无 assistant/turn；
 // - A2 送达即**发 row 补丁**（带 unread）+ 行 `activity.state==="unread"`；`PUT /api/events/focus`（真 WS 连接）后清除；
-// - A3 owner 在该会话回一条（T2 透传）→ 可读、可按 author 区分；
+// - A3 owner 在该会话回一条（T2 透传 + **T8′ 服务端派生**：lane 上发言 = 标记的 by 那个 Agent）→ 可读、与投递消息同作者；
+// - A3b 无标记的人会话仍按本人（author=user）；客户端传 origin 仍 400（不开口子）；
 // - A4 `resolvePeer` 拒人（send/delegate 同一判据），AI↔AI 不受影响；
 // - A5 guest 轮调不到（tool-guard），活性：改坏守卫 → 必红。
 //
@@ -177,7 +178,7 @@ test("A2：送达发 row 补丁（unread），行 activity=unread；PUT focus（
 
 // ── A3：owner 回一句（T2 透传）──────────────────────────────────────
 
-test("A3：owner 在该 lane 回一条 → 可读，且与 AI 的消息可按 author 区分", async () => {
+test("A3：owner 在该 lane 回一条 → 可读；T8′：发言者由服务端派生为标记的 by（同 Agent）", async () => {
   const delivered = await toolOf(AGENT, "lifeos_message_owner").execute("t5", { text: "请回复我" });
   const sessionId = delivered.details.sessionId;
 
@@ -189,8 +190,33 @@ test("A3：owner 在该 lane 回一条 → 可读，且与 AI 的消息可按 au
 
   const page = await detail(sessionId);
   const tail = page.body.messages.slice(-2);
-  assert.deepEqual(tail.map((item) => item.author?.kind), ["agent", "user"], "谁说的分得清");
+  // T8′：lane 上的发言（含不带身份的 POST）由服务端派生为 lane 标记的 by——
+  // 活性：去掉 server.ts 人类分支的 origin 派生 → 这里第二条变回 user，本用例红。
+  assert.deepEqual(tail.map((item) => item.author?.kind), ["agent", "agent"], "两条都归属 lane 的 Agent（by）");
   assert.deepEqual(tail.map((item) => item.text), ["请回复我", "收到，谢谢"]);
+  assert.equal(tail[1]?.author?.id, AGENT, "派生自 marker.by");
+});
+
+test("A3b：T8′ 两边界——无标记会话仍按本人；客户端传 origin 仍 400", async () => {
+  // ① 无标记：owner 新建普通会话 POST → author = user（本人）
+  const { createSession } = await import("../src/agent-host.ts");
+  const plain = await createSession(ownerId, process.cwd(), "workspace");
+  const post = await api(`/api/agents/${ownerId}/sessions/${plain}/messages`, {
+    method: "POST", body: JSON.stringify({ text: "我本人说的" }),
+  });
+  assert.equal(post.status, 201, JSON.stringify(post.body));
+  const page = await detail(plain);
+  const mine = page.body.messages.find((item) => item.text === "我本人说的");
+  assert.equal(mine?.author?.kind, "user", "无标记 → 本人（活性：派生逻辑误伤无标记会话时这条红）");
+
+  // ② 客户端传 origin → 400（不开口子；T8′ 后文案指向服务端派生）
+  const delivered = await toolOf(AGENT, "lifeos_message_owner").execute("t5b", { text: "先投一条建 lane" });
+  const withOrigin = await api(`/api/agents/${ownerId}/sessions/${delivered.details.sessionId}/messages`, {
+    method: "POST", body: JSON.stringify({ text: "x", origin: { kind: "user" } }),
+  });
+  assert.equal(withOrigin.status, 400, JSON.stringify(withOrigin.body));
+  assert.equal(withOrigin.body.error?.code, "invalid_request");
+  assert.match(withOrigin.body.error?.message ?? "", /origin/);
 });
 
 // ── A4：resolvePeer 拒人（send/delegate 同一判据）──────────────────────

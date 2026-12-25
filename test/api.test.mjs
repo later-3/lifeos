@@ -782,6 +782,49 @@ test("换头像（上传/reset）必须广播 agents_changed：img src 带 ?v=re
   } finally { controller.abort(); server.close(); }
 });
 
+test("T10（A9）：主人改名走 PUT /api/profile → 广播 agents_changed + GET /api/profile 即变（左栏不刷新就换名）", async () => {
+  const { server, base } = await start();
+  const controller = new AbortController();
+  try {
+    // 先预热（确保 owner 实体已存在、它的首建广播已经发完），再接 SSE——否则首建广播会污染断言。
+    const before = await (await fetch(`${base}/api/profile`)).json();
+    const response = await fetch(`${base}/api/events?transport=sse`, { signal: controller.signal });
+    assert.equal(response.status, 200);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    const readUntil = async (needle, ms) => {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        if (buffer.includes(needle)) return true;
+      }
+      return false;
+    };
+    assert.ok(await readUntil("event: snapshot", 2000), "先收到快照");
+    buffer = "";
+
+    const renamed = `xu-${Date.now().toString(36)}`;
+    const put = await fetch(`${base}/api/profile`, {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: renamed }),
+    });
+    const putBody = await put.json();
+    assert.equal(put.status, 200, JSON.stringify(putBody));
+    assert.equal(putBody.name, renamed, "PUT 应答即新名");
+    assert.ok(await readUntil("event: agents_changed", 3000), "改名后必须广播 agents_changed（活性：去掉 server.ts 的 broadcast → 本用例红）");
+    if (process.env.T7_DEBUG === "1") console.log("[debug] buffer tail:", JSON.stringify(buffer.slice(-400)));
+    const after = await (await fetch(`${base}/api/profile`)).json();
+    assert.equal(after.name, renamed, "GET 即变（名字唯一载体 = 实体 agent.json）");
+
+    // 归一化：空名/超长拒（与 agent 同一实现 normalizeAgentName）
+    assert.equal((await fetch(`${base}/api/profile`, {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "   " }),
+    })).status, 400);
+  } finally { controller.abort(); server.close(); }
+});
+
 
 test("会话级 Pi 原生能力：打断 / steer / followUp / 思考级别 / 切模型（含 404 路径）", async () => {
   const { server, base, home } = await start();

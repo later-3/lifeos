@@ -211,3 +211,26 @@ test("UT-7（本轮纠正）：「访客 ↔ 我」的会话必须能代发成�
   const link = readGuestSessionLink(sessionId);
   assert.equal(link?.agentId, ownerId, "这条会话的 guest_sessions.agent_id = 我的 human id");
 });
+
+test("UT-8（T9）拒：主人 lane → owner_lane_forbidden，文案指向 lifeos_message_owner + 审计留痕", async () => {
+  // 先用 lifeos_message_owner 建一条真 lane（marker.by = lifeosagent，属主 = 我的 human）。
+  const messageOwner = (await import("../src/agent-tools.ts")).createAgentTools({
+    agentId: AGENT, projectId: "workspace",
+  }).find((candidate) => candidate.name === "lifeos_message_owner");
+  assert.ok(messageOwner !== undefined, "lifeos_message_owner 必须注册");
+  const delivered = await messageOwner.execute("b-8", { text: "lane 种子消息" });
+  const laneSession = delivered.details.sessionId;
+  assert.equal(delivered.details.ownerId, ownerId);
+
+  // bridge_reply 必须拒（活性：去掉 agent-tools 里的 lane 检查 → 本用例红）。
+  await assert.rejects(
+    async () => await ownerTool.execute("b-8r", { sessionId: laneSession, text: "想在 lane 里代主人发言" }),
+    (error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      return /owner_lane_forbidden/.test(message) && message.includes("lifeos_message_owner");
+    },
+    "主人 lane 拒绝且文案指向正确工具",
+  );
+  const row = openGuestDb().prepare("SELECT 1 FROM guest_audit WHERE action='human_bridge_reply_denied' AND session_id=?").get(laneSession);
+  assert.ok(row !== undefined, "拒绝也审计留痕");
+});
