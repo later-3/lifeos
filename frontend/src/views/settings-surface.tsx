@@ -37,7 +37,7 @@ import { translateVscodeTheme, translateObsidianTheme, extractVscodeSeed } from 
 import { useState as useSt } from "react";
 
 /* ── 分区注册表（数据驱动；新板块加一条即可）── */
-type SectionKey = "appearance" | "display" | "interaction" | "guest" | "motion" | "language" | "models" | "notify" | "about";
+type SectionKey = "me" | "appearance" | "display" | "interaction" | "guest" | "motion" | "language" | "models" | "notify" | "about";
 
 /**
  * **只登记已有真实控件的分区**（2026-11-09 审核修正）。
@@ -49,6 +49,8 @@ type SectionKey = "appearance" | "display" | "interaction" | "guest" | "motion" 
  * 规划中的分区改在导航底部用一行文字说明（可读、不可点，不制造死点击）。
  */
 const SECTIONS: Array<{ g: string; items: Array<{ k: SectionKey; label: string }> }> = [
+  // T10（A9）：主人的「我」分区（改名入口；点左栏人行即进）——仅 owner 可见（访客无此节，见 nav 过滤）。
+  { g: "身份", items: [{ k: "me", label: "我" }] },
   { g: "外观", items: [{ k: "appearance", label: "主题" }, { k: "display", label: "显示" }, { k: "interaction", label: "交互" }] },
   // 场景一 M1（2026-12-09）：访客的邀请码/用户/一次性登录码，与"外观"是两类事，单独成组。
   { g: "对外", items: [{ k: "guest", label: "访客" }] },
@@ -395,7 +397,56 @@ function InteractionSection({ selection, onChange }: { selection: SelectionPrefs
   );
 }
 
-export function SettingsSurface({ section, onSection, theme, onTheme, prefs, badges, viewport, onPrefs, onPrefsReset, onBadges, onBadgesReset, selection, onSelection, agents, guestFocusInviteId, onGuestFocusConsumed, guestFocusUserId, onGuestFocusUserConsumed, onClose }: {
+/* ── 「我」分区（T10 · A9）：主人的改名入口 ──
+ * 名字唯一载体 = human 实体的 agent.json.name（A 线）；写入走已有 PUT /api/profile。
+ * 保存后服务端广播 agents_changed → 左栏人行即时变（本分区自取 /api/profile 显示当前值，
+ * 不依赖父层传 props——改名后的新名字由广播回流，同一事实源）。
+ */
+function MeSection() {
+  const [name, setName] = useState<string | undefined>(undefined);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState<"ok" | "error" | undefined>(undefined);
+  useEffect(() => {
+    let alive = true;
+    void fetch("/api/profile").then((r) => (r.ok ? r.json() : undefined))
+      .then((data: { name?: unknown } | undefined) => {
+        if (alive && data !== undefined && typeof data.name === "string") setName(data.name);
+      });
+    return () => { alive = false; };
+  }, []);
+  return (
+    <Section title="我" desc="你的名字（human 实体的显示名）。改名后左栏与消息署名即时更新。">
+      <Card title="显示名" hint="唯一载体 = 实体的 agent.json.name；截断到 32 字，与助手同名规则一致。">
+        <div className="flex items-center gap-2">
+          <input
+            data-testid="me-name-input"
+            aria-label="我的显示名"
+            value={name ?? ""}
+            onChange={(e) => { setName(e.currentTarget.value); setSaved(undefined); }}
+            className="min-w-0 flex-1 rounded-control border border-line bg-surface px-3 py-2 text-body text-ink-900"
+          />
+          <Button
+            data-testid="me-name-save"
+            disabled={saving || (name ?? "").trim() === ""}
+            onClick={() => {
+              setSaving(true); setSaved(undefined);
+              void fetch("/api/profile", {
+                method: "PUT", headers: { "content-type": "application/json" },
+                body: JSON.stringify({ name: (name ?? "").trim() }),
+              }).then((r) => { setSaved(r.ok ? "ok" : "error"); })
+                .finally(() => setSaving(false));
+            }}>
+            {saving ? "保存中…" : "保存"}
+          </Button>
+        </div>
+        {saved === "ok" && <p className="text-micro text-accent" role="status">已保存，左栏已更新。</p>}
+        {saved === "error" && <p className="text-micro text-danger" role="alert">保存失败：名字为空或超过 32 字。</p>}
+      </Card>
+    </Section>
+  );
+}
+
+export function SettingsSurface({ section, onSection, theme, onTheme, prefs, badges, viewport, onPrefs, onPrefsReset, onBadges, onBadgesReset, selection, onSelection, agents, guestFocusInviteId, onGuestFocusConsumed, guestFocusUserId, onGuestFocusUserConsumed, owner, onClose }: {
   section: SectionKey; onSection: (k: SectionKey) => void;
   /** 助手列表（访客分区的"对外开关"要逐个 Agent 给一个开关；只用到 id/name）。 */
   agents?: Array<{ id: string; name: string }>;
@@ -405,6 +456,8 @@ export function SettingsSurface({ section, onSection, theme, onTheme, prefs, bad
   /** 左栏访客用户行「去设置」的焦点用户（0041 · B4）：进访客节后展开该用户的配置，一次性。 */
   guestFocusUserId?: string;
   onGuestFocusUserConsumed?: () => void;
+  /** 当前登录者是 owner 本人（T10）：仅 owner 显示「我」分区（改名入口）；访客壳隐藏。 */
+  owner?: boolean;
   theme: ThemeState; onTheme: (next: ThemeState) => void;
   prefs: DisplayPrefs; viewport: number; onPrefs: (next: DisplayPrefs) => void; onPrefsReset: () => void;
   badges?: BadgePrefs; onBadges?: (next: BadgePrefs) => void; onBadgesReset?: () => void;
@@ -420,9 +473,11 @@ export function SettingsSurface({ section, onSection, theme, onTheme, prefs, bad
   }, [onClose]);
   // 每个分区一个不同图标（旧版"显示"与"动效"共用 IconWand，实测是视觉噪音）
   const icons: Record<SectionKey, React.ReactNode> = {
-    appearance: <AppIcon name="palette" size={16} />, display: <AppIcon name="adjustments-horizontal" size={16} />, interaction: <AppIcon name="wand" size={16} />, guest: <AppIcon name="message-circle" size={16} />, motion: <AppIcon name="wand" size={16} />,
+    me: <AppIcon name="users" size={16} />, appearance: <AppIcon name="palette" size={16} />, display: <AppIcon name="adjustments-horizontal" size={16} />, interaction: <AppIcon name="wand" size={16} />, guest: <AppIcon name="message-circle" size={16} />, motion: <AppIcon name="wand" size={16} />,
     language: <AppIcon name="language" size={16} />, models: <AppIcon name="plug" size={16} />, notify: <AppIcon name="bell" size={16} />, about: <AppIcon name="info" size={16} />,
   };
+  // 「我」分区仅 owner：访客壳里它没有数据源（PUT /api/profile 是主人端点）——不隐藏就是死点击。
+  const groups = owner === true ? SECTIONS : SECTIONS.filter((g) => !g.items.some((it) => it.k === "me"));
   return (
     <div className={`absolute inset-0 ${LAYER_CLASS.drawer} flex flex-col bg-surface sm:flex-row`}
       data-testid="settings-surface" role="region" aria-label="设置">
@@ -440,7 +495,7 @@ export function SettingsSurface({ section, onSection, theme, onTheme, prefs, bad
       <nav aria-label="设置分区"
         className="settings-nav flex-none border-b border-line bg-nav-bg p-2 max-sm:overflow-x-auto sm:overflow-y-auto sm:border-b-0 sm:border-r">
         <div className="flex items-center gap-1 sm:flex-col sm:items-stretch sm:gap-0">
-          {SECTIONS.map((g) => (
+          {groups.map((g) => (
             <div key={g.g} className="flex items-center gap-1 sm:block">
               {/* 分组标题只在桌面出现：手机横排没有"组"这个概念 */}
               <div className="px-2 pb-1 pt-3 text-micro font-semibold tracking-wide text-nav-muted max-sm:hidden">{g.g}</div>
@@ -481,6 +536,7 @@ export function SettingsSurface({ section, onSection, theme, onTheme, prefs, bad
       {/* 内容区 */}
       <div className="min-w-0 flex-1 overflow-y-auto">
         <div className="mx-auto w-full px-4 py-6 sm:px-8 sm:py-8" style={{ maxWidth: "var(--container-settings)" }}>
+          {section === "me" && owner === true && <MeSection />}
           {section === "appearance" && <AppearanceSection theme={theme} onChange={onTheme} />}
           {section === "interaction" && <InteractionSection selection={selection} onChange={onSelection} />}
           {section === "display" && <DisplaySection prefs={prefs} badges={badges} viewport={viewport}

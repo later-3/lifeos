@@ -147,7 +147,7 @@ const agentConfigPath = (id: string) => join(agentsRoot(), id, "projects", "work
 
 import { problem } from "./problem.ts";
 import { dispatchToSession } from "./session-dispatch.ts";
-import { appendHumanMessage } from "./human-session.ts";
+import { appendHumanMessage, OWNER_LANE_ENTRY, laneMarkerOfSession } from "./human-session.ts";
 import { clearQueued, moveQueued, readQueue, removeQueued, updateQueued } from "./session-queue.ts";
 import { markNoticesRead, readNotices, unreadCountOf } from "./notices.ts";
 import { isSafeSegment } from "./safe-segment.ts";
@@ -1070,8 +1070,8 @@ app.use(async (c, next) => {
      * 透传分支**不进** `dispatchToSession`：没有回合事件 / running / assistant / 未读（A2 的判据）；
      * 业务动作在 `src/human-session.ts` 的 `appendHumanMessage()`（唯一实现）。
      *
-     * T2 只做文本：`behavior`（人的会话没有队列可 drain）/ `images` / 非 user 的 `origin`（T2 不做代发）
-     * 一律 400 —— 静默忽略会让调用方以为排了队 / 发了图 / 别人代说了话。
+     * T2 只做文本：`behavior`（人的会话没有队列可 drain）/ `images` 一律 400 —— 静默忽略会让调用方
+     * 以为排了队 / 发了图。`origin` 也一样 400（T8′）：发言者由服务端按会话标记派生，客户端不开口子。
      */
     if (agentKindOf(agent) === "human") {
       if (body.behavior !== undefined || (Array.isArray(body.images) && body.images.length > 0)) {
@@ -1079,10 +1079,19 @@ app.use(async (c, next) => {
         return c.json(error.body, error.status);
       }
       if (body.origin !== undefined) {
-        const error = problem("invalid_request", "人的会话目前只接受本人发言（不支持 origin 代发）", 400);
+        const error = problem("invalid_request", "人的会话不接受客户端 origin：发言者由服务端按会话标记派生（T8′）", 400);
         return c.json(error.body, error.status);
       }
-      const appended = appendHumanMessage({ agentId: agent.id, sessionId, text: body.text, session: state });
+      /*
+       * T8′：发言者**服务端派生**——owner lane（带 `lifeos_owner_lane`，by = 建 lane 的 Agent）上的
+       * 发言 = 那个 Agent 的声音；无标记 → 本人（appendHumanMessage 缺省 `{kind:"user"}`）。
+       * 客户端 origin 已在上一行拒掉：这里不再有“自称任何身份”的口子。
+       */
+      const lane = await laneMarkerOfSession(agent.id, sessionId);
+      const appended = appendHumanMessage({
+        agentId: agent.id, sessionId, text: body.text, session: state,
+        ...(lane !== undefined ? { origin: { kind: "agent", agentId: lane.by, via: "owner_lane" } as const } : {}),
+      });
       return c.json({ accepted: true, transport: "human", messageId: appended.messageId, turnId: appended.turnId }, 201);
     }
     // 发言权：**只看“这一轮是否在跑”**，不看会话来源（Task 0014 · D4/D6）。
@@ -1696,6 +1705,8 @@ app.use(async (c, next) => {
       const error = problem("entity_missing", "human 实体缺失（ensureOwnerEntity 之后仍不存在）", 503); return c.json(error.body, error.status);
     }
     await writeAgent({ ...record, name });
+    // T10：改名必须广播——左栏人行即时变（与两条 AI 改名路径同一事件；writeAgent 本体静默）。
+    broadcast({ type: "agents_changed" });
     return c.json({ id: entity.id, name, avatar: record.avatar ?? null });
   });
 

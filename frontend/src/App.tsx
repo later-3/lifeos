@@ -280,6 +280,17 @@ function StatusMarks({ status, unit }: { status: { running: number; unreadDone: 
   );
 }
 
+/**
+ * 人行状态（T10 · A9）：只有未读/失败两格——**人不跑模型**（协议 §3.10.1），running 一格不存在，
+ * 服务端 aggregate 里即便混进 running（不可能，但要显式丢弃）也不渲染。
+ * 同款 CountBadge 形态；几何与助手行一致（testing 2.15：0×0 的假断言不写）。
+ */
+function humanStatus(status?: { running: number; unreadDone: number; unreadError: number }): { running: number; unreadDone: number; unreadError: number } | undefined {
+  if (status === undefined) return undefined;
+  if (status.unreadDone === 0 && status.unreadError === 0) return undefined;
+  return { running: 0, unreadDone: status.unreadDone, unreadError: status.unreadError };
+}
+
 /** 服务端心跳间隔（`src/event-socket.ts` 的 `PING_MS` / SSE 分支的 `STREAM_PING_MS`，两处同值）。 */
 const STREAM_PING_MS = 10_000;
 /** 流陈旧阈值 = 服务端心跳间隔的 2.5 倍；看门狗检查间隔。 */
@@ -6148,10 +6159,13 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
               <div data-testid="user-rows" className="shrink-0 border-b border-nav-line px-2 pb-2 pt-1">
                 <p className="px-1 pb-1 text-micro font-medium text-nav-muted">用户</p>
                 <div className="space-y-0.5">
-                  {/* 显示名 = 实体 name（载体唯一，P0-D）。自我小标已删（0008：A 线后用户就是普通实体，名字 = xu）；静态门禁禁止它回流。 */}
+                  {/* 显示名 = 实体 name（载体唯一，P0-D）。自我小标已删（0008）；静态门禁禁止它回流。
+                      T10（A9）：点人行 → 设置「我」改名（不再选入会话列表；selectHuman 仍被恢复流使用）；
+                      状态 = 未读/失败两格（humanStatus 丢弃 running——人不跑模型，§3.10.1）。 */}
                   {entities.filter((entry): entry is Agent & { kind: "human" } => entry.kind === "human").map((entry) => (
                     <Row key={entry.id} testId={`user-row-${entry.id}`} selected={agent?.id === entry.id}
-                      onClick={() => void selectHuman(entry)}>
+                      status={<StatusMarks status={humanStatus(derived.agents[entry.id])} unit="会话" />}
+                      onClick={() => { setSettingsOpen(true); setSettingsSection("me"); }}>
                       <span className="relative shrink-0">
                         {/* human 实体（T1）无 avatar 字段 → null；形状与 UserAvatar 的 profile.avatar 不同源，不硬转。 */}
                         <UserAvatar profile={{ id: entry.id, name: entry.name, avatar: null }} size={22} />
@@ -7996,6 +8010,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         <div className={`absolute inset-y-0 right-0 left-11 ${LAYER_CLASS.drawer}`}>
           <LazyPanel>
             <SettingsSurface section={settingsSection} onSection={setSettingsSection} selection={selectionPrefs} onSelection={setSelectionPrefsAndPersist}
+              owner={isOwner}
               agents={agents} theme={theme} onTheme={setTheme}
               guestFocusInviteId={guestFocusInvite} onGuestFocusConsumed={() => setGuestFocusInvite(undefined)}
               guestFocusUserId={guestFocusUser} onGuestFocusUserConsumed={() => setGuestFocusUser(undefined)}
@@ -8010,6 +8025,7 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
         <div className={`fixed inset-0 ${LAYER_CLASS.drawer} bg-surface`}>
           <LazyPanel>
             <SettingsSurface section={settingsSection} onSection={setSettingsSection} selection={selectionPrefs} onSelection={setSelectionPrefsAndPersist}
+              owner={isOwner}
               agents={agents} theme={theme} onTheme={setTheme}
               guestFocusInviteId={guestFocusInvite} onGuestFocusConsumed={() => setGuestFocusInvite(undefined)}
               guestFocusUserId={guestFocusUser} onGuestFocusUserConsumed={() => setGuestFocusUser(undefined)}

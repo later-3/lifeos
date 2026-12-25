@@ -19,6 +19,7 @@ export const AUDIT_ACTIONS = [
   "user_register",
   "user_created",
   "human_bridge_reply",
+  "human_bridge_reply_denied",
   "user_scopes_updated",
   "user_rooms_updated",
   "user_login",

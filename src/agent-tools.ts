@@ -42,7 +42,7 @@ import { appendChildLink, childLinksFromBranch } from "./child-link.ts";
 import { originsOf, lastOriginOf, type TurnOrigin } from "./turn-origin.ts";
 import { canSee } from "./authorize/index.ts";
 import { readGuestSessionLink } from "./guest/sessions.ts";
-import { appendHumanMessage } from "./human-session.ts";
+import { appendHumanMessage, laneMarkerOfSession } from "./human-session.ts";
 import { deliverToOwner } from "./human-session.ts";
 import { approveUser } from "./guest/users.ts";
 import { extendUserTokens } from "./guest/tokens.ts";
@@ -4834,6 +4834,13 @@ export function createAgentTools(ctx: ToolContext) {
       const state = await getSession(ownerId, sessionId);
       if (state === undefined) {
         throw new Error(`not_my_human_session: 会话 ${sessionId} 不属于你的 human 实体——只能代你自己的 human 实体发言。`);
+      }
+      // ②′（T9 · A9）：**主人 lane 拒绝**——lane 是「AI ↔ 主人」的投递线程，主人不在这里被代发言；
+      //    要给主人留言的正确工具是 `lifeos_message_owner`（文案给出，审计留痕）。访客会话无标记，不受影响。
+      const lane = await laneMarkerOfSession(ownerId, sessionId);
+      if (lane !== undefined) {
+        recordAudit({ action: "human_bridge_reply_denied", sessionId });
+        throw new Error(`owner_lane_forbidden: 会话 ${sessionId} 是主人 lane（${lane.by} ↔ 主人），不能在这里代主人发言——要给主人留言，用 lifeos_message_owner。`);
       }
       // ③ 文本：非空 + 上限沿用 server.ts:1560 的 64KB（同值同写法；不另定新数，§3.13）。
       if (text === "") {

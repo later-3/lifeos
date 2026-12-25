@@ -22,7 +22,7 @@
 //    清除仍走既有的 `PUT /api/events/focus` → `markSessionViewed`。**不新增第二套未读存储/端点**。
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { appendTurnOrigin, createSession, cwdForSession, getSession, nameSessionFromFirstMessage, newTurnId, recordDeliveryUnread } from "./agent-host.ts";
+import { appendTurnOrigin, createSession, cwdForSession, findSessionFile, getSession, nameSessionFromFirstMessage, newTurnId, recordDeliveryUnread } from "./agent-host.ts";
 import { agentKindOf, ensureOwnerEntity, readAgent } from "./agents.ts";
 import { resolveHome } from "./home.ts";
 import { cwdOfProject } from "./projects.ts";
@@ -103,6 +103,16 @@ async function laneOwnerOf(file: string): Promise<{ by: string; projectId: strin
     } catch { /* 坏行跳过（append-only 有崩溃残行时） */ }
   }
   return undefined;
+}
+
+/**
+ * 某会话的 owner lane 标记（T8′/T9 的判据入口）：带 `lifeos_owner_lane` → `{by, projectId}`；否则 undefined。
+ * 文件不存在（Pi 延迟落盘 / 已删）→ undefined（＝“不是 lane”，按本人处理）。
+ */
+export async function laneMarkerOfSession(agentId: string, sessionId: string): Promise<{ by: string; projectId: string } | undefined> {
+  const found = await findSessionFile(agentId, sessionId);
+  if (found === undefined) return undefined;
+  return laneOwnerOf(found.path);
 }
 
 /**

@@ -51,3 +51,44 @@ test("角标接线：AgentAvatar 的 human/AI 角标都已挂载（AvatarBadge �
   const avatarTsx = readFileSync(new URL("../src/views/agent-avatar.tsx", import.meta.url), "utf8");
   assert.match(avatarTsx, /data-testid=\{`avatar-badge-\$\{kind\}`\}/, "badge testid 几何断言的锚点");
 });
+
+/* ── T10（A9 · f-ofskfnc9g73a）：人行状态 + 改名入口（静态接线断言，沙箱可跑）── */
+
+const SETTINGS = readFileSync(new URL("../src/views/settings-surface.tsx", import.meta.url), "utf8");
+const SERVER_TS = readFileSync(new URL("../../src/server.ts", import.meta.url), "utf8");
+
+/** 取一个锚点串到下一个锚点串之间的源码片段（把断言约束在正确的结构块内，不扫全文件）。 */
+function between(source, start, end = undefined) {
+  const from = source.indexOf(start);
+  assert.ok(from !== -1, `锚点缺失：${start.slice(0, 40)}`);
+  const to = end === undefined ? source.length : source.indexOf(end, from + start.length);
+  return source.slice(from, to === -1 ? source.length : to);
+}
+
+test("T10a 人行状态：StatusMarks 接 humanStatus（running 丢弃——人不跑模型，§3.10.1）", () => {
+  const userRows = between(APP, 'data-testid="user-rows"', "访客组（D-C）");
+  assert.match(userRows, /humanStatus\(derived\.agents\[entry\.id\]\)/, "人行必须接 humanStatus（同款徽标形态）");
+  assert.match(APP, /function humanStatus\(/, "humanStatus 助手必须在");
+  const body = between(APP, "function humanStatus(", "\n}");
+  assert.match(body, /running: 0/, "人行的 running 必须显式丢弃（置 0，不渲染）");
+});
+
+test("T10b 改名入口：点人行 → 设置「我」分区；设置页有 MeSection 走 PUT /api/profile", () => {
+  const userRows = between(APP, 'data-testid="user-rows"', "访客组（D-C）");
+  assert.match(userRows, /setSettingsSection\("me"\)/, "点人行必须打开设置的 me 分区");
+  assert.match(SETTINGS, /\{ k: "me", label: "我" \}/, "设置导航必须登记「我」分区");
+  assert.match(SETTINGS, /function MeSection\(/, "MeSection 必须存在");
+  const me = between(SETTINGS, "function MeSection(", "export function SettingsSurface");
+  assert.match(me, /method: "PUT"/, "改名必须走 PUT /api/profile（已有服务端逻辑，不新造第二入口）");
+  assert.match(me, /\/api\/profile/, "端点 = /api/profile");
+});
+
+test("T10c 改名即时可见：PUT /api/profile 处理器广播 agents_changed（左栏不刷新就变）", () => {
+  const putProfile = between(SERVER_TS, 'app.put("/api/profile"', 'app.post("/api/profile/avatar"');
+  assert.match(putProfile, /agents_changed/, "改名广播 agents_changed（writeAgent 本体静默，改名路径显式发）");
+});
+
+test("T10d 「我」分区仅 owner：访客壳过滤（SECTIONS 过滤 + 内容区 owner 门）", () => {
+  assert.match(SETTINGS, /owner === true \? SECTIONS : SECTIONS\.filter/, "导航按 owner 过滤");
+  assert.match(SETTINGS, /section === "me" && owner === true/, "内容区同样 owner 门（双闸）");
+});
