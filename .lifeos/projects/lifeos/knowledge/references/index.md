@@ -35,6 +35,7 @@
 | **butterfly** | 前端·文档素材 | `dev` | `ebfe9f4` | 2026-11-12 | 只读源码（浅克隆） | https://github.com/jerryc127/hexo-theme-butterfly | — |
 | **cal.com** | 前端 | `main` | `ef7954d` | 2026-11-11 | 只读源码（浅克隆） | https://github.com/calcom/cal.com | 浅克隆，且只含仓库主体；同 remote 的残缺克隆（calcom）已移出。 |
 | **chatwoot** | （未纳基线） | `develop` | `2a1dd48` | 2026-07-23 | 只读源码（浅克隆） | https://github.com/chatwoot/chatwoot | — |
+| **clowder-ai** | 后端架构 | `main` | `50ea591` | 2026-12-25 | 只读源码（部分克隆） | https://github.com/zts212653/clowder-ai | 部分克隆（`--filter=blob:none`）+ sparse：`internal/relay/` + `cmd/clowder/` + `docs/`；= 线上实例 v2.1.0-46-g50ea591176 的 commit（ADR 020/021/024：跨机好友 / 无主 E2EE 群 / 社交广场）。 |
 | **danielmiessler-LifeOS** | 方法论 | `main` | `d1d6240` | 2026-07-23 | 只读源码（浅克隆） | https://github.com/danielmiessler/LifeOS | — |
 | **dicebear** | 文档素材 | `10.x` | `550f603` | 2026-07-22 | 只读源码（浅克隆） | https://github.com/dicebear/dicebear | — |
 | **DiPlay** | （未归类） | `main` | `615b32c` | 2026-10-28 | 只读源码（浅克隆） | https://github.com/shihabal3amri/DiPlay | — |

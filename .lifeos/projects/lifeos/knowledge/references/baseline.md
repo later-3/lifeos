@@ -264,6 +264,17 @@
 
 **复核触发**：默认标签数常态 > 20，或需要省电/省连接 → 重评 SharedWorker 单连接（gitea 先例）；浏览器若普遍支持 HTTP/2 到本服务（当前 h2c 明文被 Chrome 拒绝，实测 `ERR_INVALID_HTTP_RESPONSE`）→ 该结论的前提（HTTP/1.1 6 条上限）消失，需重评。
 
+### 跨实例互联 / 联邦（2026-12-25 补，联邦调研 · clowder-ai @ 50ea591）
+
+| 场景 | 参照点（具体文件/机制） | 借什么 | 不借什么 |
+|---|---|---|---|
+| **跨实例身份**（两台 Life OS 互认） | **clowder-ai** `50ea591` `internal/relay/crypto.go:138-139`（`KeyIDFromPublicBytes`：`deviceId = sha256(pub65)[:8]` 16 hex，**自证**）；`internal/relay/hub.go:350-395`（WS 挑战-应答注册，验 `KeyID==deviceId` + 签名）；`internal/relay/rooms_http.go:18-20,30-37,70-145`（无状态头签名原文前缀 `clowder-room-v1`、±300s 时钟窗、重放表 10min/8192 条） | 自证公钥身份（无账号、无中心注册；客户端本地验 `KeyID==deviceId`）；挑战-应答注册；无状态签名 HTTP + 时钟窗 + 内存重放表 | 不把 instance 身份当主体身份（主体—资源—判据仍在我们这层） |
+| **离线信箱（好友握手包）** | **clowder-ai** `50ea591` `internal/relay/peer_mailbox.go:21-25`（7 天 TTL · 每收件人 64 条 · 64 KiB/包 · 只收 4 类握手 kind · `UNIQUE(from,to,kind)` 互斥抵消） | 只存密文握手包 + TTL/配额；关系数据留在两端本地（`friends.json`），中继只存公钥名册 `peer_directory`（`rooms_store.go:232-237`） | —（他们也没把好友关系放中继） |
+| **无主群房间（密文仓）** | **clowder-ai** `50ea591` `internal/relay/rooms_store.go:20-25,185-258`（`rooms/room_members/room_messages/room_files`；50 人 · 2000 条 · 30 天 · 20MiB · 200MiB LRU · 7 天）；ADR 021（无群主；最后一人退群销毁；单人退群**不轮换 key** = 已知缺口） | 滚动窗口 + seq 增量同步；成员鉴权；最后一人销毁 | 不借其 room 语义（那是装密文的仓、不装 Agent）；不借「退群不换钥」的缺口 |
+| **WS 盲转（在线 1v1）** | **clowder-ai** `50ea591` `internal/relay/hub.go:503-527`（`peer_send`→`peer_recv`，payload 原样转；离线立刻 `peer_err device_offline`，不排队）；`protocol.go:12-13`（盲转：不看 payload） | 不落盘、不看密文、离线不隐式排队 | —（与我们同取舍） |
+
+**复核触发**：联邦 feature `f-asmsnfgntxpi` 的设计稿引用具体行号前，按 C5 重新核对（90 天）。
+
 ## C 测试（参考怎么验证）
 
 **当前为空** —— 这是最大的空白，已登记为后续必做项。
