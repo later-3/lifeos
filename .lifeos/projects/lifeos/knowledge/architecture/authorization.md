@@ -77,6 +77,36 @@ grants(id, resource_type, resource_id, principal_type, principal_id, role, expir
 `guest_sessions.owner_principal`（迁移加列）= 用户 id 的前缀串。读侧以它为准，`user_id` 退化为索引列。
 `assertGuestCanAccess()` 现在走 `canSee(session, read)`，越权一律 404（不泄露存在性）。
 
+## 5b HTTP owner-only 双闸先例与「打断」的四层主体（f-zdtamigmw11n C1）
+
+**owner-only 双闸先例**（照这两处抄，不另造形态）：`GET /api/entities`（server.ts:311）、
+`POST /api/sandbox/diagnostics`（:327）、`POST .../abort`（C1 后）——
+**两道闸：**① 不进 `PRINCIPAL_SCOPED` 放行表（`authorize/routes.ts` 默认拒绝，`server.ts:253` 中间件先拦非 owner）；
+② 处理器内再判 `isOwnerPrincipal`（第二刀）。为什么两道：放行表是**人维护的**——将来有人把端点加进
+`PRINCIPAL_SCOPED`（放宽到 principal 级），第二刀仍把非 owner 拦在处理器外（活性：放宽默认闸 + 摘刀 → 访客 200 → 用例红，已实测）。
+
+**anonymous-local 的语义事实（写测试/写判据前先读）**：`isOwnerPrincipal` 把 `anonymous-local`
+（本机回环 + 无 cookie + 未开登录）判 owner（`authorize/types.ts:43-44`）——而**本机 curl 正是 Agent 沙箱的形态**。
+所以 HTTP 身份闸拦得住访客/远程匿名，**拦不住本机 curl**；Agent 侧的边界靠①规范（agent-tool-first：事项处理走工具）
+②工具内资源鉴权③分期资源闸（todo #214）三层收，不靠 HTTP 身份闸。写验收句时不要写「anonymous-local → 403」
+——那等于改身份地基语义，且会拦掉测试/e2e 合法通道。
+
+**打断（abort）的四层主体判据**（`lifeos_session_abort` 工具内 `assertCanAbortSession`，agent-tools.ts）：
+
+| 层 | 谁 | 判据（全部走 `reduceTurnOrigin` 归约，不写字段级第二套） |
+|---|---|---|
+| L4 管理员 | `holdsTool(GRANT_TOOL_NAME)`（唯一判据，不直接判 isToolAdmin） | 管理员 ∪ 被授予者 |
+| L3 归属者 | 调用者归约 owner（快速通道）；guest 名下比 `owner_principal` | 来源与 `assertCanReadSession` 同一（`readGuestSessionLink`；无 link → `owner:local`） |
+| L1 当前轮发起者 | 目标最后一条 origin 归约 == 调用者 | agent 比 `actor.agentId === ctx.agentId` 或目标 origin `initiatorSessionId === ctx.sessionId`；guest 比 userId；batch 遍历任一命中 |
+| L2 派活发起方 | 目标 origins 任一条 agent origin 的 `initiatorSessionId === ctx.sessionId` | 覆盖“目标后被用户插话 / 处于回执轮”场景 |
+
+- **轮次身份事实**：工具调用的身份 = 该轮发起者归约后的 Actor——用户在 Agent 会话里发起的轮 → owner；
+  派活轮 → 发起方 Agent；回执轮 → 回执发送方 Agent。用户授意的打断 → owner 快速通道。
+- **跨级停不支持**（方案 R1 Q10）：arch 停不了孙级（tester），须经直接派活方——最小权限，拒文案已说明。
+- **会话所属 Agent 不放行**（R1 Q6）：不补第五类——会话主人停自己会话有 UI，模型不停自己。
+- HTTP `POST .../abort` 只留主人（owner-only 双闸）；访客打断通道待独立权限模型（todo 登记，不与本节混）。
+- 用例：`test/session-abort.test.mjs`（四层正反 + purgeQueue 语义 + idle 如实 + HTTP owner/guest）。
+
 ## 6 怎么验
 
 ```bash
