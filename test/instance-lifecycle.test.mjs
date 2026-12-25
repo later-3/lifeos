@@ -91,6 +91,43 @@ test("验收③ 补：D5/D6 warn 不阻断（在途分支与脏 main 不挡重�
   assert.equal(result.ok, true);
 });
 
+// ── 0014① 自愈：D1「产物比进程新」不再自锁 bare restart（计划里确有 build）──
+
+const STALE_REPORT = () => ({
+  state: "fail",
+  checks: [{ id: "D1", state: "fail", evidence: "bare：产物比进程新（backend=… frontend=… > 进程 2026-12-25T00:00:00.000Z）——跑的是旧构建", advice: "先 build 再 restart" }],
+  summary: "体检 fail（D1）",
+});
+
+test("0014① bare && !skipBuild：D1 stale 不再自锁——restart 走通且 build 步骤真跑", async () => {
+  const { io, calls } = fakeIo({ runDoctor: STALE_REPORT });
+  const result = await executeRestart(io, BASE);   // bare，skipBuild=false → 计划里有 build（step 3）
+  assert.equal(result.ok, true, `刚 build 完还没 restart 是正常中间态，不该被 preflight 拦死：${result.message}`);
+  assert.ok(calls.some((c) => c[0] === "exec" && c[1] === "pnpm" && c.includes("build")), "build 步骤真跑（本次重启会覆盖旧产物）");
+});
+
+test("0014① 活性边界 a：skipBuild=true（计划里无 build）→ D1 stale 照旧阻断", async () => {
+  const { io, calls } = fakeIo({ runDoctor: STALE_REPORT });
+  const result = await executeRestart(io, { ...BASE, skipBuild: true });
+  assert.equal(result.ok, false, "计划里没有 build 时，stale 是真问题（跑的还是旧产物）——不放行");
+  assert.match(result.message, /preflight 不通过：D1/);
+  assert.equal(calls.length, 0);
+});
+
+test("0014① 活性边界 b：其它 fail（D3）在 bare 有 build 时仍阻断", async () => {
+  const { io, calls } = fakeIo({
+    runDoctor: () => ({
+      state: "fail",
+      checks: [STALE_REPORT().checks[0], { id: "D3", state: "fail", evidence: "孤儿实例", advice: "清理" }],
+      summary: "体检 fail（D1,D3）",
+    }),
+  });
+  const result = await executeRestart(io, BASE);
+  assert.equal(result.ok, false, "D1 stale 放行 ≠ 全放：其它 fail 仍拦");
+  assert.match(result.message, /preflight 不通过：D3/);
+  assert.equal(calls.length, 0);
+});
+
 test("验收④ warm-up 失败：不动旧实例（无 runner / 无 drain / 无 ticket / 无 SIGHUP），返回日志尾", async () => {
   const { io, calls } = fakeIo({ waitForRuntime: async () => false });
   const result = await executeRestart(io, BASE);

@@ -1996,6 +1996,7 @@ export function createAgentTools(ctx: ToolContext) {
     promptGuidelines: [
       "Search memories when the user refers to something decided or learned before, or asks what you remember.",
       "Default: only the current project. Do not search other projects unless the user explicitly asks; then use scope=project with that project's global projectId.",
+      "长期记忆的使用约束见 shared workspace knowledge/memory-usage.md（projects/workspace/knowledge/memory-usage.md）：任务开始先主动 search 一次；该写/不该写的判据都在那里。",
     ],
     parameters: Type.Object({
       query: Type.String({ description: "What to look for (natural language is fine)." }),
@@ -2039,6 +2040,7 @@ export function createAgentTools(ctx: ToolContext) {
     promptGuidelines: [
       "Only record facts the user explicitly asked to keep (preferences, decisions, project conventions, lessons). Do not record every turn.",
       "Choose the layer from the user's words: project conventions → project; user preferences → user; cross-project lessons → agent; this project's gotchas → agent_project.",
+      "长期记忆的使用约束见 shared workspace knowledge/memory-usage.md（projects/workspace/knowledge/memory-usage.md）：该写/不该写、scope 选择与参考项目对照都在那里。",
     ],
     parameters: Type.Object({
       content: Type.String({ description: "The fact to remember, one or two sentences." }),

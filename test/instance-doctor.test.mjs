@@ -126,6 +126,41 @@ test("preflight 门：fail 阻断；全 warn 放行", () => {
   assert.deepEqual(gate.blockers, ["D1"]);
 });
 
+/* ── 0014① preflight 自愈：D1「产物比进程新」在 restart 计划确有 build 时放行 ── */
+
+/** 真实形状的 stale-build D1 fail（evidence 与 runDoctor 产物一致，含「产物比进程新」字样）。 */
+const STALE_D1 = { id: "D1", state: "fail", evidence: "bare：产物比进程新（backend=… frontend=… > 进程 2026-12-25T00:00:00.000Z）——跑的是旧构建", advice: "先 build 再 restart" };
+const D5_WARN = { id: "D5", state: "warn", evidence: "e", advice: "a" };
+const D3_FAIL = { id: "D3", state: "fail", evidence: "别的 fail", advice: "a" };
+
+const reportOf = (...checks) => ({ state: checks.some((c) => c.state === "fail") ? "fail" : "warn", checks, summary: "" });
+
+test("0014① 默认（无 opts）：D1 stale 仍 fail → 阻断（doctor 工具的用途不变，不全局降级）", () => {
+  const gate = preflightAllows(reportOf(STALE_D1, D5_WARN));
+  assert.equal(gate.ok, false, "默认必须仍拦（doctor 只读报告用）");
+  assert.deepEqual(gate.blockers, ["D1"]);
+});
+
+test("0014① allowStaleBuild：D1 stale 降为 warn 放行；D5 warn 照旧只提示", () => {
+  const gate = preflightAllows(reportOf(STALE_D1, D5_WARN), { allowStaleBuild: true });
+  assert.equal(gate.ok, true, "刚 build 完还没 restart 是正常中间态——计划里有 build 就放行");
+  assert.deepEqual(gate.blockers, []);
+  assert.ok(gate.warns.includes("D1") && gate.warns.includes("D5"), "降为 warn 而不是抹掉");
+});
+
+test("0014① 其它 fail 仍阻断：D1 stale 放行 ≠ 全放（D3 fail 在场 → 仍拦）", () => {
+  const gate = preflightAllows(reportOf(STALE_D1, D3_FAIL), { allowStaleBuild: true });
+  assert.equal(gate.ok, false);
+  assert.deepEqual(gate.blockers, ["D3"]);
+});
+
+test("0014① 形态判据：非「产物比进程新」形状的 D1 fail，allowStaleBuild 也不放过", () => {
+  const weirdD1 = { id: "D1", state: "fail", evidence: "bare：其它未知形态", advice: "a" };
+  const gate = preflightAllows(reportOf(weirdD1), { allowStaleBuild: true });
+  assert.equal(gate.ok, false, "形态判据：只放 stale-build 形状，不按 id 一刀切");
+  assert.deepEqual(gate.blockers, ["D1"]);
+});
+
 test("D7：pnpm 支持 dry-run 且一致 → ok；不支持 → mtime 启发（lock 旧于 pkg → warn）", () => {
   const ok = runDoctor(baseWorld({}));
   assert.equal(checkOf(ok, "D7").state, "ok");

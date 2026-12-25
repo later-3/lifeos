@@ -100,18 +100,21 @@ test("矩阵：4 主体 × 6 路径 × read/write —— 与声明表逐格一�
     assert.match(denied.reason, /sessions/, "理由带 rule id");
   }
 
-  // agent：表内 none 才是边界（纵深）；其余放行。
-  for (const key of ["config", "state", "users", "session"]) {
+  // agent：表内 none 才是边界（纵深）；其余放行。users 已不在表内（M4 删规则）→ 落默认放行（目录已退场；
+  // 若它回来，entity-carriers E7 拦目录、写守卫判据 ④ 无 users 前缀仍拒写——端到端在 write-guard 测试）。
+  assert.equal(verdict(AGENT, "read", "users").allowed, true, "users 规则已删（M4）：agent 读落默认放行");
+  assert.equal(verdict(AGENT, "write", "users").allowed, true, "users 规则已删（M4）：pathPolicy 层默认放行（端到端写守卫仍拒，见判据 ④）");
+  for (const key of ["config", "state", "session"]) {
     for (const action of ["read", "write"]) {
       const denied = verdict(AGENT, action, key);
       assert.equal(denied.allowed, false, `agent ${action} ${key} 应拒`);
-      assert.match(denied.reason, /config|state|users|sessions/, "理由带 rule id");
+      assert.match(denied.reason, /config|state|sessions/, "理由带 rule id");
     }
   }
   assert.equal(verdict(AGENT, "read", "projectSource").allowed, true);
   assert.equal(verdict(AGENT, "write", "homeRoot").allowed, true);
 
-  // guest：受保护目录一律拒；授权根内的项目源码可读写；家目录根（无 roots）拒。
+  // guest：受保护目录一律拒；users 无规则但 guest 默认无根 → 仍拒；授权根内的项目源码可读写；家目录根（无 roots）拒。
   for (const key of ["config", "state", "users", "session"]) {
     for (const action of ["read", "write"]) {
       assert.equal(verdict(GUEST, action, key, []).allowed, false, `guest ${action} ${key} 应拒`);
