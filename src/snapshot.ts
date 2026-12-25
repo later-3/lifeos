@@ -34,7 +34,7 @@ export type SnapshotClassKey = "sessions" | "state" | "memory" | "config";
 export const SNAPSHOT_CLASS_LABEL: Readonly<Record<SnapshotClassKey, string>> = {
   sessions: "会话（agents/<a>/projects/<p>/sessions）",
   state: "运行态（state/）",
-  memory: "记忆（四个 roleRoot）",
+  memory: "记忆（三个 roleRoot：agents 一根、agents×projects 一根、projects 一根）",
   config: "配置（config/）",
 };
 
@@ -312,9 +312,8 @@ export async function snapshotRoots(home: string): Promise<Array<{ key: Snapshot
     }
     await add("memory", join(home, "agents", agentId, "memory"));
   }
-  for (const userId of await subdirsOf(join(home, "memory", "user"))) {
-    await add("memory", join(home, "memory", "user", userId));
-  }
+  // 旧的 `memory/user/*`（四角色时代的 user 根）已随 M3（A5）退场——不再枚举，
+  // 它不该再进快照（0009 后目录已不存在；谁把它加回来，entity-carriers 的 E6 会拦）。
   for (const projectId of await subdirsOf(join(home, "projects"))) {
     await add("memory", join(home, "projects", projectId, "memory"));
   }
