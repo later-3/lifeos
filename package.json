@@ -18,6 +18,7 @@
     "home:install": "node --experimental-strip-types src/install.ts",
     "home:check": "node --experimental-strip-types src/check-home.ts",
     "entities:migrate": "node scripts/migrate-identity.mjs",
+    "entities:check": "node --experimental-strip-types scripts/entities-check.mjs",
     "reference:check": "node scripts/reference-check.mjs",
     "dev": "node scripts/dev-supervisor.mjs",
     "dev:web": "pnpm --dir frontend dev",

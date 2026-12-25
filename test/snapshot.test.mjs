@@ -36,7 +36,7 @@ after(async () => {
 });
 
 /**
- * 最小四类家目录：sessions / state / memory 四根 / config 各一个文件，
+ * 最小四类家目录：sessions / state / memory 三根（旧 user 根已退场，作誘饵放行）/ config 各一个文件，
  * 外加五个"不进快照"的目录（attachments/media/reference/logs/tmp）。
  * 返回各文件的家目录相对路径，供断言直接引用（不写死字符串）。
  */
@@ -51,11 +51,11 @@ async function fixture(name) {
   const sessions = await put("agents/a1/projects/p1/sessions/s1.jsonl", `${JSON.stringify({ type: "message", text: "hi" })}\n`);
   const agentMemory = await put("agents/a1/memory/notes.md");
   const projectMemory = await put("agents/a1/projects/p1/memory/project-note.md");
-  const userMemory = await put("memory/user/default/user-note.md");
+  const userMemory = await put("memory/user/default/user-note.md"); // 旧 user 根（M3 已退场）：夹诱饵，断言它不进快照
   const sharedMemory = await put("projects/p1/memory/shared-note.md");
   const config = await put("config/models.json", '{"providers":{},"apiKey":"sk-fixture-not-a-real-key"}\n');
   const decoys = [];
-  for (const rel of ["attachments/a.txt", "media/m.png", "reference/r.md", "logs/l.log", "tmp/t.txt"]) {
+  for (const rel of ["attachments/a.txt", "media/m.png", "reference/r.md", "logs/l.log", "tmp/t.txt", userMemory]) {
     decoys.push(await put(rel));
   }
   await put("state/views.json", '{"unread":[]}\n');
@@ -86,18 +86,18 @@ const lstatExists = async (path) => await lstat(path).then(() => true, () => fal
 // ── S1 范围与预检 ─────────────────────────────────────────────────────────
 
 test("S1 dry-run：四类清单齐全、合计对得上，且一个字节都不改", async () => {
-  const { home, sessions, agentMemory, projectMemory, userMemory, sharedMemory, config } = await fixture("s1-dry");
+  const { home, sessions, agentMemory, projectMemory, sharedMemory, config } = await fixture("s1-dry");
   const result = await runSnapshot({ home, purpose: "pre-migration", apply: false, replace: false, deps: { now: T1 } });
   assert.equal(result.status, "planned");
   assert.equal(result.ok, true);
-  assert.equal(result.files, 7, "sessions 1 + memory 4 + state 1 + config 1");
+  assert.equal(result.files, 6, "sessions 1 + memory 3 + state 1 + config 1（旧 user 根不进）");
   assert.equal(existsSync(join(home, "backup")), false, "dry-run 不得建 backup/");
   const byKey = Object.fromEntries(result.classes.map((entry) => [entry.key, entry]));
   assert.equal(byKey.sessions.files, 1);
-  assert.equal(byKey.memory.files, 4, "四个 roleRoot 都要覆盖（S8）");
+  assert.equal(byKey.memory.files, 3, "三个 roleRoot（agents / agents×projects / projects）；旧 user 根已退场（M3）");
   assert.equal(byKey.state.files, 1);
   assert.equal(byKey.config.files, 1);
-  const listed = [sessions, agentMemory, projectMemory, userMemory, sharedMemory, config].sort();
+  const listed = [sessions, agentMemory, projectMemory, sharedMemory, config].sort();
   for (const rel of listed) {
     const cls = rel.startsWith("config/") ? "config" : rel.startsWith("state/") ? "state" : rel.startsWith("agents/") && rel.includes("/sessions/") ? "sessions" : "memory";
     assert.ok(result.classes.some((entry) => entry.key === cls), `${rel} 应归入 ${cls}`);
@@ -107,13 +107,14 @@ test("S1 dry-run：四类清单齐全、合计对得上，且一个字节都不�
   assert.equal(result.space.ok, true);
 });
 
-test("S1 四个 memory 根都进了快照（S8）：root / agents / agents×projects / projects", async () => {
+test("S1 三个 memory 根都进了快照（S8）：agents / agents×projects / projects；旧 user 根不进", async () => {
   const { home, userMemory, agentMemory, projectMemory, sharedMemory } = await fixture("s1-memory");
   const result = await runSnapshot({ home, purpose: "pre-migration", apply: true, replace: false, deps: { now: T1 } });
   assert.equal(result.status, "created");
-  for (const rel of [userMemory, agentMemory, projectMemory, sharedMemory]) {
+  for (const rel of [agentMemory, projectMemory, sharedMemory]) {
     assert.ok(existsSync(join(result.snapshotDir, rel)), `缺 ${rel}`);
   }
+  assert.equal(existsSync(join(result.snapshotDir, userMemory)), false, "旧 memory/user 根（M3 已退场）不得再进快照");
 });
 
 test("S1 范围：attachments/media/reference/logs/tmp 一个文件都不进", async () => {
@@ -607,7 +608,7 @@ test("manifest：类/根/文件数/SQLite 结果/跳过都在里面", async () =
     assert.equal(manifest.tool, "lifeos_snapshot");
     assert.equal(manifest.purpose, "pre-migration");
     assert.equal(manifest.ts, tsOf(T1));
-    assert.equal(manifest.classes.find((entry) => entry.key === "memory").files, 4);
+    assert.equal(manifest.classes.find((entry) => entry.key === "memory").files, 3, "三个 roleRoot；旧 user 根已退场（M3）");
     assert.deepEqual(manifest.sqlite.map((entry) => entry.path), ["state/guest.db"]);
     assert.deepEqual(manifest.verify.drifted, []);
     assert.deepEqual(manifest.verify.truncated, []);

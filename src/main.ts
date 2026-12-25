@@ -111,7 +111,7 @@ try {
   const migrated = await migrateUserMemory(home);
   if (migrated.status === "migrated") {
     const c = migrated.counts;
-    const message = `用户记忆迁移：memory/user/default → ${migrated.to}（搬 ${migrated.movedFiles.length} 文件、跳过 ${migrated.skipped.length} 同名生成物；traces ${c?.before?.traces ?? "n/a"}→${c?.after?.traces ?? "n/a"}，policies ${c?.before?.policies ?? "n/a"}→${c?.after?.policies ?? "n/a"}）`;
+    const message = `用户记忆迁移：${migrated.from} → ${migrated.to}（搬 ${migrated.movedFiles.length} 文件、跳过 ${migrated.skipped.length} 同名生成物；traces ${c?.before?.traces ?? "n/a"}→${c?.after?.traces ?? "n/a"}，policies ${c?.before?.policies ?? "n/a"}→${c?.after?.policies ?? "n/a"}）`;
     console.log(message);
     void log.info("main", "startup", message, { details: { ...migrated } });
   } else if (migrated.status === "conflict" || migrated.status === "failed") {
