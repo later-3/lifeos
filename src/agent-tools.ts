@@ -59,7 +59,7 @@ import {
   newCallId, openCallsForParent, readCalls, registerCall,
   type DelegateCall, type DelegateChild,
 } from "./delegate-coordination.ts";
-import { findSessionFile, getSession, currentTurnIdOf, projectIdOfSession, queueSessionInput, reserveTurn, runTurn, sessionExists, resumeQueue } from "./agent-host.ts";
+import { findSessionFile, getSession, currentTurnIdOf, projectIdOfSession, queueSessionInput, reserveTurn, runTurn, sessionExists, resumeQueue, abortSession } from "./agent-host.ts";
 import {
   effectiveMarkersOf, fallbackTextOf, markReceiptDeliveryFailed, PENDING_RECEIPT_ENTRY,
   receiptStateOf, recordPendingReceipt, settlePendingReceipt, unsettledOf,
@@ -67,7 +67,7 @@ import {
 } from "./receipt-ledger.ts";
 import { appendNotice, hasNoticeWithCallId } from "./notices.ts";
 import { isOnSession } from "./events.ts";
-import { readQueue, removeQueued } from "./session-queue.ts";
+import { readQueue, removeQueued, clearQueued } from "./session-queue.ts";
 import { dispatchGateOf } from "./dispatch-gate.ts";
 import { resolveHome } from "./home.ts";
 import { log } from "./logging.ts";
@@ -2277,6 +2277,122 @@ export function createAgentTools(ctx: ToolContext) {
           agent: params.agent, sessionId: params.sessionId,
           total: result.total, range: result.range, file: result.file, bytes: result.bytes,
           messages: result.messages,
+        },
+      };
+    },
+  });
+
+  /**
+   * `lifeos_session_abort` 的资源鉴权（f-zdtamigmw11n C1）：打断前按四层主体判，先判后动。
+   *
+   * 归约唯一实现：调用者与目标双方都走 `reduceTurnOrigin`（api.md 2.7 一个形状一处实现，不写字段级第二套）。
+   * 身份事实与 `assertCanReadSession` 同源：工具调用的身份 = 该轮发起者归约后的 Actor——
+   * 用户在 Agent 会话里发起的轮 → owner；派活轮 → 发起方 Agent；回执轮 → 回执发送方 Agent。
+   *
+   * 四层主体（任一命中即放行；全不匹配 → 拒，fail-closed）：
+   * - L4 管理员：`holdsTool(GRANT_TOOL_NAME)`（唯一判据，不直接判 isToolAdmin——agent-tools.ts 头部纪律）；
+   * - L3 归属者：调用者归约 owner（owner 快速通道）；或调用者 guest 且目标 `owner_principal` 与其相等；
+   * - L1 当前轮发起者：目标最后一条 origin 归约 == 调用者（agent 比 agentId 或目标 origin 的
+   *   initiatorSessionId==调用者会话；guest 比 userId；batch 遍历 origins 任一命中）；
+   * - L2 派活发起方：目标 origins 里任一条 agent origin 的 initiatorSessionId == 调用者会话
+   *   （覆盖“目标会话后来被用户插话/处于回执轮”的场景）。
+   *
+   * 「跨级停不支持」（方案 R1 Q10）：arch 停不了孙级（tester），须经直接派活方——最小权限，文案说明免得当 bug 报。
+   * 「会话所属 Agent 不放行」不补第五类（方案 R1 Q6）：会话主人停自己会话有 UI，模型不停自己。
+   * 目标会话不存在/读不到 → origins 空 → L1/L2 不中；owner/管理员仍可过（abortSession 透传 not-found）。
+   */
+  const assertCanAbortSession = async (targetAgentId: string, targetSessionId: string): Promise<void> => {
+    // L4 管理员（唯一判据：管理员 ∪ 被授予者；失败方向是关）。
+    if (await holdsTool(GRANT_TOOL_NAME)) return;
+    const callerBranch = ctx.sessionId === undefined
+      ? []
+      : ((await getSession(ctx.agentId, ctx.sessionId).catch(() => undefined))?.session.sessionManager.getBranch() ?? []);
+    const caller = reduceTurnOrigin(currentOriginFromBranch(callerBranch));
+    // L3 归属者：owner 快速通道；guest 名下会话比 owner_principal（与 assertCanReadSession 同一来源）。
+    if (caller.kind === "owner") return;
+    const link = readGuestSessionLink(targetSessionId);
+    const ownerPrincipal = link === undefined ? "owner:local" : (link.ownerPrincipal ?? `user:${link.userId}`);
+    if (caller.kind === "guest" && ownerPrincipal === `user:${caller.userId}`) return;
+    // 目标会话 origins（不存在/读不到 → 空，fail-closed）。
+    const branch = ((await getSession(targetAgentId, targetSessionId).catch(() => undefined))?.session.sessionManager.getBranch() ?? []);
+    const origins = originsOf(branch as ReadonlyArray<{ type?: string; customType?: string; data?: unknown }>);
+    const matchOrigin = (origin: TurnOrigin): boolean => {
+      // batch（队列/房间合并轮）：遍历 origins 任一命中即放行（方案 R1 复检修正）。
+      if (origin.kind === "batch") return origin.origins.some(matchOrigin);
+      const actor = reduceTurnOrigin(origin);
+      if (caller.kind === "agent") {
+        if (actor.kind !== "agent") return false;
+        // 同一 Agent（它的任何会话派的活、或它自己的会话轮）。
+        if (actor.agentId === ctx.agentId) return true;
+        // 或这个派活就是从调用者会话发出的。
+        return origin.kind === "agent" && origin.initiatorSessionId !== undefined && origin.initiatorSessionId === ctx.sessionId;
+      }
+      if (caller.kind === "guest") return actor.kind === "guest" && actor.userId === caller.userId;
+      return false; // none（无 origin）：最严，拒。
+    };
+    // L1：目标最后一条 origin（= 当前轮发起者）。
+    const lastOrigin = origins.length > 0 ? origins[origins.length - 1] : undefined;
+    if (lastOrigin !== undefined && matchOrigin(lastOrigin)) return;
+    // L2：派活发起方——目标会话的任一条派活 origin 是从调用者会话发出的。
+    if (ctx.sessionId !== undefined && ctx.sessionId !== ""
+      && origins.some((origin) => origin.kind === "agent" && origin.initiatorSessionId === ctx.sessionId)) return;
+    throw new Error(`forbidden: 不能打断会话 ${targetSessionId}（agent ${targetAgentId}）——四层判据全不匹配：`
+      + `L1 它的当前轮发起者不是你；L2 你不是它的派活发起方；L3 会话不归你名下（owner ${ownerPrincipal}）；`
+      + `L4 你不是管理员。要停别人的活，让它的直接派活方来停（跨级停不支持）。`);
+  };
+
+  /**
+   * 打断一个会话的当前轮并清它的队列（f-zdtamigmw11n C1 · 方案 T3）。
+   *
+   * 为什么默认清队列：`abortSession` 只停当前 run，队列 pending 会在占位释放后立即触发下一轮——
+   * C564 的原始痛点正是排队消息；“要对方停”= 轮和排队的活都不要继续。`purgeQueue:false` 只打断当前轮。
+   * HTTP abort 路由是 owner-only（server.ts）：Agent 一律走本工具（鉴权四层主体）。
+   */
+  const sessionAbort = defineTool({
+    name: "lifeos_session_abort",
+    label: "Abort a session's current turn (interrupt, don't message)",
+    description:
+      "Interrupt another session: stop its current turn and (by default) clear its queued messages. "
+      + "Use it when the other side should STOP — interrupt it instead of sending another message it would have to read and react to "
+      + "(agent-collaboration: interrupt, don't message). "
+      + "Three outcomes, reported honestly: aborted=true (a running turn was interrupted); "
+      + "aborted=false with reason=\"idle\" (the session has no running turn — not an error); "
+      + "error session_not_found (no such session). "
+      + "purgeQueue defaults to true: the session's queue is cleared too (details.removed = how many queued items were dropped); "
+      + "pass purgeQueue=false to only abort the current turn and keep queued work. "
+      + "Authorization is enforced here, four-way: L4 admin / L3 session owner / L2 the dispatcher whose session initiated the target's work / "
+      + "L1 whoever initiated the target's current turn; an unrelated agent is denied — have the direct dispatcher stop it instead (no cross-level abort). "
+      + "HTTP POST .../abort is owner-only: agents must use this tool, never raw HTTP.",
+    promptSnippet: "Abort a session's current turn and clear its queue (four-way authorization inside)",
+    promptGuidelines: [
+      "要对方停下来 → 打断（本工具），不要发一条它还得读完再反应的消息（agent-collaboration：打断而非发消息）。",
+      "三态如实：aborted=true 真的打断了一轮；aborted=false+reason=\"idle\" 是会话空闲（不是错误，别重试）；session_not_found 是会话不存在。",
+      "purgeQueue 默认 true（轮和排队的活一起停）；只想停当前轮、保留排队任务时显式传 false。",
+    ],
+    parameters: Type.Object({
+      agent: Type.String({ description: "Agent that owns the session." }),
+      sessionId: Type.String({ description: "Session id to abort." }),
+      purgeQueue: Type.Optional(Type.Boolean({ description: "Also clear the session's queued messages (default true). Pass false to only abort the current turn." })),
+    }),
+    async execute(_toolCallId, params) {
+      const targetAgentId = params.agent.trim();
+      const targetSessionId = params.sessionId.trim();
+      if (!isSafeSegment(targetSessionId)) throw new Error("invalid_request: sessionId 不合法");
+      await assertCanAbortSession(targetAgentId, targetSessionId);
+      const result = await abortSession(targetAgentId, targetSessionId);
+      if (result === "not-found") throw new Error("session_not_found: 找不到这个会话");
+      const purge = params.purgeQueue !== false; // 默认 true
+      const removed = purge ? await clearQueued(targetAgentId, targetSessionId) : undefined;
+      const aborted = result === "aborted";
+      const text = aborted
+        ? `已打断 ${targetAgentId} 的会话 ${targetSessionId}${purge ? `，并清空队列（移除 ${removed ?? 0} 条排队消息）` : "（队列保留）"}。`
+        : `会话 ${targetSessionId} 当前没有在跑的回合（idle），无需打断${purge ? `；队列已清（移除 ${removed ?? 0} 条）` : "；队列保留"}。`;
+      return {
+        content: [{ type: "text" as const, text }],
+        details: {
+          agent: targetAgentId, sessionId: targetSessionId, aborted,
+          ...(result === "idle" ? { reason: "idle" } : {}),
+          ...(purge ? { removed: removed ?? 0 } : { purgeQueue: false }),
         },
       };
     },
@@ -4886,7 +5002,7 @@ export function createAgentTools(ctx: ToolContext) {
   // 注册与权限是两件事（Task 0072）：工具**一律注册**；「这个 Agent 能不能用」由策略表算出的
   // active set 决定（`access` + `tools.granted/denied`，见 agent-host.ts:369）。
   // 建 Task 路径同理（Task 0001）：跨 Agent 建 task = 有没有 `lifeos_task_create_other` 这把工具。
-  const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, gitRmTool, snapshotTool, reclaimTool, homeInstallTool, extAgentReachTool, instanceDoctorTool, instanceRestartTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, roomDm, mediaCatalog, mediaAvatarSet, featureCreate, agentRename];
+  const all = [create, remove, taskCreate, taskCreateOther, mergeTaskTool, gitRmTool, snapshotTool, reclaimTool, homeInstallTool, extAgentReachTool, instanceDoctorTool, instanceRestartTool, taskList, taskEnter, projectAdd, projectRemove, projectList, memorySearch, memoryRecord, memoryDelete, send, delegate, receipts, agentList, askList, reviewState, reviewOpen, reviewComments, reviewCommentAdd, reviewCommentReply, reviewCommentResolve, sessionRead, sessionList, sessionAttach, sessionAbort, roomDm, mediaCatalog, mediaAvatarSet, featureCreate, agentRename];
   all.push(featureAddMember, featureAddTask);
   // 小组两件（协议 §3.15 · Task 0006a）：排序由 LIFEOS_TOOL_NAMES 决定，这里只需入列。
   all.push(groupShow, groupCreate, groupList, groupRebuild);

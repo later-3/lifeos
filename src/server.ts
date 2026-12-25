@@ -1297,7 +1297,18 @@ app.use(async (c, next) => {
   //
   // 回执必须回答"真的打断了吗"（Task 0047）：`aborted: false` = 会话在但没有在跑的回合，
   // 界面不能把它当成功（旧行为无条件回 true，于是"已经结束的一轮"也能反复点出「已请求打断」）。
+  //
+  // owner-only 双闸（f-zdtamigmw11n C1）：不进 PRINCIPAL_SCOPED（默认 owner 闸就 403）
+  // + 处理器再判 isOwnerPrincipal（第二刀，与 GET /api/entities / sandbox/diagnostics 同款）。
+  // Agent 走 lifeos_session_abort（四层主体鉴权在工具内）；HTTP 仅用户/UI。
+  // 注：isOwnerPrincipal 把 anonymous-local（本机回环）判 owner（authorize/types.ts:43）——
+  // 本机匿名（= 测试/e2e 合法通道）放行；访客/远程匿名拦下。
   app.post("/api/agents/:id/sessions/:sessionId/abort", async (c) => {
+    const principal = resolvePrincipal(c);
+    if (!isOwnerPrincipal(principal)) {
+      const error = problem("forbidden", "这个接口只允许主人使用", 403);
+      return c.json(error.body, error.status);
+    }
     const agent = await readAgent(c.req.param("id"));
     if (agent === undefined) { const error = problem("agent_not_found", "找不到这个 Agent", 404); return c.json(error.body, error.status); }
     const result = await abortSession(agent.id, c.req.param("sessionId"));

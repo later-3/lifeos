@@ -92,6 +92,7 @@ export const TOOL_POLICY: readonly ToolPolicy[] = [
   all("lifeos_session_read"),
   all("lifeos_session_list", "只读：列自己的会话（state+task+大小）——派活前挑空闲会话复用，而不是每次新建（Task 0048）"),
   all("lifeos_session_attach"),
+  all("lifeos_session_abort", "打断一个会话的当前轮并清它的队列（f-zdtamigmw11n C1）：档 all 因为四类主体都可能有权（判据在工具内按 L1 发起者/L2 派活方/L3 归属者/L4 管理员鉴权，无关 Agent 拒）；HTTP abort 只留给主人，Agent 一律走本工具"),
   all("lifeos_room_dm", "房间私聊：给同房成员建/复用一条私聊并发一句话（与 POST /api/rooms/:id/dm 同一实现，R3-P2）"),
   all("lifeos_media_catalog"),
   all("lifeos_media_avatar_set"),
