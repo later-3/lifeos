@@ -119,8 +119,19 @@ test("工具注册：all 档在清单里，位置与策略表一致，说明含�
 test("L1 当前轮发起者：同一 Agent 的派活轮能停自己的 child（成功→idle 如实）", async () => {
   await makeSession("coder", "sid-l1", [CHILD_ORIGIN]);
   // 调用者会话 callee-1：当前轮是 coder 另一个 child 的回执到达（归约 agent/coder）。
+  // 注：CHILD_ORIGIN.initiatorSessionId === ctx.sessionId，本用例 L1/L2 均可命中——纯 L1 由下一条用例守护。
   await makeSession("coder", "callee-1", [{ kind: "agent", agentId: "coder", initiatorSessionId: "other-child", receipt: true }]);
   await resolvesIdle(abortTool(), { agent: "coder", sessionId: "sid-l1" }, "coder 派活轮停自己的 child 应放行");
+});
+
+test("L1 纯判据：同 Agent 另一会话派的 child（initiatorSessionId ≠ 调用者会话，L2 不中）", async () => {
+  // 目标 child 是 coder 从 callee-9 派的；调用者在 callee-1——L2 的 initiatorSessionId 比对不命中，
+  // 只有 L1 的 agentId 分支（actor.agentId === ctx.agentId）能放行。变异摘掉 agentId 分支时本用例必红。
+  await makeSession("coder", "sid-l1-pure", [{ kind: "agent", agentId: "coder", initiatorSessionId: "callee-9", via: "lifeos_send" }]);
+  await makeSession("coder", "callee-1-pure", [{ kind: "agent", agentId: "coder", initiatorSessionId: "other-child", receipt: true }]);
+  const pureTools = createAgentTools({ agentId: "coder", projectId: "lifeos", sessionId: "callee-1-pure" });
+  const pureTool = pureTools.find((candidate) => candidate.name === "lifeos_session_abort");
+  await resolvesIdle(pureTool, { agent: "coder", sessionId: "sid-l1-pure" }, "同 Agent 的 agentId 分支应放行（与 L2 可区分）");
 });
 
 test("L1 跨 Agent 回执轮：arch 处理 coder 回执的那轮，仍是派活发起方", async () => {
@@ -148,9 +159,14 @@ test("L2 派活发起方：目标会话后来被用户插话，派活方会话�
 
 test("L3 归属者：owner 快速通道（用户在 agent 会话里发起的轮）", async () => {
   await makeSession("coder", "sid-l3", [CHILD_ORIGIN]);
-  // callee-1 的当前轮是用户（origin=user → 归约 owner）→ L3 快速通道。
-  await makeSession("coder", "callee-1", [{ kind: "user" }]);
-  await resolvesIdle(abortTool(), { agent: "coder", sessionId: "sid-l3" }, "owner 轮应放行");
+  // 调用者会话必须是**从未被装载**的独立会话：callee-1 在前面的用例已被 getSession 装进内存，
+  // 磁盘覆盖写不影响内存态（reviewer rc_my2rk2x0_3de8llm5 的假覆盖证据）。
+  // 先新进程语义写文件，再由本轮工具执行时装载 → origin=[user] 归约 owner → L3 快速通道。
+  await makeSession("coder", "callee-l3-owner", [{ kind: "user" }]);
+  const ownerTools = createAgentTools({ agentId: "coder", projectId: "lifeos", sessionId: "callee-l3-owner" });
+  const ownerTool = ownerTools.find((candidate) => candidate.name === "lifeos_session_abort");
+  // L3 短路在装载目标之前 return → abortSession 透传 not-found（与 L4 同款断言）。
+  await rejectsNotFound(ownerTool, { agent: "coder", sessionId: "sid-l3" }, "owner 轮应放行（短路透传）");
 });
 
 test("L4 管理员：Life Agent（holdsTool 唯一判据）无 origin 也可停", async () => {
