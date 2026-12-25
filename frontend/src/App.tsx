@@ -6160,12 +6160,13 @@ const THINKING_LOAD_TIMEOUT_MS = 10_000;
                 <p className="px-1 pb-1 text-micro font-medium text-nav-muted">用户</p>
                 <div className="space-y-0.5">
                   {/* 显示名 = 实体 name（载体唯一，P0-D）。自我小标已删（0008）；静态门禁禁止它回流。
-                      T10（A9）：点人行 → 设置「我」改名（不再选入会话列表；selectHuman 仍被恢复流使用）；
+                      点人行 = selectHuman（与助手行同构；0013 撤销 T10 的「跳设置改名」特例——
+                      §3.14 用户也是 Agent，kind 不产生特例行为）；改名入口在设置「我」分区，不占人行点击。
                       状态 = 未读/失败两格（humanStatus 丢弃 running——人不跑模型，§3.10.1）。 */}
                   {entities.filter((entry): entry is Agent & { kind: "human" } => entry.kind === "human").map((entry) => (
                     <Row key={entry.id} testId={`user-row-${entry.id}`} selected={agent?.id === entry.id}
                       status={<StatusMarks status={humanStatus(derived.agents[entry.id])} unit="会话" />}
-                      onClick={() => { setSettingsOpen(true); setSettingsSection("me"); }}>
+                      onClick={() => void selectHuman(entry)}>
                       <span className="relative shrink-0">
                         {/* human 实体（T1）无 avatar 字段 → null；形状与 UserAvatar 的 profile.avatar 不同源，不硬转。 */}
                         <UserAvatar profile={{ id: entry.id, name: entry.name, avatar: null }} size={22} />
